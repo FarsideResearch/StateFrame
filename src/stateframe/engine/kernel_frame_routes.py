@@ -295,6 +295,21 @@ def workspace_write_tools(agent_tools: object) -> frozenset[str]:
                      if getattr(tool, "writes", None) == "workspace")
 
 
+@dataclass(frozen=True)
+class FrozenRouteFrame:
+    """The preceding request's frame authority used to prepare an escalated leg."""
+    request_id: str
+    typed_state: dict[str, object]
+    action_context: dict[str, object]
+
+    @classmethod
+    def from_capture(cls, capture: object) -> FrozenRouteFrame:
+        if isinstance(capture, cls):
+            return capture
+        return cls(capture.request_id, copy.deepcopy(capture._frame_route_typed_state),
+                   copy.deepcopy(capture._frame_route_action_context))
+
+
 def forced_leg_options(capture: object) -> dict[str, object]:
     """prepare() options that rebuild an escalated leg with its forced role; {} for any other capture."""
     route = getattr(capture, "frame_route", None)

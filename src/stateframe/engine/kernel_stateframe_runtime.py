@@ -3720,15 +3720,25 @@ def _prepare_request_capture(runtime: object) -> RequestCapture:
     """Keep normal and early-stop request identities on the same authority."""
     origin = getattr(runtime, "_source_replan_origin_request_id", None)
     journal = runtime.journal
+    identity_fields: dict[str, object] = {}
+    if origin is not None:
+        identity_fields["source_replan_of"] = origin
+    recovery = getattr(runtime, "_boundary_live_recovery_frame_pending", None)
+    failed_request_id = (recovery.get("failed_request_id")
+                         if isinstance(recovery, Mapping) else None)
+    if isinstance(failed_request_id, str) and failed_request_id:
+        identity_fields["boundary_recovery_of"] = failed_request_id
+    identity_content = ({
+        "task_id": getattr(journal, "task_id", ""),
+        "purpose": "",
+        **identity_fields,
+    } if identity_fields else None)
     capture_class = (_PlanObservationCapture if getattr(runtime, "_plan_observation", None)
                      else RequestCapture)
     capture = capture_class(
         journal, getattr(runtime.owner, "current_step", 0), runtime.snapshot_id,
         endpoint_profile=runtime.endpoint_profile,
-        identity_content=({
-            "task_id": getattr(journal, "task_id", ""), "purpose": "",
-            "source_replan_of": origin,
-        } if origin is not None else None),
+        identity_content=identity_content,
     )
     # The main request capture refers to the step's ledger (None when host-row identity is off).
     _host_authorship.bind(capture, _host_authorship.open_step(runtime, capture.step))
@@ -23973,6 +23983,9 @@ class StateFrameRuntime:
         # against the current workspace instead of relabeling stale proof bytes.
         # Every re-entry into prepare (notice dedup, source replan) must keep a routed second
         # leg's forced role and frozen frame; unrouted requests carry none.
+        if frozen_route_capture is not None:
+            from kernel_frame_routes import FrozenRouteFrame
+            frozen_route_capture = FrozenRouteFrame.from_capture(frozen_route_capture)
         route_options = ({"forced_route": forced_route, "frozen_route_capture": frozen_route_capture}
                          if forced_route is not None or frozen_route_capture is not None else {})
         source_replan_inputs = None
@@ -24483,8 +24496,8 @@ class StateFrameRuntime:
                     from kernel_stateframe_framefit5 import FrameFit5Error
                     if frozen_route_capture is not None:
                         self._framefit_action_context = copy.deepcopy(
-                            frozen_route_capture._frame_route_action_context)
-                        typed_state = copy.deepcopy(frozen_route_capture._frame_route_typed_state)
+                            frozen_route_capture.action_context)
+                        typed_state = copy.deepcopy(frozen_route_capture.typed_state)
                     else:
                         from kernel_stateframe_action_ledger import ActionLedgerError, build_framefit_action_context
                         from kernel_stateframe_framefit5 import FrameFit5Error, attach_typed_state, build_typed_state

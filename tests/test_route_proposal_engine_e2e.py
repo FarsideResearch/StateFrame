@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from _journal import measurement_events
+from _source_subprocess_env import source_subprocess_env
 from _timeouts import scaled
 from engine_run import run_monitored
 from stateframe.scripted_endpoint import Script, serve
@@ -60,13 +61,22 @@ def _run(tmp_path: Path, schema: str) -> tuple[Script, Path]:
                "--run-dir", str(run), "--test-python", sys.executable,
                "--max-turns", "8", "--shell", "off", "--quiet"]
     try:
-        result = run_monitored(command, run_dir=run, step=f"mr5 e2e schema {schema}",
-                               capture_output=True, text=True, expected_seconds=scaled(240))
+        result = run_monitored(
+            command, env=source_subprocess_env(), run_dir=run, step=f"mr5 e2e schema {schema}",
+            capture_output=True, text=True, expected_seconds=scaled(240),
+        )
     finally:
         server.shutdown()
         server.server_close()
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
     script.assert_consumed()
+    assert len(script.requests) == len(script.steps)
+    # The edit is applied once: one committed str_replace batch, and the file shows the single change.
+    applied = [names for names in _committed_batches(run) if "str_replace" in names]
+    assert applied == [["str_replace"]]
+    # The run edits its own workspace copy; the original repo stays untouched.
+    assert (run / "workspace" / "pkg" / "value.py").read_text() == "VALUE = 3\n"
+    assert (tmp_path / "repo" / "pkg" / "value.py").read_text() == "VALUE = 1\n"
     return script, run
 
 
@@ -105,12 +115,6 @@ def test_v2_withheld_edit_runs_on_edit_route_exactly_once(tmp_path):
     assert [call["function"]["name"] for call in carried] == ["str_replace"]
     assert json.loads(carried[0]["function"]["arguments"]) == EDIT_ARGS
 
-    # The edit is applied once: one committed str_replace batch, and the file shows the single change.
-    applied = [names for names in _committed_batches(run) if "str_replace" in names]
-    assert applied == [["str_replace"]]
-    # The run edits its own workspace copy; the original repo stays untouched.
-    assert (run / "workspace" / "pkg" / "value.py").read_text() == "VALUE = 3\n"
-    assert (tmp_path / "repo" / "pkg" / "value.py").read_text() == "VALUE = 1\n"
 
 
 @pytest.mark.host_sandbox
@@ -121,4 +125,7 @@ def test_v1_whole_batch_is_discarded_on_escalation(tmp_path):
     assert _kind_count(run, "route_escalation_discarded") == 1
     assert _kind_count(run, "route_proposal_preserved") == 0
     assert not any("read" in names for names in _committed_batches(run))
+    assert not [row for row in measurement_events(run)
+                if row["kind"] == "read_attempt" and row.get("dispatched") is False
+                and row.get("original_arguments") == READ_ARGS]
     assert script.requests[1]["model"] == EDITING

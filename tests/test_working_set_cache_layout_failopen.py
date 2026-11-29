@@ -11,7 +11,9 @@ import pytest
 
 from _journal import journal_bytes
 
-from test_working_set_cutover import hook as hook  # Re-export the shared fixture.
+from test_working_set_cutover import hook as cutover_hook
+
+hook = cutover_hook
 
 
 def _rows(capture):
@@ -54,13 +56,14 @@ def _install_layout_proof(monkeypatch, failing_layouts):
     return seen
 
 
-def _prepare(hook, monkeypatch):
+def _prepare(hook, monkeypatch, *, prior_history=()):
     from kernel_working_set_live import prepare_live
     from test_final_cache_layout import _body
     monkeypatch.setenv("STATEFRAME_FINAL_CACHE_LAYOUT", "on")
     _run, capture, runtime, body = hook
     # A body the final-cache projection accepts; the cutover hook body cannot project.
     messages = _body(exchange=True)["messages"]
+    messages[2:2] = prior_history
     frame = next(m for m in messages if m["content"].startswith("[StateFrame]\n"))
     payload = json.loads(frame["content"].split("\n", 1)[1])
     payload["state"]["framefit5"]["mode"] = "FRAME_ONLY"
@@ -170,19 +173,33 @@ def test_fallback_rebuilds_closure_from_pristine_plan(hook, monkeypatch):
 
 
 def test_exhausted_plain_fallback_prepares_with_omission(hook, monkeypatch):
+    prior = {"role": "user", "content": "Previous workspace observations:\n" + "old detail\n" * 9000}
+    _assert_plain_fallback_history(hook, monkeypatch, prior)
+
+
+def test_complete_plain_fallback_preserves_history_without_an_omission_notice(hook, monkeypatch):
+    _assert_plain_fallback_history(hook, monkeypatch, None)
+
+
+def _assert_plain_fallback_history(hook, monkeypatch, prior):
+    import hashlib
     import kernel_working_set_prepare as prep
     from kernel_working_set_omission import NOTICE
+    from kernel_working_set_proof import verify_certificate
     from kernel_working_set_stop import ReasonCode
 
-    prepare, capture, _ = _prepare(hook, monkeypatch)
+    prior_history = () if prior is None else (prior,)
+    prepare, capture, _ = _prepare(hook, monkeypatch, prior_history=prior_history)
     _prefer_final_cache(monkeypatch)
     seen = _install_layout_proof(monkeypatch, {"final_cache"})
     original = prep.prepare_candidate
     layouts = []
+    input_bodies = []
 
     def prepare_or_block(snapshot, **kwargs):
         layouts.append(snapshot.layouts)
         if snapshot.layouts == ("plain",):
+            input_bodies.append(json.loads(snapshot.fixed_body))
             return prep.Blocked(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED,
                                 0, 0, snapshot.byte_cap, ())
         return original(snapshot, **kwargs)
@@ -193,12 +210,41 @@ def test_exhausted_plain_fallback_prepares_with_omission(hook, monkeypatch):
     assert layouts == [("plain", "final_cache"), ("plain",)]
     assert seen == ["final_cache", "plain"]
     assert prepared.total_bytes <= prepared.cap
-    assert any(row.get("content") == NOTICE for row in body["messages"])
+    cert = prepared.rendered.certificate
+    assert verify_certificate(prepared.wire, cert)
+    assert body == json.loads(prepared.wire)
+    before, = input_bodies
+    assert before["tools"] == body["tools"]
     rows = _rows(capture)
     omission, = [row for row in rows if row["kind"] == "working_set_omission"]
+    assert omission["body_sha256"] == cert.body_sha256 == hashlib.sha256(prepared.wire).hexdigest()
     assert ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED.value in omission["reasons"]
     assert not any(row["kind"] == "working_set_blocked" for row in rows)
     assert capture.request_source_final_delivery["status"] == "COMPLETE"
+    messages = body["messages"]
+    incoming = before["messages"]
+    old_frame, = [row for row in incoming if str(row.get("content", "")).startswith("[StateFrame]\n")]
+    sealed_frame, = [row for row in messages if str(row.get("content", "")).startswith("[StateFrame]\n")]
+    expected = json.loads(old_frame["content"].split("\n", 1)[1])
+    expected["state"]["framefit5"]["next_site"].update(current_bytes=None, read_this_request=False)
+    assert json.loads(sealed_frame["content"].split("\n", 1)[1]) == expected
+    remaining = iter(messages)
+    for row in incoming:
+        if row != prior:
+            wanted = sealed_frame if row == old_frame else row
+            assert any(found == wanted for found in remaining), row
+    notices = [row for row in messages if row.get("content") == NOTICE]
+    if prior is None:
+        assert not notices and not cert.snapshot.omission_notice
+        assert omission["slots"] == []
+    else:
+        assert before["messages"].count(prior) == 1 and prior not in messages
+        assert len(notices) == 1 and cert.snapshot.omission_notice
+        dropped, = omission["slots"]
+        assert dropped["kind"] == "message"
+        assert dropped["slot_id"] == f"message:{incoming.index(prior)}"
+        assert dropped["original_bytes"] == len(json.dumps(prior).encode()) > prepared.cap
+        assert dropped["retained_bytes"] == 0
 
 
 def test_off_provider_bytes_match_group_base(tmp_path, tmp_path_factory):

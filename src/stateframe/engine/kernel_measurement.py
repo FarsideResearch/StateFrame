@@ -3055,6 +3055,7 @@ class RequestCapture:
         self._one_snapshot_wire_invariant_violated = False
         self._boundary_recovery_attempted = False
         self._boundary_recovery_original_request_id = None
+        self._turn_contract_rebuilt = False
         self._frame_candidate_inputs = None
         self._frame_candidate_measurement = None
         self._framefit5_newest_user_suffix = ()
@@ -5566,6 +5567,29 @@ class RequestCapture:
             from .kernel_request_reprepare import SourceRevisionReplanRefused
         else:
             from kernel_request_reprepare import SourceRevisionReplanRefused
+
+        if (getattr(self, "_turn_contract_rebuilt", False)
+                and (isinstance(error, FrameAllocationReplanNeeded)
+                     or _request_boundary_contract_error(error))):
+            emit_refusal(
+                "kernel_measurement",
+                what="rebuilt request boundary recovery",
+                why="the live turn must prepare a separate request capture",
+                cause_key="rebuilt_request_fresh_capture",
+                level="ERROR",
+                journal=False,
+            )
+            if __package__:
+                from .kernel_boundary_recovery import journal_boundary_failure
+            else:
+                from kernel_boundary_recovery import journal_boundary_failure
+
+            journal_boundary_failure(
+                self.journal, error, request_id=self.request_id, step=self.step,
+                phase=state.phase, submitted=state.submitted,
+                response_received=self._durable_response_received(),
+            )
+            raise error
 
         if isinstance(error, FrameAllocationReplanNeeded):
             return self._recover_source_revision_replan(error, state)

@@ -272,6 +272,7 @@ def test_webhook_coverage_mutation_precedes_working_set_certificate(monkeypatch)
 
     from kernel_stateframe_capacity import validate_coverage
     from kernel_stateframe_framefit5 import _serialize_state_message, _state_payload
+    from kernel_stateframe_f4 import state_message as build_host_state_message
     from kernel_working_set_live import (
         _reconcile_coverage_before_certification,
     )
@@ -281,6 +282,11 @@ def test_webhook_coverage_mutation_precedes_working_set_certificate(monkeypatch)
     from test_framefit_action_coverage_degrade import _replay, _state_message
 
     body, action_context, _journal, expected = _replay()
+    recorded_state_message = _state_message(body)
+    recorded_payload, _recorded_state = _state_payload(recorded_state_message)
+    host_state_message = build_host_state_message(recorded_payload)
+    state_index = body["messages"].index(recorded_state_message)
+    body["messages"][state_index] = host_state_message
     runtime = SimpleNamespace(_framefit_action_context=action_context)
 
     # The recorded coverage replay has missing IDs, which makes the product
@@ -292,6 +298,7 @@ def test_webhook_coverage_mutation_precedes_working_set_certificate(monkeypatch)
     omission = state["framefit5"]["action_ledger"]["coverage_omission"]
     assert omission["kind"] == "framefit_action_coverage_degraded"
     assert omission["missing_id_count"] == len(expected)
+    host_state_message.pop("_stateframe_host_state")
 
     frozen = freeze_preparation(
         body, runtime, request_id="webhook-coverage-replay", byte_cap=200_000)
@@ -324,6 +331,11 @@ def test_webhook_coverage_mutation_precedes_working_set_certificate(monkeypatch)
     import kernel_working_set_shadow
 
     order_body, order_context, _order_journal, order_expected = _replay()
+    recorded_order_state = _state_message(order_body)
+    order_payload, _order_state = _state_payload(recorded_order_state)
+    host_order_state = build_host_state_message(order_payload)
+    order_state_index = order_body["messages"].index(recorded_order_state)
+    order_body["messages"][order_state_index] = host_order_state
     order_runtime = SimpleNamespace(
         _framefit_action_context=order_context,
         _active_capture=None,
@@ -359,6 +371,38 @@ def test_webhook_coverage_mutation_precedes_working_set_certificate(monkeypatch)
             order_capture, order_runtime, order_body,
             dialect="openai", reasoning_mode=None,
         )
+
+
+def test_coverage_recertification_selects_structural_host_frame():
+    from types import SimpleNamespace
+
+    from kernel_stateframe_f4 import state_message
+    from kernel_stateframe_framefit5 import _state_payload
+    from kernel_working_set_live import _reconcile_coverage_before_certification
+    from test_framefit_action_coverage_degrade import (
+        _replay, _state_message as fixture_state_message,
+    )
+
+    body, action_context, _journal, expected = _replay()
+    fixture_state = fixture_state_message(body)
+    payload, _state = _state_payload(fixture_state)
+    host_message = state_message(payload)
+    quoted_message = {"role": "user", "content": host_message["content"]}
+    assert host_message.get("_stateframe_host_state") is True
+
+    state_index = body["messages"].index(fixture_state)
+    body["messages"][state_index:state_index + 1] = [quoted_message, host_message]
+    quoted_content = quoted_message["content"]
+    runtime = SimpleNamespace(_framefit_action_context=action_context)
+
+    assert _reconcile_coverage_before_certification(
+        body, runtime, SimpleNamespace(request_id="structural-host-frame"))
+
+    assert quoted_message["content"] == quoted_content
+    _host_payload, host_state = _state_payload(host_message)
+    omission = host_state["framefit5"]["action_ledger"]["coverage_omission"]
+    assert omission["kind"] == "framefit_action_coverage_degraded"
+    assert omission["missing_id_count"] == len(expected)
 
 
 def test_fresh_turn_cannot_reuse_an_immutable_stale_owner():

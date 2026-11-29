@@ -42,7 +42,14 @@ def _run_live_turn(
     *,
     task_id: str,
     prepare_hook=None,
+    prepare_input_hook=None,
     dispatch_failures: int = 0,
+    expected_output_tokens: int = 16_000,
+    script_steps: list[dict] | None = None,
+    max_steps: int = 1,
+    stop_after: int | None = 1,
+    task_text: str = "Fix answer so the public test passes",
+    measure_prompt_tokens: object = None,
 ) -> tuple[object, list[dict[str, object]], list[dict[str, object]],
            list[object], list[bytes]]:
     run_dir = tmp_path / task_id / "run"
@@ -53,7 +60,8 @@ def _run_live_turn(
     request_log = tmp_path / task_id / "requests.jsonl"
     monkeypatch.setattr(tempfile, "tempdir", str(private_temp))
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / task_id / "stateframe-home"))
-    monkeypatch.setenv("STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS", "16000")
+    monkeypatch.setenv(
+        "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS", str(expected_output_tokens))
     monkeypatch.setattr(sys, "argv", [sys.argv[0]])
 
     runtime_module = importlib.import_module("kernel_stateframe_runtime")
@@ -62,6 +70,7 @@ def _run_live_turn(
     original_prepare = runtime_type.prepare
     prepare_calls = 0
     prepared_captures: list[object] = []
+    measure_state: dict[str, int] = {}
 
     def scoped_init(self: object, owner: object, **kwargs: object) -> None:
         kwargs["output"] = journal_parent
@@ -70,6 +79,13 @@ def _run_live_turn(
     def controlled_prepare(self: object, *args: object, **kwargs: object) -> object:
         nonlocal prepare_calls
         prepare_calls += 1
+        if callable(prepare_input_hook):
+            prepare_input_hook(prepare_calls, self, args, kwargs)
+        if measure_prompt_tokens is not None:
+            measure_state["tokens"] = (
+                measure_prompt_tokens(prepare_calls, self)
+                if callable(measure_prompt_tokens) else int(measure_prompt_tokens)
+            )
         prepared = original_prepare(self, *args, **kwargs)
         prepared_captures.append(prepared.capture)
         if callable(prepare_hook):
@@ -78,10 +94,26 @@ def _run_live_turn(
 
     monkeypatch.setattr(runtime_type, "__init__", scoped_init)
     monkeypatch.setattr(runtime_type, "prepare", controlled_prepare)
+    if measure_prompt_tokens is not None:
+        live_module = importlib.import_module("kernel_working_set_live")
+
+        def live_measure(_meter):
+            def measure(wire):
+                from kernel_working_set_prepare import Measurement
+
+                body = json.loads(wire)
+                tokens = (1_000 if all(row.get("role") in {"system", "developer"}
+                                       for row in body.get("messages", ()))
+                          else measure_state["tokens"])
+                return Measurement(tokens, tokens, "tokenize")
+
+            return measure
+
+        monkeypatch.setattr(live_module, "live_measure", live_measure)
 
     script = Script({
         "model": "scripted",
-        "steps": [],
+        "steps": list(script_steps or []),
         "tokenize": {"mode": "ok"},
         "request_log": str(request_log),
     })
@@ -92,7 +124,7 @@ def _run_live_turn(
         f"http://127.0.0.1:{server.server_port}/v1/chat/completions")
     monkeypatch.setattr(react_repair, "MODEL", "scripted")
     monkeypatch.setattr(react_repair, "KEY", "")
-    monkeypatch.setattr(react_repair, "MAX_STEPS", 1)
+    monkeypatch.setattr(react_repair, "MAX_STEPS", max_steps)
     endpoint_size_module = importlib.import_module("kernel_endpoint_size")
     endpoint_size = endpoint_size_module.resolve_endpoint_size()
     legacy_endpoint_size = endpoint_size_module._legacy_endpoint_size(endpoint_size)
@@ -132,6 +164,8 @@ def _run_live_turn(
 
             raise RequestSealError("scripted request seal contract failure")
         result = original_ask_tools(*args, **kwargs)
+        if stop_after is None or dispatch_calls < stop_after:
+            return result
         raise _StopAfterSend
 
     monkeypatch.setattr(react_repair, "ask_tools", controlled_dispatch)
@@ -148,12 +182,12 @@ def _run_live_turn(
         context_var.set(None)
     row = build_row(
         work_copy,
-        task="Fix answer so the public test passes",
+        task=task_text,
         target="app/answer.py",
         task_id=task_id,
     )
     try:
-        if dispatch_failures < 2:
+        if stop_after is not None and dispatch_failures < 2:
             with pytest.raises(_StopAfterSend):
                 react_repair.work(row)
             outcome: object = None
@@ -253,9 +287,18 @@ def test_rebuild_after_working_set_recertification_uses_fresh_binding(tmp_path, 
             runtime.owner.current_request_id = capture.request_id
             first_active = runtime._active_capture
             from kernel_working_set_live import _reconcile_coverage_before_certification
-            from test_framefit_action_coverage_degrade import _replay
+            from kernel_stateframe_f4 import state_message as build_host_state_message
+            from kernel_stateframe_framefit5 import _state_payload
+            from test_framefit_action_coverage_degrade import (
+                _replay, _state_message as fixture_state_message,
+            )
 
             body, action_context, _journal, _expected = _replay()
+            recorded_state_message = fixture_state_message(body)
+            payload, _state = _state_payload(recorded_state_message)
+            host_state_message = build_host_state_message(payload)
+            state_index = body["messages"].index(recorded_state_message)
+            body["messages"][state_index] = host_state_message
             previous_context = getattr(runtime, "_framefit_action_context", None)
             runtime._framefit_action_context = action_context
             try:

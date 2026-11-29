@@ -67,12 +67,15 @@ def _fit_measurement(snapshot, candidate, measure, *, strict_prompt_limit):
     return measured
 
 
-def with_notice(prepared, measure, *, strict_prompt_limit=False):
+def with_notice(prepared, measure, *, strict_prompt_limit=False, enabled=True):
     certificate = prepared.rendered.certificate
-    snapshot = replace(certificate.snapshot, omission_notice=True)
+    snapshot = replace(certificate.snapshot, omission_notice=enabled)
     modes = {mode.name: mode for mode in (FULL, DEGRADED, DEFERRED)}
-    candidate = render_assignment(snapshot, {key: modes[name]
-                                  for key, name in certificate.assignment}, certificate.layout)
+    assignment = {key: modes[name] for key, name in certificate.assignment}
+    if not enabled and any(assignment[slot.key] not in domain(snapshot, slot)
+                           for slot in snapshot.sources):
+        return None
+    candidate = render_assignment(snapshot, assignment, certificate.layout)
     measured = _fit_measurement(snapshot, candidate, measure, strict_prompt_limit=strict_prompt_limit)
     if measured is None:
         return None
@@ -120,6 +123,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                      reduced_prompt_limit=None):
     """Price the required envelope, then recent source, then older context."""
     fixed = json.loads(snapshot.fixed_body)
+    original_tools = fixed.get("tools")
     messages = fixed["messages"]
     surface_indexes = {i for i, row in enumerate(messages)
                        if row.get("role") in {"system", "developer"}}
@@ -375,10 +379,13 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if prepared is None:
             for index in suffix_indexes:
                 rows.pop(index, None)
-            # A captured obligation absent from the assignment receives no
-            # exposure. Its omission must remain visible at the transport seal.
-            omitted_capture = any(slot.capture_ids and slot.key not in modes for slot in snapshot.sources)
-            base = replace(base, omission_notice=omitted_capture)
+            # Keep an omission visible when no selected carrier represents the
+            # captured obligation, including when one slot shares another's bytes.
+            active_reads = {oid for slot in snapshot.sources if slot.capture_ids
+                            for oid in slot.obligation_ids}
+            represented_reads = {oid for slot in selected if slot.capture_ids
+                                 for oid in slot.obligation_ids}
+            base = replace(base, omission_notice=bool(active_reads - represented_reads))
             prepared = render()
     if prepared is None and required:
         value, candidate = render_candidate()
@@ -572,5 +579,17 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if rows.get(index) != row:
             omissions.append(slot_bytes(f"message:{index}", "message", len(json.dumps(row).encode()),
                 len(json.dumps(rows[index]).encode()) if index in rows else 0, role=row.get("role")))
+    # Reducing the reply reserve can restore the entire request. Remove
+    # the fallback notice only after checking the final, certified assignment.
+    certificate = prepared.rendered.certificate
+    if (not omissions and certificate.snapshot.omission_notice
+            and not snapshot.omission_notice and not certificate.snapshot.omitted_wire_facts
+            and fixed.get("tools") == original_tools):
+        active = {oid for slot in snapshot.sources if slot.capture_ids for oid in slot.obligation_ids}
+        represented = {oid for witness in certificate.witnesses if witness.mode == "FULL"
+                       for oid in witness.obligation_ids}
+        if active <= represented:
+            prepared = with_notice(prepared, measure, strict_prompt_limit=strict_prompt_limit,
+                                   enabled=False) or prepared
     suffix = tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
     return prepared, omissions, suffix

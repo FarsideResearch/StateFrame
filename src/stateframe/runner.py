@@ -1679,7 +1679,12 @@ def resolve_context(profile_env: dict[str, str] | None = None,
         raise RunError(f"{', '.join(handed)} is set, but this engine has a fixed context size "
                        f"({DEFAULT_CONTEXT_TOKENS:,}-token slot, {DEFAULT_PROMPT_BUDGET:,}-token prompt budget); "
                        "unset it to run with those sizes")
-    engine_size = _engine_endpoint_size(handed, engine_dir)
+    endpoint_values = dict(handed)
+    configured_frame_ceiling = (os.environ.get("STATEFRAME_CEILING", "").strip()
+                                or str(profile_env.get("STATEFRAME_CEILING", "")).strip())
+    if configured_frame_ceiling and configured_frame_ceiling.lower() != "env":
+        endpoint_values["STATEFRAME_CEILING"] = configured_frame_ceiling
+    engine_size = _engine_endpoint_size(endpoint_values, engine_dir)
     if engine_size is not None:
         # The engine's own resolver is the one rule (and its refusal text is what the user sees either way).
         slot, budget = engine_size.context_tokens, engine_size.prompt_budget

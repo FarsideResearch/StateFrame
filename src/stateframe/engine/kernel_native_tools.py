@@ -249,6 +249,10 @@ class NativeToolBatch:
             if before_commit is not None and callable(before_commit):
                 try:
                     committed = before_commit(calls)
+                except _frame_routes.RouteEscalation:
+                    # The route owner handles this uncommitted proposal. Its reads
+                    # were never admitted to this batch's execution ledger.
+                    raise
                 except BaseException:
                     self._audit_unexecuted_reads(calls)
                     raise

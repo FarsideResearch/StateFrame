@@ -145,3 +145,34 @@ def test_second_consecutive_boundary_failure_keeps_typed_terminal_reason(
     assert result["failure_origin"] == "harness"
     assert result["error_message"] == (
         "live request boundary recovery failed after one fresh-frame attempt")
+
+
+@pytest.mark.parametrize("prefix", ["", "stateframe.engine."], ids=["flat", "package"])
+def test_rebuilt_turn_preserves_its_journal_and_original_error(prefix, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+
+    measurement = import_module(prefix + "kernel_measurement")
+    recovery = import_module(prefix + "kernel_boundary_recovery")
+    events = []
+    opposite = import_module(("" if prefix else "stateframe.engine.") + "kernel_boundary_recovery")
+    monkeypatch.setattr(opposite, "journal_boundary_failure",
+                        lambda *args, **kwargs: pytest.fail("used the other import mode's journal"))
+    journal = SimpleNamespace(emit=lambda kind, **fields: events.append((kind, fields)))
+    capture = SimpleNamespace(_turn_contract_rebuilt=True, journal=journal, request_id="rebuilt",
+                              step=2, _durable_response_received=lambda: False)
+    state = SimpleNamespace(phase="post_submission_guard", submitted=True)
+    failure = FrameAllocationReplanNeeded("source revision changed")
+    with pytest.raises(FrameAllocationReplanNeeded) as stopped:
+        measurement.RequestCapture._handle_boundary_contract_error(capture, failure, state, True)
+    assert stopped.value is failure
+    assert failure.boundary_failure_journaled
+    assert len(events) == 1
+    kind, fields = events[0]
+    assert (kind, fields["producer"], fields["request_id"], fields["dispatch"]) == (
+        "boundary_failure", "kernel_boundary_recovery", "rebuilt", False)
+    assert recovery.journal_boundary_failure(journal, failure, request_id="rebuilt", step=2,
+                                             phase=state.phase, submitted=True) is None
+    assert len(events) == 1

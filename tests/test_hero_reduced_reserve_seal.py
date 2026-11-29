@@ -49,7 +49,8 @@ def _required_permissions_files(runtime):
     runtime.owner.f2p_ids = ["tests/visible/test_permissions_shape.py"]
 
 
-def _qualify_recorded_request(monkeypatch, runtime, capture, body, *, prompt_tokens):
+def _qualify_recorded_request(monkeypatch, runtime, capture, body, *, prompt_tokens,
+                             frame_ceiling=65_536):
     """Run the production candidate builder through allocation, final proof, and seal."""
     import kernel_request_candidate as candidates
     import kernel_request_budget as budget
@@ -72,7 +73,7 @@ def _qualify_recorded_request(monkeypatch, runtime, capture, body, *, prompt_tok
     runtime.binding = lambda: {}
     runtime.prepared_binding = runtime.binding()
     runtime._active_capture = capture
-    runtime.frame_ceiling = 65_536
+    runtime.frame_ceiling = frame_ceiling
     runtime.current_request_id = capture.request_id
     runtime.owner.current_request_id = capture.request_id
     monkeypatch.setenv("STATEFRAME_WORKING_SET_STABLE_FIRST", "off")

@@ -207,7 +207,6 @@ def test_capture_tokenizer_identity_ignores_ambient_override(monkeypatch):
     assert '"model":"reader"' in kernel_request_diet.tokenizer_contract(None, capture)
 
 
-@pytest.mark.xfail(strict=True, reason="KNOWN_LIMITATIONS row 8: HERO emits a selection before route-escalation rejection; fix 0.10.11")
 def test_native_batch_is_uncommitted_when_route_rejects_full_batch():
     from kernel_measurement import ACTIVE_REQUEST
     from kernel_native_tools import NativeToolBatch
@@ -480,6 +479,25 @@ def test_notice_dedup_reentry_keeps_forced_role():
     assert seen == [("edit", first, None), ("finish", first, preparer), (None, None, None)]
 
 
+def test_escalated_frame_can_be_detached_without_the_completed_request_journal():
+    from kernel_request_candidate import detached_context
+
+    previous = SimpleNamespace(request_id="r1", journal=SimpleNamespace(lock=threading.RLock()),
+                               _frame_route_typed_state={"task": ["fix"]},
+                               _frame_route_action_context={"receipts": ["checked"]})
+    frozen = frame_routes.FrozenRouteFrame.from_capture(previous)
+    options = {"forced_route": "edit", "frozen_route_capture": frozen}
+    second = SimpleNamespace(_source_replan_inputs={"route_options": options})
+    detached, _ = detached_context(second, SimpleNamespace(owner=SimpleNamespace()))
+    rebuilt = detached._source_replan_inputs["route_options"]["frozen_route_capture"]
+    previous._frame_route_typed_state["task"].clear()
+    previous._frame_route_action_context["receipts"].clear()
+    assert rebuilt == frozen
+    assert (rebuilt.request_id, rebuilt.typed_state, rebuilt.action_context) == (
+        "r1", {"task": ["fix"]}, {"receipts": ["checked"]})
+    assert frame_routes.FrozenRouteFrame.from_capture(frozen) is frozen
+
+
 def test_forced_leg_options_rebuild_only_escalated_legs():
     frame_routes.install(table("read.model=reader"))
     first = object()
@@ -513,7 +531,6 @@ def _bound_names(nodes, *, skip=()):
     return bound
 
 
-@pytest.mark.xfail(strict=True, reason="KNOWN_LIMITATIONS row 8: HERO routed step rebinds _leg_suffix; fix 0.10.11")
 def test_routed_step_branch_never_rebinds_work_locals():
     # Regression: the escalation loop reused `target`, overwriting work()'s target file path, so
     # every routed run that escalated crashed at the end ('str' object has no attribute 'relative_to').
