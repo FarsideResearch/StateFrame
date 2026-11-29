@@ -109,7 +109,7 @@ def _structural_check_execution_ids(run_dir: Path) -> tuple[str, ...]:
     return tuple(sorted(ids))
 
 
-def _structural_wire_ids(bodies: tuple[bytes, ...]) -> tuple[tuple[str, ...], ...]:
+def _structural_wire_ids(bodies: tuple[bytes, ...], check_ids: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     # The full-body comparison below is the authority. This projection makes
     # model-facing identity drift explicit in a failure, including embedded facts.
     pattern = re.compile(
@@ -129,7 +129,9 @@ def _structural_wire_ids(bodies: tuple[bytes, ...]) -> tuple[tuple[str, ...], ..
         r"[0-9a-f]{20}(?::[0-9]+)?(?:,[0-9a-f]{20}(?::[0-9]+)?)*",
         joined,
     ), "replay did not produce a model-facing check execution ref"
-    assert "RECEIPTS" in joined
+    visible_receipts = set(re.findall(
+        r"CHECK_FAILURE_SUMMARY execution_id=(check-execution:[0-9a-f]{20}) status=FAIL\b", joined))
+    assert visible_receipts and visible_receipts <= set(check_ids), "unbound model-facing check receipt"
     assert re.search(r"\[Unified stop authority\]\nsnapshot=unified:[0-9a-f]{20,64}", joined)
     assert any(value.startswith("unified:") for row in ids for value in row)
     assert any(value.startswith("wire-truth:") for row in ids for value in row)
@@ -163,12 +165,14 @@ def test_structural_host_environment_identity_never_reaches_model(
             run, "environment-planted", "host-environment-b", planted=True)
         first, first_revision, first_intentions, first_checks = first_future.result()
         second, second_revision, second_intentions, second_checks = second_future.result()
-        planted, planted_revision, _, _ = planted_future.result()
+        planted, planted_revision, _, planted_checks = planted_future.result()
     assert first_revision != second_revision
     assert first_intentions == second_intentions
     assert first_checks == second_checks
     assert len(first) == len(second)
-    assert _structural_wire_ids(first) == _structural_wire_ids(second)
+    assert _structural_wire_ids(first, first_checks) == _structural_wire_ids(second, second_checks)
+    with pytest.raises(AssertionError, match="unbound model-facing check receipt"):
+        _structural_wire_ids(first, ())
     def canonical(body: bytes) -> object:
         return kernel_countdown_slot.canonical_countdown(json.loads(body))
     canonical_first = tuple(map(canonical, first))
@@ -195,7 +199,7 @@ def test_structural_host_environment_identity_never_reaches_model(
 
     assert planted_revision == second_revision
     assert len(planted) == len(first)
-    _structural_wire_ids(planted)
+    _structural_wire_ids(planted, planted_checks)
     canonical_planted = tuple(map(canonical, planted))
     assert canonical_planted != canonical_first, (
         "planted environment leak did not change provider requests")

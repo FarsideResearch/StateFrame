@@ -15,6 +15,7 @@ from threading import Thread
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from engine_run import run_monitored
 from fixtures.final_wire_reads import _Journal
@@ -106,7 +107,7 @@ def _steps(modes):
     yield {"tool": "done", "arguments": {"summary": "Verified the configuration check."}}
 
 
-def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",)):
+def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",), reference=None):
     root.mkdir()
     steps = list(_steps(modes))
     script = Script({"steps": steps, "tokenize": {"mode": "ok"}})
@@ -137,6 +138,7 @@ def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",)):
                PYTHONPATH=os.pathsep.join(str(tree / path) for path in ("src", "src/stateframe/engine")))
     if switch is not None:
         env[SWITCH] = switch
+    parity_profile = historical_profile_args(tree, reference, env) if reference is not None else []
     try:
         process = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
@@ -144,7 +146,7 @@ def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",)):
              "--target", "config.py", "--test-cmd", "python3 -B verify.py",
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--no-run-env",
-             "--max-turns", str(len(steps)), "--quiet"],
+             "--max-turns", str(len(steps)), "--quiet", *parity_profile],
             env=env, capture_output=True, text=True, expected_seconds=240,
         )
         assert process.returncode == (0 if modes[-1] == "pass" else 1), process.stdout + process.stderr
@@ -179,10 +181,10 @@ def test_r022_failed_whole_command_off_request_bytes_match_pinned_099(tmp_path, 
     # The required test name is historical. The wire contract is pinned to 0.10.0.
     baseline = pinned_tree("fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe", tmp_path_factory)
     repo = _repository(tmp_path)
-    base_run, expected = _run(tmp_path / "pinned", repo, tree=baseline)
-    unset_run, unset = _run(tmp_path / "unset", repo)
-    off_run, off = _run(tmp_path / "off", repo, switch="off")
-    false_run, false = _run(tmp_path / "false", repo, switch="false")
+    base_run, expected = _run(tmp_path / "pinned", repo, tree=baseline, reference=baseline)
+    unset_run, unset = _run(tmp_path / "unset", repo, reference=baseline)
+    off_run, off = _run(tmp_path / "off", repo, switch="off", reference=baseline)
+    false_run, false = _run(tmp_path / "false", repo, switch="false", reference=baseline)
 
     assert len(expected) == 2
     assert len(_deliveries(base_run, expected)) == 1
@@ -432,7 +434,10 @@ def _check_executions(journal, requests, deliveries):
         # The previous send invoked the check, and this send carried its result.
         digest = "sha256:" + hashlib.sha256(requests[send - 2]).hexdigest()
         request = sent[digest]
-        check, = (event for event in checks if event.get("request_id") == request["request_id"])
+        # Automatic intake checks can share this request ID before submission.
+        # The reply describes the check executed after the model selected its tool.
+        check, = (event for event in checks if event.get("request_id") == request["request_id"]
+                  and event["sequence"] > request["sequence"])
         matched.append((check, observations[request["step"]]))
     return matched
 

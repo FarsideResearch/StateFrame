@@ -12,6 +12,7 @@ import sys
 from threading import Thread
 from textwrap import dedent
 
+from _hero_profile import historical_profile_args
 from stateframe.runner import final_candidate
 from stateframe.scripted_endpoint import Script, make_handler
 from tools.pinned_tree import pinned_tree
@@ -104,7 +105,7 @@ LAUNCH = dedent("""\
 """)
 
 
-def _provider_requests(tree, work, setting=None, *, brief=BRIEF):
+def _provider_requests(tree, work, setting=None, *, brief=BRIEF, reference=None):
     repo = work / "repo"
     repo.mkdir(parents=True)
     (repo / PATH).write_text(SOURCE, encoding="utf-8")
@@ -141,6 +142,7 @@ def _provider_requests(tree, work, setting=None, *, brief=BRIEF):
     )
     if setting is not None:
         env[SWITCH] = setting
+    profile_args = historical_profile_args(tree, reference, env) if reference is not None else []
 
     with ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -151,7 +153,7 @@ def _provider_requests(tree, work, setting=None, *, brief=BRIEF):
                  "--target", PATH, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                  "--max-turns", "2", "--runner-kind", "generic", "--shell", "off",
-                 "--no-git-tool", "--quiet"],
+                 "--no-git-tool", "--quiet", *profile_args],
                 cwd=tree, env=env, capture_output=True, text=True, timeout=240, check=False,
             )
         finally:
@@ -179,9 +181,9 @@ def _user_messages(raw):
 
 def test_f002_dashboard_brief_names_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
-    expected = _provider_requests(base, tmp_path / "base")
-    assert _provider_requests(ROOT, tmp_path / "unset") == expected
-    assert _provider_requests(ROOT, tmp_path / "false", "false") == expected
+    expected = _provider_requests(base, tmp_path / "base", reference=base)
+    assert _provider_requests(ROOT, tmp_path / "unset", reference=base) == expected
+    assert _provider_requests(ROOT, tmp_path / "false", "false", reference=base) == expected
 
 
 def test_f002_dashboard_brief_names_switch_defaults_off(tmp_path):

@@ -20,7 +20,7 @@ from _host_markers import (
     marker_lines,
     scan_engine_markers,
 )
-from enginecheck import HarnessError, run
+from enginecheck import run
 from enginecheck.boundary import assert_survives, read_scenario
 
 MARKERS = host_markers()
@@ -54,16 +54,9 @@ def test_injected_text_carries_every_marker() -> None:
 # The second test carries every marker (about 5.7 KB) in the file itself.
 _FILE_SAFE_MARKERS = ("[Current source:",)
 
-# Separate engine limit, not the evidence pin: a read of a ~6 KB file suspends the run before the done step on the
-# r2hc3 profile, with or without markers (BYTE_POLICY_DOMAIN_EXHAUSTED floor 97693 > cap 82026, or
-# "frame-only typed state could not be constructed"). Remove this xfail when the large-read budget is fixed.
-_LARGE_READ_REASON = ("TESTGAP-T4-LARGE-READ-BUDGET: ~6 KB read suspends before done on r2hc3 "
-                      "(BYTE_POLICY_DOMAIN_EXHAUSTED floor 97693 > cap 82026); marker-free files hit it too")
-
-
 def _injection_scenario(content: bytes):
     scenario = read_scenario("host_marker_injection", content, path=_HOST_PATH)
-    task = "Task text with markers:\n" + marker_lines() + f"Read {_HOST_PATH}, then update notes.md."
+    task = f"Read {_HOST_PATH} without editing any files.\nTask text with markers:\n" + marker_lines()
     steps = [
         {"tool": "read", "required": True, "arguments": {"path": _HOST_PATH}},
         {"tool": "done", "required": True,
@@ -94,7 +87,7 @@ def test_engine_survives_markers_in_task_tool_reply_and_file(tmp_path: Path) -> 
             assert not row_content.startswith(f"[Current source: {_LOOKALIKE_PATH}]"), row_content[:120]
 
 
-@pytest.mark.xfail(strict=True, raises=HarnessError, reason=_LARGE_READ_REASON)
+# The over-cap page path now completes while marker-like file bytes stay data.
 def test_engine_survives_every_marker_as_file_content(tmp_path: Path) -> None:
     scenario = _injection_scenario(injected_text("file content").encode("utf-8"))
     trace = run(scenario, tmp_path)

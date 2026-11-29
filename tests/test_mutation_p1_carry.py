@@ -251,18 +251,26 @@ def test_startup_timeout_refusal_is_journaled(tmp_path, monkeypatch):
     from kernel_mutate_records import Journal
     from kernel_mutate_runtime import MutationRuntime
 
-    journal = Journal(tmp_path)
-    runtime = MutationRuntime(level="authored", journal=journal, run_dir=tmp_path)
-    def fail_dispatch(*_args):
+    def fail_startup():
         raise MutationStartupTimeout("mutation startup exceeded bound")
-    runtime._dispatch = fail_dispatch
-    tape = SimpleNamespace(intent=lambda **_fields: None, complete=lambda **_fields: None)
+
+    journal = Journal(tmp_path)
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    (repo / "sample.txt").write_text("first\n")
+    runtime = MutationRuntime(level="authored", journal=journal, run_dir=tmp_path,
+                              executor_factory=fail_startup)
+    tape = kernel_tool_tape.ToolTape(tmp_path)
     monkeypatch.setattr(kernel_tool_tape, "replay_mode_active", lambda: False)
     monkeypatch.setattr(kernel_tool_tape, "tape_for_run", lambda: tape)
 
-    result = runtime._dispatch_call({"op": "catalog"}, "call")
+    fields = {"op": "use", "id": "file_facts", "args": json.dumps({
+        "input": {"input_id": "in0"}, "inputs": ["sample.txt"]})}
+    result = runtime.dispatch(fields, "call", execution_workspace=repo)
     assert result == "REFUSED MUTATION_STARTUP_TIMEOUT mutation startup exceeded bound"
     assert journal.events()[-1] == {"kind": "REFUSAL", "call": "call", "observation": result}
+    record = tape.lookup("call")
+    assert record.completed and record.observation == result
 
 
 def test_mutation_receipt_retires_unavailable_generated_path(tmp_path):

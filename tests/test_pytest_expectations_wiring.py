@@ -220,6 +220,8 @@ def test_off_native_requests_and_journal_match_0102(tmp_path, monkeypatch, isola
 
     def capture(module, label, child_spec_environment):
         with monkeypatch.context() as env:
+            # The public 0.10.2 probe uses the pageable read schema.
+            env.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
             # Use the generated spec's switch value without re-normalizing it here.
             env.delenv(SWITCH, raising=False)
             if SWITCH in child_spec_environment:
@@ -253,6 +255,26 @@ def test_off_native_requests_and_journal_match_0102(tmp_path, monkeypatch, isola
     assert capture(baseline, "released", baseline_environment) == capture(
         react_repair, "explicit", current_environment)
     assert SWITCH not in child_environment
+
+
+def test_pytest_predictions_preserve_the_shipped_read_schema(monkeypatch):
+    from probes import react_repair
+    from stateframe.profiles import load
+
+    for key, value in load("r2hc3").items():
+        monkeypatch.setenv(key, value)
+
+    def properties(setting):
+        monkeypatch.setenv(SWITCH, setting)
+        tools = react_repair._tools_for_probe_modes(probe_gate_on=False, observation_probe_on=False)
+        return {t["function"]["name"]: t["function"]["parameters"]["properties"]
+                for t in tools if t["function"]["name"] in {"read", "run_tests"}}
+
+    off, on = properties("off"), properties("on")
+    assert off["read"]["max_lines"]["default"] == 1000
+    assert off["read"]["max_chars"]["default"] == 64000
+    assert off["read"] == on["read"]
+    assert "prediction" not in off["run_tests"] and "prediction" in on["run_tests"]
 
 
 @pytest.mark.parametrize("profiled", [False, True])

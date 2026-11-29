@@ -12,9 +12,9 @@ _TEST_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures"))
 sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures" / "parallel"))
 
-from _journal import measurement_events
-from barrier_endpoint import BarrierEndpoint
-from e2e_support import (
+from _journal import measurement_events  # noqa: E402
+from barrier_endpoint import BarrierEndpoint  # noqa: E402
+from e2e_support import (  # noqa: E402
     create_engine_venv, run_cli, subframe_directories, tool_step,
 )
 
@@ -246,23 +246,33 @@ def test_unadmitted_write_expires_handle() -> None:
     admit_edit(remaining[0], current_source=b_source, touched_lines=(1, 1))
 
 
+@pytest.mark.parametrize("whole_source", [False, True], ids=["child-file-floor", "parent-whole-source"])
 def test_oversized_owned_file_refused_with_typed_capacity_and_zero_calls(
-        tmp_path: Path, isolated_engine_python: Path) -> None:
+        tmp_path: Path, isolated_engine_python: Path, whole_source: bool) -> None:
     # 50,000 lines (just under the 1 MiB work-copy file cap) cannot fit a 32k child context;
     # the owned-bytes ceiling is raised so the refusal under test is the child capacity
     # floor, not the admission byte cap. 16k is below what the parent run itself needs.
     repo, endpoint, run_dir = _prepare(tmp_path, isolated_engine_python, line_count=50_000)
     with endpoint:
-        run_cli(
+        completed = run_cli(
             isolated_engine_python, endpoint.url, repo, run_dir,
             "Inspect the owned source with one subframe.", parallel="2",
             arguments=("--parallel-min-subframes", "1",
                        "--parallel-max-owned-bytes", "10000000"),
             extra_environment={"STATEFRAME_WORKING_SET_ALLOCATOR": "on",
+                               "STATEFRAME_HERO_SOURCE_EVIDENCE": "on" if whole_source else "off",
                                "STATEFRAME_CONTEXT_TOKENS": "32768"},
             timeout=600,
         )
     assert not any(item["marker"] == "large_source" for item in endpoint.requests)
+    if whole_source:
+        terminal = json.loads(completed.stdout)["engine_terminal"]
+        assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+        proof = terminal["suspension"]["proof"]
+        assert proof["mandatory_bytes"] >= (repo / "owned_source.py").stat().st_size
+        assert not endpoint.requests
+        return
+    assert endpoint.requests, "the parent must reach the child admission check"
     unit_files = list((run_dir / "parallel").glob("*/units/large_source/*.json"))
     assert unit_files, "expected typed evidence for the refused subframe"
     evidence = "\n".join(path.read_text(encoding="utf-8") for path in unit_files)

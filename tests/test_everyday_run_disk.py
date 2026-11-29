@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 import _stateframe_home
+from _journal import measurement_blob
 import test_checkpoint_b_resume_fidelity as resume_proof
 from _timeouts import scaled
 from fixtures.process_signals import wait_for_checkpoint_saved
@@ -72,6 +73,16 @@ def _document():
     doc["steps"].insert(0, {"tool": "read", "required": True,
                             "arguments": {"path": "tests/test_pricing.py"}})
     return doc
+
+
+def _pageable_profile(directory):
+    # Exercise storage and replay through five real sends even when unrelated
+    # library sources exceed the default whole-product evidence budget.
+    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+    path = directory / "pageable.json"
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    return path
 
 
 def _run_args(repo, run, url):
@@ -148,7 +159,8 @@ def test_five_send_allocation(tmp_path, monkeypatch, private_copy, tables):
     monkeypatch.setattr(script, "next_call", after_checkpoint)
     server = serve(script)
     try:
-        status = cli.main(_run_args(repo, run, f"http://127.0.0.1:{server.server_port}/v1"))
+        status = cli.main([*_run_args(repo, run, f"http://127.0.0.1:{server.server_port}/v1"),
+                           "--profile", str(_pageable_profile(tmp_path))])
     finally:
         server.shutdown()
         server.server_close()
@@ -175,21 +187,64 @@ def test_five_send_allocation(tmp_path, monkeypatch, private_copy, tables):
 
 
 @pytest.mark.host_sandbox
+def test_unscoped_library_default_proves_whole_source_overflow(tmp_path, monkeypatch):
+    repo, run = tmp_path / "repo", tmp_path / "run"
+    _fixture(repo)
+    for key in tuple(os.environ):
+        if key.startswith("STATEFRAME_"):
+            monkeypatch.delenv(key)
+    home = tmp_path / "home"
+    monkeypatch.setenv("STATEFRAME_HOME", str(home))
+    script = Script(_document())
+    server = serve(script)
+    try:
+        status = cli.main(_run_args(repo, run, f"http://127.0.0.1:{server.server_port}/v1"))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status != 0 and not script.requests
+    assert not list((run / "wire").glob("*.request.json"))
+    terminal = json.loads((run / "summary.json").read_bytes())["engine_terminal"]
+    assert terminal["result"] == "BLOCKED" and terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    suspension = terminal["suspension"]
+    proof = suspension["proof"]
+    wire = json.loads(measurement_blob(run, suspension["minimum_policy_candidate_ref"])).encode()
+    assert hashlib.sha256(wire).hexdigest() == proof["body_sha256"]
+    assert len(wire) == proof["mandatory_bytes"] == suspension["floor_bytes"]
+    assert proof["mandatory_only"] and proof["verified"]
+    assert (len(wire) > proof["byte_cap"]
+            or proof.get("measured_tokens", 0) > proof.get("token_cap", 0))
+    contents = [message.get("content") or "" for message in json.loads(wire)["messages"]]
+    # All 17 library modules are actual workspace sources, alongside the
+    # product and public check. Verify the claimed floor carries their bytes.
+    expected = [*repo.joinpath("packaging").rglob("*.py"), *repo.joinpath("shop").rglob("*.py"),
+                repo / "tests/test_pricing.py"]
+    for path in expected:
+        label = f"[Current source: {path.relative_to(repo).as_posix()}]"
+        source = path.read_text(encoding="utf-8")
+        if source:
+            assert any(text.startswith(label + "\n") and source in text for text in contents)
+        else:
+            assert label + " (empty file)\n" in contents
+    _gate({"blocked": storage_gc.run_allocation(run, seed_root=home / "env-seeds")})
+
+
+@pytest.mark.host_sandbox
 @pytest.mark.skipif(sys.platform != "linux", reason="interruption harness identifies the child with ps --ppid")
 def test_interrupted_checkpoint_reissues_exact_request(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     run = tmp_path / "run"
     _fixture(repo)
     # Reuse the identity-checked interruption harness. Launch with the same project
-    # environment, shipped profile and default retention as the uninterrupted edit.
+    # environment, source policy and default retention as the uninterrupted edit.
     def command(example, repo, run_dir, url, launcher, profile, **kwargs):
-        return [sys.executable, str(launcher), *_run_args(repo, run_dir, url)]
+        return [sys.executable, str(launcher), *_run_args(repo, run_dir, url),
+                "--profile", str(profile)]
 
     monkeypatch.setattr(resume_proof, "_command", command)
     outcome = resume_proof._run_interrupted(
         "discount_bug", repo, run, resume_proof._write_launcher(tmp_path / "launcher.py"),
-        ROOT / "src/stateframe/profiles/r2hc3.json", tmp_path / "home",
-        script_document=_document(), completed_actions=1)
+        _pageable_profile(tmp_path), tmp_path / "home", script_document=_document(), completed_actions=1)
     assert outcome.pending_request == outcome.resumed_request
     assert (outcome.checkpoint_dir / "state.pkl").is_file()
     assert (run / "env").is_dir()

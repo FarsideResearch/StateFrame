@@ -209,22 +209,42 @@ def test_schema_1_never_reads_the_journal(monkeypatch):
     assert journal.reads == 0
 
 
+def _assert_fresh_meter_replay(tmp_path):
+    with ContinuationJournal(tmp_path, "frp-replay", {"origin": "routing-v2-replay"}) as journal:
+        first = Meter(journal, router=Router())
+        original, _, _, _ = resolve_route_decision(
+            first, _body(), CALLER_URL, "caller-key", recovery_prepared=False)
+        assert original.source == "model_router"
+
+        fresh = Meter(journal)  # a new meter with no cached decision, as after a process restart
+        decision, body, endpoint, key = resolve_route_decision(
+            fresh, dict(_body("router-model")), CALLER_URL, "caller-key", recovery_prepared=True)
+
+        assert decision.source == "replayed"
+        assert (decision.model, endpoint, key) == ("router-model", ENDPOINT, ROUTER_KEY_VALUE)
+        assert body["model"] == "router-model"
+        sources = [r["source"] for r in journal.records(rebuild=False) if r["kind"] == "route_decision"]
+        assert sources == ["model_router", "replayed"]
+
+
 def test_real_journal_round_trip_across_fresh_meter(v2, tmp_path):
-    journal = ContinuationJournal(tmp_path, "frp-replay", {"origin": "routing-v2-replay"})
-    first = Meter(journal, router=Router())
-    original, _, _, _ = resolve_route_decision(
-        first, _body(), CALLER_URL, "caller-key", recovery_prepared=False)
-    assert original.source == "model_router"
+    _assert_fresh_meter_replay(tmp_path)
 
-    fresh = Meter(journal)  # a new meter with no cached decision, as after a process restart
-    decision, body, endpoint, key = resolve_route_decision(
-        fresh, dict(_body("router-model")), CALLER_URL, "caller-key", recovery_prepared=True)
 
-    assert decision.source == "replayed"
-    assert (decision.model, endpoint, key) == ("router-model", ENDPOINT, ROUTER_KEY_VALUE)
-    assert body["model"] == "router-model"
-    sources = [r["source"] for r in journal.records(rebuild=False) if r["kind"] == "route_decision"]
-    assert sources == ["model_router", "replayed"]
+def test_fresh_meter_replay_restores_the_enclosing_parser_listener(v2, tmp_path):
+    from repo_intel_core.ts_dispatch import (
+        bind_outline_capability_listener, report_outline_parser_capability, reset_outline_capability_listener,
+    )
+
+    reports = []
+    listener = bind_outline_capability_listener(lambda *report: reports.append(report))
+    try:
+        _assert_fresh_meter_replay(tmp_path)
+        report_outline_parser_capability({"language": "python", "parser": "ast",
+                                          "capability": "full", "completeness": "complete"})
+        assert reports == [("python", "ast", "full", "complete")]
+    finally:
+        reset_outline_capability_listener(listener)
 
 
 WANTED_ENDPOINT = "http://127.0.0.1:9200/v1"

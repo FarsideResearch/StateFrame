@@ -125,6 +125,15 @@ def test_retry_compacts_prose_without_changing_callable_schema() -> None:
     assert 0 < len(function["description"]) <= 80
 
 
+def test_retry_compaction_preserves_an_empty_tool_description() -> None:
+    tool = {"type": "function", "function": {"name": "read", "description": "",
+            "parameters": {"type": "object", "properties": {}}}}
+    body = {"tools": [tool]}
+    wire = json.dumps(body).encode()
+    compact_tool_prose(body)
+    assert json.dumps(body).encode() == wire
+
+
 def test_retry_compaction_preserves_required_description_property() -> None:
     parameters = {"type": "object", "description": "Root prose", "properties": {
         "description": {"type": "string", "description": "Argument prose"},
@@ -168,6 +177,22 @@ def test_endpoint_limit_is_durable_and_scoped(tmp_path: Path) -> None:
     assert len(events) == 1
     assert "key-a" not in events[0]
     assert "model-a" not in events[0]
+
+
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize(("requested", "expected"), [(48_000, 12_000), (4_000, 4_000)])
+def test_reported_window_bounds_the_next_wire_reservation(tmp_path, monkeypatch, field, requested, expected):
+    from kernel_measurement import AuditJournal, RequestCapture
+
+    monkeypatch.setattr("kernel_capacity_retry._hero_retry_reservation", lambda total: 12_000)
+    endpoint = "http://127.0.0.1:8020/v1/chat/completions"
+    journal = AuditJournal(tmp_path, "learned-window", {})
+    learn_context_limit(journal, endpoint, "model", "", 32_768)
+    capture = RequestCapture(journal, 2, "snapshot")
+    body = {"model": "model", field: requested}
+    apply_learned_limit(capture, body, endpoint, "")
+    assert body == {"model": "model", field: expected}
+    assert capture._capacity_retry_limits.max_prompt_tokens + expected <= 32_768 * 7 // 8
 
 
 def test_later_request_uses_learned_endpoint_ceiling(tmp_path: Path) -> None:
@@ -320,11 +345,54 @@ def test_explicit_one_attempt_limit_blocks_capacity_retry(monkeypatch, tmp_path:
     assert capture._capacity_retry_count == 0
 
 
+@pytest.mark.parametrize("transport", [True, False], ids=["terminal-capacity", "host-contract"])
+def test_response_processing_keeps_transport_and_host_failures_distinct(tmp_path, monkeypatch, transport):
+    from kernel_measurement import AuditJournal, HarnessTransportError, RequestCapture
+
+    capture = RequestCapture(AuditJournal(tmp_path, "terminal-capacity", {}), 1, "snapshot")
+    if transport:
+        error = HarnessTransportError(attempts=2, error_type="HTTPError", http_status=400,
+                                      relay_error=None, transport_class="capacity")
+    else:
+        error = ValueError("host failed to validate the returned response")
+
+    def refused(*args, _boundary_state, **kwargs):
+        _boundary_state.submitted = True
+        _boundary_state.phase = "provider_response_processing"
+        raise error
+
+    monkeypatch.setattr(capture, "_send_once", refused)
+    with pytest.raises(type(error)) as observed:
+        capture.send({"messages": [], "tools": []}, "http://127.0.0.1/v1", "")
+    assert observed.value is error
+    assert getattr(error, "boundary_failure_journaled", False) is (not transport)
+
+
 @pytest.fixture(scope="module")
 def capacity_retry_case(tmp_path_factory: pytest.TempPathFactory):
     error = {"error": {"code": "context_length_exceeded",
                        "message": "maximum context length is 32768 tokens"}}
     return _run_case(tmp_path_factory.mktemp("capacity-retry-regression"), (error,))
+
+
+@pytest.mark.host_sandbox
+def test_retry_fits_a_provider_that_enforces_its_reported_window(tmp_path):
+    window = 32_768
+    provider_prompt = 13_000
+
+    def reject_oversize(wire):
+        if json.loads(wire)["max_tokens"] + provider_prompt > window:
+            return {"error": {"code": "context_length_exceeded",
+                              "message": f"maximum context length is {window} tokens"}}
+        return None
+
+    case = _run_case(tmp_path, (), reject_wire=reject_oversize)
+    assert len(case.requests) == 2
+    assert reject_oversize(case.requests[0]) is not None
+    assert reject_oversize(case.requests[1]) is None
+    retry, = (event for event in case.events if event.get("kind") == "capacity_retry")
+    assert retry["after_prompt_tokens"] + retry["after_output_tokens"] <= window * 7 // 8
+    assert case.exit_code == 0, case.output
 
 
 @pytest.mark.host_sandbox

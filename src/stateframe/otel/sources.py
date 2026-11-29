@@ -17,6 +17,7 @@ from types import MappingProxyType
 
 from . import accounting
 from .identity import from_seed
+from .phases import journal_boundary
 from .schema import _load_bounded_json, add_reason
 from .types import Coverage, Cursor, Family, Namespace, PolicyView, Reason, RunRef, SourceOccurrence
 
@@ -74,11 +75,12 @@ class _File:
 class Reader:
     """Read one capped cycle of fixed StateFrame run records without importing the engine."""
 
-    def __init__(self, root: Path, key: bytes):
+    def __init__(self, root: Path, key: bytes, *, phase_spans: bool = False):
         self.root = Path(root)
         if type(key) is not bytes or len(key) != 32:
             raise ValueError("invalid_field")
         self.key = key
+        self._phase_spans = phase_spans
         self._read = False
         self._root_fd: int | None = None
         self._root_error: Reason | None = None
@@ -473,9 +475,16 @@ class Reader:
                     and "record_hash" in row and not _valid_check_record_hash(row)):
                 add_reason(reasons, Reason.SOURCE_CORRUPT, 1)
                 continue
-            row = _projection_fields(family, row)
-            if row is None:
+            boundary = journal_boundary(family, row, index) if self._phase_spans else None
+            projected = _projection_fields(family, row)
+            if boundary is not None:
+                if projected is None:
+                    projected = {key: value for key, value in row.items()
+                                 if key in _PHASE_ENVELOPE_FIELDS and _projection_scalar(key, value)}
+                projected["_phase"] = boundary
+            if projected is None:
                 continue
+            row = projected
             if not self._room_for_record(out, reasons):
                 break
             cursor = Cursor(stream, source.generation, offset, index, _head(body))
@@ -722,13 +731,16 @@ def policy_view(root: Path) -> PolicyView:
         reader.close()
 
 
-_PROJECTION_FIELDS = frozenset({
-    "kind", "run_id", "timestamp_ns", "request_id", "step", "event_id", "request_ordinal",
+_PHASE_ENVELOPE_FIELDS = frozenset({
+    "run_id", "timestamp_ns", "process_id", "process", "pid", "clock_id", "clock", "clock_source",
+})
+_PROJECTION_FIELDS = _PHASE_ENVELOPE_FIELDS | frozenset({
+    "kind", "request_id", "step", "event_id", "request_ordinal",
     "role", "dispatch", "replayed", "transport_attempt_id", "transport_event_id", "status_code",
     "http_status", "elapsed_ns", "elapsed_seconds", "seconds", "send", "prompt_tokens",
     "completion_tokens", "check_kind", "kind_name", "status", "outcome", "execution_id",
     "host_execution_id", "execution", "reexecuted", "duration_seconds", "duration_s", "selector",
-    "tool", "call_id", "exit_code", "process_id", "process", "pid", "clock_id", "clock", "clock_source",
+    "tool", "call_id", "exit_code",
     "request_sha256", "request_body_digest", "payload_hash", "body_sha256", "model", "cost",
 })
 _JOURNAL_TEXT_FIELDS = frozenset({
@@ -756,7 +768,7 @@ def _projection_fields(family: Family, row: dict[str, object]) -> dict[str, obje
     if family in {Family.JOURNAL, Family.PLAIN} and (type(kind) is not str or kind not in _JOURNAL_KINDS):
         return None
     result = {key: value for key, value in row.items() if key in _PROJECTION_FIELDS
-              and (type(value) in {bool, int, float} or type(value) is str and len(value) <= (4096 if key == "selector" else 256))}
+              and _projection_scalar(key, value)}
     for field, keys in (
         ("receipt", ("kind", "result_class", "elapsed_ns", "duration_seconds", "elapsed_seconds", "duration_s")),
         ("response", ("model", "cost")),
@@ -775,6 +787,10 @@ def _projection_fields(family: Family, row: dict[str, object]) -> dict[str, obje
             result["model"] = model
         result["send_failed"] = type(row.get("error")) is str
     return result
+
+
+def _projection_scalar(key: str, value: object) -> bool:
+    return type(value) in {bool, int, float} or type(value) is str and len(value) <= (4096 if key == "selector" else 256)
 
 
 def _reconcile_sends(occurrences, reasons) -> None:

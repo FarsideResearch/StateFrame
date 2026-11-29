@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _timeouts import scaled
 from engine_run import start_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
@@ -66,7 +67,7 @@ def _wait_for_checkpoint_sends(run, process, *, minimum, deadline):
         time.sleep(min(0.05, remaining))
 
 
-def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, requalify=False):
+def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, requalify=False, reference=None):
     repo = folder / "repo"
     repo.mkdir(parents=True)
     (repo / "consumer.py").write_text(CONSUMER)
@@ -122,10 +123,11 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         env["STATEFRAME_CHECKPOINT_EVERY"] = "1"
     cli = [sys.executable, "-m", "stateframe"]
     options = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
     command = [*cli, "run", "--repo", str(repo), "--run-dir", str(run),
                "--target", "producer.py", "--task", "Inspect the callback delivery wiring.",
                "--max-turns", "3", "--runner-kind", "generic", "--test-cmd", "true",
-               "--keep-checkpoints", "--no-run-env", *options]
+               "--keep-checkpoints", "--no-run-env", *profile_args, *options]
     subprocess_args = {"env": env, "cwd": folder, "text": True}
     process = None
     try:
@@ -192,10 +194,10 @@ def test_f046_remember_product_consumer_off_request_bytes_match_pinned_099(
     baseline = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
     requalify = allocator == "on" and resume is None
     expected = _scenario(baseline, tmp_path / "baseline", allocator=allocator, resume=resume,
-                         requalify=requalify)
+                         requalify=requalify, reference=baseline)
     for explicit in (None, "false"):
         current = _scenario(ROOT, tmp_path / str(explicit), switch=explicit,
-                            allocator=allocator, resume=resume, requalify=requalify)
+                            allocator=allocator, resume=resume, requalify=requalify, reference=baseline)
         assert current == expected  # HTTP entity bytes, including whitespace, ordering and schemas.
     assert all(json.loads(wire)["tools"] for wire in expected)
     assert b"on_done" in expected[-1]

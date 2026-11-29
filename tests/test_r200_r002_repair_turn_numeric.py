@@ -61,7 +61,9 @@ def _advisories(raw):
 
 def _run(checkout, work, switch=None, *, resume=False, profile_switch=None,
          tokenizer_unavailable_after_interrupt=False, tokenizer_recovers_before_resume=False,
-         capacity_retry_on_repair=False, compare_resume=True):
+         capacity_retry_on_repair=False, compare_resume=True, profile_tree=None):
+    from _hero_profile import worker_profile
+
     repo = work / "repo"
     (repo / "tests").mkdir(parents=True)
     (repo / "pricing.py").write_text(PRODUCT)
@@ -112,6 +114,7 @@ def _run(checkout, work, switch=None, *, resume=False, profile_switch=None,
             super().do_POST()
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("STATEFRAME_")}
+    env.pop("LLAMA_CPP_TOKENIZE_URL", None)
     env.update(PYTHONPATH=str(checkout / "src"), STATEFRAME_HOME=isolated_stateframe_home(),
                STATEFRAME_PROVIDER="llama.cpp", PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
     if switch is not None:
@@ -129,9 +132,10 @@ def _run(checkout, work, switch=None, *, resume=False, profile_switch=None,
     ]
     if resume:
         arguments += ["--keep-checkpoints"]
-    if profile_switch is not None:
-        profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
-        profile["switches"][SWITCH] = profile_switch
+    if profile_tree is not None or profile_switch is not None:
+        profile = worker_profile(checkout, reference=profile_tree)
+        if profile_switch is not None:
+            profile["switches"][SWITCH] = profile_switch
         path = work / "profile.json"
         path.write_text(json.dumps(profile))
         arguments += ["--profile", str(path)]
@@ -212,17 +216,22 @@ def test_r002_repair_turn_numeric_off_request_bytes_match_pinned_099(tmp_path, t
     base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
     expected, _ = _run(base, tmp_path / "base", resume=resume)
     for configuration in (None, "off"):
-        actual, _ = _run(ROOT, tmp_path / str(configuration), configuration, resume=resume)
+        actual, _ = _run(ROOT, tmp_path / str(configuration), configuration, resume=resume,
+                         profile_tree=base)
         assert actual == expected
 
 
 def test_arithmetic_units_off_pinned_bytes_match_after_capacity_retry(tmp_path, tmp_path_factory):
     base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
     expected, _ = _run(base, tmp_path / "base", capacity_retry_on_repair=True)
+    descriptions = [next(tool["function"]["description"] for tool in json.loads(wire)["tools"]
+                         if tool["function"]["name"] == "done") for wire in expected]
+    assert descriptions[4] == "Complete the task."
+    assert descriptions[3] == descriptions[5] == descriptions[6] != descriptions[4]
     for configuration in (None, "off"):
         actual, _ = _run(
             ROOT, tmp_path / str(configuration), configuration,
-            capacity_retry_on_repair=True,
+            capacity_retry_on_repair=True, profile_tree=base,
         )
         assert actual == expected
 
@@ -262,9 +271,6 @@ def test_r002_repair_turn_numeric_on_path_is_bounded_and_idempotent(tmp_path):
     assert any(PRODUCT in row["content"] for row in messages[:-1] if isinstance(row["content"], str))
     assert any(CHECK in row["content"] for row in messages[:-1] if isinstance(row["content"], str))
     events = measurement_events(run_dir)
-    (failure,) = [event for event in events if event["kind"] == "check_receipt"
-                  and event["status"] == "FAIL"]
-    assert f'{failure["receipt_id"]}@{failure["revision"]}' in line
     body_hash = "sha256:" + sha256(repaired).hexdigest()
     (sealed,) = [event for event in events if event["kind"] == "qualified_request_sealed"
                  and event["body_sha256"] == body_hash]
@@ -273,8 +279,13 @@ def test_r002_repair_turn_numeric_on_path_is_bounded_and_idempotent(tmp_path):
     assert submitted["payload_hash"] == body_hash
     (delivery,) = [row for row in submitted["advice_delivery"] if row["component"] == "arithmetic_units"]
     assert delivery["present_in_submitted_context"] is True
-    assert delivery["check_revision"] == failure["revision"]
-    assert delivery["receipt_id"] == failure["receipt_id"]
+    failures = [event for event in events if event["kind"] == "check_receipt"
+                and event["status"] == "FAIL" and event["receipt_id"] == delivery["receipt_id"]
+                and event["sequence"] < submitted["sequence"]]
+    assert failures
+    assert all(event["revision"] == delivery["check_revision"]
+               and event["selector_scope"] == ["tests/test_pricing.py"] for event in failures)
+    assert f'{delivery["receipt_id"]}@{delivery["check_revision"]}' in line
     assert delivery["text"] == line
 
 
@@ -391,7 +402,7 @@ def test_storage_scale_through_multiplication_and_division():
     import ast
     from fractions import Fraction
 
-    from kernel_r200_r002_repair_turn_numeric import Unit, _propagate, _unit
+    from kernel_r200_r002_repair_turn_numeric import _propagate, _unit
 
     def unit(label):
         return _unit(ast.parse(f"Annotated[float, {label!r}]", mode="eval").body)

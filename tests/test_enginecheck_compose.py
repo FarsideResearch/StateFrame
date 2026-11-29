@@ -181,7 +181,8 @@ def test_real_witnesses_read_their_journal_events() -> None:
 def _real_scenario() -> Scenario:
     return Scenario(
         files={"target.py": b"a = 1\n", "notes.md": b"# notes\n"},
-        task="Read target.py, read notes.md, then finish.",
+        task="Read target.py and notes.md without editing any files.",
+        cli_args=("--target", "notes.md"),
         steps=[
             {"tool": "read", "required": True, "arguments": {"path": "target.py"}},
             {"tool": "read", "required": True, "arguments": {"path": "notes.md"}},

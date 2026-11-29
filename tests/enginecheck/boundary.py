@@ -20,8 +20,7 @@ _REFUSAL_EXIT_CODE = 1
 _REFUSAL_OUTCOMES = frozenset({"hook_blocked", "continuation_blocked", "suspended"})
 
 _TRACEBACK = "Traceback (most recent call last)"
-# The engine refuses a read-only task without a named output file ("could not pick a starting file; name an output
-# path in --task"), so every boundary repo carries one. The script never writes to it, so its bytes are still checked.
+# A second tracked file catches incidental edits while the script reads the selected boundary input.
 _OUTPUT_NAME = "notes.md"
 _OUTPUT_CONTENT = b"# notes\n"
 
@@ -65,7 +64,8 @@ def read_scenario(name: str, content: bytes, *, path: str = "target.py",
     ]
     return Scenario(
         files={path: content, _OUTPUT_NAME: _OUTPUT_CONTENT, **extras},
-        task=f"Read {path}, then update {_OUTPUT_NAME}. Boundary case: {name}.",
+        task=f"Read {path} without editing any files. Boundary case: {name}.",
+        cli_args=("--target", _OUTPUT_NAME),
         steps=steps,
         needs=[_SENT_A_REQUEST],
     )

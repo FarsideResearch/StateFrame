@@ -259,7 +259,8 @@ WRITER_SOURCE = ("import hashlib\n"
 
 
 def _crash_after(tmp_path: Path, steps: list[dict], ready, *, extra_args: tuple[str, ...] = (),
-                 extra_env: dict | None = None) -> tuple[Path, subprocess.CompletedProcess, dict]:
+                 extra_env: dict | None = None, task: str = "Run the scripted mutation units.",
+                 ) -> tuple[Path, subprocess.CompletedProcess, dict]:
     """Run a scripted mutation run, SIGKILL its engine once ``ready(run, ledger_rows)`` returns a
     truthy snapshot, then resume it. Returns (run dir, resume result, pre-kill snapshot)."""
     from stateframe.scripted_endpoint import Script, serve
@@ -283,7 +284,7 @@ def _crash_after(tmp_path: Path, steps: list[dict], ready, *, extra_args: tuple[
                    "HOME": str(home), "STATEFRAME_HOME": str(state_home), **(extra_env or {})}
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-               "--task", "Run the scripted mutation units.", "--target", "reader.py",
+               "--task", task, "--target", "reader.py",
                "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run), "--quiet",
                "--max-turns", "20", "--test-python", sys.executable, *extra_args]
     launched_at = time.time()
@@ -443,7 +444,9 @@ def test_resume_stops_restored_watch_with_reason_resume_and_never_fires_twice(tm
             return None
         return {"journal": journal}
 
-    run, _resumed, before = _crash_after(tmp_path, steps, ready)
+    run, _resumed, before = _crash_after(
+        tmp_path, steps, ready,
+        task="Inspect sample.txt and report the watch result without changing repository files.")
 
     starts = [row for row in before["journal"] if row.get("kind") == "watch_start"]
     assert len(starts) == 1, before["journal"]

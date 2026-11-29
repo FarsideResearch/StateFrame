@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.request import urlopen
 
 import pytest
 
@@ -77,7 +78,7 @@ def test_off_grep_does_not_suggest_a_definition_deleted_before_first_lookup(tmp_
     assert "`replacement` EXISTS" in bolt.observe("grep replacement", "(no matches)")
 
 
-def test_default_off_comparison_exercises_the_candidate_profile(tmp_path, monkeypatch):
+def test_historical_off_comparison_uses_the_release_profile_on_both_sides(tmp_path, monkeypatch):
     from stateframe import profiles
 
     # Plant a change outside the cache switches that the historical wire case pins.
@@ -89,25 +90,24 @@ def test_default_off_comparison_exercises_the_candidate_profile(tmp_path, monkey
     candidate_profiles.mkdir()
     (candidate_profiles / "r2hc3.json").write_text(json.dumps(shipped))
     monkeypatch.setattr(profiles, "HERE", candidate_profiles)
+    shipped_control = parity._write_off_cache_profile(candidate_profiles)
+    assert profiles.load(str(shipped_control))[switch] == "off"
 
-    class CandidateProfileChecked(Exception):
+    class HistoricalProfileChecked(Exception):
         pass
 
     def check_selected_profile(_python, _script, _repo, run, *, parallel_off, profile, **_kwargs):
-        selected = profiles.load(profile)[switch]
+        assert Path(profile) == tmp_path / "r2hc3-off.json"
+        assert profiles.load(profile)[switch] == "on"
         if run.name == "new-run":
             assert parallel_off
-            assert selected == profiles.load(profiles.DEFAULT)[switch] == "off", (
-                "both release sides use the historical profile and hide the changed candidate setting"
-            )
-            raise CandidateProfileChecked
+            raise HistoricalProfileChecked
         assert not parallel_off
-        assert selected == "on"
         return run, "http://127.0.0.1:30001/v1"
 
     isolate_release_test(monkeypatch, check_selected_profile)
 
-    with pytest.raises(CandidateProfileChecked):
+    with pytest.raises(HistoricalProfileChecked):
         parity.test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_path)
 
 
@@ -124,6 +124,9 @@ def isolate_release_test(monkeypatch, run_engine):
             "schema": "stateframe-product-profile/1",
             "switches": {"PYTHONHASHSEED": "0", "STATEFRAME_REPEAT_GATE": "on"},
         }))
+        record = release / "src/stateframe/engine/ENGINE_SOURCE.json"
+        record.parent.mkdir()
+        record.write_text(json.dumps({"source_hash": "1" * 64, "shipped_hash": "2" * 64}))
 
     def setup(command, **kwargs):
         if command[1:3] == ["-m", "venv"]:
@@ -160,26 +163,41 @@ def test_release_parity_checks_wire_before_reading_artifacts(tmp_path, monkeypat
 
 
 def test_default_off_comparison_detects_changed_profile_provenance(tmp_path, monkeypatch):
-    def write_run(_python, _script, _repo, run, *, profile, **_kwargs):
+    root = Path(parity.__file__).resolve().parents[1]
+
+    def write_run(_python, _script, _repo, run, *, profile, endpoint, env_overrides=None, **_kwargs):
         candidate = run.name == "new-run"
         (run / "wire").mkdir(parents=True)
         (run / "wire/0001.request.json").write_text('{"messages":[]}')
+        origin = endpoint.removesuffix("/v1")
+        capability = {"dialect": "llama.cpp", "props_status": 200}
+        environment = {"PYTHONHASHSEED": "0"}
+        sources = {"PYTHONHASHSEED": f"profile:{profile}"}
+        if candidate:
+            defaults = {
+                "STATEFRAME_A9_BYTE_WALL_RECOVERY": "off",
+                "STATEFRAME_BYTE_WALL_DEGRADE": "off",
+            }
+            overrides = env_overrides or {}
+            environment.update({**defaults, **overrides})
+            sources.update(dict.fromkeys(defaults, "runner:default-off"))
+            sources.update({key: f"ambient:{key}" for key in overrides})
+            with urlopen(f"{origin}/props", timeout=15) as response:
+                capability["context_tokens"] = json.load(response)["default_generation_settings"]["n_ctx"]
+            sources["PYTHONHASHSEED"] = "profile:r2hc3"
         spec = {
             "profile": profile,
-            "environment": {"PYTHONHASHSEED": "0"},
-            "environment_sources": {
-                "PYTHONHASHSEED": "profile:r2hc3" if candidate else f"profile:{profile}",
-            },
+            "engine_source": parity._expected_build_metadata(root if candidate else tmp_path / "main-base"),
+            "environment": environment,
+            "environment_sources": sources,
+            "provider_capabilities": {origin: capability},
         }
         (run / "spec.json").write_text(json.dumps(spec))
-        (run / "summary.json").write_text("{}")
-        artifact = {"result": {"result": "SUBMITTED"}, "seconds": 0.5, "exit_status": 0}
-        (run / "engine-result.json").write_text(json.dumps(artifact))
-        return run, "http://127.0.0.1:30001/v1"
+        return run, endpoint
 
     isolate_release_test(monkeypatch, write_run)
 
-    with pytest.raises(AssertionError, match="default-off run spec values differ"):
+    with pytest.raises(AssertionError, match=r"default-off run spec values differ at environment_sources\.PYTHONHASHSEED"):
         parity.test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_path)
 
 

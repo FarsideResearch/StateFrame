@@ -1,8 +1,37 @@
 """Native file mutations replay from a fresh tree and refuse divergent history."""
+from contextlib import contextmanager
+
 import pytest
 
+import kernel_tool_tape as tape
 from kernel_file_ops import FileOperationReplay, file_delete, file_move
 from kernel_tool_tape import configure_replay, tape_for_run, ToolReplayRefused
+
+
+@contextmanager
+def _file_operation_tape():
+    """The child owns one tape for life; an in-process test borrows that slot."""
+    previous = tape._active_tape
+    replaying = tape.replay_mode_active()
+    try:
+        yield
+    finally:
+        tape._active_tape = previous
+        tape._replay_active = replaying
+
+
+@pytest.mark.parametrize("replaying", [False, True])
+def test_file_operation_replay_restores_outer_tape(tmp_path, monkeypatch, replaying):
+    outer = tape.ToolTape(tmp_path / "outer")
+    monkeypatch.setattr(tape, "_active_tape", outer)
+    monkeypatch.setattr(tape, "_replay_active", replaying)
+    with pytest.raises(ToolReplayRefused, match="inner operation"), _file_operation_tape():
+        configure_replay(tmp_path / "inner", active=not replaying)
+        assert tape_for_run() is not outer
+        assert tape.replay_mode_active() is not replaying
+        raise ToolReplayRefused("inner operation refused")
+    assert tape_for_run() is outer
+    assert tape.replay_mode_active() is replaying
 
 
 def begin(root, operation, *, identity="env", authority=None):
@@ -23,6 +52,7 @@ def mutate(root, operation):
 
 @pytest.mark.parametrize("operation", ["file_move", "file_delete"])
 @pytest.mark.parametrize("difference", [None, "pre-state", "post-state", "environment", "authority", "pending"])
+@_file_operation_tape()
 def test_native_operation_tape_replays_or_refuses(tmp_path, operation, difference):
     run = tmp_path / "run"
     run.mkdir()

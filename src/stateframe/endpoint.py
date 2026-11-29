@@ -298,6 +298,20 @@ class ProviderEpoch:
     def observe_slots(self, slots: object, *, publish: bool = True) -> None:
         self.observe("slots", _static_slot_facts(slots), publish=publish)
 
+    def observe_capabilities(self, record: dict[str, object] | None) -> None:
+        # Older v1 providers commit to capacity in the separate slots record.
+        if record is not None and "context_tokens" in record:
+            legacy = {key: value for key, value in record.items() if key != "context_tokens"}
+            if self._digests.get("capabilities") == _facts_digest(legacy):
+                record = legacy
+        self.observe("capabilities", record)
+
+    def verified_slot_capacity(self, slot_ids: frozenset[int]) -> int | None:
+        slots = _static_slot_facts(self.lookup("slots"))
+        if slots is None or {row["id"] for row in slots} != slot_ids:
+            return None
+        return min(row["n_ctx"] for row in slots)
+
 
 @dataclass(frozen=True)
 class Endpoint:

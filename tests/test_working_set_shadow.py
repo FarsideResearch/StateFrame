@@ -271,6 +271,37 @@ def test_snapshot_canonicalizes_admitted_path_alias_without_changing_capture(tmp
     assert json.loads(capture.recovery_arguments) == original_arguments
 
 
+@pytest.mark.parametrize("form", ["owned", "advisory", "named", "user-suffix"])
+def test_read_reservation_reuses_only_complete_owned_captured_panels(tmp_path, monkeypatch, form):
+    from kernel_read_receipts import capture_read
+    from kernel_source_delivery import deliver_source
+    from test_read_receipts import runtime
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    rt = runtime(tmp_path)
+    args = {"path": "a.py"}
+    page = deliver_source(b"requested source\n", "a.py", 0, args=args)
+    capture_read(rt, path="a.py", metadata=page.metadata, payload=page.content,
+                 original_page=page.text, source="disk", arguments=args)
+
+    row = {"role": "user", "content": page.text}
+    if form == "advisory":
+        row["content"] += "\nThe last check still fails at this site."
+    elif form == "named":
+        row["name"] = "reviewer"
+    rt._active_capture = SimpleNamespace(_framefit5_newest_user_suffix=(row,) if form == "user-suffix" else ())
+    call = {"id": "next", "type": "function", "function": {"name": "read", "arguments": json.dumps(args)}}
+    body = {"messages": [
+        {"role": "system", "content": "Run the tools."}, {"role": "user", "content": "Task: review"},
+        {"role": "user", "content": '[StateFrame]\n{"state":{"framefit5":{}}}'}, row,
+        {"role": "assistant", "tool_calls": [call]}, {"role": "tool", "tool_call_id": "next", "content": "pending"},
+        {"role": "user", "content": "[WIRE VOLATILE TAIL]"},
+    ]}
+    frozen = freeze_preparation(body, rt, request_id="read", byte_cap=10_000, read_reservation=True)
+    assert any(slot.capture_ids and slot.page == page.text for slot in frozen.sources)
+    assert (row in json.loads(frozen.fixed_body)["messages"]) == (form != "owned")
+
+
 def test_shadow_prepare_crash_is_journaled_and_never_raises_into_legacy(monkeypatch):
     """The legacy wire owner must survive any shadow failure, not only typed ones."""
     monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")

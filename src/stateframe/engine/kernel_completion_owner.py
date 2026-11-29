@@ -35,6 +35,7 @@ PROVIDER_REQUEST_NOT_DISPATCHED_REASON_CODES = frozenset({
     "prepared_overflow",
     "response_budget_unavailable",
     "tool_call_loop_breaker",
+    "unbounded_no_progress",
     "needs_source_capacity",
     "unit_context_too_large",
 })
@@ -2711,6 +2712,35 @@ def _stall_rule_fallback_tool(name: str) -> dict[str, object]:
     }}
 
 
+def _green_open_observation_tools(
+        runtime: object, incoming: Sequence[object], selected: Sequence[object],
+) -> list[dict[str, object]]:
+    """Retain already offered observation routes with a live runtime owner."""
+    from kernel_agent_tools import JOB_NAMES, service
+
+    host = service()
+    names = {_tool_name(tool) for tool in selected}
+    generated = getattr(runtime, "generated", None)
+    unit_policy = getattr(runtime, "_unit_policy", None)
+    retained: list[dict[str, object]] = []
+    for tool in incoming:
+        name = _tool_name(tool)
+        if (not isinstance(tool, Mapping) or not name or name in names
+                or (unit_policy is not None and name not in unit_policy.allowed_tools)):
+            continue
+        if name == "recall_generated_artifact":
+            active = generated is not None
+        else:
+            active = (host is not None
+                      and (name in JOB_NAMES or getattr(host.custom.get(name), "writes", None) == "none")
+                      and host.offered(name))
+        if not active or not _action_dispatch_admissible(runtime, name):
+            continue
+        retained.append(copy.deepcopy(dict(tool)))
+        names.add(name)
+    return retained
+
+
 def stall_open_work_notice(runtime: object) -> str | None:
     frame = getattr(runtime, "_stall_open_work_frame", None)
     if not isinstance(frame, Mapping):
@@ -2741,6 +2771,8 @@ def project_stall_open_work(runtime: object, tools: Sequence[Mapping[str, object
     for name in menu_names:
         by_name.setdefault(name, _stall_rule_fallback_tool(name))
     selected = [dict(by_name[name]) for name in menu_names if name in by_name]
+    if _green_open_work(runtime):
+        selected.extend(_green_open_observation_tools(runtime, tools, selected))
     runtime.completion_menu = tuple(_tool_name(tool) for tool in selected)
     runtime.offered_tools = tuple(runtime.completion_menu)
     runtime._question_done_available = False
@@ -3753,6 +3785,7 @@ def _postgreen_work_actions(
 
 def completion_route_decision(
         runtime: object, decision: object | None = None, *, tools: object = (),
+        offered_host_tools: Sequence[object] = (),
 ) -> CompletionRouteDecision:
     """Resolve one revision-bound route and cache it for every completion projection."""
     from kernel_done_readiness_authority import cached_decision
@@ -3789,6 +3822,10 @@ def completion_route_decision(
         runtime, include_negative_revision=False)
     postgreen_verification_pending = _postgreen_verification_pending(runtime)
     tool_by_name = {_tool_name(tool): tool for tool in surface}
+    host_tools = (_green_open_observation_tools(runtime, offered_host_tools, ())
+                  if green_open_work and offered_host_tools else [])
+    host_tool_names = tuple(_tool_name(tool) for tool in host_tools)
+    tool_by_name.update(zip(host_tool_names, host_tools))
     owner_state = _state(runtime)
     from kernel_capability_floor import enabled as capability_floor_enabled
 
@@ -3847,6 +3884,7 @@ def completion_route_decision(
         "green_open_work": green_open_work,
         "revision": revision,
         "tools": _digest(surface),
+        **({"green_open_host_tools": _digest(host_tools)} if host_tools else {}),
         "obligation_bindings": obligations,
         "check_bindings": check_bindings,
         "executed_checks": executed_checks,
@@ -4000,6 +4038,13 @@ def completion_route_decision(
                 route = "UNCERTIFIED_SUBMIT"
                 actions = (done_action,)
 
+    if green_open_work and route == "ACTION":
+        action_names = {action.get("tool") for action in actions}
+        actions = (*actions, *(
+            {"tool": name, "arguments": {}, "reason": "observe the configured host tool or job",
+             "clears": "the outstanding observation"}
+            for name in host_tool_names if name not in action_names
+        ))
     advertised = tuple(dict.fromkeys(
         str(action.get("tool", "")).strip() for action in actions
         if str(action.get("tool", "")).strip()
@@ -4086,9 +4131,22 @@ def _done_submit_next_actions_line(runtime: object,
         return ""
 
 
+def _visible_refresh_status(runtime: object) -> str | None:
+    """Return the opt-in current-candidate check status for completion notices."""
+    from kernel_gate_switches import visible_refresh_enabled
+
+    if not visible_refresh_enabled():
+        return None
+    from kernel_visible_refresh import before_done
+
+    return before_done(runtime).status
+
+
 def completion_route_notice(runtime: object,
                             decision: CompletionRouteDecision | None = None) -> str:
     """Render route prose only from the cached typed completion decision."""
+    if _visible_refresh_status(runtime) in {"FAIL", "UNAVAILABLE"}:
+        return ""
     from kernel_done_is_submit_authority import enabled as done_submit_enabled
     if done_submit_enabled(runtime):
         return (
@@ -4318,6 +4376,15 @@ def offer_terminal_choice(runtime: object, prepared: Sequence[Mapping[str, objec
     """Offer the existing done/challenge/submission route exactly once per revision."""
     outgoing = [dict(message) for message in prepared]
     if not enabled(runtime):
+        return outgoing
+    if _visible_refresh_status(runtime) in {"FAIL", "UNAVAILABLE"}:
+        outgoing = _drop_conflicting_terminal_offer(outgoing)
+        _clear_terminal_offer_state(runtime)
+        owner_blocks = getattr(runtime, "_completion_owner_owner_blocks", None)
+        if isinstance(owner_blocks, dict):
+            owner_blocks.pop("terminal_line", None)
+        setattr(runtime, "_completion_owner_done_selection", None)
+        setattr(runtime, "_completion_owner_actionable", True)
         return outgoing
     if _product_parent_unchanged(runtime, reason="completion_owner_terminal_choice"):
         outgoing = _drop_conflicting_terminal_offer(outgoing)
@@ -5680,12 +5747,22 @@ def _wire_pin_is_typed(messages: object, typed: str) -> bool:
     return typed_pin_is_sole_wire_block(text, typed)
 
 
-def _wire_continuation_limits(messages: object) -> str | None:
+def _wire_continuation_limits(messages: object, *, expected_digest: str | None = None) -> str | None:
     protocol = _framefit5_owner_protocol(messages)
     if protocol is not None:
         value = protocol.get("continuation_limits")
-        return value if isinstance(value, str) and value else None
+        if isinstance(value, str) and value:
+            if expected_digest is None or _digest(value) == expected_digest:
+                return value
+        elif expected_digest is None:
+            return None
     text = _contract_host_text(messages)
+    if expected_digest is not None:
+        for line in text.splitlines():
+            candidate = line.strip()
+            if candidate and _digest(candidate) == expected_digest:
+                return candidate
+        return None
     return next(
         (line.strip() for line in text.splitlines()
          if line.startswith("[CONTINUATION LIMITS |")),
@@ -5937,6 +6014,7 @@ def align_tools_to_completion_route(runtime: object, tools: Sequence[object]) ->
         decision = completion_route_decision(
             runtime, getattr(runtime, "_last_completion_decision", None),
             tools=getattr(runtime, "_completion_owner_full_tools", ()) or (),
+            offered_host_tools=original,
         )
     except RequestActionContractError:
         raise
@@ -6065,6 +6143,7 @@ def _completion_route_surface_error_uncached(
     decision = completion_route_decision(
         runtime, getattr(runtime, "_last_completion_decision", None),
         tools=getattr(runtime, "_completion_owner_full_tools", ()) or (),
+        offered_host_tools=getattr(runtime, "_completion_owner_dispatch_tools", ()),
     )
     if (shared_done_decision is not None
             and getattr(shared_done_decision, "decision", None) == "ACCEPTED_UNCERTIFIED"
@@ -7276,22 +7355,23 @@ def request_action_contract(runtime: object) -> dict[str, object] | None:
 
 
 def request_action_presentation_contract(
-        runtime: object, tools: object,
-        messages: object = None) -> dict[str, object] | None:
+        runtime: object, tools: object, messages: object = None, *,
+        request_id: str | None = None) -> dict[str, object] | None:
     """Expose the owner's already-selected route to earlier text projections.
 
     The authoritative contract is intentionally frozen at the final prepared
     boundary.  Frame hygiene runs before that boundary, so it needs a
-    read-only view of the pending done handoff to avoid stripping its text.
-    This helper derives only from the owner's reserved state and current
-    admitted menu; it never caches, mutates, or decides a request contract.
+    read-only view of current owner evidence or a pending done handoff.
+    This helper projects the live menu without freezing a request contract.
     """
     state = _state(runtime)
     pending = bool(
         state.get("final_submit_reserved")
         and state.get("final_submit_request_pending"))
     frozen = request_action_contract(runtime)
-    if frozen is not None:
+    # A previous send's budget and menu are sealed to its request. A new send
+    # must derive its presentation from the current owner's pending state.
+    if frozen is not None and (request_id is None or frozen.get("request_id") == request_id):
         frozen_names = list(callable_action_names(frozen) or ())
         frozen_terminal_done = (
             str(frozen.get("route", "")) == "submit"
@@ -7301,17 +7381,49 @@ def request_action_presentation_contract(
         if (not pending or not frozen_terminal_done
                 or not _pending_deferred_source_paths(runtime)):
             return frozen
+    if not pending:
+        # A continuation can already own fresh evidence before its next menu
+        # is frozen. Keep this pin inside the typed frame during budgeting.
+        # Reusing the previous send's view would also reuse its sealed limits.
+        evidence = _owner_block(runtime, "evidence_pin")
+        if (frozen is None or not request_id or not isinstance(evidence, Mapping)
+                or evidence.get("request_id") != request_id):
+            return None
+        selected = _contract_tools(tools)
+        selected_names = [_contract_tool_name(tool) for tool in selected]
+        route, error = _contract_route(runtime, messages, selected_names, provider_request=True)
+        if error or route not in {"repair", "verify", "submit"}:
+            return None
+        view = {
+            "schema": REQUEST_CONTRACT_SCHEMA,
+            "request_id": request_id,
+            "route": route,
+            "admitted_tool_schemas": selected,
+            "advertised_actions": selected_names,
+            "terminal_text": route == "submit",
+            "host_stop": False,
+            "owner_blocks": {"evidence_pin": evidence},
+        }
+        if route == "submit":
+            terminal = _owner_block(runtime, "terminal_line")
+            terminal_line = _contract_terminal_line(runtime)
+            if (terminal is None or not terminal_line
+                    or terminal.get("request_id") not in {None, request_id}):
+                return None
+            view["terminal_line"] = (
+                NO_HOST_CHECKS_TERMINAL_LINE if _no_host_checks(runtime) else terminal_line)
+            view["owner_blocks"]["terminal_line"] = terminal
+        return view
     owner_selected = _contract_tools(
         getattr(runtime, "_completion_owner_dispatch_tools", None))
     selected = owner_selected or _contract_tools(tools)
-    if pending:
-        candidates = [*owner_selected, *_contract_tools(tools),
-                      *_contract_tools(getattr(runtime, "_completion_owner_full_tools", ())) ]
-        done = next((tool for tool in candidates if _contract_tool_name(tool) == "done"), None)
-        if done is not None:
-            selected = _terminal_presentation_tools(runtime, candidates, done)
+    candidates = [*owner_selected, *_contract_tools(tools),
+                  *_contract_tools(getattr(runtime, "_completion_owner_full_tools", ())) ]
+    done = next((tool for tool in candidates if _contract_tool_name(tool) == "done"), None)
+    if done is not None:
+        selected = _terminal_presentation_tools(runtime, candidates, done)
     selected_names = [_contract_tool_name(tool) for tool in selected]
-    if not pending or not _reserved_terminal_menu_names(runtime, selected_names):
+    if not _reserved_terminal_menu_names(runtime, selected_names):
         return None
     if not _contract_terminal_text(runtime):
         fallback = (

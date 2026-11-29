@@ -97,7 +97,8 @@ def rebind_after_checkpoint() -> None:
     executor is never saved (MutationRuntime.__getstate__), so the next launch starts a fresh one
     in a newly created runtime root; the factory and the external-replay permission come from the
     resuming host, whose --replay-external choice can differ from the saving attempt's. Mutation
-    edits committed after the checkpoint are rolled forward into the restored workspace.
+    edits committed after the checkpoint are rolled forward into the canonical workspace.
+    The execution copy follows recorded tool dispatch so pre-edit requests can replay exactly.
     """
     global _host
     host, restored = _host, _active
@@ -611,7 +612,7 @@ class MutationRuntime:
         return response, self.journal.evidence / digest
 
     def _use(self, name: str, args: dict[str, object], call_id: str, *, snapshots=None,
-             record_evidence: bool = True) -> str:
+             record_evidence: bool = True, execution_workspace: Path | None = None) -> str:
         if __package__:
             from .kernel_mutate_build import stage_unit, admit
         else:
@@ -728,7 +729,8 @@ class MutationRuntime:
                 if not requires["writes"] or not getattr(self.policy, "write_globs", ()):
                     return _refuse("GRANT", "edit proposals are not granted")
                 try:
-                    self.apply_edit_proposals(call_id, list(frame.edits), cleanup_ok=outcome.cleanup.ok)
+                    self.apply_edit_proposals(call_id, list(frame.edits), cleanup_ok=outcome.cleanup.ok,
+                                              execution_workspace=execution_workspace)
                 except (ValueError, OSError) as error:
                     return _refuse("EDIT", str(error)[:160])
             reply = json.dumps(frame.result, sort_keys=True, ensure_ascii=False)
@@ -979,7 +981,7 @@ class MutationRuntime:
     def stage_edit_proposals(self, call: str, proposals: list[dict]):
         return self._edit_manager().stage(call, proposals)
 
-    def commit_edit_proposals(self, staged, *, cleanup_ok: bool):
+    def commit_edit_proposals(self, staged, *, cleanup_ok: bool, execution_workspace: Path | None = None):
         if __package__:
             from .kernel_effect_application import apply_effect
         else:
@@ -1000,7 +1002,7 @@ class MutationRuntime:
         try:
             outcome = apply_effect(operation="mutation_edit", snapshot=snapshot,
                                    dispatch=lambda: self._edit_manager().commit(
-                                       staged, cleanup_ok=cleanup_ok),
+                                       staged, cleanup_ok=cleanup_ok, execution_workspace=execution_workspace),
                                    effect_applied=lambda result: result.committed)
             if not outcome.executed:
                 raise ValueError("mutation edit was not authorized by the effect boundary")
@@ -1011,8 +1013,10 @@ class MutationRuntime:
                     self.journal.append("BUDGET_SETTLE", id=staged.call + ":" + name, amount=0)
             raise
 
-    def apply_edit_proposals(self, call: str, proposals: list[dict], *, cleanup_ok: bool):
-        return self.commit_edit_proposals(self.stage_edit_proposals(call, proposals), cleanup_ok=cleanup_ok)
+    def apply_edit_proposals(self, call: str, proposals: list[dict], *, cleanup_ok: bool,
+                             execution_workspace: Path | None = None):
+        return self.commit_edit_proposals(self.stage_edit_proposals(call, proposals), cleanup_ok=cleanup_ok,
+                                          execution_workspace=execution_workspace)
 
     def reconcile_edits(self, call: str):
         return self._edit_manager().recover(call)
@@ -1030,6 +1034,10 @@ class MutationRuntime:
         if len(rows) != 1:
             return ()
         return tuple(str(file["path"]) for file in rows[0]["files"])
+
+    def materialize_committed_edit(self, call: str, workspace: Path) -> None:
+        if workspace != self.repo:
+            self._edit_manager().materialize_committed(call, workspace)
 
 
     def close(self) -> None:
@@ -1213,9 +1221,10 @@ class MutationRuntime:
         return value
 
     def dispatch(self, fields: Mapping[str, object], call_id: str, *,
-                 remaining_turns: int = 99) -> str:
+                 remaining_turns: int = 99, execution_workspace: Path | None = None) -> str:
         """Record a tool call exactly once; a malformed call also gets that op's exact usage."""
-        result = self._dispatch_call(fields, call_id, remaining_turns=remaining_turns)
+        result = self._dispatch_call(fields, call_id, remaining_turns=remaining_turns,
+                                     execution_workspace=execution_workspace)
         op = fields.get("op") if isinstance(fields, Mapping) else None
         if result.startswith("REFUSED MUTATION_FRAME") and self.episode is not None:
             result += "\nusage: " + USAGE["submit"].split("; full form:", 1)[0]
@@ -1236,7 +1245,7 @@ class MutationRuntime:
                 f"(it becomes revision {revision}); sends left {left}")
 
     def _dispatch_call(self, fields: Mapping[str, object], call_id: str, *,
-                       remaining_turns: int = 99) -> str:
+                       remaining_turns: int = 99, execution_workspace: Path | None = None) -> str:
         """Record a tool call exactly once, or return its previously recorded observation."""
         if not isinstance(fields, Mapping) or fields.get("op") not in OPS:
             return _refuse("BAD_ARGUMENTS", "unknown operation")
@@ -1251,10 +1260,12 @@ class MutationRuntime:
             return _refuse("BAD_ARGUMENTS", str(error)[:160])
         try:
             if self.run_dir is None:
-                result = self._dispatch(str(fields["op"]), name, args, call_id, remaining_turns)
+                result = self._dispatch(str(fields["op"]), name, args, call_id, remaining_turns,
+                                        execution_workspace=execution_workspace)
             else:
                 result = self._taped(fields, call_id, lambda: self._dispatch(
-                    str(fields["op"]), name, args, call_id, remaining_turns))
+                    str(fields["op"]), name, args, call_id, remaining_turns,
+                    execution_workspace=execution_workspace), execution_workspace=execution_workspace)
         except MutationUnavailable as error:
             result = _refuse("PLATFORM_UNQUALIFIED", str(error))
         except DigestMismatch as error:
@@ -1276,7 +1287,8 @@ class MutationRuntime:
         self.last = result.splitlines()[0][:100]
         return result
 
-    def _taped(self, fields: Mapping[str, object], call_id: str, operation) -> str:
+    def _taped(self, fields: Mapping[str, object], call_id: str, operation, *,
+               execution_workspace: Path | None = None) -> str:
         if __package__:
             from .kernel_tool_tape import (replay_mode_active, tape_for_run, replay_decision,
                                             verify_intent, ToolReplayRefused)
@@ -1302,6 +1314,11 @@ class MutationRuntime:
             reason = decision.refuse_reason or verify_intent(record, **intent)
             if reason:
                 raise ToolReplayRefused(reason)
+            if execution_workspace is not None and fields["op"] == "use" and self.edit_state(call_id) == "COMMITTED":
+                try:
+                    self.materialize_committed_edit(call_id, execution_workspace)
+                except (ValueError, OSError) as error:
+                    raise ToolReplayRefused("mutation edit differs from the execution workspace") from error
             if not record.observation.startswith("REFUSED "):
                 self._replay_state(fields, call_id)
             return record.observation
@@ -1384,7 +1401,7 @@ class MutationRuntime:
             self.watches.pop(str(row.get("watch", "")), None)
 
     def _dispatch(self, op: str, name: object, args: dict[str, object], call_id: str,
-                  remaining_turns: int) -> str:
+                  remaining_turns: int, *, execution_workspace: Path | None = None) -> str:
         if self.episode is not None and op not in {"submit", "leave", "inspect", "catalog"}:
             return _refuse("FRAME", "only submit, leave, inspect or catalog in an authoring episode")
         if op in {"use", "watch", "retain"} and name is None:
@@ -1490,7 +1507,7 @@ class MutationRuntime:
         if op == "use":
             if not isinstance(name, str):
                 return _refuse("BAD_ARGUMENTS", "unit id is required")
-            return self._use(name, args, call_id)
+            return self._use(name, args, call_id, execution_workspace=execution_workspace)
         if op == "retain":
             if not isinstance(name, str) or _UNIT_NAME.fullmatch(name) is None:
                 return _refuse("BAD_ARGUMENTS", "unit id is required")

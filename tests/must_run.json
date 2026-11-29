@@ -41,6 +41,84 @@
   },
   "cells": [
     {
+      "scenario_id": "test_working_set_off_parity_base_test_hero_source_evidence_off_matches_public_release_provider_bytes",
+      "nodeid": "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes",
+      "item_nodeids": [
+        "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert current_hashes == release_hashes"
+    },
+    {
+      "scenario_id": "test_green_partial_done_continues_on_same_candidate_test_off_wire_parity_with_baseline_including_resume",
+      "nodeid": "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume",
+      "item_nodeids": [
+        "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "scripted CLI requires Linux abstract Unix sockets"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert sequences[0] == sequences[1]"
+    },
+    {
+      "scenario_id": "test_honest_submit_visible_gate_test_no_designated_case_wire_parity",
+      "nodeid": "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity",
+      "item_nodeids": [
+        "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "scripted CLI requires Linux abstract Unix sockets"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert sequences[0] and sequences[0] == sequences[1]"
+    },
+    {
+      "scenario_id": "test_hero_reduced_reserve_seal_test_normal_budget_seal_is_legacy_byte_identical_without_reduction",
+      "nodeid": "tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction",
+      "item_nodeids": [
+        "tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert record.wire == before.wire"
+    },
+    {
       "scenario_id": "acceptance_test_no_skills_wire_compat_test_no_skills_wire_matches_immediate_base",
       "nodeid": "tests/acceptance/test_no_skills_wire_compat.py::test_no_skills_wire_matches_immediate_base",
       "item_nodeids": [
@@ -1760,6 +1838,24 @@
       "witness_assertion": "assert result['sections']['user_hooks']['messages'] == 1"
     },
     {
+      "scenario_id": "test_hook_wiring_parity_test_diet_owner_menu_alignment_rejects_unrelated_input_changes",
+      "nodeid": "tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes",
+      "item_nodeids": [
+        "tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert message == current_message and aligned == after"
+    },
+    {
       "scenario_id": "test_hook_wiring_parity_test_journal_kind_parity_rejects_unexpected_extra_kind",
       "nodeid": "tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind",
       "item_nodeids": [
@@ -1912,6 +2008,40 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert wires == inputs"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert released_green_request_with_recall(old, recall) == expected"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_shipped_profile_leaves_mutations_inactive",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert default[0] == disabled[0]"
     },
     {
       "scenario_id": "test_mutate_parity_test_ambient_level_reaches_run_spec_not_just_tool_menu",
@@ -2076,6 +2206,26 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert \"component messages[0].content\" in str(error.value)"
+    },
+    {
+      "scenario_id": "test_parallel_worker_prep_test_prepared_owner_recall_parity_requires_the_exact_menu_addition",
+      "nodeid": "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition",
+      "item_nodeids": [
+        "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition[None]",
+        "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition[admitted_actions]",
+        "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition[other_field]",
+        "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition[missing_recall]",
+        "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition[misplaced_recall]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert rejected == (changed_field is not None)"
     },
     {
       "scenario_id": "test_parallel_worker_prep_test_unscoped_worker_projection_is_byte_identical_to_base",
@@ -2489,6 +2639,38 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert not pinned_show.findall(source)"
+    },
+    {
+      "scenario_id": "test_r200_f026_effective_value_winning_test_f026_parity_probe_matches_cli_route_resolution",
+      "nodeid": "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_probe_matches_cli_route_resolution",
+      "item_nodeids": [
+        "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_probe_matches_cli_route_resolution"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert probed == resolved"
+    },
+    {
+      "scenario_id": "test_r200_f026_effective_value_winning_test_f026_parity_result_ignores_user_home_route_config",
+      "nodeid": "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_result_ignores_user_home_route_config",
+      "item_nodeids": [
+        "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_result_ignores_user_home_route_config"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert b\"1.75\" not in original[0]"
     },
     {
       "scenario_id": "otel_test_off_parity_test_off_imports_are_baseline",

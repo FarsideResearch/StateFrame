@@ -16,7 +16,11 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+
+if TYPE_CHECKING:
+    from kernel_green_partial_done import Assessment
 
 MODE_ENV = "STATEFRAME_DONE_IS_SUBMIT"
 ADVISORY_ENV = "STATEFRAME_DONE_ADVISORY"
@@ -33,6 +37,7 @@ _ADVISORY_SPECS = {
     ),
 }
 TERMINAL_RESULT = "SUBMITTED"
+PARTIAL_RESULT = "PARTIAL"
 MAX_SETTLE_SECONDS = 30.0
 _MUTATION_TOOLS = frozenset({"edit", "str_replace", "file_create", "file_delete", "file_move", *PROTOCOL_EDIT_TOOL_NAMES})
 _REQUIRED_CANDIDATE_TOOLS = ("edit", "str_replace", "file_create", "file_delete", "file_move", "done")
@@ -46,7 +51,7 @@ _OWNERLESS_PROGRESS_TOOLS = frozenset({
 })
 _OWNERLESS_GATE_SKIP_REASONS = frozenset({
     "no_menu", "parent_unproven", "green", "idealpath_on", "sealed", "bound",
-    "mutation_present", "proof_unavailable",
+    "mutation_present", "proof_unavailable", "read_only_task",
 })
 
 
@@ -59,9 +64,14 @@ class DoneSubmitIntent:
     source: str
     requested_label: str
     accepted: bool = True
+    coverage: Assessment | None = None
+    refusal_detail: str = ""
+    notice: bool = False
+    refusal_code: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {"outcome": "SUBMIT_PENDING", "accepted": True,
+        return {"outcome": "SUBMIT_PENDING" if self.accepted else "NEEDS_WORK",
+                "accepted": self.accepted,
                 "source": self.source, "label": self.requested_label}
 
 
@@ -191,6 +201,8 @@ def reply_detail(runtime: object | None, base: str) -> str:
 def candidate_exists(runtime: object | None) -> bool:
     if runtime is None:
         return False
+    if getattr(runtime, "_partial_done_repair", False):
+        return True
     binding = getattr(runtime, "binding", None)
     if callable(binding):
         try:
@@ -247,7 +259,8 @@ def discovery_no_change_paths(root: object, receipts: object, summary: object) -
             continue
         try:
             current = (workspace / path).resolve(strict=True)
-            if not current.is_relative_to(workspace) or not current.is_file(): continue
+            if not current.is_relative_to(workspace) or not current.is_file():
+                continue
         except (OSError, RuntimeError, ValueError):
             continue
         if re.search(r"(?<![\w./\\-])" + re.escape(raw) + r"(?![\w/\\-]|\.[\w])", summary):
@@ -310,6 +323,8 @@ def _ownerless_gate_preflight(
         return "proof_unavailable", ()
     if done_sealed(runtime) is not None:
         return "sealed", ()
+    if getattr(runtime, "_partial_done_read_only", False):
+        return "read_only_task", ()
     try:
         from kernel_idealpath import enabled as idealpath_enabled
         if idealpath_enabled(runtime):
@@ -351,6 +366,9 @@ def ownerless_early_done_refusal(
         runtime: object, *, available_tools: object = (),
 ) -> dict[str, object] | None:
     """Refuse only an unchanged, unchecked ownerless submission with a live recovery menu."""
+    if getattr(runtime, "_partial_done_coverage", None) is not None:
+        # The opt-in gate assesses the settled workspace for both sources of done.
+        return None
     skip_reason, actions = _ownerless_gate_preflight(runtime, available_tools)
     if skip_reason is not None:
         record_ownerless_gate_skipped(runtime, skip_reason)
@@ -397,24 +415,125 @@ def ownerless_early_done_refusal(
     }
 
 
-def request_submission(runtime: object, *, source: str, label: str = "submitted") -> DoneSubmitIntent:
+def request_submission(runtime: object, *, source: str, label: str = "submitted",
+                       settled_mutations: tuple[str, ...] | None = None,
+                       timeout_seconds: float = MAX_SETTLE_SECONDS) -> DoneSubmitIntent:
     if source not in {"model", "host"}:
         raise ValueError("done submission source must be model or host")
     existing = done_sealed(runtime)
     if existing is not None:
         return DoneSubmitIntent(source=existing.source, requested_label=existing.label)
+    if getattr(runtime, "_visible_cases", None) is not None:
+        from kernel_done_acceptance import visible_refusal
+
+        if settled_mutations is None:
+            settled_mutations = settle_pending_mutations(runtime, timeout_seconds=timeout_seconds)
+        detail = ("unverified — candidate mutations are still running" if settled_mutations
+                  else visible_refusal(runtime))
+        if detail:
+            runtime._done_submit_pending = None
+            return DoneSubmitIntent(source, _safe_label(label), accepted=False, refusal_detail=detail,
+                                    refusal_code=("VISIBLE_CASE_UNVERIFIED" if detail.startswith("unverified")
+                                                  else "VISIBLE_ACCEPTANCE_CASE"))
     pending = getattr(runtime, "_done_submit_pending", None)
-    if isinstance(pending, DoneSubmitIntent):
+    context = getattr(runtime, "_partial_done_coverage", None)
+    if context is None and isinstance(pending, DoneSubmitIntent):
         return pending
-    intent = DoneSubmitIntent(source=source, requested_label=_safe_label(label))
+    coverage = None
+    if context is not None:
+        from kernel_green_partial_done import REASON, describe_changes
+
+        if settled_mutations is None:
+            settled_mutations = settle_pending_mutations(runtime, timeout_seconds=timeout_seconds)
+        previous_notice = getattr(runtime, "_partial_done_notice", None)
+        notice_binding = None
+        notice = False
+        detail = ""
+        try:
+            coverage = context.assess()
+        except (OSError, RuntimeError, ValueError) as error:
+            detail = (f"Candidate bytes unavailable ({type(error).__name__}). "
+                      "Verify the workspace files, then call done again.")
+        else:
+            allow_unchanged = getattr(context, "allow_unchanged", False)
+            if (not coverage.files_changed and not coverage.outstanding
+                    and getattr(context, "unchanged_if_public_checks_pass", False)):
+                from kernel_green_lock import current_public_verdict_is_green
+
+                allow_unchanged = current_public_verdict_is_green(runtime)
+            if not coverage.files_changed and (coverage.outstanding or not allow_unchanged):
+                if coverage.check_only_changes:
+                    from kernel_green_lock import current_public_verdict_is_green
+
+                    detail = ("[host] done refused: no product file has been changed yet"
+                              + ("; no check has passed on the current revision."
+                                 if not current_public_verdict_is_green(runtime) else ".")
+                              + " The declared check wrote the changed files.")
+                else:
+                    detail = "No files changed. Change a file, verify, then call done again."
+                if coverage.outstanding:
+                    detail += "\n" + describe_changes(coverage.outstanding)
+            elif coverage.unchanged:
+                notice_binding = coverage.binding
+                if previous_notice != notice_binding:
+                    notice = True
+                    detail = ("Some bound paths are unchanged.\n"
+                              f"{describe_changes(coverage.unchanged)}\n"
+                              "If this is intended, call done again.")
+        if previous_notice != notice_binding:
+            setattr(runtime, "_partial_done_notice", notice_binding)
+        if isinstance(pending, DoneSubmitIntent):
+            if not detail and coverage == pending.coverage:
+                return pending
+            setattr(runtime, "_done_submit_pending", None)
+        _emit(runtime, "public_change_assessed", source=source,
+              outcome="NEEDS_WORK" if detail else "OUTSTANDING" if coverage.outstanding else "COVERED",
+              **(coverage.evidence() if coverage is not None else {}))
+        if detail:
+            setattr(runtime, "_partial_done_repair", True)
+            return DoneSubmitIntent(
+                source, _safe_label(label), accepted=False, coverage=coverage,
+                refusal_detail=f"NEEDS_WORK {REASON}: {detail}", notice=notice,
+            )
+    intent = DoneSubmitIntent(source=source, requested_label=_safe_label(label), coverage=coverage)
+    return _arm_submission(runtime, intent, settled_mutations)
+
+
+def submit_partial_at_limit(runtime: object, *, reason: str) -> bool:
+    """Request host capture of the noticed candidate once the action loop cannot continue."""
+    notice = getattr(runtime, "_partial_done_notice", None)
+    context = getattr(runtime, "_partial_done_coverage", None)
+    if notice is None or context is None or submission_pending(runtime) or done_sealed(runtime) is not None:
+        return False
+    from kernel_tool_tape import replay_mode_active
+
+    if replay_mode_active() or _pending_mutations(runtime):
+        return False
+    try:
+        coverage = context.assess()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not coverage.files_changed or not coverage.unchanged or coverage.binding != notice:
+        return False
+    if getattr(runtime, "_visible_cases", None) is not None:
+        from kernel_done_acceptance import visible_refusal
+        if visible_refusal(runtime):
+            return False
+    _emit(runtime, "public_change_notice_limit_reached", reason=reason, **coverage.evidence())
+    _arm_submission(runtime, DoneSubmitIntent("host", "partial", coverage=coverage), ())
+    return True
+
+
+def _arm_submission(runtime: object, intent: DoneSubmitIntent,
+                    settled_mutations: tuple[str, ...] | None) -> DoneSubmitIntent:
     setattr(runtime, "_done_submit_pending", intent)
-    setattr(runtime, "_done_submit_mutation_wait_completed", False)
-    setattr(runtime, "_done_submit_pending_mutations", ())
-    setattr(runtime, "_done_submit_pending_mutation_count", 0)
+    setattr(runtime, "_done_submit_mutation_wait_completed", settled_mutations is not None)
+    setattr(runtime, "_done_submit_pending_mutations", settled_mutations or ())
+    setattr(runtime, "_done_submit_pending_mutation_count", len(settled_mutations or ()))
     journal = getattr(runtime, "journal", None)
     emit = getattr(journal, "emit", None)
     if callable(emit):
-        emit("done_submit_requested", producer=__name__, source=source,
+        emit("done_submit_requested", producer=__name__, source=intent.source,
              label=intent.requested_label, dispatch=False)
     return intent
 
@@ -425,11 +544,21 @@ def submission_pending(runtime: object | None) -> bool:
 
 def wait_for_pending_mutations(runtime: object, *, timeout_seconds: float = MAX_SETTLE_SECONDS,
                                poll_seconds: float = 0.05) -> tuple[str, ...]:
-    """Wait at most 30 seconds for known in-flight mutation effects, then continue."""
+    """Settle once for the current submission intent and record the result."""
     if getattr(runtime, "_done_submit_mutation_wait_completed", False) is True:
         previous = getattr(runtime, "_done_submit_pending_mutations", ())
         return tuple(previous) if isinstance(previous, Sequence) and not isinstance(
             previous, (str, bytes, bytearray)) else ()
+    pending = settle_pending_mutations(runtime, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds)
+    setattr(runtime, "_done_submit_pending_mutations", pending)
+    setattr(runtime, "_done_submit_pending_mutation_count", len(pending))
+    setattr(runtime, "_done_submit_mutation_wait_completed", True)
+    return pending
+
+
+def settle_pending_mutations(runtime: object, *, timeout_seconds: float = MAX_SETTLE_SECONDS,
+                             poll_seconds: float = 0.05) -> tuple[str, ...]:
+    """Wait at most 30 seconds for known writes before inspecting candidate bytes."""
     timeout = min(MAX_SETTLE_SECONDS, max(0.0, float(timeout_seconds)))
     deadline = time.monotonic() + timeout
     pending = _pending_mutations(runtime)
@@ -441,9 +570,6 @@ def wait_for_pending_mutations(runtime: object, *, timeout_seconds: float = MAX_
         # plugin or leave a background waiter running after submission.
         time.sleep(min(max(0.001, float(poll_seconds)), remaining))
         pending = _pending_mutations(runtime)
-    setattr(runtime, "_done_submit_pending_mutations", pending)
-    setattr(runtime, "_done_submit_pending_mutation_count", len(pending))
-    setattr(runtime, "_done_submit_mutation_wait_completed", True)
     return pending
 
 
@@ -557,7 +683,8 @@ def store_candidate(destination: str | Path, task_id: object,
 def seal_submission(runtime: object, *, source: str, artifact_digest_value: object,
                     label: str, labels: Mapping[str, object] | None = None,
                     artifact_stored: bool = True,
-                    file_digests: Mapping[str, str] | None = None) -> DoneSeal:
+                    file_digests: Mapping[str, str] | None = None,
+                    checked_sources: Mapping[str, str | bytes | None] | None = None) -> DoneSeal:
     """Create the one immutable submission seal after durable artifact storage."""
     existing = done_sealed(runtime)
     if existing is not None:
@@ -567,6 +694,11 @@ def seal_submission(runtime: object, *, source: str, artifact_digest_value: obje
     digest = str(artifact_digest_value or "")
     if not artifact_stored or not _SHA256.fullmatch(digest):
         raise DoneCaptureError("candidate snapshot is not durably stored")
+    gate = getattr(runtime, "_visible_cases", None)
+    if gate is not None and (checked_sources is None or artifact_digest(checked_sources) != digest
+                             or not gate.checked(runtime, checked_sources)):
+        runtime._done_submit_pending = None
+        raise DoneCaptureError("missing exact-candidate visible cases receipt")
     normalized_labels = _safe_labels(labels or {})
     labels_json = json.dumps(normalized_labels, sort_keys=True, ensure_ascii=False,
                              separators=(",", ":"))
@@ -599,6 +731,8 @@ def seal_submission(runtime: object, *, source: str, artifact_digest_value: obje
     if normalized_file_digests is not None:
         event_fields.update(schema=schema, labels=normalized_labels,
                             file_digests=normalized_file_digests)
+    if label_value == "partial":
+        event_fields.update(outcome=PARTIAL_RESULT, labels=normalized_labels)
     _emit(runtime, "done_sealed", **event_fields)
     refusal_count = getattr(runtime, "_done_submit_ownerless_early_refusals", 0)
     if (isinstance(refusal_count, int) and not isinstance(refusal_count, bool)
@@ -619,6 +753,24 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
     intent = getattr(runtime, "_done_submit_pending", None)
     if not isinstance(intent, DoneSubmitIntent):
         intent = request_submission(runtime, source="model")
+    if not intent.accepted:
+        raise DoneCaptureError(intent.refusal_detail)
+    context = getattr(runtime, "_partial_done_coverage", None)
+    if intent.coverage is not None and context is None:
+        raise DoneCaptureError("public change contract is unavailable during capture")
+    if context is not None:
+        from kernel_green_partial_done import normalized_sources
+
+        sources = normalized_sources(sources)
+        parent_sources = normalized_sources(context.parent(sources))
+        final_coverage = context.assess(sources, parent=parent_sources)
+        if final_coverage != intent.coverage:
+            _emit(runtime, "public_change_capture_mismatch", source=intent.source,
+                  **final_coverage.evidence())
+            # A subsequent submission attempt must assess the new bytes from scratch.
+            setattr(runtime, "_done_submit_pending", None)
+            setattr(runtime, "_partial_done_notice", None)
+            raise DoneCaptureError("candidate or public change contract changed after submission intent")
     hook_wiring = getattr(runtime, "_hook_wiring", None)
     if hook_wiring is not None:
         from kernel_hook_wiring import HookBlockedError
@@ -652,11 +804,19 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
         _emit(runtime, "done_labels_unavailable",
               reason=f"completion label generation failed: {type(error).__name__}",
               error_type=type(error).__name__)
+    if intent.coverage is not None:
+        labels.update(_public_change_labels(runtime, intent.coverage))
+        if intent.coverage.unchanged:
+            if out_of_scope:
+                labels["candidate_scope"] = label
+            label = "partial"
+            labels["certification"] = "unverified"
     file_digests = _parallel_file_digests(runtime, sources)
     seal = seal_submission(
         runtime, source=intent.source, artifact_digest_value=stored["artifact_digest"],
         label=label, labels=labels, artifact_stored=stored.get("stored") is True,
         file_digests=file_digests,
+        **({"checked_sources": sources} if getattr(runtime, "_visible_cases", None) is not None else {}),
     )
     setattr(runtime, "_done_submit_artifact_digest", seal.artifact_digest)
     stored_fields: dict[str, object] = {
@@ -666,6 +826,8 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
     }
     if seal.file_digests_json:
         stored_fields.update(schema=seal.schema, file_digests=json.loads(seal.file_digests_json))
+    if seal.label == "partial":
+        stored_fields["outcome"] = PARTIAL_RESULT
     _emit(runtime, "done_submission_stored", **stored_fields)
     return seal
 
@@ -679,7 +841,12 @@ def submit_done(runtime: object, *, source: str, destination: str | Path,
     existing = done_sealed(runtime)
     if existing is not None:
         return existing
-    intent = request_submission(runtime, source=source)
+    intent = getattr(runtime, "_done_submit_pending", None)
+    if (getattr(runtime, "_partial_done_coverage", None) is None
+            or not isinstance(intent, DoneSubmitIntent) or source not in {"model", "host"}):
+        intent = request_submission(runtime, source=source, timeout_seconds=timeout_seconds)
+    if not intent.accepted:
+        raise DoneCaptureError(intent.refusal_detail)
     wait_for_pending_mutations(runtime, timeout_seconds=timeout_seconds)
     # Preserve the first initiator when model and host triggers race.
     if intent.source != source:
@@ -712,7 +879,7 @@ def accepted_decision(runtime: object):
 def pending_decision(runtime: object, *, source: str = "model"):
     """Stage a typed accepted intent; artifact storage and immutable sealing follow."""
     intent = request_submission(runtime, source=source)
-    from kernel_verdict import ACCEPTED, CompletionBasis, CompletionDecision
+    from kernel_verdict import ACCEPTED, NEEDS_WORK, CompletionBasis, CompletionDecision
 
     binding = getattr(runtime, "binding", None)
     try:
@@ -721,6 +888,18 @@ def pending_decision(runtime: object, *, source: str = "model"):
         current_binding = {}
     basis = CompletionBasis.capture("done-submit-pending", current_binding,
                                     evidence=intent.to_dict())
+    if not intent.accepted:
+        from kernel_green_partial_done import REASON
+
+        actions = _ownerless_progress_tool_names(getattr(runtime, "_stateframe_current_request_tool_names", ()))
+        repair_tool = ("done" if intent.notice else
+                       next((action for action in actions if action in _MUTATION_TOOLS), "str_replace"))
+        return CompletionDecision(
+            NEEDS_WORK, basis, accepted=False,
+            reason_codes=(intent.refusal_code or REASON,), detail=intent.refusal_detail,
+            repair_action={"tool": repair_tool, "arguments": {}, "reason": intent.refusal_detail},
+            artifact_preserved=True,
+        )
     return CompletionDecision(
         ACCEPTED, basis, accepted=True, reason_codes=("DONE_SUBMIT_PENDING",),
         detail=reply_detail(runtime, "current candidate will be captured and submitted"), artifact_preserved=True,
@@ -744,21 +923,23 @@ def terminal_from_seal(runtime: object) -> dict[str, object] | None:
     if not isinstance(open_ids, list):
         open_ids = []
     certification = str(labels.get("certification", "unknown")) if isinstance(labels, Mapping) else "unknown"
-    certified = certification.strip().lower() in {"certified", "accepted", "pass", "passed"}
+    partial = seal.label == "partial"
+    result = PARTIAL_RESULT if partial else TERMINAL_RESULT
+    certified = not partial and certification.strip().lower() in {"certified", "accepted", "pass", "passed"}
     terminal = {
-        "result": TERMINAL_RESULT,
-        "outcome": TERMINAL_RESULT,
-        "result_class": TERMINAL_RESULT,
+        "result": result,
+        "outcome": result,
+        "result_class": result,
         "accepted": True,
         "certified": certified,
         "uncertified": not certified,
         "artifact": "STORED",
         "delivery": "STORED",
         "artifact_digest": seal.artifact_digest,
-        "stop_reason": TERMINAL_RESULT,
+        "stop_reason": result,
         "open_ids": open_ids,
         "unresolved_gating_items": open_ids,
-        "behaviour": "SUBMITTED",
+        "behaviour": "unverified" if partial else TERMINAL_RESULT,
         "done_seal": {
             "schema": seal.schema,
             "seal_id": seal.seal_id,
@@ -785,8 +966,9 @@ def terminal_from_seal(runtime: object) -> dict[str, object] | None:
 
 def final_result(runtime: object, fallback: str) -> str:
     """Project the sealed submission as the run result without mutating runtime outcome state."""
-    if done_sealed(runtime) is not None:
-        return TERMINAL_RESULT
+    seal = done_sealed(runtime)
+    if seal is not None:
+        return PARTIAL_RESULT if seal.label == "partial" else TERMINAL_RESULT
     outcome = getattr(runtime, "system_outcome", None)
     if outcome == "blocked" and getattr(getattr(runtime, "continuation", None), "terminal_blocked", False):
         return "CONTINUATION_BLOCKED"
@@ -868,6 +1050,30 @@ def completion_labels(runtime: object, *, certification: object = None) -> dict[
         "catalog": {"status": gate_status, "open_codes": gate_codes},
         "pending_mutations": [str(item)[:120] for item in pending_mutations[:32]],
         "mutation_status": mutation_status,
+    }
+
+
+def _public_change_labels(runtime: object, coverage: Assessment) -> dict[str, object]:
+    from kernel_green_partial_done import witness_status
+
+    verdict = getattr(runtime, "public_test_verdict", None)
+    try:
+        test_status = getattr(verdict(), "state", "unavailable") if callable(verdict) else "unavailable"
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        test_status = "unavailable"
+    try:
+        behavior_status = witness_status(runtime)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        behavior_status = "unavailable"
+    status = "outstanding" if coverage.outstanding else "covered" if coverage.covered else "no_bound_operations"
+    change_coverage = {**coverage.evidence(), "status": status}
+    if coverage.unchanged:
+        change_coverage["unchanged_paths"] = tuple(dict.fromkeys(change.path for change in coverage.unchanged))
+    return {
+        "public_test_status": test_status,
+        "public_change_coverage": change_coverage,
+        "public_behavior_witness": behavior_status,
+        "independent_behavioral_verification": "not_evaluated",
     }
 
 
@@ -982,9 +1188,10 @@ def _safe_labels(values: Mapping[str, object]) -> dict[str, object]:
                         child_value[:120] if isinstance(child_value, str) else child_value)
                 elif isinstance(child_value, Sequence) and not isinstance(
                         child_value, (str, bytes, bytearray)):
-                    nested[_safe_label(child_key)] = [
-                        str(item)[:80] for item in child_value[:16]
-                    ]
+                    if name == "public_change_coverage" and child_key == "unchanged_paths":
+                        nested[child_key] = [item for item in child_value if isinstance(item, str)]
+                    else:
+                        nested[_safe_label(child_key)] = [str(item)[:80] for item in child_value[:16]]
             safe[name] = nested
         elif isinstance(value, (str, int, float, bool)) or value is None:
             safe[name] = value if not isinstance(value, str) else value[:160]
@@ -1095,5 +1302,6 @@ __all__ = [
     "ownerless_early_done_refusal", "pending_decision", "record_ownerless_gate_skipped",
     "project_candidate_tools", "project_final_candidate_tools", "request_submission",
     "reply_detail", "seal_submission", "store_candidate",
-    "submit_done", "submission_pending", "terminal_from_seal", "wait_for_pending_mutations",
+    "settle_pending_mutations", "submit_done", "submit_partial_at_limit", "submission_pending", "terminal_from_seal",
+    "wait_for_pending_mutations",
 ]

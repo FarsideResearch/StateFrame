@@ -60,7 +60,8 @@ def missing_pins(source: str, runners: set[str]) -> list[str]:
         if name not in runners:
             continue
         passed = {keyword.arg for keyword in node.keywords}
-        for keyword in sorted(KEYWORDS - passed):
+        required = KEYWORDS | {"profile_reference"} if name == "_run_checkout" else KEYWORDS
+        for keyword in sorted(required - passed):
             problems.append(f"line {node.lineno}: {name}() does not state {keyword}")
     return problems
 
@@ -69,6 +70,16 @@ def test_changed_defaults_are_well_formed():
     assert CHANGED_DEFAULTS
     for name, change in CHANGED_DEFAULTS.items():
         assert name.startswith("STATEFRAME_") and change.pin and change.keyword.isidentifier()
+
+
+def test_checkout_comparison_requires_the_historical_profile():
+    switches = "stable_tool_head='off', final_cache_layout='off'"
+    assert missing_pins(f"_run_checkout(tree, {switches})", {"_run_checkout"}) == [
+        "line 1: _run_checkout() does not state profile_reference"
+    ]
+    assert missing_pins(
+        f"_run_checkout(tree, {switches}, profile_reference=baseline)", {"_run_checkout"}
+    ) == []
 
 
 def test_every_cross_version_comparison_states_changed_defaults():
@@ -92,3 +103,14 @@ def test_planted_omission_is_caught():
         "    assert before == after\n"
     )
     assert missing_pins(planted, {"capture"}) == ["line 4: capture() does not state final_cache_layout"]
+
+
+def test_resume_comparisons_must_state_each_wire_switch():
+    for missing, present in (("stable_tool_head", "final_cache_layout"),
+                             ("final_cache_layout", "stable_tool_head")):
+        call = f"_run_and_resume(tree, {present}='on')"
+        assert missing_pins(call, {"_run_and_resume"}) == [
+            f"line 1: _run_and_resume() does not state {missing}"
+        ]
+    complete = "_run_and_resume(tree, stable_tool_head='on', final_cache_layout='off')"
+    assert missing_pins(complete, {"_run_and_resume"}) == []

@@ -226,16 +226,19 @@ def test_runtime_root_executor_platform_error_is_cached_and_refused(tmp_path, mo
         raise execute.MutationPlatformError("ldd is unavailable")
 
     monkeypatch.setattr(execute.MutationExecutor, "__init__", reject)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "sample.txt").write_text("first\n")
     runtime = MutationRuntime(level="prebuilt", journal=Journal(tmp_path),
-                              runtime_root=tmp_path)
-    for _ in range(2):
-        with pytest.raises(MutationUnavailable, match="ldd is unavailable"):
-            runtime._ensure_executor()
-    assert calls == [1]
-    runtime._dispatch = lambda *_args: runtime._ensure_executor()
-    reply = runtime.dispatch({"op": "use", "id": "file_facts", "args": "{}"}, "call-1")
-    assert reply.startswith("REFUSED MUTATION_PLATFORM_UNQUALIFIED ")
-    assert "ldd is unavailable" in reply
+                              runtime_root=tmp_path, repo=repo)
+    fields = {"op": "use", "id": "file_facts", "args": json.dumps({
+        "input": {"input_id": "in0"}, "inputs": ["sample.txt"]})}
+    for call_id in ("call-1", "call-2"):
+        reply = runtime.dispatch(fields, call_id)
+        assert reply.startswith("REFUSED MUTATION_PLATFORM_UNQUALIFIED ")
+        assert "ldd is unavailable" in reply
+    with pytest.raises(MutationUnavailable, match="ldd is unavailable"):
+        runtime._ensure_executor()
     assert calls == [1]
 
 

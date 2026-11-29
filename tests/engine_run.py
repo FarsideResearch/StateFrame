@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, IO, Iterator, Sequence
@@ -37,24 +37,34 @@ _PROBE_UNSET = object()
 
 @contextmanager
 def sandbox_test_python(executable: str | os.PathLike[str]) -> Iterator[str]:
-    """Expose a venv Python without aliases or intermediate links hidden by bwrap."""
+    """Use a direct sandboxable interpreter without changing the caller's venv."""
     path = Path(executable)
     selected = path.parent.resolve(strict=True) / path.name
+    source = selected.parent.parent
     if (sys.platform != "linux" or not selected.is_symlink()
-            or not (selected.parent.parent / "pyvenv.cfg").is_file()):
+            or not (source / "pyvenv.cfg").is_file()):
         yield str(selected)
         return
-    # The gate's bin/python -> python3 -> /opt/... chain crosses an unmounted
-    # directory. A direct link keeps the venv prefix and points at the mounted
-    # base interpreter. A unique name lets xdist workers use one gate venv.
+    # Keep the virtualenv prefix while avoiding intermediate links outside
+    # the sandbox's mounts. Existing interpreter entries are shared read-only.
     target = selected.resolve(strict=True)
-    link = selected.with_name(f"stateframe-check-python-{uuid.uuid4().hex}")
-    link.symlink_to(target)
-    try:
+    for name in dict.fromkeys((selected.name, target.name, "python3", "python")):
+        candidate = selected.with_name(name)
+        if candidate == target or (candidate.is_symlink()
+                                   and candidate.parent / candidate.readlink() == target):
+            yield str(candidate)
+            return
+
+    # Unusual virtualenvs may have only an indirect link. Copy the installed
+    # environment into a private directory whose lifetime is this check.
+    with tempfile.TemporaryDirectory(prefix="stateframe-check-python-") as directory:
+        staged = Path(directory) / "venv"
+        shutil.copytree(source, staged, symlinks=True, ignore=shutil.ignore_patterns(
+            "stateframe-check-python-*", "__pycache__",
+        ))
+        link = staged / selected.parent.name / "stateframe-check-python-private"
+        link.symlink_to(target)
         yield str(link)
-    finally:
-        if link.is_symlink() and link.readlink() == target:
-            link.unlink()
 
 
 class EngineRunTimeout(AssertionError):

@@ -90,3 +90,24 @@ def test_fallback_ratio_caps_after_two_calibration_samples() -> None:
     meter.observe_response(4_000, 1_000, 0)
 
     assert meter._fallback_ratio() == (3.0, FALLBACK_SAFETY_MARGIN)
+
+def test_source_count_preflight_is_scoped_to_one_wire(monkeypatch):
+    from kernel_request_diet import plain_wire
+
+    calls = []
+    def tokenize(content):
+        calls.append(content)
+        return [1, 2, 3]
+
+    monkeypatch.setattr("kernel_request_budget._lean_request_limits", lambda *args, **kw: (10, 2))
+    meter = RequestTokenMeter(tokenizer=tokenize, template_overhead_tokens=0)
+    body = {"model": "local", "messages": [{"role": "user", "content": "source bytes"}]}
+    size = len(plain_wire(body))
+    assert meter.measure(body)[1] == "verified_byte_bound"
+    assert meter._measure_with_wire_bytes(body, size, tokenize_limits=(size - 1, 20))[1] == "verified_byte_bound"
+    assert not calls
+    assert meter._measure_with_wire_bytes(body, size, tokenize_limits=(size, 20)) == (3, "tokenize")
+    assert len(calls) == 1
+    assert meter.measure(body)[1] == "verified_byte_bound"
+    offline = RequestTokenMeter(disabled=True)
+    assert offline._measure_with_wire_bytes(body, size, tokenize_limits=(size, 20))[1] == "calibrated_bytes"

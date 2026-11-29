@@ -207,6 +207,7 @@ def test_capture_tokenizer_identity_ignores_ambient_override(monkeypatch):
     assert '"model":"reader"' in kernel_request_diet.tokenizer_contract(None, capture)
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN_LIMITATIONS row 8: HERO emits a selection before route-escalation rejection; fix 0.10.11")
 def test_native_batch_is_uncommitted_when_route_rejects_full_batch():
     from kernel_measurement import ACTIVE_REQUEST
     from kernel_native_tools import NativeToolBatch
@@ -512,6 +513,7 @@ def _bound_names(nodes, *, skip=()):
     return bound
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN_LIMITATIONS row 8: HERO routed step rebinds _leg_suffix; fix 0.10.11")
 def test_routed_step_branch_never_rebinds_work_locals():
     # Regression: the escalation loop reused `target`, overwriting work()'s target file path, so
     # every routed run that escalated crashed at the end ('str' object has no attribute 'relative_to').

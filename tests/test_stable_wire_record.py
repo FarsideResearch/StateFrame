@@ -233,7 +233,11 @@ print(json.dumps({str(p.relative_to(run)):p.read_bytes().hex()
 @pytest.mark.parametrize("final_layout", ["on", "off"])
 def test_allocator_off_request_and_tape_bytes_match_immediate_base(
         tmp_path, tmp_path_factory, final_layout):
-    baseline = pinned_tree("37f0ac81", tmp_path_factory)
+    history = json.loads(Path(__file__).with_name("fixtures").joinpath(
+        "stable_wire_allocator_off_history.json").read_bytes())
+    # The original development checkout and the public parent of the replay
+    # change have different histories. Both produced the recorded file hashes.
+    baseline = pinned_tree(history["public_parent"], tmp_path_factory)
     root = Path(__file__).resolve().parents[1]
     script = r'''
 import json, sys
@@ -276,6 +280,12 @@ print(json.dumps({str(p.relative_to(run)):p.read_bytes().hex()
         assert result.returncode == 0, result.stderr
         outputs.append(json.loads(result.stdout))
     assert outputs[0] == outputs[1]
+    recorded = {name: bytes.fromhex(value) for name, value in outputs[1].items()}
+    assert {name: hashlib.sha256(value).hexdigest() for name, value in recorded.items()} == (
+        history["files_by_final_layout"][final_layout])
+    request = json.loads(recorded["wire/0001.request.json"])
+    assert any(row.get("content", "").startswith("[Current source: pkg/a.py]") and
+               "\nvalue = 1\n[End source window]" in row["content"] for row in request["messages"])
     assert set(outputs[1]) == {"wire/0001.request.json", "wire/0001.response.json", "sends.jsonl"}
     assert "stable_wire_reserves" not in bytes.fromhex(outputs[1]["sends.jsonl"]).decode()
 

@@ -187,6 +187,7 @@ def test_scoped_budget_reader_uses_serialized_limit_when_cache_frame_is_partial(
 
 
 def test_allocation_compares_reference_identity_from_full_host_site(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     path = tmp_path / "pkg" / "reader.py"
     path.parent.mkdir()
     source = "".join(f"value_{index} = {index}\n" for index in range(1, 82))
@@ -252,8 +253,9 @@ def test_allocation_compares_reference_identity_from_full_host_site(monkeypatch,
 @pytest.mark.parametrize("adapter,count", [
     ("csv", 0), ("fixed", 7), ("json", 8), ("ini", 15),
 ])
-def test_adapter_sized_first_child_requests_fit_default_estimate(adapter: str, count: int):
-    """Measure complete synthetic wires with the adapter campaign's site cardinalities."""
+def test_adapter_sized_first_child_requests_fit_default_estimate(adapter: str, count: int, monkeypatch):
+    """Measure the legacy referenced wire at the adapter campaign's site cardinalities."""
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     paths = [f"src/adapters4/adapters/{adapter}_{part}.py" for part in ("reader", "writer")]
     sources = {
         path: "".join(f"line_{number:03d} = value_{number:03d}  # " + "x" * 22 + "\n"

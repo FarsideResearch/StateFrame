@@ -7,14 +7,10 @@ the frame receipt was already satisfied.  The post-owner re-verify compared the 
 kept every page and the ``read`` tool.  The engine stopped with ENGINE_ERROR while
 preparing request 14.
 
-The reconciliation raises unless the regression is exactly a late or unqualifiable
-deferral: every previously proven page is still delivered (per-path evidence, because an
-unsatisfied receipt stamps FAILED on every row) or declared deferred by a notice that is
-on the wire, ``read`` is admitted, and no other proof failure exists.
+The reconciliation records both genuine loss and late deferral. The verdict
+distinguishes verified pages, declared deferrals and usable read routes.
 """
 from types import SimpleNamespace
-
-import pytest
 
 import kernel_request_source_window as window
 
@@ -164,31 +160,30 @@ def test_late_deferral_is_advisory():
     assert TARGET in fields["message"]
 
 
-def test_late_deferral_real_loss_still_raises():
+def test_late_deferral_real_loss_is_logged():
     # A page COMPLETE before admission that is neither delivered nor deferred afterwards
-    # is a genuine loss: keep raising, and name the page.
+    # is a genuine loss and names the page.
     runtime, events = _runtime()
     capture = SimpleNamespace()
     previous = _complete_receipt(TARGET, SIBLING)
     final = _late_deferral_receipt(deferred=(TARGET,), kept=(), units=0)
-    with pytest.raises(RuntimeError, match="lost after owner admission") as info:
-        window.reconcile_owner_source_delivery(
-            runtime, capture, previous, final, tools=[READ_TOOL])
-    assert SIBLING in str(info.value)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, previous, final, tools=[READ_TOOL])
+    assert verdict["genuine_loss"] is True
     assert capture.request_source_delivery_regression["lost_paths"] == [SIBLING]
-    assert events == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
-def test_read_tool_dropped_by_admission_still_raises():
+def test_read_tool_dropped_by_admission_is_logged():
     # Deferred pages need the read route; an admission that dropped `read` lost it.
     runtime, _events = _runtime()
     capture = SimpleNamespace()
     previous = _complete_receipt(TARGET, SIBLING)
     final = _late_deferral_receipt(
         deferred=(TARGET,), kept=(SIBLING,), read_tool_available=False, units=3)
-    with pytest.raises(RuntimeError, match="read tool dropped by admission"):
-        window.reconcile_owner_source_delivery(
-            runtime, capture, previous, final, tools=[EDIT_TOOL])
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, previous, final, tools=[EDIT_TOOL])
+    assert verdict["genuine_loss"] is True
     assert capture.request_source_delivery_regression["read_tool_dropped"] is True
 
 
@@ -207,21 +202,21 @@ def test_satisfied_or_never_satisfied_receipts_are_not_reconciled():
     assert not hasattr(capture, "request_source_delivery_regression")
 
 
-def test_unexplained_receipt_failure_still_raises():
+def test_unexplained_receipt_failure_is_logged():
     # Nothing delivered before, nothing deferred now, but the final receipt failed for a
-    # reason the reconciliation does not qualify: keep the fail-closed stop.
+    # reason the reconciliation does not qualify.
     runtime, events = _runtime()
     capture = SimpleNamespace()
     final = dict(_complete_receipt(), status="UNKNOWN", proof_status="FAILED",
                  proof_failures=[{"kind": "workspace_authorization_unverified",
                                   "status": "UNVERIFIED"}])
-    with pytest.raises(RuntimeError, match="workspace_authorization_unverified"):
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(), final, tools=[READ_TOOL])
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(), final, tools=[READ_TOOL])
+    assert verdict["genuine_loss"] is True
     verdict = capture.request_source_delivery_regression
     assert verdict["reason"] == "final_receipt_unsatisfied"
     assert verdict["unexplained_failure_kinds"] == ["workspace_authorization_unverified"]
-    assert events == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
 def test_receipt_keys_are_normalized():
@@ -258,16 +253,16 @@ def test_envelope_over_budget_target_page_defers_without_crash(tmp_path):
     assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
     # Control: a second page that was COMPLETE before and is now nowhere is a loss.
-    with pytest.raises(RuntimeError, match=TARGET):
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(SIBLING, TARGET), final, tools=tools)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(SIBLING, TARGET), final, tools=tools)
+    assert verdict["genuine_loss"] is True
 
 
 def test_deferral_without_notice_on_wire_is_a_loss(tmp_path):
     # R2 body 1: the deferral was never written to the wire (no upsert ran). The model
     # has neither the page it had last request nor a statement that it was deferred, so
     # `deferred_source_notice_unverified` names the path but must not fold it into the
-    # declared deferrals: raise, naming the page.
+    # declared deferrals.
     tools = [READ_TOOL, EDIT_TOOL]
     root, runtime, events, messages = _envelope_deferral_wire(tmp_path, tools=tools, notice=False)
     final = _verify(root, runtime, messages, tools)
@@ -277,21 +272,19 @@ def test_deferral_without_notice_on_wire_is_a_loss(tmp_path):
     assert kinds["deferred_source_notice_unverified"]["read_tool_available"] is True
 
     capture = SimpleNamespace()
-    with pytest.raises(RuntimeError, match="pages absent from the admitted request") as info:
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(SIBLING), final, tools=tools)
-    assert SIBLING in str(info.value)
-    assert "without a notice on the wire" in str(info.value)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(SIBLING), final, tools=tools)
+    assert verdict["genuine_loss"] is True
     verdict = capture.request_source_delivery_regression
     assert verdict["lost_paths"] == [SIBLING]
     assert verdict["undeclared_deferred_paths"] == [SIBLING]
     assert verdict["deferred_notice_on_wire"] is False
-    assert _harden8_kinds(events) == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
 def test_notice_on_wire_but_read_absent_is_a_loss(tmp_path):
     # Sibling of the above: the notice is present but admission dropped `read`, so the
-    # deferred page has no retrieval route. Raise as a dropped read tool.
+    # deferred page has no retrieval route.
     tools = [EDIT_TOOL]
     root, runtime, _events, messages = _envelope_deferral_wire(tmp_path, tools=tools, notice=True)
     final = _verify(root, runtime, messages, tools)
@@ -300,9 +293,9 @@ def test_notice_on_wire_but_read_absent_is_a_loss(tmp_path):
     assert final["read_tool_available"] is False
 
     capture = SimpleNamespace()
-    with pytest.raises(RuntimeError, match="read tool dropped by admission"):
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(SIBLING), final, tools=tools)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(SIBLING), final, tools=tools)
+    assert verdict["genuine_loss"] is True
     assert capture.request_source_delivery_regression["read_tool_dropped"] is True
 
 
@@ -332,7 +325,7 @@ def test_kept_page_with_unqualified_deferral_is_advisory_on_real_wire(tmp_path):
     assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
-def test_truncated_kept_page_on_real_wire_raises(tmp_path):
+def test_truncated_kept_page_on_real_wire_is_logged(tmp_path):
     # Same wire, but admission truncated the kept page: its proof fails for that path,
     # so the page is lost even though a late deferral is also present.
     tools = [READ_TOOL, EDIT_TOOL]
@@ -348,12 +341,11 @@ def test_truncated_kept_page_on_real_wire_raises(tmp_path):
         final["proof_failures"])
 
     capture = SimpleNamespace()
-    with pytest.raises(RuntimeError, match="pages absent from the admitted request") as info:
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(TARGET), final, tools=tools)
-    assert TARGET in str(info.value)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(TARGET), final, tools=tools)
+    assert verdict["genuine_loss"] is True
     assert capture.request_source_delivery_regression["lost_paths"] == [TARGET]
-    assert _harden8_kinds(events) == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
 def _partial_target_plus_unselected_deferral_wire(tmp_path, *, tools, notice_paths=None):
@@ -416,7 +408,7 @@ def test_prior_verified_deferral_plus_late_second_deferral_is_advisory_on_real_w
 def test_prior_verified_deferral_missing_from_notice_is_a_loss_on_real_wire(tmp_path):
     # Control for the above: the notice on the wire names only the new page. The target
     # the model was promised a read route for is neither delivered nor declared deferred
-    # anywhere on this wire: raise, naming it.
+    # anywhere on this wire.
     tools = [READ_TOOL, EDIT_TOOL]
     root, runtime, events, messages = _partial_target_plus_unselected_deferral_wire(
         tmp_path, tools=tools, notice_paths=[TARGET])
@@ -428,12 +420,11 @@ def test_prior_verified_deferral_missing_from_notice_is_a_loss_on_real_wire(tmp_
 
     previous = _late_deferral_receipt(deferred=(SIBLING,), units=1)
     capture = SimpleNamespace()
-    with pytest.raises(RuntimeError, match="pages absent from the admitted request") as info:
-        window.reconcile_owner_source_delivery(
-            runtime, capture, previous, final, tools=tools)
-    assert SIBLING in str(info.value)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, previous, final, tools=tools)
+    assert verdict["genuine_loss"] is True
     assert capture.request_source_delivery_regression["lost_paths"] == [SIBLING]
-    assert _harden8_kinds(events) == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]
 
 
 def test_undeclared_deferral_message_names_the_pages():
@@ -450,12 +441,10 @@ def test_undeclared_deferral_message_names_the_pages():
              "notice_present": False, "read_tool_available": True},
             {"kind": "deferred_source_path_unselected", "paths": [TARGET]},
         ])
-    with pytest.raises(RuntimeError, match="deferred without a notice on the wire") as info:
-        window.reconcile_owner_source_delivery(
-            runtime, capture, _complete_receipt(), final, tools=[READ_TOOL])
-    assert TARGET in str(info.value)
-    assert "status=" not in str(info.value)
+    verdict = window.reconcile_owner_source_delivery(
+        runtime, capture, _complete_receipt(), final, tools=[READ_TOOL])
+    assert verdict["genuine_loss"] is True
     verdict = capture.request_source_delivery_regression
     assert verdict["reason"] == "final_receipt_unsatisfied"
     assert verdict["undeclared_deferred_paths"] == [TARGET]
-    assert events == []
+    assert _harden8_kinds(events) == ["harden8_advisory_failure"]

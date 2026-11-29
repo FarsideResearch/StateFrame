@@ -1,6 +1,7 @@
 """Live allocator cutover: the certified wire alone owns source membership."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -8,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from _journal import measurement_events
-from kernel_working_set_stop import MANDATORY_ENVELOPE_REASONS, ReasonCode
+from _journal import journal_bytes, measurement_events
+from kernel_working_set_stop import ReasonCode
 
 
 def test_previous_mode_survives_acceptance_checkpoint_and_replay(monkeypatch):
@@ -157,7 +158,7 @@ def test_full_repeat_batch_accounting_never_claims_unchanged_delivery(monkeypatc
     row["delivery"]["working_set_repeat_capture"] = False
     assert not UnboundedProgressWatch._unchanged_read_batch([row])
     row["delivery"]["working_set_repeat_capture"] = True
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     assert not UnboundedProgressWatch._unchanged_read_batch([row])
 
 
@@ -233,6 +234,21 @@ def hook(tmp_path, monkeypatch):
     return run, capture, runtime, body
 
 
+def test_pageable_source_reports_capacity_for_the_certified_wire(hook, monkeypatch):
+    from kernel_working_set_live import prepare_live
+
+    _, capture, runtime, envelope = hook
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+    _, prepared = prepare_live(capture, runtime, envelope, dialect="llama.cpp", reasoning_mode="on")
+    events = [json.loads(line) for line in capture.journal.path.read_text().splitlines()]
+    capacity, = [event for event in events if event["kind"] == "working_set_capacity"]
+    assert capacity["body_sha256"] == hashlib.sha256(prepared.wire).hexdigest()
+    assert capacity["prompt_tokens"] == prepared.measurement.prompt_tokens
+    assert capacity["measurement_method"] == prepared.measurement.method
+    assert capacity["prompt_limit"] == prepared.rendered.certificate.snapshot.prompt_limit
+    assert capacity["byte_limit"] == prepared.cap >= len(prepared.wire)
+
+
 def test_validator_mutation_is_rejected_before_seal(hook):
     from kernel_request_seal import RequestSealError
     run, capture, _, _ = hook
@@ -244,49 +260,53 @@ def test_validator_mutation_is_rejected_before_seal(hook):
     assert getattr(capture, "qualified_request", None) is None
 
 
-def test_mandatory_overflow_is_durable_blocked_not_err(hook, monkeypatch):
+def test_system_and_tool_overflow_is_durable_blocked(hook, monkeypatch):
     from kernel_working_set_stop import WorkingSetSuspended
     from kernel_working_set_state import WorkingSetState
-    run, capture, runtime, _ = hook
+
+    run, _, runtime, _ = hook
     monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", 1)
     with pytest.raises(WorkingSetSuspended) as stopped:
         run(lambda *a, **k: {})
-    assert stopped.value.outcome()["result"] == "BLOCKED"
-    assert runtime.working_set_state.suspension is not None
+    outcome = stopped.value.outcome()
+    assert outcome["reason_code"] == "SYSTEM_TOOL_SURFACE_OVER_CAP"
+    assert outcome["suspension"]["proof"]["verified"] is True
     saved = runtime.working_set_state.checkpoint()
     assert WorkingSetState.from_checkpoint(saved).checkpoint() == saved
-    rows = [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
+    rows = [json.loads(line) for line in journal_bytes(runtime.journal.path).splitlines()]
     assert any(row["kind"] == "working_set_blocked" for row in rows)
     assert not any(row["kind"] == "qualified_request_sealed" for row in rows)
 
 
 @pytest.mark.parametrize("reason", [reason for reason in ReasonCode
-                                   if reason not in MANDATORY_ENVELOPE_REASONS])
-def test_non_floor_refusal_crosses_qualification_as_durable_suspension(hook, monkeypatch, reason):
+                                   if reason is not ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP])
+def test_allocator_exhaustion_reaches_final_validation_with_a_notice(hook, monkeypatch, reason):
+    from kernel_working_set_omission import NOTICE
     from kernel_working_set_prepare import Blocked
-    from kernel_working_set_state import WorkingSetState
-    from kernel_working_set_stop import WorkingSetSuspended
 
-    run, capture, runtime, _ = hook
+    run, _, runtime, _ = hook
     monkeypatch.setattr("kernel_working_set_prepare.prepare_candidate",
                         lambda snapshot, **kwargs: Blocked(reason, 0, 0, snapshot.byte_cap, ()))
-    with pytest.raises(WorkingSetSuspended) as stopped:
-        run(lambda *a, **k: {})
-    outcome = stopped.value.outcome()
-    assert outcome["result"] == "BLOCKED" and outcome["resumable"]
-    assert outcome["suspension"]["reason_code"] == reason.value
-    assert outcome["suspension"]["proof"] is None
-    saved = runtime.working_set_state.checkpoint()
-    assert WorkingSetState.from_checkpoint(saved).checkpoint() == saved
-    rows = [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
-    blocked, = [row for row in rows if row["kind"] == "working_set_blocked"]
-    assert blocked["suspension"] == outcome["suspension"]
-    assert "mandatory_envelope_blob_ref" not in blocked
-    assert not any(row["kind"] == "qualified_request_sealed" for row in rows)
-    assert getattr(capture, "qualified_request", None) is None
+
+    class ReachedValidators(Exception):
+        pass
+
+    def inspect(body, *args, **kwargs):
+        assert any(row.get("content") == NOTICE for row in body["messages"])
+        raise ReachedValidators
+
+    with pytest.raises(ReachedValidators):
+        run(inspect)
+    rows = [json.loads(line) for line in journal_bytes(runtime.journal.path).splitlines()]
+    omission, = [row for row in rows if row["kind"] == "working_set_omission"]
+    assert reason.value in omission["reasons"]
+    assert not any(row["kind"] == "working_set_blocked" for row in rows)
 
 
-def test_on_never_calls_legacy_fitters_or_cache_callbacks(hook, monkeypatch):
+@pytest.mark.parametrize("shipped_default", [False, True], ids=["explicit-on", "shipped-default"])
+def test_on_never_calls_legacy_fitters_or_cache_callbacks(hook, monkeypatch, shipped_default):
+    if shipped_default:
+        monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
     run, _, _, _ = hook
     def forbidden(*args, **kwargs):
         pytest.fail("legacy source selector ran on ON")
@@ -314,9 +334,12 @@ def test_admitted_reads_reach_real_qualified_hook(hook, tmp_path, monkeypatch, c
     from test_read_receipts_admission import big_file, read
     from kernel_working_set_proof import verify_certificate
     run, _, runtime, body = hook
-    monkeypatch.setattr(admission, "request_byte_cap", lambda: 12_000)
-    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", 12_000)
-    runtime.working_set_fixed_bytes = 5_000
+    byte_cap = 12_000
+    monkeypatch.setattr(admission, "request_byte_cap", lambda: byte_cap)
+    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", byte_cap)
+    # This synthetic admission path uses a fixed estimate. Reserve space for
+    # the batch's refusal replies before spending the allowance on source.
+    runtime.working_set_fixed_bytes = 7_000 if count > 1 else 5_000
     runtime.retained = runtime.step_ledger = None
     results = []
     for index in range(count):
@@ -340,6 +363,23 @@ def test_admitted_reads_reach_real_qualified_hook(hook, tmp_path, monkeypatch, c
         replies.append({"role": "tool", "tool_call_id": call_id, "content": result[1]})
     body["messages"][-1:-1] = [{"role": "assistant", "content": None,
                                 "tool_calls": calls}, *replies]
+    # Final preparation can page an over-cap read only when the final read
+    # surface and owner protocol authorize a revision-bound route.
+    body["tools"] = [{"type": "function", "function": {"name": "read",
+        "parameters": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"}, "expected_revision": {"type": "string"}}}}}]
+    frame_message = next(row for row in body["messages"]
+                         if isinstance(row.get("content"), str)
+                         and row["content"].startswith("[StateFrame]"))
+    frame_payload = json.loads(frame_message["content"].split("\n", 1)[1])
+    frame_payload.setdefault("state", {}).setdefault("framefit5", {})[
+        "owner_protocol"] = {"admitted_actions": ["read"]}
+    frame_message["content"] = "[StateFrame]\n" + json.dumps(frame_payload)
+    # Admission above intentionally runs at 12 KB. The final synthetic body
+    # also carries all refused tool replies, so give qualification its actual
+    # 20 KB envelope while preserving the read-admission assertions.
+    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", 20_000)
     captured = []
     original = live.prepare_live
     def record(*args, **kwargs):
@@ -355,7 +395,7 @@ def test_admitted_reads_reach_real_qualified_hook(hook, tmp_path, monkeypatch, c
         run(observed)
     prepared, = captured
     assert verify_certificate(prepared.wire, prepared.rendered.certificate)
-    assert len(prepared.wire) <= 12_000
+    assert len(prepared.wire) <= min(byte_cap, 20_000)
     certificate = prepared.rendered.certificate
     due = [slot for slot in certificate.snapshot.sources if slot.state == "DUE"]
     assert len(due) == sum(result[0] == "OK" for _, result, _ in results)

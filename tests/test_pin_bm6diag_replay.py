@@ -40,7 +40,10 @@ def _source_root(tmp_path, cases):
 def _runtime(root, recorded):
     runtime = StateFrameRuntime.__new__(StateFrameRuntime)
     events = []
-    runtime.journal = SimpleNamespace(emit=lambda kind, **fields: events.append({"kind": kind, **fields}))
+    audit = root.parent / "audit"
+    audit.mkdir(exist_ok=True)
+    runtime.journal = SimpleNamespace(path=audit / "events.jsonl",
+        emit=lambda kind, **fields: events.append({"kind": kind, **fields}))
     runtime.owner = SimpleNamespace(root=root, _receipts=[], workspace_revision=8)
     runtime.owner.receipt = lambda kind, intent, fingerprint, result, **fields: (
         runtime.owner._receipts.append({"request_id": runtime.current_request_id,
@@ -88,6 +91,7 @@ def _menu(runtime, case):
     assert ("read" in final_names) == ("read" in names)
     if runtime.native_batch is None:
         note_provider_request(runtime, messages)
+        runtime._last_wire_messages_for_reads = messages
     return names, json.dumps({"messages": messages, "tools": tools},
                              separators=(",", ":")).encode()
 
@@ -125,9 +129,12 @@ def _dispatch(runtime, case, index):
     assert result == "OK"
     if row is not None:
         assert delivery["revision"] == row["revision"]
-    assert delivery["unchanged_since_request"] is True
-    assert delivery["requested_bytes_delivered"] == 0
-    assert observation.startswith("[read] ")
+    # The archived frames carry partial source windows. A cached revision
+    # alone cannot satisfy any of these whole-file requests.
+    expected = (runtime.owner.root / path).read_bytes()
+    assert delivery["unchanged_since_request"] is False
+    assert delivery["requested_bytes_delivered"] == len(expected)
+    assert observation.startswith("[read page] ") and expected.decode() in observation
     return runtime.owner._receipts[-1]
 
 
@@ -176,6 +183,42 @@ def _replay(tmp_path, monkeypatch):
     return runtime, watch, events, cases, counters
 
 
+def test_whole_recorded_page_can_be_reused_when_it_remains_on_wire(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "on")
+    monkeypatch.setenv("STATEFRAME_DELIVER_REQUESTED_BYTES", "on")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
+    recorded = _recorded()
+    first = recorded["cases"][0]
+    runtime, _events = _runtime(_source_root(tmp_path, [first]), recorded)
+    _case(runtime, first)
+    args = first["calls"][0]
+    path = args["path"]
+
+    def read(request):
+        return dispatch_live_read(
+            runtime.owner.root, runtime.owner.root / path, path, path, 0, args=request,
+            measurement=runtime, step=1, bolt=runtime.owner, policy=None, resolved_path=path)
+
+    _menu(runtime, first)
+    status, page, _, delivered = read(args)
+    size = (runtime.owner.root / path).stat().st_size
+    assert status == "OK" and delivered["requested_bytes_delivered"] == size
+    note_provider_request(runtime, [{"role": "tool", "content": page}])
+    # A differently requested full page carries the same bytes into the next request.
+    status, exact_page, _, explicit = read({**args, "start_line": 1, "end_line": delivered["total_lines"]})
+    assert status == "OK" and explicit["requested_bytes_delivered"] == size
+    assert exact_page != page
+    messages = [{"role": "tool", "content": exact_page}]
+    note_provider_request(runtime, messages)
+    runtime._last_wire_messages_for_reads = messages
+    runtime.current_request_id = "repeat"
+    status, notice, _, reused = read(args)
+    assert status == "OK" and notice.startswith("[read] ")
+    assert reused["revision"] == delivered["revision"]
+    assert reused["read_dedup"]["status"] == "UNCHANGED_VISIBLE"
+    assert reused["requested_bytes_delivered"] == 0
+
+
 def test_recorded_bm6diag_default_read_survives_request_16(tmp_path, monkeypatch):
     runtime, watch, events, cases, counters = _replay(tmp_path, monkeypatch)
     assert [row[2] for row in counters] == [True, True, True, True]
@@ -202,7 +245,8 @@ def test_default_rereads_still_stall_in_bounded_requests(tmp_path, monkeypatch):
                 runtime.owner.root, runtime.owner.root / path, path, path, 0,
                 args=case["calls"][0], measurement=runtime, step=100 + requests,
                 bolt=runtime.owner, policy=None, resolved_path=path)
-            assert result == "OK" and delivery["requested_bytes_delivered"] == 0
+            assert result == "OK"
+            assert delivery["requested_bytes_delivered"] == (runtime.owner.root / path).stat().st_size
         boundary += 1
         stop_unbounded_no_progress(runtime, watch, boundary=boundary)
     assert runtime.system_outcome == "stalled"

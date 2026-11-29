@@ -871,7 +871,8 @@ def test_content_wire_ids_use_seed_step_content_and_same_content_ordinal():
     assert other_task != first
 
 
-def test_wire_ids_rederive_from_disk_replayed_action_receipt_history(tmp_path, fresh_reason_log):
+@pytest.mark.usefixtures("fresh_reason_log")
+def test_wire_ids_rederive_from_disk_replayed_action_receipt_history(tmp_path):
     from kernel_continuation_journal import ContinuationJournal
     from kernel_continuation_runtime import _wire_effect_id, _wire_effect_ordinal
     from kernel_wire_identity import action_receipt_ordinal, action_receipt_wire_id
@@ -1986,7 +1987,8 @@ def test_planted_example_requires_a_completed_engine_run(tmp_path, overrides):
 
 
 def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
-                          *, observer: bool = False, package_root: Path | None = None):
+                          *, observer: bool = False, package_root: Path | None = None,
+                          profile: Path | None = None):
     import os
     from engine_run import run_monitored
     import sys
@@ -2022,6 +2024,8 @@ def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         "--quiet", "--json",
     ]
+    if profile is not None:
+        arguments.extend(("--profile", str(profile)))
     try:
         if package_root is None:
             cli.main(arguments)
@@ -2101,10 +2105,17 @@ def test_cached_prefix_guard_rejects_a_changed_system_message_or_reordered_tools
 
 
 @pytest.mark.host_sandbox
-def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override", [None, 4096], ids=["shipped", "bounded"])
+def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp_path, monkeypatch, override):
+    from stateframe import profiles
     from stateframe.engine import kernel_provider_dialect
 
     monkeypatch.delenv("STATEFRAME_PROVIDER", raising=False)
+    profile = None
+    if override is not None:
+        profile = tmp_path / "bounded.json"
+        switches = {**profiles.load(profiles.DEFAULT), "REACT_REASONING_BUDGET_TOKENS": str(override)}
+        profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": switches}))
     original_probe = kernel_provider_dialect.bounded_json_probe
     failed_probes = []
 
@@ -2116,10 +2127,11 @@ def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp
 
     monkeypatch.setattr(kernel_provider_dialect, "bounded_json_probe", probe)
     _, requests, _ = _run_scripted_example(
-        monkeypatch, "discount_bug", EXAMPLES["discount_bug"], tmp_path / "run")
+        monkeypatch, "discount_bug", EXAMPLES["discount_bug"], tmp_path / "run", profile=profile)
     assert failed_probes, "the provider discovery timeout was not injected"
     assert requests
-    assert all(request.get("reasoning_budget_tokens") == 4096 for request in requests)
+    expected = -1 if override is None else override
+    assert all(request.get("reasoning_budget_tokens") == expected for request in requests)
 
 
 @pytest.mark.host_sandbox

@@ -21,10 +21,17 @@ import kernel_source_delivery as source
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _measurement(root: Path):
+    from kernel_measurement import AuditJournal
+
+    return SimpleNamespace(journal=AuditJournal(root / "measurements", "read-types", {}),
+                           retained=None, step_ledger=None)
+
+
 def _read(path: Path, *, args: dict[str, object] | None = None,
           measurement: object | None = None):
     delivery: dict[str, object] = {}
-    measurement = measurement or SimpleNamespace(journal=None, retained=None, step_ledger=None)
+    measurement = measurement or _measurement(path.parent)
     result = reads.execute_read(
         path.parent, path, path.name, path.name, 0,
         args=args or {"path": path.name}, measurement=measurement,
@@ -612,22 +619,15 @@ def test_react_repair_read_receipts_do_not_leak_across_missing_path(tmp_path, mo
         {"kind": "REFUSED", "code": "binary_file"},
         {"kind": "ACCEPTED"},
     ]
-    import ast
+    from _journal import measurement_events
 
-    tree = ast.parse((ROOT / "src/stateframe/engine/probes/react_repair.py").read_text())
-    step_loop = next(node for node in ast.walk(tree)
-                     if isinstance(node, ast.For)
-                     and isinstance(node.target, ast.Name) and node.target.id == "step"
-                     and isinstance(node.iter, ast.Call)
-                     and isinstance(node.iter.func, ast.Name)
-                     and node.iter.func.id == "step_indices")
-    first_statement = step_loop.body[0]
-    assert (isinstance(first_statement, ast.Assign)
-            and len(first_statement.targets) == 1
-            and isinstance(first_statement.targets[0], ast.Name)
-            and first_statement.targets[0].id == "_read_result"
-            and isinstance(first_statement.value, ast.Constant)
-            and first_statement.value.value is None)
+    events = measurement_events(tmp_path / "run")
+    attempts = [row for row in events if row["kind"] == "read_attempt"]
+    results = [row for row in events if row["kind"] == "read_result"]
+    assert [row["path"] for row in attempts] == [a["arguments"]["path"] for a in actions]
+    assert [row["attempt_id"] for row in results] == [row["attempt_id"] for row in attempts]
+    assert [row["status"] for row in results] == ["BINARY_FILE", "MISSING", "BINARY_FILE", "OK"]
+    assert [bool(row.get("capture_id")) for row in results] == [False, False, False, True]
 
 
 def test_read_uses_the_opened_regular_descriptor_after_path_replacement(tmp_path, monkeypatch):
@@ -669,7 +669,7 @@ def test_paged_reads_use_checked_disk_loads_and_exact_cache_paths(tmp_path, monk
     raw = b"first\nsecond\nthird\n"
     path = tmp_path / "source.txt"
     path.write_bytes(raw)
-    runtime = SimpleNamespace(journal=None, retained=None, step_ledger=None)
+    runtime = _measurement(tmp_path)
     actual = reads._read_regular_file
     loads: list[Path] = []
 
@@ -696,3 +696,46 @@ def test_paged_reads_use_checked_disk_loads_and_exact_cache_paths(tmp_path, monk
     pinned, _ = _read(path, args={"path": path.name, "expected_revision": revision},
                       measurement=runtime)
     assert pinned[0] == "OK" and len(loads) == 3
+
+
+@pytest.mark.parametrize("journal_state", ["absent", "unwritable"])
+def test_read_with_unavailable_capture_journal_withholds_source(tmp_path, monkeypatch, journal_state):
+    from kernel_working_set_state import state_for
+
+    path = tmp_path / "private.txt"
+    path.write_text("private test content\n")
+    runtime = _measurement(tmp_path)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    diagnostics = []
+
+    with monkeypatch.context() as failing:
+        if journal_state == "absent":
+            failing.setattr(runtime, "journal", None)
+        else:
+            actual_emit = runtime.journal.emit
+
+            def fail_capture(kind, **fields):
+                if kind in {"working_set_capture", "read_capture_failed"}:
+                    raise OSError("diagnostic storage unavailable")
+                return actual_emit(kind, **fields)
+
+            failing.setattr(runtime.journal, "emit", fail_capture)
+        failing.setattr("kernel_reason_log.emit_refusal",
+                        lambda component, **fields: diagnostics.append((component, fields)))
+        (status, observation, payload), metadata = _read(path, measurement=runtime)
+
+    assert status == "ERROR" and payload is None
+    assert "private test content" not in observation
+    assert metadata["failure_class"] == "capture_failed"
+    assert metadata["delivery_status"] == "WITHHELD"
+    assert metadata["requested_bytes_delivered"] == 0
+    assert not getattr(runtime, "read_capture_ledger", ())
+    assert not state_for(runtime).active_obligations()
+    (component, detail), = diagnostics
+    assert component == "read_capture" and detail["journal"] is False
+    assert "private test content" not in str(detail)
+
+    (status, observation, _), _ = _read(path, measurement=runtime)
+    assert status == "OK" and "private test content" in observation
+    capture, = runtime.read_capture_ledger.all()
+    assert capture.capture_ordinal == state_for(runtime).event_ordinal == 1

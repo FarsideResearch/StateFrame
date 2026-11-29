@@ -29,6 +29,92 @@ def _raise(error: BaseException):
     return raised
 
 
+@pytest.mark.parametrize("green_open", [False, True])
+@pytest.mark.parametrize("has_job", [False, True])
+def test_stall_and_route_keep_only_current_read_only_host_tools(monkeypatch, green_open, has_job):
+    read_only = _tool("mcp_fixture__echo")
+    read_only["function"]["parameters"] = {
+        "type": "object", "properties": {"value": {"type": "string"}},
+    }
+    recovery = _tool("read")
+    job = _tool("job_wait")
+    definitions = {
+        "mcp_fixture__echo": SimpleNamespace(writes="none"),
+        "mcp_fixture__blocked": SimpleNamespace(writes="none"),
+        "mcp_fixture__other": SimpleNamespace(writes="none"),
+        "mcp_fixture__write": SimpleNamespace(writes="workspace"),
+    }
+    host = SimpleNamespace(
+        custom=definitions, names={*definitions, "job_wait"},
+        offered=lambda name: name in definitions or (name == "job_wait" and has_job),
+    )
+    runtime, _ = _journal()
+    runtime.tool_surface_allows = lambda name: name != "mcp_fixture__blocked"
+    runtime._completion_owner_full_tools = [recovery]
+    runtime._unit_policy = SimpleNamespace(allowed_tools={
+        "read", "job_wait", "mcp_fixture__echo", "mcp_fixture__blocked",
+        "mcp_fixture__write", "mcp_fixture__unknown",
+    })
+    monkeypatch.setattr(kernel_agent_tools, "_active", host)
+    monkeypatch.setattr(owner, "_green_current", lambda _: green_open)
+    monkeypatch.setattr(owner, "open_ids", lambda _: ("r1",))
+    monkeypatch.setattr(owner, "stall_open_work_actions", lambda *_: ({"tool": "read"},))
+    monkeypatch.setattr(owner, "legal_next_actions",
+                        lambda *_args, **_kwargs: ({"tool": "read", "arguments": {}},))
+    offered = [
+        recovery, read_only, job, *(_tool(name) for name in (
+            "mcp_fixture__blocked", "mcp_fixture__other", "mcp_fixture__write", "mcp_fixture__unknown",
+        )),
+    ]
+    expected = [recovery]
+    if green_open:
+        expected.append(read_only)
+        if has_job:
+            expected.append(job)
+
+    live = owner.project_stall_open_work(runtime, offered)
+    assert live == expected
+    assert owner.align_tools_to_completion_route(runtime, live) == expected
+    assert runtime._completion_owner_dispatch_tools == expected
+    names = [tool["function"]["name"] for tool in expected]
+    assert owner._completion_route_surface_error_uncached(runtime, names) is None
+    if green_open:
+        error = owner._completion_route_surface_error_uncached(runtime, [*names, "mcp_fixture__write"])
+        assert error is not None and "completion route invariant failed" in error
+        host.offered = lambda name: name in definitions
+        route = owner.completion_route_decision(runtime, offered_host_tools=live)
+        assert route.tool_schemas == (recovery, read_only)
+
+
+@pytest.mark.parametrize(("green_open", "holder", "allowed", "keep_recall"), [
+    pytest.param(True, True, True, True, id="live"),
+    pytest.param(True, False, True, False, id="absent-holder"),
+    pytest.param(True, True, False, False, id="dispatch-denied"),
+    pytest.param(False, True, True, False, id="red"),
+])
+def test_stall_and_route_keep_live_generated_recall(monkeypatch, green_open, holder, allowed, keep_recall):
+    from kernel_generated_context import tool_surface
+
+    monkeypatch.setenv("KERNEL_GENERATED_ARTIFACTS", "1")
+    recovery = _tool("read")
+    offered = tool_surface([recovery])
+    runtime, _ = _journal()
+    runtime.generated = object() if holder else None
+    runtime.tool_surface_allows = lambda name: name == "read" or allowed
+    monkeypatch.setattr(kernel_agent_tools, "_active", None)
+    monkeypatch.setattr(owner, "_green_current", lambda _: green_open)
+    monkeypatch.setattr(owner, "open_ids", lambda _: ("r1",))
+    monkeypatch.setattr(owner, "stall_open_work_actions", lambda *_: ({"tool": "read"},))
+    monkeypatch.setattr(owner, "legal_next_actions",
+                        lambda *_args, **_kwargs: ({"tool": "read", "arguments": {}},))
+
+    expected = offered[:] if keep_recall else [recovery]
+    projected = owner.project_stall_open_work(runtime, offered)
+    assert projected == expected
+    assert owner.align_tools_to_completion_route(runtime, projected) == expected
+    assert runtime._completion_owner_dispatch_tools == expected
+
+
 def _bind_inputs():
     tool = _tool("read")
     contract = {
@@ -48,6 +134,68 @@ def _bind_inputs():
         "tool_schema_digest": owner._digest([tool]),
     }
     return capture, surface
+
+
+def test_owner_presentation_uses_only_the_current_request_contract():
+    capture, _ = _bind_inputs()
+    frozen = capture.request_action_contract
+    runtime = SimpleNamespace(_completion_owner_request_contract=owner._freeze_contract(frozen))
+    tools = frozen["admitted_tool_schemas"]
+
+    assert owner.request_action_presentation_contract(
+        runtime, tools, request_id="request-1") == frozen
+    assert owner.request_action_presentation_contract(
+        runtime, tools, request_id="request-2") is None
+    assert owner.request_action_contract(runtime) == frozen
+
+    pending = owner.initial_state()
+    pending.update(final_submit_reserved=True, final_submit_request_pending=True)
+    runtime._completion_owner_state = pending
+    current = owner.request_action_presentation_contract(
+        runtime, [_tool("done")], request_id="request-2")
+    assert current["route"] == "submit"
+    assert current["advertised_actions"] == ["done"]
+    assert owner.request_action_contract(runtime) == frozen
+
+
+def test_continuation_preview_binds_fresh_evidence_without_reusing_previous_budget():
+    capture, _ = _bind_inputs()
+    previous = {**capture.request_action_contract, "budget_wire_digest": "previous-budget"}
+    runtime = SimpleNamespace(_completion_owner_request_contract=owner._freeze_contract(previous))
+    runtime._completion_owner_dispatch_tools = [_tool("read")]
+    owner.record_owner_block(runtime, "menu", [_tool("read")], request_id="request-1")
+    current_tools = [_tool("run_tests")]
+    owner.record_owner_block(runtime, "evidence_pin", "[EVIDENCEPIN]current[/EVIDENCEPIN]",
+                             request_id="request-2")
+    view = owner.request_action_presentation_contract(runtime, current_tools, request_id="request-2")
+    assert view["request_id"] == "request-2"
+    assert view["route"] == "verify"
+    assert view["advertised_actions"] == ["run_tests"]
+    assert view["owner_blocks"]["evidence_pin"]["request_id"] == "request-2"
+    assert "menu" not in view["owner_blocks"]
+    assert "budget_wire_digest" not in view
+    assert owner.request_action_presentation_contract(
+        runtime, current_tools, request_id="request-3") is None
+    assert owner.request_action_contract(runtime) == previous
+
+
+def test_live_submit_preview_keeps_the_current_menu_and_host_terminal_line():
+    capture, _ = _bind_inputs()
+    previous = {**capture.request_action_contract, "budget_wire_digest": "previous-budget"}
+    runtime = SimpleNamespace(_completion_owner_request_contract=owner._freeze_contract(previous))
+    tools = [_tool("done"), _tool("grep")]
+    owner.record_owner_block(runtime, "evidence_pin", "current evidence", request_id="request-2")
+    owner.record_owner_block(runtime, "terminal_line", "Final step: call done now to submit this revision.")
+    view = owner.request_action_presentation_contract(runtime, tools, request_id="request-2")
+    assert view["route"] == "submit" and view["terminal_text"]
+    assert view["terminal_line"] == "Final step: call done now to submit this revision."
+    assert view["advertised_actions"] == ["done", "grep"]
+    assert "budget_wire_digest" not in view
+    owner.record_owner_block(runtime, "terminal_line", "stale", request_id="request-1")
+    assert owner.request_action_presentation_contract(runtime, tools, request_id="request-2") is None
+    owner.record_owner_block(runtime, "terminal_line", "")
+    assert owner.request_action_presentation_contract(runtime, tools, request_id="request-2") is None
+    assert owner.request_action_contract(runtime) == previous
 
 
 def _terminal_menu_inputs(monkeypatch, error):

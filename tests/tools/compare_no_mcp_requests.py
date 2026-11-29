@@ -25,8 +25,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
-from stateframe.request_records import list_request_records, read_request_record  # noqa: E402
+from _hero_profile import historical_profile_args  # noqa: E402
 from _timeouts import scaled  # noqa: E402
+from stateframe.request_records import list_request_records, read_request_record  # noqa: E402
 
 
 def source_env(tree: Path, stable_tool_head: str | None, final_cache_layout: str | None, *,
@@ -675,10 +676,13 @@ def capture(tree: Path, python: str, launcher: Path, script: Path,
             repo: Path, run_dir: Path, *, legacy_mode: bool = False,
             stable_tool_head: str | None, final_cache_layout: str | None,
             source_on_pythonpath: bool = True,
-            test_python: str | None = None) -> bytes:
+            test_python: str | None = None,
+            profile_reference: Path | None = None) -> bytes:
     # Changed defaults have no default here (see tools/changed_defaults.py): every caller states its arm.
     environment = source_env(tree, stable_tool_head=stable_tool_head, final_cache_layout=final_cache_layout,
                              source_on_pythonpath=source_on_pythonpath)
+    profile_args = (historical_profile_args(tree, profile_reference, environment)
+                    if profile_reference is not None else [])
     # Each capture gets its own empty home. The current tree reads enabled powerups and user skills from
     # STATEFRAME_HOME and old releases do not, so a home inherited from the test session (where an earlier test
     # may have left a powerup enabled) changed only one side's request bytes (11-04, 0.2.8 parity in full runs).
@@ -699,7 +703,7 @@ def capture(tree: Path, python: str, launcher: Path, script: Path,
             "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", test_python or python,
             "--test-cmd", "python -m unittest discover -s tests -q", "--max-turns", "32",
-            "--no-run-env", "--quiet",
+            "--no-run-env", "--quiet", *profile_args,
             *(("--runner-kind", "pytest", "--protect-tests", "all") if legacy_mode else ())]
         result = subprocess.run(command, cwd=tree, env=environment, capture_output=True,
                                 text=True, timeout=scaled(300), check=False)

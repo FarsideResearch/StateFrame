@@ -1,0 +1,91 @@
+{
+  "checks": [
+    {
+      "check": 1,
+      "argv": [
+        "python",
+        "-I",
+        "-B",
+        "-c",
+        "<setup program>"
+      ],
+      "returncode": 0,
+      "stdout": "<setup report>",
+      "stderr": ""
+    },
+    {
+      "check": 2,
+      "argv": [
+        "python",
+        "-c",
+        "_execution_id = 'check-execution:1cb16d664cb835257c1e'",
+        "pytest",
+        "-x",
+        "-q",
+        "--no-header",
+        "-p",
+        "no:cacheprovider",
+        "--",
+        "tests/visible/test_quota_feature.py"
+      ],
+      "returncode": 1,
+      "stdout": "F\n=================================== FAILURES ===================================\n_ QuotaFeatureShapeTests.test_commit_retry_is_stable_and_refund_restores_original_window _\n\nself = <test_quota_feature.QuotaFeatureShapeTests testMethod=test_commit_retry_is_stable_and_refund_restores_original_window>\n\n    def test_commit_retry_is_stable_and_refund_restores_original_window(self):\n        reserve = getattr(self.ledger, \"reserve\", None)\n>       self.assertTrue(callable(reserve), \"QuotaLedger.reserve is required\")\nE       AssertionError: False is not true : QuotaLedger.reserve is required\n\ntests/visible/test_quota_feature.py:27: AssertionError\n=========================== short test summary info ============================\nFAILED tests/visible/test_quota_feature.py::QuotaFeatureShapeTests::test_commit_retry_is_stable_and_refund_restores_original_window\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed in 0.03s\n",
+      "stderr": ""
+    }
+  ],
+  "events": [
+    {
+      "kind": "check_receipt",
+      "sequence": 35,
+      "execution_id": "check-execution:1cb16d664cb835257c1e",
+      "host_execution_id": "check-execution:1cb16d664cb835257c1e",
+      "receipt_id": "check-receipt:7a34a5d4e4445c9494f1ddc3",
+      "selector": "tests/visible/test_quota_feature.py",
+      "selector_scope": [
+        "tests/visible/test_quota_feature.py"
+      ],
+      "status": "UNKNOWN",
+      "stdout_bytes": 965,
+      "stderr_bytes": 0,
+      "counts": {},
+      "revision": "sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5"
+    },
+    {
+      "kind": "test_subprocess_completed",
+      "sequence": 37,
+      "selectors": [
+        "tests/visible/test_quota_feature.py"
+      ],
+      "selector_scope": [
+        "tests/visible/test_quota_feature.py"
+      ],
+      "exit_code": 1,
+      "canonical_check_execution_ids": [
+        "check-execution:1cb16d664cb835257c1e"
+      ],
+      "canonical_check_receipt_ids": [
+        "check-receipt:7a34a5d4e4445c9494f1ddc3"
+      ]
+    },
+    {
+      "kind": "check_receipt",
+      "sequence": 47,
+      "execution_id": "check-execution:1cb16d664cb835257c1e",
+      "host_execution_id": "check-execution:1cb16d664cb835257c1e",
+      "receipt_id": "check-receipt:7a34a5d4e4445c9494f1ddc3",
+      "selector": "tests/visible/test_quota_feature.py",
+      "selector_scope": [
+        "tests/visible/test_quota_feature.py"
+      ],
+      "status": "FAIL",
+      "stdout_bytes": 964,
+      "stderr_bytes": 0,
+      "counts": {},
+      "revision": "sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5"
+    },
+    {
+      "kind": "provider_boundary_contract_asserted",
+      "sequence": 165
+    }
+  ]
+}

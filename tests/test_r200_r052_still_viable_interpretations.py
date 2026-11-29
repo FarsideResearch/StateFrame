@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from _timeouts import scaled
 from kernel_stateframe_runtime import ViableAlternatives, viable_alternatives_enabled
+from _hero_profile import historical_profile_args
 from tools.pinned_tree import pinned_tree
 
 from stateframe.runner import OPT_IN_SWITCHES, resolve_opt_in_switches
@@ -98,7 +99,7 @@ def _serve_raw(script, *, capacity_retry):
 
 
 def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry=False,
-         pre_resume_check=None):
+         pre_resume_check=None, reference=None, profile=None):
     repo = _repo(case)
     env = _env(case, checkout, switch)
     server, bodies = _serve_raw(script, capacity_retry=capacity_retry)
@@ -112,6 +113,10 @@ def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry
         "--max-turns", str(len(script.steps)), "--runner-kind", "generic",
         "--test-cmd", "true", *common,
     ]
+    if reference is not None:
+        command.extend(historical_profile_args(checkout, reference, env))
+    if profile is not None:
+        command.extend(("--profile", str(profile)))
     process = None
     try:
         if interrupt:
@@ -191,9 +196,9 @@ def test_r052_still_viable_interpretations_off_request_bytes_match_pinned_099(
     baseline = pinned_tree(PINNED, tmp_path_factory)
     capacity_retry = switch == "false"
     original, expected = _run(tmp_path / "base", baseline, _InterruptAfterFirstRead(steps),
-                              interrupt=True, capacity_retry=capacity_retry)
+                              interrupt=True, capacity_retry=capacity_retry, reference=baseline)
     current, actual = _run(tmp_path / "current", CHECKOUT, _InterruptAfterFirstRead(steps),
-                           switch=switch, interrupt=True, capacity_retry=capacity_retry)
+                           switch=switch, interrupt=True, capacity_retry=capacity_retry, reference=baseline)
     assert len(expected) == len(actual) == 3 + capacity_retry
     assert expected[1] == expected[2]
     assert actual == expected
@@ -216,6 +221,80 @@ def test_r052_still_viable_interpretations_switch_defaults_off(monkeypatch):
     monkeypatch.setenv(SWITCH, "on")
     assert resolve_opt_in_switches()[SWITCH] == "on"
     assert viable_alternatives_enabled()
+
+
+def test_native_sidecar_refusal_requires_the_selected_tools_explicit_property():
+    from kernel_tool_schema_diet import native_sidecar_refusal
+
+    menus = [{"function": {"name": "read", "parameters": {"properties": {
+        "decision_delta": {
+            "type": "object", "properties": {"revision": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+    }}}}]
+    assert native_sidecar_refusal(menus, "read", "decision_delta", {"revision": 2}) is None
+    assert native_sidecar_refusal(menus, "read", "decision_delta", {"private": 2}) == "schema_mismatch"
+    assert native_sidecar_refusal(menus, "done", "decision_delta", {"revision": 2}) == "not_advertised"
+    assert native_sidecar_refusal(menus, "read", "memory", {}) == "not_advertised"
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+def test_native_read_accepts_only_the_decision_sidecar_on_its_actual_wire(tmp_path, switch):
+    from _journal import measurement_events
+
+    sidecar = {"viable_pair": PAIR, "next_action": "Unadvertised native field."}
+    steps = [_read("app.py", decision_delta=sidecar, memory={"action": "ADOPT"}), DONE]
+    run_dir, bodies = _run(tmp_path / "sidecar", CHECKOUT, Script({"steps": steps}), switch=switch)
+
+    assert len(bodies) == 2
+    read = next(tool["function"] for tool in json.loads(bodies[0])["tools"]
+                if tool["function"]["name"] == "read")
+    properties = read["parameters"]["properties"]
+    assert "memory" not in properties
+    if switch == "on":
+        assert set(properties["decision_delta"]["properties"]) == {"viable_pair"}
+    else:
+        assert "decision_delta" not in properties
+    events = measurement_events(run_dir)
+    rejected = {row["field"]: row["reason"] for row in events
+                if row["kind"] == "native_sidecar_refused"}
+    assert rejected == {
+        "memory": "not_advertised",
+        "decision_delta": "schema_mismatch" if switch == "on" else "not_advertised",
+    }
+    assert "viable_alternatives" not in _typed_frame(bodies[1])
+    assert not any(row.get("reason") == "viable_pair_declared" for row in events)
+    assert any(row.get("role") == "tool" and "FORMAT" in (row.get("content") or "")
+               for row in json.loads(bodies[1])["messages"])
+
+
+def test_explicit_profile_sidecars_survive_native_completion_alignment(tmp_path):
+    from _journal import measurement_events
+
+    profile = json.loads((CHECKOUT / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    profile["switches"].update({
+        "STATEFRAME_TOKENLAB_SIDECAR_OFF": "off",
+        "STATEFRAME_SCHEMA_SINGLE_CARRIER": "off",
+    })
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps(profile))
+    hypothesis = {"text": "The decoder may use the declared format.", "falsifiable": True}
+    steps = [_read("app.py", decision_delta={"hypothesis": hypothesis}), DONE]
+    script = Script({"steps": steps, "tokenize": {"mode": "ok"}})
+    run_dir, bodies = _run(tmp_path / "overrides", CHECKOUT, script,
+                           switch="off", profile=profile_path)
+
+    read = next(tool["function"] for tool in json.loads(bodies[0])["tools"]
+                if tool["function"]["name"] == "read")
+    properties = read["parameters"]["properties"]
+    assert "memory" in properties
+    assert "hypothesis" in properties["decision_delta"]["properties"]
+    assert "viable_pair" not in properties["decision_delta"]["properties"]
+    events = measurement_events(run_dir)
+    accepted, = [row["update_result"] for row in events
+                 if row["kind"] == "decision_continuity_state" and row.get("reason") == "delta_accepted"]
+    assert accepted["accepted"] is True
+    assert not any(row["kind"] == "native_sidecar_refused" for row in events)
 
 
 def test_r052_still_viable_interpretations_on_path_is_bounded_and_idempotent(tmp_path):

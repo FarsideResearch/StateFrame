@@ -18,8 +18,8 @@ HARNESS_CARD = (
     "A witness is a proposed input and expected result for a named requirement. Submit through the offered "
     "typed probe; the host runs it. Derive expectations from requirements, not observed output.\n"
     "Public PASS, done permission, acceptance, and submission are separate. Call done to request completion; "
-    "inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely "
-    "to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open "
+    "inspect any refusal. Use its available clearing action. Make the code changes the task requires. "
+    "Retry done only when explicitly offered. Uncertified submission preserves open "
     "evidence gaps; it does not certify correctness."
 )
 
@@ -35,14 +35,22 @@ def enabled() -> bool:
     return mode() == "on"
 
 
+_LEGACY_CARD = HARNESS_CARD.replace(
+    "Make the code changes the task requires.",
+    "Repair demonstrated failures; do not edit merely to satisfy uncertainty.",
+)
+
+
+def _active_card() -> str:
+    from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+    return HARNESS_CARD if source_first_enabled() and hero_source_evidence_enabled() else _LEGACY_CARD
+
+
 def _without_card(text: str) -> str:
-    """Remove every embedded copy of the card (and the newline that joined it) from ``text``."""
-    while HARNESS_CARD in text:
-        index = text.find(HARNESS_CARD)
-        tail = text[index + len(HARNESS_CARD):]
-        if tail.startswith("\n"):
-            tail = tail[1:]
-        text = text[:index] + tail
+    """Remove embedded copies of the card and the newline that joined each copy."""
+    for card in (HARNESS_CARD, _LEGACY_CARD):
+        text = text.replace(card + "\n", "").replace(card, "")
     return text
 
 
@@ -54,10 +62,9 @@ def system_prefix(content: str) -> str:
     head stays identical whichever path assembled the system message.
     """
     text = str(content or "")
-    if text.startswith(HARNESS_CARD) and HARNESS_CARD not in text[len(HARNESS_CARD):]:
-        return text
+    card = _active_card()
     text = _without_card(text)
-    return HARNESS_CARD + ("\n" + text if text else "")
+    return card + ("\n" + text if text else "")
 
 
 def ensure_system_prefix(messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
@@ -73,13 +80,13 @@ def ensure_system_prefix(messages: Sequence[Mapping[str, object]]) -> list[dict[
                 return projected
             # Preserve structured/multimodal system content byte-for-byte;
             # put the stable text card in its own preceding system message.
-            return [{"role": "system", "content": HARNESS_CARD}, *projected]
-    return [{"role": "system", "content": HARNESS_CARD}, *projected]
+            return [{"role": "system", "content": _active_card()}, *projected]
+    return [{"role": "system", "content": _active_card()}, *projected]
 
 
 def card_token_delta(before: str) -> int:
     """Use the local byte/4 accounting used by the request fitting prompt budget."""
-    return (len(HARNESS_CARD.encode("utf-8")) + 3) // 4 - ((len(str(before).encode("utf-8")) + 3) // 4)
+    return (len(_active_card().encode("utf-8")) + 3) // 4 - ((len(str(before).encode("utf-8")) + 3) // 4)
 
 
 __all__ = ["HARNESS_CARD", "MODE_ENV", "SCHEMA", "card_token_delta", "enabled", "ensure_system_prefix", "mode", "system_prefix"]

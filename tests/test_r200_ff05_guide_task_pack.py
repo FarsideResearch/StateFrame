@@ -10,6 +10,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from _hero_profile import historical_profile_args
+from engine_run import run_monitored
 from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +68,7 @@ def _environment(source_tree: Path, *, home: Path, switch: object) -> dict[str, 
 
 
 def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: str,
-                  *, switch: object) -> tuple[list[bytes], str]:
+                  *, switch: object, profile_reference: Path | None = None) -> tuple[list[bytes], str]:
     from stateframe.scripted_endpoint import Script, serve
 
     repo = fixture_root / f"repo-{index}"
@@ -84,11 +86,13 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
         "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", "8", "--quiet",
     ]
+    env = _environment(source_tree, home=home, switch=switch)
+    if profile_reference is not None:
+        command.extend(historical_profile_args(source_tree, profile_reference, env))
     try:
-        result = subprocess.run(
-            command, cwd=repo,
-            env=_environment(source_tree, home=home, switch=switch),
-            capture_output=True, text=True, timeout=300, check=False,
+        result = run_monitored(
+            command, cwd=repo, env=env,
+            run_dir=run, expected_seconds=300, step="guide task",
         )
         assert result.returncode == 0, result.stdout + result.stderr
         script.assert_consumed()
@@ -99,7 +103,22 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
             (run / "wire").glob("*.request.json"),
             key=lambda path: int(path.name.split(".", 1)[0]),
         )
-        assert len(request_paths) == 4, [path.name for path in request_paths]
+        if profile_reference is not None:
+            assert len(request_paths) == 4, [path.name for path in request_paths]
+        else:
+            # The current profile completes this read-only task on the first done.
+            assert len(request_paths) == len(_STEPS)
+            for path, expected in zip(request_paths, _STEPS, strict=True):
+                response_path = path.with_name(path.name.replace(".request.", ".response."))
+                response = json.loads(response_path.read_bytes())
+                call, = response["choices"][0]["message"]["tool_calls"]
+                assert call["function"]["name"] == expected["tool"]
+                assert json.loads(call["function"]["arguments"]) == expected["arguments"]
+            summary = json.loads((run / "summary.json").read_bytes())
+            assert summary["engine_result"] == "SUBMITTED" and summary["no_change"]
+            assert summary["files_changed"] == []
+            seal = summary["engine_terminal"]["submission"]
+            assert seal["source"] == "model" and seal["label"] == "no_change" and seal["stored"]
         return [path.read_bytes() for path in request_paths], source_revision
     finally:
         server.shutdown()
@@ -107,12 +126,14 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
 
 
 def _run_pair(source_tree: Path, fixture_root: Path,
-              switches: tuple[object, object]) -> tuple[dict[str, list[bytes]], dict[str, str]]:
+              switches: tuple[object, object], *, profile_reference: Path | None = None,
+              ) -> tuple[dict[str, list[bytes]], dict[str, str]]:
     requests: dict[str, list[bytes]] = {}
     revisions: dict[str, str] = {}
     for index, (reference, switch) in enumerate(zip(RUN_REFERENCES, switches), start=1):
         requests[reference], revisions[reference] = _run_scripted(
-            source_tree, fixture_root, index, reference, switch=switch)
+            source_tree, fixture_root, index, reference, switch=switch,
+            profile_reference=profile_reference)
     return requests, revisions
 
 
@@ -149,8 +170,8 @@ def test_ff05_guide_task_pack_off_request_bytes_match_pinned_099(tmp_path, tmp_p
     fixture_root = tmp_path / "off-parity"
     # The pinned release predates this switch, so keep it unset there and
     # compare against both absent and explicit-false candidates.
-    expected, _ = _run_pair(baseline, fixture_root, (_UNSET, _UNSET))
-    actual, _ = _run_pair(ROOT, fixture_root, (_UNSET, "off"))
+    expected, _ = _run_pair(baseline, fixture_root, (_UNSET, _UNSET), profile_reference=baseline)
+    actual, _ = _run_pair(ROOT, fixture_root, (_UNSET, "off"), profile_reference=baseline)
 
     assert set(actual) == set(expected) == set(RUN_REFERENCES)
     for reference in RUN_REFERENCES:
@@ -161,7 +182,10 @@ def test_ff05_guide_task_pack_off_request_bytes_match_pinned_099(tmp_path, tmp_p
 
 def test_ff05_guide_task_pack_switch_defaults_off(monkeypatch):
     from kernel_guide_task_pack import (
-        GuideTaskPackSettings, MODE_ENV, assemble_request_cues, settings,
+        MODE_ENV,
+        GuideTaskPackSettings,
+        assemble_request_cues,
+        settings,
     )
 
     monkeypatch.delenv(MODE_ENV, raising=False)
@@ -293,8 +317,14 @@ def test_ff05_frame_payload_uses_structural_frame_row():
 
 def test_ff05_guide_task_pack_on_path_is_bounded_and_idempotent(tmp_path, monkeypatch):
     from kernel_guide_task_pack import (
-        MAX_EXPORT_BYTES, MAX_RUNS, MAX_SENDS_PER_RUN, PACK_MARKER,
-        GuideTaskPackSettings, assemble_request_cues, score_export, settings,
+        MAX_EXPORT_BYTES,
+        MAX_RUNS,
+        MAX_SENDS_PER_RUN,
+        PACK_MARKER,
+        GuideTaskPackSettings,
+        assemble_request_cues,
+        score_export,
+        settings,
     )
 
     cells = {
@@ -334,7 +364,7 @@ def test_ff05_guide_task_pack_on_path_is_bounded_and_idempotent(tmp_path, monkey
             for reference in RUN_REFERENCES:
                 assert source_revisions[reference]
                 bodies = request_pair[reference]
-                assert len(bodies) == 4
+                assert len(bodies) == len(_STEPS)
                 assert len(bodies) <= MAX_SENDS_PER_RUN
                 for send, raw in enumerate(bodies, start=1):
                     content = _task_content(raw)

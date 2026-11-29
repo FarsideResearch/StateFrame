@@ -42,29 +42,70 @@ def _child(tmp_path: Path, body: str) -> Path:
     return path
 
 
-def test_sandbox_test_python_uses_direct_venv_link_and_removes_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "existing-version-alias"])
+def test_sandbox_test_python_preserves_shared_venv_during_overlap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, indirect: bool,
 ) -> None:
     monkeypatch.setattr(engine_run.sys, "platform", "linux")
     venv = tmp_path / "venv"
     bin_dir = venv / "bin"
     bin_dir.mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    target = bin_dir / "python-real"
+    target = tmp_path / "python3.14"
     target.write_text("interpreter\n")
-    (bin_dir / "python3").symlink_to(target.name)
     executable = bin_dir / "python"
-    executable.symlink_to("python3")
+    if indirect:
+        direct = bin_dir / target.name
+        direct.symlink_to(target)
+        executable.symlink_to(direct.name)
+    else:
+        direct = executable
+        executable.symlink_to(target)
+    original = set(bin_dir.iterdir())
 
-    with sandbox_test_python(executable) as test_python:
-        link = Path(test_python)
-        assert link.parent == bin_dir
-        assert link.name.startswith("stateframe-check-python-")
-        assert link.is_symlink()
-        assert link.readlink() == target
+    with sandbox_test_python(executable) as first:
+        with sandbox_test_python(executable) as second:
+            assert first == second == str(direct)
+            inventory = tuple(bin_dir.iterdir())
+        for entry in inventory:
+            entry.lstat()
+        assert direct.readlink() == target
 
-    assert not link.exists()
-    assert not link.is_symlink()
+    assert set(bin_dir.iterdir()) == original
+
+
+def test_sandbox_test_python_uses_independent_private_venvs_for_external_links(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(engine_run.sys, "platform", "linux")
+    venv = tmp_path / "venv"
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True)
+    target = Path(sys._base_executable).resolve(strict=True)
+    (venv / "pyvenv.cfg").write_text(f"home = {target.parent}\ninclude-system-site-packages = false\n")
+    packages = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    packages.mkdir(parents=True)
+    (packages / "private_fixture.py").write_text("sentinel = 'installed'\n")
+    intermediate = tmp_path / "external-link"
+    intermediate.symlink_to(target)
+    executable = bin_dir / "python"
+    executable.symlink_to(intermediate)
+
+    with sandbox_test_python(executable) as first:
+        with sandbox_test_python(executable) as second:
+            assert first != second
+            for path in (first, second):
+                assert Path(path).is_symlink()
+                assert Path(path).readlink() == target
+                assert not Path(path).is_relative_to(venv)
+            assert set(bin_dir.iterdir()) == {executable}
+        assert not Path(second).is_symlink()
+        observed = subprocess.check_output([
+            first, "-I", "-B", "-c", "import private_fixture; print(private_fixture.sentinel)",
+        ], text=True)
+        assert observed.strip() == "installed"
+    assert not Path(first).is_symlink()
+    assert set(bin_dir.iterdir()) == {executable}
 
 
 @pytest.mark.parametrize("venv", [False, True], ids=["non-venv-symlink", "venv-regular-file"])

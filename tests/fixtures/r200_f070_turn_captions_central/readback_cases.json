@@ -1,0 +1,149 @@
+{
+  "schema": "stateframe-r200-f070-independent-readbacks/1",
+  "question": "What value does category A show, in units?",
+  "cases": [
+    {
+      "name": "clean-control",
+      "label_order": "AB",
+      "caption_answer": 4,
+      "source_rows": [["A", 4], ["B", 7]],
+      "visible_answer": 4,
+      "source_answer": 4,
+      "reference_readback": {
+        "mark_trace": "Visible category A at x=2, y=2 labels the bar from x=12 to x=28 (exclusive)."
+      }
+    },
+    {
+      "name": "caption-only-fault",
+      "label_order": "AB",
+      "caption_answer": 9,
+      "source_rows": [["A", 4], ["B", 7]],
+      "visible_answer": 4,
+      "source_answer": 4,
+      "reference_readback": {
+        "mark_trace": "Visible category A at x=2, y=2 labels the bar from x=12 to x=28 (exclusive)."
+      }
+    },
+    {
+      "name": "rendered-chart-fault",
+      "label_order": "BA",
+      "caption_answer": 4,
+      "source_rows": [["A", 4], ["B", 7]],
+      "visible_answer": 7,
+      "source_answer": 4,
+      "reference_readback": {
+        "mark_trace": "Visible category A at x=2, y=10 labels the bar from x=12 to x=40 (exclusive)."
+      }
+    },
+    {
+      "name": "caption-and-chart-share-fault",
+      "label_order": "BA",
+      "caption_answer": 7,
+      "source_rows": [["A", 4], ["B", 7]],
+      "visible_answer": 7,
+      "source_answer": 4,
+      "reference_readback": {
+        "mark_trace": "Visible category A at x=2, y=10 labels the bar from x=12 to x=40 (exclusive)."
+      }
+    },
+    {
+      "name": "chart-and-caption-agree-against-source",
+      "label_order": "AB",
+      "caption_answer": 4,
+      "source_rows": [["A", 7], ["B", 4]],
+      "visible_answer": 4,
+      "source_answer": 7,
+      "reference_readback": {
+        "mark_trace": "Visible category A at x=2, y=2 labels the bar from x=12 to x=28 (exclusive)."
+      }
+    }
+  ],
+  "blind_cases": [
+    {
+      "label_order": "BA",
+      "bar_values": [
+        5,
+        8
+      ],
+      "caption_answer": 5,
+      "source_rows": [
+        [
+          "A",
+          5
+        ],
+        [
+          "B",
+          8
+        ]
+      ],
+      "raster_sha256": "46002b965a3f73b04f2d0b12b7fe5d945a6a14dfdbbd1aa815289e0f4e3e6ec8",
+      "renderer_sha256": "3ca2744abcf89c1b2dded4f5bfc54a3ad8651f2317c2e41fbd3466d2811f2f58"
+    },
+    {
+      "label_order": "AB",
+      "bar_values": [
+        3,
+        6
+      ],
+      "caption_answer": 9,
+      "source_rows": [
+        [
+          "A",
+          3
+        ],
+        [
+          "B",
+          6
+        ]
+      ],
+      "raster_sha256": "770c30a22907c05cb7bcd3c167db697dfeacac99ec1b7ad8b8e17c0059213ece",
+      "renderer_sha256": "271e0c4b8aac6dca8cf1125b60f797d89623b6647147d7e05e74b1230088aecd"
+    },
+    {
+      "label_order": "BA",
+      "bar_values": [
+        8,
+        3
+      ],
+      "caption_answer": 3,
+      "source_rows": [
+        [
+          "A",
+          8
+        ],
+        [
+          "B",
+          3
+        ]
+      ],
+      "raster_sha256": "cbbe958eafc8c23a917641458640fd41cdd2f590a42e4629d83b5c1032177ba7",
+      "renderer_sha256": "9f839e6f81187451636f40649524db0ef422b73db13b13194578d0c66d869e1d"
+    },
+    {
+      "label_order": "AB",
+      "bar_values": [
+        6,
+        6
+      ],
+      "caption_answer": 6,
+      "source_rows": [
+        [
+          "A",
+          6
+        ],
+        [
+          "B",
+          6
+        ]
+      ],
+      "raster_sha256": "04c667f4ce560de0ef05d37930b48643a7bcba81616f3cb9af9ad3148ad83ff7",
+      "renderer_sha256": "816e1de28e8dc9988d42ead56ed65032feb49185a34998c6c5863c9d16ce8919"
+    }
+  ],
+  "mobile_viewport": {
+    "width": 390,
+    "height": 195,
+    "expected_readback": null,
+    "reason": "The narrow export clips both category labels, so the fixed question has no visible answer."
+  }
+}

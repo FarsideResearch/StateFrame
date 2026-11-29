@@ -16,10 +16,25 @@ sys.path.insert(0, str(ENGINE))
 import kernel_final_wire_allocation  # noqa: E402
 import kernel_measurement  # noqa: E402
 from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum  # noqa: E402
-from kernel_capacity_retry import RetryLimits, reseal_capacity_retry  # noqa: E402
+from kernel_capacity_retry import RetryLimits, compact_tool_prose, reseal_capacity_retry  # noqa: E402
 
 
-def test_retry_compacts_before_first_qualification(monkeypatch) -> None:
+@pytest.mark.parametrize("hero", ["on", "off"])
+def test_compact_retry_keeps_the_original_description_shape_for_the_selected_mode(monkeypatch, hero):
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", hero)
+    schema = {"name": "grep", "description": "Look up a term.", "parameters": {"type": "object"}}
+    empty = {"name": "read", "description": "", "parameters": {"type": "object"}}
+    body = {"tools": [{"type": "function", "function": item} for item in (schema, empty)]}
+    compact_tool_prose(body)
+    assert schema.get("description") == ("" if hero == "off" else None)
+    assert empty["description"] == ""
+    before = json.dumps(body)
+    compact_tool_prose(body)
+    assert json.dumps(body) == before
+
+
+@pytest.mark.parametrize("source_first", [None, False, True], ids=["no-allocation", "legacy", "source-first"])
+def test_retry_compacts_before_first_qualification(monkeypatch, source_first) -> None:
     original = {
         "max_tokens": 100,
         "tools": [{"type": "function", "function": {
@@ -34,14 +49,16 @@ def test_retry_compacts_before_first_qualification(monkeypatch) -> None:
     runtime = SimpleNamespace(_active_capture=None)
     capture = SimpleNamespace(qualified_request=previous,
                               completion_owner_runtime=runtime)
+    if source_first is not None:
+        capture._working_set_certificate = SimpleNamespace(snapshot=SimpleNamespace(source_first=source_first))
     calls = []
 
     def qualified(candidate, _runtime, body, **_kwargs):
         calls.append(body)
-        assert candidate._capacity_retry_compact_tool_prose is True
+        assert candidate._capacity_retry_compact_tool_prose is (not source_first)
         function = body["tools"][0]["function"]
-        assert function["description"] == "Edit a file."
-        assert "description" not in function["parameters"]
+        assert function["description"] == ("Long optional prose." if source_first else "Edit a file.")
+        assert ("description" in function["parameters"]) is bool(source_first)
         assert "description" in function["parameters"]["properties"]
         wire = json.dumps(body).encode()
         record = SimpleNamespace(body=body, wire=wire,

@@ -15,6 +15,7 @@ from collections.abc import Mapping
 
 import pytest
 
+from _journal import CaptureJournal as Journal
 import kernel_read_exec as reads
 import kernel_read_receipts as receipts
 import kernel_source_delivery as source
@@ -24,18 +25,6 @@ from stateframe import runner
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "src/stateframe/engine"
-
-
-class Journal:
-    def __init__(self, path):
-        self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.events = []
-
-    def emit(self, kind, **fields):
-        row = dict(kind=kind, **fields)
-        self.events.append(row)
-        return {**row, "event_id": f"event-{len(self.events)}"}
 
 
 def runtime(tmp_path):
@@ -59,8 +48,10 @@ def test_switch_exact_value(monkeypatch):
     for value in ("off", "ON", " on ", "1", ""):
         monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", value)
         assert not receipts.enabled()
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    assert receipts.enabled()
     monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR")
-    assert not receipts.enabled()
+    assert receipts.enabled()
 
 
 @pytest.mark.parametrize(("outcome", "expected"), [
@@ -221,7 +212,12 @@ def test_real_text_read_dispatch_guards(tmp_path, branch):
         return root / raw
     bolt = SimpleNamespace(receipt=lambda *a, **k: None, world=None)
     rt.observe = lambda *a: None
+    from probes.react_repair import _LazyModelReadRevisionLedger, _requested_evidence_record_read
+
     env = dict(_name="", _args={}, line="read " + args["path"], multifile=False,
+        _requested_evidence_read=None, _progress_watch=None,
+        model_read_revisions=_LazyModelReadRevisionLedger(),
+        _requested_evidence_record_read=_requested_evidence_record_read,
         root=tmp_path, pathlib=__import__("pathlib"), Mapping=Mapping,
         resolve_tool_path=resolve, AmbiguousToolPath=AmbiguousToolPath,
         information=SimpleNamespace(check_path=lambda *a: branch != "policy"),
@@ -242,6 +238,8 @@ def test_real_text_read_dispatch_guards(tmp_path, branch):
     assert results[0]["status"] == expected
     assert ("payload_blob_ref" in results[0]) == (branch == "ok")
     assert env["_read_path_counts"] == ({"source.txt": 1} if branch == "ok" else {})
+    revision = "sha256:" + hashlib.sha256(b"alpha\n").hexdigest()
+    assert env["model_read_revisions"].snapshot() == ({"source.txt": revision} if branch == "ok" else {})
 
 
 def _native_guard_source(branch):
@@ -528,21 +526,15 @@ def test_transcript_cleanup_reuses_settled_selected_attempt(tmp_path):
 
 
 def test_recorded_native_read_replay_off_selection_and_on_captures(tmp_path, monkeypatch):
-    """OFF keeps recorded reuse; ON delivers bytes and retains every capture.
+    """Both settings deliver uncarried reads; ON also retains every capture.
 
     Complete OFF wire parity lives in test_working_set_cutover. The former
     shadow-only ON/OFF byte equality is intentionally no longer the contract.
     """
     import test_pin_bm6diag_replay as replay
-    original_runtime = replay._runtime
     original_menu = replay._menu
     original_dispatch = replay._dispatch
     wires = []
-    def with_blob_store(root, recorded):
-        rt, events = original_runtime(root, recorded)
-        rt.journal.path = tmp_path / "audit/events.jsonl"
-        rt.journal.path.parent.mkdir(exist_ok=True)
-        return rt, events
     def record_menu(rt, case):
         names, wire = original_menu(rt, case)
         wires.append(wire)
@@ -567,7 +559,6 @@ def test_recorded_native_read_replay_off_selection_and_on_captures(tmp_path, mon
             return original_dispatch(rt, case, index)
         finally:
             receipts.finish_pending(rt, error=sys.exc_info()[1])
-    monkeypatch.setattr(replay, "_runtime", with_blob_store)
     monkeypatch.setattr(replay, "_menu", record_menu)
     monkeypatch.setattr(replay, "_dispatch", dispatch)
     results = []

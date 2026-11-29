@@ -251,6 +251,14 @@ def test_submission_reopened_event_has_a_resume_classification() -> None:
     )
 
 
+def test_working_set_preparation_audits_allow_checkpoint_resume() -> None:
+    audit_kinds = {"working_set_prepared", "working_set_degrade_receipt",
+                   "working_set_optional_evidence_dropped"} & _journal_event_kinds()
+    assert "working_set_prepared" in audit_kinds
+    tail = [{"kind": kind} for kind in sorted(audit_kinds)]
+    assert restart.resume_tail_rejection_reason(tail) is None
+
+
 def test_unclassified_control_is_detected() -> None:
     planted = "planted_unclassified_resume_event"
     planted_inventory = _journal_event_kinds() | {planted}

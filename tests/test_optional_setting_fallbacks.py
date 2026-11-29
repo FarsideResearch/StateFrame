@@ -116,18 +116,36 @@ def test_runtime_constructor_uses_optional_fallbacks_without_mutating_environmen
                  "STATEFRAME_REREAD_FIX"):
         monkeypatch.setenv(name, "typo")
 
-    runtime = StateFrameRuntime(owner, output=tmp_path / "journal", target=target,
-                                model="scripted", tools=[], temperature=0,
-                                source_resolver=lambda _path, _symbol: None)
+    from kernel_pilot import ACTIVE_PARENT, ACTIVE_RUNTIME
+    from repo_intel_core.ts_dispatch import (
+        bind_outline_capability_listener, report_outline_parser_capability,
+        reset_outline_capability_listener,
+    )
+    parent_before, runtime_before = ACTIVE_PARENT.get(), ACTIVE_RUNTIME.get()
+    parser_reports = []
+    listener = bind_outline_capability_listener(lambda *report: parser_reports.append(report))
+    try:
+        runtime = StateFrameRuntime(owner, output=tmp_path / "journal", target=target,
+                                    model="scripted", tools=[], temperature=0,
+                                    source_resolver=lambda _path, _symbol: None)
+        try:
+            assert runtime.source_presentation == "blocks"
+            assert runtime.working_source_scope is False
+            assert reread_fix_mode() == "auto"
+            assert all(os.environ[name] == "typo" for name in (
+                "STATEFRAME_SOURCE_PRESENTATION", "STATEFRAME_WORKING_SOURCE_SCOPE",
+                "STATEFRAME_REREAD_FIX"))
+            error_output = capsys.readouterr().err
+            assert "invalid STATEFRAME_" not in error_output
+        finally:
+            runtime.finish({"result": "FAIL", "steps": 0})
 
-    assert runtime.source_presentation == "blocks"
-    assert runtime.working_source_scope is False
-    assert reread_fix_mode() == "auto"
-    assert all(os.environ[name] == "typo" for name in (
-        "STATEFRAME_SOURCE_PRESENTATION", "STATEFRAME_WORKING_SOURCE_SCOPE",
-        "STATEFRAME_REREAD_FIX"))
-    error_output = capsys.readouterr().err
-    assert "invalid STATEFRAME_" not in error_output
+        assert ACTIVE_PARENT.get() is parent_before and ACTIVE_RUNTIME.get() is runtime_before
+        report_outline_parser_capability({"language": "python", "parser": "ast",
+                                          "capability": "full", "completeness": "complete"})
+        assert parser_reports == [("python", "ast", "full", "complete")]
+    finally:
+        reset_outline_capability_listener(listener)
 
 
 def test_native_prefix_auto_fallback_verifies_source_revision(monkeypatch, capsys) -> None:

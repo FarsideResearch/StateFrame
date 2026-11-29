@@ -205,6 +205,20 @@ def test_constants_are_consistent() -> None:
     assert "shell" not in names.EDIT_TOOL_NAMES
 
 
+@pytest.mark.parametrize("tool", ["edit_source", "rewrite_source", "file_move", "shell_effect", "mutate"])
+def test_receipt_edit_count_uses_applied_product_changes(tool):
+    from types import SimpleNamespace
+
+    from stateframe.engine import kernel_sibling_cue as sibling_cue
+
+    receipt = {"tool": tool, "status": "APPLIED", "target": "pkg/model.py"}
+    owner = SimpleNamespace(_receipts=[
+        receipt, {**receipt, "status": "REFUSED"}, {**receipt, "scope": "test"},
+        {**receipt, "target": "tests/test_model.py"}, {**receipt, "tool": "read"},
+    ])
+    assert sibling_cue._product_edit_count(SimpleNamespace(owner=owner)) == 1
+
+
 def test_helpers_follow_the_constants() -> None:
     assert names.is_edit_tool("edit_source")
     assert names.is_edit_tool("str_replace")

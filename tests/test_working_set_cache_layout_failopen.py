@@ -9,11 +9,13 @@ import json
 
 import pytest
 
+from _journal import journal_bytes
+
 from test_working_set_cutover import hook as hook  # Re-export the shared fixture.
 
 
 def _rows(capture):
-    return [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
+    return [json.loads(line) for line in journal_bytes(capture.journal.path).splitlines()]
 
 
 def _prefer_final_cache(monkeypatch):
@@ -167,12 +169,12 @@ def test_fallback_rebuilds_closure_from_pristine_plan(hook, monkeypatch):
     assert prepared.rendered.certificate.layout == "plain"
 
 
-def test_blocked_plain_fallback_suspends_without_publishing(hook, monkeypatch):
+def test_exhausted_plain_fallback_prepares_with_omission(hook, monkeypatch):
     import kernel_working_set_prepare as prep
-    from kernel_working_set_state import WorkingSetState
-    from kernel_working_set_stop import ReasonCode, WorkingSetSuspended
+    from kernel_working_set_omission import NOTICE
+    from kernel_working_set_stop import ReasonCode
 
-    prepare, capture, runtime = _prepare(hook, monkeypatch)
+    prepare, capture, _ = _prepare(hook, monkeypatch)
     _prefer_final_cache(monkeypatch)
     seen = _install_layout_proof(monkeypatch, {"final_cache"})
     original = prep.prepare_candidate
@@ -186,19 +188,17 @@ def test_blocked_plain_fallback_suspends_without_publishing(hook, monkeypatch):
         return original(snapshot, **kwargs)
 
     monkeypatch.setattr(prep, "prepare_candidate", prepare_or_block)
-    with pytest.raises(WorkingSetSuspended) as stopped:
-        prepare()
+    body, prepared = prepare()
 
     assert layouts == [("plain", "final_cache"), ("plain",)]
-    assert seen == ["final_cache"]
-    assert stopped.value.outcome()["result"] == "BLOCKED"
-    saved = runtime.working_set_state.checkpoint()
-    assert WorkingSetState.from_checkpoint(saved).checkpoint() == saved
+    assert seen == ["final_cache", "plain"]
+    assert prepared.total_bytes <= prepared.cap
+    assert any(row.get("content") == NOTICE for row in body["messages"])
     rows = _rows(capture)
-    assert any(row["kind"] == "working_set_blocked" for row in rows)
-    assert not any(row["kind"] in {"working_set_prepared", "qualified_request_sealed"}
-                   for row in rows)
-    assert getattr(capture, "request_source_final_delivery", None) is None
+    omission, = [row for row in rows if row["kind"] == "working_set_omission"]
+    assert ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED.value in omission["reasons"]
+    assert not any(row["kind"] == "working_set_blocked" for row in rows)
+    assert capture.request_source_final_delivery["status"] == "COMPLETE"
 
 
 def test_off_provider_bytes_match_group_base(tmp_path, tmp_path_factory):

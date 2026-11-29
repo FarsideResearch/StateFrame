@@ -1133,7 +1133,14 @@ def configure_reasoning_budget(body: dict) -> None:
             raise ValueError('REACT_REASONING_EFFORT must be one of none|minimal|low|medium|high|xhigh|max')
         body['reasoning_effort'] = effort
     raw = os.environ.get('REACT_REASONING_BUDGET_TOKENS')
-    budget = DEFAULT_REASONING_BUDGET_TOKENS if raw is None else int(raw)
+    if raw is None:
+        from kernel_endpoint_size import HERO_OUTPUT_ENV
+        from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+        hero = HERO_OUTPUT_ENV in os.environ and source_first_enabled() and hero_source_evidence_enabled()
+        budget = -1 if hero else DEFAULT_REASONING_BUDGET_TOKENS
+    else:
+        budget = int(raw)
     if budget < -1:
         raise ValueError('REACT_REASONING_BUDGET_TOKENS must be -1 or nonnegative')
     body['reasoning_budget_tokens'] = budget

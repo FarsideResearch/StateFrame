@@ -248,6 +248,11 @@ def provider_liveness_timeout_seconds() -> float:
     return seconds
 
 
+def _provider_liveness_probe_timeout(liveness_timeout: float) -> float:
+    """Allow slow provider status responses while bounding each liveness probe."""
+    return max(10.0, liveness_timeout / 4)
+
+
 def queue_wait_max_seconds() -> float | None:
     """User cap on total silent wait for a reachable provider request, or None (no engine cap).
 
@@ -407,10 +412,25 @@ def _provider_probe_json_response(origin: tuple[str, str, int | None], path: str
         _close_probe_connection(connection)
 
 
-def _probe_output(process: subprocess.Popen[bytes], packet: bytes, timeout: float) -> bytes | None:
+def _probe_output(process: subprocess.Popen[bytes], packet: bytes, timeout: float,
+                  cancel: threading.Event | None = None) -> bytes | None:
     """Keep complete proof at expiry without waiting for another byte or child exit."""
     try:
-        output, _ = process.communicate(packet, timeout=timeout)
+        if cancel is None:
+            output, _ = process.communicate(packet, timeout=timeout)
+        else:
+            stop_at = time.monotonic() + timeout
+            while not cancel.is_set():
+                remaining = stop_at - time.monotonic()
+                try:
+                    output, _ = process.communicate(packet, timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if remaining <= 0.05:
+                        raise
+                    packet = None
+            else:
+                return None
         if process.returncode != 0:
             return None
     except subprocess.TimeoutExpired as error:
@@ -521,8 +541,23 @@ def _reported_probe_error(result: object) -> str | None:
     return None
 
 
+def _probe_socket_ready(connection, *, writing: bool, stop_at: float,
+                        cancel: threading.Event | None) -> bool:
+    reads, writes = ([], [connection]) if writing else ([connection], [])
+    while cancel is None or not cancel.is_set():
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            break
+        ready = select.select(reads, writes, [],
+                              remaining if cancel is None else min(0.05, remaining))
+        if ready[0] or ready[1]:
+            return True
+    return False
+
+
 def _direct_http_probe(origin: tuple[str, str, int | None], path: str,
-                       key: str, stop_at: float, read_ok: bool) -> tuple[int, bool] | None:
+                       key: str, stop_at: float, read_ok: bool,
+                       cancel: threading.Event | None = None) -> tuple[int, bool] | None:
     """Bound a numeric HTTP origin without process startup on short liveness windows."""
     _, host, port = origin
     try:
@@ -546,15 +581,13 @@ def _direct_http_probe(origin: tuple[str, str, int | None], path: str,
             if code not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
                 return None
             if code:
-                remaining = stop_at - time.monotonic()
-                if remaining <= 0 or not select.select([], [connection], [], remaining)[1]:
+                if not _probe_socket_ready(connection, writing=True, stop_at=stop_at, cancel=cancel):
                     return None
                 if connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
                     return None
             sent = 0
             while sent < len(headers):
-                remaining = stop_at - time.monotonic()
-                if remaining <= 0 or not select.select([], [connection], [], remaining)[1]:
+                if not _probe_socket_ready(connection, writing=True, stop_at=stop_at, cancel=cancel):
                     return None
                 try:
                     written = connection.send(headers[sent:])
@@ -567,8 +600,7 @@ def _direct_http_probe(origin: tuple[str, str, int | None], path: str,
             header_end = -1
             status = None
             while len(data) < 64 * 1024 + 1024:
-                remaining = stop_at - time.monotonic()
-                if remaining <= 0 or not select.select([connection], [], [], remaining)[0]:
+                if not _probe_socket_ready(connection, writing=False, stop_at=stop_at, cancel=cancel):
                     return None
                 try:
                     chunk = connection.recv(4096)
@@ -604,11 +636,12 @@ def _bounded_probe(endpoint: str, key: str, stop_at: float, *,
     origin = _provider_probe_origin(endpoint)
     if origin is None or stop_at <= time.monotonic():
         return None
+    cancel = getattr(_PROBE_STATE, "cancel_liveness", None)
     if _numeric_http_origin(origin):
         for path in paths:
-            if time.monotonic() >= stop_at:
+            if time.monotonic() >= stop_at or (cancel is not None and cancel.is_set()):
                 break
-            result = _direct_http_probe(origin, path, key, stop_at, read_ok)
+            result = _direct_http_probe(origin, path, key, stop_at, read_ok, cancel)
             if result is not None:
                 return result
         return None
@@ -624,7 +657,7 @@ def _bounded_probe(endpoint: str, key: str, stop_at: float, *,
         remaining = stop_at - time.monotonic()
         if remaining <= 0:
             return None
-        output = _probe_output(process, packet, remaining)
+        output = _probe_output(process, packet, remaining, cancel)
         if output:
             result = json.loads(output)
             if (isinstance(result, list) and len(result) == 2
@@ -743,7 +776,6 @@ def _communicate_with_liveness(
     """
     deadline = math.inf if deadline is None else deadline
     probe_interval = min(10.0, max(0.01, liveness_timeout / 3))
-    probe_floor = 0.01 if _numeric_http_origin(_provider_probe_origin(endpoint)) else 0.25
     last_liveness = time.monotonic()
     first_probe_margin = min(0.05, max(0.0, (deadline - last_liveness) / 3))
     next_probe = min(last_liveness + probe_interval,
@@ -751,6 +783,19 @@ def _communicate_with_liveness(
     communication_started = False
     delivered: threading.Event | None = None
     observed_output_bytes = 0
+    cancel_probe = threading.Event()
+    probe_done = threading.Event()
+    probe_result: tuple[int | None, float] | None = None
+    probing = False
+
+    def probe(timeout: float) -> None:
+        nonlocal probe_result
+        _PROBE_STATE.cancel_liveness = cancel_probe
+        try:
+            status = _probe_liveness(endpoint, key, timeout)
+            probe_result = (status, time.monotonic())
+        finally:
+            probe_done.set()
 
     def record_markers(diagnostic: bytes | None) -> None:
         if diagnostic:
@@ -760,78 +805,87 @@ def _communicate_with_liveness(
             probe_state["body_attempt"] = attempt
             probe_state["completed_at"] = completed_at
 
-    while True:
-        now = time.monotonic()
-        remaining = _time_left(hard_deadline, now)
-        if remaining is not None and remaining <= 0:
-            _terminate_child(process)
-            raise TimeoutError("HTTP absolute deadline exceeded")
-        if now >= deadline and probe_state["status"] is None:
-            _terminate_child(process)
-            raise TimeoutError("HTTP request deadline exceeded before body completion or provider liveness")
-        if now >= deadline and delivered is not None and not delivered.is_set():
-            # The child cannot have sent a body it has not yet received: no verdict to wait for.
-            _terminate_child(process)
-            raise TimeoutError("HTTP request deadline exceeded before body completion")
-        if now >= deadline and communication_started:
-            # A synchronous probe can span the cap. Drain what is available, but
-            # let the child decide whether its final socket send beat the cap.
-            try:
-                output, diagnostic = process.communicate(
-                    timeout=0.01 if remaining is None else min(0.01, remaining))
-            except subprocess.TimeoutExpired as error:
-                record_markers(error.stderr)
-            else:
-                record_markers(diagnostic)
-                if (process.returncode == 0 and (probe_state["completed_at"] is None
-                                                or probe_state["completed_at"] > deadline)):
-                    raise TimeoutError("HTTP request deadline exceeded before body completion")
-                return output, diagnostic
-        completed_at = probe_state["completed_at"]
-        body_sent_before_cap = isinstance(completed_at, float) and completed_at <= deadline
-        wait_for = max(0.01, next_probe - now)
-        if remaining is not None:
-            wait_for = min(remaining, wait_for)
-        if (probe_state["status"] is None or not body_sent_before_cap) and now < deadline:
-            wait_for = min(wait_for, deadline - now)
-        try:
-            if communication_started:
-                output, diagnostic = process.communicate(timeout=wait_for)
-            else:
-                communication_started = True
-                delivered = _deliver_packet(process, packet)
-                output, diagnostic = process.communicate(
-                    None if delivered is not None else packet, timeout=wait_for)
-            record_markers(diagnostic)
-            return output, diagnostic
-        except subprocess.TimeoutExpired as error:
-            communication_started = True
-            record_markers(error.stderr)
+    try:
+        while True:
             now = time.monotonic()
-            partial_output = error.output
-            if (isinstance(partial_output, bytes)
-                    and len(partial_output) > observed_output_bytes):
-                observed_output_bytes = len(partial_output)
-                last_liveness = now
-            if hard_deadline is not None and now >= hard_deadline:
+            remaining = _time_left(hard_deadline, now)
+            if remaining is not None and remaining <= 0:
                 _terminate_child(process)
                 raise TimeoutError("HTTP absolute deadline exceeded")
-            if now < next_probe:
-                continue
-            probe_caps = [2.0, max(probe_floor, liveness_timeout / 4)]
-            if hard_deadline is not None:
-                probe_caps.append(hard_deadline - now)
-            probe_timeout = min(probe_caps)
-            status = _probe_liveness(endpoint, key, probe_timeout)
-            probed_at = time.monotonic()
-            if status is not None:
-                probe_state["status"] = status
-                last_liveness = probed_at
-            if probed_at - last_liveness >= liveness_timeout:
+            if probing and probe_done.is_set():
+                probing = False
+                status, probed_at = probe_result if probe_result is not None else (None, now)
+                # Queue waiting requires a first HTTP verdict by the request cap.
+                if status is not None and (probe_state["status"] is not None or probed_at <= deadline):
+                    probe_state["status"] = status
+                    last_liveness = max(last_liveness, probed_at)
+                if probed_at - last_liveness >= liveness_timeout:
+                    _terminate_child(process)
+                    raise ProviderLivenessTimeout(
+                        "provider-origin liveness lost before the total request deadline")
+                next_probe = probed_at + probe_interval
+            if now >= deadline and probe_state["status"] is None:
                 _terminate_child(process)
-                raise ProviderLivenessTimeout(
-                    "provider-origin liveness lost before the total request deadline")
-            next_probe = probed_at + probe_interval
+                raise TimeoutError("HTTP request deadline exceeded before body completion or provider liveness")
+            if now >= deadline and delivered is not None and not delivered.is_set():
+                # The child cannot have sent a body it has not yet received: no verdict to wait for.
+                _terminate_child(process)
+                raise TimeoutError("HTTP request deadline exceeded before body completion")
+            if now >= deadline and communication_started:
+                # Let the child decide whether its final socket send beat the cap.
+                try:
+                    output, diagnostic = process.communicate(
+                        timeout=0.01 if remaining is None else min(0.01, remaining))
+                except subprocess.TimeoutExpired as error:
+                    record_markers(error.stderr)
+                else:
+                    record_markers(diagnostic)
+                    if (process.returncode == 0 and (probe_state["completed_at"] is None
+                                                    or probe_state["completed_at"] > deadline)):
+                        raise TimeoutError("HTTP request deadline exceeded before body completion")
+                    return output, diagnostic
+            completed_at = probe_state["completed_at"]
+            body_sent_before_cap = isinstance(completed_at, float) and completed_at <= deadline
+            wait_for = 0.05 if probing else max(0.01, next_probe - now)
+            if remaining is not None:
+                wait_for = min(remaining, wait_for)
+            if (probe_state["status"] is None or not body_sent_before_cap) and now < deadline:
+                wait_for = min(wait_for, deadline - now)
+            try:
+                if communication_started:
+                    output, diagnostic = process.communicate(timeout=wait_for)
+                else:
+                    communication_started = True
+                    delivered = _deliver_packet(process, packet)
+                    output, diagnostic = process.communicate(
+                        None if delivered is not None else packet, timeout=wait_for)
+                record_markers(diagnostic)
+                return output, diagnostic
+            except subprocess.TimeoutExpired as error:
+                communication_started = True
+                record_markers(error.stderr)
+                now = time.monotonic()
+                partial_output = error.output
+                if (isinstance(partial_output, bytes)
+                        and len(partial_output) > observed_output_bytes):
+                    observed_output_bytes = len(partial_output)
+                    last_liveness = now
+                if hard_deadline is not None and now >= hard_deadline:
+                    _terminate_child(process)
+                    raise TimeoutError("HTTP absolute deadline exceeded")
+                if not probing and now >= next_probe:
+                    probe_timeout = _provider_liveness_probe_timeout(liveness_timeout)
+                    if hard_deadline is not None:
+                        probe_timeout = min(probe_timeout, hard_deadline - now)
+                    probe_done.clear()
+                    probe_result = None
+                    probing = True
+                    threading.Thread(target=probe, args=(probe_timeout,),
+                                     name="bounded-http-liveness", daemon=True).start()
+                    # Immediate probe results do not need another child polling interval.
+                    probe_done.wait(timeout=0.001)
+    finally:
+        cancel_probe.set()
 
 
 def _child_transport_error(diagnostic: bytes, key: str, endpoint: str) -> Exception:

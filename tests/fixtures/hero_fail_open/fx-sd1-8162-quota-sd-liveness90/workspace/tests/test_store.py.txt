@@ -1,0 +1,139 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from threading import Barrier, Lock
+import unittest
+
+from quota_core import (
+    AccountState,
+    InMemoryQuotaStore,
+    QuotaExceeded,
+    QuotaLedger,
+    QuotaPolicy,
+    WindowUsage,
+)
+
+
+class BarrierClock:
+    def __init__(self, participants):
+        self.barrier = Barrier(participants)
+        self.value = datetime(2025, 4, 1, tzinfo=timezone.utc)
+        self.lock = Lock()
+        self.calls = 0
+
+    def __call__(self):
+        with self.lock:
+            self.calls += 1
+            should_wait = self.calls <= 2
+        if should_wait:
+            self.barrier.wait(timeout=5)
+        return self.value
+
+
+class BarrierUpdateStore:
+    """Hold transactions at their callback to prove account lock isolation."""
+
+    def __init__(self, store, participants):
+        self.store = store
+        self.barrier = Barrier(participants)
+
+    def transact(self, account_id, update):
+        def wait_then_update(state):
+            self.barrier.wait(timeout=5)
+            return update(state)
+
+        return self.store.transact(account_id, wait_then_update)
+
+    def read(self, account_id):
+        return self.store.read(account_id)
+
+
+class StoreTests(unittest.TestCase):
+    def test_callback_exception_does_not_commit_candidate_state(self):
+        store = InMemoryQuotaStore()
+
+        def raising(state):
+            state.with_usage("window", 9)
+            raise RuntimeError("stop")
+
+        with self.assertRaises(RuntimeError):
+            store.transact("account", raising)
+        self.assertEqual(store.read("account"), AccountState())
+
+        result = store.transact(
+            "account", lambda state: (state.with_usage("window", 9), "saved")
+        )
+        self.assertEqual(result, "saved")
+        self.assertEqual(store.read("account").usage_for("window"), 9)
+
+    def test_account_state_copies_and_freezes_window_mapping(self):
+        source = {"w": WindowUsage("w", 2)}
+        state = AccountState(source)
+        source["w"] = WindowUsage("w", 8)
+        self.assertEqual(state.usage_for("w"), 2)
+        with self.assertRaises(TypeError):
+            state.windows["x"] = WindowUsage("x", 1)
+
+    def test_account_state_orders_windows_by_chronological_utc_key(self):
+        later = WindowUsage("2025-04-02T00:00:00.000000Z", 2)
+        earlier = WindowUsage("2025-04-01T00:00:00.000000Z", 1)
+        state = AccountState({later.window_key: later, earlier.window_key: earlier})
+        self.assertEqual(
+            [usage.window_key for usage in state.ordered_windows()],
+            [earlier.window_key, later.window_key],
+        )
+
+    def test_window_usage_rejects_negative_and_boolean_totals(self):
+        for amount in (-1, True, 1.5):
+            with self.subTest(amount=amount), self.assertRaises(ValueError):
+                WindowUsage("window", amount)
+
+    def test_account_state_rejects_key_value_mismatch(self):
+        usage = WindowUsage("window", 1)
+        with self.assertRaises(ValueError):
+            AccountState({"different": usage})
+
+    def test_two_concurrent_charges_cannot_oversubscribe_limit(self):
+        clock = BarrierClock(2)
+        store = InMemoryQuotaStore()
+        ledger = QuotaLedger(
+            QuotaPolicy(limit=10, window_seconds=60), store=store, clock=clock
+        )
+
+        def charge():
+            try:
+                return ledger.record_usage("same-account", 7).used
+            except QuotaExceeded:
+                return "rejected"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: charge(), range(2)))
+        self.assertCountEqual(results, [7, "rejected"])
+        self.assertEqual(ledger.snapshot("same-account").used, 7)
+
+    def test_separate_accounts_can_enter_transactions_concurrently(self):
+        base = InMemoryQuotaStore()
+        store = BarrierUpdateStore(base, 2)
+        ledger = QuotaLedger(
+            QuotaPolicy(limit=10, window_seconds=60),
+            store=store,
+            clock=lambda: datetime(2025, 4, 1, tzinfo=timezone.utc),
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(
+                pool.map(
+                    lambda account: ledger.record_usage(account, 2).used,
+                    ("account-a", "account-b"),
+                )
+            )
+        self.assertEqual(results, [2, 2])
+        self.assertEqual(base.account_count(), 2)
+
+    def test_invalid_update_result_does_not_publish_state(self):
+        store = InMemoryQuotaStore()
+        with self.assertRaises(TypeError):
+            store.transact("account", lambda state: (None, "bad"))
+        self.assertEqual(store.read("account"), AccountState())
+
+
+if __name__ == "__main__":
+    unittest.main()

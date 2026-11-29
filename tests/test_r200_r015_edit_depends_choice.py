@@ -47,7 +47,9 @@ TASK = "Change quote in pricing.py to use the API that applies a percentage disc
 
 
 def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
-                  repo_sources=None, earlier_steps=()):
+                  repo_sources=None, earlier_steps=(), reference=None):
+    from _hero_profile import historical_profile_args
+
     @contextmanager
     def endpoint(script):
         class RawHandler(make_handler(script)):
@@ -101,11 +103,12 @@ def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
         env["STATEFRAME_CHECKPOINT"] = "off"  # rebuild confirmed sends from the tool tape
     if setting is not None:
         env[SWITCH] = setting
+    profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
     with endpoint(script) as url:
         base_command = [sys.executable, "-m", "stateframe"]
         options = {"cwd": tmp_path, "env": env, "stdout": subprocess.PIPE,
                    "stderr": subprocess.PIPE, "text": True}
-        command = [*base_command, "run", "--repo", str(repo), "--task", TASK,
+        command = [*base_command, "run", *profile_args, "--repo", str(repo), "--task", TASK,
                    "--target", "pricing.py", "--endpoint", url, "--model", script.model,
                    "--run-dir", str(run), "--test-cmd", "true", "--runner-kind", "generic",
                    "--test-python", sys.executable, "--no-run-env", "--quiet", "--json",
@@ -161,10 +164,11 @@ def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
 def test_r015_edit_depends_choice_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, allocator, resume):
     baseline = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
-    expected, run = _provider_run(tmp_path, baseline, None, allocator=allocator, resume=resume)
+    comparison = {"allocator": allocator, "resume": resume, "reference": baseline}
+    expected, run = _provider_run(tmp_path, baseline, None, **comparison)
     run.rename(tmp_path / "pinned-run")
     for setting in (None, "off"):
-        actual, run = _provider_run(tmp_path, ROOT, setting, allocator=allocator, resume=resume)
+        actual, run = _provider_run(tmp_path, ROOT, setting, **comparison)
         assert actual == expected
         run.rename(tmp_path / f"candidate-{setting}")
 

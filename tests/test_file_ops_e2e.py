@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "e2e"
 
 
-def _run(tmp_path, fixture, script, *, edit=()):
+def _run(tmp_path, fixture, script, *, edit=(), task="Apply the requested module housekeeping and verify imports."):
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURES / fixture, repo, symlinks=True)
     run_dir = tmp_path / "run"
@@ -34,7 +34,7 @@ def _run(tmp_path, fixture, script, *, edit=()):
         assert url.startswith("http://127.0.0.1:") and url.endswith("/v1"), url
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-            "--task", "Apply the requested module housekeeping and verify imports.",
+            "--task", task,
             "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", sys.executable, "--max-turns", "16", "--in-place",
             "--quiet", *edit,
@@ -91,7 +91,8 @@ def test_rename_only_submission(tmp_path):
 @pytest.mark.host_sandbox
 def test_refusals_are_typed_and_run_continues(tmp_path):
     repo, run_dir, summary = _run(
-        tmp_path, "move_repo", "refuse.script.json", edit=("--edit", "pkg/consumer.py", "--protect-tests", "all"))
+        tmp_path, "move_repo", "refuse.script.json", edit=("--edit", "pkg/consumer.py", "--protect-tests", "all"),
+        task="Inspect the requested operations and report the refusals. Do not change any files.")
     assert (repo / "pkg" / "old.py").exists()
     assert not (tmp_path / "escaped.py").exists()
     assert summary["files_changed"] == []

@@ -1,0 +1,38 @@
+from datetime import datetime, timezone
+import unittest
+
+from quota_core import QuotaLedger, QuotaPolicy
+
+
+class QuotaFeatureShapeTests(unittest.TestCase):
+    def setUp(self):
+        self.ledger = QuotaLedger(
+            QuotaPolicy(limit=5, window_seconds=60),
+            clock=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc),
+        )
+
+    def test_reserve_then_commit_moves_reserved_capacity_to_usage(self):
+        reserve = getattr(self.ledger, "reserve", None)
+        self.assertTrue(callable(reserve), "QuotaLedger.reserve is required")
+        reservation = reserve("acct", 3, "request-1")
+        before = self.ledger.snapshot("acct")
+        receipt = self.ledger.commit("acct", reservation.reservation_id, "commit-1")
+        after = self.ledger.snapshot("acct")
+        self.assertEqual(before.reserved, 3)
+        self.assertEqual((after.committed, after.reserved, after.remaining), (3, 0, 2))
+        self.assertEqual(receipt.reservation_id, reservation.reservation_id)
+
+    def test_commit_retry_is_stable_and_refund_restores_original_window(self):
+        reserve = getattr(self.ledger, "reserve", None)
+        self.assertTrue(callable(reserve), "QuotaLedger.reserve is required")
+        reservation = reserve("acct", 3, "request-2")
+        first = self.ledger.commit("acct", reservation.reservation_id, "commit-2")
+        self.assertEqual(
+            self.ledger.commit("acct", reservation.reservation_id, "commit-2"), first
+        )
+        self.ledger.refund("acct", reservation.reservation_id, 2, "refund-1")
+        self.assertEqual(self.ledger.snapshot("acct").committed, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

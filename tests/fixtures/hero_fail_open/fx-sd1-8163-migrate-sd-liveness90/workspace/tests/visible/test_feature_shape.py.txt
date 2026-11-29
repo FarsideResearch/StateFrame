@@ -1,0 +1,40 @@
+"""Small public-contract probes; these are expected to fail on the baseline."""
+
+import unittest
+
+from migration import MemoryProfileStore, ProfileRepository
+from migration.runner import OfflineMigration
+from migration.types import MigrationError, MigrationPhase, MigrationStatus
+
+
+class OnlineMigrationShapeTests(unittest.TestCase):
+    def test_online_migration_exposes_bounded_lifecycle(self):
+        import migration.runner as runner_module
+
+        migration_type = getattr(runner_module, "OnlineMigration", None)
+        self.assertIsNotNone(migration_type)
+        self.assertTrue(callable(getattr(migration_type, "backfill", None)))
+        self.assertTrue(callable(getattr(migration_type, "rollback", None)))
+
+    def test_repository_dual_writes_during_backfill(self):
+        store = MemoryProfileStore()
+        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 0)
+        repository = ProfileRepository(store)
+        repository.create(1, "Ada Lovelace")
+        self.assertEqual(
+            store.get(1),
+            {"display_name": "Ada Lovelace", "first_name": "Ada", "last_name": "Lovelace"},
+        )
+
+    def test_offline_runner_refuses_to_interrupt_online_progress(self):
+        store = MemoryProfileStore()
+        store.insert(1, {"display_name": "Ada Lovelace"})
+        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 1)
+        with self.assertRaises(MigrationError):
+            OfflineMigration(store).run()
+        self.assertEqual(store.schema_version, 1)
+        self.assertEqual(store.get(1), {"display_name": "Ada Lovelace"})
+
+
+if __name__ == "__main__":
+    unittest.main()

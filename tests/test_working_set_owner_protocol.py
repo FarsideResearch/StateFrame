@@ -1,10 +1,6 @@
 """S2: narrowing the read menu must not make retained source mandatory."""
 from dataclasses import replace
 import json
-import os
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +10,6 @@ from kernel_working_set_prepare import Blocked, PreparedCandidate, prepare_candi
 from kernel_working_set_proof import CertificateError, verify_certificate
 from kernel_working_set_render import domain, render_assignment
 from kernel_working_set_stop import ReasonCode
-from _stateframe_home import isolated_stateframe_home
 from kernel_working_set_snapshot import freeze_preparation
 from test_working_set_render import snapshot, source
 
@@ -155,40 +150,7 @@ def test_permission_transitions_do_not_reuse_a_cached_recovery_promise():
 
 
 def test_off_request_bytes_match_release_before_allocator(tmp_path, tmp_path_factory):
-    from tools.pinned_tree import pinned_tree
+    from test_working_set_off_parity_base import allocator_off_wires
 
-    base = pinned_tree("56af0dc6d6c7b632808070e137b9d95f66db882e", tmp_path_factory)
-    current = Path(__file__).resolve().parents[1]
-    # The scripted server is llama.cpp-compatible. Pin that same launch
-    # authority on both sides: a loaded host can time out /props on one side
-    # and otherwise silently compare two different provider dialects.
-    driver = '''
-import json, sys
-from pathlib import Path
-import pytest
-from test_request_determinism import _run_scripted_example, EXAMPLES
-with pytest.MonkeyPatch.context() as patch:
-    patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
-    from stateframe import runner
-    runner.test_interpreter.choose = lambda *args, **kwargs: (sys.executable, "parity test interpreter")
-    patch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
-    patch.setenv("SF_LAB_DETFIX3", "on")
-    work = Path(sys.argv[1])
-    hashes, _, _ = _run_scripted_example(patch, "discount_bug", EXAMPLES["discount_bug"], work)
-    spec = json.loads((work / "run/spec.json").read_bytes())
-    assert spec["provider_capabilities"]
-    assert all(row["dialect"] == "llama.cpp" for row in spec["provider_capabilities"].values())
-    Path(sys.argv[2]).write_text(json.dumps(hashes))
-'''
-    results = []
-    for label, tree in (("base", base), ("current", current)):
-        destination = tmp_path / f"{label}.json"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("STATEFRAME_")}
-        env["STATEFRAME_HOME"] = isolated_stateframe_home()
-        env["PYTHONPATH"] = os.pathsep.join(str(tree / path) for path in
-            ("src", "src/stateframe/engine", "tests"))
-        result = subprocess.run([sys.executable, "-c", driver, str(tmp_path / label),
-            str(destination)], cwd=tree, env=env, capture_output=True, text=True, timeout=600)
-        assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-        results.append(json.loads(destination.read_text()))
-    assert results[0] and results[0] == results[1]
+    release, current = allocator_off_wires(tmp_path_factory)
+    assert release and current == release

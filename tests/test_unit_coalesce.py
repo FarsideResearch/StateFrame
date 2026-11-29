@@ -1947,8 +1947,6 @@ def test_r4_p1_2_collection_removes_command_selection(coalesce_on, monkeypatch, 
 
 
 def test_r4_p1_4_identity_bound_cannot_retain_completed_passes(coalesce_on, monkeypatch):
-    from unit_gate_evidence import MAX_FILE_BYTES
-
     bolt = Bolt(_small_plan(("a", "b")))
     monkeypatch.setattr(v2, "build_index", lambda *args: None)
     (coalesce_on / "test_gate.py").write_text("def test_a(): pass\ndef test_b(): pass\n")
@@ -1956,11 +1954,18 @@ def test_r4_p1_4_identity_bound_cannot_retain_completed_passes(coalesce_on, monk
     for _ in range(2):
         _r3_gate(bolt, coalesce_on, observe("test_gate.py"))
     assert bolt.unit_index == 2
-    (coalesce_on / "test_added.py").write_bytes(b"#" * (MAX_FILE_BYTES + 1))
+    assert bolt.unit_gate_passed == {unit.unit_id for unit in bolt.unit_plan.units}
+    # Current evidence hashes large files. A directory symlink is an input
+    # whose contents the production inventory cannot verify.
+    external = coalesce_on.parent / "external-inputs"
+    external.mkdir()
+    (external / "settings.json").write_text("{}\n")
+    (coalesce_on / "input-link").symlink_to(external, target_is_directory=True)
     _r3_gate(bolt, coalesce_on, observe("test_gate.py::test_b"))
     assert not bolt.unit_gate_passed
     assert bolt.unit_index == 0 and "all unit gates passed" not in v2.render_unit_progress(bolt)
-    assert any(e[1] == "unit_coalesce_error" for e in bolt.events)
+    assert any(e[1] == "unit_coalesce_error" and "cannot verify directory symlink" in e[2]
+               for e in bolt.events)
 
 
 def test_r4_p1_4_missing_legacy_pass_identity_requires_fresh_evidence(coalesce_on, monkeypatch):

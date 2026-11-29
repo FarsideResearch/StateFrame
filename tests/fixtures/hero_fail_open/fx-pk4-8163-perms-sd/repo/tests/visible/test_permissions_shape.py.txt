@@ -1,0 +1,26 @@
+"""Basic acceptance shape for the requested permissions feature."""
+
+from __future__ import annotations
+
+import importlib
+import unittest
+
+
+class PermissionFeatureShapeTests(unittest.TestCase):
+    def test_permission_service_is_public(self) -> None:
+        module = importlib.util.find_spec("vaultdocs.permissions")
+        self.assertIsNotNone(module, "the permissions feature module is not present yet")
+
+    def test_authorized_api_is_public(self) -> None:
+        module = importlib.util.find_spec("vaultdocs.authorized_api")
+        self.assertIsNotNone(module, "the protected document API is not present yet")
+
+    def test_permission_api_exposes_bulk_checks(self) -> None:
+        if importlib.util.find_spec("vaultdocs.permissions") is None:
+            self.fail("the permissions feature module is not present yet")
+        module = importlib.import_module("vaultdocs.permissions")
+        self.assertTrue(hasattr(module.PermissionService, "authorize_many"))
+
+
+if __name__ == "__main__":
+    unittest.main()

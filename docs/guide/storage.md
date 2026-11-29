@@ -61,7 +61,7 @@ Each top-level directory has a bucket, including a zero-byte entry when its tree
 
 `run.attributable_bytes` is the warm cost of the run after subtracting inodes shared with the seed. `seed.allocated_bytes` gives the separate cold seed charge. Their sum, `combined_allocated_bytes`, counts all regular-file allocations across both roots once. A seed on another device can require private copies, increasing the run's attributable bytes. User-kept environments and checkpoints are charged for as long as they remain. Interrupted runs retain their recovery state.
 
-The five-send storage regression gates the library fixture at **100,000,000 attributable bytes**. It checks the prepared run, each of four published checkpoints during the next provider request, and the finished run. An overage fails the regression. Run execution, retention and resume follow their usual policies.
+The five-send storage regression gates the library fixture at **100,000,000 attributable bytes**. It uses `STATEFRAME_HERO_SOURCE_EVIDENCE=off` so the unscoped checkout can page its library source. A separate check runs the default whole-source policy and verifies the refused request against the retained source bytes. It checks the prepared run, each of four published checkpoints during the next provider request, and the finished run. An overage fails the regression. Run execution, retention and resume follow their usual policies.
 
 ### Five-send reference measurements
 
@@ -71,12 +71,12 @@ The reference host ran Linux x86-64 with bubblewrap, ext4 and Python 3.14.4. The
 
 | Attributable allocation (decimal MB) | Prepared | Send 2 | Send 3 | Send 4 | Send 5 | Retained | Cold seed separately |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Library, default | 8.1 | 36.4 | 42.2 | 45.4 | 49.0 | 6.4 | 20.5 |
-| Library, private copy | 21.2 | 49.2 | 55.0 | 58.2 | 61.8 | 6.4 | 20.5 |
-| Lookup tables, default | 33.6 | 200.1 | 279.9 | 316.3 | 393.0 | 168.8 | 20.5 |
-| Lookup tables, private copy | 46.7 | 213.2 | 293.0 | 329.4 | 406.1 | 168.8 | 20.5 |
+| Library, default | 8.1 | 36.7 | 42.5 | 45.8 | 49.6 | 6.5 | 20.5 |
+| Library, private copy | 21.3 | 49.5 | 55.4 | 58.6 | 62.4 | 6.5 | 20.5 |
+| Lookup tables, default | 33.6 | 195.6 | 270.8 | 307.3 | 365.9 | 159.6 | 20.5 |
+| Lookup tables, private copy | 46.8 | 208.7 | 283.9 | 320.4 | 379.0 | 159.6 | 20.5 |
 
-The lookup-table fixture is a separate stress experiment. It exceeds the target on the reference host. Its default fifth send holds 261.2 MB in checkpoints, 97.3 MB in the worker tree and 8.9 MB in the immutable parent. After normal cleanup the worker tree retains 141.8 MB, including 67.8 MB of candidate captures.
+The lookup-table fixture is a separate stress experiment. It exceeds the target on the reference host. Its default fifth send holds 243.4 MB in checkpoints, 88.1 MB in the worker tree and 8.9 MB in the immutable parent. After normal cleanup the worker tree retains 132.5 MB, including 67.8 MB of candidate captures.
 
 Run `python -m pytest -s tests/test_everyday_run_disk.py` to see the library measurements by bucket. To reproduce the lookup-table overage in both copy modes, run the command below. It applies the same limit at every barrier and exits with a budget assertion when the fixture exceeds it.
 
@@ -84,7 +84,7 @@ Run `python -m pytest -s tests/test_everyday_run_disk.py` to see the library mea
 SF_TEST_DISK_LOOKUP_TABLES=1 python -m pytest -s tests/test_everyday_run_disk.py -k tables
 ```
 
-In a separate interruption of the library fixture, the engine restored the first checkpoint and reissued the same 63,637 request bytes at send two. Stopping there left 67.9 MB attributable to the run, including its recovery state.
+In a separate interruption of the library fixture, the engine restored the first checkpoint and reissued the same 65,319 request bytes at send two. Stopping there left 68.3 MB attributable to the run, including its recovery state.
 
 ## Rebuild a removed environment
 

@@ -193,13 +193,22 @@ def test_native_queue_restore_retains_originating_physical_wire(tmp_path, monkey
     assert len([row for row in records if row["kind"] == "request_submitted"]) == 1
 
 
+@pytest.fixture(params=["legacy", "shipped"])
+def read_evidence_profile(request, monkeypatch):
+    if request.param == "legacy":
+        monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+        monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
+    return request.param
+
+
 @pytest.mark.host_sandbox
-def test_work_loop_empty_reads_never_receive_recovery_admission(tmp_path):
+def test_work_loop_empty_reads_never_receive_recovery_admission(tmp_path, read_evidence_profile):
     from _journal import measurement_events
     from test_shell_e2e import finish, run_script, step
 
     def prepare(repo):
-        lines = ["# filler " + "x" * 100 + "\n"] * 3000
+        padding = "x" * 100 if read_evidence_profile == "legacy" else ""
+        lines = ["# filler " + padding + "\n"] * 3000
         lines[2499] = "a\n"
         (repo / "pkg/empty_span.py").write_text("".join(lines))
 
@@ -220,21 +229,34 @@ def test_work_loop_empty_reads_never_receive_recovery_admission(tmp_path):
 
 
 @pytest.mark.host_sandbox
-def test_work_loop_recovers_unshown_source_once_then_sees_repeated_bytes(tmp_path):
+def test_work_loop_recovers_unshown_source_once_then_sees_repeated_bytes(tmp_path, read_evidence_profile):
     from _journal import measurement_events
     from test_shell_e2e import finish, run_script, step
+    from stateframe.request_records import list_request_records, read_request_record
+
+    whole_source = read_evidence_profile == "shipped"
+    # The pageable mode starts without the read span. In the shipped profile
+    # the whole module must fit and the model sees that span before its first read.
+    padding = "" if whole_source else "x" * 100
+    source = "".join(f"# line {line}: {padding}\n" for line in range(3000))
+    target = "".join(source.splitlines(keepends=True)[2499:2502])
 
     def prepare(repo):
-        (repo / "pkg/other.py").write_text("".join(
-            f"# line {line}: " + "x" * 100 + "\n" for line in range(3000)))
+        (repo / "pkg/other.py").write_text(source)
 
     run, _ = run_script(tmp_path, [
         step("read", path="pkg/other.py", start_line=2500, end_line=2502),
         step("read", path="pkg/other.py", start_line=2500, end_line=2502),
         step("read", path="pkg/other.py", start_line=2501, end_line=2502),
         *finish()], prepare=prepare)
-    recoveries = [row for row in measurement_events(run)
-                  if row["kind"] == "read_recovery_admitted"]
-    assert len(recoveries) == 1
-    assert recoveries[0]["path"] == "pkg/other.py"
-    assert recoveries[0]["recovery_reads"] == 1
+    wires = [json.loads(read_request_record(run, name)) for name in list_request_records(run)]
+    assert len(wires) == 5
+    assert any(target in (row.get("content") or "") for row in wires[0]["messages"]) is whole_source
+    events = measurement_events(run)
+    recoveries = [row for row in events if row["kind"] == "read_recovery_admitted"]
+    if whole_source:
+        assert recoveries == []
+    else:
+        assert len(recoveries) == 1
+        assert recoveries[0]["path"] == "pkg/other.py"
+        assert recoveries[0]["recovery_reads"] == 1

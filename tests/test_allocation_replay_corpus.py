@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -160,14 +161,15 @@ def _case_repo(case_id: str) -> Path:
     return repo
 
 
-def _profile_file(case: dict[str, object], source_root: Path, tmp_path: Path) -> Path | None:
+def _profile_file(case: dict[str, object], source_root: Path, tmp_path: Path, *,
+                  historical_allocation: bool = False) -> Path | None:
     settings = case.get("profile_settings")
     if not isinstance(settings, dict):
         raise AssertionError("case profile settings must be an object")
     overrides = settings.get("switch_overrides")
     if not isinstance(overrides, dict):
         raise AssertionError("case switch overrides must be an object")
-    if not overrides:
+    if not overrides and not historical_allocation:
         return None
 
     base_path = source_root / "stateframe" / "profiles" / "r2hc3.json"
@@ -175,6 +177,12 @@ def _profile_file(case: dict[str, object], source_root: Path, tmp_path: Path) ->
     switches = profile.get("switches")
     if not isinstance(switches, dict):
         raise AssertionError(f"invalid shipped profile: {base_path}")
+    if historical_allocation:
+        # These tapes exercise late-fit deferral and end with an external-grade
+        # submission. Their replies predate whole-source fitting and edit-required done.
+        for key in ("STATEFRAME_WORKING_SET_ALLOCATOR", "STATEFRAME_GREEN_PARTIAL_DONE"):
+            if key in switches:
+                switches[key] = "off"
     switches.update({str(key): str(value) for key, value in overrides.items()})
     profile_path = tmp_path / "replay-profile.json"
     profile_path.write_text(json.dumps({
@@ -183,6 +191,19 @@ def _profile_file(case: dict[str, object], source_root: Path, tmp_path: Path) ->
         "switches": switches,
     }, indent=1) + "\n", encoding="utf-8")
     return profile_path
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_recorded_allocation_preserves_the_source_profile(tmp_path, historical):
+    case = CASE_METADATA["legacy-guard22"]
+    source = ROOT / "src"
+    base = json.loads((source / "stateframe/profiles/r2hc3.json").read_text())["switches"]
+    expected = {**base, **case["profile_settings"]["switch_overrides"]}
+    assert expected["STATEFRAME_WORKING_SET_ALLOCATOR"] == expected["STATEFRAME_GREEN_PARTIAL_DONE"] == "on"
+    if historical:
+        expected.update(STATEFRAME_WORKING_SET_ALLOCATOR="off", STATEFRAME_GREEN_PARTIAL_DONE="off")
+    profile = _profile_file(case, source, tmp_path, historical_allocation=historical)
+    assert json.loads(profile.read_text())["switches"] == expected
 
 
 def _broken_engine_python(tmp_path: Path) -> Path:
@@ -290,6 +311,26 @@ def _short_tokenize_timeout_engine_python(
     return wrapper
 
 
+def _limit_recorded_chat_sends(recorded, run: Path, chat_url: str, limit: int, exhausted):
+    """Bound successful physical chat exchanges at the recorder, below frame recovery."""
+    marker = run / "capture-limit-reached"
+    completed = 0
+
+    def send(wire, endpoint, key, **kwargs):
+        nonlocal completed
+        if endpoint == chat_url and marker.exists():
+            raise exhausted("test request capture complete")
+        response = recorded(wire, endpoint, key, **kwargs)
+        if endpoint == chat_url:
+            completed += 1
+            if completed == limit:
+                marker.write_text(str(completed), encoding="ascii")
+                raise exhausted("test request capture complete")
+        return response
+
+    return send
+
+
 def _request_capped_engine_python(
         tmp_path: Path, request_limit: int, *, extra_bootstrap: str | None = None,
 ) -> Path:
@@ -305,28 +346,14 @@ def _request_capped_engine_python(
         "sys.path.insert(0, str(child.parent.parent))",
         "import stateframe._child as host",
         "sys.path.insert(0, str(child.parent / 'engine'))",
-        "original_install_checked_ask = host.install_checked_ask",
-        "def install_checked_ask_with_capture_limit(engine, *args, **kwargs):",
-        "    original_install_checked_ask(engine, *args, **kwargs)",
-        "    from kernel_measurement import RequestCapture",
-        "    original_send = RequestCapture.send",
-        "    request_count = {'value': 0}",
-        "    class RequestCaptureLimit(RuntimeError):",
-        "        # react_repair maps this marker to its typed RUN_INCOMPLETE path.",
-        "        boundary_recovery_stop = True",
-        "    def capture_limited_send(capture, body, endpoint, key, *send_args, **send_kwargs):",
-        "        # Count only after send returns and the wire request/response are recorded.",
-        "        response = original_send(capture, body, endpoint, key, *send_args, **send_kwargs)",
-        "        is_provider_send = (isinstance(endpoint, str) and not send_kwargs.get('preview', False)"
-        "                            and endpoint.rstrip('/').endswith('/chat/completions'))",
-        "        if is_provider_send:",
-        "            request_count['value'] += 1",
-        f"            if request_count['value'] == {request_limit}:",
-        "                (run / 'capture-limit-reached').write_text(str(request_count['value']), encoding='ascii')",
-        "                raise RequestCaptureLimit('test request capture complete')",
-        "        return response",
-        "    RequestCapture.send = capture_limited_send",
-        "host.install_checked_ask = install_checked_ask_with_capture_limit",
+        inspect.getsource(_limit_recorded_chat_sends),
+        "original_install = host.install_wire_recorder",
+        "def install_capped_recorder(run, chat_url, *args, **kwargs):",
+        "    original_install(run, chat_url, *args, **kwargs)",
+        "    import kernel_bounded_http as http",
+        "    http.request_bytes = _limit_recorded_chat_sends(",
+        f"        http.request_bytes, run, chat_url, {request_limit}, host.SubframeBudgetExhausted)",
+        "host.install_wire_recorder = install_capped_recorder",
         *(extra_bootstrap.splitlines() if extra_bootstrap is not None else ()),
         "raise SystemExit(host.main([str(child), str(run)]))",
     ))
@@ -348,6 +375,34 @@ def _request_capped_engine_python(
     )
     wrapper.chmod(0o755)
     return wrapper
+
+
+def test_capture_limit_survives_recovery_and_only_counts_completed_chat_sends(tmp_path):
+    from stateframe._child import SubframeBudgetExhausted
+
+    recorded = []
+
+    def original(wire, endpoint, key, **kwargs):
+        if wire == b"transport failure":
+            raise ConnectionError()
+        recorded.append((endpoint, wire))
+        return wire
+
+    chat = "http://example.test/v1/chat/completions"
+    props = "http://example.test/props"
+    send = _limit_recorded_chat_sends(original, tmp_path, chat, 2, SubframeBudgetExhausted)
+    with pytest.raises(ConnectionError):
+        send(b"transport failure", chat, "")
+    assert send(b"props", props, "") == b"props"
+    assert send(b"first", chat, "") == b"first"
+    with pytest.raises(SubframeBudgetExhausted, match="test request capture complete"):
+        send(b"second", chat, "")
+    assert (tmp_path / "capture-limit-reached").read_text() == "2"
+    for retry in (send, _limit_recorded_chat_sends(original, tmp_path, chat, 2, SubframeBudgetExhausted)):
+        with pytest.raises(SubframeBudgetExhausted, match="test request capture complete"):
+            retry(b"recovery", chat, "")
+    assert send(b"props", props, "") == b"props"
+    assert recorded == [(props, b"props"), (chat, b"first"), (chat, b"second"), (props, b"props")]
 
 
 def test_request_capped_engine_python_bootstrap_is_valid(tmp_path):
@@ -387,6 +442,7 @@ def _run_case(
         extra_bootstrap: str | None = None,
         final_cache_layout: str | None = None,
         max_turns: int = 120,
+        historical_allocation: bool = False,
 ) -> ReplayOutcome:
     if props_available is not None and type(props_available) is not bool:
         raise ValueError("props availability override must be a boolean")
@@ -416,7 +472,8 @@ def _run_case(
     if props_available is not None:
         tape_script["props_available"] = props_available
     run_dir = tmp_path / "run"
-    profile_path = _profile_file(metadata, source_root, tmp_path)
+    profile_path = _profile_file(metadata, source_root, tmp_path,
+                                 historical_allocation=historical_allocation)
     recorded_settings = metadata.get("recorded_settings")
     recorded_settings = recorded_settings if isinstance(recorded_settings, dict) else {}
     cache_slot = recorded_settings.get("prompt_cache_slot")
@@ -647,7 +704,7 @@ def _violation(outcome: ReplayOutcome) -> str | None:
 @pytest.mark.parametrize("case_id", CASE_IDS, ids=CASE_IDS)
 def test_recorded_allocation_refusal_reaches_submitted(tmp_path, case_id):
     global _SCANNED, _VIOLATED
-    outcome = _run_case(tmp_path, case_id)
+    outcome = _run_case(tmp_path, case_id, historical_allocation=True)
     _SCANNED += 1
     violation = _violation(outcome)
     if violation is not None:
@@ -688,7 +745,7 @@ def test_planted_broken_deferral_is_reported_as_a_corpus_violation(tmp_path):
     # guard22 is the host-measured late-fit deferral case (refused before the fix, SUBMITTED after).
     case_id = "legacy-guard22"
     assert case_id in CASE_METADATA
-    outcome = _run_case(tmp_path, case_id, break_deferral=True)
+    outcome = _run_case(tmp_path, case_id, break_deferral=True, historical_allocation=True)
     assert (tmp_path / "deferral-helper-called").is_file(), (
         "planted late-fit deferral helper was not exercised by this tape"
     )

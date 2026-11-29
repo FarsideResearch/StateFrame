@@ -56,6 +56,10 @@ def _calls(node, name):
             and getattr(item.func, "id", getattr(item.func, "attr", None)) == name]
 
 
+def _capture_constructions(node):
+    return _calls(node, "RequestCapture") + _calls(node, "capture_class")
+
+
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_ledger_opens_before_first_authored_row(tmp_path, monkeypatch, mode):
     monkeypatch.setenv(authorship.MODE_ENV, mode)
@@ -116,13 +120,13 @@ def test_every_capture_of_a_step_holds_the_runtime_ledger(tmp_path, monkeypatch)
     assert authorship.ledger_of(late).step == 9
     # Every capture construction in the module is bound: none can be added without a ledger.
     functions = _functions()
-    sites = {name: len(_calls(node, "RequestCapture")) for name, node in functions.items()
-             if _calls(node, "RequestCapture")}
-    assert sites == {"_prepare_request_capture": 1, "_maybe_bind_quantity": 1,
+    sites = {name: len(_capture_constructions(node)) for name, node in functions.items()
+             if _capture_constructions(node)}
+    assert sites == {"_prepare_request_capture": 1, "_maybe_bind_quantity": 1, "propose": 1,
                      "_prepare_lean_plain_loop": 1, "_prepare_continuation_boundary": 2, "prepare": 2}
     for name, count in sites.items():
-        helper = {"_prepare_request_capture": "bind", "_maybe_bind_quantity": "_private_host_authorship"}.get(
-            name, "_bind_host_authorship")
+        helper = {"_prepare_request_capture": "bind", "_maybe_bind_quantity": "_private_host_authorship",
+                  "propose": "_private_host_authorship"}.get(name, "_bind_host_authorship")
         assert len(_calls(functions[name], helper)) == count, name
 
 

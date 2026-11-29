@@ -11,6 +11,7 @@ import difflib
 import errno
 import fnmatch
 import hashlib
+import io
 import os
 import secrets
 import shutil
@@ -21,7 +22,7 @@ import tokenize
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, Mapping
+from typing import Callable, Collection, Iterator, Mapping
 
 from . import _startup_optimization_enabled
 from .engine.kernel_edit_merge import ConflictHunk, MergeApplied, MergeConflict, merge_texts
@@ -301,7 +302,8 @@ class WorkCopy:
         self.skip_reasons[rel] = reason
 
     def text_files(self, wanted: Callable[[str], bool] | None = None,
-                   large: Callable[[str], bool] | None = None) -> dict[str, str]:
+                   large: Callable[[str], bool] | None = None, *,
+                   preserve_utf8_bytes: bool = False, check_files: Collection[str] = ()) -> dict[str, str]:
         """Text files in the copy, keyed by POSIX relative path; only ``wanted`` ones are read.
 
         An unchanged file over 1 MiB is read only when ``large`` selects it.
@@ -309,7 +311,8 @@ class WorkCopy:
         out: dict[str, str] = {}
         for rel in sorted(self.baseline):
             path = self.copy / rel
-            if wanted is not None and path.suffix.lower() not in {".py", ".pyi"} and not wanted(rel):
+            if (wanted is not None and (preserve_utf8_bytes or path.suffix.lower() not in {".py", ".pyi"})
+                    and not wanted(rel)):
                 continue
             if rel in self.large_files and not (large is not None and large(rel)):
                 if path.is_symlink() or not path.is_file():
@@ -319,18 +322,34 @@ class WorkCopy:
                         continue
                 except OSError as error:
                     raise WorkCopyError(f"cannot read working copy file {rel}") from error
+            is_python = path.suffix.lower() in {".py", ".pyi"}
             try:
-                if path.suffix.lower() in {".py", ".pyi"}:
-                    with tokenize.open(path) as source:
-                        out[rel] = source.read()
-                else:
-                    out[rel] = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError, SyntaxError) as error:
-                if path.suffix.lower() in {".py", ".pyi"}:
+                data = path.read_bytes()
+            except OSError as error:
+                if preserve_utf8_bytes or is_python:
+                    kind = "source file" if preserve_utf8_bytes else "Python source file"
                     raise WorkCopyError(
-                        f"cannot decode or read Python source file {rel} in the working copy"
+                        f"cannot decode or read {kind} {rel} in the working copy"
                     ) from error
                 continue
+            if is_python:
+                try:
+                    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+                    text = data.decode(encoding)
+                except (LookupError, SyntaxError, UnicodeError) as error:
+                    if not preserve_utf8_bytes or rel in check_files:
+                        raise WorkCopyError(f"cannot decode Python source file {rel} in the working copy") from error
+                    # Whole-file context may describe malformed product source for repair.
+                    # Executable checks must use the same decoding rules as Python.
+                    text = data.decode("utf-8", errors="replace")
+            else:
+                if b"\x00" in data:
+                    continue
+                try:
+                    text = data.decode("utf-8", errors="replace" if preserve_utf8_bytes else "strict")
+                except UnicodeDecodeError:
+                    continue
+            out[rel] = text if preserve_utf8_bytes else text.replace("\r\n", "\n").replace("\r", "\n")
         return out
 
 

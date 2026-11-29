@@ -140,6 +140,27 @@ def test_floor_within_serialized_byte_cap_passes(tmp_path, monkeypatch) -> None:
     _enforce_unit_first_request(runtime, prepared, [], unit, tmp_path, tmp_path / "run")
 
 
+def test_separately_affordable_pages_do_not_promise_an_unusable_edit(tmp_path, monkeypatch) -> None:
+    from probes.react_repair import _UnitContextTooLarge, _enforce_unit_first_request
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    unit, runtime, events = _gate_fixture(tmp_path, monkeypatch, cap=10_000_000)
+    prepared, closure = _value_file_prepared(tmp_path, "multi", max_request_bytes=None)
+    runtime._request_source_closure = closure
+    *pages, source_map = file_floor_messages("pkg/a.py", (tmp_path / "pkg/a.py").read_text())
+    assert len(pages) > 1
+
+    def wire_size(rows):
+        return len(json.dumps({"messages": [prepared.messages[0], *rows, source_map], "tools": []}).encode())
+
+    one_page_limit = max(wire_size([page]) for page in pages)
+    assert one_page_limit < wire_size(pages)
+    prepared.capture._capacity_retry_limits = SimpleNamespace(max_request_bytes=one_page_limit)
+    with pytest.raises(_UnitContextTooLarge, match="serialized bytes exceeds cap"):
+        _enforce_unit_first_request(runtime, prepared, [], unit, tmp_path, tmp_path / "refusal")
+    assert events[-1][1]["reason_code"] == "needs_source_capacity"
+
+
 ALLOCATOR_ENV = "STATEFRAME_WORKING_SET_ALLOCATOR"
 
 
@@ -154,7 +175,7 @@ def test_byte_floor_never_runs_with_allocator_off(tmp_path, monkeypatch) -> None
     import kernel_source_view
     from probes.react_repair import _enforce_unit_first_request
 
-    monkeypatch.delenv(ALLOCATOR_ENV, raising=False)
+    monkeypatch.setenv(ALLOCATOR_ENV, "off")
 
     def _must_not_run(*_args, **_kwargs):
         raise AssertionError("serialized byte floor must not run with the allocator off")

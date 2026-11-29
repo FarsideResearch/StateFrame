@@ -9,8 +9,10 @@ from pathlib import Path
 from .test_runners import parse_command, verification_evidence_for_tests
 
 
-# Explicit statuses from the engine stop taxonomy; unknown statuses fail closed.
-BUDGET_STOPS = {"RESPONSE_BUDGET_EXHAUSTED", "ATTEMPT_BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED"}
+USER_LIMIT_REACHED = "USER_LIMIT_REACHED"
+# Keep earlier engine statuses readable when projecting saved runs.
+BUDGET_STOPS = {USER_LIMIT_REACHED, "RESPONSE_BUDGET_EXHAUSTED",
+                "ATTEMPT_BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED"}
 INCOMPLETE = {"RUN_INCOMPLETE", "STOPPED_INCOMPLETE", "TEST_REPORTED_WRONG"}
 # The engine could not build/seal its next request (a harness contract or finalization failure): an engine
 # error with a named reason, never a silently "missing" result.
@@ -22,6 +24,7 @@ REPEATING_ENGINE_ERRORS = {"ReplayUnfaithful", "CheckpointUnfaithful"}
 
 
 RECOVERED_FROM_JOURNAL = "recovered_from_journal"
+SUBMISSION_RESULTS = frozenset({"SUBMITTED", "PARTIAL"})
 
 
 def terminal_receipt(run: Path) -> dict[str, object]:
@@ -33,7 +36,7 @@ def terminal_receipt(run: Path) -> dict[str, object]:
     if not isinstance(result, dict) or not isinstance(result.get("result"), str):
         return journal_submission(run)
     recovery_fields = ("check_receipt", "source_map_path", "final_source_paths")
-    if (result.get("result") == "SUBMITTED"
+    if (result.get("result") in SUBMISSION_RESULTS
             and any(result.get(key) is None for key in recovery_fields)):
         recovered = journal_submission(run)
         submission = result.get("submission")
@@ -132,6 +135,27 @@ def _journal_submission_details(
             "label": sealed.get("label"), "file_digests": sealed["file_digests"],
         })
         terminal["labels"] = sealed["labels"]
+    if sealed.get("label") == "partial" or stored.get("label") == "partial":
+        labels = sealed.get("labels")
+        if (sealed.get("label") != "partial" or stored.get("label") != "partial"
+                or not isinstance(labels, dict)):
+            return {}, None
+        if "$blob" in labels:
+            from .workcopy import _engine_importable
+
+            try:
+                with _engine_importable():
+                    from kernel_measurement import resolve_journal_blob_refs
+
+                    labels = resolve_journal_blob_refs(labels, journals[0])
+            except (OSError, ValueError):
+                return {}, None
+            if not isinstance(labels, dict):
+                return {}, None
+        submission["label"] = "partial"
+        terminal.update(result="PARTIAL", outcome="PARTIAL", result_class="PARTIAL",
+                        stop_reason="PARTIAL", behaviour="unverified", certified=False,
+                        uncertified=True, labels=labels)
     if not sealed_artifact_digest(terminal):
         return {}, None
     check_receipt = sealed_check_receipt if sealed.get("source") == "host" else None
@@ -243,7 +267,7 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
     terminal = summary.get("engine_terminal") or {}
     status = terminal.get("result")
     child = summary.get("child_exit_code")
-    recovered = (status == "SUBMITTED" and terminal.get("reason_code") == RECOVERED_FROM_JOURNAL
+    recovered = (status in SUBMISSION_RESULTS and terminal.get("reason_code") == RECOVERED_FROM_JOURNAL
                  and not summary.get("candidate_error"))
     if summary.get("runtime_outcome") == "hook_containment" or summary.get("hook_containment"):
         runtime = "hook_containment"
@@ -260,7 +284,7 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         runtime = "cancelled"
     elif recovered:
         # The engine sealed and stored its submission before it was stopped: that is a submission.
-        runtime = "completed"
+        runtime = "partial" if status == "PARTIAL" else "completed"
     elif timed_out:
         runtime = "budget_stop"
     elif status == "RECOVERY_REQUIRED":
@@ -270,11 +294,15 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         runtime = "engine_error"
     elif status in BUDGET_STOPS:
         runtime = "budget_stop"
+    elif status == "STALLED":
+        runtime = "stalled"
     elif status == "RUN_INCOMPLETE" and terminal.get("reason_code") == "CONTEXT_TOO_SMALL":
         runtime = "context_too_small"
     elif status == "SUBMITTED":
         # completed = the engine ended normally with a submission, not proof the task is correct.
         runtime = "completed"
+    elif status == "PARTIAL":
+        runtime = "partial"
     elif status in INCOMPLETE:
         runtime = "incomplete"
     elif status == "HARNESS_TRANSPORT":
@@ -286,7 +314,9 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
     digest = summary.get("candidate_sha256")
     bound = bool(digest) and after.get("candidate_sha256") == digest
     check = "not_run"
-    if bound:
+    if status == "PARTIAL":
+        check = "unverified"
+    elif bound:
         from .engine.kernel_check_watchdog import validate_execution_stop
 
         stop = validate_execution_stop(after.get("execution_stop"))
@@ -326,7 +356,12 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         passed=check == "pass", declared=declared_test_command, repo=check_repo)
     projected["check_source"] = final_source
     projected["test_execution_evidence"] = evidence
-    if summary.get("runner_kind") == "generic" and runtime == "completed" and artifact == "saved":
+    if status == "PARTIAL":
+        labels = terminal.get("labels")
+        if isinstance(labels, dict) and isinstance(labels.get("public_change_coverage"), dict):
+            projected["public_change_coverage"] = labels["public_change_coverage"]
+        projected["verification"] = "unverified: unchanged bound paths"
+    elif summary.get("runner_kind") == "generic" and runtime == "completed" and artifact == "saved":
         if check == "pass":
             projected["verification"] = test_label or {"build": "verified by build only",
                                                         "command": "verified by check command"}.get(
@@ -357,7 +392,7 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         projected["verification_detail"] = str((stop or {}).get("cause", "check interrupted")).replace("_", " ")
     elif status == "TEST_REPORTED_WRONG" and summary.get("wrong_test_evidence"):
         projected["verification"] = "stopped: test reported wrong, see evidence"
-    elif projected.get("verification"):
+    elif projected.get("verification") and status != "PARTIAL":
         projected["verification_detail"] = (
             f"exit {after.get('exit_code')}: {after_command}"
             if after_command and after.get("exit_code") is not None else
@@ -383,13 +418,13 @@ def resume_hint_applies(summary: dict[str, object]) -> bool:
                 "CHECKS_STALE", "CANDIDATE_NOT_DELIVERED", "CANDIDATE_OUT_OF_SCOPE")):
         return False
     if summary.get("runtime_outcome") not in ("cancelled", "engine_error", "missing_result",
-                                              "provider_transport_failure", "budget_stop",
+                                              "provider_transport_failure", "budget_stop", "stalled",
                                               "recovery_required"):
         return False
     terminal = summary.get("engine_terminal")
     if not isinstance(terminal, dict):
         terminal = {}
-    if terminal.get("result") == "SUBMITTED":
+    if terminal.get("result") in SUBMISSION_RESULTS:
         return False
     result = terminal.get("result")
     if isinstance(result, str) and result.startswith("ERR:"):

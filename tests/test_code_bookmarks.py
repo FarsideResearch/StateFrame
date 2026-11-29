@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import CaptureJournal
 from kernel_code_bookmarks import _source, _symbol_at, collect, resolve, windows
 from kernel_context import token_estimate
 from kernel_frame_source_snapshot import _current_window, fit_recent_read_windows
@@ -557,7 +558,7 @@ def test_unchanged_read_keeps_requested_bytes_and_current_failure(tmp_path):
     path.write_text("VALUE = 3\n")
     measurement = SimpleNamespace(
         owner=SimpleNamespace(workspace_revision=1), current_product_revision="rev1",
-        journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+        journal=CaptureJournal(tmp_path / "audit/events.jsonl"),
         retained=None, step_ledger=None, _code_bookmarks_active=True,
         current_request_id="request-one",
         _latest_check_receipt={"receipt_id": "one", "revision": "rev1",
@@ -569,6 +570,7 @@ def test_unchanged_read_keeps_requested_bytes_and_current_failure(tmp_path):
     first = execute_read(tmp_path, path, "module.py", "module.py", 0,
                          args=arguments, measurement=measurement, step=1,
                          delivery=first_delivery)
+    measurement._last_wire_messages_for_reads = [{"role": "tool", "content": first[1]}]
     second_delivery: dict[str, object] = {}
     second = execute_read(tmp_path, path, "module.py", "module.py", 0,
                           args=arguments, measurement=measurement, step=2,
@@ -658,10 +660,14 @@ def test_three_execute_reads_match_parent_when_inactive_or_off(tmp_path, monkeyp
         measurement = SimpleNamespace(owner=SimpleNamespace(workspace_revision=1),
                                       _code_bookmarks_active=active, retained=None,
                                       step_ledger=None,
-                                      journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None))
-        return [execute_read(tmp_path, path, "module.py", "module.py", 0,
-                             args=args, measurement=measurement, step=step)
-                for step in (1, 2, 3)]
+                                      journal=CaptureJournal(tmp_path / "audit/events.jsonl"))
+        replies = []
+        for step in (1, 2, 3):
+            reply = execute_read(tmp_path, path, "module.py", "module.py", 0,
+                                 args=args, measurement=measurement, step=step)
+            replies.append(reply)
+            measurement._last_wire_messages_for_reads = [{"role": "tool", "content": replies[0][1]}]
+        return replies
 
     monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "off" if active else "on")
     expected = three(parent.result_note)
@@ -681,11 +687,14 @@ def test_stale_or_unauthenticated_failure_never_names_current_assertion(tmp_path
                                   _code_bookmarks_active=True,
                                   _latest_check_receipt=receipt,
                                   host_check_receipts=[], retained=None, step_ledger=None,
-                                  journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None))
+                                  journal=CaptureJournal(tmp_path / "audit/events.jsonl"))
     args = {"path": "module.py", "start_line": 1, "end_line": 1}
     def read(step):
-        return execute_read(tmp_path, path, "module.py", "module.py", 0,
-                            args=args, measurement=measurement, step=step)[1]
+        reply = execute_read(tmp_path, path, "module.py", "module.py", 0,
+                             args=args, measurement=measurement, step=step)[1]
+        if step == 1:
+            measurement._last_wire_messages_for_reads = [{"role": "tool", "content": reply}]
+        return reply
 
     assert "VALUE = 3" in read(1)
     assert "current failing assertion" not in read(2)
@@ -738,7 +747,7 @@ def test_assertion_truncation_boundary_preserves_replay_and_next_read(tmp_path):
                                "read_only": False}],
         _latest_check_receipt=receipt, host_check_receipts=[receipt],
         retained=None, step_ledger=None,
-        journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+        journal=CaptureJournal(tmp_path / "audit/events.jsonl"),
     )
     args = {"path": "module.py", "start_line": 1, "end_line": 1}
     assert execute_read(tmp_path, path, "module.py", "module.py", 0,
@@ -749,7 +758,7 @@ def test_assertion_truncation_boundary_preserves_replay_and_next_read(tmp_path):
     resumed = SimpleNamespace(
         owner=SimpleNamespace(workspace_revision=1), current_product_revision="rev1",
         current_request_id="request-two", retained=None, step_ledger=None,
-        journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+        journal=CaptureJournal(tmp_path / "audit/events.jsonl"),
     )
     restore_replay(resumed, snapshot)
     assert resumed._code_bookmark_carry == snapshot["bookmarks"]
@@ -995,11 +1004,13 @@ def test_current_multi_selector_failure_rebuilds_t2_bookmarks(tmp_path, monkeypa
     assert decision == {"reason": "stale_revision"}
 
 
+@pytest.mark.parametrize("allocator", ["off", "on"])
 def test_ten_file_batch_reuses_only_unchanged_delivered_default_pages(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, allocator):
     from kernel_read_exec import record_serialized_read_pages
 
     monkeypatch.setenv("STATEFRAME_DELIVER_REQUESTED_BYTES", "on")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     files = [tmp_path / f"module_{index}.py" for index in range(10)]
     for index, path in enumerate(files):
         path.write_text(f"VALUE = {index}\n")
@@ -1007,7 +1018,7 @@ def test_ten_file_batch_reuses_only_unchanged_delivered_default_pages(
         owner=SimpleNamespace(workspace_revision=1), retained=None,
         step_ledger=None, _code_bookmarks_active=False,
         _frame_budget_request_count=13,
-        journal=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+        journal=CaptureJournal(tmp_path / "audit/events.jsonl"),
     )
     previous = []
     for index, path in enumerate(files):
@@ -1035,16 +1046,16 @@ def test_ten_file_batch_reuses_only_unchanged_delivered_default_pages(
             args={"path": path.name}, measurement=measurement, step=index + 11,
             visible_messages=previous, delivery=delivery)
         assert status == "OK"
-        if index < 8:
+        if index < 8 and allocator == "off":
             notices += 1
             assert "unchanged since request 13" in observation
             assert "VALUE = " not in observation
             assert delivery["requested_bytes_delivered"] == 0
         else:
             bodies += 1
-            assert f"VALUE = {index + 100}" in observation
+            assert f"VALUE = {index if index < 8 else index + 100}\n" in observation
             assert delivery["requested_bytes_delivered"] > 0
-    assert (notices, bodies) == (8, 2)
+    assert (notices, bodies) == ((8, 2) if allocator == "off" else (0, 10))
     status, observation, _ = execute_read(
         tmp_path, files[0], files[0].name, files[0].name, 0,
         args={"path": files[0].name, "start_line": 1, "end_line": 1},

@@ -373,6 +373,23 @@ def _read_site_window(
         or len(content.splitlines(keepends=True)) != end - start + 1
     ):
         return None
+    if _working_set_allocator_on():
+        # A continuation can begin or end inside a line. Project only the
+        # complete lines into the edit locator and leave the raw page intact.
+        position = re.search(r"\beffective=lines:\d+-\d+@(\d+):\d+(?: |$)", metadata)
+        source_lines = content.splitlines(keepends=True)
+        if position is not None and int(position[1]) > 0:
+            source_lines = source_lines[1:]
+            start += 1
+        partial_final_line = _notice.startswith(f"more content in line {end};")
+        if partial_final_line and source_lines:
+            source_lines.pop()
+            end -= 1
+        # A blank prefix before a clipped long line is not a usable current site by itself.
+        if not source_lines or (partial_final_line
+                                and not any(line.strip() for line in source_lines)):
+            return None
+        content = "".join(source_lines)
     return {
         "path": path,
         "lines": {"start": start, "end": end, "total": total},
@@ -1024,7 +1041,8 @@ def _declaration_end(lines: Sequence[bytes], start_index: int) -> int | None:
 
 
 def _read_open_site_file_bytes(
-    workspace_root: str | Path, relative_path: str
+    workspace_root: str | Path, relative_path: str, *,
+    max_bytes: int = MAX_OPEN_EDIT_SITE_FILE_BYTES,
 ) -> bytes:
     try:
         root = Path(workspace_root).resolve(strict=True)
@@ -1035,12 +1053,12 @@ def _read_open_site_file_bytes(
         if not target.is_file():
             raise ActionLedgerError("open edit site is not a regular file")
         with target.open("rb") as source:
-            raw = source.read(MAX_OPEN_EDIT_SITE_FILE_BYTES + 1)
+            raw = source.read(max_bytes + 1)
     except ActionLedgerError:
         raise
     except (OSError, RuntimeError, ValueError) as error:
         raise ActionLedgerError("open edit site could not be read safely") from error
-    if len(raw) > MAX_OPEN_EDIT_SITE_FILE_BYTES:
+    if len(raw) > max_bytes:
         raise ActionLedgerError("open edit site exceeds the bounded file size")
     try:
         raw.decode("utf-8")

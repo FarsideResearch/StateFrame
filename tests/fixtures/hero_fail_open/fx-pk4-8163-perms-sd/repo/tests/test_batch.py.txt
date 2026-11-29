@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import unittest
+
+from vaultdocs.audit import AuditLog
+from vaultdocs.batch import BatchDocumentAPI, MAX_BATCH_SIZE, failed_results
+from vaultdocs.clock import FixedClock
+from vaultdocs.document_api import DocumentAPI
+from vaultdocs.errors import BatchLimitError, ValidationError
+from vaultdocs.models import BatchRequest, Document
+from vaultdocs.storage import DocumentRepository
+
+
+class BatchDocumentAPITests(unittest.TestCase):
+    def setUp(self) -> None:
+        clock = FixedClock(50)
+        self.audit = AuditLog(clock)
+        self.documents = DocumentAPI(DocumentRepository(), self.audit, clock)
+        self.batch = BatchDocumentAPI(self.documents)
+
+    def test_batch_executes_requests_in_order_and_continues_after_failure(self) -> None:
+        requests = (
+            BatchRequest(
+                "create-1",
+                "create",
+                "w1",
+                document_id="d1",
+                owner_id="u1",
+                title="Entry",
+                body="Body",
+            ),
+            BatchRequest("get-missing", "get", "w1", document_id="missing"),
+            BatchRequest("get-1", "get", "w1", document_id="d1"),
+        )
+
+        results = self.batch.execute(requests)
+
+        self.assertEqual(tuple(result.request_id for result in results), ("create-1", "get-missing", "get-1"))
+        self.assertEqual(tuple(result.ok for result in results), (True, False, True))
+        self.assertIsInstance(results[0].value, Document)
+        self.assertEqual(results[1].error_type, "NotFoundError")
+        self.assertIsInstance(results[2].value, Document)
+        self.assertEqual(failed_results(results), (results[1],))
+
+    def test_batch_update_uses_expected_version(self) -> None:
+        self.documents.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="Title",
+            body="Body",
+            document_id="d1",
+        )
+        requests = (
+            BatchRequest(
+                "update",
+                "update",
+                "w1",
+                document_id="d1",
+                expected_version=1,
+                body="Changed",
+            ),
+            BatchRequest(
+                "stale-update",
+                "update",
+                "w1",
+                document_id="d1",
+                expected_version=1,
+                title="Stale",
+            ),
+        )
+
+        results = self.batch.execute(requests)
+
+        self.assertTrue(results[0].ok)
+        self.assertFalse(results[1].ok)
+        self.assertEqual(results[1].error_type, "ConflictError")
+        self.assertEqual(self.documents.get("d1").body, "Changed")
+
+    def test_duplicate_request_ids_reject_batch_before_any_write(self) -> None:
+        request = BatchRequest(
+            "same",
+            "create",
+            "w1",
+            document_id="d1",
+            owner_id="u1",
+            title="Title",
+            body="Body",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.batch.execute((request, request))
+
+        self.assertEqual(self.documents.document_count("w1"), 0)
+
+    def test_non_string_request_id_is_rejected_before_any_write(self) -> None:
+        invalid = BatchRequest(
+            None,  # type: ignore[arg-type]
+            "create",
+            "w1",
+            document_id="d1",
+            owner_id="u1",
+            title="Title",
+            body="Body",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.batch.execute((invalid,))
+
+        self.assertEqual(self.documents.document_count("w1"), 0)
+
+    def test_batch_limit_is_checked_before_execution(self) -> None:
+        request = BatchRequest(
+            "x",
+            "create",
+            "w1",
+            document_id="d1",
+            owner_id="u1",
+            title="Title",
+            body="Body",
+        )
+
+        with self.assertRaises(BatchLimitError):
+            self.batch.execute((request,) * (MAX_BATCH_SIZE + 1))
+
+        self.assertEqual(self.documents.document_count("w1"), 0)
+
+    def test_empty_batch_is_a_valid_noop(self) -> None:
+        self.assertEqual(self.batch.execute(()), ())
+
+    def test_list_operation_returns_page_value(self) -> None:
+        self.documents.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="Title",
+            body="Body",
+            document_id="d1",
+        )
+        result = self.batch.execute((BatchRequest("list", "list", "w1"),))[0]
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.value.items[0].document_id, "d1")
+
+    def test_bad_operation_becomes_request_failure(self) -> None:
+        invalid = BatchRequest("bad", "unknown", "w1")  # type: ignore[arg-type]
+
+        result = self.batch.execute((invalid,))[0]
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_type, "ValidationError")
+
+    def test_document_activity_and_folder_events_share_one_log(self) -> None:
+        self.documents.create_folder(workspace_id="w1", name="Notes", folder_id="f1")
+        result = self.batch.execute(
+            (
+                BatchRequest(
+                    "create",
+                    "create",
+                    "w1",
+                    document_id="d1",
+                    folder_id="f1",
+                    owner_id="u1",
+                    title="Title",
+                    body="Body",
+                ),
+            )
+        )[0]
+
+        self.assertTrue(result.ok)
+        self.assertEqual(tuple(entry.action for entry in self.audit.entries()), ("create_folder", "create"))
+
+
+if __name__ == "__main__":
+    unittest.main()

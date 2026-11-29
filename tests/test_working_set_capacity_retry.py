@@ -153,3 +153,21 @@ def test_capacity_retry_suspension_reaches_worker_terminal(tmp_path, monkeypatch
         _assert_summary_outcome_and_resume_contract(tmp_path, result)
     finally:
         rt.journal.close()
+
+
+def test_unstable_output_refit_reports_why_certification_stopped(monkeypatch):
+    import kernel_working_set_live as live
+
+    attempts = []
+    refusals = []
+
+    def refit_again(capture, runtime, body, **settings):
+        attempts.append(settings["_context_fit_passes"])
+        raise live._OutputRefit(body, None, None, None)
+
+    monkeypatch.setattr(live, "_prepare_live", refit_again)
+    monkeypatch.setattr(live, "emit_refusal", lambda component, **fields: refusals.append(fields))
+    with pytest.raises(live.RequestSealError, match="did not stabilize"):
+        live.prepare_live(None, None, {}, dialect="llama.cpp", reasoning_mode="on")
+    assert attempts == [0, 1, 2]
+    assert [row["why"] for row in refusals] == ["output limit changed on all three preparation attempts"]

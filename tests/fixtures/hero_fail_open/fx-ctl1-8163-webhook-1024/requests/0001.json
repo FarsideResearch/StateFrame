@@ -1,0 +1,1278 @@
+{
+ "request": 1,
+ "turn": 0,
+ "request_id": "5d738e696e8854796200",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: reliable endpoint delivery\n\nThe service currently makes one request per accepted event and treats every\nnon-2xx response as final. Extend its public behavior to support retries,\nidempotent submissions, strict ordering within each endpoint, and dead-letter\ninspection. Keep the standard-library-only and in-memory test setup usable.\n\n## Public interfaces\n\nExtend `DeliveryService.enqueue(endpoint_id, event_type, payload,\nidempotency_key=None)`. A successful call returns a `Delivery`. Add\n`IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a\ndifferent event. `Delivery` exposes `idempotency_key`, `next_attempt_at`,\n`lease_until`, and `dead_letter_reason` fields. `idempotency_key` is `None`\nwhen no key was supplied; `next_attempt_at` is non-`None` only in\n`retry_wait`; `lease_until` is non-`None` only in `in_flight`; and\n`dead_letter_reason` is non-`None` only in `dead_letter`. `DeliveryState`\ncontains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and\n`dead_letter`.\n\nExtend `DeliveryWorker(registry, store, transport, clock=time.time,\nmax_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)`\nand keep\n`run_one(endpoint_id, worker_id=\"worker-1\", now=None)`. `now`, when supplied,\nis the instant used to decide eligibility and to stamp that request attempt;\notherwise the injected clock is read once and that value is used. Add\n`InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached\n`Delivery` values ordered by endpoint id and acceptance sequence.\n\nExport `IdempotencyConflict` and `InjectedCrash` from `webhook`. The store's\n`inject_crash(boundary, commit_number=1)` is the deterministic crash seam.\n`boundary` is `before_commit` or `after_commit`; `commit_number` counts\nsuccessive store transactions that reach a commit boundary after arming,\nstarting at 1. Each atomic insert, claim, or outcome update is one transaction.\nThe injection is one-shot. The selected transaction raises `InjectedCrash`.\nA pre-commit crash persists none of that transaction's\nchanges. A post-commit crash persists all of them before raising. The same\nstore object represents durable storage across worker reconstruction. Tests\nmay inject a clock or a barrier-controlled store or transport; no behavior\ndepends on sleeping or network access.\n\n## Requirements\n\n1. A call to `enqueue` without an idempotency key creates a new delivery every\n   time. A supplied key must be a string containing at least one non-whitespace\n   character. The key is compared exactly as supplied, including case and\n   surrounding whitespace.\n2. Idempotency keys are unique within one endpoint. Repeating the same key\n   with the same event type and JSON payload returns the original delivery,\n   with its original id, sequence, acceptance time, and state. Event type and\n   string contents are compared exactly; JSON object key order is ignored,\n   array order is significant, and JSON value types are distinct (`1` differs\n   from `1.0`). Reusing that key with a different event type or payload raises\n   `IdempotencyConflict` and changes no stored record.\n3. Event type must be a nonblank string and payload must be a finite JSON\n   object. Idempotency is checked only after endpoint existence, endpoint\n   enabled state, event type, and JSON payload validity have been validated. A\n   repeat must not allocate another endpoint sequence or create another\n   delivery.\n4. The existing endpoint-local sequence remains monotonic in acceptance\n   order. A delivery is eligible only when every lower-sequence delivery for\n   that endpoint is either `delivered` or `dead_letter`. A `pending`,\n   `retry_wait`, or `in_flight` delivery blocks all later deliveries for that\n   endpoint, even if a later item would otherwise be due.\n5. Endpoints are independent. A blocked delivery for one endpoint does not\n   prevent a worker from processing the head delivery of another endpoint.\n6. Any 2xx response changes the delivery to `delivered`. A non-2xx response\n   or transport exception is a failed attempt. Durably recorded attempt\n   numbers start at 1 and increase by exactly one. If a request reaches the\n   transport but the process crashes before its outcome commits, that\n   uncommitted request is absent from attempt history and may be sent again\n   with the same delivery id and next uncommitted attempt number. Every\n   request includes that id in `X-Delivery-Id` and signs the existing\n   canonical body as the baseline worker does.\n7. `max_attempts` is a positive integer and counts the initial request. After\n   a failed attempt numbered `n`, if `n < max_attempts`, the state becomes\n   `retry_wait` and `next_attempt_at` is the failure instant plus\n   `min(base_delay_seconds * 2 ** (n - 1), max_delay_seconds)`. Both delay\n   settings must be positive finite integers or floats, excluding booleans.\n   The failure instant is the observation instant used for that attempt. No\n   request is sent before `next_attempt_at`; at the exact instant the head\n   delivery is eligible.\n8. A failure on attempt `max_attempts` changes the state to `dead_letter`.\n   The final attempt, status or transport error, and a non-empty\n   `dead_letter_reason` remain inspectable. For an HTTP failure the reason is\n   `HTTP <status_code>`; for a transport exception it is the exception type\n   and message recorded by that attempt. A dead-lettered item is terminal for\n   ordering and is returned by `list_dead_letters`; successful deliveries and\n   retry-wait deliveries are not.\n9. A worker call that finds no eligible head delivery returns `None` and does\n   not send a request. Otherwise it returns the latest detached delivery\n   value. Attempt timestamps use the one observation instant described above.\n   On success or dead-lettering, both `next_attempt_at` and `lease_until` are\n   cleared.\n10. Concurrent workers cannot send the same delivery concurrently while its\n    lease is valid. When one worker has claimed the endpoint head and is held\n    inside `Transport.send`, a second worker call observed before the lease\n    expiry returns `None`; it does not claim a later item. A barrier in the\n    test transport must be sufficient to assert this without sleeps.\n11. A claim is valid for `lease_seconds` from its observation instant. A\n    second worker cannot claim it before `lease_until`; at the exact expiry it\n    can be claimed again if the prior worker did not persist an attempt\n    outcome. Expiring a claim does not increment the attempt count. Each claim\n    has a unique identity even when `worker_id` is reused. Once a claim is\n    replaced, a late completion from its previous owner is ignored and cannot\n    change state or append an attempt; that call returns the current stored\n    delivery. `lease_until` is the observation instant plus `lease_seconds`.\n12. A `before_commit` crash while a submission is being stored leaves no\n    record or idempotency reservation. An `after_commit` crash may cause the\n    caller to retry the same submission; that retry returns the committed\n    delivery and does not consume a second sequence number.\n13. A `before_commit` crash during a claim leaves the pre-claim state and\n    attempt history unchanged and sends no request. An `after_commit` crash\n    during a claim leaves the delivery in `in_flight` until lease expiry, with\n    no request sent and no attempt added. A `before_commit` crash while\n    recording a request outcome leaves the claim recoverable and the attempt\n    count unchanged from its value before that outcome transaction. An\n    `after_commit` crash leaves the complete outcome, next-attempt time, and\n    state visible together. Reconstructing a worker with the same store must\n    not skip the endpoint head or count one durable outcome twice. A request\n    may be repeated after a crash before its outcome commits, but it keeps the\n    same delivery id.\n14. Invalid worker configuration is rejected before any record is claimed:\n    `max_attempts` must be a positive integer, delays and lease duration must\n    be positive finite integers or floats, and booleans are not accepted as\n    integers or durations. `worker_id` must be a nonblank string. An explicit\n    `now` and a value returned by `clock` must be finite integers or floats;\n    booleans are invalid.\n15. Existing signing, endpoint validation, payload detachment, and\n    `python3 -m unittest` behavior remain compatible with the existing suite.\n\nThree existing tests in `repo/tests/test_delivery.py` describe the one-attempt\nbehavior this feature replaces: `test_non_success_status_is_a_terminal_failure`,\n`test_transport_exception_is_recorded_without_leaking_exception_object` and\n`test_claim_can_reserve_next_pending_record_while_another_is_in_flight`. Update or\nremove them. All other existing tests must keep passing.\n\nentry_point: {\"function\": \"\", \"path\": \"webhook/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=16 truncated=false\n- README.md type=file size=1728\n- tests/ type=directory size=unknown\n- webhook/ type=directory size=unknown\n- tests/__init__.py type=file size=55\n- tests/test_delivery.py type=file size=13605\n- tests/test_signing.py type=file size=2190\n- tests/test_transport.py type=file size=2286\n- tests/visible/ type=directory size=unknown\n- webhook/__init__.py type=file size=748\n- webhook/registry.py type=file size=2392\n- webhook/service.py type=file size=2151\n- webhook/signing.py type=file size=1717\n- webhook/store.py type=file size=3887\n- webhook/transport.py type=file size=1833\n- webhook/types.py type=file size=3557\n- webhook/worker.py type=file size=3409\nRepository signatures (bounded, task-ranked):\n## Repository Map (11 files, text-scan fallback)\n\nwebhook/registry.py:\n  class EndpointRegistry:\n  def __init__(self) -> None:\n  def register(self, endpoint: Endpoint) -> Endpoint:\n  def update(self, endpoint: Endpoint) -> Endpoint:\n  def get(self, endpoint_id: str) -> Endpoint:\n  def maybe_get(self, endpoint_id: str) -> Endpoint | None:\n  def remove(self, endpoint_id: str) -> Endpoint:\n  def list(self, enabled_only: bool = False) -> list[Endpoint]:\n  def __len__(self) -> int:\n\nwebhook/service.py:\n  class DeliveryService:\n  def __init__(\n  def enqueue(\n  def get(self, delivery_id: str) -> Delivery | None:\n  def list_for_endpoint(self, endpoint_id: str) -> list[Delivery]:\n  def pending_count(self, endpoint_id: str) -> int:\n\nwebhook/signing.py:\n  def canonical_body(event_type: str, delivery_id: str, payload: dict[str, Any]) -> bytes:\n  def make_signature(secret: str, body: bytes) -> str:\n  def verify_signature(secret: str, body: bytes, candidate: str) -> bool:\n\nwebhook/store.py:\n  class InMemoryDeliveryStore:\n  def __init__(self) -> None:\n  def insert(self, delivery: Delivery) -> Delivery:\n  def get(self, delivery_id: str) -> Delivery | None:\n  def list_endpoint(self, endpoint_id: str) -> list[Delivery]:\n  def claim_next(self, endpoint_id: str) -> Delivery | None:\n  def finish(\n  def count(self, endpoint_id: str | None = None) -> int:\n  def state_counts(self, endpoint_id: str) -> dict[DeliveryState, int]:\n\nwebhook/transport.py:\n  class Request:\n  class HttpResponse:\n  class Transport:\n  def send(self, request: Request) -> HttpResponse:\n  class ScriptedTransport(Transport):\n  def __post_init__(self) -> None:\n  def requests(self) -> list[Request]:\n  def queue(self, outcome: HttpResponse | Exception) -> None:\n  def send(self, request: Request) -> HttpResponse:\n\nwebhook/types.py:\n  class DeliveryError(Exception):\n  class EndpointNotFound(DeliveryError):\n  class InvalidEndpoint(DeliveryError):\n  class InvalidDelivery(DeliveryError):\n  class DeliveryState(str, Enum):\n  class Endpoint:\n  def __post_init__(self) -> None:\n  class Attempt:\n  def succeeded(self) -> bool:\n  class Delivery:\n  def attempt_count(self) -> int:\n  def clone(self) -> Delivery:\n[repo map trimmed: 4 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_feature_shape.py\nRun from the repository root exactly: pytest tests/visible/test_feature_shape.py (agent tool selector: run_tests(target='tests/visible/test_feature_shape.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:0f9cf2e26dc837b0478f52bc423ce499427665c6ee06e574e38452722ee0e525\",\"omitted_lines\":90,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":6,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 5-6 ---\nimport time\nfrom typing import Callable\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:1d9a8dc5234fc5272b9ca403ca4c6e9b4a74f32e1385410c03e01c5b88c1f1b8\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":9,\"start_line\":9,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 9-9 ---\n    Delivery,\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:5b9985391cc99d6a89bee8cfb4cf2949e9540568cbc1e7eb95e76cb7eff001f2\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":10,\"start_line\":10,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 10-10 ---\n    DeliveryError,\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:7975ab9caa8e80aaf2ff413c367b89a9b66405f89ebf5f90303206fff44c1c49\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":18,\"start_line\":18,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 18-18 ---\n    \"Delivery\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:9c06190d9a5eab6f76ad12c4b9be2b5babf6c659de96ba42f0c9572d7f6d1a04\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":19,\"start_line\":19,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 19-19 ---\n    \"DeliveryError\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/registry.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:66fec3d8444e0cff6f839d627800785fee663f342fb7ed6face66582299d4048\",\"omitted_lines\":63,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/registry.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":64}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/registry.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:b473bca93342e4a2a9fa8bcb16fe04557cd91ee495b1c0fcc892eb216bbe0ff0\",\"omitted_lines\":63,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/registry.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":64}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/service.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:8d022ba58464124ecc82c63bedadbeba9c82aa3f91b83d69c2d8f71834dfa78d\",\"omitted_lines\":61,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/service.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":62}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:750f45769a2c189133f2cb72e7fde3a66cf79e7a4be09746104b23e1c7daddfe\",\"omitted_lines\":49,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":50}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:3bbeb7c1f79f7c6cb1af0c57841e02f1500e0698b59843d3edc8802eeecf8297\",\"omitted_lines\":49,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":10,\"start_line\":10,\"trailing_newline\":true}],\"revision\":\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":50}\n[Source window content]\n--- source lines 10-10 ---\nfrom .types import InvalidDelivery\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:3d2d999640e230b74cad64afae21d9e464beae9121fd5869158a2e6f284342e7\",\"omitted_lines\":95,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":96}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:ec5510db069bdee49603b2a32c8a88ed082e4c3397f299dcc411b454a285012f\",\"omitted_lines\":95,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":96}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:044e431e2a3121f69b7556580f1241a20e318b477e1994e40480a5159be4e694\",\"omitted_lines\":122,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":123}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:5ea938b07665c8c0275655bbc1e4616fc7ac2909f3080381db51f8c27956da19\",\"omitted_lines\":91,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":1,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 1-1 ---\n\"\"\"Single-request delivery worker.\"\"\"\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:4a84b66c16825ed49db346e0e2872654605141c77b7cf1e6d118fbcb1bc01189\",\"omitted_lines\":91,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\nRetrieve current bytes with: read(end_line=62, expected_revision=\"sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\", max_chars=2663, path=\"webhook/service.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=ef7d6114b902022532c18fdc72fa5adf7edd7a757d9f3334d5011cc712c7b520\nRetrieve current bytes with: read(end_line=120, expected_revision=\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\", max_chars=3951, path=\"webhook/types.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\nRetrieve current bytes with: read(end_line=37, expected_revision=\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\", max_chars=2240, path=\"README.md\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\nRetrieve current bytes with: read(end_line=64, expected_revision=\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\", max_chars=2904, path=\"webhook/registry.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=d90f04e0a6b2c9df67fc714da0fd16ac2d2582a92180ef5ccf3e0305a03be85b\nRetrieve current bytes with: read(end_line=46, expected_revision=\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\", max_chars=2038, path=\"webhook/signing.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\nRetrieve current bytes with: read(end_line=96, expected_revision=\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\", max_chars=4399, path=\"webhook/store.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=c8784d7ce1885fecdd0c53341c17438084c2a7f507d171c34bda6040a3285ad3\nRetrieve current bytes with: read(end_line=19, expected_revision=\"sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\", max_chars=906, path=\"webhook/transport.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=5f556ca349edadc42e231bb55e08a03d9510577e23733550b8a2f0b56006bec2\nRetrieve current bytes with: read(end_line=66, expected_revision=\"sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\", max_chars=1785, path=\"webhook/transport.py\", start_line=29)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\nRetrieve current bytes with: read(end_line=92, expected_revision=\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\", max_chars=3921, path=\"webhook/worker.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: webhook/__init__.py lines 9-9 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 10-10 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 18-18 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 19-19 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/registry.py lines 3-3 revision sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe; webhook/registry.py lines 5-5 revision sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe; webhook/service.py lines 3-3 revision sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2; webhook/signing.py lines 3-3 revision sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967; webhook/signing.py lines 10-10 revision sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967; webhook/store.py lines 3-3 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; webhook/store.py lines 5-5 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; webhook/types.py lines 3-3 revision sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1; webhook/worker.py lines 1-1 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c; webhook/worker.py lines 3-3 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c; webhook/worker.py lines 5-6 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- webhook/__init__.py:9-9 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:10-10 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:18-18 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:19-19 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/registry.py:3-3 revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\n- webhook/registry.py:5-5 revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\n- webhook/service.py:3-3 revision=sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\n- webhook/signing.py:3-3 revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\n- webhook/signing.py:10-10 revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\n- webhook/store.py:3-3 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/store.py:5-5 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/types.py:3-3 revision=sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\n- webhook/worker.py:1-1 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\n- webhook/worker.py:3-3 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\n- webhook/worker.py:5-6 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- webhook/__init__.py\n- webhook/registry.py\n- webhook/service.py\n- webhook/signing.py\n- webhook/store.py\n- webhook/transport.py\n- webhook/types.py\n- webhook/worker.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 15 selected source windows; about 449 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"a36adecd9bfc\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":0,\"heads\":[],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"mode\":\"FRAME_ONLY\",\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"d4f0e6b9050af59ef89ff063706984b040cc35fe74b85a99a0c6a1d3346d8f87\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":0},\"hypotheses\":{\"items\":[],\"omitted_count\":0,\"schema\":\"stateframe-hypotheses/1\",\"status\":\"NONE_RECORDED\"},\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"not_observed\",\"recorded_events\":0,\"status\":\"none_recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"step\":0}}"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[EVIDENCEPIN]\ncheck_status=NO_CHECK; freshness=UNKNOWN\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\ncheck_output=NO CHECK OUTPUT RECORDED\nprior_refusal=NO PRIOR REFUSAL RECORDED\nrejected_arguments={}\nrequirements:\n- R1 verbatim=# Feature request: reliable endpoint delivery reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 verbatim=The service currently makes one request per accepted event and treats every non-2xx response as final. reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 verbatim=Extend its public behavior to support retries, idempotent submissions, strict ordering within each endpoint, and dead-letter inspection. reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 verbatim=Keep the standard-library-only and in-memory test setup usable. reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 verbatim=## Public interfaces reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 verbatim=Extend `DeliveryService.enqueue(endpoint_id, event_type, payload, idempotency_key=None)`. reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=A successful call returns a `Delivery`. reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=Add `IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a different event. reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=`Delivery` exposes `idempotency_key`, `next_attempt_at`, `lease_until`, and `dead_letter_reason` fields. reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=`idempotency_key` is `None` when no key was supplied; `next_attempt_at` is non-`None` only in `retry_wait`; `lease_until` is non-`None` only in `in_flight`; and `dead_letter_reason` is non-`None` only in `dead_letter`. reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=`DeliveryState` contains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and `dead_letter`. reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=Extend `DeliveryWorker(registry, store, transport, clock=time.time, max_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)` and keep `run_one(endpoint_id, worker_id=\"worker-1\", now=None)`. reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=`now`, when supplied, is the instant used to decide eligibility and to stamp that request attempt; otherwise the injected clock is read once and that value is used. reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=Add `InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached `Delivery` values ordered by endpoint id and acceptance sequence. reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 verbatim=Export `IdempotencyConflict` and `InjectedCrash` from `webhook`. reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 verbatim=The store's `inject_crash(boundary, commit_number=1)` is the deterministic crash seam. reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 verbatim=`boundary` is `before_commit` or `after_commit`; `commit_number` counts successive store transactions that reach a commit boundary after arming, starting at 1. reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 verbatim=Each atomic insert, claim, or outcome update is one transaction. reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 verbatim=The injection is one-shot. reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 verbatim=The selected transaction raises `InjectedCrash`. reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 verbatim=A pre-commit crash persists none of that transaction's changes. reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 verbatim=A post-commit crash persists all of them before raising. reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 verbatim=The same store object represents durable storage across worker reconstruction. reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 verbatim=Tests may inject a clock or a barrier-controlled store or transport; no behavior depends on sleeping or network access. reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 verbatim=## Requirements reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R42 verbatim=Update or remove them. reference=\"[\\\"S42\\\"]\" source=[\"S42\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43; requirements_retrieval_handle=task-efb5db6cd911; retrieval_action=none\n[/EVIDENCEPIN]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:5d738e696e8854796200:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:5d738e696e8854796200:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:5d738e696e8854796200:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:5d738e696e8854796200:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:5d738e696e8854796200:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:5d738e696e8854796200:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:5d738e696e8854796200:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[Unified stop authority]\nsnapshot=unified:7db6ecb42b36f2d392083884\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/visible/test_feature_shape.py\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:7ad04b12d84a40dea58f2c040bac57aafdb4fcf5741629d55bc1865379b0d33c]\nquery: non2xx   (normalized from the ticket literal \"non-2xx\")\nquery: standardlibraryonly   (normalized from the ticket literal \"standard-library-only\")\nquery: inmemory   (normalized from the ticket literal \"in-memory\")\nquery: DeliveryService.enqueue\nquery: endpoint_id\nquery: event_type\nsites=40   executable_sites=38   comments=0   docstrings=2   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- webhook/__init__.py:1   `\"\"\"A small, in-memory webhook delivery service.\"\"\"`   module level: `\"\"\"A small, in-memory webhook delivery service.\"\"\"` (line 1, no enclosing function)   role=docstring   language=python   revision=a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead   [query inmemory]\n- README.md:3   `This package is a standard-library-only model of a service that accepts events`   module level: `This package is a standard-library-only model of a service that accepts ` (line 3, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query standardlibraryonly]\n- README.md:5   `uses in-memory storage and a scripted transport so the behavior is repeatable`   module level: `uses in-memory storage and a scripted transport so the behavior is repea` (line 5, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query inmemory]\n- README.md:25   `records either a delivered or failed terminal state. A non-2xx response and a`   module level: `records either a delivered or failed terminal state. A non-2xx response ` (line 25, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query non2xx]\n- webhook/registry.py:20   `            if endpoint.endpoint_id in self._endpoints:`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:21   `                raise ValueError(f\"endpoint already exists: {endpoint.endpoint_id}\")`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:22   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:28   `            if endpoint.endpoint_id not in self._endpoints:`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:29   `                raise EndpointNotFound(endpoint.endpoint_id)`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:30   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:33   `    def get(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:36   `            endpoint = self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:38   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:41   `    def maybe_get(self, endpoint_id: str) -> Endpoint | None:`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:44   `            return self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:46   `    def remove(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:49   `            endpoint = self._endpoints.pop(endpoint_id, None)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:51   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:57   `            result = sorted(self._endpoints.values(), key=lambda item: item.endpoint_id)`   inside `EndpointRegistry.list` (lines 54-60)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/service.py:29   `    def enqueue(`   inside `DeliveryService.enqueue` (lines 29-48)   role=executable   language=python   revision=86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2   [query DeliveryService.enqueue]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence_count\":1,\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":null},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":32,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"value\":\"[EVIDENCEPIN]\\ncheck_status=NO_CHECK; freshness=UNKNOWN\\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\\ncheck_output=NO CHECK OUTPUT RECORDED\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\nrejected_arguments={}\\nrequirements:\\n- R1 verbatim=# Feature request: reliable endpoint delivery reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 verbatim=The service currently makes one request per accepted event and treats every non-2xx response as final. reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 verbatim=Extend its public behavior to support retries, idempotent submissions, strict ordering within each endpoint, and dead-letter inspection. reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 verbatim=Keep the standard-library-only and in-memory test setup usable. reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 verbatim=## Public interfaces reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 verbatim=Extend `DeliveryService.enqueue(endpoint_id, event_type, payload, idempotency_key=None)`. reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 verbatim=A successful call returns a `Delivery`. reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 verbatim=Add `IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a different event. reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 verbatim=`Delivery` exposes `idempotency_key`, `next_attempt_at`, `lease_until`, and `dead_letter_reason` fields. reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 verbatim=`idempotency_key` is `None` when no key was supplied; `next_attempt_at` is non-`None` only in `retry_wait`; `lease_until` is non-`None` only in `in_flight`; and `dead_letter_reason` is non-`None` only in `dead_letter`. reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 verbatim=`DeliveryState` contains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and `dead_letter`. reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 verbatim=Extend `DeliveryWorker(registry, store, transport, clock=time.time, max_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)` and keep `run_one(endpoint_id, worker_id=\\\"worker-1\\\", now=None)`. reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 verbatim=`now`, when supplied, is the instant used to decide eligibility and to stamp that request attempt; otherwise the injected clock is read once and that value is used. reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 verbatim=Add `InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached `Delivery` values ordered by endpoint id and acceptance sequence. reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R15 verbatim=Export `IdempotencyConflict` and `InjectedCrash` from `webhook`. reference=\\\"[\\\\\\\"S15\\\\\\\"]\\\" source=[\\\"S15\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R16 verbatim=The store's `inject_crash(boundary, commit_number=1)` is the deterministic crash seam. reference=\\\"[\\\\\\\"S16\\\\\\\"]\\\" source=[\\\"S16\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R17 verbatim=`boundary` is `before_commit` or `after_commit`; `commit_number` counts successive store transactions that reach a commit boundary after arming, starting at 1. reference=\\\"[\\\\\\\"S17\\\\\\\"]\\\" source=[\\\"S17\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R18 verbatim=Each atomic insert, claim, or outcome update is one transaction. reference=\\\"[\\\\\\\"S18\\\\\\\"]\\\" source=[\\\"S18\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R19 verbatim=The injection is one-shot. reference=\\\"[\\\\\\\"S19\\\\\\\"]\\\" source=[\\\"S19\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R20 verbatim=The selected transaction raises `InjectedCrash`. reference=\\\"[\\\\\\\"S20\\\\\\\"]\\\" source=[\\\"S20\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R21 verbatim=A pre-commit crash persists none of that transaction's changes. reference=\\\"[\\\\\\\"S21\\\\\\\"]\\\" source=[\\\"S21\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R22 verbatim=A post-commit crash persists all of them before raising. reference=\\\"[\\\\\\\"S22\\\\\\\"]\\\" source=[\\\"S22\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 verbatim=The same store object represents durable storage across worker reconstruction. reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R24 verbatim=Tests may inject a clock or a barrier-controlled store or transport; no behavior depends on sleeping or network access. reference=\\\"[\\\\\\\"S24\\\\\\\"]\\\" source=[\\\"S24\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R25 verbatim=## Requirements reference=\\\"[\\\\\\\"S25\\\\\\\"]\\\" source=[\\\"S25\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R42 verbatim=Update or remove them. reference=\\\"[\\\\\\\"S42\\\\\\\"]\\\" source=[\\\"S42\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43; requirements_retrieval_handle=task-efb5db6cd911; retrieval_action=none\\n[/EVIDENCEPIN]\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence_count\":2,\"selectors\":[\"tests/visible/test_feature_shape.py\"],\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":6976,\"index\":30,\"start\":6672},{\"end\":13604,\"index\":31,\"start\":6978},{\"end\":14179,\"index\":32,\"start\":13606}],\"original_prefix_count\":33,\"prefix_length\":6670},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Declare the requested change complete and verified.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string",
+       "description": "Entire desired file content."
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "description": "Read sanitized source history or changes in this run. No source-read credit.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "regex or literal to search"
+      },
+      "path": {
+       "type": "string",
+       "description": "optional file or dir to scope"
+      },
+      "file_glob": {
+       "type": "string",
+       "description": "optional file-name/path glob"
+      },
+      "glob": {
+       "type": "string",
+       "description": "alias for file_glob"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "continuation from a prior page"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ],
+       "description": "regex by default; literal or path when explicit"
+      },
+      "page_size": {
+       "type": "integer",
+       "description": "bounded rows per page"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "optional repository directory scope"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4,
+       "description": "tree depth; 1 lists direct children"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "maximum returned entries"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "workspace-relative file or directory path"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only."
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range."
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0,
+       "description": "0-based starting column for a long-line read; do not combine with cursor"
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120,
+       "description": "Lines per cursor/open page; default 120, range 1-1000. For an inclusive end_line range, omit this field."
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000,
+       "description": "Character budget per page; default 12000, range 512-64000. A clip returns a revision-bound next cursor."
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "Maximum directory rows per page; default 60, maximum 240."
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range start; default 1."
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines."
+      },
+      "symbol": {
+       "type": "string",
+       "description": "qualified symbol name to read; do not combine with line coordinates or cursor"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Declared product file path; the single EditAuthority lists eligible paths."
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ],
+       "description": "Exact text replacement; insertion and move need a host-issued anchor."
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "description": "opaque host-issued source-unit handle"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 34,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": null,
+  "next_site_revision": null,
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

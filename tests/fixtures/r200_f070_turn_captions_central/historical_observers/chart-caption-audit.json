@@ -1,0 +1,27 @@
+{
+  "schema": "stateframe-hooks/1",
+  "hooks": [
+    {
+      "name": "chart-caption-audit",
+      "event": "post_tool",
+      "changed": true,
+      "paths": [
+        "chart.pgm",
+        "render.py"
+      ],
+      "argv": [
+        "{python}",
+        "chart_audit.py",
+        "caption.txt",
+        "rows.json"
+      ],
+      "files": [
+        "chart_audit.py",
+        "caption.txt",
+        "rows.json"
+      ],
+      "network": "none",
+      "writes": "none"
+    }
+  ]
+}

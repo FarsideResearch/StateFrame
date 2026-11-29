@@ -86,10 +86,12 @@ def _path_values(value, path):
 
 
 def _artifact_records(run, artifact):
-    pattern = (artifact["file"].replace("NNNN", "????").replace("<call>", "*")
+    pattern = (artifact["file"].replace("NNNN", "????*").replace("<call>", "*")
                .replace("<unit>", "*").replace("<n>", "*").replace("<sha256>", "*"))
     records = []
     for path in run.glob(pattern):
+        if not _matches_artifact(path.relative_to(run).as_posix(), artifact):
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -118,7 +120,7 @@ def _artifact_records(run, artifact):
 
 
 _ARTIFACT_TOKENS = {
-    "NNNN": r"\d{4}",
+    "NNNN": r"[0-9]{4,}",
     "<call>": r"[^/]+",
     "<unit>": r"[^/]+",
     "<n>": r"\d+",
@@ -139,6 +141,15 @@ def _artifact_pattern(file):
 
 def _matches_artifact(file, artifact):
     return _artifact_pattern(artifact["file"]).fullmatch(file) is not None
+
+
+def test_catalog_reads_only_numbered_preflight_records(tmp_path):
+    artifact = next(row for row in outputs() if row["file"] == "requests/NNNN.json")
+    root = tmp_path / "requests"
+    root.mkdir()
+    for name in ("0001", "10000", "001", "0001extra", "00x1"):
+        (root / f"{name}.json").write_text(json.dumps({"id": name}), encoding="utf-8")
+    assert sorted(row["id"] for row in _artifact_records(tmp_path, artifact)) == ["0001", "10000"]
 
 
 def _parser_action(parser, command, option):
@@ -408,7 +419,8 @@ def _case_environment(monkeypatch, root):
 
 
 def _run_case(tmp_path, name, files, steps, monkeypatch, capsys, *, flags=(), check=None,
-              task="Check the sample repository.", script_class=Script, route_read=False):
+              task="Check the sample repository. Do not edit any files.", script_class=Script,
+              route_read=False, max_turns=None):
     root = tmp_path / name
     repo = root / "repo"
     repo.mkdir(parents=True)
@@ -425,9 +437,10 @@ def _run_case(tmp_path, name, files, steps, monkeypatch, capsys, *, flags=(), ch
     server = serve(script)
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     shell_flags = () if "--yolo" in flags else ("--shell", "standard")
+    turn_limit = len(steps) + 1 if max_turns is None else max_turns
     argv = ["run", "--repo", str(repo), "--task", task, "--endpoint", endpoint,
             "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
-            "--max-turns", "0", "--no-run-env", "--keep-checkpoints", "--no-instructions",
+            "--max-turns", str(turn_limit), "--no-run-env", "--keep-checkpoints", "--no-instructions",
             "--no-project-hooks", *shell_flags, "--quiet", "--json", *flags]
     if route_read:
         argv.extend(["--route", f"read.endpoint={endpoint}", "--route", "read.model=scripted-read"])
@@ -479,19 +492,21 @@ def _resume_case(tmp_path, monkeypatch, capsys, *, run_name="resume"):
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Run a small shell command before finishing.", "--endpoint", endpoint,
+        "--task", "Run a small shell command before finishing. Do not edit any files.", "--endpoint", endpoint,
                "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
-               "--check-cmd", "true", "--max-turns", "0", "--no-run-env", "--keep-checkpoints",
+               "--check-cmd", "true", "--max-turns", "3", "--no-run-env", "--keep-checkpoints",
                "--no-instructions", "--no-project-hooks", "--shell", "standard", "--quiet", "--json"]
     launched_after = time.time()
     process = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], env=environment,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                start_new_session=True)
     try:
+        pause_deadline = time.monotonic() + scaled(120)
         while not entered.is_set():
             if process.poll() is not None:
                 stdout, stderr = process.communicate()
                 raise AssertionError("run ended before the pause point: " + stdout + stderr)
+            assert time.monotonic() < pause_deadline, "run did not reach the scripted checkpoint pause"
             entered.wait(0.1)
         checkpoint_deadline = time.monotonic() + scaled(120)
         wait_for_checkpoint_saved(run_dir, deadline=checkpoint_deadline,
@@ -509,7 +524,7 @@ def _resume_case(tmp_path, monkeypatch, capsys, *, run_name="resume"):
             script.position = 1
             script._states[1] = "pending"
         code = cli.main(["resume", str(run_dir), "--endpoint", endpoint, "--model", "scripted",
-                         "--max-turns", "0", "--keep-checkpoints", "--json"])
+                         "--max-turns", "3", "--keep-checkpoints", "--json"])
         resumed_json = json.loads(capsys.readouterr().out)
         assert code == 0, resumed_json
         script.assert_consumed()
@@ -543,11 +558,11 @@ def _chat_case(tmp_path, monkeypatch):
     try:
         options = runner.RunOptions(
             repo=repo, task="", endpoint=Endpoint.from_args(endpoint, "scripted", None),
-            max_turns=0, check_cmd="true", runner_kind="generic", test_python=sys.executable,
+            max_turns=2, check_cmd="true", runner_kind="generic", test_python=sys.executable,
             no_project_hooks=True, instructions="off", keep_checkpoints=True)
         session = chat.Session(repo=repo, home=root / "session", base=options)
         session.start(printer=lambda *_: None)
-        record = session.run_task("Check the sample repository.", printer=lambda *_: None)
+        record = session.run_task("Check the sample repository. Do not edit any files.", printer=lambda *_: None)
         script.assert_consumed()
         return Path(record.run_dir)
     finally:
@@ -566,22 +581,29 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
             {"tool": "run_tests", "required": True, "arguments": {}},
             {"tool": "shell", "required": True, "arguments": {"command": "printf scripted"}},
             {"tool": "done", "arguments": {"summary": "The check passed."}},
+            # The read route hands submission back to the canonical model.
+            {"tool": "done", "arguments": {"summary": "The sample test passed."}},
         ], monkeypatch, capsys, check=["--test-cmd", f"{shlex.quote(sys.executable)} -m pytest -q",
                                        "--protect-tests", "off", "--hooks", str(hook_file)],
-        task="Run the sample test and report the result.", route_read=True)
+        task="Run the sample test and report the result. Do not edit any files.", route_read=True)
     assert plain_code == 0
+    assert [body["model"] for body in plain_script.requests] == [
+        "scripted", "scripted-read", "scripted-read", "scripted",
+    ]
     assert "routes" in json.loads((plain / "spec.json").read_text(encoding="utf-8"))
 
-    failed_code, failed, _, _ = _run_case(
+    failed_code, failed, failed_script, _ = _run_case(
         tmp_path, "failing", {"app.py": "assert True\n",
                                "tests/test_failed.py": "def test_failed():\n    assert False\n"}, [
-            {"tool": "done", "arguments": {"summary": "The check was run."}},
+            {"tool": "run_tests", "arguments": {}},
+            {"tool": "done", "arguments": {"summary": "tests/test_failed.py failed."}},
         ], monkeypatch, capsys, check=["--test-cmd", f"{shlex.quote(sys.executable)} -m pytest -q",
                                        "--protect-tests", "off"],
-        task="Run the repository check and report its result.")
+        task="Run the repository check and report its result. Do not edit any files.", max_turns=2)
     assert failed_code != 0
+    assert len(failed_script.requests) == 2
     failed_spec = json.loads((failed / "spec.json").read_text(encoding="utf-8"))
-    assert isinstance(failed_spec["public_row"]["test_wrong_failed_nodes"], dict)
+    assert failed_spec["public_row"]["test_wrong_failed_nodes"] == {"tests/test_failed.py": ["test_failed"]}
 
     class TwoUnitScript(Script):
         def next_call(self, offered):
@@ -590,6 +612,8 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
                     "reason_code": "OTHER", "detail": "The scripted worker cannot complete this unit."}}
             return super().next_call(offered)
 
+    parallel_flags = ("--parallel", "2", "--parallel-subframe-max-requests", "2",
+                      "--parallel-parent-reserve", "2")
     parallel_code, parallel, parallel_script, _ = _run_case(
         tmp_path, "parallel", {"a.py": "VALUE = 1\n", "b.py": "VALUE = 2\n"}, [
             {"tool": "parallel", "arguments": {"subframes": [
@@ -597,19 +621,21 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
                 {"id": "b", "goal": "Read b.py and report its value.", "owns": ["b.py"]},
             ]}},
             {"tool": "done", "arguments": {"summary": "Both subtasks returned."}},
-        ], monkeypatch, capsys, flags=("--parallel", "2"), check=["--check-cmd", "true"],
-        task="Complete two independent subtasks.", script_class=TwoUnitScript)
+        ], monkeypatch, capsys, flags=parallel_flags, max_turns=8, check=["--check-cmd", "true"],
+        task="Read a.py and b.py using two subframes and report their values. Do not edit any files.",
+        script_class=TwoUnitScript)
     assert isinstance(parallel_code, int)
     parallel_script.assert_consumed()
     parallel_results = list(parallel.glob("parallel/*/result.json"))
     assert len(parallel_results) == 1
-    assert len(json.loads(parallel_results[0].read_text(encoding="utf-8"))["outcomes"]) == 2
+    outcomes = json.loads(parallel_results[0].read_text(encoding="utf-8"))["outcomes"]
+    assert {(row["unit_id"], row["status"]) for row in outcomes} == {("a", "BLOCKED"), ("b", "BLOCKED")}
 
     hook_trace_code, hook_trace, _, _ = _run_case(
         tmp_path, "hook-trace", {"app.py": "assert True\n"}, [
             {"tool": "done", "arguments": {"summary": "The check passed."}},
         ], monkeypatch, capsys, flags=("--hooks", str(hook_file)),
-        check=["--check-cmd", "true"], task="Check a run with a hook.")
+        check=["--check-cmd", "true"], task="Check a run with a hook. Do not edit any files.")
     assert isinstance(hook_trace_code, int)
 
     subframe_trace_code, subframe_trace, _, _ = _run_case(
@@ -619,8 +645,9 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
                 {"id": "b", "goal": "Read b.py and report its value.", "owns": ["b.py"]},
             ]}},
             {"tool": "done", "arguments": {"summary": "Both subtasks returned."}},
-        ], monkeypatch, capsys, flags=("--parallel", "2"), check=["--check-cmd", "true"],
-        task="Complete two independent subtasks.", script_class=TwoUnitScript)
+        ], monkeypatch, capsys, flags=parallel_flags, max_turns=8, check=["--check-cmd", "true"],
+        task="Read a.py and b.py using two subframes and report their values. Do not edit any files.",
+        script_class=TwoUnitScript)
     assert isinstance(subframe_trace_code, int)
     assert list(subframe_trace.glob("parallel/*/result.json"))
 
@@ -640,6 +667,7 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
         task="Update a report, open an authoring episode, run the repository check, and close it.")
     assert isinstance(mutation_code, int)
     mutation_script.assert_consumed()
+    assert (mutation / "workspace/report.txt").read_bytes() == b"row|42\n"
     mutation_journal = [json.loads(line) for line in
                         (mutation / "mutations" / "journal.jsonl").read_text().splitlines()]
     kinds = [row["kind"] for row in mutation_journal]
@@ -683,6 +711,10 @@ def test_catalog_fields_and_tree_patterns_cover_scripted_runs(tmp_path, monkeypa
         summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
         engine_result = json.loads((run / "engine-result.json").read_text(encoding="utf-8"))
         assert isinstance(summary["runtime_outcome"], str)
+        if run == failed:
+            assert summary["succeeded"] is False and summary["check_outcome"] == "fail"
+        else:
+            assert summary["succeeded"] is True and summary["engine_terminal"]["result"] == "SUBMITTED"
         assert summary["requests"] is None or type(summary["requests"]) is int
         assert isinstance(engine_result["result"], dict)
 

@@ -235,9 +235,45 @@ def test_two_reads_reserve_complete_fixed_layout(tmp_path, monkeypatch, freeze_f
         assert [r[0] for r, _ in replies] == [admission.REFUSED_ADMISSION] * 2
         assert state.pending_bytes == 0 and state.pages == []
     else:
-        assert replies[0][0][0] == "OK"
-        assert state.pages
-        assert read_admission_floor(baseline, state.pages, require_feasible=True) is not None
+        assert [reply[0] for reply, _ in replies] == ["OK", "OK"]
+        assert len(state.pages) == 2
+        from kernel_working_set_live import degradation_receipts
+        from kernel_working_set_proof import verify_certificate
+        from kernel_working_set_prepare import prepare_candidate, PreparedCandidate
+
+        needs_degradation = len(read_admission_floor(baseline, state.pages).wire) > cap
+        floor = read_admission_floor(baseline, state.pages, require_feasible=True,
+                                     allow_degradation=True)
+        assert floor is not None
+        assert verify_certificate(floor.wire, floor.certificate)
+        prepared = prepare_candidate(floor.certificate.snapshot)
+        assert isinstance(prepared, PreparedCandidate), prepared
+        assert len(prepared.wire) <= cap
+        assert verify_certificate(prepared.wire, prepared.rendered.certificate)
+        certificate = prepared.rendered.certificate
+        bodies = json.loads(prepared.wire)["messages"]
+        routes = {row["slot_id"]: row for row in degradation_receipts(prepared)}
+        for slot, _ in state.pages:
+            witness = next(w for w in certificate.witnesses if w.slot_id == slot.key)
+            carrier = bodies[witness.message_index]["content"].encode()
+            prefix = (carrier[witness.payload_start:witness.payload_end]
+                      if witness.payload_start is not None else b"")
+            if witness.mode == "FULL":
+                assert prefix == slot.payload.encode()
+                continue
+            route = routes[slot.key]["read_arguments"]
+            assert prefix and len(prefix) < len(slot.payload.encode())
+            following = deliver_source(contents[slot.identity.path].encode(),
+                                       slot.identity.path, 0, args=route)
+            assert following.result_class == "OK"
+            assert prefix + following.content.encode() == slot.payload.encode()
+        if needs_degradation:
+            assert routes
+        else:
+            # Byte-bound admission can shorten a page before capture, leaving
+            # every admitted range fully deliverable on the certified wire.
+            assert any(len(admitted.payload) < len(proposed.payload)
+                       for (admitted, _), (proposed, _) in zip(state.pages, proposals, strict=True))
     for result, metadata in replies:
         if result[0] == admission.REFUSED_ADMISSION or metadata.get("truncated"):
             assert metadata["next_cursor"] and metadata["next_cursor"] in result[1]

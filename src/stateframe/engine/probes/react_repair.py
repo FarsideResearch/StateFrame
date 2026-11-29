@@ -28,7 +28,7 @@ import warnings
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, Callable
 
 import kernel_parallel_retirement as parallel_retirement
@@ -69,6 +69,14 @@ else:  # Direct historical script entrypoint.
 
 POC = pathlib.Path(__file__).resolve().parents[1]
 _PACKAGE_POC = POC
+
+
+def _loaded_unit_policy_module() -> ModuleType | None:
+    """Wait for an in-flight policy import without starting one on an ordinary run."""
+    if sys.modules.get("kernel_unit_policy") is None:
+        return None
+    import kernel_unit_policy
+    return kernel_unit_policy
 
 
 def _results_dir() -> pathlib.Path:
@@ -260,6 +268,14 @@ EDIT_HARDENING_ENV = "STATEFRAME_TOKENLAB_EDIT_HARDENING"
 EDIT_NORMALIZATION_ENV = "STATEFRAME_EDIT_NORMALIZATION"
 
 
+def _clear_turn_owner_contract(runtime: object, capture: object = None) -> None:
+    """Drop owner authority published by a prepare that failed its final wire check."""
+    if getattr(runtime, "_completion_owner_request_contract", None) is not None:
+        runtime._completion_owner_request_contract = None
+    if getattr(capture, "request_action_contract", None) is not None:
+        capture.request_action_contract = None
+
+
 class _GreenLockRefused(Exception):
     """Short-circuit a file_create before its existing write path runs."""
 
@@ -294,14 +310,26 @@ def _finish_boundary_recovery_terminal(
         measurement: object | None, outcome: dict[str, object], messages: object, *,
         finish_transcript: Callable[[object], object],
         attach: Callable[[dict[str, object], object | None], dict[str, object]],
+        error: BaseException,
 ) -> dict[str, object]:
     """Finish an already candidate-captured boundary stop without worker_exception."""
     if measurement is not None:
+        from kernel_boundary_recovery import boundary_error_fields, journal_boundary_failure
+        journal_boundary_failure(
+            measurement.journal, error,
+            request_id=getattr(measurement, "current_request_id", None),
+            step=outcome.get("steps"), phase="terminal_configuration_recovery",
+            submitted=bool(getattr(getattr(measurement, "_active_capture", None),
+                                   "_transport_submission_started", False)),
+            response_received=bool(getattr(getattr(measurement, "_active_capture", None),
+                                           "response_event_id", None)),
+        )
         measurement.system_outcome = "run_incomplete"
         measurement.journal.emit(
             "boundary_recovery_terminal", reason_code="boundary_unrecoverable",
             step=outcome.get("steps"),
             candidate_export_attempted=True, failure_origin="harness", dispatch=False,
+            **boundary_error_fields(error),
         )
         finish_transcript(messages)
         from kernel_read_receipts import finish_pending
@@ -1352,7 +1380,8 @@ def _auto_finish_checked_subframe(measurement, policy, root, original_sources,
             decline=lambda reason: measurement.journal.emit(
                 "subframe_auto_finish_declined", reason=reason, dispatch=False)):
         return False
-    request_submission(measurement, source="host")
+    if not request_submission(measurement, source="host").accepted:
+        return False
     measurement.journal.emit(
         "subframe_auto_finished", reason_code="auto_finished_on_green_check",
         check_receipt=receipt.to_json())
@@ -1398,25 +1427,29 @@ def _capture_done_candidate_after_exception(
     target = values.get("target")
     fileset = values.get("fileset")
     wait_for_pending_mutations(measurement)
-    current_sources = {}
-    snapshot = globals().get("_source_snapshot")
-    product_paths = globals().get("_product_source_paths")
-    if isinstance(root, pathlib.Path) and callable(snapshot):
-        if bool(values.get("multifile")) and fileset is not None and callable(product_paths):
-            current_sources = snapshot(root, product_paths(root, fileset, data))
-        elif isinstance(target, pathlib.Path):
-            try:
-                relative = target.relative_to(root).as_posix()
-                current_sources = snapshot(root, (relative,)) if target.is_file() else {}
-            except (OSError, ValueError):
-                current_sources = {}
-    if not current_sources:
-        fallback_sources = values.get("final_sources")
-        current_sources = fallback_sources if isinstance(fallback_sources, Mapping) else {}
-    source_map = _seal_sources_preserving_binary(root, {
-        str(path): source for path, source in current_sources.items()
-        if isinstance(path, str) and (isinstance(source, str) or source is None)
-    }) if isinstance(current_sources, Mapping) and isinstance(root, pathlib.Path) else {}
+    coverage_context = getattr(measurement, "_partial_done_coverage", None)
+    if coverage_context is not None:
+        source_map = coverage_context.snapshot()
+    else:
+        current_sources = {}
+        snapshot = globals().get("_source_snapshot")
+        product_paths = globals().get("_product_source_paths")
+        if isinstance(root, pathlib.Path) and callable(snapshot):
+            if bool(values.get("multifile")) and fileset is not None and callable(product_paths):
+                current_sources = snapshot(root, product_paths(root, fileset, data))
+            elif isinstance(target, pathlib.Path):
+                try:
+                    relative = target.relative_to(root).as_posix()
+                    current_sources = snapshot(root, (relative,)) if target.is_file() else {}
+                except (OSError, ValueError):
+                    current_sources = {}
+        if not current_sources:
+            fallback_sources = values.get("final_sources")
+            current_sources = fallback_sources if isinstance(fallback_sources, Mapping) else {}
+        source_map = _seal_sources_preserving_binary(root, {
+            str(path): source for path, source in current_sources.items()
+            if isinstance(path, str) and (isinstance(source, str) or source is None)
+        }) if isinstance(current_sources, Mapping) and isinstance(root, pathlib.Path) else {}
     parent_sources: dict[str, str] = {}
     parent = getattr(fileset, "parent", None)
     if isinstance(parent, Mapping):
@@ -1738,6 +1771,98 @@ def _product_source_paths(root: pathlib.Path, fileset: FileSet,
     return tuple(sorted(paths))
 
 
+def _visible_submission_sources(runtime, root, fileset, row, target):
+    from kernel_green_partial_done import normalized_sources, read_sources
+
+    context = getattr(runtime, "_partial_done_coverage", None)
+    if context is not None:
+        return normalized_sources(context.snapshot())
+    paths = (_product_source_paths(root, fileset, row) if fileset is not None
+             else (target.relative_to(root).as_posix(),) if target.is_file() else ())
+    return normalized_sources(read_sources(root, paths))
+
+
+def _bind_partial_done_coverage(runtime, root, parent, fileset, row, *, fresh_worker=False) -> None:
+    from kernel_green_partial_done import (
+        CoverageContext, compile_contract, enabled, explicitly_read_only, read_sources, source_paths,
+        unchanged_after_verification,
+    )
+    from stateframe.workcopy import frame_source_path_allowed
+
+    brief = row.get("_bridge_ordinary_brief")
+    if not enabled() or not isinstance(parent, pathlib.Path) or not isinstance(brief, str):
+        return
+    excluded = tuple(path for name in ("test_file_paths", "public_check_paths", "protected_test_paths")
+                     for path in (row.get(name) or ()))
+    def track_check_writes():
+        # Pytest rows use the selector runner by default. Only generic rows
+        # must explicitly carry a runner kind and a declared command.
+        runner = row.get("runner_kind", "pytest")
+        if runner != "pytest" and not (runner == "generic" and row.get("test_command")):
+            return None
+        from kernel_check_writes import CheckOutputState, CheckWrites
+
+        # Rebuild the observation against the current worker on every bind.
+        # Only check output identities survive checkpoint restoration.
+        if not hasattr(runtime, "_partial_done_check_outputs"):
+            runtime._partial_done_check_outputs = CheckOutputState()
+        # The selector runner already measures every pre/post digest. Only a
+        # generic command needs its own workspace observation.
+        return CheckWrites(root, runtime._partial_done_check_outputs,
+                           pristine=fresh_worker and runner == "generic")
+
+    policy = getattr(runtime, "_unit_policy", None)
+    if policy is not None:
+        # A child can read siblings and check fixtures, but only its contract's
+        # writable paths can enter a sealed candidate for parent integration.
+        unit = policy.spec.contract
+        writable = tuple(sorted(set(unit.owns) | set(unit.creates)))
+        contract = compile_contract(unit.outcome, excluded_paths=excluded, known_paths=writable)
+        # Inspection can leave the clone unchanged. Declared outputs still
+        # require a change, and even a read-only unit seals only its own paths.
+        allow_unchanged = (not unit.creates and not unit.exports and not contract.changes
+                           and explicitly_read_only(unit.outcome, policy.spec.visible_paths))
+        runtime._partial_done_coverage = CoverageContext(
+            contract, parent, writable, lambda: read_sources(root, writable),
+            materialized_parent={path: fileset.parent[path] for path in writable if path in fileset.parent},
+            allow_unchanged=allow_unchanged,
+            check_writes=track_check_writes(),
+        )
+        return
+    public_overlays = {path: source.encode("utf-8") for path, source in fileset.public_tests.items()
+                       if frame_source_path_allowed(path)}
+    # Declared files are written during worker setup.
+    # Compare them against those starting contents, even when replay resumes
+    # in a worker that already contains edits. Public overlays use the original bytes
+    # on both sides until edited, including when they are also declared editable.
+    widened = set(row.get(EDIT_SCOPE_WIDENED_KEY, ()))
+    materialized_parent = {
+        path: source for path, source in fileset.parent.items()
+        if path not in widened and path not in public_overlays and frame_source_path_allowed(path)
+    }
+    original_public_files = read_sources(parent, tuple(public_overlays))
+    parent_paths = source_paths(parent) | materialized_parent.keys() | public_overlays.keys()
+    ordered_parent_paths = tuple(sorted(parent_paths))
+    contract = compile_contract(brief, excluded_paths=excluded, known_paths=ordered_parent_paths)
+    runtime._partial_done_read_only = not contract.changes and explicitly_read_only(brief, parent_paths)
+    if runtime._partial_done_read_only:
+        return
+
+    def snapshot():
+        candidate = read_sources(root, tuple(sorted(parent_paths | source_paths(root))))
+        # Preserve the parent's bytes for public fixtures written by worker setup.
+        for path, overlay in public_overlays.items():
+            if candidate[path] == overlay:
+                candidate[path] = original_public_files[path]
+        return candidate
+
+    runtime._partial_done_coverage = CoverageContext(
+        contract, parent, ordered_parent_paths, snapshot, materialized_parent=materialized_parent,
+        unchanged_if_public_checks_pass=not contract.changes and unchanged_after_verification(brief, parent_paths),
+        check_writes=track_check_writes(),
+    )
+
+
 def _product_files_changed_count(
         root: pathlib.Path | None,
         fileset: FileSet,
@@ -1900,7 +2025,7 @@ def _materialize_public_tests(root: pathlib.Path, fileset: FileSet,
     if not sources:
         return ()
     written = []
-    unit_module = sys.modules.get("kernel_unit_policy")
+    unit_module = _loaded_unit_policy_module()
     unit = unit_module.active() if unit_module is not None else None
     if unit is None:
         # Ordinary runs retain the main materialization and fail-closed contract.
@@ -2964,6 +3089,17 @@ def _prepared_tool_contract(prepared: object, fallback: object) -> list[dict]:
     return [copy.deepcopy(dict(tool)) for tool in tools if isinstance(tool, Mapping)]
 
 
+def _admit_native_sidecar(capture, tools, tool_name, field, value) -> bool:
+    from kernel_tool_schema_diet import native_sidecar_refusal
+
+    reason = native_sidecar_refusal(tools, tool_name, field, value)
+    if reason is None:
+        return True
+    capture.journal.emit("native_sidecar_refused", request_id=capture.request_id, tool=tool_name,
+                         field=field, reason=reason, dispatch=False)
+    return False
+
+
 def _contract_errors(tools: object, tool_name: str, arguments: object,
                      *, arguments_parse_error: bool = False) -> list[str]:
     """Validate against the same final menu that was presented to the model."""
@@ -3445,13 +3581,26 @@ def _tools_for_probe_modes(*, probe_gate_on: bool,
                 tool = base_tools[index] = copy.deepcopy(tool)
                 tool["function"]["parameters"]["properties"]["prediction"] = PREDICTION_SCHEMA
                 break
-    _unit_module = sys.modules.get("kernel_unit_policy")
+    _unit_module = _loaded_unit_policy_module()
     _unit = _unit_module.active() if _unit_module is not None else None
     if _unit is not None:
         base_tools = [tool for tool in base_tools
                       if tool["function"]["name"] in _unit.allowed_tools]
         base_tools.append(_unit_module.UNIT_BLOCKED_TOOL)
         return base_tools
+    from kernel_read_receipts import source_first_enabled
+    if source_first_enabled():
+        from kernel_source_delivery import MAX_READ_CHARS, MAX_READ_LINES
+
+        read = next((tool for tool in base_tools if tool["function"]["name"] == "read"), None)
+        if read is not None:
+            requested_read = copy.deepcopy(read)
+            properties = requested_read["function"]["parameters"]["properties"]
+            properties["max_lines"].update(default=MAX_READ_LINES,
+                description="Maximum lines per page. Omit for a whole-file read or an inclusive end_line range.")
+            properties["max_chars"].update(default=MAX_READ_CHARS,
+                description="Maximum characters per page. A clipped result includes a revision-bound cursor.")
+            base_tools = [requested_read if tool is read else tool for tool in base_tools]
     _parallel_module = None
     for module_name in ("kernel_parallel", "stateframe.engine.kernel_parallel"):
         candidate = sys.modules.get(module_name)
@@ -3579,7 +3728,7 @@ _PARALLEL_FORCE_MANIFEST_MAX_BYTES = 64 * 1024
 
 def _forced_parallel_manifest_for_parent() -> str | None:
     """The benchmark hook is unavailable in a process running under UnitPolicy."""
-    unit_module = sys.modules.get("kernel_unit_policy")
+    unit_module = _loaded_unit_policy_module()
     active = getattr(unit_module, "active", None) if unit_module is not None else None
     if callable(active) and active() is not None:
         return None
@@ -4380,7 +4529,7 @@ def _requested_evidence_followup(watch, capture, action):
             response_id=capture.selected_response_event_id, action=action, dispatch=False)
 
 
-def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
+def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, deadline=None):
     """Tool-call turn: returns (content, tool_calls) — tool_calls in wire shape.
 
     Same transport hardening as ask(): finish_reason retry-doubling, 420s wall clock per
@@ -4427,6 +4576,7 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
     if typed_truncation and capture is not None:
         from kernel_response_truncation import note_checked as _truncation_checked
         _truncation_checked(getattr(capture, "journal", None))
+    send_limits = {"deadline": deadline} if deadline is not None else {}
 
     def _one_call(body, call_timeout):
         if capture is not None:
@@ -4434,12 +4584,15 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
                     or os.environ.get("STATEFRAME_DEGENERATION_GREEDY_REPLAN") == "on"):
                 capture.degeneration_output_ceiling = output_ceiling
                 capture.degeneration_replan = False
+            recovery_context = getattr(capture, "_boundary_recovery_refit", None)
+            if isinstance(recovery_context, Mapping):
+                return capture.send_boundary_recovery(body, API, KEY, **send_limits)
             if frozen_timeout_retry_active:
-                return capture.send_with_frozen_timeout_retry(body, API, KEY)
+                return capture.send_with_frozen_timeout_retry(body, API, KEY, **send_limits)
             if timeout_retry_active:
                 return capture.send(body, API, KEY, transport_attempt_limit=1,
-                                    journal_timeouts=False)
-            return capture.send(body, API, KEY)
+                                    journal_timeouts=False, **send_limits)
+            return capture.send(body, API, KEY, **send_limits)
         from kernel_provider_dialect import enforce_selected_endpoint_body
         body = enforce_selected_endpoint_body(body, API, KEY)
         req = urllib.request.Request(
@@ -4496,7 +4649,7 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
         # Retain the shared prompt schema for cache-prefix accounting while
         # disabling workspace action generation in the planning side call.
         plan_body["tool_choice"] = "none"
-        plan_choice = plan_capture.send(plan_body, API, KEY)
+        plan_choice = plan_capture.send(plan_body, API, KEY, **send_limits)
         plan = extract_plan(plan_choice)
         _unused_plan_body, self_plan_thinking_body, metadata = build_pair_requests(
             base_body, capture.self_plan_frame, plan, id_slot=slot, cache=pair_cache)
@@ -4622,6 +4775,8 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
             _ex.shutdown(wait=False)
             from kernel_request_kind import reject_ambiguous_timeout
             reject_ambiguous_timeout(fut, capture=capture)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             if timeout_retry_active:
                 if frozen_timeout_retry_active:
                     _record_provider_request_timeout(
@@ -4652,6 +4807,12 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
             raise
         except Exception as _te:                                 # noqa: BLE001
             _ex.shutdown(wait=False)
+            if getattr(_te, "tool_call_truncated_by_limit", False):
+                # The typed cutoff is recovered by the live loop with a changed
+                # frame; retrying here would resend the same capped request.
+                raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             from kernel_frame_request_allocation import FrameRequestAllocationError
             from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
             from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
@@ -4688,6 +4849,11 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None):
             if (getattr(_te, "boundary_recovery_stop", False)
                     or getattr(_te, "harness_contract", False)
                     or getattr(_te, "outcome", None) in _HARNESS_TERMINAL_OUTCOMES):
+                raise
+            if getattr(_te, "outcome", None) == "PROVIDER_MALFORMED":
+                # A provider format failure is a terminal response outcome, not a
+                # transient transport fault. Retrying would resend the submitted
+                # capture and can turn it into a boundary failure.
                 raise
             if (getattr(_te, "long_horizon_terminal", False)
                     or getattr(_te, "long_horizon_reroutable", False)):
@@ -4863,7 +5029,7 @@ def _dispatch_decoy_call(bolt, messages: list[dict[str, object]], *,
     return result
 
 
-def ask(messages, mt=4000, temp=None):
+def ask(messages, mt=4000, temp=None, *, deadline=None):
     from kernel_measurement import (
         ACTIVE_REQUEST, ProviderRequestTimeoutError, activate_turn_timing,
         is_provider_request_timeout_error, per_request_timeout_seconds,
@@ -4880,6 +5046,7 @@ def ask(messages, mt=4000, temp=None):
         capture is not None and timeout_retry_active and timeout_retry_frozen_enabled())
     timeout_retry_attempt: int | None = None
     skip_capped_length_retry = skip_capped_length_retry_enabled()
+    send_limits = {"deadline": deadline} if deadline is not None else {}
     # DEFECT #36 — our own rule 11d, unapplied in our own harness. mt was 1200 and
     # finish_reason was never inspected: any complete-function edit larger than ~1200 tokens
     # truncated BEFORE its closing ``` fence, the block regex matched nothing, and the loop
@@ -4889,11 +5056,11 @@ def ask(messages, mt=4000, temp=None):
     def _one_call(body, call_timeout):
         if capture is not None:
             if frozen_timeout_retry_active:
-                return capture.send_with_frozen_timeout_retry(body, API, KEY)
+                return capture.send_with_frozen_timeout_retry(body, API, KEY, **send_limits)
             if timeout_retry_active:
                 return capture.send(body, API, KEY, transport_attempt_limit=1,
-                                    journal_timeouts=False)
-            return capture.send(body, API, KEY)
+                                    journal_timeouts=False, **send_limits)
+            return capture.send(body, API, KEY, **send_limits)
         from kernel_provider_dialect import enforce_selected_endpoint_body
         body = enforce_selected_endpoint_body(body, API, KEY)
         req = urllib.request.Request(
@@ -4944,6 +5111,8 @@ def ask(messages, mt=4000, temp=None):
             _ex.shutdown(wait=False)
             from kernel_request_kind import reject_ambiguous_timeout
             reject_ambiguous_timeout(fut, capture=capture)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             if timeout_retry_active:
                 if frozen_timeout_retry_active:
                     _record_provider_request_timeout(
@@ -4974,6 +5143,10 @@ def ask(messages, mt=4000, temp=None):
             raise
         except Exception as _te:                                  # noqa: BLE001
             _ex.shutdown(wait=False)
+            if getattr(_te, "tool_call_truncated_by_limit", False):
+                raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             from kernel_request_diet import redirect_refused
             if redirect_refused(_te):
                 raise
@@ -4994,6 +5167,9 @@ def ask(messages, mt=4000, temp=None):
             if (getattr(_te, "boundary_recovery_stop", False)
                     or getattr(_te, "harness_contract", False)
                     or getattr(_te, "outcome", None) in _HARNESS_TERMINAL_OUTCOMES):
+                raise
+            if getattr(_te, "outcome", None) == "PROVIDER_MALFORMED":
+                # Match the tool-call path: malformed provider output is terminal.
                 raise
             if (getattr(_te, "long_horizon_terminal", False)
                     or getattr(_te, "long_horizon_reroutable", False)):
@@ -6195,7 +6371,7 @@ def _host_refusal_observation(runtime, refusal: "_HostExecutionRefused", *, sele
 def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                     rel_hint: str | None = None, row=None, *, cause_excerpt=None) -> str:
     """rel_hint is the file under repair — used to tell OUR import failures from the agent's."""
-    _unit_module = sys.modules.get("kernel_unit_policy")
+    _unit_module = _loaded_unit_policy_module()
     _unit = _unit_module.active() if _unit_module is not None else None
     if _unit is None and isinstance(row, Mapping) and row.get("runner_kind") == "generic":
         from kernel_generic_check import check_result
@@ -6396,9 +6572,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             # and no candidate-supplied collection hooks.
             _cmd = ([executable, '-I', '-m', 'pytest', '--noconftest', '-c', '/dev/null',
                      '--rootdir', str(root), '-o', 'pythonpath=' + str(root)] + _cmd[3:])
-        from kernel_test_artifact_policy import (
-            changed_write_set, prepare_pytest_command, snapshot_workspace,
-        )
+        from kernel_check_writes import pytest_write_set
+        from kernel_test_artifact_policy import prepare_pytest_command, snapshot_workspace
         _cmd, env, _test_artifact_policy = prepare_pytest_command(_cmd, root, environment=env)
         _unit_collection_base = list(_cmd)
         _profiled_command = False
@@ -6704,7 +6879,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             from kernel_public_evidence import check_selectors
             _timeout_observation = check_selectors(root, list(targets), kexpr)
             with _profile_phase("post_snapshot_integrity"):
-                _timeout_write_set = changed_write_set(_test_write_snapshot, snapshot_workspace(root))
+                _timeout_write_set = pytest_write_set(_runtime, root, _test_write_snapshot, snapshot_workspace(root))
             with _profile_phase("readiness_binding_enrichment"):
                 _runtime.test_observation(
                     _timeout_observation, 1, _test_binding,
@@ -6767,7 +6942,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         from kernel_public_evidence import check_selectors
         _test_observation = check_selectors(root, list(targets), kexpr)
         with _profile_phase("post_snapshot_integrity"):
-            _test_write_set = changed_write_set(_test_write_snapshot, snapshot_workspace(root))
+            _test_write_set = pytest_write_set(_runtime, root, _test_write_snapshot, snapshot_workspace(root))
         _protected_test_paths = row.get("protected_test_paths", ()) if isinstance(row, Mapping) else ()
         if isinstance(_protected_test_paths, (list, tuple, set, frozenset)):
             _changed_protected = sorted(
@@ -7014,7 +7189,7 @@ def _fresh_unit_check_binding(runtime, unit, root: pathlib.Path, binding: Mappin
 def run_tests(root: pathlib.Path, fn: str, explicit: str | None,
               rel_hint: str | None = None, row=None, *, cause_excerpt=None) -> str:
     """Keep test profiling advisory and attach one scope to each host invocation."""
-    _unit_module = sys.modules.get("kernel_unit_policy")
+    _unit_module = _loaded_unit_policy_module()
     _unit = _unit_module.active() if _unit_module is not None else None
     if _unit is not None:
         from kernel_pilot import ACTIVE_RUNTIME
@@ -7271,7 +7446,7 @@ def _enforce_unit_first_request(runtime: object, prepared: object, tools: object
     required = tuple(dict.fromkeys((*unit.spec.contract.owns,
                                     *unit.spec.contract.check.source_paths)))
     from kernel_source_view import (
-        deferred_read_obligation_valid, file_floor_bytes, file_floor_messages, source_view,
+        deferred_read_obligation_valid, file_floor_messages, source_view,
     )
     from kernel_read_receipts import enabled as allocator_enabled
     from kernel_request_budget import HARD_MAX_REQUEST_BYTES
@@ -7304,10 +7479,12 @@ def _enforce_unit_first_request(runtime: object, prepared: object, tools: object
             missing.append(path)
             continue
         if path in owned_paths:
-            # FILE floor: every page plus the map line. Above the band it can never fit.
+            # Reads may arrive on separate turns. The edit handle still needs a
+            # complete verified FILE view on one request, including its map.
+            floor_body = {"messages": [*fixed_rows, *file_floor_messages(path, source)],
+                          "tools": tools}
             try:
-                floor: int | None = measure_subframe_cap(
-                    {"messages": file_floor_messages(path, source)}, meter, cap=cap).tokens
+                floor = measure_subframe_cap(floor_body, meter, cap=cap).tokens
             except TimeoutError:
                 # An unmeasurable token floor never refuses on tokens, but it must not
                 # skip the byte floor below; the request fit check still runs afterwards.
@@ -7316,9 +7493,7 @@ def _enforce_unit_first_request(runtime: object, prepared: object, tools: object
                 capacity.append((path, f"floor {floor} tokens exceeds band {cap}", 0, 0))
                 continue
             if allocator_on:
-                floor_bytes = file_floor_bytes(
-                    path, source, fixed_messages=fixed_rows, tools=tools,
-                    wire=lambda body: _transport_wire_body(runtime, body))
+                floor_bytes = len(json.dumps(_transport_wire_body(runtime, floor_body)).encode())
                 if floor_bytes > byte_cap:
                     capacity.append((path, "floor {} serialized bytes exceeds cap {}".format(
                         floor_bytes, byte_cap), floor_bytes, byte_cap))
@@ -7402,7 +7577,7 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
                             cause_excerpt=None) -> tuple[str, tuple[int, ...]]:
     """Run every logical oracle selector while preserving the legacy run_tests API."""
     from unit_planner_v2 import coalesce_combined_observation, coalesce_observation
-    _unit_module = sys.modules.get("kernel_unit_policy")
+    _unit_module = _loaded_unit_policy_module()
     if _unit_module is not None and _unit_module.active() is not None:
         observation = run_tests(root, fn, None, rel_hint, row=row)
         code = _selector_exit_code(observation)
@@ -8702,6 +8877,65 @@ def _repeat_restored_setup_ready(messages: Sequence[Mapping[str, object]],
     return True
 
 
+def _carry_length_cutoff_recovery(messages, capture, tool_calls=(), *, defer_journal=False):
+    """Carry bounded model notes after a captured large no-action send."""
+    if capture is None:
+        return False
+    # Keep the provider fields on the capture as the authority. The live path
+    # calls this after adding the no-action reply but before recording its host
+    # action, which can replace response state in some consumers.
+    from kernel_length_cutoff import append_length_cutoff_recovery
+
+    accounting = getattr(capture, "accounting", None)
+    accounting = accounting if isinstance(accounting, Mapping) else {}
+    usage = accounting.get("raw_usage", accounting.get("usage", {}))
+    usage = usage if isinstance(usage, Mapping) else {}
+    response_message = getattr(capture, "provider_response_message", None)
+    response_message = response_message if isinstance(response_message, Mapping) else {}
+    finish_reason = getattr(capture, "finish_reason", None)
+    if finish_reason is None:
+        finish_reason = getattr(capture, "response_finish_reason", None)
+    if finish_reason is None and getattr(capture, "output_cap_hit", False):
+        finish_reason = "length"
+    reasoning_content = getattr(capture, "response_reasoning_content", None)
+    recorded_reasoning = response_message.get("reasoning_content")
+    if (not isinstance(reasoning_content, str)
+            or (not reasoning_content and isinstance(recorded_reasoning, str))):
+        reasoning_content = recorded_reasoning
+    content = getattr(capture, "response_content", None)
+    recorded_content = response_message.get("content")
+    if (not isinstance(content, str)
+            or (not content and isinstance(recorded_content, str) and recorded_content)):
+        content = recorded_content
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        completion_tokens = accounting.get("completion_tokens")
+    recovered = append_length_cutoff_recovery(
+        messages,
+        finish_reason=finish_reason,
+        tool_calls=tool_calls,
+        reasoning_content=reasoning_content,
+        completion_tokens=completion_tokens,
+        content=content,
+        turn=getattr(capture, "step", None),
+        journal=getattr(capture, "journal", None),
+        request_id=getattr(capture, "request_id", None),
+        defer_journal=defer_journal,
+    )
+    return recovered
+
+
+def _record_no_tool_text_action(measurement, reply, *, cutoff_recovered):
+    """Do not book an empty response as no-progress when lencut already recovered it."""
+    if cutoff_recovered and not (isinstance(reply, str) and reply.strip()):
+        return False
+    if getattr(measurement, "stateframe_completion_owner_mode", "off") == "on":
+        from kernel_completion_owner import note_model_action
+        note_model_action(measurement, "")
+    measurement.start_action("text", {})
+    return True
+
+
 def work(d, *, resume=None):
     # Workers and scripted tapes may assign MAX_STEPS after import.
     step_cap = parse_step_limit(MAX_STEPS)
@@ -8781,7 +9015,7 @@ def work(d, *, resume=None):
         from kernel_candidate_restart_reconcile import enabled as candidate_reconcile_enabled
         candidate_reconcile_enabled()
     d = information.worker_row(d)
-    _unit_module = sys.modules.get("kernel_unit_policy")
+    _unit_module = _loaded_unit_policy_module()
     _unit = _unit_module.active() if _unit_module is not None else None
     if _unit is not None and not _unit.spec.contract.owns:
         # The general public-row projection drops non-file entry forms. Restore
@@ -9393,7 +9627,9 @@ def work(d, *, resume=None):
             ]
             _claim_rule_rendered = False
         else:
-            _claim_rule_rendered = render_claim_rule_first_turn(msgs, _entry_ticket_text)
+            from kernel_read_receipts import source_first_enabled
+            _claim_rule_rendered = (not source_first_enabled()
+                                    and render_claim_rule_first_turn(msgs, _entry_ticket_text))
             from kernel_project_instructions import install as install_project_instructions
             msgs = install_project_instructions(msgs)
         if d.get("scope_source") == "discovery":
@@ -10630,8 +10866,7 @@ def work(d, *, resume=None):
                 if not _budget.charge_automatic_check(
                         selector=", ".join(str(item) for item in selectors)):
                     return {"observation": "AUTOMATIC_CHECK_NOT_FUNDED",
-                            "exit_code": 5,
-                            "exit_codes": (5,),
+                            "dispatch": False,
                             "target": ", ".join(str(item) for item in selectors)}
                 from kernel_check_truth_adapter import automatic_result_identity, receipt_ids
                 _before_check_ids = receipt_ids(measurement)
@@ -10655,8 +10890,7 @@ def work(d, *, resume=None):
                                      if str(item).strip())
                 if not _budget.charge_automatic_check(selector=", ".join(selected)):
                     return {"observation": "AUTOMATIC_CHECK_NOT_FUNDED",
-                            "exit_code": 5,
-                            "exit_codes": (5,),
+                            "dispatch": False,
                             "target": ", ".join(selected)}
                 observation, codes = run_tests_for_selectors(
                     pathlib.Path(scratch_root), _fn, selected, _rel, row=_row)
@@ -10847,6 +11081,7 @@ def work(d, *, resume=None):
         from kernel_stub_gate import StubGate
         _stub_gate = StubGate()
         _loop_limit = _budget.tool_attempt_limit
+        from kernel_code_bookmarks import enabled as bookmarks_enabled
         from kernel_tool_call_loop_breaker import UnboundedProgressWatch, stop_unbounded_no_progress
         _progress_watch = UnboundedProgressWatch() if step_cap is None else None
         from kernel_tool_call_loop_breaker import requested_evidence_probe_enabled
@@ -11249,8 +11484,55 @@ def work(d, *, resume=None):
                 sys.modules["kernel_mutate_runtime"].rebind_after_checkpoint()
             except Exception as _error:  # noqa: BLE001 - a failed rebind must fall back to replay
                 _kernel_checkpoint.refuse_restored_setup(POC.parent, _error)
+        if os.environ.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off").strip().lower() == "on":
+            if _checkpoint_restored:
+                if getattr(measurement, "_visible_cases", None) is not None:
+                    measurement._visible_cases.root = root
+            else:
+                from kernel_required_tests import pin_visible_cases
+                pin_visible_cases(measurement, root, bolt.task_row, original_test_paths=(
+                    pathlib.Path(path).relative_to(root).as_posix() for path in baseline_tests))
+            if getattr(measurement, "_visible_cases", None) is not None:
+                from functools import partial
+                measurement._visible_submission_sources = partial(
+                    _visible_submission_sources, measurement, root, fileset if multifile else None, d, target)
+        if multifile and os.environ.get("STATEFRAME_GREEN_PARTIAL_DONE", "off").strip().lower() != "off":
+            from kernel_done_is_submit_authority import enabled as done_submit_enabled
+
+            if done_submit_enabled(measurement):
+                _bind_partial_done_coverage(measurement, root, src_repo, fileset, d,
+                                            fresh_worker=not _checkpoint_restored and resume is None
+                                            and fixture_initial_src is None)
+        from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+        if not _checkpoint_restored and source_first_enabled() and hero_source_evidence_enabled():
+            from kernel_visible_refresh import intake_check_required, remember_intake_check
+
+            if intake_check_required(measurement):
+                selectors = measurement.required_public_selectors()
+                receipt_start = len(measurement.test_receipts)
+                intake_output, _ = run_tests_for_selectors(root, fn, selectors, d["rel"], row=d)
+                remember_intake_check(measurement, selectors, intake_output,
+                                      measurement.test_receipts[receipt_start:])
         from kernel_read_receipts import begin_read_attempt, finish_pending as _finish_read_attempt
+        _limit_partial_submission = False
+        _boundary_live_recovery_pending = None
         for step in step_indices(step + 1, _loop_limit):
+            _turn_contract_rebuild_used = False
+            _turn_contract_rebuild_pending = None
+            _turn_prepare_callable = None
+            _turn_prepare_check = None
+            _turn_prepare_tool_fallback = None
+            _turn_budget_before_charge = None
+            _turn_budget_after_charge = None
+            _turn_owner_before_charge = None
+            _turn_owner_after_charge = None
+            _turn_owner_state_snapshotted = False
+            _turn_contract_terminal_error = None
+            _turn_contract_terminal_reason = None
+            request_contract = None
+            _prepared = None
+            _leg_msgs, _leg_uncapped, _leg_suffix = msgs, msgs, []
             _read_result = None
             _requested_evidence_read = None
             _finish_read_attempt(measurement)
@@ -11275,7 +11557,11 @@ def work(d, *, resume=None):
             _repeat_append_from = None
             _kernel_checkpoint.save_point(sys._getframe(), step, POC)
             _kernel_checkpoint.freeze_warm_heap(step)
-            if (_progress_watch is not None
+            # prepare() closes the previous native call and records its receipt.
+            # Before closure a finished singleton still looks like an incomplete batch.
+            _watch_after_close = (_progress_watch is not None and bookmarks_enabled()
+                                  and native_batch is not None and native_batch.inflight is not None)
+            if (_progress_watch is not None and not _watch_after_close
                     and stop_unbounded_no_progress(measurement, _progress_watch, boundary=step)):
                 break
             if native_batch is not None:
@@ -11692,83 +11978,419 @@ def work(d, *, resume=None):
             elif _annotated_example is not None:
                 _request_host_text_preparer = _example_slots_preparer(
                     _request_host_text_preparer, _entry_ticket_text, _annotated_example)
-            if _provider_request and callable(_prepare_host_inputs):
-                _host_msgs = _prepare_host_inputs(msgs)
-                if _host_msgs is not msgs:
-                    _host_rows = _repeat_host_prepend(msgs, _host_msgs)
-                    _rebase_repeat_pins(_host_rows, _repeat_live_tags, rewrite_applied=False)
-                    _repeat_live_tags = _rebase_repeat_rows(_repeat_live_tags, _host_rows)
-                msgs = _host_msgs
-                _host_uncapped = _prepare_host_inputs(_uncapped_messages)
-                if _host_uncapped is not _uncapped_messages:
-                    _repeat_uncapped_tags = _rebase_repeat_rows(
-                        _repeat_uncapped_tags, _repeat_host_prepend(_uncapped_messages, _host_uncapped),
+
+            def _turn_contract_reason(error):
+                from kernel_measurement import HarnessTransportError
+                from kernel_request_reprepare import SourceRevisionReplanRefused
+                from kernel_request_seal import RequestSealError
+                from kernel_stateframe_framefit5 import FrameFit5Error
+                pending = [error]
+                seen = set()
+                while pending:
+                    current = pending.pop(0)
+                    if not isinstance(current, BaseException) or id(current) in seen:
+                        continue
+                    seen.add(id(current))
+                    # Transport and source-revision recovery each own their retries.
+                    # A new turn must not reopen their settled refusal or its cause.
+                    if (isinstance(current, (HarnessTransportError, SourceRevisionReplanRefused))
+                            or getattr(current, "failure_origin", None) == "provider"):
+                        continue
+                    if (getattr(current, "harness_contract", False)
+                            or getattr(current, "outcome", None) == "HARNESS_CONTRACT"
+                            or isinstance(current, (RequestSealError, FrameFit5Error))):
+                        return current
+                    cause = getattr(current, "__cause__", None)
+                    context = getattr(current, "__context__", None)
+                    if isinstance(cause, BaseException):
+                        pending.append(cause)
+                    if isinstance(context, BaseException):
+                        pending.append(context)
+                return None
+
+            def _is_turn_contract_failure(error):
+                return _turn_contract_reason(error) is not None
+
+            def _mark_turn_contract_terminal(error):
+                nonlocal _turn_contract_terminal_error, _turn_contract_terminal_reason
+                _turn_contract_terminal_error = error
+                _turn_contract_terminal_reason = _turn_contract_reason(error) or error
+                for name, value in (("harness_contract", True),
+                                    ("outcome", "HARNESS_CONTRACT"),
+                                    ("failure_origin", "harness")):
+                    try:
+                        setattr(error, name, value)
+                    except (AttributeError, TypeError):
+                        emit_reason("degrade", "terminal_annotation_unavailable", "react_repair",
+                                    "Terminal error did not accept diagnostic attributes",
+                                    "preserving the original terminal reason", journal=False)
+                return error
+
+            def _scalar_state_snapshot(value):
+                state = getattr(value, "__dict__", None)
+                if not isinstance(state, dict):
+                    return None
+                return {name: copy.deepcopy(item) for name, item in state.items()
+                        if item is None or isinstance(item, (str, int, float, bool))}
+
+            def _restore_scalar_state(value, snapshot):
+                if not isinstance(snapshot, Mapping):
+                    return
+                for name, item in snapshot.items():
+                    setattr(value, name, item)
+
+            def _reset_turn_allocation_binding():
+                capture = getattr(measurement, "_active_capture", None)
+                # A failed prepare can have published an owner contract for this
+                # request identity before its final serialized frame was checked.
+                # Rebuilding the same turn must admit the contract from the fresh
+                # frame, rather than reusing that stale wire digest.
+                _clear_turn_owner_contract(measurement, capture)
+                if capture is None:
+                    return
+                for name in (
+                    "frame_request_allocation",
+                    "_frame_request_allocation_candidate",
+                    "_frame_candidate_counter",
+                    "_frame_candidate_inputs",
+                    "_frame_candidate_measurement",
+                ):
+                    if getattr(capture, name, None) is not None:
+                        setattr(capture, name, None)
+
+            def _fitted_turn_prompt_tokens(prepared):
+                capture = getattr(prepared, "capture", None)
+                final_wire = getattr(capture, "request_budget_final_wire", None)
+                if isinstance(final_wire, Mapping):
+                    value = final_wire.get("measured_prompt_tokens")
+                    if type(value) is int and value >= 0:
+                        return value
+                qualified = getattr(capture, "qualified_request", None)
+                measurement_record = getattr(qualified, "measurement", None)
+                if measurement_record is None:
+                    measurement_record = getattr(capture, "_request_measurement", None)
+                value = getattr(measurement_record, "prompt_tokens", None)
+                if type(value) is int and value >= 0:
+                    return value
+                messages = getattr(prepared, "messages", None)
+                if messages is None:
+                    return None
+                try:
+                    from kernel_context import token_estimate
+
+                    return token_estimate({
+                        "messages": list(messages),
+                        "tools": list(getattr(prepared, "tools", ()) or ()),
+                    })
+                except (TypeError, ValueError):
+                    emit_reason("degrade", "turn_token_estimate_unavailable", "react_repair",
+                                "Rebuilt request had no readable token estimate",
+                                "omitting the diagnostic estimate", level="DEBUG", journal=False)
+                    return None
+
+            def _emit_turn_contract_rebuilt(prepared=None):
+                nonlocal _turn_contract_rebuild_pending
+                context = _turn_contract_rebuild_pending
+                if not isinstance(context, Mapping):
+                    return
+                _turn_contract_rebuild_pending = None
+                capture = getattr(prepared, "capture", None)
+                measurement.journal.emit(
+                    "turn_contract_rebuilt",
+                    event_schema="stateframe-turn-contract-rebuilt/1",
+                    producer="probes.react_repair",
+                    request_id=context["request_id"],
+                    rebuilt_request_id=getattr(capture, "request_id", None),
+                    step=step,
+                    phase=context["phase"],
+                    contract=context["contract"],
+                    error_class=context["error_class"],
+                    detail=context["detail"],
+                    rebuild_attempt=1,
+                    retry_scheduled=True,
+                    fresh_allocation=True,
+                    prompt_tokens=_fitted_turn_prompt_tokens(prepared),
+                    dispatch=False,
+                )
+
+            def _begin_turn_contract_rebuild(error, *, phase):
+                nonlocal _turn_contract_rebuild_used, _turn_contract_rebuild_pending
+                if not _is_turn_contract_failure(error):
+                    return False
+                if _turn_contract_rebuild_used:
+                    _mark_turn_contract_terminal(error)
+                    return False
+                _turn_contract_rebuild_used = True
+                contract_error = _turn_contract_reason(error) or error
+                failed_capture = getattr(measurement, "_active_capture", None)
+                request_id = (getattr(error, "request_id", None)
+                              or getattr(contract_error, "request_id", None)
+                              or getattr(failed_capture, "request_id", None)
+                              or getattr(measurement, "current_request_id", None))
+                contract_name = (getattr(contract_error, "contract_name", None)
+                                 or getattr(contract_error, "contract", None)
+                                 or getattr(contract_error, "outcome", None)
+                                 or type(contract_error).__name__)
+                _turn_contract_rebuild_pending = {
+                    "request_id": request_id,
+                    "phase": phase,
+                    "contract": str(contract_name)[:120],
+                    "error_class": type(contract_error).__name__,
+                    "detail": str(contract_error)[:600],
+                }
+                _reset_turn_allocation_binding()
+                return True
+
+            def _make_turn_preparer(messages, uncapped, tools, *, provider_request,
+                                    request_host_text_preparer=None, route_options=None,
+                                    queued_native=False, use_live_inputs_once=False):
+                nonlocal _turn_prepare_tool_fallback, _request_tools, request_contract
+                live_messages, live_uncapped, live_tools = messages, uncapped, tools
+                same_messages = messages is uncapped
+                frozen_messages = copy.deepcopy(messages)
+                frozen_uncapped = (frozen_messages if same_messages
+                                   else copy.deepcopy(uncapped))
+                frozen_tools = copy.deepcopy(tools)
+                frozen_options = dict(route_options or {})
+                _turn_prepare_tool_fallback = copy.deepcopy(tools)
+                first_attempt = True
+
+                def prepare_fresh():
+                    nonlocal first_attempt
+                    use_live = use_live_inputs_once and first_attempt
+                    first_attempt = False
+                    current_messages = (live_messages if use_live
+                                        else copy.deepcopy(frozen_messages))
+                    current_uncapped = (
+                        live_uncapped if use_live else
+                        current_messages if same_messages else copy.deepcopy(frozen_uncapped)
                     )
-                _uncapped_messages = _host_uncapped
-            _leg_msgs, _leg_uncapped = (_preserved_request_inputs(measurement, msgs, _uncapped_messages)
-                                        if _provider_request else (msgs, _uncapped_messages))
-            _leg_suffix = _leg_msgs[len(msgs):]
-            _leg_msgs, _leg_uncapped = _repeat_request_views(
-                _leg_msgs, _leg_uncapped, capped_tags=_repeat_live_tags,
-                uncapped_tags=_repeat_uncapped_tags, active=_repeat_active,
-                rewrite_applied=_repeat_rewrite_applied, provider_request=_provider_request,
-                suffix_count=len(_leg_suffix), retained_wires=_repeat_retained_wires,
-            )
-            # Keep first-request guidance out of the transcript carried into later frames.
-            _initial_design_request = _provider_request and step == 0 and _design_cue is not None
-            if _initial_design_request:
-                _leg_msgs = [*_leg_msgs, {"role": "user", "content": _design_cue}]
-                _leg_uncapped = [*_leg_uncapped, {"role": "user", "content": _design_cue}]
-            if not _provider_request:
-                _prepared = measurement.prepare_queued_native_action(
-                    msgs, uncapped=_uncapped_messages, tools=_request_tools)
-            elif _request_host_text_preparer is not None:
-                _prepared = measurement.prepare(
-                    _leg_msgs, uncapped=_leg_uncapped,
-                    tools=_request_tools, provider_request=True,
-                    request_host_text_preparer=_request_host_text_preparer,
-                )
-            else:
-                _prepared = measurement.prepare(
-                    _leg_msgs, uncapped=_leg_uncapped,
-                    tools=_request_tools, provider_request=_provider_request,
-                )
-            if _provider_request and (_repeat_retained_wires or _repeat_repair_pending(
-                    _repeat_active, _repeat_rewrite_applied)):
-                _prepared = _reattach_repeat_prepared_replies(_prepared, _leg_msgs, _leg_uncapped)
-                _leg_msgs, _leg_uncapped = msgs, _uncapped_messages
-            # Validate the exact final contract that was prepared for this
-            # request.  Owner/menu projections may narrow a fresh list during
-            # prepare; reusing the pre-prepare list was the museum L71 bug,
-            # where offered edit calls were rejected as unavailable.
-            request_contract = getattr(measurement, "_completion_owner_request_contract", None)
-            if isinstance(request_contract, Mapping):
-                admitted_tools = request_contract.get("admitted_tool_schemas")
-                from kernel_stable_tool_head import enabled as _stable_tool_head_enabled
-                if isinstance(admitted_tools, list) and _stable_tool_head_enabled():
-                    # The provider lists the run's tools; only this turn's advertised actions may execute.
-                    from kernel_completion_owner import callable_tool_schemas
-                    _request_tools = callable_tool_schemas(request_contract)
-                elif isinstance(admitted_tools, list):
-                    _request_tools = [copy.deepcopy(dict(tool)) for tool in admitted_tools
-                                      if isinstance(tool, Mapping)]
+                    current_tools = live_tools if use_live else copy.deepcopy(frozen_tools)
+                    recovery_context = None
+                    if provider_request and _boundary_live_recovery_pending is not None:
+                        recovery_context = {
+                            "failed_request_id": _boundary_live_recovery_pending.get("request_id"),
+                            "reduced_prompt_limit": _boundary_live_recovery_pending.get(
+                                "reduced_prompt_limit"),
+                        }
+                    previous_recovery_context = getattr(
+                        measurement, "_boundary_live_recovery_frame_pending", None)
+                    if recovery_context is not None:
+                        measurement._boundary_live_recovery_frame_pending = recovery_context
+                    try:
+                        if queued_native:
+                            prepared = measurement.prepare_queued_native_action(
+                                current_messages, uncapped=current_uncapped, tools=current_tools)
+                        elif provider_request and request_host_text_preparer is not None:
+                            prepared = measurement.prepare(
+                                current_messages, uncapped=current_uncapped, tools=current_tools,
+                                provider_request=True,
+                                request_host_text_preparer=request_host_text_preparer,
+                                **frozen_options,
+                            )
+                        else:
+                            prepared = measurement.prepare(
+                                current_messages, uncapped=current_uncapped, tools=current_tools,
+                                provider_request=provider_request, **frozen_options,
+                            )
+                    finally:
+                        if recovery_context is not None:
+                            if previous_recovery_context is None:
+                                if hasattr(measurement, "_boundary_live_recovery_frame_pending"):
+                                    del measurement._boundary_live_recovery_frame_pending
+                            else:
+                                measurement._boundary_live_recovery_frame_pending = (
+                                    previous_recovery_context)
+                    if (provider_request and (_repeat_retained_wires or _repeat_repair_pending(
+                            _repeat_active, _repeat_rewrite_applied))):
+                        prepared = _reattach_repeat_prepared_replies(
+                            prepared, current_messages, current_uncapped,
+                        )
+                    if recovery_context is not None:
+                        recovery_context["attempt_id"] = prepared.capture.request_id
+                        prepared.capture._boundary_recovery_refit = copy.deepcopy(
+                            recovery_context)
+                    request_contract, _request_tools = _sync_turn_tool_contract(
+                        prepared, _turn_prepare_tool_fallback)
+                    return prepared
+
+                return prepare_fresh
+
+            def _prepare_turn_request(preparer, *, validate=None):
+                nonlocal _turn_prepare_callable, _turn_prepare_check
+                _turn_prepare_callable = preparer
+                _turn_prepare_check = validate
+
+                def prepare_and_validate():
+                    check_outputs = getattr(measurement, "_partial_done_check_outputs", None)
+                    check_generation = getattr(check_outputs, "generation", None)
+                    prepared = preparer()
+                    if (check_outputs is not None and check_outputs.generation != check_generation
+                            and measurement.prepared_binding != measurement.binding()):
+                        from kernel_request_reprepare import RequestPreparationContractError
+
+                        raise RequestPreparationContractError(
+                            "declared check changed the workspace during request preparation")
+                    if callable(validate):
+                        validate(prepared)
+                    return prepared
+
+                try:
+                    prepared = prepare_and_validate()
+                    _emit_turn_contract_rebuilt(prepared)
+                    return prepared
+                except Exception as error:  # noqa: BLE001
+                    if not _begin_turn_contract_rebuild(error, phase="prepare"):
+                        _emit_turn_contract_rebuilt()
+                        raise
+                    try:
+                        prepared = prepare_and_validate()
+                        _emit_turn_contract_rebuilt(prepared)
+                        return prepared
+                    except Exception as rebuilt_error:  # noqa: BLE001
+                        if _is_turn_contract_failure(rebuilt_error):
+                            _mark_turn_contract_terminal(rebuilt_error)
+                        _emit_turn_contract_rebuilt()
+                        raise
+
+            def _sync_turn_tool_contract(prepared, fallback_tools):
+                capture = getattr(prepared, "capture", None)
+                request_contract = getattr(capture, "request_action_contract", None)
+                if not isinstance(request_contract, Mapping):
+                    request_contract = getattr(
+                        measurement, "_completion_owner_request_contract", None)
+                if isinstance(request_contract, Mapping):
+                    admitted_tools = request_contract.get("admitted_tool_schemas")
+                    from kernel_stable_tool_head import enabled as _stable_tool_head_enabled
+                    if isinstance(admitted_tools, list) and _stable_tool_head_enabled():
+                        from kernel_completion_owner import callable_tool_schemas
+                        request_tools = callable_tool_schemas(request_contract)
+                    elif isinstance(admitted_tools, list):
+                        request_tools = [copy.deepcopy(dict(tool)) for tool in admitted_tools
+                                         if isinstance(tool, Mapping)]
+                    else:
+                        request_tools = _prepared_tool_contract(prepared, fallback_tools)
                 else:
-                    _request_tools = _prepared_tool_contract(_prepared, _request_tools)
-            else:
-                _request_tools = _prepared_tool_contract(_prepared, _request_tools)
-            _unit_module = sys.modules.get("kernel_unit_policy")
+                    request_tools = _prepared_tool_contract(prepared, fallback_tools)
+                return request_contract, request_tools
+
+            _primary_same_messages = msgs is _uncapped_messages
+            _primary_first_messages, _primary_first_uncapped = msgs, _uncapped_messages
+            _primary_first_repeat_tags = _repeat_live_tags
+            _primary_first_uncapped_tags = _repeat_uncapped_tags
+            _primary_base_messages = copy.deepcopy(msgs)
+            _primary_base_uncapped = (_primary_base_messages if _primary_same_messages
+                                      else copy.deepcopy(_uncapped_messages))
+            _primary_base_repeat_tags = copy.deepcopy(_repeat_live_tags)
+            _primary_base_uncapped_tags = copy.deepcopy(_repeat_uncapped_tags)
+            _primary_tools = _request_tools
+            _primary_prepare_attempts = 0
+
+            def _make_primary_turn_preparer():
+                nonlocal msgs, _uncapped_messages, _repeat_live_tags, _primary_prepare_attempts
+                nonlocal _repeat_uncapped_tags, _leg_msgs, _leg_uncapped, _leg_suffix
+
+                def prepare_primary():
+                    nonlocal msgs, _uncapped_messages, _repeat_live_tags
+                    nonlocal _repeat_uncapped_tags, _leg_msgs, _leg_uncapped, _leg_suffix
+                    nonlocal _primary_prepare_attempts
+                    live_first = _primary_prepare_attempts == 0
+                    _primary_prepare_attempts += 1
+                    current_messages = (_primary_first_messages if live_first
+                                        else copy.deepcopy(_primary_base_messages))
+                    current_uncapped = (
+                        _primary_first_uncapped if live_first else
+                        current_messages if _primary_same_messages else
+                        copy.deepcopy(_primary_base_uncapped)
+                    )
+                    current_repeat_tags = (_primary_first_repeat_tags if live_first
+                                           else copy.deepcopy(_primary_base_repeat_tags))
+                    current_uncapped_tags = (_primary_first_uncapped_tags if live_first
+                                             else copy.deepcopy(_primary_base_uncapped_tags))
+                    if _provider_request and callable(_prepare_host_inputs):
+                        host_messages = _prepare_host_inputs(current_messages)
+                        if host_messages is not current_messages:
+                            host_rows = _repeat_host_prepend(current_messages, host_messages)
+                            _rebase_repeat_pins(
+                                host_rows, current_repeat_tags, rewrite_applied=False)
+                            current_repeat_tags = _rebase_repeat_rows(
+                                current_repeat_tags, host_rows)
+                        current_messages = host_messages
+                        host_uncapped = _prepare_host_inputs(current_uncapped)
+                        if host_uncapped is not current_uncapped:
+                            current_uncapped_tags = _rebase_repeat_rows(
+                                current_uncapped_tags,
+                                _repeat_host_prepend(current_uncapped, host_uncapped),
+                            )
+                        current_uncapped = host_uncapped
+                    if _provider_request:
+                        leg_messages, leg_uncapped = _preserved_request_inputs(
+                            measurement, current_messages, current_uncapped)
+                    else:
+                        leg_messages, leg_uncapped = current_messages, current_uncapped
+                    leg_suffix = leg_messages[len(current_messages):]
+                    leg_messages, leg_uncapped = _repeat_request_views(
+                        leg_messages, leg_uncapped,
+                        capped_tags=current_repeat_tags,
+                        uncapped_tags=current_uncapped_tags, active=_repeat_active,
+                        rewrite_applied=_repeat_rewrite_applied,
+                        provider_request=_provider_request,
+                        suffix_count=len(leg_suffix), retained_wires=_repeat_retained_wires,
+                    )
+                    if (_provider_request and step == 0 and _design_cue is not None):
+                        leg_messages = [
+                            *leg_messages, {"role": "user", "content": _design_cue},
+                        ]
+                        leg_uncapped = [
+                            *leg_uncapped, {"role": "user", "content": _design_cue},
+                        ]
+                    leg_preparer = _make_turn_preparer(
+                        leg_messages, leg_uncapped, _primary_tools,
+                        provider_request=_provider_request,
+                        request_host_text_preparer=_request_host_text_preparer,
+                        queued_native=not _provider_request,
+                        use_live_inputs_once=live_first,
+                    )
+                    prepared = leg_preparer()
+                    msgs = current_messages
+                    _uncapped_messages = current_uncapped
+                    _repeat_live_tags = current_repeat_tags
+                    _repeat_uncapped_tags = current_uncapped_tags
+                    _leg_msgs, _leg_uncapped, _leg_suffix = (
+                        leg_messages, leg_uncapped, leg_suffix)
+                    if _provider_request and (_repeat_retained_wires or _repeat_repair_pending(
+                            _repeat_active, _repeat_rewrite_applied)):
+                        _leg_msgs, _leg_uncapped = msgs, _uncapped_messages
+                    return prepared
+
+                return prepare_primary
+
+            _unit_module = _loaded_unit_policy_module()
             _unit = _unit_module.active() if _unit_module is not None else None
             _unit_prechecked_capture = None
-            if _unit is not None and _provider_request and not getattr(
-                    measurement, "_unit_first_request_sent", False):
-                _audit_system_prompt(_prepared.messages)
-                try:
+
+            def _precheck_first_unit_request(prepared):
+                nonlocal _unit_prechecked_capture
+                if (_unit is not None and _provider_request and not getattr(
+                        measurement, "_unit_first_request_sent", False)):
+                    _audit_system_prompt(prepared.messages)
                     _enforce_unit_first_request(
-                        measurement, _prepared, _request_tools, _unit, root,
+                        measurement, prepared, _request_tools, _unit, root,
                         pathlib.Path(POC).parent)
-                except _UnitContextTooLarge:
-                    break
-                _unit_prechecked_capture = _prepared.capture
+                    _unit_prechecked_capture = prepared.capture
+
+            _turn_preparer = _make_primary_turn_preparer()
+            try:
+                _prepared = _prepare_turn_request(
+                    _turn_preparer, validate=_precheck_first_unit_request)
+            except _UnitContextTooLarge:
+                break
+            if (_watch_after_close
+                    and stop_unbounded_no_progress(measurement, _progress_watch, boundary=step)):
+                _record_prepared_provider_not_dispatched(
+                    measurement, _prepared, provider_request=_provider_request,
+                    reason_code="unbounded_no_progress")
+                break
             if (isinstance(request_contract, Mapping)
                     and request_contract.get("host_stop")):
                 measurement.journal.emit(
@@ -11834,10 +12456,17 @@ def work(d, *, resume=None):
                         measurement, _prepared, provider_request=_provider_request,
                         reason_code="completion_owner_boundary")
                     break
+            _turn_budget_before_charge = _scalar_state_snapshot(_budget)
+            _turn_owner_before_charge = copy.deepcopy(
+                getattr(measurement, "_completion_owner_state", None))
+            _turn_owner_state_snapshotted = True
             _response_charged = True if not _provider_request else (
                 owner_charge_response(measurement, _budget, step=step)
                 if _completion_owner_on else _budget.charge_response(step=step)
             )
+            _turn_budget_after_charge = _scalar_state_snapshot(_budget)
+            _turn_owner_after_charge = copy.deepcopy(
+                getattr(measurement, "_completion_owner_state", None))
             if _provider_request and not _response_charged:
                 _record_prepared_provider_not_dispatched(
                     measurement, _prepared, provider_request=_provider_request,
@@ -11865,6 +12494,22 @@ def work(d, *, resume=None):
 
             def _provider_request_once():
                 nonlocal _prepared, _capture_token, _request_tools, _action_known_refs
+                nonlocal request_contract, _unit_prechecked_capture, _boundary_live_recovery_pending
+                ask_for_tools, ask_for_text = ask_tools, ask
+                if _provider_request and getattr(measurement, "_partial_done_notice", None) is not None:
+                    from functools import partial
+                    from math import isfinite
+
+                    now = time.monotonic()
+                    seconds_left = _budget._sandbox_seconds_remaining(now=now)
+                    deadline = now + seconds_left if seconds_left is not None else float("inf")
+                    # A restored clock can run later than the engine wall if replay was slow.
+                    if _sandbox_deadline is not None:
+                        deadline = min(deadline, _sandbox_deadline)
+                    if isfinite(deadline):
+                        # Leave the host's finalize reserve for sealing.
+                        ask_for_tools = partial(ask_tools, deadline=deadline)
+                        ask_for_text = partial(ask, deadline=deadline)
                 rerouted = False
                 reroute_action = None
                 while True:
@@ -11922,22 +12567,88 @@ def work(d, *, resume=None):
                                 if _minimal_launch and step == 0:
                                     measurement._minimal_launch_request_id = _prepared.capture.request_id
                                 response = native_batch.next(
-                                    ask_tools, list(_prepared.messages), temp=run_temp,
+                                    ask_for_tools, list(_prepared.messages), temp=run_temp,
                                     tools=_request_tools, known_refs=_action_known_refs,
                                     **({"before_commit": before_commit} if before_commit is not None else {}))
                             else:
-                                response = ask_tools(
+                                response = ask_for_tools(
                                     list(_prepared.messages), temp=run_temp,
                                     tools=_request_tools, known_refs=_action_known_refs)
                         else:
-                            response = ask(list(_prepared.messages), temp=run_temp)
+                            response = ask_for_text(list(_prepared.messages), temp=run_temp)
                         if _migration_site_partition and _provider_request:
                             from kernel_stateframe_framefit5 import record_migration_delivery
                             record_migration_delivery(_prepared.capture, measurement)
                         if _unit is not None and _provider_request:
                             measurement._unit_first_request_sent = True
+                        if _boundary_live_recovery_pending is not None:
+                            from kernel_boundary_recovery import journal_boundary_recovery_refit
+
+                            journal_boundary_recovery_refit(
+                                measurement.journal, _prepared.capture,
+                                _boundary_live_recovery_pending,
+                            )
+                            measurement.journal.emit(
+                                "boundary_live_recovery", producer="kernel_boundary_recovery",
+                                outcome="continued",
+                                failed_request_id=_boundary_live_recovery_pending["request_id"],
+                                resumed_request_id=_prepared.capture.request_id,
+                                step=step,
+                                failure=_boundary_live_recovery_pending["failure"],
+                                dispatch=False,
+                            )
+                            _boundary_live_recovery_pending = None
                         return response
                     except Exception as error:                       # noqa: BLE001
+                        if (_provider_request
+                                and (getattr(error, "boundary_failure_journaled", False)
+                                     or getattr(error, "boundary_recovery_stop", False))
+                                and getattr(error, "failure_origin", None) != "provider"):
+                            # A boundary failure has its own bounded fresh-frame
+                            # recovery below. Do not consume it in the generic
+                            # same-step turn-contract rebuild.
+                            raise
+                        if _provider_request and _is_turn_contract_failure(error):
+                            if not _begin_turn_contract_rebuild(error, phase="dispatch"):
+                                raise
+                            if _capture_token is not None:
+                                ACTIVE_REQUEST.reset(_capture_token)
+                                _capture_token = None
+                            try:
+                                if not callable(_turn_prepare_callable):
+                                    raise RuntimeError(
+                                        "turn contract rebuild has no fresh prepare operation")
+                                _restore_scalar_state(_budget, _turn_budget_before_charge)
+                                if _turn_owner_state_snapshotted:
+                                    measurement._completion_owner_state = copy.deepcopy(
+                                        _turn_owner_before_charge)
+                                _unit_prechecked_capture = None
+                                try:
+                                    _prepared = _prepare_turn_request(
+                                        _turn_prepare_callable, validate=_turn_prepare_check)
+                                finally:
+                                    _restore_scalar_state(_budget, _turn_budget_after_charge)
+                                    if _turn_owner_state_snapshotted:
+                                        measurement._completion_owner_state = copy.deepcopy(
+                                            _turn_owner_after_charge)
+                            except Exception as rebuilt_error:  # noqa: BLE001
+                                if _is_turn_contract_failure(rebuilt_error):
+                                    _mark_turn_contract_terminal(rebuilt_error)
+                                raise
+                            _unit_prechecked_capture = None
+                            _audit_system_prompt(_prepared.messages)
+                            if not provider_dispatch_allowed(_prepared):
+                                _mark_turn_contract_terminal(error)
+                                raise error
+                            if (_completion_owner_on
+                                    and not owner_boundary(measurement, provider_request=True)):
+                                _mark_turn_contract_terminal(error)
+                                raise error
+                            if action_schema_mode:
+                                _action_known_refs = _live_action_references(
+                                    measurement, bolt, fileset, target)
+                            _capture_token = measurement.activate(_prepared)
+                            continue
                         from capability_capacity_preflight import CapacityRefusal
                         if (not isinstance(error, CapacityRefusal)
                                 or not getattr(error, "long_horizon_reroutable", False)):
@@ -11992,27 +12703,17 @@ def work(d, *, resume=None):
                                 prepare_host_inputs=_prepare_host_inputs, suffix=_leg_suffix,
                                 retained_wires=_repeat_retained_wires,
                             )
-                        if _initial_design_request:
+                        if (_provider_request and step == 0 and _design_cue is not None):
                             _retry_msgs = [*_retry_msgs, {"role": "user", "content": _design_cue}]
                             _retry_uncapped = [*_retry_uncapped, {"role": "user", "content": _design_cue}]
-                        if _provider_request and _request_host_text_preparer is not None:
-                            _prepared = measurement.prepare(
-                                _retry_msgs, uncapped=_retry_uncapped,
-                                tools=_request_tools, provider_request=True,
-                                request_host_text_preparer=_request_host_text_preparer,
-                                **_reroute_options,
-                            )
-                        else:
-                            _prepared = measurement.prepare(
-                                _retry_msgs, uncapped=_retry_uncapped,
-                                tools=_request_tools, provider_request=_provider_request,
-                                **_reroute_options,
-                            )
-                        if _provider_request and (_repeat_retained_wires or _repeat_repair_pending(
-                                _repeat_active, _repeat_rewrite_applied)):
-                            _prepared = _reattach_repeat_prepared_replies(
-                                _prepared, _retry_msgs, _retry_uncapped,
-                            )
+                        _reroute_preparer = _make_turn_preparer(
+                            _retry_msgs, _retry_uncapped, _request_tools,
+                            provider_request=_provider_request,
+                            request_host_text_preparer=_request_host_text_preparer,
+                            route_options=_reroute_options,
+                            use_live_inputs_once=True,
+                        )
+                        _prepared = _prepare_turn_request(_reroute_preparer)
                         _audit_system_prompt(_prepared.messages)
                         if not provider_dispatch_allowed(_prepared):
                             measurement.journal.emit(
@@ -12059,6 +12760,7 @@ def work(d, *, resume=None):
                                 calls = decision.calls
                                 content = ""
                             else:
+                                first_capture = _prepared.capture
                                 from kernel_frame_routes import workspace_write_tools
                                 custom_writes = (workspace_write_tools(_agent_tools)
                                                  if getattr(first_capture, "frame_route", None) is not None
@@ -12100,13 +12802,13 @@ def work(d, *, resume=None):
                             _regen_msgs, _regen_uncapped = (
                                 _preserved_request_inputs(measurement, msgs, _uncapped_messages)
                                 if _provider_request else (msgs, _uncapped_messages))
-                            _route_leg_suffix = _regen_msgs[len(msgs):]
+                            _leg_suffix = _regen_msgs[len(msgs):]
                             if _provider_request and _repeat_repair_pending(
                                     _repeat_active, _repeat_rewrite_applied):
                                 _regen_msgs, _regen_uncapped = _rerender_repeat_views(
                                     msgs, _uncapped_messages, capped_tags=_repeat_live_tags,
                                     uncapped_tags=_repeat_uncapped_tags, active=_repeat_active,
-                                    prepare_host_inputs=_prepare_host_inputs, suffix=_route_leg_suffix,
+                                    prepare_host_inputs=_prepare_host_inputs, suffix=_leg_suffix,
                                     retained_wires=_repeat_retained_wires,
                                 )
                             elif _provider_request and _repeat_retained_wires:
@@ -12115,22 +12817,22 @@ def work(d, *, resume=None):
                                     (_repeat_live_tags, _repeat_uncapped_tags),
                                     retained=_repeat_retained_wires, removed_occurrence=None,
                                 )
-                            if _provider_request and _request_host_text_preparer is not None:
-                                _prepared = measurement.prepare(
-                                    _regen_msgs, uncapped=_regen_uncapped, tools=_request_tools,
-                                    provider_request=True,
-                                    request_host_text_preparer=_request_host_text_preparer,
-                                    forced_route=_route_target, frozen_route_capture=first_capture)
-                            else:
-                                _prepared = measurement.prepare(
-                                    _regen_msgs, uncapped=_regen_uncapped, tools=_request_tools,
-                                    provider_request=_provider_request,
-                                    forced_route=_route_target, frozen_route_capture=first_capture)
+                            # Start from the provider's prepared catalog. The previous
+                            # role's dispatch permissions only govern its own call.
+                            _route_tools = _prepared_tool_contract(_prepared, _turn_prepare_tool_fallback)
+                            _route_preparer = _make_turn_preparer(
+                                _regen_msgs, _regen_uncapped, _route_tools,
+                                provider_request=_provider_request,
+                                request_host_text_preparer=_request_host_text_preparer,
+                                route_options={
+                                    "forced_route": _route_target,
+                                    "frozen_route_capture": first_capture,
+                                },
+                                use_live_inputs_once=True,
+                            )
+                            _prepared = _prepare_turn_request(_route_preparer)
                             if _provider_request and (_repeat_retained_wires or _repeat_repair_pending(
                                     _repeat_active, _repeat_rewrite_applied)):
-                                _prepared = _reattach_repeat_prepared_replies(
-                                    _prepared, _regen_msgs, _regen_uncapped,
-                                )
                                 _regen_msgs, _regen_uncapped = msgs, _uncapped_messages
                             if not provider_dispatch_allowed(_prepared):
                                 _route_stopped = True
@@ -12210,13 +12912,12 @@ def work(d, *, resume=None):
                         )
                         if decision_cache_enabled():
                             _raw_args = _args
-                            _args, _args_memory = split_action_arguments(_args, call=c0)
+                            _args, _memory_sidecar = split_action_arguments(
+                                _args, call=c0 if action_schema_mode else None)
                             _has_memory_sidecar = (
-                                (isinstance(c0, Mapping) and "memory" in c0)
+                                (action_schema_mode and isinstance(c0, Mapping) and "memory" in c0)
                                 or (isinstance(_raw_args, Mapping) and "memory" in _raw_args)
                             )
-                            _memory_sidecar = (c0.get("memory") if isinstance(c0, Mapping)
-                                               and "memory" in c0 else _args_memory)
                         _continuity_delta = None
                         from kernel_decision_continuity import (
                             enabled as decision_continuity_enabled,
@@ -12224,7 +12925,7 @@ def work(d, *, resume=None):
                         )
                         if decision_continuity_enabled():
                             _args, _continuity_delta = split_continuity_arguments(
-                                _args, call=c0)
+                                _args, call=c0 if action_schema_mode else None)
                         _working_note = None
                         from kernel_working_notebook import (
                             enabled as working_notes_enabled,
@@ -12305,7 +13006,10 @@ def work(d, *, resume=None):
                         # its bounded model patch independent from dispatch so
                         # the next turn can explain why the attempted action was
                         # rejected rather than losing the model's hypothesis.
-                        if _continuity_delta is not None:
+                        _sent_tools = _prepared_tool_contract(_prepared, _request_tools)
+                        if _continuity_delta is not None and (
+                                action_schema_mode or _admit_native_sidecar(
+                                    _prepared.capture, _sent_tools, _name, "decision_delta", _continuity_delta)):
                             measurement.ingest_decision_continuity_delta(
                                 _continuity_delta, action=_name,
                             )
@@ -12316,7 +13020,7 @@ def work(d, *, resume=None):
                             from kernel_parallel import normalize_goal_aliases
                             _validated_args, _input_expansions = normalize_goal_aliases(_args)
                         _schema_errors = _contract_errors(
-                            _request_tools, _name, _validated_args,
+                            _sent_tools, _name, _validated_args,
                             arguments_parse_error=_args_parse_error)
                         _dispatch_variant = None
                         if not _args_parse_error:
@@ -12326,7 +13030,7 @@ def work(d, *, resume=None):
                             )
                             try:
                                 _validated_dispatch = dispatch_tool_call(
-                                    _request_tools, _name, _validated_args)
+                                    _sent_tools, _name, _validated_args)
                             except RequestActionContractError as _dispatch_error:
                                 if not _schema_errors:
                                     _schema_errors = (str(_dispatch_error),)
@@ -12359,13 +13063,20 @@ def work(d, *, resume=None):
                                     msgs.append(_tool_reply_for_call(msgs, tool_call_id, _obs))
                                     measurement.observe(_name, _obs)
                                     continue
-                        _unit_module = sys.modules.get("kernel_unit_policy")
+                        _unit_module = _loaded_unit_policy_module()
                         _unit = _unit_module.active() if _unit_module is not None else None
                         if _unit is not None:
                             _unit_refusal = _unit.authorize_tool(_name)
                             if _unit_refusal is None and _name in {"read", "grep"}:
                                 _requested_path = str(_args.get("path") or "")
-                                if (_requested_path and not
+                                _unit_task_page = False
+                                if _name == "read" and _requested_path.startswith("@stateframe-task-"):
+                                    from kernel_working_set_paging import (
+                                        has_certified_task_page,
+                                    )
+
+                                    _unit_task_page = has_certified_task_page(measurement, _requested_path)
+                                if (_requested_path and not _unit_task_page and not
                                         (_unit.visible_scope(_requested_path) if
                                          (root / _requested_path).is_dir() else
                                          _unit.visible(_requested_path))):
@@ -12489,6 +13200,7 @@ def work(d, *, resume=None):
                             continue
                         if (_name == "mutate"
                                 and os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}):
+                            _mutations = None
                             if _schema_errors or _args_parse_error:
                                 _obs = _render_contract_rejection(
                                     _name, _schema_errors, binding_current=True)
@@ -12496,7 +13208,7 @@ def work(d, *, resume=None):
                                 from kernel_mutate_runtime import service as mutation_service
                                 _mutations = mutation_service()
                                 _obs = (_mutations.dispatch(_args, tool_call_id,
-                                        remaining_turns=_mutation_turns_left(step))
+                                        remaining_turns=_mutation_turns_left(step), execution_workspace=root)
                                         if _mutations is not None else
                                         "REFUSED MUTATION_UNAVAILABLE mutation runtime is not installed")
                             if _mutations is not None and _mutations.edit_state(tool_call_id) == "COMMITTED":
@@ -12809,7 +13521,9 @@ def work(d, *, resume=None):
                             continue
                         if action_schema_mode or contract_enabled():
                             measurement.accept_action()
-                        if _has_memory_sidecar:
+                        if _has_memory_sidecar and (
+                                action_schema_mode or _admit_native_sidecar(
+                                    _prepared.capture, _sent_tools, _name, "memory", _memory_sidecar)):
                             measurement.ingest_decision_sidecar(_memory_sidecar)
                         _retained_route = (
                             (getattr(measurement, "project_registries", None) is not None
@@ -12960,6 +13674,23 @@ def work(d, *, resume=None):
                             if _args.get("limit"):
                                 line += " " + str(_args["limit"])
                         elif _name == "read":
+                            from kernel_guaranteed_floor import read_task_page
+
+                            _task_capture = getattr(measurement, "_active_capture", None)
+                            _task_page = read_task_page(_task_capture, _args)
+                            if _task_page is not None:
+                                from kernel_guaranteed_floor import original_task_text
+                                from kernel_read_exec import dispatch_task_page_read
+
+                                _task_text = original_task_text(_task_capture)
+                                _read_result, _task_page, _ = dispatch_task_page_read(
+                                    root, _task_text, str(_args.get("path") or ""), _args,
+                                    measurement=measurement, bolt=bolt,
+                                )
+                                _finish_read_attempt(measurement, status=_read_result)
+                                measurement.observe(_name, _task_page)
+                                msgs.append(_tool_reply_for_call(msgs, tool_call_id, _task_page))
+                                continue
                             _read_forwarded = True
                             line = ("read " + str(_args.get("path") or "") +
                                     ((" " + str(_args["line"])) if _args.get("line")
@@ -13456,19 +14187,30 @@ def work(d, *, resume=None):
                             if _edit_nturn_request_active:
                                 _finish_edit_nturn()
                             # earlier run rule 11d: typed truncation -- no proposal, no invalid edit; the model gets the note.
+                            msgs.append({"role": "user", "content": reply})
+                            _carry_length_cutoff_recovery(
+                                msgs, getattr(_prepared, "capture", None), (),
+                                defer_journal=(getattr(
+                                    measurement, "stateframe_framefit_mode", "off") == "on"))
                             measurement.start_action(TRUNCATED_ACTION, {}, charge_dispatch=False)
                             measurement.observe(TRUNCATED_ACTION, reply)
-                            msgs.append({"role": "user", "content": reply})
                             continue
                         if (_edit_nturn_request_active
                                 and is_edit_nturn_no_change_reply(reply)):
                             msgs.append({"role": "assistant", "content": reply})
+                            _carry_length_cutoff_recovery(
+                                msgs, getattr(_prepared, "capture", None), (),
+                                defer_journal=(getattr(
+                                    measurement, "stateframe_framefit_mode", "off") == "on"))
                             _edit_nturn_after_action(None, reply, step)
                             continue
-                        if action_schema_mode or contract_enabled() or native_tool_batches:
-                            measurement.start_action('invalid_proposal', {}, charge_dispatch=False)
                         msgs.append({"role": "assistant", "content": reply})
                         if action_schema_mode or contract_enabled() or native_tool_batches:
+                            _carry_length_cutoff_recovery(
+                                msgs, getattr(_prepared, "capture", None), (),
+                                defer_journal=(getattr(
+                                    measurement, "stateframe_framefit_mode", "off") == "on"))
+                            measurement.start_action('invalid_proposal', {}, charge_dispatch=False)
                             if native_tool_batches:
                                 measurement.journal.emit('native_response_rejected',
                                     reason='no valid native tool-call batch', dispatch=False)
@@ -13487,6 +14229,10 @@ def work(d, *, resume=None):
                             ordinal=0, text=reply, calls=(),
                         )
                         _repeat_live_tags[len(msgs) - 1] = ((_repeat_response_serial, 0, "text"),)
+                        _carry_length_cutoff_recovery(
+                            msgs, getattr(_prepared, "capture", None), (),
+                            defer_journal=(getattr(
+                                measurement, "stateframe_framefit_mode", "off") == "on"))
                 else:
                     reply = _provider_request_once()
                     _repeat_response_serial += 1
@@ -13504,14 +14250,23 @@ def work(d, *, resume=None):
                             and is_edit_nturn_no_change_reply(reply)):
                         msgs.append({"role": "assistant", "content": reply})
                         _repeat_live_tags[len(msgs) - 1] = ((_repeat_response_serial, 0, "text"),)
+                        _carry_length_cutoff_recovery(
+                            msgs, getattr(_prepared, "capture", None), (),
+                            defer_journal=(getattr(
+                                measurement, "stateframe_framefit_mode", "off") == "on"))
                         _edit_nturn_after_action(None, reply, step)
                         continue
-                    if getattr(measurement, "stateframe_completion_owner_mode", "off") == "on":
-                        from kernel_completion_owner import note_model_action
-                        note_model_action(measurement, "")
-                    measurement.start_action("text", {})
                     msgs.append({"role": "assistant", "content": reply})
                     _repeat_live_tags[len(msgs) - 1] = ((_repeat_response_serial, 0, "text"),)
+                    _cutoff_recovered = _carry_length_cutoff_recovery(
+                        msgs, getattr(_prepared, "capture", None), (),
+                        defer_journal=(getattr(
+                            measurement, "stateframe_framefit_mode", "off") == "on"))
+                    # A large reasoning-only/length-capped turn already receives
+                    # its recovery fact. Do not also book it as an empty no-progress
+                    # model action; the fact changes the next request frame.
+                    _record_no_tool_text_action(
+                        measurement, reply, cutoff_recovered=_cutoff_recovered)
             except WorkingSetSuspended:
                 # Orderly typed stop: durable working_set_blocked already journaled.
                 # The outer worker handler finishes it as BLOCKED, never ERR:<type>.
@@ -13528,21 +14283,149 @@ def work(d, *, resume=None):
                     from kernel_hook_exec import HookContainmentError
                     if isinstance(e, HookContainmentError):
                         raise
+                if getattr(e, "tool_call_truncated_by_limit", False):
+                    _finish_edit_nturn()
+                    from kernel_length_cutoff import append_length_cutoff_recovery
+
+                    recovered = append_length_cutoff_recovery(
+                        msgs,
+                        finish_reason="length",
+                        tool_calls=(),
+                        reasoning_content="",
+                        turn=step,
+                        journal=measurement.journal,
+                        request_id=getattr(e, "request_id", None)
+                        or getattr(getattr(_prepared, "capture", None), "request_id", None),
+                        tool_call_truncated_by_limit=True,
+                        defer_journal=(getattr(
+                            measurement, "stateframe_framefit_mode", "off") == "on"),
+                    )
+                    if recovered:
+                        if _uncapped_messages is not msgs:
+                            _uncapped_messages.append(copy.deepcopy(msgs[-1]))
+                        # The failed send is settled. The next loop iteration prepares a
+                        # fresh request from the new fact instead of resending its bytes.
+                        continue
                 _finish_edit_nturn()
-                if getattr(e, "boundary_recovery_stop", False):
+                _failed_capture = getattr(_prepared, "capture", None)
+                if (_boundary_live_recovery_pending is not None
+                        and not _boundary_live_recovery_pending.get("refit_journaled")):
+                    from kernel_boundary_recovery import journal_boundary_recovery_refit
+
+                    journal_boundary_recovery_refit(
+                        measurement.journal, _failed_capture,
+                        _boundary_live_recovery_pending,
+                    )
+                _is_boundary_failure = bool(
+                    getattr(e, "boundary_failure_journaled", False)
+                    or getattr(e, "boundary_recovery_stop", False)
+                ) and getattr(e, "failure_origin", None) != "provider"
+                _is_live_hero = bool(
+                    getattr(measurement, "stateframe_framefit_mode", "off") == "on"
+                    and getattr(_failed_capture, "qualified_request", None) is not None
+                )
+                if _is_boundary_failure and _is_live_hero:
+                    from kernel_boundary_recovery import (
+                        BoundaryRecoveryAttemptFailed, boundary_error_fields, reserve,
+                    )
+                    _failure = boundary_error_fields(e)
+                    _failed_request_id = getattr(_failed_capture, "request_id", None)
+                    if _boundary_live_recovery_pending is None:
+                        _reserved, _reserve_reason = reserve(
+                            measurement.journal, str(_failed_request_id or "unknown"),
+                        )
+                    else:
+                        _reserved, _reserve_reason = False, "recovery_attempt_already_used"
+                    if _reserved:
+                        if _capture_token is not None:
+                            ACTIVE_REQUEST.reset(_capture_token)
+                            _capture_token = None
+                        _reserve_marker = getattr(
+                            _failed_capture, "_hero_output_reserve_reduced", None)
+                        _boundary_live_recovery_pending = {
+                            "request_id": _failed_request_id,
+                            "failure": _failure,
+                            "reduced_prompt_limit": (
+                                _reserve_marker.get("reduced_prompt_limit")
+                                if isinstance(_reserve_marker, Mapping) else None),
+                        }
+                        measurement.journal.emit(
+                            "boundary_live_recovery", producer="kernel_boundary_recovery",
+                            outcome="retry_scheduled", failed_request_id=_failed_request_id,
+                            step=step, recovery_limit_reason=None,
+                            failure=_failure, recovery_strategy="fresh_frame", dispatch=False,
+                        )
+                        continue
+                    measurement.journal.emit(
+                        "boundary_live_recovery", producer="kernel_boundary_recovery",
+                        outcome="failed", failed_request_id=_failed_request_id,
+                        step=step, recovery_limit_reason=_reserve_reason,
+                        failure=_failure, dispatch=False,
+                    )
+                    if (getattr(e, "boundary_configuration_error", False)
+                            and _boundary_live_recovery_pending is not None):
+                        try:
+                            e.boundary_recovery_attempted = True
+                            e.stop_code = "boundary_unrecoverable"
+                        except (AttributeError, TypeError):
+                            from kernel_boundary_recovery import BoundaryRecoveryStop
+                            raise BoundaryRecoveryStop(
+                                configuration_error=True, recovery_attempted=True) from e
+                        raise
+                    _exhausted = BoundaryRecoveryAttemptFailed(
+                        "live request boundary recovery failed after one fresh-frame attempt")
+                    _exhausted.__cause__ = e
+                    e = _exhausted
+                elif _boundary_live_recovery_pending is not None:
+                    from kernel_boundary_recovery import (
+                        BoundaryRecoveryAttemptFailed, boundary_error_fields,
+                    )
+                    _failure = boundary_error_fields(e)
+                    measurement.journal.emit(
+                        "boundary_live_recovery", producer="kernel_boundary_recovery",
+                        outcome="failed", failed_request_id=(
+                            _boundary_live_recovery_pending.get("request_id")),
+                        step=step, recovery_limit_reason="fresh_frame_prepare_failed",
+                        failure=_failure, dispatch=False,
+                    )
+                    _exhausted = BoundaryRecoveryAttemptFailed(
+                        "live request boundary recovery failed after one fresh-frame attempt")
+                    _exhausted.__cause__ = e
+                    e = _exhausted
+                elif getattr(e, "boundary_recovery_stop", False):
                     raise
+                from kernel_pilot import ParentBudgetExhausted
+
+                if (getattr(measurement, "_partial_done_notice", None) is not None
+                        and (_budget._sandbox_seconds_remaining() == 0
+                             or (_sandbox_deadline is not None and time.monotonic() >= _sandbox_deadline))):
+                    from kernel_done_is_submit_authority import submit_partial_at_limit
+                    from kernel_measurement import is_provider_request_timeout_error
+
+                    deadline_admission_failure = (
+                        isinstance(e, ParentBudgetExhausted)
+                        and e.reason == "deadline_expired"
+                    )
+                    if is_provider_request_timeout_error(e) or deadline_admission_failure:
+                        _limit_partial_submission = submit_partial_at_limit(measurement, reason="sandbox_deadline")
+                        if _limit_partial_submission:
+                            break
                 provider_failure = getattr(e, "failure_origin", None) == "provider"
-                if _prepared.capture.transport_errors and not provider_failure:
-                    measurement.harness_fault("transport_exception", _prepared.capture.request_id)
+                _failed_prepared = locals().get("_prepared")
+                _failed_capture = getattr(_failed_prepared, "capture", None)
+                if (getattr(_failed_capture, "transport_errors", None)
+                        and not provider_failure):
+                    measurement.harness_fault(
+                        "transport_exception", _failed_capture.request_id)
                 # HARNESS_TRANSPORT or HARNESS_CONTRACT (audit 2026-10-05 #1): the run
                 # ends typed ONCE; no native_response_rejected / invalid_proposal.
                 _harness_outcome = getattr(e, "outcome", None)
-                if getattr(e, "harness_contract", False):
+                if (getattr(e, "harness_contract", False)
+                        or e is _turn_contract_terminal_error):
                     _harness_outcome = "HARNESS_CONTRACT"
                 transport_terminal = _harness_outcome in _HARNESS_TERMINAL_OUTCOMES
                 if transport_terminal:
                     measurement.system_outcome = _harness_outcome
-                from kernel_pilot import ParentBudgetExhausted
                 if isinstance(e, ParentBudgetExhausted):
                     measurement.system_outcome = "attempt_budget_exhausted"
                     if action_schema_mode or contract_enabled():
@@ -13551,6 +14434,14 @@ def work(d, *, resume=None):
                     raise
                 if transport_terminal:
                     _location = _exception_location(e)
+                    _terminal_contract_reason = (
+                        _turn_contract_terminal_reason
+                        if e is _turn_contract_terminal_error else None
+                    )
+                    _terminal_error_type = type(
+                        _terminal_contract_reason or e).__name__
+                    if _terminal_contract_reason is not None:
+                        _location["error_message"] = str(_terminal_contract_reason)[:500]
                     print(_location["traceback_tail"], file=sys.stderr, flush=True)
                     _reported_edits, _reported_checks = _reported_progress_counts(locals())
                     failure_origin = getattr(e, "failure_origin", "harness")
@@ -13560,12 +14451,13 @@ def work(d, *, resume=None):
                         "result": _harness_outcome, "steps": _reported_steps(),
                         "edits": _reported_edits, "tests": _reported_checks,
                         "behaviour": "unverified",
-                        "error_type": type(e).__name__, "failure_origin": failure_origin,
-                        "request_id": _prepared.capture.request_id,
+                        "error_type": _terminal_error_type, "failure_origin": failure_origin,
+                        "request_id": (getattr(_failed_capture, "request_id", None)
+                                       or getattr(measurement, "current_request_id", None)),
                         **_location,
                     }
                     measurement.journal.emit(
-                        "worker_exception", error_type=type(e).__name__,
+                        "worker_exception", error_type=_terminal_error_type,
                         outcome=_harness_outcome, failure_origin=failure_origin,
                         step=step, **_location)
                     finish_native_batch_transcript(msgs)
@@ -14705,15 +15597,26 @@ def work(d, *, resume=None):
                     enabled as done_submit_enabled,
                     ownerless_early_done_refusal,
                     request_submission,
+                    settle_pending_mutations,
                     wait_for_pending_mutations,
                 )
                 if done_submit_enabled(measurement):
+                    _coverage_context = getattr(measurement, "_partial_done_coverage", None)
+                    # The stop hook and coverage intent must see the settled candidate.
+                    settled_mutations = (settle_pending_mutations(measurement)
+                                         if _coverage_context is not None else None)
                     if (d.get("scope_source") == "discovery" and not d.get("files")
                             and not d.get(EDIT_SCOPE_WIDENED_KEY)):
                         from kernel_done_is_submit_authority import (
                             candidate_changed, discovery_no_change_paths,
                         )
-                        if not candidate_changed(measurement):
+                        if _coverage_context is None:
+                            _discovery_unchanged = not candidate_changed(measurement)
+                        else:
+                            _discovery_unchanged = False
+                            with suppress(OSError, RuntimeError, ValueError):
+                                _discovery_unchanged = not _coverage_context.assess().files_changed
+                        if _discovery_unchanged:
                             _discovery_paths = discovery_no_change_paths(
                                 root, getattr(bolt, "_receipts", ()), _done_summary)
                             _discovery_message = ("No files changed. Candidate paths read: "
@@ -14727,11 +15630,12 @@ def work(d, *, resume=None):
                                     available_tools=getattr(
                                         measurement, "_stateframe_current_request_tool_names", ()),
                                 )
-                                _discovery_reply = (
-                                    str(_empty_refusal["detail"]) if _empty_refusal else
-                                    "[host] done refused: no product file has been changed yet; "
-                                    "the discovery scope is empty."
-                                ) + "\n" + _discovery_message
+                                if _empty_refusal:
+                                    _discovery_reply = str(_empty_refusal["detail"])
+                                else:
+                                    _discovery_reply = ("[host] done refused: no product file has been changed yet; "
+                                                        "the discovery scope is empty.")
+                                _discovery_reply += "\n" + _discovery_message
                             _discovery_terminal_fields = {
                                 "reason_code": "DISCOVERY_SCOPE_NEEDS_TARGET",
                                 "message": _discovery_reply,
@@ -14773,12 +15677,18 @@ def work(d, *, resume=None):
                         from kernel_done_is_submit_authority import (
                             _ownerless_progress_tool_names, artifact_digest,
                         )
-                        _hook_sources = _seal_sources_preserving_binary(root, _source_snapshot(
-                            root, _product_source_paths(root, fileset, d) if multifile
-                            else (target.relative_to(root).as_posix(),)))
+                        if _coverage_context is not None:
+                            from kernel_green_partial_done import normalized_sources
+
+                            _hook_sources = normalized_sources(_coverage_context.snapshot())
+                            _hook_parent_sources = normalized_sources(_coverage_context.parent(_hook_sources))
+                        else:
+                            _hook_sources = _seal_sources_preserving_binary(root, _source_snapshot(
+                                root, _product_source_paths(root, fileset, d) if multifile
+                                else (target.relative_to(root).as_posix(),)))
+                            _hook_parent_sources = (fileset.parent if multifile else {
+                                target.relative_to(root).as_posix(): str(d.get("parent_src") or "")})
                         _hook_candidate_digest = artifact_digest(_hook_sources)
-                        _hook_parent_sources = (fileset.parent if multifile else {
-                            target.relative_to(root).as_posix(): str(d.get("parent_src") or "")})
                         _hook_stop, _hook_limit = _hook_wiring_for_run.stop(
                             measurement, source="model", call_id=tool_call_id,
                             candidate_digest=_hook_candidate_digest,
@@ -14810,7 +15720,13 @@ def work(d, *, resume=None):
                             msgs.append(_tool_reply_for_call(
                                 msgs, tool_call_id, observation, no_id_role="user"))
                             continue
-                    request_submission(measurement, source="model")
+                    intent = request_submission(measurement, source="model", settled_mutations=settled_mutations)
+                    if not intent.accepted:
+                        observation = intent.refusal_detail + ("\n" + _jobs_stopped if _jobs_stopped else "")
+                        bolt.receipt("done", line, "current candidate", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
+                        continue
                     pending_mutations = wait_for_pending_mutations(measurement)
                     measurement._done_submit_pending_mutation_count = len(pending_mutations)
                     bolt.receipt(
@@ -14821,6 +15737,14 @@ def work(d, *, resume=None):
                     measurement.observe(line, observation)
                     msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
                     break
+                if getattr(measurement, "_visible_cases", None) is not None:
+                    from kernel_done_acceptance import visible_refusal
+                    observation = visible_refusal(measurement)
+                    if observation:
+                        bolt.receipt("done", line, "current candidate", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
+                        continue
                 _decisive_factor_advisory = measurement.decisive_factor_done_check()
                 if not _done_summary:
                     _done_summary = line[4:].strip()
@@ -15812,148 +16736,171 @@ def work(d, *, resume=None):
                         parts = line[5:].split()
                         raw = parts[0].strip("`'\"")  # markdown backticks / quotes
                         start = max(0, int(parts[1]) - 1) if len(parts) > 1 and parts[1].isdigit() else 0
-                    # ACCEPT `path:line`, WHICH IS THE FORMAT OUR OWN GREP EMITS.
-                    # grep returns "app/foo.py:81: <code>", so an agent naturally copies
-                    # "app/foo.py:81" straight into read. Refusing the shape we just handed it is
-                    # a self-inflicted trap — measured in the tool audit as one of two remaining
-                    # read failures. Use the line number as the start position, which is what the
-                    # agent meant.
-                    if ":" in raw and (multifile or not pathlib.Path(raw).exists()):
-                        head, _, tail = raw.rpartition(":")
-                        if tail.isdigit() and head:
-                            raw, start = head, max(0, int(tail) - 1)
-                    parts = [raw] + parts[1:]
-                    if multifile:
-                        try:
-                            p, resolved_path = _multi_path(root, raw)
-                        except ValueError:
-                            p, resolved_path = root / "__invalid_path__", raw
-                    else:
-                        resolved_path = raw
-                        try:
-                            p = resolve_tool_path(root, raw)
-                        except AmbiguousToolPath as error:
-                            obs = str(error)
-                            bolt.receipt("read", line, line, "REJECTED", detail=obs)
-                            measurement.observe(line, obs)
-                            msgs.append(_tool_reply_for_call(msgs, tool_call_id, obs)
-                                        if tool_call_id else {"role": "user", "content": obs})
-                            continue
-                    if not information.check_path(root, str(p)):
-                        _finish_read_attempt(measurement, status="DENIED")
-                        _denied = "[information-policy] Path outside workspace denied."
-                        bolt.receipt("read", f"{raw}@{start + 1}", f"{raw}|{start}",
-                                     "DENIED", detail=_denied[:150],
-                                     target_path=str(p))
-                        try:
-                            measurement.observe(line, _denied)
-                        except (AttributeError, TypeError):
-                            pass
-                        msgs.append(_tool_reply_for_call(msgs, tool_call_id, _denied)
-                                    if tool_call_id else {"role": "user", "content":
-                                    _denied})
-                        continue
-                    if _hook_gate_route("read", {"path": str(p), "line": start + 1}):
-                        continue
-                    _read_before = (_source_snapshot(root, fileset.paths)
-                                    if multifile else {})
-                    # The executor owns file caching, exact-range reuse, and its
-                    # revision-bound receipt. Keep one read dispatch path so cached
-                    # and fresh reads close the same native continuation effect.
-                    from kernel_read_exec import dispatch_live_read
-                    from kernel_model_policy import resolve_model_policy
-                    _probe_scope = (getattr(measurement, "_read_attempt_scope", None)
-                                    if _requested_evidence_read is not None else None)
-                    _read_visible_messages = msgs
-                    _read_admission_restore = None
-                    if getattr(bolt, "_report_chronology", None) is not None:
-                        from kernel_stateframe_framefit5 import (
-                            prepare_report_chronology_read_admission,
-                            restore_report_chronology_read_admission,
-                        )
-                        (_read_visible_messages,
-                         _read_admission_restore) = prepare_report_chronology_read_admission(
-                            measurement, msgs)
-                    try:
-                        (_read_result, obs, _read_bytes,
-                         _read_delivery) = dispatch_live_read(
-                            root, p, raw, parts[0], start, args=_args,
-                            measurement=measurement, step=step, bolt=bolt,
-                            policy=resolve_model_policy(MODEL),
-                            resolved_path=resolved_path,
-                            visible_messages=_read_visible_messages,
-                            page_line_limit=_lean_read_page_line_limit,
-                            page_byte_limit=_lean_read_page_byte_limit)
-                        _probe_capture = getattr(_probe_scope, "capture", None)
-                        _requested_evidence_record_read(
-                            _progress_watch, measurement.journal, _requested_evidence_read,
-                            _read_result, _read_delivery, _probe_capture)
-                    finally:
-                        if _read_admission_restore is not None:
-                            restore_report_chronology_read_admission(
-                                measurement, _read_admission_restore)
-                    if isinstance(_read_delivery, Mapping) and (
-                            _read_result == "OK"
-                            or (_read_result == "OUT_OF_RANGE"
-                                and type(_read_delivery.get("total_lines")) is int
-                                and _read_delivery.get("total_lines") == 0)):
-                        model_read_revisions.observe_read(
-                            root, p, _read_delivery.get("revision"))
-                    if _read_result == "OK":
-                        try:
-                            _pointer_read_path = p.resolve().relative_to(root.resolve()).as_posix()
-                            _read_path_counts[_pointer_read_path] = (
-                                _read_path_counts.get(_pointer_read_path, 0) + 1)
-                            _pointer_read_delivery = _read_delivery
-                        except (OSError, ValueError):
-                            _pointer_read_path = None
-                            _pointer_read_delivery = None
-                    if _read_result == "MISSING":
-                        # E451b: the TARGET file going missing is an emergency, not a
-                        # shrug — jq3 destroyed its own jobq.py and wandered 60+ turns.
-                        if interventions and not multifile and (raw.endswith(d["rel"]) or d["rel"].endswith(raw)):
-                            if _workspace_truth.enabled():
-                                fact = _workspace_truth.exists(
-                                    root, d["rel"], journal=getattr(measurement, "journal", None),
-                                )
-                                obs += "\n[kernel] " + _workspace_truth.render_fact(fact)
-                                if fact.status == "missing":
-                                    obs += (" If complete authorized content is available, use "
-                                            "`file_create` now; otherwise report the capability "
-                                            "blocker. Do not use `edit` to recreate a missing file.")
-                                elif fact.status == "exists":
-                                    obs += " The read returned MISSING; retry the read before editing."
-                                else:
-                                    obs += " The read returned MISSING, but current status is unknown; retry the read."
-                            else:
-                                obs += _workspace_truth.render_legacy_target_gone_notice(d["rel"])
-                    if multifile:
-                        _annotate_receipt(
-                            bolt, paths=fileset.paths, scope=(resolved_path,),
-                            before=_read_before, after=_read_before,
-                            selectors=tuple(getattr(bolt, "f2p_ids", ())),
-                            failure_tail="")
-                    # E407: every successful source read feeds the world cache (test lists,
-                    # signatures survive trims/compaction — deterministic extraction only).
-                    if (getattr(bolt, "world", None) is not None and _read_result == "OK"
-                            and _read_bytes is not None and p.suffix == ".py"):
-                        try:
-                            bolt.world.observe_source(
-                                path=str(p.relative_to(root)), content=_read_bytes.decode("utf-8", errors="ignore"),
-                                revision=max(getattr(bolt, "workspace_revision", 0), bolt.world.current_revision),
-                                evidence_ref=f"read@{step}")
-                        except Exception as error:                       # noqa: BLE001
-                            measurement.journal.emit('world_observation_error', operation='read',
-                                                     error_type=type(error).__name__)
-                    if multifile:
-                        _missing_at_read = _missing_declared_paths(
-                            root, fileset, journal=measurement.journal,
-                        )
-                        if interventions and _missing_at_read:
-                            obs += "\n[kernel] " + _target_gone_lines(
-                                _missing_at_read, root=root, journal=measurement.journal,
+                    _task_read = None
+                    if _native_read and raw.startswith("@stateframe-task-"):
+                        from kernel_read_exec import dispatch_certified_task_page_read
+
+                        if _hook_wiring_for_run is not None:
+                            from kernel_working_set_paging import (
+                                has_certified_task_page,
                             )
-                    # dispatch_live_read applies repeat-read notes to this tool result.
+
+                            if has_certified_task_page(measurement, raw) and _hook_gate_route("read"):
+                                _finish_read_attempt(measurement, status="DENIED")
+                                continue
+                        _task_read = dispatch_certified_task_page_read(
+                            getattr(measurement, "_active_capture", None), _args, runtime=measurement)
+                    if _task_read is not None:
+                        _read_result, obs, _read_delivery = _task_read
+                        _read_bytes = None
+                        _read_before = {}
+                        _pointer_read_path = None
+                        _pointer_read_delivery = None
+                    else:
+                        # ACCEPT `path:line`, WHICH IS THE FORMAT OUR OWN GREP EMITS.
+                        # grep returns "app/foo.py:81: <code>", so an agent naturally copies
+                        # "app/foo.py:81" straight into read. Refusing the shape we just handed it is
+                        # a self-inflicted trap — measured in the tool audit as one of two remaining
+                        # read failures. Use the line number as the start position, which is what the
+                        # agent meant.
+                        if ":" in raw and (multifile or not pathlib.Path(raw).exists()):
+                            head, _, tail = raw.rpartition(":")
+                            if tail.isdigit() and head:
+                                raw, start = head, max(0, int(tail) - 1)
+                        parts = [raw] + parts[1:]
+                        if multifile:
+                            try:
+                                p, resolved_path = _multi_path(root, raw)
+                            except ValueError:
+                                p, resolved_path = root / "__invalid_path__", raw
+                        else:
+                            resolved_path = raw
+                            try:
+                                p = resolve_tool_path(root, raw)
+                            except AmbiguousToolPath as error:
+                                obs = str(error)
+                                bolt.receipt("read", line, line, "REJECTED", detail=obs)
+                                measurement.observe(line, obs)
+                                msgs.append(_tool_reply_for_call(msgs, tool_call_id, obs)
+                                            if tool_call_id else {"role": "user", "content": obs})
+                                continue
+                        if not information.check_path(root, str(p)):
+                            _finish_read_attempt(measurement, status="DENIED")
+                            _denied = "[information-policy] Path outside workspace denied."
+                            bolt.receipt("read", f"{raw}@{start + 1}", f"{raw}|{start}",
+                                         "DENIED", detail=_denied[:150],
+                                         target_path=str(p))
+                            try:
+                                measurement.observe(line, _denied)
+                            except (AttributeError, TypeError):
+                                pass
+                            msgs.append(_tool_reply_for_call(msgs, tool_call_id, _denied)
+                                        if tool_call_id else {"role": "user", "content":
+                                        _denied})
+                            continue
+                        if _hook_gate_route("read", {"path": str(p), "line": start + 1}):
+                            continue
+                        _read_before = (_source_snapshot(root, fileset.paths)
+                                        if multifile else {})
+                        # The executor owns file caching, exact-range reuse, and its
+                        # revision-bound receipt. Keep one read dispatch path so cached
+                        # and fresh reads close the same native continuation effect.
+                        from kernel_read_exec import dispatch_live_read
+                        from kernel_model_policy import resolve_model_policy
+                        _probe_scope = (getattr(measurement, "_read_attempt_scope", None)
+                                        if _requested_evidence_read is not None else None)
+                        _read_visible_messages = msgs
+                        _read_admission_restore = None
+                        if getattr(bolt, "_report_chronology", None) is not None:
+                            from kernel_stateframe_framefit5 import (
+                                prepare_report_chronology_read_admission,
+                                restore_report_chronology_read_admission,
+                            )
+                            (_read_visible_messages,
+                             _read_admission_restore) = prepare_report_chronology_read_admission(
+                                measurement, msgs)
+                        try:
+                            (_read_result, obs, _read_bytes,
+                             _read_delivery) = dispatch_live_read(
+                                root, p, raw, parts[0], start, args=_args,
+                                measurement=measurement, step=step, bolt=bolt,
+                                policy=resolve_model_policy(MODEL),
+                                resolved_path=resolved_path,
+                                visible_messages=_read_visible_messages,
+                                page_line_limit=_lean_read_page_line_limit,
+                                page_byte_limit=_lean_read_page_byte_limit)
+                            _probe_capture = getattr(_probe_scope, "capture", None)
+                            _requested_evidence_record_read(
+                                _progress_watch, measurement.journal, _requested_evidence_read,
+                                _read_result, _read_delivery, _probe_capture)
+                        finally:
+                            if _read_admission_restore is not None:
+                                restore_report_chronology_read_admission(
+                                    measurement, _read_admission_restore)
+                        if isinstance(_read_delivery, Mapping) and (
+                                _read_result == "OK"
+                                or (_read_result == "OUT_OF_RANGE"
+                                    and type(_read_delivery.get("total_lines")) is int
+                                    and _read_delivery.get("total_lines") == 0)):
+                            model_read_revisions.observe_read(
+                                root, p, _read_delivery.get("revision"))
+                        _pointer_read_path = None
+                        _pointer_read_delivery = None
+                        if _read_result == "OK":
+                            try:
+                                _pointer_read_path = p.resolve().relative_to(root.resolve()).as_posix()
+                                _read_path_counts[_pointer_read_path] = (
+                                    _read_path_counts.get(_pointer_read_path, 0) + 1)
+                                _pointer_read_delivery = _read_delivery
+                            except (OSError, ValueError):
+                                _pointer_read_path = None
+                                _pointer_read_delivery = None
+                        if _read_result == "MISSING":
+                            # E451b: the TARGET file going missing is an emergency, not a
+                            # shrug — jq3 destroyed its own jobq.py and wandered 60+ turns.
+                            if interventions and not multifile and (raw.endswith(d["rel"]) or d["rel"].endswith(raw)):
+                                if _workspace_truth.enabled():
+                                    fact = _workspace_truth.exists(
+                                        root, d["rel"], journal=getattr(measurement, "journal", None),
+                                    )
+                                    obs += "\n[kernel] " + _workspace_truth.render_fact(fact)
+                                    if fact.status == "missing":
+                                        obs += (" If complete authorized content is available, use "
+                                                "`file_create` now; otherwise report the capability "
+                                                "blocker. Do not use `edit` to recreate a missing file.")
+                                    elif fact.status == "exists":
+                                        obs += " The read returned MISSING; retry the read before editing."
+                                    else:
+                                        obs += " The read returned MISSING, but current status is unknown; retry the read."
+                                else:
+                                    obs += _workspace_truth.render_legacy_target_gone_notice(d["rel"])
+                        if multifile:
+                            _annotate_receipt(
+                                bolt, paths=fileset.paths, scope=(resolved_path,),
+                                before=_read_before, after=_read_before,
+                                selectors=tuple(getattr(bolt, "f2p_ids", ())),
+                                failure_tail="")
+                        # E407: every successful source read feeds the world cache (test lists,
+                        # signatures survive trims/compaction — deterministic extraction only).
+                        if (getattr(bolt, "world", None) is not None and _read_result == "OK"
+                                and _read_bytes is not None and p.suffix == ".py"):
+                            try:
+                                bolt.world.observe_source(
+                                    path=str(p.relative_to(root)), content=_read_bytes.decode("utf-8", errors="ignore"),
+                                    revision=max(getattr(bolt, "workspace_revision", 0), bolt.world.current_revision),
+                                    evidence_ref=f"read@{step}")
+                            except Exception as error:                       # noqa: BLE001
+                                measurement.journal.emit('world_observation_error', operation='read',
+                                                         error_type=type(error).__name__)
+                        if multifile:
+                            _missing_at_read = _missing_declared_paths(
+                                root, fileset, journal=measurement.journal,
+                            )
+                            if interventions and _missing_at_read:
+                                obs += "\n[kernel] " + _target_gone_lines(
+                                    _missing_at_read, root=root, journal=measurement.journal,
+                                )
+                        # dispatch_live_read applies repeat-read notes to this tool result.
                 finally:
                     _finish_read_attempt(measurement, error=sys.exc_info()[1])
             elif line in ("edit_source", "rewrite_source") and tool_edit_protocol_args is not None:
@@ -17827,6 +18774,23 @@ def work(d, *, resume=None):
             # allowed call, so there is no next iteration to report the cap.
             _budget.can_start_tool_call()
             measurement.system_outcome = "tool_call_cap"
+        if (not _limit_partial_submission and getattr(measurement, "_partial_done_notice", None) is not None
+                and measurement.system_outcome in {None, "tool_call_cap", "response_budget_exhausted"}):
+            # The first done already returned its notice. If a hard limit prevented
+            # another call, give the host a chance to capture that exact candidate.
+            limit_reason = None
+            if _budget._sandbox_seconds_remaining() == 0:
+                limit_reason = "sandbox_deadline"
+            elif _budget_mode == "response" and _budget.tool_attempts_remaining == 0:
+                limit_reason = "tool_call_cap"
+            elif _remaining_budget_units() == 0 or _budget.model_decisions_remaining == 0:
+                limit_reason = "response_budget" if _budget_mode == "response" else "step_budget"
+            if limit_reason is not None:
+                from kernel_done_is_submit_authority import submit_partial_at_limit
+
+                _limit_partial_submission = submit_partial_at_limit(measurement, reason=limit_reason)
+        if _limit_partial_submission:
+            measurement.system_outcome = None
         if getattr(measurement, "system_outcome", None) == "env_broken":
             _reported_edits, _reported_checks = _reported_progress_counts(locals())
             outcome = {"fn": fn, "result": "ENV_BROKEN", "steps": 0,
@@ -17862,6 +18826,7 @@ def work(d, *, resume=None):
         # into a crash or a silent incomplete row.
         if (getattr(measurement, "closure_reserve", 0)
                 and not done_accepted(measurement)
+                and not _limit_partial_submission
                 and measurement.system_outcome is None
                 and ((_budget_mode == "response" and _budget.exhausted)
                      or (_budget_mode != "response" and reached(step_cap, step + 1)))):
@@ -17874,7 +18839,8 @@ def work(d, *, resume=None):
         # downgraded it to NOT_COMPLETED. Either acceptance authority counts as an accepted done.
         # Exhausting the action loop without an accepted v2 done is the
         # existing runner's non-submission shape, made explicit.
-        _classify_unsubmitted_loop(measurement, step_cap)
+        if not _limit_partial_submission:
+            _classify_unsubmitted_loop(measurement, step_cap)
         measurement.flush_public_state(msgs, _reported_steps())
         if (action_schema_mode or contract_enabled()
                 or measurement.continuation is not None):
@@ -17917,6 +18883,11 @@ def work(d, *, resume=None):
             # file_create (and equivalent in-tree writes) without admitting
             # tests, probes, scratch, or cache artifacts.
             final_paths = _product_source_paths(root, fileset, d)
+            coverage_context = getattr(measurement, "_partial_done_coverage", None)
+            if coverage_context is not None:
+                final_paths = tuple(sorted(set(final_paths) | {
+                    path for path in coverage_context.parent_paths if _row_is_product_path(path, d)
+                }))
             final_sources = _source_snapshot(root, final_paths)
             primary_source = final_sources.get(fileset.primary_path)
             final = (fn_src(primary_source, fn)
@@ -17984,10 +18955,14 @@ def work(d, *, resume=None):
         if submission_pending(measurement):
             from kernel_done_is_submit_authority import submit_done
             try:
-                current_sources = _seal_sources_preserving_binary(root, {
-                    str(path): source for path, source in final_sources.items()
-                    if isinstance(path, str) and (isinstance(source, str) or source is None)
-                })
+                coverage_context = getattr(measurement, "_partial_done_coverage", None)
+                if coverage_context is not None:
+                    current_sources = coverage_context.snapshot()
+                else:
+                    current_sources = _seal_sources_preserving_binary(root, {
+                        str(path): source for path, source in final_sources.items()
+                        if isinstance(path, str) and (isinstance(source, str) or source is None)
+                    })
                 if multifile:
                     parent_sources = dict(fileset.parent)
                 else:
@@ -18209,6 +19184,11 @@ def work(d, *, resume=None):
                 "submission": _done_terminal["done_seal"],
                 "labels": _done_terminal["labels"],
             }
+            if _finish_result == "PARTIAL":
+                behaviour = _done_terminal["behaviour"]
+                _done_submit_fields.update({key: _done_terminal[key] for key in (
+                    "outcome", "result_class", "stop_reason", "accepted", "certified", "uncertified",
+                )})
         elif getattr(measurement, "_done_capture_error_class", None):
             _done_submit_fields = {
                 "submission_error": getattr(measurement, "_done_capture_error_class"),
@@ -18385,6 +19365,8 @@ def work(d, *, resume=None):
             finish_native_batch_transcript(_messages)
             from kernel_read_receipts import finish_pending
             finish_pending(measurement, error=exc)
+            if "system_prompt_audited" in locals():
+                _audit_system_prompt()
             measurement.finish(outcome, messages=_messages)
         return _attach_env_receipt(outcome, measurement)
     except Exception as exc:
@@ -18448,16 +19430,20 @@ def work(d, *, resume=None):
                 if done_terminal is not None:
                     outcome = {
                         "fn": fn,
-                        "result": "SUBMITTED",
+                        "result": done_terminal["result"],
                         "steps": report_steps() if callable(report_steps) else locals().get("step", -1),
                         "edits": progress[0],
                         "tests": progress[1],
-                        "behaviour": "SUBMITTED",
+                        "behaviour": done_terminal["behaviour"],
                         "accepted": True,
                         "submission": done_terminal.get("done_seal"),
                         "labels": done_terminal.get("labels", {}),
                     }
-                    measurement.system_outcome = "submitted"
+                    if done_terminal["result"] == "PARTIAL":
+                        outcome.update({key: done_terminal[key] for key in (
+                            "outcome", "result_class", "stop_reason", "certified", "uncertified",
+                        )})
+                    measurement.system_outcome = str(done_terminal["result"]).lower()
                     measurement.journal.emit(
                         "done_submission_recovered_after_exception",
                         producer="kernel_done_is_submit_authority",
@@ -18502,6 +19488,43 @@ def work(d, *, resume=None):
                     measurement, getattr(bolt, "_receipts", ()), msgs)
             except Exception:                                      # noqa: BLE001
                 pass  # A recovery card must never replace the original terminal error.
+        if getattr(exc, "boundary_recovery_stop", False):
+            from kernel_boundary_recovery import (
+                BoundaryRecoveryAttemptFailed, boundary_error_fields,
+                journal_boundary_failure,
+            )
+            _boundary_capture = getattr(measurement, "_active_capture", None)
+            journal_boundary_failure(
+                measurement.journal if measurement is not None else None, exc,
+                request_id=(getattr(exc, "request_id", None)
+                            or getattr(_boundary_capture, "request_id", None)),
+                step=locals().get("step", -1), phase="worker_boundary_terminal",
+                submitted=bool(getattr(_boundary_capture, "_transport_submission_started", False)),
+                response_received=bool(getattr(_boundary_capture, "response_event_id", None)),
+            ) if measurement is not None else None
+            if (getattr(exc, "boundary_configuration_error", False)
+                    and getattr(exc, "boundary_recovery_attempted", False)):
+                _reported_steps_fn = locals().get("_reported_steps")
+                from kernel_bridge_evidence import final_capture_index
+                _exception_steps = final_capture_index(
+                    locals().get("step", -1),
+                    _reported_steps_fn() if callable(_reported_steps_fn) else -1)
+                _reported_edits, _reported_checks = _reported_progress_counts(locals())
+                outcome = dict(
+                    fn=fn, result="RUN_INCOMPLETE", reason_code="boundary_unrecoverable",
+                    steps=_exception_steps, edits=_reported_edits, tests=_reported_checks,
+                    behaviour="unverified", **boundary_error_fields(exc),
+                )
+                return _finish_boundary_recovery_terminal(
+                    measurement, outcome, locals().get("msgs"),
+                    finish_transcript=finish_native_batch_transcript,
+                    attach=_attach_env_receipt, error=exc,
+                )
+            _exhausted = BoundaryRecoveryAttemptFailed(
+                "request boundary failure did not qualify for boundary_unrecoverable")
+            _exhausted.__cause__ = exc
+            exc = _exhausted
+
         _harness_outcome = ("HARNESS_CONTRACT" if getattr(exc, "harness_contract", False)
                             else getattr(exc, "outcome", None))
         if (not getattr(exc, "boundary_recovery_stop", False)
@@ -18538,18 +19561,6 @@ def work(d, *, resume=None):
                 measurement.journal.emit('terminal_candidate_capture_failed',
                                          error_type=type(capture_error).__name__)
         _reported_edits, _reported_checks = _reported_progress_counts(locals())
-        if getattr(exc, "boundary_recovery_stop", False):
-            outcome = dict(
-                fn=fn, result="RUN_INCOMPLETE", reason_code="boundary_unrecoverable",
-                steps=_exception_steps,
-                edits=_reported_edits, tests=_reported_checks, behaviour="unverified",
-            )
-            _messages = locals().get("msgs")
-            return _finish_boundary_recovery_terminal(
-                measurement, outcome, _messages,
-                finish_transcript=finish_native_batch_transcript,
-                attach=_attach_env_receipt,
-            )
         from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
         if isinstance(exc, FrameFit5ImpossibleMinimum):
             from kernel_context_floor import context_floor
@@ -18619,7 +19630,8 @@ def work(d, *, resume=None):
             try:
                 finish_native_batch_transcript(_messages)
                 if measurement is not None:
-                    if 'system_prompt_audited' in locals():
+                    if ('system_prompt_audited' in locals()
+                            and getattr(measurement, "_last_finish_result", None) is None):
                         _audit_system_prompt()
                     from kernel_read_receipts import finish_pending
                     finish_pending(measurement, error=sys.exc_info()[1])

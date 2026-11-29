@@ -7,6 +7,7 @@ import hashlib
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from itertools import product
 from pathlib import Path
 
 from kernel_frame_optional_allocation import FrameAllocationReplanNeeded, identity, site_identity
@@ -227,6 +228,22 @@ def unit_allocation_projection(
     return projection
 
 
+def _unit_wire_read_delivery(
+    projection: dict[str, object],
+    messages: Sequence[Mapping[str, object]],
+    carrier_frame: Mapping[str, object],
+) -> dict[str, object]:
+    from kernel_stateframe_capacity import drop_delivered_range_pins, drop_unbacked_range_pins
+
+    ledger = projection.get("action_ledger")
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("reads"), list):
+        return projection
+    ledger = copy.deepcopy(ledger)
+    drop_unbacked_range_pins(ledger, messages, carrier_frame)
+    drop_delivered_range_pins(ledger, messages, carrier_frame)
+    return {**projection, "action_ledger": ledger}
+
+
 def allocation_ledger_authority(runtime: object, frame: Mapping[str, object]) -> object:
     """Return the host-derived ledger bound to a child, or the parent frame ledger."""
     if not isinstance(frame.get("subframe_scope"), Mapping):
@@ -293,15 +310,21 @@ def validate_allocation_authority(
         raise FrameAllocationReplanNeeded("allocation workspace authorization changed")
     frame_source_snapshot(runtime, plan)
     capacity = allocation.capacity
-    retry_limits = getattr(getattr(runtime, "_active_capture", None),
-                           "_capacity_retry_limits", None)
+    active = getattr(runtime, "_active_capture", None)
+    retry_limits = getattr(active, "_capacity_retry_limits", None)
     expected_token_ceiling = (
         min(ENDPOINT_PROMPT_TOKEN_BUDGET, retry_limits.max_prompt_tokens)
         if retry_limits is not None else ENDPOINT_PROMPT_TOKEN_BUDGET
     )
+    certificate = getattr(active, "_working_set_certificate", None)
+    snapshot = getattr(certificate, "snapshot", None)
+    source_first = getattr(snapshot, "source_first", False)
+    if source_first:
+        expected_token_ceiling = snapshot.prompt_limit
     if (
         runtime.frame_ceiling != capacity["frame_ceiling"]
         or capacity["token_ceiling"] != expected_token_ceiling
+        or (source_first and capacity["byte_ceiling"] > snapshot.byte_cap)
         or capacity.get("host_byte_ceiling", HARD_MAX_REQUEST_BYTES)
         != HARD_MAX_REQUEST_BYTES
         or (retry_limits is not None
@@ -449,7 +472,9 @@ def validate_allocation_authority(
             _journal_read_facts, _serialize_state_message,
         )
         from kernel_lean_presentation import _runtime_continuation_limits
+        from kernel_read_receipts import enabled as allocator_enabled
 
+        semantic = semantic_messages(messages)
         host_ledger = context_frame.get("action_ledger")
         if not isinstance(host_ledger, Mapping):
             raise FrameAllocationReplanNeeded("scoped allocation host read ledger is unavailable")
@@ -463,18 +488,18 @@ def validate_allocation_authority(
         }
         wire_projection = unit_allocation_projection(
             fresh_host_frame, active_unit.spec, root=_workspace_root(runtime),
-            delivered_windows=semantic_messages(messages),
+            delivered_windows=semantic,
             continuation_limits=_runtime_continuation_limits(runtime),
         )
         from kernel_reread_result_truth import reconcile_frame
 
-        reconcile_frame(wire_projection, semantic_messages(messages))
+        reconcile_frame(wire_projection, semantic)
         # Whole-file source windows replace redundant receipt metadata on the
         # actual candidate. Apply that same existing projection to the fresh
         # host view before comparing it with the child wire.
         from kernel_frame_source_snapshot import _prune_redundant_source_metadata
 
-        projected_messages = copy.deepcopy([dict(row) for row in semantic_messages(messages)])
+        projected_messages = copy.deepcopy([dict(row) for row in semantic])
         for projected in projected_messages:
             if str(projected.get("content") or "").startswith(STATE_HEADER + "\n"):
                 payload, state = _state_payload(projected)
@@ -488,24 +513,6 @@ def validate_allocation_authority(
             if str(row.get("content") or "").startswith(STATE_HEADER + "\n")
         )
         wire_projection = _state_payload(projected_frame)[1]["framefit5"]
-        # The host projection re-derives exact range pins from the journal. Apply the
-        # fit's delivery rule so a pin this request already carries is compared as the
-        # same-request representation the fitted frame holds.
-        # Only the working-set allocator's fit applies that rule on every request;
-        # with it off the fitted frame keeps the host's pins and is compared as is.
-        from kernel_read_receipts import enabled as allocator_enabled
-        from kernel_stateframe_capacity import drop_delivered_range_pins, drop_unbacked_range_pins
-
-        projected_ledger = copy.deepcopy(wire_projection.get("action_ledger"))
-        if (allocator_enabled() and isinstance(projected_ledger, dict)
-                and isinstance(projected_ledger.get("reads"), list)):
-            drop_unbacked_range_pins(projected_ledger, semantic_messages(messages), frame)
-            drop_delivered_range_pins(projected_ledger, semantic_messages(messages), frame)
-            wire_projection = {**wire_projection, "action_ledger": projected_ledger}
-        if frame.get("action_ledger") != wire_projection.get("action_ledger"):
-            raise FrameAllocationReplanNeeded(
-                "unit-scoped serialized ledger differs from host projection"
-            )
         if ("open_sites" not in frame and site_inventory.get("encoding_mode") == "singleton_next_site"
                 and isinstance(frame.get("next_site"), Mapping)
                 and [site_authority_identity(site) for site in wire_projection.get("open_sites", ())]
@@ -513,12 +520,37 @@ def validate_allocation_authority(
             # The singleton alias omits open_sites; the host projection always
             # lists it. Drop it only when it is exactly the aliased next_site.
             wire_projection = {k: v for k, v in wire_projection.items() if k != "open_sites"}
+        host_wire_projection = wire_projection
+        fit_read_delivery = allocator_enabled()
+        if fit_read_delivery:
+            wire_projection = _unit_wire_read_delivery(host_wire_projection, semantic, frame)
         pruned_keys = _whole_file_pruned_keys(
             frame, wire_projection,
-            whole_file_window_paths(semantic_messages(messages), wire_projection.get("read_facts")),
+            whole_file_window_paths(semantic, wire_projection.get("read_facts")),
         )
         authority_frame_view = _authority_view(frame, pruned_keys)
         authority_projection_view = _authority_view(wire_projection, pruned_keys)
+        if authority_frame_view != authority_projection_view and fit_read_delivery:
+            # Already delivered source can be projected before the allocator
+            # folds history. A final source selection can also project pins
+            # after history is folded. Rebuild both from the same host rows.
+            from kernel_working_set_prepare import _compact_history
+
+            history_modes = ((False, False), (True, False), (True, True))
+            for delivery_first, (minimum, tight) in product((True, False), history_modes):
+                candidate = copy.deepcopy(wire_projection if delivery_first else host_wire_projection)
+                _compact_history(candidate, minimum=minimum, tight=tight)
+                if not delivery_first:
+                    candidate = _unit_wire_read_delivery(candidate, semantic, frame)
+                candidate_view = _authority_view(candidate, pruned_keys)
+                if candidate_view == authority_frame_view:
+                    wire_projection = candidate
+                    authority_projection_view = candidate_view
+                    break
+        if frame.get("action_ledger") != wire_projection.get("action_ledger"):
+            raise FrameAllocationReplanNeeded(
+                "unit-scoped serialized ledger differs from host projection"
+            )
         if authority_frame_view != authority_projection_view:
             changed = sorted(
                 key for key in set(authority_frame_view) | set(authority_projection_view)
@@ -539,9 +571,13 @@ def require_active_allocation(
     ):
         return
     active = getattr(capture, "frame_request_allocation", None)
-    if active is not None and (
-        allocation is None or active.digest != allocation.digest
-    ):
+    if active is not None and allocation is not None and active.digest == allocation.digest:
+        return
+    from kernel_boundary_recovery import refresh_recovery_allocation_binding
+
+    if refresh_recovery_allocation_binding(runtime, allocation):
+        return
+    if active is not None and (allocation is None or active.digest != allocation.digest):
         raise FrameAllocationReplanNeeded(
             "active host allocation binding missing or mismatched"
         )

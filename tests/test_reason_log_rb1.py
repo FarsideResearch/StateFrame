@@ -122,14 +122,34 @@ def test_diet_trim_logs_eviction_once_per_run(stream, monkeypatch):
     assert rl.run_summary()["by_cause"]["eviction:request_diet_trim"]["count"] == 2
 
 
-def test_diet_cap_infeasible_logs_refusal_with_reason(stream):
+@pytest.mark.parametrize("allocator", ["off", "on"])
+def test_diet_cap_infeasible_logs_refusal_with_reason(stream, monkeypatch, allocator):
+    import json
+    from kernel_working_set_live import live_measure
+    from kernel_working_set_prepare import Blocked, prepare_candidate
+    from kernel_working_set_snapshot import PreparationSnapshot
+    from kernel_working_set_stop import ReasonCode
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     body = {"messages": [{"role": "system", "content": "sys " * 50}] + [
         {"role": "tool", "content": "result %d " % i * 400} for i in range(6)] + [
         {"role": "user", "content": "go"}], "tools": []}
-    with pytest.raises(request_diet.RequestDietDeferred):
-        request_diet.apply_diet(body, stage="FREE", max_request_bytes=100_000, token_budget=300,
-                                token_meter=request_diet.RequestTokenMeter(tokenizer=lambda t: max(1, len(t) // 4)))
-    assert _components(stream) == ["request_diet"]
-    assert "cap infeasible: non_dietable_request_content_exceeds_token_budget" in stream.getvalue()
+    meter = request_diet.RequestTokenMeter(tokenizer=lambda t: max(1, len(t) // 4))
+    budget = {"stage": "FREE", "max_request_bytes": 100_000, "token_budget": 300, "token_meter": meter}
     cause = "refusal:request_diet_cap_infeasible:non_dietable_request_content_exceeds_token_budget"
-    assert rl.run_summary()["by_cause"][cause]["count"] == 1
+    if allocator == "off":
+        with pytest.raises(request_diet.RequestDietDeferred):
+            request_diet.apply_diet(body, **budget)
+        assert _components(stream) == ["request_diet"]
+        assert "cap infeasible: non_dietable_request_content_exceeds_token_budget" in stream.getvalue()
+        assert rl.run_summary()["by_cause"][cause]["count"] == 1
+        return
+
+    audit = request_diet.apply_diet(body, **budget)
+    assert audit["over_budget"] and audit["request_tokens_after"] > audit["token_budget"]
+    assert cause not in rl.run_summary()["by_cause"]
+    frozen = PreparationSnapshot(json.dumps(body).encode(), (), "diet", 1,
+                                 audit["max_request_bytes"], prompt_limit=audit["token_budget"])
+    refusal = prepare_candidate(frozen, measure=live_measure(meter))
+    assert isinstance(refusal, Blocked) and refusal.reason is ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED
+    assert refusal.trials and all(trial.violated_limits == ("prompt_tokens",) for trial in refusal.trials)

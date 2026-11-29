@@ -77,6 +77,7 @@ class ConfigResult:
     sdk_disabled: bool = False
     levels: Levels = Levels()
     price_rates: tuple[int | float, int | float] | None = None
+    phase_spans: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -123,12 +124,17 @@ def resolve(cli: Settings, env: Mapping[str, str], credentials: tuple[str, ...] 
             diagnostics.add("unsupported_setting")
 
         traces = _transport_for(cli, env, config, diagnostics) if trace_selector == "otlp" else None
+        phase_spans = False
         if traces is not None:
+            phase_value = env.get("OTEL_STATEFRAME_PHASE_SPANS", "").lower()
+            if phase_value not in {"", "true", "false"}:
+                raise _InvalidConfig
+            phase_spans = phase_value == "true"
             from .authority import has_application_alias
             if has_application_alias(env, traces, credentials):
                 raise _InvalidConfig
         return ConfigResult(traces, sampler, ratio, tuple(sorted(diagnostics)),
-                            levels=levels, price_rates=price_rates)
+                            levels=levels, price_rates=price_rates, phase_spans=phase_spans)
     except (_InvalidConfig, OSError, UnicodeError, tomllib.TOMLDecodeError, RecursionError, TypeError, ValueError):
         return ConfigResult(None, "always_on", 1.0,
                             tuple(sorted(diagnostics | {"invalid_config"})))

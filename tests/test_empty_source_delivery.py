@@ -154,7 +154,8 @@ RUN_TIMEOUT_SECONDS = 600
 _SWITCHES = (
     pytest.param({}, id="default"),
     pytest.param({"STATEFRAME_FINAL_CACHE_LAYOUT": "on"}, id="final_cache_layout"),
-    pytest.param({"STATEFRAME_STABLE_WIRE": "on"}, id="stable_wire"),
+    pytest.param({"STATEFRAME_STABLE_WIRE": "on", "STATEFRAME_WORKING_SET_ALLOCATOR": "off"},
+                 id="stable_wire"),
 )
 
 

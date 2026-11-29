@@ -4,8 +4,8 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
+from urllib.request import urlopen
 
 import pytest
 
@@ -104,18 +104,49 @@ def _stable_spec(value: dict) -> dict:
     return normalize(value)
 
 
+def _current_historical_spec(released: dict, context_tokens: int) -> dict:
+    defaults = {"STATEFRAME_A9_BYTE_WALL_RECOVERY": "off", "STATEFRAME_BYTE_WALL_DEGRADE": "off"}
+    source_evidence = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+    return {
+        **released,
+        "environment": {**released["environment"], **defaults, source_evidence: "off"},
+        "environment_sources": {
+            **released["environment_sources"],
+            **dict.fromkeys(defaults, "runner:default-off"),
+            source_evidence: f"ambient:{source_evidence}",
+        },
+        "provider_capabilities": {
+            origin: {**capabilities, "context_tokens": context_tokens}
+            for origin, capabilities in released["provider_capabilities"].items()
+        },
+    }
+
+
+@pytest.fixture(scope="module")
+def scripted_context_tokens():
+    server = serve(Script({}))
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/props", timeout=15) as response:
+            return json.load(response)["default_generation_settings"]["n_ctx"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("example", ["discount_bug", "tiny_site", "brief_to_report"])
-def test_l0_full_run_capture_parity_against_base(baseline_tree, tmp_path, example):
+def test_l0_full_run_capture_parity_against_base(baseline_tree, tmp_path, example, scripted_context_tokens):
     launcher = tmp_path / "launch.py"
     write_launcher(launcher)
     repo = tmp_path / "repo"
     run = tmp_path / "run"
     base_request, base_tools, base_spec = capture(baseline_tree, sys.executable, launcher, example, repo, run,
-                                                  stable_tool_head="on", final_cache_layout="on")
+                                                  stable_tool_head="on", final_cache_layout="on",
+                                                  profile_reference=baseline_tree)
     _remove_run(run)
     current_request, current_tools, current_spec = capture(CURRENT, sys.executable, launcher, example, repo, run,
-                                                            stable_tool_head="on", final_cache_layout="on")
+                                                            stable_tool_head="on", final_cache_layout="on",
+                                                            profile_reference=baseline_tree)
     assert current_request == base_request
     assert current_tools == base_tools
-    assert _stable_spec(current_spec) == _stable_spec(base_spec)
+    assert _stable_spec(current_spec) == _stable_spec(_current_historical_spec(base_spec, scripted_context_tokens))

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import CaptureJournal
 from kernel_check_receipts import _public_receipt, record_check_output, retrieve_check_output
 from kernel_refusal_compact import _collapse_to_canonical_receipts, render_evidence_pin
 
@@ -99,11 +100,12 @@ def test_public_receipt_sizes_match_stored_sizes() -> None:
     "returned_receipt", "host_check_receipts", "public_receipt",
     "canonical_rows", "evidence_pin", "retrieve_page",
 ])
-def test_every_model_facing_check_render_is_clock_independent(renderer: str) -> None:
+def test_every_model_facing_check_render_is_clock_independent(renderer: str, tmp_path) -> None:
     """CLASS KILLER: each model-facing check render is byte-identical across durations."""
     rendered: list[str] = []
     for tail in (FAST, SLOW):
         runtime = _runtime()
+        runtime.journal = CaptureJournal(tmp_path / "audit/events.jsonl")
         returned = _record(runtime, tail)
         (private,) = runtime._check_output_receipts.values()
         if renderer == "returned_receipt":

@@ -12,10 +12,13 @@ import sys
 import tarfile
 from dataclasses import replace
 from unittest.mock import patch
+from urllib.request import urlopen
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from engine_run import run_monitored
+from tools.pinned_tree import pinned_tree
 from stateframe.engine.kernel_parallel_admission import DirectorySnapshot
 from stateframe.engine.kernel_parallel import _snapshot
 from stateframe.engine.kernel_custom_tools import load_tool_files
@@ -35,6 +38,7 @@ from stateframe.parallel_worker import WorkerLaunchError, WorkerPreparationError
 
 _DEFAULT_ENGINE_TIMEOUT = 300
 _OFF_RELEASE_COMMIT = "39f73ee6960e582e079312afb5982fd07bf1c1b4"  # StateFrame 0.8.5
+_OFF_WIRE_PROFILE_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # StateFrame 0.10.9
 
 
 def _engine_timeout_seconds() -> int:
@@ -268,7 +272,9 @@ def _pin_off_cache_switches(switches: dict[str, str]) -> dict[str, str]:
     return switches
 
 
-def _write_off_cache_profile(tmp_path: Path, *, released_profile: Path | None = None) -> Path:
+def _write_off_cache_profile(
+        tmp_path: Path, *, released_profile: Path | None = None, switch_overrides: dict[str, str] | None = None,
+) -> Path:
     source = released_profile or profiles.HERE / "r2hc3.json"
     profile = json.loads(source.read_text())
     switches = _pin_off_cache_switches(profile["switches"])
@@ -276,6 +282,8 @@ def _write_off_cache_profile(tmp_path: Path, *, released_profile: Path | None = 
     # candidate creates a journal event for a setting this wire case does not use.
     if released_profile is not None and switches.get("STATEFRAME_READ_LOCKOUT") == "off":
         del switches["STATEFRAME_READ_LOCKOUT"]
+    if switch_overrides:
+        switches.update(switch_overrides)
     path = tmp_path / "r2hc3-off.json"
     path.write_text(json.dumps(profile))
     return path
@@ -283,10 +291,17 @@ def _write_off_cache_profile(tmp_path: Path, *, released_profile: Path | None = 
 
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("mode", ["omitted", "off", "2"])
-def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, mode):
+def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, tmp_path_factory, mode):
     root = Path(__file__).resolve().parents[1]
     helper = root / "tests/fixtures/parallel/off_wire_capture.py"
-    profile = _write_off_cache_profile(tmp_path)
+    if mode == "2":
+        profile = _write_off_cache_profile(tmp_path)
+    else:
+        release = pinned_tree(_OFF_WIRE_PROFILE_RELEASE, tmp_path_factory)
+        overrides: dict[str, str] = {}
+        _, release_profile = historical_profile_args(root, release, overrides)
+        profile = _write_off_cache_profile(
+            tmp_path, released_profile=Path(release_profile), switch_overrides=overrides)
     environment = {**os.environ, "PYTHONHASHSEED": "0"}
     completed = run_monitored(
         [sys.executable, str(helper), str(root), str(tmp_path / "capture"), mode, str(profile)],
@@ -443,6 +458,104 @@ def _assert_default_off_delivery_manifest_digest(result_value: object) -> None:
     assert isinstance(manifest, dict), "delivery manifest must be an object"
     body = dict(manifest)
     assert body.pop("manifest_id") == _digest(body), "invalid delivery manifest digest"
+
+
+def _verified_prepared_result_body(manifest: dict, run: Path) -> dict:
+    from _journal import measurement_events, measurement_journal_paths
+    from kernel_delivery_manifest import _canonical, _digest
+    from kernel_measurement import resolve_journal_blob_refs
+
+    payload = manifest["payload"]
+    journal, = measurement_journal_paths(run)
+    event, = (item for item in measurement_events(run)
+              if item.get("event_id") == payload["prepared_event_id"])
+    assert event["kind"] == "request_prepared" and event["body_artifact"] == "prewire_draft"
+    assert event["request_id"] == payload["request_id"] == manifest["request_id"]
+    body = {key: resolve_journal_blob_refs(event[key], journal) for key in ("messages", "tools")}
+    assert payload["payload_hash_scope"] == "messages_and_tools_in_request_prepared"
+    assert _digest(body) == event["prompt_hash"] == payload["payload_hash"]
+    assert event["prompt_hash"] == payload["prompt_hash"] == manifest["prompt_hash"]
+    assert _digest(body["tools"]) == payload["tools_hash"] == manifest["tools_hash"]
+    assert len(body["messages"]) == payload["message_count"]
+    assert len(body["tools"]) == payload["tool_count"]
+    characters = len(_canonical(body))
+    assert characters == payload["estimated_context_characters"]
+    assert (characters + 3) // 4 == payload["estimated_context_tokens"] == manifest["estimated_context_tokens"]
+    return body
+
+
+def _assert_prepared_owner_recall_addition(released: dict, candidate: dict) -> None:
+    messages = list(released["messages"])
+    frame_index, = (index for index, message in enumerate(messages)
+                    if message.get("role") == "user" and message.get("content", "").startswith("[StateFrame]\n"))
+    frame = messages[frame_index]
+    actions = json.loads(frame["content"].split("\n", 1)[1])["state"]["framefit5"]["owner_protocol"]["admitted_actions"]
+    recall = "recall_generated_artifact"
+    assert recall not in actions and actions.count("done") == 1
+    after_done = actions.index("done") + 1
+    expected_actions = actions[:after_done] + [recall] + actions[after_done:]
+    before = '"admitted_actions":' + json.dumps(actions, separators=(",", ":"))
+    after = '"admitted_actions":' + json.dumps(expected_actions, separators=(",", ":"))
+    assert frame["content"].count(before) == 1
+    messages[frame_index] = {**frame, "content": frame["content"].replace(before, after)}
+    expected = {**released, "messages": messages}
+    assert canonical_json(expected) == canonical_json(candidate), (
+        "prepared owner recall changed other input at " + _first_wire_component(expected, candidate))
+
+
+@pytest.mark.parametrize("changed_field", [None, "admitted_actions", "other_field", "missing_recall",
+                                          "misplaced_recall"])
+def test_prepared_owner_recall_parity_requires_the_exact_menu_addition(changed_field):
+    before = {"admitted_actions": ["done", "grep"], "other_field": "unchanged"}
+    after = {"admitted_actions": ["done", "recall_generated_artifact", "grep"], "other_field": "unchanged"}
+    if changed_field == "admitted_actions":
+        after[changed_field] = ["done", "recall_generated_artifact", "read"]
+    elif changed_field == "other_field":
+        after[changed_field] = "planted"
+    elif changed_field == "missing_recall":
+        after["admitted_actions"] = ["done", "grep"]
+    elif changed_field == "misplaced_recall":
+        after["admitted_actions"] = ["done", "grep", "recall_generated_artifact"]
+
+    def body(owner):
+        state = {"state": {"framefit5": {"owner_protocol": owner}}}
+        return {"messages": [{"role": "user", "content": "[StateFrame]\n" + canonical_json(state).decode()}],
+                "tools": []}
+
+    try:
+        _assert_prepared_owner_recall_addition(body(before), body(after))
+    except AssertionError as error:
+        assert str(error).startswith("prepared owner recall changed other input at ")
+        rejected = True
+    else:
+        rejected = False
+    assert rejected == (changed_field is not None)
+
+
+def _expected_default_off_result_bytes(released: bytes, candidate: bytes,
+                                       released_run: Path, candidate_run: Path) -> bytes:
+    from kernel_delivery_manifest import _digest
+
+    released_value, candidate_value = json.loads(released), json.loads(candidate)
+    old = released_value["result"]["delivery_manifest"]
+    new = candidate_value["result"]["delivery_manifest"]
+    if old["prompt_hash"] == new["prompt_hash"]:
+        return released
+    _assert_default_off_delivery_manifest_digest(released_value)
+    _assert_default_off_delivery_manifest_digest(candidate_value)
+    before = _verified_prepared_result_body(old, released_run)
+    after = _verified_prepared_result_body(new, candidate_run)
+    _assert_prepared_owner_recall_addition(before, after)
+
+    # Project only the quantities measured from that authenticated draft. The
+    # historical result still supplies every other field, including wire proof.
+    assert json.dumps(released_value, indent=1).encode() == released
+    for key in ("prompt_hash", "payload_hash", "estimated_context_characters", "estimated_context_tokens"):
+        old["payload"][key] = new["payload"][key]
+    for key in ("prompt_hash", "estimated_context_tokens"):
+        old[key] = new[key]
+    old["manifest_id"] = _digest({key: value for key, value in old.items() if key != "manifest_id"})
+    return json.dumps(released_value, indent=1).encode()
 
 
 def _omit_manifest_id_fields_from_bytes_after_validation(raw: bytes) -> bytes:
@@ -714,13 +827,15 @@ def test_engine_venv_installs_bypass_shared_pip_cache(tmp_path, monkeypatch, hel
 
 def _run_scripted_engine(python: Path, script: Path, repo: Path, run_dir: Path,
                          *, parallel_off: bool, endpoint: str, server,
-                         allow_incomplete: bool = False, profile: str = "r2hc3") -> tuple[Path, str]:
+                         allow_incomplete: bool = False, profile: str = "r2hc3",
+                         env_overrides: dict[str, str] | None = None) -> tuple[Path, str]:
     from stateframe.scripted_endpoint import Script, make_handler
 
     server.RequestHandlerClass = make_handler(Script(json.loads(script.read_bytes())))
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
     environment.pop("STATEFRAME_PROMPT_CACHE_UNPINNED", None)
+    environment.update(env_overrides or {})
     active_run = run_dir.with_name("active-run")
     assert not active_run.exists()
     launcher = Path(__file__).resolve().parent / "fixtures/parallel/off_release_launch.py"
@@ -741,9 +856,11 @@ def _run_scripted_engine(python: Path, script: Path, repo: Path, run_dir: Path,
 
 
 def _read_child_environment(python: Path, helper: Path, repo: Path, endpoint: str,
-                            *, profile: str = "r2hc3") -> dict[str, str]:
+                            *, profile: str = "r2hc3",
+                            env_overrides: dict[str, str] | None = None) -> dict[str, str]:
     environment = dict(os.environ)
     environment.pop("PYTHONPATH", None)
+    environment.update(env_overrides or {})
     completed = subprocess.run([str(python), "-I", str(helper), str(repo), endpoint, profile],
                                env=environment, capture_output=True, text=True,
                                timeout=_scaled_test_timeout(30), check=False)
@@ -1173,7 +1290,13 @@ def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_pat
     script = Script({"chat": {"require_key": "fake-unit-key"},
                      "slots": [65536, 65536],
                      "tokenize": {"mode": "ok"},
-                     "steps": [{"tool": "done", "arguments": {"summary": "Checked."}, "repeat": True}]})
+                     "steps": [
+                         {"tool": "read", "required": True, "arguments": {"path": "pkg/a.py"}},
+                         {"tool": "str_replace", "required": True, "arguments": {
+                             "path": "pkg/a.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}},
+                         {"tool": "run_tests", "required": True, "arguments": {}},
+                         {"tool": "done", "required": True, "arguments": {"summary": "Updated the value."}},
+                     ]})
     server = serve(script)
     handle = None
     try:
@@ -1213,6 +1336,9 @@ def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_pat
         assert script.chat_authorized, "worker did not reach the provider"
         assert all(script.chat_authorized), "worker sent an incorrect provider credential"
         assert all(script.chat_authorization_present)
+        script.assert_consumed()
+        result = json.loads((run_dir / "engine-result.json").read_bytes())["result"]
+        assert result["result"] == "SUBMITTED" and result["edits"] > 0
         assert "fake-parent-key" not in (run_dir / "spec.json").read_text()
         assert "fake-unit-key" not in (run_dir / "spec.json").read_text()
         assert "fake-unit-key" not in handle.log_path.read_text()
@@ -1864,6 +1990,9 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     endpoint = f"http://127.0.0.1:{server.server_address[1]}/v1"
     script_options = {"endpoint": endpoint, "server": server, "profile": off_profile}
     try:
+        origin = endpoint.removesuffix("/v1")
+        with urlopen(f"{origin}/props", timeout=_scaled_test_timeout(15)) as response:
+            provider_context_tokens = json.load(response)["default_generation_settings"]["n_ctx"]
         old_a, endpoint_a = _run_scripted_engine(
             python, script, repo, tmp_path / "old-run-a", parallel_off=False, **script_options)
         old_b, endpoint_b = _run_scripted_engine(
@@ -1878,17 +2007,19 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
                                                   profile=off_profile)
 
         _install_release_package(python, root, requirements)
-        # Each build supplies its own shipped settings. The shared path is the
-        # actual CLI input, so the recorded profile identity must also match.
-        assert str(_write_off_cache_profile(tmp_path)) == off_profile
+        # Keep one actual profile path and input in both builds. The candidate
+        # opts out of source fitting introduced after the historical release.
+        env_overrides: dict[str, str] = {}
+        historical_profile_args(root, old, env_overrides)
         new_run, new_endpoint = _run_scripted_engine(
-            python, script, repo, tmp_path / "new-run", parallel_off=True, **script_options)
+            python, script, repo, tmp_path / "new-run", parallel_off=True,
+            env_overrides=env_overrides, **script_options)
         _assert_wire_parity(old_a, endpoint_a, old_b, endpoint_b)
         _assert_wire_parity(old_a, endpoint_a, new_run, new_endpoint)
         _assert_wire_parity(old_b, endpoint_b, new_run, new_endpoint)
         new_effect_run, _ = _run_scripted_engine(
             python, directory_effect_script, repo, tmp_path / "new-directory-effect",
-            parallel_off=True, allow_incomplete=True, **script_options)
+            parallel_off=True, allow_incomplete=True, env_overrides=env_overrides, **script_options)
         new_effect = _directory_effect_record(new_effect_run)
         _assert_directory_effect_values_match(old_effect, new_effect)
         planted_effect = {**new_effect, "observation": str(new_effect["observation"]).replace(
@@ -1896,7 +2027,7 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
         with pytest.raises(AssertionError, match="directory effect"):
             _assert_directory_effect_values_match(old_effect, planted_effect)
         new_child_env = _read_child_environment(python, child_environment_helper, repo, new_endpoint,
-                                                profile=off_profile)
+                                                profile=off_profile, env_overrides=env_overrides)
     finally:
         server.shutdown()
         server.server_close()
@@ -1906,19 +2037,33 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     new_spec = json.loads((new_run / "spec.json").read_bytes())
     assert old_spec_a["profile"] == old_spec_b["profile"] == new_spec["profile"] == off_profile
     _assert_default_off_spec_parity(old_spec_a, old_spec_b, old_a, endpoint_a, old_b, endpoint_b)
-    assert old_spec_a["environment_sources"] == new_spec["environment_sources"], (
-        "default-off run spec values differ at environment_sources")
     released_build = _expected_build_metadata(old)
     candidate_build = _expected_build_metadata(root)
     assert old_spec_a["engine_source"] == released_build
-    expected_spec = {**old_spec_a, "engine_source": candidate_build}
+    current_off_defaults = {
+        "STATEFRAME_A9_BYTE_WALL_RECOVERY": "off",
+        "STATEFRAME_BYTE_WALL_DEGRADE": "off",
+    }
+    expected_environment = {**old_spec_a["environment"], **current_off_defaults, **env_overrides}
+    expected_sources = {**old_spec_a["environment_sources"],
+                        **dict.fromkeys(current_off_defaults, "runner:default-off"),
+                        **{key: f"ambient:{key}" for key in env_overrides}}
+    # The candidate publishes the context size it independently discovered from /props.
+    expected_capabilities = {
+        **old_spec_a["provider_capabilities"],
+        origin: {**old_spec_a["provider_capabilities"][origin], "context_tokens": provider_context_tokens},
+    }
+    expected_spec = {**old_spec_a, "engine_source": candidate_build,
+                     "environment": expected_environment, "environment_sources": expected_sources,
+                     "provider_capabilities": expected_capabilities}
     _assert_default_off_spec_parity(expected_spec, new_spec, old_a, endpoint_a, new_run, new_endpoint)
 
     planted_extra = {**new_spec, "planted_unexpected_spec_key": "must fail parity"}
     with pytest.raises(AssertionError, match="candidate added unexpected run-spec keys"):
         _assert_default_off_spec_parity(old_spec_a, planted_extra, old_a, endpoint_a, new_run, new_endpoint)
 
-    assert old_spec_a["environment"] == old_spec_b["environment"] == new_spec["environment"]
+    assert old_spec_a["environment"] == old_spec_b["environment"]
+    assert new_spec["environment"] == expected_environment
     assert old_child_env_a == old_child_env_b == new_child_env
     assert old_child_env_a["PYTHONHASHSEED"] == "0"
 
@@ -1932,14 +2077,16 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     assert old_summary_a["engine_source_hash"] == released_build["source_hash"]
     assert old_summary_a["engine_shipped_hash"] == released_build["shipped_hash"]
     expected_summary = {**old_summary_a, "engine_source_hash": candidate_build["source_hash"],
-                        "engine_shipped_hash": candidate_build["shipped_hash"]}
+                        "engine_shipped_hash": candidate_build["shipped_hash"],
+                        "provider_capabilities": expected_capabilities}
     _assert_default_off_timed_mapping_parity(
         expected_summary, new_summary, "wall_seconds", "summaries",
         candidate_only_keys=_DEFAULT_OFF_CANDIDATE_ONLY_SUMMARY_KEYS)
 
     for released_run, released_endpoint in ((old_a, endpoint_a), (old_b, endpoint_b)):
-        released_result_bytes = (released_run / "engine-result.json").read_bytes()
         candidate_result_bytes = (new_run / "engine-result.json").read_bytes()
+        released_result_bytes = _expected_default_off_result_bytes(
+            (released_run / "engine-result.json").read_bytes(), candidate_result_bytes, released_run, new_run)
         released_result = json.loads(released_result_bytes)
         candidate_result = json.loads(candidate_result_bytes)
         _assert_default_off_result_parity(released_result, candidate_result, released_run, released_endpoint,

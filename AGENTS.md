@@ -1,6 +1,6 @@
 # StateFrame: orientation for AI coding assistants and new developers
 
-StateFrame is an Open Agent Engine for local OpenAI-compatible model servers, built and measured on software engineering work. It never resends chat history: every model request is rebuilt from the system instructions, the tool definitions, the task, a typed state frame and the newest exchange, inside a fixed 33,344-token budget on a 65,536-token server slot.
+StateFrame is an Open Agent Engine for local OpenAI-compatible model servers, built and measured on software engineering work. Each request is rebuilt from the system instructions, tool definitions, task, typed state frame and newest exchange. The default profile starts with a 28,512-token prompt budget on a 65,536-token server slot. See [endpoint sizing](docs/guide/running.md) for the capacity rules.
 
 ## Repository map
 

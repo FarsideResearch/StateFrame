@@ -6,6 +6,8 @@ import copy
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from kernel_cache_layout_candidate import (
     FINAL_SOURCE_ORDER_STATE_ATTR,
     _order_final_source_windows,
@@ -14,13 +16,13 @@ from kernel_cache_layout_candidate import (
 from kernel_request_source_window import MODEL_WINDOW_SCHEMA
 
 
-def _window(path: str, revision: str, value: str) -> dict[str, str]:
+def _window(path: str, revision: str, value: str, *, start_line: int = 1) -> dict[str, str]:
     metadata = {
         "schema": MODEL_WINDOW_SCHEMA,
         "path": path,
         "owner": "recent_editable_read",
         "revision": revision,
-        "ranges": [{"start_line": 1, "end_line": 1}],
+        "ranges": [{"start_line": start_line, "end_line": start_line}],
         "total_lines": 1,
         "status": "complete",
     }
@@ -29,14 +31,15 @@ def _window(path: str, revision: str, value: str) -> dict[str, str]:
         "[Model source window]",
         json.dumps(metadata, sort_keys=True, separators=(",", ":")),
         "[Source window content]",
-        "--- source lines 1-1 ---",
+        f"--- source lines {start_line}-{start_line} ---",
         value,
         "[End source window]",
     ))
     return {"role": "user", "content": content}
 
 
-def _body(names: tuple[str, ...], *, changed: str | None = None) -> dict[str, object]:
+def _body(names: tuple[str, ...], *, changed: str | None = None,
+          first_start: int = 1) -> dict[str, object]:
     windows = []
     for name in names:
         path = f"pkg/{name}.py"
@@ -45,7 +48,8 @@ def _body(names: tuple[str, ...], *, changed: str | None = None) -> dict[str, ob
         if name == changed:
             revision = f"revision-{name}-changed"
             value = f"VALUE = '{name} changed'"
-        windows.append(_window(path, revision, value))
+        windows.append(_window(path, revision, value,
+                               start_line=first_start if not windows else 1))
     return {"messages": [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "Task: retain source order"},
@@ -86,20 +90,45 @@ def test_eviction_removes_order_and_reintroduction_appends_after_current_windows
     ]
 
 
-def test_checkpoint_resume_reproduces_next_source_order_bytes(monkeypatch):
-    from kernel_continuation_restart import restore_runtime_field_values, runtime_fields
+def test_changed_range_appends_after_unchanged_source_windows():
+    runtime = SimpleNamespace()
+    original = _advance(runtime, _body(("a", "b", "c", "d")))
+    updated = _advance(runtime, _body(("a", "b", "c", "d"), first_start=2))
 
+    assert _paths(updated) == ["pkg/b.py", "pkg/c.py", "pkg/d.py", "pkg/a.py"]
+
+    original_content = {
+        path: row["content"]
+        for path, row in zip(_paths(original), original["messages"][2:])
+    }
+    updated_content = {
+        path: row["content"]
+        for path, row in zip(_paths(updated), updated["messages"][2:])
+    }
+    for path in ("pkg/b.py", "pkg/c.py", "pkg/d.py"):
+        assert updated_content[path].encode("utf-8") == \
+            original_content[path].encode("utf-8")
+
+
+@pytest.mark.parametrize("allocator", ["off", "on"])
+def test_checkpoint_resume_reproduces_next_source_order_bytes(monkeypatch, allocator):
+    from kernel_continuation_restart import restore_runtime_field_values, snapshot_runtime_field_values
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     monkeypatch.setenv("STATEFRAME_FINAL_CACHE_LAYOUT", "on")
     monkeypatch.setenv("STATEFRAME_STABLE_WIRE", "off")
     monkeypatch.setattr("kernel_continuation_restart.RUNTIME_FIELDS", ("sentinel",))
 
     original = SimpleNamespace(sentinel=None)
     _advance(original, _body(("a", "b")))
-    saved = {name: copy.deepcopy(getattr(original, name)) for name in runtime_fields(original)}
+    saved = json.loads(json.dumps(snapshot_runtime_field_values(original)))
+    assert ("working_set_state" in saved) == (allocator == "on")
     assert FINAL_SOURCE_ORDER_STATE_ATTR in saved
 
     resumed = SimpleNamespace(sentinel=None)
     restore_runtime_field_values(resumed, saved)
+    if allocator == "on":
+        assert resumed.working_set_state.checkpoint() == original.working_set_state.checkpoint()
     assert getattr(resumed, FINAL_SOURCE_ORDER_STATE_ATTR) == \
         getattr(original, FINAL_SOURCE_ORDER_STATE_ATTR)
 

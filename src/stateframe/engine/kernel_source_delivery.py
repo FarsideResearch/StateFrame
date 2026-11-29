@@ -62,6 +62,8 @@ def decode_source(raw: bytes) -> tuple[str, bool, str | None]:
 
 DEFAULT_MAX_LINES = 120
 MAX_READ_LINES = 1000
+# Whole-source requests are fitted later, within the working-set source bound.
+MAX_WHOLE_SOURCE_BYTES = 2_000_000
 DEFAULT_MAX_CHARS = 12000
 MAX_READ_CHARS = 64000
 MIN_READ_CHARS = 512
@@ -113,6 +115,7 @@ class NormalizedReadRequest:
     max_chars: int
     max_bytes: int | None
     identity_arguments: Mapping[str, object]
+    whole_file: bool = False
 
 
 def _read_integer(value: object, *, field: str, minimum: int,
@@ -136,6 +139,8 @@ def _read_integer(value: object, *, field: str, minimum: int,
 def normalize_read_request(args: object, *, default_start_line: int = 1,
                            page_line_limit: int | None = None,
                            page_byte_limit: int | None = None,
+                           prefer_full_range: bool = False,
+                           whole_file: bool = False,
                            ) -> NormalizedReadRequest:
     """Validate read coordinates and apply an optional internal page-line budget."""
     options = dict(args) if isinstance(args, Mapping) else {}
@@ -212,8 +217,12 @@ def normalize_read_request(args: object, *, default_start_line: int = 1,
                                 "symbol must be a non-empty string.")
 
     max_chars = _read_integer(
-        options.get("max_chars") if options.get("max_chars") not in (None, "") else DEFAULT_MAX_CHARS,
+        options.get("max_chars") if options.get("max_chars") not in (None, "") else (
+            MAX_READ_CHARS if prefer_full_range else DEFAULT_MAX_CHARS),
         field="max_chars", minimum=MIN_READ_CHARS, maximum=MAX_READ_CHARS)
+    if whole_file:
+        max_chars = MAX_WHOLE_SOURCE_BYTES
+        page_byte_limit = MAX_WHOLE_SOURCE_BYTES
     if end_present:
         end_number = _read_integer(end, field="end_line", minimum=1, maximum=10**9)
         if end_number < start_number:
@@ -228,11 +237,15 @@ def normalize_read_request(args: object, *, default_start_line: int = 1,
     else:
         end_number = None
         default_max_lines = (
-            page_line_limit if page_line_limit is not None else DEFAULT_MAX_LINES
+            page_line_limit if page_line_limit is not None else (
+                MAX_READ_LINES if prefer_full_range else DEFAULT_MAX_LINES)
         )
         max_lines = _read_integer(
             options.get("max_lines") if explicit_max_lines else default_max_lines,
             field="max_lines", minimum=1, maximum=MAX_READ_LINES)
+        if whole_file:
+            # A source byte can contain at most one complete line.
+            max_lines = MAX_WHOLE_SOURCE_BYTES
         if page_line_limit is not None:
             max_lines = min(max_lines, page_line_limit)
         mode = "cursor" if cursor_present else "symbol" if symbol_present else "lines"
@@ -284,6 +297,7 @@ def normalize_read_request(args: object, *, default_start_line: int = 1,
         max_chars=max_chars,
         max_bytes=page_byte_limit,
         identity_arguments=identity,
+        whole_file=whole_file,
     )
 
 
@@ -671,6 +685,8 @@ def deliver_source(raw: bytes, display: str, start: int, *, args: object,
         "max_lines": request.max_lines,
         "max_chars": request.max_chars,
     }
+    if request.whole_file:
+        requested_range["end_line"] = total
     effective_range = {
         "start_line": requested_line, "end_line": end_line + 1,
         "start_column": requested_column, "end_column": end_column,

@@ -60,7 +60,7 @@ def test_feature_off_raw_request_parity(tmp_path):
                 "--repo",
                 str(repo),
                 "--task",
-                "Inspect VALUE.",
+                "Inspect sample.py and report the value of VALUE.",
                 "--endpoint",
                 f"http://127.0.0.1:{server.server_port}/v1",
                 "--model",

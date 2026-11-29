@@ -399,6 +399,8 @@ def _collapse_to_canonical_receipts(
             "receipt_id": handle,
             "full_output_handle": canonical.get("full_output_handle") or handle,
             "execution_id": str(canonical.get("execution_id") or ""),
+            "execution_complete": canonical.get("execution_complete") is True,
+            "selector": canonical.get("selector"),
             "selector_scope": list(canonical.get("selector_scope") or ()),
         })
         for key in ("stdout_bytes", "stderr_bytes", "stdout_omitted_bytes",
@@ -664,8 +666,8 @@ def _pin_bytes(lines: Sequence[str]) -> int:
     return len("\n".join(lines).encode("utf-8"))
 
 
-def _task_contains_clause(task: str, clause: str) -> bool:
-    if len(clause) < 40:
+def _task_contains_clause(task: str, clause: str, *, minimum: int = 40) -> bool:
+    if len(clause) < minimum:
         return False
     pattern_parts = []
     for index, char in enumerate(clause):
@@ -744,6 +746,40 @@ def _witness_pin_row(runtime: object, tools: object) -> str | None:
 
 
 _MAX_ACTION_CHILDREN = 4
+
+
+def _completed_scoped_selector(row: Mapping[str, object]) -> tuple[tuple[str, ...], str] | None:
+    scope = row.get("selector_scope")
+    selector = row.get("selector")
+    if (row.get("execution_complete") is True and isinstance(scope, list) and len(scope) > 1
+            and isinstance(selector, str) and selector in scope and all(isinstance(item, str) for item in scope)):
+        return tuple(scope), selector
+    return None
+
+
+def _unresolved_historical_failures(
+        failures: Sequence[Mapping[str, object]], current_checks: Sequence[Mapping[str, object]],
+        selected: Mapping[str, object],
+) -> list[Mapping[str, object]]:
+    # A multi-selector action can fail on an intermediate revision. Each
+    # completed child only supersedes failures for its own selector and scope.
+    latest = {}
+    for row in current_checks:
+        identity = _completed_scoped_selector(row)
+        if identity is not None and _number(row.get("ordinal")) > _number(latest.get(identity, {}).get("ordinal")):
+            latest[identity] = row
+
+    result = []
+    for failure in failures:
+        if failure is selected:
+            continue
+        successor = latest.get(_completed_scoped_selector(failure))
+        if (successor is not None and successor.get("status") == "PASS"
+                and successor.get("revision") != failure.get("revision")
+                and _number(successor.get("ordinal")) > _number(failure.get("ordinal"))):
+            continue
+        result.append(failure)
+    return result
 
 
 def _action_check_output(selected: Mapping[str, object], checks: Sequence[Mapping[str, object]]) -> str:
@@ -861,7 +897,7 @@ def render_evidence_pin(
             + "; assertion_context_omitted_bytes="
             + str(selected.get("assertion_context_omitted_bytes", 0)),
         )
-    historical_failures = [row for row in failures if row is not selected]
+    historical_failures = _unresolved_historical_failures(failures, current_checks, selected)
     if historical_failures:
         historical = max(historical_failures, key=lambda row: int(row.get("ordinal", -1)))
         historical_revision = str(historical.get("revision") or "UNKNOWN")
@@ -877,16 +913,19 @@ def render_evidence_pin(
     witness_row = _witness_pin_row(runtime, tools)
     if witness_row:
         lines.append("witness_operation=" + witness_row)
-    if brief and not requirements:
+    from kernel_read_receipts import source_first_enabled
+    source_first = source_first_enabled()
+    if brief and not requirements and not (source_first and brief in (task_text or "")):
         lines.append("requirements_source=" + _clip(brief, 1400))
-    deduplicate_clauses = pin_dedup_enabled() and isinstance(task_text, str)
+    deduplicate_clauses = (pin_dedup_enabled() or source_first) and isinstance(task_text, str)
     requirement_lines: list[str] = []
     deduplicated_requirement_lines: list[str] = []
     for row in requirements:
         clause = row["clause"]
         line = f"- {row['id']}"
         deduplicated_line = line
-        duplicate_text = deduplicate_clauses and _task_contains_clause(task_text or "", clause)
+        duplicate_text = deduplicate_clauses and _task_contains_clause(
+            task_text or "", clause, minimum=1 if source_first else 40)
         line += f" verbatim={clause}"
         if not duplicate_text:
             deduplicated_line += f" verbatim={clause}"
@@ -907,6 +946,8 @@ def render_evidence_pin(
     deduplicated_requirement_lines = [
         neutralize_pin_body(line) for line in deduplicated_requirement_lines
     ]
+    if source_first and deduplicate_clauses:
+        requirement_lines = deduplicated_requirement_lines
     retrieval_handle = neutralize_pin_body(retrieval_handle)
     full_candidate = [*lines, *requirement_lines, EVIDENCE_END]
     if _pin_bytes(full_candidate) <= EVIDENCE_MAX_BYTES:
@@ -930,8 +971,11 @@ def render_evidence_pin(
             + "; requirements_retrieval_handle=" + retrieval_handle
             + "; retrieval_action=" + retrieval_action
         )
-        candidate = [*lines, *selected_lines, requirement_line, marker, EVIDENCE_END]
-        candidate = _fit_pin_core(candidate[:-1], end=EVIDENCE_END)
+        candidate = [*lines, *candidate_selected_lines, marker]
+        # With the full task on the wire, an extra requirement row must fit
+        # alongside the check output that explains the current failure.
+        if not source_first:
+            candidate = _fit_pin_core(candidate, end=EVIDENCE_END)
         if _pin_bytes([*candidate, EVIDENCE_END]) <= EVIDENCE_MAX_BYTES:
             selected_lines.append(requirement_line)
             selected_indices.append(index)
@@ -1138,7 +1182,8 @@ def append_evidence_pin(runtime: object, messages: Sequence[dict], tools: object
         _remove_evidence_pin_blocks(result, preserve_stateframe=preserve_stateframe)
         task_text = _outgoing_task_text(result)
     else:
-        task_text = None
+        from kernel_read_receipts import source_first_enabled
+        task_text = _outgoing_task_text(result) if source_first_enabled() else None
     if selected_mode == "shadow":
         panel = render_evidence_pin(
             runtime, tools, frame=frame, include_framefit_journal=False,

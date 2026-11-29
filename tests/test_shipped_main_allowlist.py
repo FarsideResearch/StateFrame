@@ -33,6 +33,7 @@ ALLOWLIST = {
     "stateframe/engine/kernel_exec_supervisor.py": "execution supervisor child process",
     "stateframe/engine/kernel_fanout_continuation.py": "fanout continuation diagnostic command",
     "stateframe/engine/kernel_hook_driver.py": "sandbox hook child process",
+    "stateframe/engine/kernel_hook_wiring.py": "pinned hook audit bundle writer",
     "stateframe/engine/kernel_liveness.py": "liveness diagnostic",
     "stateframe/engine/kernel_release_switch_registry.py": "release registry maintenance command",
     "stateframe/engine/kernel_stateframe_thinking_router.py": "operator routing command",
@@ -139,9 +140,11 @@ def missing_launch_sites(
         tree = ast.parse(sources.get(caller, b""), filename=caller)
         targets = {node.value for node in ast.walk(tree)
                    if isinstance(node, ast.Constant) and isinstance(node.value, str)}
-        if target not in targets or not _LaunchBindings(launch, name).check(
-            tree.body, {"__file__": {caller}},
-        ):
+        live = _LaunchBindings(launch, name).check(tree.body, {"__file__": {caller}})
+        if (not live and name == "stateframe/_child.py" and caller == "stateframe/runner.py"
+                and launch == "subprocess.Popen"):
+            live = _runner_child_launch_is_live(tree, target)
+        if target not in targets or not live:
             missing.append(name)
     return missing
 
@@ -359,6 +362,145 @@ class _LaunchBindings:
                     for key in set().union(*(branch.keys() for branch in branches)):
                         bindings[key] = set().union(*(branch.get(key, set()) for branch in branches))
         return found
+
+
+def _runner_child_launch_is_live(tree: ast.Module, target: str) -> bool:
+    """Follow runner's delegated Linux bootstrap to the reviewed child file."""
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    launcher = functions.get("_engine_child_launch")
+    driver = functions.get("drive")
+    if launcher is None or driver is None:
+        return False
+
+    bindings = {"__file__": {"stateframe/runner.py"}}
+    _LaunchBindings("subprocess.Popen", "stateframe/_child.py").check(tree.body, bindings)
+    if "stateframe/_child.py" not in bindings.get("CHILD", set()):
+        return False
+
+    bootstrap_witness = False
+    linux_return_witness = False
+    direct_command_witness = False
+    direct_return_witness = False
+    for node in ast.walk(launcher):
+        if isinstance(node, ast.Assign):
+            assigned = {name.id for target_node in node.targets for name in ast.walk(target_node)
+                        if isinstance(name, ast.Name)}
+            if "bootstrap" in assigned and isinstance(node.value, ast.JoinedStr):
+                literal = "".join(part.value for part in node.value.values
+                                  if isinstance(part, ast.Constant) and isinstance(part.value, str))
+                expressions = {ast.unparse(part.value) for part in node.value.values
+                               if isinstance(part, ast.FormattedValue)}
+                bootstrap_witness = (
+                    "runpy.run_path(" in literal and "run_name='__main__'" in literal
+                    and "str(CHILD)" in expressions
+                )
+            if "command" in assigned and isinstance(node.value, ast.List):
+                command = [ast.unparse(item) for item in node.value.elts]
+                direct_command_witness |= command[:3] == ["str(options.python)", "'-B'", "str(CHILD)"]
+        elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) and node.value.elts:
+            command = node.value.elts[0]
+            if isinstance(command, ast.List):
+                items = command.elts
+                linux_return_witness |= (
+                    len(items) >= 5 and isinstance(items[1], ast.Constant) and items[1].value == "-B"
+                    and isinstance(items[2], ast.Constant) and items[2].value == "-c"
+                    and isinstance(items[3], ast.Name) and items[3].id == "bootstrap"
+                    and isinstance(items[4], ast.Constant) and items[4].value == target
+                )
+            elif isinstance(command, ast.Name) and command.id == "command":
+                direct_return_witness = True
+
+    def binds_command(node: ast.AST) -> bool:
+        return any(isinstance(name, ast.Name) and name.id == "command" for name in ast.walk(node))
+
+    def executable_nodes(statement: ast.stmt):
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        pending = [statement]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            yield node
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+    helper_binding_index = next((index for index, node in enumerate(driver.body)
+                                 if isinstance(node, ast.Assign)
+                                 and node.targets and binds_command(node.targets[0])
+                                 and isinstance(node.value, ast.Call)
+                                 and ast.unparse(node.value.func) == "_engine_child_launch"), None)
+    launch_site = next(
+        ((index, node) for index, statement in enumerate(driver.body)
+         for node in executable_nodes(statement)
+         if isinstance(node, ast.Call) and ast.unparse(node.func) == "subprocess.Popen"
+         and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == "command"),
+        None,
+    )
+    if helper_binding_index is None or launch_site is None:
+        return False
+    popen_index, popen = launch_site
+    if helper_binding_index >= popen_index:
+        return False
+
+    def rebinds_command(node: ast.AST) -> bool:
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            return any(binds_command(target) for target in node.targets)
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            return binds_command(node.target)
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and binds_command(node.func.value))
+
+    # Inspect the launch's enclosing block up to the call itself, including
+    # nested statements that can overwrite argv before it is evaluated.
+    launch_start = (popen.lineno, popen.col_offset)
+    command_survives = not any(
+        rebinds_command(node) and (node.end_lineno, node.end_col_offset) <= launch_start
+        for statement in driver.body[helper_binding_index + 1:popen_index + 1]
+        for node in executable_nodes(statement)
+    )
+    return (bootstrap_witness and linux_return_witness and direct_command_witness
+            and direct_return_witness and command_survives)
+
+
+@pytest.mark.parametrize("position", ["driver-body", "before-popen", "after-popen"])
+def test_runner_launch_tracks_command_overwrites_at_popen(position: str) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    caller, target, launch = PROCESS_LAUNCH_SITES["stateframe/_child.py"]
+    tree = ast.parse((repo / "src" / caller).read_bytes(), filename=caller)
+    driver = next(node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == "drive")
+    if position != "driver-body":
+        block = next(
+            node.body for node in driver.body if isinstance(node, ast.With)
+            and any(isinstance(child, ast.Call) and ast.unparse(child.func) == launch
+                    for child in ast.walk(node))
+        )
+        insertion = next(
+            index for index, node in enumerate(block)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == launch
+        )
+        if position == "after-popen":
+            insertion += 1
+    else:
+        block = driver.body
+        insertion = 1 + next(
+            index for index, node in enumerate(block)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_engine_child_launch"
+        )
+    block.insert(insertion, ast.Assign(
+        targets=[ast.Name(id="command", ctx=ast.Store())],
+        value=ast.List(elts=[ast.Constant(value=value)
+                             for value in ("python", "-c", "pass")],
+                       ctx=ast.Load()),
+    ))
+
+    expected = [] if position == "after-popen" else ["stateframe/_child.py"]
+    assert missing_launch_sites(
+        {caller: ast.unparse(ast.fix_missing_locations(tree)).encode()},
+        {"stateframe/_child.py": (caller, target, launch)},
+    ) == expected
 
 
 def test_launch_sites_require_live_code_not_comments_or_imports() -> None:

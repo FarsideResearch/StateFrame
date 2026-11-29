@@ -1703,6 +1703,58 @@
       "stability": "internal"
     },
     {
+      "file": "requests/NNNN.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [
+        {
+          "name": "request",
+          "type": "integer",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "turn",
+          "type": "integer|null",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "request_id",
+          "type": "string|null",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "messages",
+          "type": "array<object>",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "tools",
+          "type": "array<object>",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "presentation",
+          "type": "object",
+          "since": "unknown",
+          "stable": false,
+          "optional": false
+        }
+      ],
+      "condition": "Present after preflight until finished-run storage seals the request records.",
+      "stability": "internal"
+    },
+    {
       "file": "requests.pack.xz",
       "format": "xz",
       "optional": true,

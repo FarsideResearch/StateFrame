@@ -1,0 +1,1293 @@
+{
+  "request_id": "c74003f98a83841908c0",
+  "request_step": null,
+  "messages": [
+    {
+      "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Make the code changes the task requires. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes.",
+      "role": "system"
+    },
+    {
+      "content": "Task: # Feature request: online profile schema migration\n\nReplace the all-at-once cutover with an online migration from `display_name`\nto `first_name` and `last_name`. Existing readers and writers must keep working\nwhile rows are being converted. Progress must survive process reconstruction,\nand the migration must remain reversible after modern writes begin.\n\n## Public interfaces\n\nAdd `OnlineMigration(store, repository=None)` with `start()`,\n`backfill(limit)`, `finish()`, `rollback()`, and `status()` methods. `start`,\n`finish`, `rollback`, and `status` return `MigrationStatus`; `backfill` returns\n`BackfillProgress`. `MigrationPhase` has the values `legacy`, `backfilling`,\nand `modern`. `BackfillProgress` exposes `examined`, `migrated`, `cursor`, and\n`complete`. Define `OnlineMigration` in `migration.runner` and export it,\n`MigrationError`, `SchemaMismatch`, and `BackfillProgress` from `migration`.\n\nUse the existing `MemoryProfileStore` as the injectable storage contract. Its\n`transaction()` boundary is atomic. `inject_crash(boundary, commit_number=1)`\ncounts successive store transactions reaching a commit boundary after arming,\nstarting at 1, and is one-shot. `boundary` is `before_commit` or\n`after_commit`. The selected transaction raises `InjectedCrash`; a\n`before_commit` crash persists none of its changes, while an `after_commit`\ncrash raises only after every mutation in that transaction is durable.\nReconstructing `OnlineMigration` with the same store\nrepresents process restart. Tests may inject a barrier-controlled store;\nelapsed sleeps are not part of the contract. When `repository` is omitted,\nthe migration creates a `ProfileRepository` over `store`; a supplied\nrepository must use the same store or construction raises `ValueError`.\n\nThe existing `ProfileRepository.create(profile_id, display_name)`,\n`update_display_name(profile_id, display_name)`, `read(profile_id)`,\n`delete(profile_id)`, `list_profiles()`, and `OfflineMigration.run()` remain\npublic. Name canonicalization stays as documented in `repo/README.md`.\n\n## Requirements\n\n1. A fresh store is in schema version 1 and phase `legacy`. In that phase a\n   profile row has `display_name`, and repository create, update, and read\n   retain their existing behavior. `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\")`. `status()` returns the current store\n   `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`,\n   cursor zero, and high-water zero.\n2. `start()` in phase `legacy` requires schema version 1, records the largest\n   profile id present as `high_water` (zero for an empty store), sets phase to\n   `backfilling`, and returns a status with cursor zero. The schema version\n   remains 1. It does not change or remove any profile row. Calling `start()`\n   again while `backfilling` returns\n   the existing status without resetting progress or `high_water`.\n3. Calling `start()` in phase `modern`, or starting from a schema version\n   other than 1 while phase is `legacy`, raises `MigrationError` without\n   changing rows, schema version, or status.\n4. While phase is `backfilling`, schema version remains 1 and\n   `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\", \"first_name\", \"last_name\")`. Every\n   successful repository create or update stores the same canonical name in\n   both `display_name` and the normalized\n   `first_name`/`last_name` fields. This applies to identifiers above\n   `high_water` as well as existing identifiers.\n5. While phase is `backfilling`, `read()` uses normalized fields when both are\n   present. If either normalized field is absent and `display_name` exists,\n   it reads the legacy value. If both normalized fields are present but the\n   pair is invalid under clause 7, it raises `SchemaMismatch` even when a\n   valid legacy value is also present. If no complete usable representation\n   exists, it raises `SchemaMismatch`.\n6. `backfill(limit)` requires phase `backfilling` and a positive integer\n   `limit`; booleans and floats are not integers for this validation. It\n   examines at most `limit` existing profile ids greater than the saved cursor\n   and no greater than `high_water`, in ascending numeric order. It reports\n   the number examined and the number of rows whose two normalized fields\n   were not both present before the call. Outside `backfilling`, it raises\n   `MigrationError` without changing data or status.\n7. A normalized name pair is valid when both fields are strings,\n   `first_name` is exactly one non-whitespace token, and `last_name` is empty\n   or equals `\" \".join(last_name.split())`; `first_name` must also equal\n   `\" \".join(first_name.split())`. An examined row with a valid pair is not\n   counted as migrated and its current name is not overwritten. A row with\n   absent or partial normalized fields and a valid legacy value gains a\n   complete pair derived from that value. A complete but invalid pair, or an\n   absent or partial pair without a valid legacy value, raises\n   `SchemaMismatch` and changes nothing.\n8. The returned cursor is the last examined id; if there are no remaining\n   ids, it becomes `high_water`. `complete` is true exactly when no unexamined\n   id at or below `high_water` remains. A deleted row is not recreated.\n9. Row changes and checkpoint changes for one `backfill` call are atomic. A\n   `before_commit` crash leaves all rows and the saved cursor as they were\n   before that call. An `after_commit` crash leaves all row changes and the\n   advanced cursor durable together. Reconstructed migration state resumes\n   after the last committed cursor without skipping an unconverted row.\n10. A malformed legacy row makes `backfill` raise `SchemaMismatch`; no row in\n   that call is partially changed and the cursor does not advance.\n11. Repository writes and a backfill call may overlap. Their row changes are\n    serialized by the store. If the repository write commits later, its value\n    is the final value. If backfill commits later, it must detect an already\n    dual-written row and preserve that value. In either order, the legacy and\n    normalized representations agree with the latest committed repository\n    write; backfill must not restore a superseded name.\n12. For an empty store, `start()` records high-water zero and the first\n    positive-limit `backfill()` returns complete progress with zero examined,\n    zero migrated, and cursor zero.\n13. `finish()` is allowed only in phase `backfilling`, after all ids through\n    `high_water` are examined and every current row has valid normalized\n    fields. It atomically removes `display_name` from all rows, sets schema\n    version 2, sets phase `modern`, and returns status with cursor equal to\n    `high_water`. If the preconditions fail, it raises `MigrationError` and\n   changes nothing. With `high_water` zero, the all-ids-examined precondition\n   is true at cursor zero without a prior backfill call. Calling `finish()`\n   again in `modern` is an idempotent no-op returning the current status.\n14. In phase `modern`, repository create and update write only normalized\n    columns, and read uses those columns. An invalid normalized pair raises\n    `SchemaMismatch`. Schema version is 2 and `SchemaCatalog.columns` is\n    exactly `(\"profile_id\", \"first_name\", \"last_name\")`.\n15. `rollback()` from `backfilling` or `modern` atomically converts every row\n    to the legacy shape and sets schema version 1 and phase `legacy`. For a\n    row with valid normalized fields, those fields define its canonical\n    `display_name`; otherwise a valid legacy field is canonicalized using the\n    existing name codec and retained. It removes\n    normalized columns and resets cursor and high-water to zero. Profile ids\n    and public `Profile` values are preserved. Calling `rollback()` in\n    `legacy` is an idempotent no-op.\n16. If rollback encounters a row with neither usable representation, it\n    raises `SchemaMismatch` and leaves all rows, schema metadata, and progress\n    unchanged.\n17. A before-commit crash during `finish()` or `rollback()` changes nothing;\n    an after-commit crash leaves the complete new phase, schema version, and\n    row shapes visible together. Reconstructed components read that committed\n    state consistently.\n18. `OfflineMigration.run()` remains a no-op when schema version is 2. It\n    raises `MigrationError` without modifying data if called during phase\n    `backfilling`; its existing version-1 all-at-once behavior otherwise\n    remains compatible.\n19. Invalid limits, invalid phase transitions, malformed rows, and crashes\n    must not leave a partially advanced schema or progress record.\n20. Repository create, update, and delete operations are serialized with\n    `start()`, `finish()`, and `rollback()`. A write committed before a phase\n    transition is included in that transition; a write committed after it\n    uses the new phase's row shape. A delete committed before a transition remains deleted.\n    A read overlapping a successful transition returns a complete public\n    `Profile` or `ProfileNotFound` if the row was deleted; it never fails only\n    because the row shape changed during the read.\n\n## Clarifications\n\n- Clause 8: the call that examines the last remaining ID stores `high_water` as\n  the cursor in that same call. A call that finds no remaining ID also stores\n  `high_water`. \"Remaining\" means IDs above the cursor that still exist when the\n  call runs, so IDs that were deleted do not hold the cursor back.\n- For `finish`, \"all IDs examined\" means the stored cursor equals `high_water`.\n\nentry_point: {\"function\": \"\", \"path\": \"migration/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=17 truncated=false\n- migration/ type=directory size=unknown\n- README.md type=file size=1501\n- tests/ type=directory size=unknown\n- migration/__init__.py type=file size=824\n- migration/codec.py type=file size=1921\n- migration/repository.py type=file size=2881\n- migration/runner.py type=file size=1568\n- migration/schema.py type=file size=1207\n- migration/store.py type=file size=6900\n- migration/types.py type=file size=1727\n- tests/__init__.py type=file size=65\n- tests/test_codec.py type=file size=1715\n- tests/test_repository.py type=file size=10540\n- tests/test_runner.py type=file size=5748\n- tests/test_schema.py type=file size=2798\n- tests/test_store_concurrency.py type=file size=2269\n- tests/visible/ type=directory size=unknown\nRepository signatures (bounded, task-ranked):\n## Repository Map (12 files, text-scan fallback)\n\nmigration/codec.py:\n  def normalize_display_name(value: str) -> str:\n  def decode_display_name(value: str) -> tuple[str, str]:\n  def encode_display_name(first_name: str, last_name: str) -> str:\n  def decode_row(row: dict[str, object]) -> tuple[str, str]:\n\nmigration/repository.py:\n  class ProfileRepository:\n  def __init__(self, store: MemoryProfileStore, catalog: SchemaCatalog | None = None) -> None:\n  def create(self, profile_id: int, display_name: str) -> Profile:\n  def read(self, profile_id: int) -> Profile:\n  def update_display_name(self, profile_id: int, display_name: str) -> Profile:\n  def delete(self, profile_id: int) -> bool:\n  def list_profiles(self) -> list[Profile]:\n  def count(self) -> int:\n  def _split(value: str) -> tuple[str, str]:\n\nmigration/runner.py:\n  class OfflineMigration:\n  def __init__(self, store: MemoryProfileStore, catalog: SchemaCatalog | None = None) -> None:\n  def run(self) -> int:\n\nmigration/schema.py:\n  class SchemaCatalog:\n  def __init__(self, store: MemoryProfileStore) -> None:\n  def version(self) -> int:\n  def columns(self) -> tuple[str, ...]:\n  def set_version(self, version: int) -> None:\n  def has_column(self, column: str) -> bool:\n  def require_column(self, column: str) -> None:\n\nmigration/store.py:\n  class InjectedCrash(RuntimeError):\n  class MemoryProfileStore:\n  def __init__(self) -> None:\n  def inject_crash(self, boundary: str, commit_number: int = 1) -> None:\n  def clear_crash(self) -> None:\n  def transaction(self) -> Iterator[MemoryProfileStore]:\n  def _advance_commit(self) -> str | None:\n  def _restore(self, snapshot: tuple[dict[int, dict[str, object]], int, MigrationStatus | None]) -> None:\n  def insert(self, profile_id: int, row: dict[str, object]) -> None:\n  def get(self, profile_id: int) -> dict[str, object] | None:\n  def require(self, profile_id: int) -> di\n\nmigration/types.py:\n  class MigrationError(Exception):\n  class ProfileNotFound(MigrationError):\n  class SchemaMismatch(MigrationError):\n  class MigrationPhase(str, Enum):\n  class Profile:\n  def display_name(self) -> str:\n  class MigrationStatus:\n  class BackfillProgress:\n  def validate_profile_id(profile_id: int) -> int:\n  def validate_name(value: str, field_name: str) -> str:\n[repo map trimmed: 6 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_feature_shape.py\nRun from the repository root exactly: pytest tests/visible/test_feature_shape.py (agent tool selector: run_tests(target='tests/visible/test_feature_shape.py'))\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver.",
+      "role": "user"
+    },
+    {
+      "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"host_authority\":\"unchanged\",\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"55ff9b7072f6\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"completion\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"},\"done_permission\":{\"evidence_count\":1,\"state\":\"DENY\"},\"edit_authority\":{\"editable_paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]},\"framefit5\":{\"action_ledger\":{\"applied_edits\":[{\"action_kind\":\"edit\",\"edit_receipt\":\"67d4d9e50510572d1101\",\"file\":\"migration/runner.py\",\"request_id\":\"270d9e3d73c89134f538\",\"result_class\":\"APPLIED\",\"turn\":0,\"workspace_revision\":0}],\"edits\":[],\"journal_verdict\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":\"check-receipt:007c66a5db80325e864b0ecb\",\"current_revision\":\"sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\",\"line\":\"LAST FAIL at rev sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":\"FAIL\",\"tested_revision\":\"sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\"},\"last_test\":{\"revision\":\"sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\",\"target\":\"tests/visible/test_feature_shape.py\",\"verdict\":\"RED\"},\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[{\"kind\":\"assistant_note\",\"text\":\"Looking at the failing test and the requirements, I need to:\\n1. Fix `OfflineMigration.run()` to raise `MigrationError` when in `backfilling` phase\\n2. Implement the full `OnlineMigration` class with dual-writes during backfilling\\n3. Update the repository to handle the backfilling phase correctly\\n\\nLet me start by fixing the existing test and then implementing the full solution.\",\"text_sha256\":\"fe5abd10bf31373f83cb72d453a46a699d749b3cffe39aa5e97e3df8b7c29032\",\"turn_index\":0},{\"argument_sha256\":\"f1a900e06f173f5390aedb57a2217d766772cba806af89447bef418a37f7a30e\",\"argument_size_bytes\":13594,\"call_id\":\"native_270d9e3d73c89134f538_0\",\"kind\":\"bounded_action_receipt\",\"outcome\":\"APPLIED\",\"path\":\"migration/runner.py\",\"result_first_line\":\"str_replace applied.\",\"result_sha256\":\"66723b726661a39800bf3d2c28a08fb325c9dc9bb584ebb2b07c878e39566ee3\",\"result_size_bytes\":1078,\"schema\":\"stateframe-bounded-action-receipt/1\",\"tool\":\"str_replace\",\"turn_index\":0},{\"arguments\":{\"target\":\"tests/visible/test_feature_shape.py\"},\"call_id\":\"native_270d9e3d73c89134f538_0:auto_verify\",\"kind\":\"unclassified_tool_action\",\"result_chars\":1399,\"result_receipt\":\"pytest exit 1 — multi-selector oracle (1 selectors)\",\"result_sha256\":\"f09dbd205c9a871de44fbf0f0dd71d38871e7918032e9c650809239eed493d09\",\"tool\":\"run_tests\",\"turn_index\":1}]},\"applied_edits\":[{\"action_kind\":\"edit\",\"edit_receipt\":\"67d4d9e50510572d1101\",\"file\":\"migration/runner.py\",\"request_id\":\"270d9e3d73c89134f538\",\"result_class\":\"APPLIED\",\"turn\":0,\"workspace_revision\":0}],\"established_facts\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":11475,\"deduplicated_count\":0,\"heads\":[{\"content\":\"\\\"\\\"\\\"Existing offline migration runner and online migration lifecycle.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nimport logging\\nfrom typing import Iterator\\n\\nfrom .codec import decode_display_name, decode_row, encode_display_name, normalize_display_name\\nfrom .schema import SchemaCatalog\\nfrom .store import MemoryProfileStore\\nfrom .types import (\\n    BackfillProgress,\\n    MigrationError,\\n    MigrationPhase,\\n    MigrationStatus,\\n    Profile,\\n    SchemaMismatch,\\n    validate_name,\\n    validate_profile_id,\\n)\\n\\nlogger = logging.getLogger(__name__)\\n\\n\\nclass OfflineMigration:\\n    \\\"\\\"\\\"Convert every legacy row in one all-or-nothing operation.\\\"\\\"\\\"\\n\\n    def __init__(self, store: MemoryProfileStore, catalog: SchemaCatalog | None = None) -> None:\\n        self.store = store\\n        self.catalog = catalog or SchemaCatalog(store)\\n\\n    def run(self) -> int:\\n        \\\"\\\"\\\"Move version 1 rows to version 2 and return the converted count.\\\"\\\"\\\"\\n        if self.catalog.version == 2:\\n            return 0\\n        if self.store.migration.phase == MigrationPhase.BACKFILLING:\\n            raise MigrationError(\\\"offline migration cannot run during backfilling phase\\\")\\n        if self.catalog.version != 1:\\n            raise ValueError(\\\"only schema version 1 can be migrated\\\")\\n        converted = 0\\n\",\"content_sha256\":\"7755e40625b30945494da1d986e97f65d265a9fa7e4982d822b52a61507be636\",\"header\":\"[MODULE HEAD | migration/runner.py lines 1-40 content_sha256=7755e40625b30945494da1d986e97f65d265a9fa7e4982d822b52a61507be636 revision=sha256:b1d0af3a415e786081185bd6bbe9f63181a293ac30eed59e36abf76971b286f9]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"migration/runner.py\",\"reference_count\":1,\"revision\":\"sha256:b1d0af3a415e786081185bd6bbe9f63181a293ac30eed59e36abf76971b286f9\",\"source_kind\":\"applied_edit\",\"source_sha256\":\"b1d0af3a415e786081185bd6bbe9f63181a293ac30eed59e36abf76971b286f9\"},{\"content\":\"\\\"\\\"\\\"Profile storage and migration examples.\\\"\\\"\\\"\\n\\nfrom .codec import decode_display_name, encode_display_name, normalize_display_name\\nfrom .repository import ProfileRepository\\nfrom .runner import OfflineMigration\\nfrom .schema import SchemaCatalog\\nfrom .store import InjectedCrash, MemoryProfileStore\\nfrom .types import (\\n    BackfillProgress,\\n    MigrationError,\\n    MigrationPhase,\\n    MigrationStatus,\\n    Profile,\\n    ProfileNotFound,\\n    SchemaMismatch,\\n)\\n\\n__all__ = [\\n    \\\"InjectedCrash\\\",\\n    \\\"MemoryProfileStore\\\",\\n    \\\"BackfillProgress\\\",\\n    \\\"MigrationError\\\",\\n    \\\"MigrationPhase\\\",\\n    \\\"MigrationStatus\\\",\\n    \\\"OfflineMigration\\\",\\n    \\\"Profile\\\",\\n    \\\"ProfileNotFound\\\",\\n    \\\"ProfileRepository\\\",\\n    \\\"SchemaMismatch\\\",\\n    \\\"SchemaCatalog\\\",\\n    \\\"decode_display_name\\\",\\n    \\\"encode_display_name\\\",\\n    \\\"normalize_display_name\\\",\\n]\\n\",\"content_sha256\":\"55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b\",\"header\":\"[MODULE HEAD | migration/__init__.py lines 1-34 content_sha256=55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b revision=sha256:55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b]\",\"line_range\":{\"end\":34,\"start\":1},\"path\":\"migration/__init__.py\",\"reference_count\":18,\"revision\":\"sha256:55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b\",\"source_kind\":\"import\",\"source_sha256\":\"55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b\"},{\"content\":\"\\\"\\\"\\\"Canonical conversion between the legacy and normalized name shapes.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom .types import SchemaMismatch\\n\\n\\ndef normalize_display_name(value: str) -> str:\\n    \\\"\\\"\\\"Collapse whitespace and trim both ends of a legacy full name.\\\"\\\"\\\"\\n    if not isinstance(value, str):\\n        raise TypeError(\\\"display_name must be text\\\")\\n    normalized = \\\" \\\".join(value.split())\\n    if not normalized:\\n        raise ValueError(\\\"display_name must contain at least one non-space character\\\")\\n    return normalized\\n\\n\\ndef decode_display_name(value: str) -> tuple[str, str]:\\n    \\\"\\\"\\\"Split the first token from the remaining normalized name.\\\"\\\"\\\"\\n    normalized = normalize_display_name(value)\\n    first, separator, rest = normalized.partition(\\\" \\\")\\n    return first, rest if separator else \\\"\\\"\\n\\n\\ndef encode_display_name(first_name: str, last_name: str) -> str:\\n    \\\"\\\"\\\"Rebuild the canonical legacy representation from normalized fields.\\\"\\\"\\\"\\n    if not isinstance(first_name, str) or not isinstance(last_name, str):\\n        raise TypeError(\\\"name fields must be text\\\")\\n    first = \\\" \\\".join(first_name.split())\\n    last = \\\" \\\".join(last_name.split())\\n    if not first:\\n        raise ValueError(\\\"first_name must contain at least one non-space character\\\")\\n    return \\\" \\\".join(part for part in (first, last) if part)\\n\\n\\ndef decode_row(row: dict[str, object]) -> tuple[str, str]:\\n    \\\"\\\"\\\"Read either the old or normalized physical columns.\\\"\\\"\\\"\\n    if \\\"first_name\\\" in row and \\\"last_name\\\" in row:\\n        first = row[\\\"first_name\\\"]\\n        last = row[\\\"last_name\\\"]\\n\",\"content_sha256\":\"aa776d1dc36eec3cb2a5fb38ef5aa5075454bf3f1dfeee3dec7bd21bfd01398b\",\"header\":\"[MODULE HEAD | migration/codec.py lines 1-40 content_sha256=aa776d1dc36eec3cb2a5fb38ef5aa5075454bf3f1dfeee3dec7bd21bfd01398b revision=sha256:a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"migration/codec.py\",\"reference_count\":1,\"revision\":\"sha256:a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339\",\"source_kind\":\"import\",\"source_sha256\":\"a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339\"},{\"content\":\"\\\"\\\"\\\"Schema metadata over the storage adapter.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom .store import MemoryProfileStore\\n\\n\\nclass SchemaCatalog:\\n    \\\"\\\"\\\"Expose physical columns for the currently active schema version.\\\"\\\"\\\"\\n\\n    LEGACY_COLUMNS = (\\\"profile_id\\\", \\\"display_name\\\")\\n    MODERN_COLUMNS = (\\\"profile_id\\\", \\\"first_name\\\", \\\"last_name\\\")\\n    DUAL_COLUMNS = (\\\"profile_id\\\", \\\"display_name\\\", \\\"first_name\\\", \\\"last_name\\\")\\n\\n    def __init__(self, store: MemoryProfileStore) -> None:\\n        self.store = store\\n\\n    @property\\n    def version(self) -> int:\\n        return self.store.schema_version\\n\\n    @property\\n    def columns(self) -> tuple[str, ...]:\\n        if self.store.migration.phase.value == \\\"backfilling\\\":\\n            return self.DUAL_COLUMNS\\n        if self.store.schema_version == 1:\\n            return self.LEGACY_COLUMNS\\n        return self.MODERN_COLUMNS\\n\\n    def set_version(self, version: int) -> None:\\n        self.store.schema_version = version\\n\\n    def has_column(self, column: str) -> bool:\\n        return column in self.columns\\n\\n    def require_column(self, column: str) -> None:\\n        if not self.has_column(column):\\n            raise ValueError(f\\\"column is not present in schema: {column}\\\")\\n\",\"content_sha256\":\"e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1\",\"header\":\"[MODULE HEAD | migration/schema.py lines 1-38 content_sha256=e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1 revision=sha256:e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1]\",\"line_range\":{\"end\":38,\"start\":1},\"path\":\"migration/schema.py\",\"reference_count\":1,\"revision\":\"sha256:e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1\",\"source_kind\":\"import\",\"source_sha256\":\"e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1\"},{\"content\":\"\\\"\\\"\\\"Thread-safe in-memory profile storage with atomic batch support.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom contextlib import contextmanager\\nfrom copy import deepcopy\\nfrom threading import RLock\\nfrom typing import Iterator\\n\\nfrom .types import MigrationPhase, MigrationStatus, ProfileNotFound, validate_profile_id\\n\\n\\nclass InjectedCrash(RuntimeError):\\n    \\\"\\\"\\\"A deterministic failure raised at a configured transaction boundary.\\\"\\\"\\\"\\n\\n\\nclass MemoryProfileStore:\\n    \\\"\\\"\\\"Store profile rows, schema version, and migration checkpoint together.\\\"\\\"\\\"\\n\\n    def __init__(self) -> None:\\n        self._lock = RLock()\\n        self._rows: dict[int, dict[str, object]] = {}\\n        self._schema_version = 1\\n        self._migration: MigrationStatus | None = None\\n        self._failure: tuple[str, int] | None = None\\n        self._commit_number = 0\\n\\n    def inject_crash(self, boundary: str, commit_number: int = 1) -> None:\\n        \\\"\\\"\\\"Raise once before or after a selected future transaction commit.\\\"\\\"\\\"\\n        if boundary not in {\\\"before_commit\\\", \\\"after_commit\\\"}:\\n            raise ValueError(\\\"boundary must be before_commit or after_commit\\\")\\n        if isinstance(commit_number, bool) or not isinstance(commit_number, int) or commit_number < 1:\\n            raise ValueError(\\\"commit_number must be a positive integer\\\")\\n        with self._lock:\\n            self._failure = (boundary, commit_number)\\n            self._commit_number = 0\\n\\n    def clear_crash(self) -> None:\\n        \\\"\\\"\\\"Remove an armed failure without changing persisted data.\\\"\\\"\\\"\\n        with self._lock:\\n\",\"content_sha256\":\"0dd0937c781e5e7537270b7ea0d4e87a61917e15092ecabf593da0e74d756a34\",\"header\":\"[MODULE HEAD | migration/store.py lines 1-40 content_sha256=0dd0937c781e5e7537270b7ea0d4e87a61917e15092ecabf593da0e74d756a34 revision=sha256:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"migration/store.py\",\"reference_count\":1,\"revision\":\"sha256:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b\",\"source_kind\":\"import\",\"source_sha256\":\"7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b\"},{\"content\":\"\\\"\\\"\\\"Data types shared by the migration components.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom dataclasses import dataclass\\nfrom enum import Enum\\n\\n\\nclass MigrationError(Exception):\\n    \\\"\\\"\\\"Base exception for invalid migration operations.\\\"\\\"\\\"\\n\\n\\nclass ProfileNotFound(MigrationError):\\n    \\\"\\\"\\\"Raised when a profile identifier is not present.\\\"\\\"\\\"\\n\\n\\nclass SchemaMismatch(MigrationError):\\n    \\\"\\\"\\\"Raised when row contents do not match the active schema.\\\"\\\"\\\"\\n\\n\\nclass MigrationPhase(str, Enum):\\n    LEGACY = \\\"legacy\\\"\\n    BACKFILLING = \\\"backfilling\\\"\\n    MODERN = \\\"modern\\\"\\n\\n\\n@dataclass(frozen=True)\\nclass Profile:\\n    \\\"\\\"\\\"Public profile view independent from physical row layout.\\\"\\\"\\\"\\n\\n    profile_id: int\\n    first_name: str\\n    last_name: str\\n\\n    @property\\n    def display_name(self) -> str:\\n        return \\\" \\\".join(part for part in (self.first_name, self.last_name) if part)\\n\\n\\n@dataclass(frozen=True)\\n\",\"content_sha256\":\"937bc590750b07cd6e9def9ef7e25b95164823d88190a98441eb199f207d9f5c\",\"header\":\"[MODULE HEAD | migration/types.py lines 1-40 content_sha256=937bc590750b07cd6e9def9ef7e25b95164823d88190a98441eb199f207d9f5c revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"migration/types.py\",\"reference_count\":1,\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"source_kind\":\"import\",\"source_sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\"}],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"last_verdict\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":\"check-receipt:007c66a5db80325e864b0ecb\",\"current_revision\":\"sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\",\"line\":\"LAST FAIL at rev sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":\"FAIL\",\"tested_revision\":\"sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd\"},\"mode\":\"FRAME_ONLY\",\"next_site\":null,\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"site_context_reason\":\"latest_file_action_has_no_exact_current_site\",\"site_context_status\":\"UNVERIFIABLE\",\"ticket_clause_completion\":\"not_inferred\",\"ticket_clauses\":[]},\"owner_protocol\":{\"admitted_actions\":[\"edit\",\"str_replace\",\"read\",\"run_tests\",\"grep\",\"file_delete\",\"file_move\",\"shell\",\"authored_check\",\"read_check_receipt\",\"done\",\"file_create\"],\"continuation_limits\":\"[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\",\"evidence_pin\":\"[EVIDENCEPIN]\\ncheck_status=FAIL; freshness=FRESH\\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:36268a9e52dec0ec985c status=FAIL outcome=BEHA [... bounded excerpt]\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\ncheck_output_receipt=check-receipt:007c66a5db80325e864b0ecb; stdout_omitted_bytes=1345; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\\nrejected_arguments={}\\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:1d1c088c85205eb058e7 status=FAIL outcome=BEHA [... bounded excerpt]\\nrequirements:\\n- R1 reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R15 reference=\\\"[\\\\\\\"S15\\\\\\\"]\\\" source=[\\\"S15\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R16 reference=\\\"[\\\\\\\"S16\\\\\\\"]\\\" source=[\\\"S16\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R17 reference=\\\"[\\\\\\\"S17\\\\\\\"]\\\" source=[\\\"S17\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R18 reference=\\\"[\\\\\\\"S18\\\\\\\"]\\\" source=[\\\"S18\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R19 reference=\\\"[\\\\\\\"S19\\\\\\\"]\\\" source=[\\\"S19\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R20 reference=\\\"[\\\\\\\"S20\\\\\\\"]\\\" source=[\\\"S20\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R21 reference=\\\"[\\\\\\\"S21\\\\\\\"]\\\" source=[\\\"S21\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R22 verbatim=1. A fresh store is in schema version 1 and phase `legacy`. In that phase a profile row has `display_name`, and repository create, update, and read retain their existing behavior. `SchemaCatalog.columns` is exactly `(\\\"profile_id\\\", \\\"display_name\\\")`. `status()` returns the current store `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`, cursor zero, and high-water zero. reference=\\\"[\\\\\\\"S22\\\\\\\"]\\\" source=[\\\"S22\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 verbatim=2. `start()` in phase `legacy` requires schema version 1, records the largest profile id present as `high_water` (zero for an empty store), sets phase to `backfilling`, and returns a status with cursor zero. The schema version remains 1. It does not change or remove any profile row. Calling `start()` again while `backfilling` returns the existing status without resetting progress or `high_water`. reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R24 verbatim=3. Calling `start()` in phase `modern`, or starting from a schema version other than 1 while phase is `legacy`, raises `MigrationError` without changing rows, schema version, or status. reference=\\\"[\\\\\\\"S24\\\\\\\"]\\\" source=[\\\"S24\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R25 verbatim=4. While phase is `backfilling`, schema version remains 1 and `SchemaCatalog.columns` is exactly `(\\\"profile_id\\\", \\\"display_name\\\", \\\"first_name\\\", \\\"last_name\\\")`. Every successful repository create or update stores the same canonical name in both `display_name` and the normalized `first_name`/`last_name` fields. This applies to identifiers above `high_water` as well as existing identifiers. reference=\\\"[\\\\\\\"S25\\\\\\\"]\\\" source=[\\\"S25\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R26 verbatim=5. While phase is `backfilling`, `read()` uses normalized fields when both are present. If either normalized field is absent and `display_name` exists, it reads the legacy value. If both normalized fields are present but the pair is invalid under clause 7, it raises `SchemaMismatch` even when a valid legacy value is also present. If no complete usable representation exists, it raises `SchemaMismatch`. reference=\\\"[\\\\\\\"S26\\\\\\\"]\\\" source=[\\\"S26\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R29 verbatim=8. The returned cursor is the last examined id; if there are no remaining ids, it becomes `high_water`. `complete` is true exactly when no unexamined id at or below `high_water` remains. A deleted row is not recreated. reference=\\\"[\\\\\\\"S29\\\\\\\"]\\\" source=[\\\"S29\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R42 reference=\\\"[\\\\\\\"S42\\\\\\\"]\\\" source=[\\\"S42\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R27,R28,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43,R44; requirements_retrieval_handle=task-331093543c1c; retrieval_action=none\\n[/EVIDENCEPIN]\",\"menu_source\":\"request_action_contract\",\"route\":\"repair\",\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"94c33490946bdbb8230d1bad99db7aeb954766de75cd6d558f8dffac213ab80c\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":1,\"latest\":{\"id\":\"check:a4d90dbc4d876f380707\",\"status\":\"SETTLED\",\"verdict\":\"FAILED\"}},\"hypotheses\":[{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Looking at the failing test and the requirements, I need to:\",\"event_id\":\"sha256:183064824bb2b4e0fc3d303b6e9576b1f1a2a27aa4c760683943b8ff35e16e08\",\"frame_step\":1,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:183064824bb2b4e0fc3d303b6e9576b1f1a2a27aa4c760683943b8ff35e16e08\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":1,\"step_status\":\"attributed\"}],\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"observed\",\"recorded_events\":1,\"status\":\"recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"public_checks\":{\"evidence_count\":3,\"selectors\":[\"tests/visible/test_feature_shape.py\"],\"state\":\"FAILED\"},\"step\":1,\"submission\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}}",
+      "role": "user"
+    },
+    {
+      "content": "[Current source: migration/types.py]\n[Request budget source window]\n{\"continuation_receipt\":{\"expansion_handle\":\"expand:7b7c0cc7b04d95f205a14b1468ce8456710b5d0b9711d3dfdeccc48e28153685\",\"omitted_lines\":13,\"status\":\"CONTINUATION_AVAILABLE\"},\"encoding\":\"compact-page/1\",\"omitted_lines\":true,\"path\":\"migration/types.py\",\"ranges\":[{\"anchors\":[\"closure:module\",\"text: \",\"closure:module\",\"closure:module\",\"closure:module\"],\"end_line\":15,\"start_line\":1,\"trailing_newline\":true},{\"anchors\":[\"closure:body\",\"text:profile_id\",\"literal:first_name\",\"text:first_name\",\"literal:last_name\",\"text:last_name\",\"literal:display_name\",\"closure:body\",\"symbol:display_name\",\"literal:first_name\",\"literal:last_name\",\"text:join\",\"closure:body\",\"text:backfill\"],\"end_line\":60,\"start_line\":19,\"trailing_newline\":true}],\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-request-source-window/1\",\"total_lines\":70}\n[Source window content]\n--- source lines 1-15 ---\n\"\"\"Data types shared by the migration components.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom enum import Enum\n\n\nclass MigrationError(Exception):\n    \"\"\"Base exception for invalid migration operations.\"\"\"\n\n\nclass ProfileNotFound(MigrationError):\n    \"\"\"Raised when a profile identifier is not present.\"\"\"\n\n--- source lines 19-60 ---\n\n\nclass MigrationPhase(str, Enum):\n    LEGACY = \"legacy\"\n    BACKFILLING = \"backfilling\"\n    MODERN = \"modern\"\n\n\n@dataclass(frozen=True)\nclass Profile:\n    \"\"\"Public profile view independent from physical row layout.\"\"\"\n\n    profile_id: int\n    first_name: str\n    last_name: str\n\n    @property\n    def display_name(self) -> str:\n        return \" \".join(part for part in (self.first_name, self.last_name) if part)\n\n\n@dataclass(frozen=True)\nclass MigrationStatus:\n    \"\"\"Persisted progress view for an offline migration.\"\"\"\n\n    phase: MigrationPhase\n    cursor: int\n    high_water: int\n\n\n@dataclass(frozen=True)\nclass BackfillProgress:\n    \"\"\"Result of one bounded backfill call.\"\"\"\n\n    examined: int\n    migrated: int\n    cursor: int\n    complete: bool\n\n\ndef validate_profile_id(profile_id: int) -> int:\n    \"\"\"Reject booleans and non-positive profile identifiers.\"\"\"\n[End source window]",
+      "role": "user"
+    },
+    {
+      "_request_budget_section": "stage_evidence",
+      "content": "[Deferred required source paths]\nRead each before use:\n- migration/schema.py\n- migration/repository.py\n- migration/codec.py\n- migration/__init__.py\n- migration/store.py\n- README.md\n- migration/runner.py",
+      "role": "user"
+    },
+    {
+      "content": "[Unified stop authority]\nsnapshot=unified:ac69d47539da3bdd8f184029\nassessment=VIOLATED (certified=false)\ndone now: challenged once, repair first\n- public.required_tests: VIOLATED; provenance=public_test_verdict; reason=NONZERO_EXIT:tests/visible/test_feature_shape.py",
+      "role": "user"
+    },
+    {
+      "content": "[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:9d9a3d70697d29b87138a94bb4c4c3c1583a62414188bd75701462ee6216ea95]\nquery: display_name\nquery: first_name\nquery: last_name\nsites=40   executable_sites=40   comments=0   docstrings=0   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- README.md:5   `schema has one `display_name` field; schema version 2 has `first_name` and`   module level: `schema has one `display_name` field; schema version 2 has `first_name` a` (line 5, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query display_name]\n- README.md:5   `schema has one `display_name` field; schema version 2 has `first_name` and`   module level: `schema has one `display_name` field; schema version 2 has `first_name` a` (line 5, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query first_name]\n- README.md:6   ``last_name` fields. The codec trims and collapses whitespace, keeps the first`   module level: ``last_name` fields. The codec trims and collapses whitespace, keeps the ` (line 6, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query last_name]\n- migration/codec.py:11   `        raise TypeError(\"display_name must be text\")`   inside `normalize_display_name` (lines 8-15)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:14   `        raise ValueError(\"display_name must contain at least one non-space character\")`   inside `normalize_display_name` (lines 8-15)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:25   `def encode_display_name(first_name: str, last_name: str) -> str:`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:25   `def encode_display_name(first_name: str, last_name: str) -> str:`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:27   `    if not isinstance(first_name, str) or not isinstance(last_name, str):`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:27   `    if not isinstance(first_name, str) or not isinstance(last_name, str):`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:29   `    first = \" \".join(first_name.split())`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:30   `    last = \" \".join(last_name.split())`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:32   `        raise ValueError(\"first_name must contain at least one non-space character\")`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:38   `    if \"first_name\" in row and \"last_name\" in row:`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:38   `    if \"first_name\" in row and \"last_name\" in row:`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:39   `        first = row[\"first_name\"]`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:40   `        last = row[\"last_name\"]`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:44   `    legacy = row.get(\"display_name\")`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:47   `    raise SchemaMismatch(\"row has neither a complete normalized name nor display_name\")`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/repository.py:18   `    def create(self, profile_id: int, display_name: str) -> Profile:`   inside `ProfileRepository.create` (lines 18-28)   role=executable   language=python   revision=522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a   [query display_name]\n- migration/repository.py:21   `        normalized = normalize_display_name(validate_name(display_name, \"display_name\"))`   inside `ProfileRepository.create` (lines 18-28)   role=executable   language=python   revision=522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a   [query display_name]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.",
+      "role": "user"
+    },
+    {
+      "content": "[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, never a claim. CRITICAL rows block done.\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -\n- advisory state.writer `first_name`: 0 writers in product code (migration/types.py:32) -> READ: read `migration/types.py` and decide which transition must set `first_name`",
+      "role": "user"
+    },
+    {
+      "content": "[COMPLETION OWNER] done withheld: the latest model response declares outstanding repairs for open clauses [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R44]. Work actions available: edit or str_replace or read. Admit a repair edit or retract the declaration before done is available.[EVIDENCEPIN]\ncheck_status=FAIL; freshness=FRESH\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:36268a9e52dec0ec985c status=FAIL outcome=BEHA [... bounded excerpt]\nprior_refusal=NO PRIOR REFUSAL RECORDED\ncheck_output_receipt=check-receipt:007c66a5db80325e864b0ecb; stdout_omitted_bytes=1345; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\nrejected_arguments={}\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:1d1c088c85205eb058e7 status=FAIL outcome=BEHA [... bounded excerpt]\nrequirements:\n- R1 reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 verbatim=1. A fresh store is in schema version 1 and phase `legacy`. In that phase a profile row has `display_name`, and repository create, update, and read retain their existing behavior. `SchemaCatalog.columns` is exactly `(\"profile_id\", \"display_name\")`. `status()` returns the current store `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`, cursor zero, and high-water zero. reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 verbatim=2. `start()` in phase `legacy` requires schema version 1, records the largest profile id present as `high_water` (zero for an empty store), sets phase to `backfilling`, and returns a status with cursor zero. The schema version remains 1. It does not change or remove any profile row. Calling `start()` again while `backfilling` returns the existing status without resetting progress or `high_water`. reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 verbatim=3. Calling `start()` in phase `modern`, or starting from a schema version other than 1 while phase is `legacy`, raises `MigrationError` without changing rows, schema version, or status. reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 verbatim=4. While phase is `backfilling`, schema version remains 1 and `SchemaCatalog.columns` is exactly `(\"profile_id\", \"display_name\", \"first_name\", \"last_name\")`. Every successful repository create or update stores the same canonical name in both `display_name` and the normalized `first_name`/`last_name` fields. This applies to identifiers above `high_water` as well as existing identifiers. reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R26 verbatim=5. While phase is `backfilling`, `read()` uses normalized fields when both are present. If either normalized field is absent and `display_name` exists, it reads the legacy value. If both normalized fields are present but the pair is invalid under clause 7, it raises `SchemaMismatch` even when a valid legacy value is also present. If no complete usable representation exists, it raises `SchemaMismatch`. reference=\"[\\\"S26\\\"]\" source=[\"S26\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R29 verbatim=8. The returned cursor is the last examined id; if there are no remaining ids, it becomes `high_water`. `complete` is true exactly when no unexamined id at or below `high_water` remains. A deleted row is not recreated. reference=\"[\\\"S29\\\"]\" source=[\"S29\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R42 reference=\"[\\\"S42\\\"]\" source=[\"S42\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R27,R28,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43,R44; requirements_retrieval_handle=task-331093543c1c; retrieval_action=none\n[/EVIDENCEPIN]",
+      "role": "user"
+    },
+    {
+      "content": "[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.",
+      "role": "user"
+    },
+    {
+      "content": null,
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"target\":\"tests/visible/test_feature_shape.py\"}",
+            "name": "run_tests"
+          },
+          "id": "native_270d9e3d73c89134f538_0:auto_verify",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "pytest exit 1 — multi-selector oracle (1 selectors)\n[tests/visible/test_feature_shape.py]\npytest exit 1 — TESTS FAILED — the traceback below names the assertion; your patch is wrong or incomplete.\nCHECK_FAILURE_SUMMARY execution_id=check-execution:36268a9e52dec0ec985c status=FAIL outcome=BEHAVIOR_FAIL reached_observation=True failure_phase=OBSERVATION selector=tests/visible/test_feature_shape.py selector_scope=['tests/visible/test_feature_shape.py'] execution_complete=True termination_reason=EXITED output_truncated=False capture_complete=True capture_status=COMPLETE counts={} revision=sha256:8207f1a64ebe471be713378f2450e4e93044bcbb978d90eb046e82ed4fd531bd assertion_context=\">       self.assertEqual(\\nE       AssertionError: {'display_name': 'Ada Lovelace'} != {'display_name': 'Ada Lovelace', 'first_name': 'Ada', 'last_name': 'Lovelace'}\\nE       - {'display_name': 'Ada Lovelace'}\\nE       + {'display_name': 'Ada Lovelace', 'first_name': 'Ada', 'last_name': 'Lovelace'}\\nFAILED tests/visible/test_feature_shape.py::OnlineMigrationShapeTests::test_repository_dual_writes_during_backfill\\ntests/visible/test_feature_shape.py:24: AssertionError\" runner_tail='1 failed, 2 passed in <duration>' stdout_bytes=1345 stderr_bytes=0 assertion_context_omitted_bytes=0 stdout_omitted_bytes=1345 stderr_omitted_bytes=0 wrapper_parse_error='' full_output_handle=check-receipt:007c66a5db80325e864b0ecb",
+      "role": "tool",
+      "tool_call_id": "native_270d9e3d73c89134f538_0:auto_verify"
+    },
+    {
+      "content": "[WIRE VOLATILE TAIL]",
+      "role": "user"
+    }
+  ],
+  "tools": [
+    {
+      "function": {
+        "description": "Declare the requested change complete and verified.",
+        "name": "done",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "claim": {
+              "type": "object"
+            },
+            "evidence_refs": {
+              "type": "array"
+            },
+            "no_change_paths": {
+              "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "maxLength": 400,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+        "name": "edit",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "function_source": {
+              "description": "Entire desired file content.",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "function_source",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+        "name": "file_create",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "content",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+        "name": "file_delete",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+        "name": "file_move",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "destination": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "destination",
+            "source"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Read sanitized source history or changes in this run. No source-read credit.",
+        "name": "git",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "status",
+                "diff",
+                "log",
+                "show",
+                "blame"
+              ],
+              "type": "string"
+            },
+            "against": {
+              "enum": [
+                "baseline",
+                "HEAD"
+              ],
+              "type": "string"
+            },
+            "end_line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_count": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "string"
+            },
+            "start_line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+        "name": "grep",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "cursor": {
+              "description": "continuation from a prior page",
+              "type": "string"
+            },
+            "file_glob": {
+              "description": "optional file-name/path glob",
+              "type": "string"
+            },
+            "glob": {
+              "description": "alias for file_glob",
+              "type": "string"
+            },
+            "mode": {
+              "description": "regex by default; literal or path when explicit",
+              "enum": [
+                "regex",
+                "literal",
+                "path"
+              ],
+              "type": "string"
+            },
+            "page_size": {
+              "description": "bounded rows per page",
+              "type": "integer"
+            },
+            "path": {
+              "description": "optional file or dir to scope",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "regex or literal to search",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+        "name": "list_files",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "depth": {
+              "description": "tree depth; 1 lists direct children",
+              "maximum": 4,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "limit": {
+              "description": "maximum returned entries",
+              "maximum": 240,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "description": "optional repository directory scope",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+        "name": "probe",
+        "parameters": {
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "not": {
+                "required": [
+                  "obligation"
+                ]
+              },
+              "required": [
+                "code"
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "mode"
+                ]
+              },
+              "required": [
+                "obligation",
+                "code"
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "code"
+                ]
+              },
+              "required": [
+                "clause_id",
+                "entrypoint",
+                "input",
+                "expected",
+                "rationale"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_discriminator_propose"
+                }
+              },
+              "required": [
+                "mode",
+                "clause_ref",
+                "entrypoint",
+                "input",
+                "expected_relation"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_review_propose"
+                }
+              },
+              "required": [
+                "mode",
+                "episode_id",
+                "packet"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_review_assess"
+                }
+              },
+              "required": [
+                "mode",
+                "episode_id",
+                "assessment"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "dependency_fact"
+                }
+              },
+              "required": [
+                "mode",
+                "package",
+                "target"
+              ]
+            }
+          ],
+          "properties": {
+            "args": {
+              "type": "array"
+            },
+            "assembled_result": {
+              "type": "object"
+            },
+            "assessment": {
+              "type": "object"
+            },
+            "call": {
+              "type": "boolean"
+            },
+            "check_identity": {
+              "type": "string"
+            },
+            "clause_id": {
+              "type": "string"
+            },
+            "clause_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "clause_ref": {
+              "type": "string"
+            },
+            "clauses": {
+              "type": "array"
+            },
+            "code": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "episode_id": {
+              "type": "string"
+            },
+            "expected": {
+              "type": [
+                "object",
+                "string"
+              ]
+            },
+            "expected_relation": {
+              "type": "object"
+            },
+            "input": {
+              "type": "object"
+            },
+            "kwargs": {
+              "type": "object"
+            },
+            "max_cases": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "behavior_witness",
+                "clause_discriminator_propose",
+                "clause_review_assess",
+                "clause_review_propose",
+                "dependency_fact",
+                "legacy",
+                "python"
+              ],
+              "type": "string"
+            },
+            "module": {
+              "type": "string"
+            },
+            "obligation": {
+              "type": "string"
+            },
+            "oracle_identity": {
+              "type": "string"
+            },
+            "package": {
+              "type": "string"
+            },
+            "packet": {
+              "type": "object"
+            },
+            "projection": {
+              "enum": [
+                "body"
+              ],
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "rationale": {
+              "type": "string"
+            },
+            "receipt_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "source_revision": {
+              "type": "string"
+            },
+            "source_unit_handle": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "token_contract": {
+              "type": "object"
+            },
+            "token_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+        "name": "read",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "column": {
+              "description": "0-based starting column for a long-line read; do not combine with cursor",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "cursor": {
+              "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only.",
+              "type": "string"
+            },
+            "end_line": {
+              "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "line": {
+              "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_chars": {
+              "default": 64000,
+              "description": "Maximum characters per page. A clipped result includes a revision-bound cursor.",
+              "maximum": 64000,
+              "minimum": 512,
+              "type": "integer"
+            },
+            "max_lines": {
+              "default": 1000,
+              "description": "Maximum lines per page. Omit for a whole-file read or an inclusive end_line range.",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "page_size": {
+              "description": "Maximum directory rows per page; default 60, maximum 240.",
+              "maximum": 240,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "description": "workspace-relative file or directory path",
+              "type": "string"
+            },
+            "start_line": {
+              "description": "1-based inclusive range start; default 1.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "symbol": {
+              "description": "qualified symbol name to read; do not combine with line coordinates or cursor",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+        "name": "read_check_receipt",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "limit": {
+              "maximum": 12000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "stream": {
+              "enum": [
+                "combined",
+                "stdout",
+                "stderr",
+                "assertion_context"
+              ],
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+        "name": "recall",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+        "name": "recall_evidence",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "column": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "symbol": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+        "name": "recall_generated_artifact",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "limit": {
+              "maximum": 8000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+        "name": "references",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+        "name": "run_tests",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+        "name": "shell",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "background": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": "string"
+            },
+            "timeout_seconds": {
+              "maximum": 600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+        "name": "str_replace",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "new_str": {
+              "type": "string"
+            },
+            "old_str": {
+              "type": "string"
+            },
+            "operation": {
+              "description": "Exact text replacement; insertion and move need a host-issued anchor.",
+              "enum": [
+                "replace"
+              ],
+              "type": "string"
+            },
+            "path": {
+              "description": "Declared product file path; the single EditAuthority lists eligible paths.",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "new_str",
+            "old_str",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+        "name": "where_defined",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+        "name": "who_calls",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            },
+            "transitive": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+        "name": "authored_check",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "authorized_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "candidate_revision": {
+              "type": "string"
+            },
+            "check_id": {
+              "type": "string"
+            },
+            "clause": {
+              "type": "string"
+            },
+            "environment": {
+              "type": "object"
+            },
+            "language": {
+              "type": "string"
+            },
+            "observation_marker": {
+              "type": "string"
+            },
+            "parent_revision": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "protected_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "public_text": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_quote": {
+              "type": "string"
+            },
+            "selector": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "source_unit_handle": {
+              "description": "opaque host-issued source-unit handle",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            },
+            "write_authority": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "check_id",
+            "clause",
+            "path",
+            "requirement_id",
+            "requirement_quote",
+            "selector",
+            "source",
+            "write_authority"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+        "name": "decide",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "approach": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "decisive_factor": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "disqualifier": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "why": {
+              "maxLength": 220,
+              "type": "string"
+            }
+          },
+          "required": [
+            "approach",
+            "decisive_factor",
+            "disqualifier"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+        "name": "insert_before",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "check_refs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "new_str": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "object"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "target_ref",
+            "new_str"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+        "name": "predict",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "function_source": {
+              "type": "string"
+            },
+            "new_str": {
+              "type": "string"
+            },
+            "old_str": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "selectors": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "symbol": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+        "name": "work",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "ops": {
+              "items": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence_refs": {
+                        "items": {
+                          "maxLength": 180,
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "id": {
+                        "maxLength": 64,
+                        "type": "string"
+                      },
+                      "op": {
+                        "const": "claim_implemented"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "id",
+                      "evidence_refs"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "ops"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ],
+  "contract": {
+    "advertised_actions": [
+      "done",
+      "edit",
+      "file_create",
+      "file_delete",
+      "file_move",
+      "git",
+      "grep",
+      "list_files",
+      "probe",
+      "read",
+      "read_check_receipt",
+      "recall",
+      "recall_evidence",
+      "recall_generated_artifact",
+      "references",
+      "run_tests",
+      "shell",
+      "str_replace",
+      "where_defined",
+      "who_calls",
+      "authored_check",
+      "decide",
+      "insert_before",
+      "predict",
+      "work"
+    ],
+    "budget_wire_digest": "sha256:e939aad886c27d5c68f44002ba7c650fad6a8e941c1713321b911a788b3d3892",
+    "evidence_pin_digest": "sha256:8d8445b85aef69545d680b37e4c7d4a6d96d7f220a6e189b5872404055c7806f",
+    "evidence_pin_wire_digest": "sha256:8d8445b85aef69545d680b37e4c7d4a6d96d7f220a6e189b5872404055c7806f",
+    "owner_blocks": {
+      "evidence_pin": {
+        "digest": "sha256:8d8445b85aef69545d680b37e4c7d4a6d96d7f220a6e189b5872404055c7806f",
+        "id": "evidence:c74003f98a83841908c0",
+        "request_id": "c74003f98a83841908c0",
+        "schema": "stateframe-owner-block/1",
+        "type": "evidence_pin"
+      },
+      "menu": {
+        "digest": "sha256:cc10b09e638ddf34f26706a34e618ffee0d00c71bf495608873e5f70d04f96d0",
+        "id": "menu:c74003f98a83841908c0",
+        "request_id": "c74003f98a83841908c0",
+        "schema": "stateframe-owner-block/1",
+        "type": "menu"
+      }
+    },
+    "request_id": "c74003f98a83841908c0",
+    "route": "repair"
+  },
+  "task_row": {
+    "msg": "# Feature request: online profile schema migration\n\nReplace the all-at-once cutover with an online migration from `display_name`\nto `first_name` and `last_name`. Existing readers and writers must keep working\nwhile rows are being converted. Progress must survive process reconstruction,\nand the migration must remain reversible after modern writes begin.\n\n## Public interfaces\n\nAdd `OnlineMigration(store, repository=None)` with `start()`,\n`backfill(limit)`, `finish()`, `rollback()`, and `status()` methods. `start`,\n`finish`, `rollback`, and `status` return `MigrationStatus`; `backfill` returns\n`BackfillProgress`. `MigrationPhase` has the values `legacy`, `backfilling`,\nand `modern`. `BackfillProgress` exposes `examined`, `migrated`, `cursor`, and\n`complete`. Define `OnlineMigration` in `migration.runner` and export it,\n`MigrationError`, `SchemaMismatch`, and `BackfillProgress` from `migration`.\n\nUse the existing `MemoryProfileStore` as the injectable storage contract. Its\n`transaction()` boundary is atomic. `inject_crash(boundary, commit_number=1)`\ncounts successive store transactions reaching a commit boundary after arming,\nstarting at 1, and is one-shot. `boundary` is `before_commit` or\n`after_commit`. The selected transaction raises `InjectedCrash`; a\n`before_commit` crash persists none of its changes, while an `after_commit`\ncrash raises only after every mutation in that transaction is durable.\nReconstructing `OnlineMigration` with the same store\nrepresents process restart. Tests may inject a barrier-controlled store;\nelapsed sleeps are not part of the contract. When `repository` is omitted,\nthe migration creates a `ProfileRepository` over `store`; a supplied\nrepository must use the same store or construction raises `ValueError`.\n\nThe existing `ProfileRepository.create(profile_id, display_name)`,\n`update_display_name(profile_id, display_name)`, `read(profile_id)`,\n`delete(profile_id)`, `list_profiles()`, and `OfflineMigration.run()` remain\npublic. Name canonicalization stays as documented in `repo/README.md`.\n\n## Requirements\n\n1. A fresh store is in schema version 1 and phase `legacy`. In that phase a\n   profile row has `display_name`, and repository create, update, and read\n   retain their existing behavior. `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\")`. `status()` returns the current store\n   `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`,\n   cursor zero, and high-water zero.\n2. `start()` in phase `legacy` requires schema version 1, records the largest\n   profile id present as `high_water` (zero for an empty store), sets phase to\n   `backfilling`, and returns a status with cursor zero. The schema version\n   remains 1. It does not change or remove any profile row. Calling `start()`\n   again while `backfilling` returns\n   the existing status without resetting progress or `high_water`.\n3. Calling `start()` in phase `modern`, or starting from a schema version\n   other than 1 while phase is `legacy`, raises `MigrationError` without\n   changing rows, schema version, or status.\n4. While phase is `backfilling`, schema version remains 1 and\n   `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\", \"first_name\", \"last_name\")`. Every\n   successful repository create or update stores the same canonical name in\n   both `display_name` and the normalized\n   `first_name`/`last_name` fields. This applies to identifiers above\n   `high_water` as well as existing identifiers.\n5. While phase is `backfilling`, `read()` uses normalized fields when both are\n   present. If either normalized field is absent and `display_name` exists,\n   it reads the legacy value. If both normalized fields are present but the\n   pair is invalid under clause 7, it raises `SchemaMismatch` even when a\n   valid legacy value is also present. If no complete usable representation\n   exists, it raises `SchemaMismatch`.\n6. `backfill(limit)` requires phase `backfilling` and a positive integer\n   `limit`; booleans and floats are not integers for this validation. It\n   examines at most `limit` existing profile ids greater than the saved cursor\n   and no greater than `high_water`, in ascending numeric order. It reports\n   the number examined and the number of rows whose two normalized fields\n   were not both present before the call. Outside `backfilling`, it raises\n   `MigrationError` without changing data or status.\n7. A normalized name pair is valid when both fields are strings,\n   `first_name` is exactly one non-whitespace token, and `last_name` is empty\n   or equals `\" \".join(last_name.split())`; `first_name` must also equal\n   `\" \".join(first_name.split())`. An examined row with a valid pair is not\n   counted as migrated and its current name is not overwritten. A row with\n   absent or partial normalized fields and a valid legacy value gains a\n   complete pair derived from that value. A complete but invalid pair, or an\n   absent or partial pair without a valid legacy value, raises\n   `SchemaMismatch` and changes nothing.\n8. The returned cursor is the last examined id; if there are no remaining\n   ids, it becomes `high_water`. `complete` is true exactly when no unexamined\n   id at or below `high_water` remains. A deleted row is not recreated.\n9. Row changes and checkpoint changes for one `backfill` call are atomic. A\n   `before_commit` crash leaves all rows and the saved cursor as they were\n   before that call. An `after_commit` crash leaves all row changes and the\n   advanced cursor durable together. Reconstructed migration state resumes\n   after the last committed cursor without skipping an unconverted row.\n10. A malformed legacy row makes `backfill` raise `SchemaMismatch`; no row in\n   that call is partially changed and the cursor does not advance.\n11. Repository writes and a backfill call may overlap. Their row changes are\n    serialized by the store. If the repository write commits later, its value\n    is the final value. If backfill commits later, it must detect an already\n    dual-written row and preserve that value. In either order, the legacy and\n    normalized representations agree with the latest committed repository\n    write; backfill must not restore a superseded name.\n12. For an empty store, `start()` records high-water zero and the first\n    positive-limit `backfill()` returns complete progress with zero examined,\n    zero migrated, and cursor zero.\n13. `finish()` is allowed only in phase `backfilling`, after all ids through\n    `high_water` are examined and every current row has valid normalized\n    fields. It atomically removes `display_name` from all rows, sets schema\n    version 2, sets phase `modern`, and returns status with cursor equal to\n    `high_water`. If the preconditions fail, it raises `MigrationError` and\n   changes nothing. With `high_water` zero, the all-ids-examined precondition\n   is true at cursor zero without a prior backfill call. Calling `finish()`\n   again in `modern` is an idempotent no-op returning the current status.\n14. In phase `modern`, repository create and update write only normalized\n    columns, and read uses those columns. An invalid normalized pair raises\n    `SchemaMismatch`. Schema version is 2 and `SchemaCatalog.columns` is\n    exactly `(\"profile_id\", \"first_name\", \"last_name\")`.\n15. `rollback()` from `backfilling` or `modern` atomically converts every row\n    to the legacy shape and sets schema version 1 and phase `legacy`. For a\n    row with valid normalized fields, those fields define its canonical\n    `display_name`; otherwise a valid legacy field is canonicalized using the\n    existing name codec and retained. It removes\n    normalized columns and resets cursor and high-water to zero. Profile ids\n    and public `Profile` values are preserved. Calling `rollback()` in\n    `legacy` is an idempotent no-op.\n16. If rollback encounters a row with neither usable representation, it\n    raises `SchemaMismatch` and leaves all rows, schema metadata, and progress\n    unchanged.\n17. A before-commit crash during `finish()` or `rollback()` changes nothing;\n    an after-commit crash leaves the complete new phase, schema version, and\n    row shapes visible together. Reconstructed components read that committed\n    state consistently.\n18. `OfflineMigration.run()` remains a no-op when schema version is 2. It\n    raises `MigrationError` without modifying data if called during phase\n    `backfilling`; its existing version-1 all-at-once behavior otherwise\n    remains compatible.\n19. Invalid limits, invalid phase transitions, malformed rows, and crashes\n    must not leave a partially advanced schema or progress record.\n20. Repository create, update, and delete operations are serialized with\n    `start()`, `finish()`, and `rollback()`. A write committed before a phase\n    transition is included in that transition; a write committed after it\n    uses the new phase's row shape. A delete committed before a transition remains deleted.\n    A read overlapping a successful transition returns a complete public\n    `Profile` or `ProfileNotFound` if the row was deleted; it never fails only\n    because the row shape changed during the read.\n\n## Clarifications\n\n- Clause 8: the call that examines the last remaining ID stores `high_water` as\n  the cursor in that same call. A call that finds no remaining ID also stores\n  `high_water`. \"Remaining\" means IDs above the cursor that still exist when the\n  call runs, so IDs that were deleted do not hold the cursor back.\n- For `finish`, \"all IDs examined\" means the stored cursor equals `high_water`.",
+    "files": [
+      "README.md",
+      "migration/__init__.py",
+      "migration/codec.py",
+      "migration/runner.py",
+      "migration/schema.py",
+      "migration/store.py",
+      "migration/types.py",
+      "tests/__init__.py",
+      "tests/test_codec.py",
+      "tests/test_repository.py",
+      "tests/test_runner.py",
+      "tests/test_schema.py",
+      "tests/test_store_concurrency.py",
+      "tests/visible/__init__.py",
+      "tests/visible/test_feature_shape.py"
+    ],
+    "public_tests": {
+      "tests/__init__.py": "\"\"\"Baseline unittest suite for the profile migration package.\"\"\"\n",
+      "tests/test_codec.py": "\"\"\"Tests for the canonical representation conversion.\"\"\"\n\nimport unittest\n\nfrom migration.codec import decode_display_name, encode_display_name, normalize_display_name\nfrom migration.types import SchemaMismatch\nfrom migration.codec import decode_row\n\n\nclass NameCodecTests(unittest.TestCase):\n    def test_normalize_trims_and_collapses_whitespace(self):\n        self.assertEqual(normalize_display_name(\"  Ada   van  Rossum  \"), \"Ada van Rossum\")\n\n    def test_blank_name_is_rejected(self):\n        with self.assertRaises(ValueError):\n            normalize_display_name(\" \\t \\n\")\n\n    def test_non_text_name_is_rejected(self):\n        with self.assertRaises(TypeError):\n            normalize_display_name(None)\n\n    def test_single_token_has_empty_last_name(self):\n        self.assertEqual(decode_display_name(\"Ada\"), (\"Ada\", \"\"))\n\n    def test_remaining_tokens_stay_in_last_name(self):\n        self.assertEqual(decode_display_name(\"Ada van Rossum\"), (\"Ada\", \"van Rossum\"))\n\n    def test_encode_and_decode_round_trip_canonical_name(self):\n        expected = \"Jean Luc Picard\"\n        self.assertEqual(encode_display_name(*decode_display_name(expected)), expected)\n\n    def test_encode_requires_first_name(self):\n        with self.assertRaises(ValueError):\n            encode_display_name(\"   \", \"Solo\")\n\n    def test_decode_row_prefers_complete_normalized_columns(self):\n        row = {\"display_name\": \"Old Value\", \"first_name\": \"New\", \"last_name\": \"Value\"}\n        self.assertEqual(decode_row(row), (\"New\", \"Value\"))\n\n    def test_decode_row_rejects_partial_legacy_data(self):\n        with self.assertRaises(SchemaMismatch):\n            decode_row({\"unrelated\": 1})\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_repository.py": "\"\"\"Repository and storage behavior before the online migration request.\"\"\"\n\nimport unittest\n\nfrom migration import MemoryProfileStore, ProfileRepository, SchemaCatalog\nfrom migration.types import MigrationPhase, MigrationStatus, ProfileNotFound, SchemaMismatch\n\n\nclass MemoryProfileStoreTests(unittest.TestCase):\n    def setUp(self):\n        self.store = MemoryProfileStore()\n\n    def test_insert_and_read_are_detached(self):\n        self.store.insert(1, {\"display_name\": \"Ada Lovelace\"})\n        row = self.store.get(1)\n        row[\"display_name\"] = \"Changed\"\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Ada Lovelace\")\n\n    def test_duplicate_insert_is_rejected(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        with self.assertRaises(ValueError):\n            self.store.insert(1, {\"display_name\": \"Grace\"})\n\n    def test_put_requires_existing_row(self):\n        with self.assertRaises(ProfileNotFound):\n            self.store.put(1, {})\n\n    def test_ids_are_sorted_and_bounded(self):\n        for key in (8, 2, 5, 12):\n            self.store.insert(key, {\"display_name\": str(key)})\n        self.assertEqual(self.store.list_ids(after_id=2, through_id=8, limit=2), [5, 8])\n\n    def test_delete_reports_presence(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        self.assertTrue(self.store.delete(1))\n        self.assertFalse(self.store.delete(1))\n\n    def test_transaction_restores_rows_after_error(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        with self.assertRaisesRegex(RuntimeError, \"abort\"):\n            with self.store.transaction():\n                self.store.put(1, {\"display_name\": \"Changed\"})\n                raise RuntimeError(\"abort\")\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Ada\")\n\n    def test_before_commit_crash_discards_changes(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        self.store.inject_crash(\"before_commit\")\n        with self.assertRaises(RuntimeError):\n            with self.store.transaction():\n                self.store.put(1, {\"display_name\": \"Changed\"})\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Ada\")\n\n    def test_after_commit_crash_keeps_committed_changes(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        self.store.inject_crash(\"after_commit\")\n        with self.assertRaises(RuntimeError):\n            with self.store.transaction():\n                self.store.put(1, {\"display_name\": \"Changed\"})\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Changed\")\n\n    def test_schema_version_is_limited_to_supported_values(self):\n        with self.assertRaises(ValueError):\n            self.store.schema_version = 3\n        with self.assertRaises(ValueError):\n            self.store.schema_version = True\n\n    def test_invalid_identifiers_are_rejected(self):\n        with self.assertRaises(ValueError):\n            self.store.insert(True, {})\n\n    def test_missing_optional_read_returns_none(self):\n        self.assertIsNone(self.store.get(99))\n\n    def test_require_missing_row_raises_profile_not_found(self):\n        with self.assertRaises(ProfileNotFound):\n            self.store.require(99)\n\n    def test_list_ids_handles_empty_and_empty_range(self):\n        self.assertEqual(self.store.list_ids(), [])\n        self.store.insert(2, {\"display_name\": \"Ada\"})\n        self.assertEqual(self.store.list_ids(after_id=2), [])\n        self.assertEqual(self.store.list_ids(after_id=5, through_id=4), [])\n\n    def test_list_ids_rejects_negative_cursor_and_nonpositive_limit(self):\n        with self.assertRaises(ValueError):\n            self.store.list_ids(after_id=-1)\n        with self.assertRaises(ValueError):\n            self.store.list_ids(limit=0)\n        with self.assertRaises(ValueError):\n            self.store.list_ids(limit=True)\n\n    def test_snapshot_is_detached(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        snapshot = self.store.snapshot()\n        snapshot[1][\"display_name\"] = \"Changed\"\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Ada\")\n\n    def test_schema_and_checkpoint_roll_back_with_transaction(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        with self.assertRaises(RuntimeError):\n            with self.store.transaction():\n                self.store.schema_version = 2\n                self.store.migration = MigrationStatus(MigrationPhase.MODERN, 1, 1)\n                self.store.put(1, {\"first_name\": \"Ada\", \"last_name\": \"\"})\n                raise RuntimeError(\"abort metadata too\")\n        self.assertEqual(self.store.schema_version, 1)\n        self.assertEqual(self.store.migration.phase, MigrationPhase.LEGACY)\n        self.assertEqual(self.store.get(1), {\"display_name\": \"Ada\"})\n\n    def test_checkpoint_property_returns_detached_status(self):\n        status = MigrationStatus(MigrationPhase.BACKFILLING, 3, 9)\n        self.store.migration = status\n        self.assertEqual(self.store.migration, status)\n        self.store.clear_migration()\n        self.assertEqual(self.store.migration.phase, MigrationPhase.LEGACY)\n\n    def test_crash_can_be_armed_for_a_later_commit(self):\n        self.store.insert(1, {\"display_name\": \"Ada\"})\n        self.store.inject_crash(\"after_commit\", commit_number=2)\n        with self.store.transaction():\n            self.store.put(1, {\"display_name\": \"First\"})\n        with self.assertRaises(RuntimeError):\n            with self.store.transaction():\n                self.store.put(1, {\"display_name\": \"Second\"})\n        self.assertEqual(self.store.get(1)[\"display_name\"], \"Second\")\n\n    def test_invalid_crash_configuration_is_rejected(self):\n        with self.assertRaises(ValueError):\n            self.store.inject_crash(\"during_commit\")\n        with self.assertRaises(ValueError):\n            self.store.inject_crash(\"before_commit\", commit_number=0)\n        with self.assertRaises(ValueError):\n            self.store.inject_crash(\"before_commit\", commit_number=True)\n\n\nclass ProfileRepositoryTests(unittest.TestCase):\n    def setUp(self):\n        self.store = MemoryProfileStore()\n        self.catalog = SchemaCatalog(self.store)\n        self.repository = ProfileRepository(self.store, self.catalog)\n\n    def test_create_normalizes_and_returns_profile(self):\n        profile = self.repository.create(1, \"  Ada   Lovelace \")\n        self.assertEqual(profile.display_name, \"Ada Lovelace\")\n        self.assertEqual(self.store.get(1), {\"display_name\": \"Ada Lovelace\"})\n\n    def test_read_returns_profile_view(self):\n        self.repository.create(1, \"Grace Hopper\")\n        self.assertEqual(self.repository.read(1).first_name, \"Grace\")\n        self.assertEqual(self.repository.read(1).last_name, \"Hopper\")\n\n    def test_update_replaces_name(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        result = self.repository.update_display_name(1, \"Katherine Johnson\")\n        self.assertEqual(result.display_name, \"Katherine Johnson\")\n        self.assertEqual(self.repository.read(1), result)\n\n    def test_delete_and_count(self):\n        self.repository.create(1, \"Ada\")\n        self.assertEqual(self.repository.count(), 1)\n        self.assertTrue(self.repository.delete(1))\n        self.assertEqual(self.repository.count(), 0)\n\n    def test_list_profiles_is_sorted_by_identifier(self):\n        self.repository.create(9, \"Grace Hopper\")\n        self.repository.create(3, \"Ada Lovelace\")\n        self.assertEqual([item.profile_id for item in self.repository.list_profiles()], [3, 9])\n\n    def test_missing_profile_raises_typed_error(self):\n        with self.assertRaises(ProfileNotFound):\n            self.repository.read(22)\n\n    def test_modern_schema_uses_split_columns(self):\n        self.catalog.set_version(2)\n        self.repository.create(1, \"Jean Luc Picard\")\n        self.assertEqual(self.store.get(1), {\"first_name\": \"Jean\", \"last_name\": \"Luc Picard\"})\n\n    def test_schema_catalog_reports_current_fields(self):\n        self.assertTrue(self.catalog.has_column(\"display_name\"))\n        self.catalog.set_version(2)\n        self.assertFalse(self.catalog.has_column(\"display_name\"))\n\n    def test_single_token_name_has_empty_last_name(self):\n        profile = self.repository.create(1, \"  Ada  \")\n        self.assertEqual(profile.first_name, \"Ada\")\n        self.assertEqual(profile.last_name, \"\")\n        self.assertEqual(profile.display_name, \"Ada\")\n\n    def test_invalid_name_does_not_create_row(self):\n        with self.assertRaises(ValueError):\n            self.repository.create(1, \"  \\t \")\n        self.assertEqual(self.store.count(), 0)\n\n    def test_non_text_name_is_rejected(self):\n        with self.assertRaises(TypeError):\n            self.repository.create(1, None)\n        self.assertEqual(self.store.count(), 0)\n\n    def test_duplicate_profile_id_is_rejected_without_replacing_row(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        with self.assertRaises(ValueError):\n            self.repository.create(1, \"Grace Hopper\")\n        self.assertEqual(self.repository.read(1).display_name, \"Ada Lovelace\")\n\n    def test_update_missing_profile_raises(self):\n        with self.assertRaises(ProfileNotFound):\n            self.repository.update_display_name(1, \"Ada\")\n\n    def test_update_invalid_name_leaves_existing_profile_unchanged(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        with self.assertRaises(ValueError):\n            self.repository.update_display_name(1, \"   \")\n        self.assertEqual(self.repository.read(1).display_name, \"Ada Lovelace\")\n\n    def test_modern_update_stays_in_modern_shape(self):\n        self.catalog.set_version(2)\n        self.repository.create(1, \"Ada Lovelace\")\n        self.repository.update_display_name(1, \"Grace Hopper\")\n        self.assertEqual(self.store.get(1), {\"first_name\": \"Grace\", \"last_name\": \"Hopper\"})\n\n    def test_modern_read_rejects_malformed_columns(self):\n        self.catalog.set_version(2)\n        self.store.insert(1, {\"first_name\": 12, \"last_name\": \"Hopper\"})\n        with self.assertRaises(SchemaMismatch):\n            self.repository.read(1)\n\n    def test_list_reflects_updates_and_omits_deleted_rows(self):\n        self.repository.create(2, \"Ada Lovelace\")\n        self.repository.create(1, \"Grace Hopper\")\n        self.repository.update_display_name(2, \"Katherine Johnson\")\n        self.repository.delete(1)\n        profiles = self.repository.list_profiles()\n        self.assertEqual([(p.profile_id, p.display_name) for p in profiles], [(2, \"Katherine Johnson\")])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_runner.py": "\"\"\"Tests for the existing all-at-once schema migration.\"\"\"\n\nimport unittest\n\nfrom migration import MemoryProfileStore, OfflineMigration, ProfileRepository, SchemaCatalog\nfrom migration.types import MigrationPhase, MigrationStatus, SchemaMismatch\n\n\nclass OfflineMigrationTests(unittest.TestCase):\n    def setUp(self):\n        self.store = MemoryProfileStore()\n        self.catalog = SchemaCatalog(self.store)\n        self.repository = ProfileRepository(self.store, self.catalog)\n        self.runner = OfflineMigration(self.store, self.catalog)\n\n    def test_run_converts_all_rows_and_updates_schema(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        self.repository.create(4, \"Grace Hopper\")\n        self.assertEqual(self.runner.run(), 2)\n        self.assertEqual(self.catalog.version, 2)\n        self.assertEqual(self.store.get(1), {\"first_name\": \"Ada\", \"last_name\": \"Lovelace\"})\n        self.assertEqual(self.repository.read(4).display_name, \"Grace Hopper\")\n\n    def test_run_on_empty_store_updates_schema(self):\n        self.assertEqual(self.runner.run(), 0)\n        self.assertEqual(self.catalog.version, 2)\n\n    def test_run_is_idempotent_after_success(self):\n        self.repository.create(1, \"Ada\")\n        self.assertEqual(self.runner.run(), 1)\n        self.assertEqual(self.runner.run(), 0)\n        self.assertEqual(self.store.count(), 1)\n\n    def test_unexpected_legacy_row_rolls_back_everything(self):\n        self.repository.create(1, \"Ada\")\n        self.store.insert(2, {\"bad\": \"shape\"})\n        with self.assertRaises(SchemaMismatch):\n            self.runner.run()\n        self.assertEqual(self.catalog.version, 1)\n        self.assertEqual(self.store.get(1), {\"display_name\": \"Ada\"})\n\n    def test_injected_before_commit_crash_rolls_back(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        self.store.inject_crash(\"before_commit\")\n        with self.assertRaises(RuntimeError):\n            self.runner.run()\n        self.assertEqual(self.catalog.version, 1)\n        self.assertEqual(self.store.get(1), {\"display_name\": \"Ada Lovelace\"})\n\n    def test_injected_after_commit_crash_leaves_complete_schema(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        self.store.inject_crash(\"after_commit\")\n        with self.assertRaises(RuntimeError):\n            self.runner.run()\n        self.assertEqual(self.catalog.version, 2)\n        self.assertEqual(self.repository.read(1).display_name, \"Ada Lovelace\")\n\n    def test_direct_version_two_start_has_modern_status(self):\n        self.catalog.set_version(2)\n        self.store.migration = MigrationStatus(MigrationPhase.MODERN, 0, 0)\n        self.assertEqual(self.runner.run(), 0)\n\n    def test_unsupported_schema_version_fails_cleanly(self):\n        self.store._schema_version = 5\n        with self.assertRaises(ValueError):\n            self.runner.run()\n\n    def test_run_converts_single_token_without_inventing_last_name(self):\n        self.repository.create(7, \"Ada\")\n        self.assertEqual(self.runner.run(), 1)\n        self.assertEqual(self.store.get(7), {\"first_name\": \"Ada\", \"last_name\": \"\"})\n        self.assertEqual(self.repository.read(7).display_name, \"Ada\")\n\n    def test_run_preserves_multiword_last_name_and_identifier_order(self):\n        self.repository.create(12, \"Jean Luc Picard\")\n        self.repository.create(2, \"Ada van Lovelace\")\n        self.assertEqual(self.runner.run(), 2)\n        self.assertEqual(self.store.get(12), {\"first_name\": \"Jean\", \"last_name\": \"Luc Picard\"})\n        self.assertEqual([item.profile_id for item in self.repository.list_profiles()], [2, 12])\n\n    def test_non_text_legacy_value_rolls_back_all_rows(self):\n        self.repository.create(1, \"Ada\")\n        self.store.insert(2, {\"display_name\": 42})\n        with self.assertRaises(SchemaMismatch):\n            self.runner.run()\n        self.assertEqual(self.store.schema_version, 1)\n        self.assertEqual(self.store.get(1), {\"display_name\": \"Ada\"})\n        self.assertEqual(self.store.get(2), {\"display_name\": 42})\n\n    def test_schema_catalog_tracks_cutover_after_migration(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        self.runner.run()\n        self.assertEqual(self.catalog.columns, (\"profile_id\", \"first_name\", \"last_name\"))\n        self.catalog.require_column(\"first_name\")\n        with self.assertRaises(ValueError):\n            self.catalog.require_column(\"display_name\")\n\n    def test_after_commit_crash_remains_idempotent_on_next_run(self):\n        self.repository.create(1, \"Ada Lovelace\")\n        self.store.inject_crash(\"after_commit\")\n        with self.assertRaises(RuntimeError):\n            self.runner.run()\n        self.assertEqual(self.runner.run(), 0)\n        self.assertEqual(self.store.count(), 1)\n        self.assertEqual(self.repository.read(1).display_name, \"Ada Lovelace\")\n\n    def test_existing_modern_data_is_not_rewritten(self):\n        self.catalog.set_version(2)\n        self.store.insert(1, {\"first_name\": \"Ada\", \"last_name\": \"Lovelace\"})\n        self.assertEqual(self.runner.run(), 0)\n        self.assertEqual(self.store.get(1), {\"first_name\": \"Ada\", \"last_name\": \"Lovelace\"})\n\n    def test_invalid_legacy_full_name_leaves_schema_unchanged(self):\n        self.store.insert(1, {\"display_name\": \" \\t \"})\n        with self.assertRaises(ValueError):\n            self.runner.run()\n        self.assertEqual(self.store.schema_version, 1)\n        self.assertEqual(self.store.get(1), {\"display_name\": \" \\t \"})\n\n    def test_completed_status_is_recorded(self):\n        self.repository.create(1, \"Ada\")\n        self.runner.run()\n        self.assertEqual(self.store.migration.phase, MigrationPhase.MODERN)\n        self.assertEqual(self.store.migration.cursor, 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_schema.py": "\"\"\"Schema metadata and public value contract tests.\"\"\"\n\nimport unittest\n\nfrom migration import MemoryProfileStore, SchemaCatalog\nfrom migration.types import (\n    BackfillProgress,\n    MigrationPhase,\n    MigrationStatus,\n    Profile,\n    validate_name,\n    validate_profile_id,\n)\n\n\nclass SchemaCatalogTests(unittest.TestCase):\n    def setUp(self):\n        self.store = MemoryProfileStore()\n        self.catalog = SchemaCatalog(self.store)\n\n    def test_legacy_columns_are_reported_in_order(self):\n        self.assertEqual(self.catalog.columns, (\"profile_id\", \"display_name\"))\n        self.assertEqual(self.catalog.version, 1)\n\n    def test_modern_columns_follow_schema_version(self):\n        self.catalog.set_version(2)\n        self.assertEqual(\n            self.catalog.columns,\n            (\"profile_id\", \"first_name\", \"last_name\"),\n        )\n        self.assertEqual(self.catalog.version, 2)\n\n    def test_backfill_phase_reports_union_columns(self):\n        self.store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 2, 8)\n        self.assertEqual(\n            self.catalog.columns,\n            (\"profile_id\", \"display_name\", \"first_name\", \"last_name\"),\n        )\n\n    def test_required_missing_column_has_clear_error(self):\n        with self.assertRaisesRegex(ValueError, \"first_name\"):\n            self.catalog.require_column(\"first_name\")\n\n\nclass ValueObjectTests(unittest.TestCase):\n    def test_profile_display_name_omits_empty_last_name(self):\n        self.assertEqual(Profile(1, \"Ada\", \"\").display_name, \"Ada\")\n\n    def test_profile_display_name_joins_both_parts(self):\n        self.assertEqual(Profile(1, \"Ada\", \"Lovelace\").display_name, \"Ada Lovelace\")\n\n    def test_progress_values_are_explicit(self):\n        progress = BackfillProgress(3, 2, 9, False)\n        self.assertEqual(\n            (progress.examined, progress.migrated, progress.cursor, progress.complete),\n            (3, 2, 9, False),\n        )\n\n    def test_phase_enum_uses_stable_strings(self):\n        self.assertEqual(MigrationPhase.LEGACY.value, \"legacy\")\n        self.assertEqual(MigrationPhase.BACKFILLING.value, \"backfilling\")\n        self.assertEqual(MigrationPhase.MODERN.value, \"modern\")\n\n    def test_identifier_validator_rejects_bool_and_nonpositive_values(self):\n        with self.assertRaises(ValueError):\n            validate_profile_id(True)\n        with self.assertRaises(ValueError):\n            validate_profile_id(0)\n\n    def test_identifier_validator_returns_valid_integer(self):\n        self.assertEqual(validate_profile_id(18), 18)\n\n    def test_name_validator_requires_text(self):\n        with self.assertRaises(TypeError):\n            validate_name(4, \"display_name\")\n        self.assertEqual(validate_name(\"Ada\", \"display_name\"), \"Ada\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_store_concurrency.py": "\"\"\"Threaded storage checks using a barrier rather than time delays.\"\"\"\n\nimport threading\nimport unittest\n\nfrom migration import MemoryProfileStore\n\n\nclass StoreConcurrencyTests(unittest.TestCase):\n    def test_simultaneous_unique_inserts_are_all_visible(self):\n        store = MemoryProfileStore()\n        worker_count = 8\n        gate = threading.Barrier(worker_count)\n        errors = []\n        errors_lock = threading.Lock()\n\n        def insert_one(profile_id):\n            try:\n                gate.wait(timeout=2)\n                store.insert(profile_id, {\"display_name\": f\"Person {profile_id}\"})\n            except BaseException as exc:\n                with errors_lock:\n                    errors.append(exc)\n\n        threads = [\n            threading.Thread(target=insert_one, args=(profile_id,))\n            for profile_id in range(1, worker_count + 1)\n        ]\n        for thread in threads:\n            thread.start()\n        for thread in threads:\n            thread.join(timeout=2)\n        self.assertTrue(all(not thread.is_alive() for thread in threads))\n        self.assertEqual(errors, [])\n        self.assertEqual(store.count(), worker_count)\n        self.assertEqual(store.list_ids(), list(range(1, worker_count + 1)))\n\n    def test_same_identifier_race_has_one_winner(self):\n        store = MemoryProfileStore()\n        gate = threading.Barrier(2)\n        outcomes = []\n        outcomes_lock = threading.Lock()\n\n        def insert_named(name):\n            gate.wait(timeout=2)\n            try:\n                store.insert(1, {\"display_name\": name})\n                result = \"inserted\"\n            except ValueError:\n                result = \"duplicate\"\n            with outcomes_lock:\n                outcomes.append(result)\n\n        threads = [\n            threading.Thread(target=insert_named, args=(\"Ada\",)),\n            threading.Thread(target=insert_named, args=(\"Grace\",)),\n        ]\n        for thread in threads:\n            thread.start()\n        for thread in threads:\n            thread.join(timeout=2)\n        self.assertTrue(all(not thread.is_alive() for thread in threads))\n        self.assertCountEqual(outcomes, [\"inserted\", \"duplicate\"])\n        self.assertEqual(store.count(), 1)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/visible/__init__.py": "",
+      "tests/visible/test_feature_shape.py": "\"\"\"Small public-contract probes; these are expected to fail on the baseline.\"\"\"\n\nimport unittest\n\nfrom migration import MemoryProfileStore, ProfileRepository\nfrom migration.runner import OfflineMigration\nfrom migration.types import MigrationError, MigrationPhase, MigrationStatus\n\n\nclass OnlineMigrationShapeTests(unittest.TestCase):\n    def test_online_migration_exposes_bounded_lifecycle(self):\n        import migration.runner as runner_module\n\n        migration_type = getattr(runner_module, \"OnlineMigration\", None)\n        self.assertIsNotNone(migration_type)\n        self.assertTrue(callable(getattr(migration_type, \"backfill\", None)))\n        self.assertTrue(callable(getattr(migration_type, \"rollback\", None)))\n\n    def test_repository_dual_writes_during_backfill(self):\n        store = MemoryProfileStore()\n        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 0)\n        repository = ProfileRepository(store)\n        repository.create(1, \"Ada Lovelace\")\n        self.assertEqual(\n            store.get(1),\n            {\"display_name\": \"Ada Lovelace\", \"first_name\": \"Ada\", \"last_name\": \"Lovelace\"},\n        )\n\n    def test_offline_runner_refuses_to_interrupt_online_progress(self):\n        store = MemoryProfileStore()\n        store.insert(1, {\"display_name\": \"Ada Lovelace\"})\n        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 1)\n        with self.assertRaises(MigrationError):\n            OfflineMigration(store).run()\n        self.assertEqual(store.schema_version, 1)\n        self.assertEqual(store.get(1), {\"display_name\": \"Ada Lovelace\"})\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    },
+    "public_check_paths": [
+      "tests/visible/test_feature_shape.py"
+    ]
+  },
+  "check": {
+    "exit_code": 1,
+    "stdout": "..F\n=================================== FAILURES ===================================\n____ OnlineMigrationShapeTests.test_repository_dual_writes_during_backfill _____\n\nself = <tests.visible.test_feature_shape.OnlineMigrationShapeTests testMethod=test_repository_dual_writes_during_backfill>\n\n    def test_repository_dual_writes_during_backfill(self):\n        store = MemoryProfileStore()\n        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 0)\n        repository = ProfileRepository(store)\n        repository.create(1, \"Ada Lovelace\")\n>       self.assertEqual(\n            store.get(1),\n            {\"display_name\": \"Ada Lovelace\", \"first_name\": \"Ada\", \"last_name\": \"Lovelace\"},\n        )\nE       AssertionError: {'display_name': 'Ada Lovelace'} != {'display_name': 'Ada Lovelace', 'first_name': 'Ada', 'last_name': 'Lovelace'}\nE       - {'display_name': 'Ada Lovelace'}\nE       + {'display_name': 'Ada Lovelace', 'first_name': 'Ada', 'last_name': 'Lovelace'}\n\ntests/visible/test_feature_shape.py:24: AssertionError\n=========================== short test summary info ============================\nFAILED tests/visible/test_feature_shape.py::OnlineMigrationShapeTests::test_repository_dual_writes_during_backfill\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 2 passed in 0.05s\n",
+    "stderr": "",
+    "selector_scope": [
+      "tests/visible/test_feature_shape.py"
+    ]
+  }
+}

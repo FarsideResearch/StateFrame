@@ -84,6 +84,22 @@ def _tool_name(tool: object) -> str | None:
     return name if isinstance(name, str) else None
 
 
+def native_sidecar_refusal(tools: object, tool_name: str, field: str, value: object) -> str | None:
+    """Check optional native input against the actual request's callable schema."""
+    if not isinstance(tools, (list, tuple)):
+        return "not_advertised"
+    tool = next((tool for tool in tools if _tool_name(tool) == tool_name), None)
+    function = tool.get("function") if isinstance(tool, Mapping) else None
+    parameters = function.get("parameters") if isinstance(function, Mapping) else None
+    properties = parameters.get("properties") if isinstance(parameters, Mapping) else None
+    schema = properties.get(field) if isinstance(properties, Mapping) else None
+    if not isinstance(schema, Mapping):
+        return "not_advertised"
+    from kernel_completion_owner import validate_json_schema
+
+    return "schema_mismatch" if validate_json_schema(schema, value) else None
+
+
 def _remove_optional_fields(parameters: dict[str, object]) -> None:
     properties = parameters.get("properties")
     if isinstance(properties, dict):

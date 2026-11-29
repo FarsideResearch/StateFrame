@@ -844,7 +844,8 @@ def test_current_receipt_requires_identical_inputs_and_a_completed_status(tmp_pa
     assert kernel_unit_policy.current_receipt(unit, root, wrote) is None
 
 
-def test_passing_pytest_write_never_publishes_green_runtime_receipt(tmp_path, monkeypatch):
+def test_passing_pytest_write_never_publishes_green_runtime_receipt(
+        tmp_path, monkeypatch, isolated_pilot_context):
     root = candidate(tmp_path)
     unit = policy()
     monkeypatch.setattr(kernel_unit_policy, 'active', lambda: unit)
@@ -865,12 +866,12 @@ def test_passing_pytest_write_never_publishes_green_runtime_receipt(tmp_path, mo
         model='scripted', tools=[], temperature=0,
         source_resolver=lambda _path, _symbol: None)
     runtime.stateframe_readiness_authority_mode = 'on'
-    token = ACTIVE_RUNTIME.set(runtime)
     try:
         result = react_repair.run_tests(root, 'a', 'tests/test_a.py::test_value',
-                                        row={'_skip_db': True, 'python': sys.executable})
+                                       row={'_skip_db': True, 'python': sys.executable})
     finally:
-        ACTIVE_RUNTIME.reset(token)
+        if runtime.continuation is not None:
+            runtime.journal.close()
     assert runtime._unit_check_receipt.status == 'INVALID'
     assert runtime._unit_check_receipt.wrote_paths == ('pkg/a.py',)
     assert len(runtime.test_receipts) == 1

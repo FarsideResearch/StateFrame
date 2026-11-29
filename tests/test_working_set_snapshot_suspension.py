@@ -101,6 +101,74 @@ def test_snapshot_failure_respects_real_capacity_exhaustion(monkeypatch):
     assert state.allowance == 0 and state.closed
 
 
+@pytest.mark.parametrize("origin", ["last-read", "edit-inventory", "queued-edit", "failing-check"])
+def test_reserved_read_preserves_the_actual_scope_of_the_edit_site(tmp_path, origin):
+    from kernel_stateframe_framefit5 import _render_next_site
+    from kernel_working_set_snapshot import freeze_preparation
+    from test_read_receipts_admission import runtime
+
+    path = "a.py"
+    (tmp_path / path).write_text("".join(f"# {i}\n" for i in range(200)))
+    source = "remaining_sites_inventory" if origin == "edit-inventory" else "last_read_or_edit_region"
+    site = _render_next_site(tmp_path, path, 100, source=source)
+    frame = {"state": {"framefit5": {"next_site": site, "owner_protocol": {"admitted_actions": ["read"]}}}}
+    body = {"messages": [{"role": "user", "content": "[StateFrame]\n" + json.dumps(frame)}]}
+    rt = runtime(tmp_path)
+    rt.owner = SimpleNamespace(root=tmp_path)
+    if origin == "queued-edit":
+        rt.native_batch = SimpleNamespace(pending=[{"function": {"name": "str_replace",
+                                                                 "arguments": json.dumps({"path": path})}}])
+    elif origin == "failing-check":
+        rt._check_output_receipts = {"check": {"exit_code": 1, "stderr": 'File "a.py", line 101'}}
+
+    ordinary = freeze_preparation(body, rt, request_id="send", byte_cap=4_000)
+    assert path in ordinary.protected_paths
+    reserved = freeze_preparation(body, rt, request_id="read", byte_cap=4_000, read_reservation=True)
+    if origin == "edit-inventory":
+        assert reserved.protected_ranges == ()
+    else:
+        assert reserved.protected_ranges == ((path, site["lines"]["start"], site["lines"]["end"]),)
+    assert (path in reserved.protected_paths) == (origin != "last-read")
+    assert reserved.current_revisions == ordinary.current_revisions
+
+
+@pytest.mark.parametrize("origin", ["last-read", "edit-inventory", "queued-edit", "failing-check",
+                                   "unrelated-read", "new-revision"])
+def test_committed_native_read_keeps_its_range_reservation_on_the_next_send(tmp_path, origin):
+    from kernel_stateframe_framefit5 import _render_next_site
+    from kernel_working_set_snapshot import freeze_preparation
+    from test_read_receipts_admission import read, runtime
+
+    path = "a.py"
+    (tmp_path / path).write_text("".join(f"value_{i} = {i}\n" for i in range(250)))
+    source = "remaining_sites_inventory" if origin == "edit-inventory" else "last_read_or_edit_region"
+    rt = runtime(tmp_path)
+    read_path = path
+    if origin == "unrelated-read":
+        read_path = "b.py"
+        (tmp_path / read_path).write_bytes((tmp_path / path).read_bytes())
+    (status, _, _), _ = read(rt, tmp_path, read_path,
+                            {"path": read_path, "start_line": 1, "end_line": 90})
+    assert status == "OK"
+    if origin == "new-revision":
+        with (tmp_path / path).open("a") as stream:
+            stream.write("added = True\n")
+    site = _render_next_site(tmp_path, path, 1, source=source)
+    frame = {"state": {"framefit5": {"next_site": site, "owner_protocol": {"admitted_actions": ["read"]}}}}
+    body = {"messages": [{"role": "user", "content": "[StateFrame]\n" + json.dumps(frame)}]}
+    rt.owner = SimpleNamespace(root=tmp_path)
+    if origin == "queued-edit":
+        rt.native_batch = SimpleNamespace(pending=[{"function": {"name": "edit",
+                                                                 "arguments": json.dumps({"path": path})}}])
+    elif origin == "failing-check":
+        rt._check_output_receipts = {"check": {"exit_code": 1, "stderr": 'File "a.py", line 120'}}
+    prepared = freeze_preparation(body, rt, request_id="send", byte_cap=82_026)
+    assert any(slot.state == "DUE" and slot.capture_ids for slot in prepared.sources)
+    assert (path in prepared.protected_paths) == (origin != "last-read")
+    bounded = (path, site["lines"]["start"], site["lines"]["end"]) in prepared.protected_ranges
+    assert bounded == (origin in {"last-read", "queued-edit", "failing-check"})
+
+
 def test_in_batch_edit_with_stale_visible_source_refuses_until_refrozen(tmp_path):
     """Scout r3: freeze the real stale open-site authority without fault injection."""
     from kernel_request_source_window import source_revision
@@ -148,6 +216,11 @@ def test_prepare_snapshot_failure_is_a_typed_suspension(tmp_path, monkeypatch, r
     try:
         with pytest.raises(stop.WorkingSetSuspended) as caught:
             build_qualified_request(capture, rt, body, endpoint="http://local/v1", key="")
+        outcome = caught.value.outcome()
+        assert outcome["reason_code"] == reason
+        # Earlier journals and engine results used the umbrella reason even
+        # for a typed, proof-less technical refusal.
+        assert stop.is_suspended_result({**outcome, "reason_code": "WORKING_SET_ALLOCATION_BLOCKED"})
     except RequestSealError as error:  # pragma: no cover - the red path on c1c6ad495
         pytest.fail(f"snapshot failure escaped as RequestSealError: {error}")
     suspension = caught.value.suspension

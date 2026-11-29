@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _timeouts import scaled
 from kernel_stateframe_action_ledger import build_action_context
 from kernel_stateframe_framefit5 import FrameFit5Error, _opaque_actions, build_typed_state
@@ -599,7 +600,7 @@ def _parent_source_tree(root, destination):
     return destination
 
 
-def _unique_call_request_bytes(engine_root, repo, run_dir, home):
+def _unique_call_request_bytes(engine_root, repo, run_dir, profile_reference):
     script = Script({"steps": [
         {"tool": "grep", "arguments": {
             "pattern": "VALUE", "path": "app.py", "mode": "literal", "page_size": 50,
@@ -640,7 +641,8 @@ def _unique_call_request_bytes(engine_root, repo, run_dir, home):
         "--task", "Inspect the sample repository.", "--check-cmd", "true", "--endpoint",
         f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "4", "--no-run-env",
-        "--test-python", sys.executable, "--profile", "r2hc3",
+        "--test-python", sys.executable,
+        *historical_profile_args(engine_root, profile_reference, environment),
         "--shell-network", "loopback", "--quiet",
     ]
     process = subprocess.Popen(
@@ -700,13 +702,12 @@ def test_complete_unique_id_groups_match_parent_request_bytes(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    home = tmp_path / "home"
     parent_tree = _parent_source_tree(root, tmp_path / "parent")
 
     parent_requests = _unique_call_request_bytes(
-        parent_tree, repo, tmp_path / "parent-run", home)
+        parent_tree, repo, tmp_path / "parent-run", parent_tree)
     current_requests = _unique_call_request_bytes(
-        root, repo, tmp_path / "current-run", home)
+        root, repo, tmp_path / "current-run", parent_tree)
 
     assert current_requests == parent_requests
 

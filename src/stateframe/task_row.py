@@ -12,6 +12,7 @@ import hashlib
 import logging
 import posixpath
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -90,14 +91,19 @@ def is_product_source(path: str, mode: str) -> bool:
 
 
 def _product_texts(work: WorkCopy, mode: str, requested: set[str],
-                   large: set[str]) -> dict[str, str]:
+                   large: set[str], *, preserve_utf8_bytes: bool = False,
+                   check_files: Collection[str] = ()) -> dict[str, str]:
     def wanted(path: str) -> bool:
         return is_product_source(path, mode) or (
             path in requested and is_product_source(path, TARGET))
 
     try:
-        return {path: text for path, text in work.text_files(wanted, large.__contains__).items()
-                if wanted(path)}
+        if preserve_utf8_bytes:
+            texts = work.text_files(wanted, large.__contains__, preserve_utf8_bytes=True,
+                                    check_files=frozenset(check_files))
+        else:
+            texts = work.text_files(wanted, large.__contains__)
+        return {path: text for path, text in texts.items() if wanted(path)}
     except WorkCopyError as error:
         raise TaskRowError(f"cannot prepare repository text: {error}") from error
 
@@ -360,12 +366,13 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
               edit_paths: list[str] | None = None, runner_kind: str = "pytest",
               test_command: tuple[str, ...] = (),
               protected_test_globs: tuple[str, ...] = (),
-              protect_tests: str = "all") -> dict[str, object]:
+              protect_tests: str = "all", preserve_utf8_bytes: bool = False) -> dict[str, object]:
     if runner_kind == "generic":
         return _build_generic_row(
             work, task=task, checks=checks, target=target, task_id=task_id,
             edit_paths=edit_paths, test_command=test_command,
-            protected_test_globs=protected_test_globs, protect_tests=protect_tests)
+            protected_test_globs=protected_test_globs, protect_tests=protect_tests,
+            preserve_utf8_bytes=preserve_utf8_bytes)
     if not task.strip():
         raise TaskRowError("--task is empty")
     checks = [repo_relative(path) for path in checks or []]
@@ -379,7 +386,8 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     requested = {*(path.strip() for path in edit_paths or ()), *((target.strip(),) if target else ())}
     chosen = {*declared_checks, *requested, *(parsed_scope.paths or ()),
               *(path for path in work.large_files if is_test_file(path))}
-    texts = _product_texts(work, PYTEST, requested, chosen)
+    texts = _product_texts(work, PYTEST, requested, chosen, preserve_utf8_bytes=preserve_utf8_bytes,
+                           check_files=declared_checks)
     if not declared_checks:
         raise TaskRowError("no test files found; pass --check <path> for at least one pytest file")
     unreadable = [path for path in declared_checks if path not in texts]
@@ -486,7 +494,7 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
                        target: str | None, task_id: str | None,
                        edit_paths: list[str] | None, test_command: tuple[str, ...],
                        protected_test_globs: tuple[str, ...],
-                       protect_tests: str) -> dict[str, object]:
+                       protect_tests: str, preserve_utf8_bytes: bool = False) -> dict[str, object]:
     if not task.strip():
         raise TaskRowError("--task is empty")
     patterns = validate_patterns(list(protected_test_globs))
@@ -495,8 +503,9 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
     edits = [repo_relative(path) for path in edit_paths or []]
     requested = {*edits, *((selected_target,) if selected_target else ())}
     chosen = {*(repo_relative(path) for path in checks or ()), *requested, *(parsed_scope.paths or ())}
-    texts = _product_texts(work, GENERIC, requested, chosen)
     declared = [repo_relative(path) for path in checks or []]
+    texts = _product_texts(work, GENERIC, requested, chosen, preserve_utf8_bytes=preserve_utf8_bytes,
+                           check_files=declared)
     missing = [path for path in declared if path not in work.baseline]
     if missing:
         raise TaskRowError("check file(s) not found in the repository: " + ", ".join(missing))
@@ -569,6 +578,7 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         "scoped_edits": scoped,
         "scope_source": scope_source,
         "public_tests": {},
+        **({"declared_check_files": declared} if declared else {}),
         "protected_test_paths": sorted(protected),
         "runner_kind": "generic", "test_command": list(test_command),
         "allowed_product_paths": sorted({*(path.split("/", 1)[0] for path in product),

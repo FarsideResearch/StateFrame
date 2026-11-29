@@ -1,0 +1,576 @@
+"""Fit a certified request after the ordinary working-set policy is exhausted."""
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+
+from kernel_working_set_allocator import DEGRADED, DEFERRED, FULL
+from kernel_working_set_cache import transaction
+from kernel_working_set_prepare import (
+    Blocked, PreparedCandidate, Trial, _envelope_variants, _violations, compact_menu_snapshot,
+    largest_source_prefix,
+)
+from kernel_working_set_render import (
+    _fixed_tool_carrier, _insertion_index, _normalize,
+    domain, render_assignment, stale_resident, wire_bytes,
+)
+from kernel_working_set_recovery import RecoveryRouteUnavailable
+from kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
+
+NOTICE = "Some request context was omitted for space. Re-read omitted source as needed."
+
+
+def slot_bytes(slot_id, kind, original_bytes, retained_bytes=0, **fields):
+    return {"slot_id": slot_id, "kind": kind, "original_bytes": original_bytes,
+            "retained_bytes": retained_bytes, **fields}
+
+
+def source_omissions(snapshot, prepared):
+    from kernel_working_set_facts import _covered
+
+    certificate = prepared.rendered.certificate
+    modes = dict(certificate.assignment)
+    excerpts = dict(certificate.snapshot.degrade_excerpts)
+    full = [slot for slot in certificate.snapshot.sources if modes[slot.key] == "FULL"]
+    # After an edit, the stale notice is the required representation of old
+    # residency. Retiring it costs no current source in either fitting mode.
+    return [slot_bytes(slot.key, "source", len(slot.payload.encode()),
+                       len(slot.payload[:excerpts.get(slot.key, 0)].encode()),
+                       path=slot.identity.path)
+            for slot in snapshot.sources
+            if (modes.get(slot.key) != "FULL"
+                and not stale_resident(snapshot, slot)
+                and not (slot.state in {"CLOSURE", "PLAN"} and _covered(
+                    full, slot.identity.path, slot.identity.revision,
+                    slot.identity.first_line, slot.identity.last_line)))]
+
+
+def message_omissions(original, fitted):
+    """Measure ordinary envelope compaction at its fixed message coordinates."""
+    before = json.loads(original.fixed_body)["messages"]
+    after = json.loads(fitted.fixed_body)["messages"]
+    if len(before) != len(after):
+        return []
+    return [slot_bytes(f"message:{index}", "message", old_size, new_size)
+            for index, (old, new) in enumerate(zip(before, after, strict=True))
+            if (old_size := len(json.dumps(old).encode())) >
+               (new_size := len(json.dumps(new).encode()))]
+
+
+def _fit_measurement(snapshot, candidate, measure, *, strict_prompt_limit):
+    if len(candidate.wire) > snapshot.byte_cap:
+        return None
+    measured = measure(candidate.wire)
+    if (not measured.contract_valid or _violations(snapshot, candidate, measured)
+            or (strict_prompt_limit and measured.prompt_tokens > snapshot.prompt_limit)):
+        return None
+    return measured
+
+
+def with_notice(prepared, measure, *, strict_prompt_limit=False):
+    certificate = prepared.rendered.certificate
+    snapshot = replace(certificate.snapshot, omission_notice=True)
+    modes = {mode.name: mode for mode in (FULL, DEGRADED, DEFERRED)}
+    candidate = render_assignment(snapshot, {key: modes[name]
+                                  for key, name in certificate.assignment}, certificate.layout)
+    measured = _fit_measurement(snapshot, candidate, measure, strict_prompt_limit=strict_prompt_limit)
+    if measured is None:
+        return None
+    return replace(prepared, rendered=candidate, measurement=measured, fits_without_degrade=False)
+
+
+def reduced_output_prompt_limit(snapshot):
+    """Prompt ceiling for one mandatory HERO candidate with the minimum reply reserve."""
+    if (not snapshot.source_first or snapshot.context_limit is None
+            or snapshot.expected_output_tokens is None):
+        return None
+    from kernel_endpoint_size import ENDPOINT_SIZE, DEFAULT_HERO_MIN_OUTPUT_TOKENS
+
+    if ENDPOINT_SIZE.budget_explicit:
+        return None
+    minimum = ENDPOINT_SIZE.minimum_output_tokens
+    if type(minimum) is not int or minimum < 1:
+        minimum = DEFAULT_HERO_MIN_OUTPUT_TOKENS
+    limit = (snapshot.context_limit - minimum - snapshot.output_reserve
+             - snapshot.safety_reserve)
+    return limit if limit > snapshot.prompt_limit else None
+
+
+def _compact_owned_tail(row):
+    from kernel_stateframe_framefit5 import (
+        _is_micrograph_projection, _regenerated_wire_fact, _split_host_greenfact,
+        _split_volatile_tail_content, _volatile_tail_content,
+    )
+
+    content = row.get("content")
+    if not isinstance(content, str):
+        return row
+    payload, green = _split_host_greenfact(_split_volatile_tail_content(content))
+    facts = []
+    for chunk in (payload or "").split("\n\n"):
+        if (_regenerated_wire_fact({"role": "user", "content": chunk}) is not None
+                or _is_micrograph_projection(chunk)):
+            facts.append(chunk)
+    return {**row, "content": _volatile_tail_content(None, facts, green)}
+
+
+@transaction
+def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
+                     strict_prompt_limit=False, offline_byte_limit=None,
+                     reduced_prompt_limit=None):
+    """Price the required envelope, then recent source, then older context."""
+    fixed = json.loads(snapshot.fixed_body)
+    messages = fixed["messages"]
+    surface_indexes = {i for i, row in enumerate(messages)
+                       if row.get("role") in {"system", "developer"}}
+    surface = {**fixed, "messages": [row for i, row in enumerate(messages)
+                                     if i in surface_indexes]}
+    surface_wire = wire_bytes(_normalize(surface, snapshot), snapshot, "plain")
+    if len(surface_wire) > snapshot.byte_cap and snapshot.hero_source_evidence:
+        fixed["tools"] = json.loads(compact_menu_snapshot(snapshot).fixed_body).get("tools", [])
+        surface["tools"] = fixed["tools"]
+        surface_wire = wire_bytes(_normalize(surface, snapshot), snapshot, "plain")
+    if len(surface_wire) > snapshot.byte_cap:
+        size = len(surface_wire)
+        return Blocked(ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP, size, size, snapshot.byte_cap,
+                       (("fixed", size),), proof=MandatoryEnvelopeProof(
+                           surface_wire, snapshot.byte_cap, (("fixed", size),))), [], newest_suffix
+
+    from kernel_stateframe_message_layout import is_working_note
+    from kernel_stateframe_f4 import latest_complete_tool_exchange
+
+    task_index = next((i for i, row in enumerate(messages) if row.get("role") == "user"), None)
+    exchange = latest_complete_tool_exchange(messages) or ()
+    exchange_start = next((i for i, row in enumerate(messages)
+                           if exchange and row is exchange[0]), len(messages))
+    exchange_indexes = set(range(exchange_start, exchange_start + len(exchange)))
+    tail = {i for i in snapshot.truth_message_indexes if i > exchange_start or i == len(messages) - 1}
+    suffix_start = exchange_start if exchange else min(tail, default=len(messages))
+    suffix_indexes = set(range(suffix_start - len(newest_suffix), suffix_start))
+    keep = surface_indexes | exchange_indexes | tail | suffix_indexes | {task_index, frame_index}
+    keep.discard(None)
+    optional = sorted(set(range(len(messages))) - keep, reverse=True)
+    insertion = _insertion_index(snapshot, messages)
+
+    base = replace(snapshot, sources=(), deferred_paths=(), layouts=("plain",),
+                   degrade_due_keys=(), degrade_excerpts=(), omission_notice=True)
+    selected = []
+    modes = {}
+    prefixes = {}
+    rows = {i: messages[i] for i in keep}
+
+    def render_candidate():
+        indexes = sorted(rows)
+        value = replace(base, fixed_body=json.dumps({**fixed,
+            "messages": [rows[i] for i in indexes]}).encode(),
+            insertion_index=sum(i < insertion for i in indexes),
+            truth_message_indexes=tuple(n for n, i in enumerate(indexes)
+                                        if i in snapshot.truth_message_indexes),
+            sources=tuple(selected), degrade_due_keys=tuple(
+                slot.key for slot in selected if modes[slot.key] == DEGRADED),
+            degrade_excerpts=tuple(prefixes.items()))
+        return value, render_assignment(value, modes)
+
+    def render():
+        value, candidate = render_candidate()
+        measured = _fit_measurement(value, candidate, measure, strict_prompt_limit=strict_prompt_limit)
+        if measured is None:
+            return None
+        return PreparedCandidate(candidate, measured, len(surface_wire), value.byte_cap, (), False)
+
+    def can_page(slot):
+        if (len(slot.payload) <= 1 or slot.recovery_pin or slot.previous_mode == "O"
+                or not base.recovery_allowed or not base.recovery_owner_allowed):
+            return False
+        page_domain = replace(base, sources=(slot,), degrade_due_keys=(slot.key,),
+                              degrade_excerpts=((slot.key, 1),))
+        return DEGRADED in domain(page_domain, slot)
+
+    def add_source(slot, *, allow_prefix=True):
+        allowed = domain(replace(base, sources=(slot,), degrade_due_keys=(),
+                                 degrade_excerpts=()), slot)
+        selected.append(slot)
+        if FULL in allowed:
+            modes[slot.key] = FULL
+            if (full := render()) is not None:
+                return full
+        if (allow_prefix
+                and slot.state in {"DUE", "RESIDENT", "DEGRADED", "CLOSURE", "PLAN"}
+                and can_page(slot)):
+            modes[slot.key] = DEGRADED
+            def price(count):
+                prefixes[slot.key] = count
+                try:
+                    return render()
+                except RecoveryRouteUnavailable:
+                    return None
+
+            length, best = largest_source_prefix(slot.payload, price)
+            if best is not None:
+                prefixes[slot.key] = length
+                return best
+            prefixes.pop(slot.key, None)
+        selected.pop()
+        modes.pop(slot.key, None)
+        return None
+
+    def grow_message(index, original, fitting):
+        content = original["content"]
+        low, high = 1, len(content)
+        while low <= high:
+            middle = (low + high) // 2
+            rows[index] = {**original, "content": content[:middle]}
+            candidate = render()
+            if candidate is None:
+                high = middle - 1
+            else:
+                fitting = candidate
+                low = middle + 1
+        rows[index] = {**original, "content": content[:high]}
+        return fitting
+
+    # Price native read replies as real source carriers. Truncating the
+    # fixed message would keep a header and cursor for bytes it no longer has.
+    required = [slot for slot in snapshot.sources if slot.kind == "task_source"]
+    for slot in required:
+        selected.append(slot)
+        modes[slot.key] = FULL
+    from kernel_working_set_render import _fixed_tool_carriers
+    native_reads = set()
+    reserved = []
+    # A captured reply contains a revision-bound cursor and byte range. Even
+    # with mandatory whole sources, trimming the raw message invalidates it.
+    due_reads = [slot for slot in snapshot.sources if slot.state == "DUE" and slot.capture_ids]
+    # Mandatory whole files remain FULL. Their native read replies can still
+    # carry a certified prefix and a cursor when duplicating both would overflow.
+    reserve_pages = snapshot.hero_source_evidence or len(due_reads) > 1
+    for slot in snapshot.sources:
+        indexes = tuple(_fixed_tool_carriers(messages, slot.page))
+        if not indexes:
+            continue
+        native_reads.update(indexes)
+        if reserve_pages and slot.state in {"DUE", "RESIDENT", "DEGRADED"} and can_page(slot):
+            selected.append(slot)
+            reserved.append(slot)
+            modes[slot.key] = DEGRADED
+            prefixes[slot.key] = 1
+    try:
+        prepared = render()
+    except RecoveryRouteUnavailable:
+        selected[:] = required
+        reserved.clear()
+        modes.clear()
+        modes.update((slot.key, FULL) for slot in required)
+        prefixes.clear()
+        prepared = render()
+    if prepared is None:
+        # Project typed history first. Keep task, frame identity and the
+        # native exchange intact as long as any representation fits.
+        variants = _envelope_variants(base)
+        compact = min((json.loads(value.fixed_body)["messages"] for value in variants),
+                      key=lambda value: sum(len(json.dumps(value[i]).encode()) for i in keep))
+        if frame_index is not None:
+            rows[frame_index] = compact[frame_index]
+        prepared = render()
+    if prepared is None and frame_index is not None:
+        # The typed frame already carries the owner evidence pin. A duplicate
+        # in the owned tail adds bytes without adding any evidence.
+        from kernel_stateframe_framefit5 import _state_payload
+        _, state = _state_payload(rows[frame_index])
+        pin = state["framefit5"].get("owner_protocol", {}).get("evidence_pin")
+        if isinstance(pin, str) and pin:
+            isolated_pin = "\n\n" + pin + "\n\n"
+            for index in tail - {frame_index}:
+                row = rows[index]
+                content = row.get("content")
+                if isinstance(content, str) and isolated_pin in content:
+                    rows[index] = {**row, "content": content.replace(isolated_pin, "\n\n", 1)}
+            prepared = render()
+    # Page the long task before sacrificing working truth or the newest user turn.
+    if prepared is None and task_index is not None and frame_index is not None:
+        from kernel_guaranteed_floor import _with_task_page
+        indexes = sorted(rows)
+        page_input = replace(base, fixed_body=json.dumps({**fixed,
+            "messages": [rows[i] for i in indexes]}).encode(),
+            insertion_index=None, truth_message_indexes=())
+        paged = _with_task_page(page_input, original_task)
+        if paged is not page_input:
+            for index, row in zip(indexes, json.loads(paged.fixed_body)["messages"], strict=True):
+                rows[index] = row
+            base = replace(base, guaranteed_floor=True)
+            prepared = render()
+    if prepared is None:
+        # History can also occupy the opaque user suffix. Retire it oldest
+        # first, leaving the latest user and native exchange in place.
+        for index in sorted(suffix_indexes)[:-1]:
+            rows.pop(index)
+            prepared = render()
+            if prepared is not None:
+                break
+    if prepared is None:
+        # The authored volatile row may still carry an oversized history
+        # attachment. Keep its current typed facts and completion cue.
+        for index in sorted(tail - {frame_index}):
+            rows[index] = _compact_owned_tail(rows[index])
+            prepared = render()
+            if prepared is not None:
+                break
+    if prepared is None:
+        # Preserve the latest tool call and its result before spending their
+        # space on optional menu descriptions. The callable schemas stay intact.
+        compact = compact_menu_snapshot(snapshot)
+        fixed["tools"] = json.loads(compact.fixed_body).get("tools", [])
+        prepared = render()
+    if prepared is None:
+        # Keep call IDs and arguments paired with their replies. Trim the
+        # text of the oldest remaining exchange rows before the latest.
+        for index in sorted((exchange_indexes | suffix_indexes) - native_reads):
+            row = rows.get(index)
+            if row is None or not isinstance(row.get("content"), str):
+                continue
+            rows[index] = {**row, "content": ""}
+            prepared = render()
+            if prepared is None:
+                continue
+            prepared = grow_message(index, row, prepared)
+            break
+    if prepared is None and exchange_indexes and not (exchange_indexes & native_reads):
+        for index in exchange_indexes:
+            rows.pop(index, None)
+        prepared = render()
+    if prepared is None and required:
+        if frame_index is not None:
+            from kernel_stateframe_framefit5 import _state_payload, _serialize_state_message
+
+            payload, state = _state_payload(rows[frame_index])
+            original = state["framefit5"]
+            frame = {name: original[name] for name in (
+                "schema", "mode", "task", "applied_edits", "last_verdict", "next_site", "open_sites",
+                "site_inventory_encoding", "site_inventory", "coverage",
+            ) if name in original}
+            if "action_ledger" in original:
+                frame["action_ledger"] = {"reads": [], "edits": [], "unclassified_actions": []}
+            if isinstance(original.get("open_work"), dict):
+                frame["open_work"] = {name: original["open_work"][name] for name in (
+                    "open_edit_site_count", "next_site_available",
+                ) if name in original["open_work"]}
+            if isinstance(original.get("owner_protocol"), dict):
+                # This typed tail is already bound by the request-action
+                # contract. Keep its evidence pin and limits byte-identical
+                # when compacting the rest of the frame.
+                frame["owner_protocol"] = dict(original["owner_protocol"])
+            state.clear()
+            state["framefit5"] = frame
+            rows[frame_index] = {**rows[frame_index], "content": _serialize_state_message(payload)}
+            prepared = render()
+    if prepared is None and required:
+        if prepared is None:
+            from kernel_stateframe_framefit5 import _volatile_tail_content
+
+            if tail - {frame_index}:
+                for index in tail - {frame_index}:
+                    rows[index] = {**rows[index], "content": _volatile_tail_content(None, [], 0)}
+                base = replace(base, omitted_wire_facts=True)
+                prepared = render()
+        if prepared is None:
+            for index in suffix_indexes:
+                rows.pop(index, None)
+            # A captured obligation absent from the assignment receives no
+            # exposure. Its omission must remain visible at the transport seal.
+            omitted_capture = any(slot.capture_ids and slot.key not in modes for slot in snapshot.sources)
+            base = replace(base, omission_notice=omitted_capture)
+            prepared = render()
+    if prepared is None and required:
+        value, candidate = render_candidate()
+        wire = candidate.wire
+        measured = measure(wire)
+        size = len(wire)
+        cap = value.byte_cap
+        if measured.method == "verified_byte_bound" and offline_byte_limit is not None:
+            cap = min(cap, offline_byte_limit)
+        proof = None
+        token_cap = (reduced_prompt_limit if not strict_prompt_limit and type(reduced_prompt_limit) is int
+                     and reduced_prompt_limit > value.prompt_limit else value.prompt_limit)
+        token_over = (measured.method == "tokenize"
+                      and measured.prompt_tokens > value.prompt_limit)
+        if token_over:
+            if (token_cap > value.prompt_limit and measured.prompt_tokens <= token_cap and size <= cap
+                    and measured.contract_valid and measured.protected_capacity_valid):
+                # The minimum fits with a smaller output reserve. Reprice the
+                # entire assignment at that ceiling so captured pages, host
+                # receipts and omission notices receive the available space.
+                def exact_measure(wire):
+                    count = measure(wire)
+                    if count.method != "tokenize" or count.tokenizer_identity != measured.tokenizer_identity:
+                        return replace(count, contract_valid=False)
+                    return count
+
+                return prepare_omission(
+                    replace(snapshot, prompt_limit=token_cap), measure=exact_measure,
+                    frame_index=frame_index, newest_suffix=newest_suffix,
+                    original_task=original_task, strict_prompt_limit=True,
+                    offline_byte_limit=offline_byte_limit,
+                )
+            if measured.prompt_tokens > token_cap:
+                proof = MandatoryEnvelopeProof(wire, cap, (("fixed", size),),
+                    measured_tokens=measured.prompt_tokens, token_cap=token_cap)
+        if proof is None and size > cap:
+            proof = MandatoryEnvelopeProof(wire, cap, (("fixed", size),))
+        if measured.method == "tokenize" and measured.prompt_tokens > token_cap:
+            detail = (f"whole product and test request needs {measured.prompt_tokens} prompt tokens, "
+                      f"available {token_cap}; needs {size} bytes, available {cap} bytes")
+        else:
+            detail = f"whole product and test request needs {size} bytes, available {cap} bytes"
+        reason = (ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP if proof is not None
+                  else ReasonCode.PREPARATION_CONTRACT_FAILURE)
+        return Blocked(reason, size, size, cap, (("fixed", size),),
+                       proof=proof, detail=detail), [], newest_suffix
+    if prepared is None:
+        compact_surface = {**fixed, "messages": surface["messages"]}
+        wire = wire_bytes(_normalize(compact_surface, snapshot), snapshot, "plain")
+        measured = measure(wire)
+        if measured.method == "tokenize" and measured.prompt_tokens > snapshot.prompt_limit:
+            proof = MandatoryEnvelopeProof(wire, snapshot.byte_cap, (("fixed", len(wire)),),
+                measured_tokens=measured.prompt_tokens, token_cap=snapshot.prompt_limit)
+            return Blocked(ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP, len(wire), len(wire),
+                           snapshot.byte_cap, (("fixed", len(wire)),), proof=proof), [], newest_suffix
+        # The system and tool surface fits. Price the retained exchange itself
+        # before classifying exhaustion; it is not a mandatory-envelope proof.
+        value, candidate = render_candidate()
+        count = measure(candidate.wire)
+        limits = _violations(value, candidate, count)
+        if strict_prompt_limit and count.prompt_tokens > value.prompt_limit and "prompt_tokens" not in limits:
+            limits += ("prompt_tokens",)
+        if not count.contract_valid or not limits or "protected_capacity" in limits:
+            reason = ReasonCode.PREPARATION_CONTRACT_FAILURE
+        elif "serialized_bytes" in limits:
+            reason = ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED
+        else:
+            reason = ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED
+        certificate = candidate.certificate
+        trial = Trial(certificate.assignment_digest, certificate.body_sha256,
+                      len(candidate.wire), count, limits)
+        blocked = Blocked(reason, len(surface_wire), len(candidate.wire), value.byte_cap,
+                          candidate.section_breakdown, (trial,), detail="retained request did not fit")
+        return blocked, [], newest_suffix
+
+    # Captures already present in a required tool reply have priority over
+    # another copy of the same page in a source panel.
+    recent = set(snapshot.recent_source_keys)
+    # Whole task windows admit public tests first. Keep that order when
+    # fitting fresh task source alongside already requested reads.
+    sources = sorted(snapshot.sources, key=lambda slot: (
+        snapshot.source_first and slot.state == "DUE",
+        slot.kind == "task_source",
+        slot.key in recent, slot.last_use_ordinal,
+        -slot.admission_ordinal if slot.kind == "task_source" else slot.admission_ordinal),
+        reverse=True)
+    # A multi-read exchange can put one fresh page in a tool reply and another
+    # in a source panel. Grow both before spending space on retained context.
+    due_keys = {slot.key for slot in due_reads}
+    for fresh in (True, False):
+        group = [slot for slot in sources if (slot.key in due_keys) == fresh]
+        for slot in group:
+            if (slot.key in modes or (slot.key not in recent
+                    and not (snapshot.source_first and slot.capture_ids)
+                    and _fixed_tool_carrier(messages, slot.page) is None)):
+                continue
+            candidate = add_source(slot, allow_prefix=not snapshot.source_first)
+            if candidate is None and snapshot.source_first and (
+                    slot.state == "DUE" or (snapshot.hero_source_evidence
+                                           and (slot.kind == "task_source" or slot.capture_ids))):
+                # Leave the current exchange intact and reclaim space from the
+                # owned history before trying to shorten a requested page.
+                before = rows.copy()
+                for index in tail - {frame_index}:
+                    rows[index] = _compact_owned_tail(rows[index])
+                if frame_index is not None:
+                    compact = min(_envelope_variants(base), key=lambda value: len(value.fixed_body))
+                    compact_frame = json.loads(compact.fixed_body)["messages"][frame_index]
+                    if len(compact_frame["content"]) < len(rows[frame_index]["content"]):
+                        rows[frame_index] = compact_frame
+                candidate = add_source(slot, allow_prefix=False)
+                if candidate is None and slot.kind == "task_source":
+                    tools = fixed.get("tools", [])
+                    fixed["tools"] = json.loads(compact_menu_snapshot(snapshot).fixed_body).get("tools", [])
+                    candidate = add_source(slot, allow_prefix=False)
+                    if candidate is None:
+                        fixed["tools"] = tools
+                if candidate is None:
+                    rows = before
+            prepared = candidate or prepared
+        if snapshot.source_first:
+            for slot in group:
+                if slot.key not in modes and (slot.state == "DUE"
+                                              or (slot.capture_ids and not snapshot.hero_source_evidence)):
+                    prepared = add_source(slot) or prepared
+        for slot in reserved:
+            if (slot.key in due_keys) != fresh:
+                continue
+            # Each sibling already has a progressing carrier. Spend the remaining
+            # room on this turn's accepted reads before growing older native replies.
+            selected.remove(slot)
+            modes.pop(slot.key)
+            prefixes.pop(slot.key)
+            candidate = add_source(slot)
+            if candidate is None:
+                selected.append(slot)
+                modes[slot.key] = DEGRADED
+                prefixes[slot.key] = 1
+            else:
+                prepared = candidate
+    if snapshot.hero_source_evidence:
+        for slot in sources:
+            if slot.key not in modes and slot.capture_ids:
+                prepared = add_source(slot) or prepared
+    working_notes = [index for index in optional if is_working_note(messages[index])]
+    for index in (index for index in optional if index not in working_notes):
+        rows[index] = messages[index]
+        candidate = render()
+        if candidate is None:
+            rows.pop(index)
+            break
+        prepared = candidate
+    selected_keys = set(modes)
+    for slot in sources:
+        if slot.key in recent or slot.key in selected_keys:
+            continue
+        prepared = add_source(slot) or prepared
+
+    for index in working_notes:
+        rows[index] = messages[index]
+        candidate = render()
+        if candidate is None:
+            rows.pop(index)
+        else:
+            prepared = candidate
+
+    # A smaller typed frame can make room for a native result that was removed
+    # while fitting the original frame. Reprice it against the final assignment,
+    # keeping its already-admitted host notices, whole sources and read cursors.
+    if required and exchange_indexes and exchange_indexes.isdisjoint(native_reads | rows.keys()):
+        rows.update((index, messages[index]) for index in exchange_indexes)
+        restored = render()
+        if restored is None:
+            replies = [index for index in sorted(exchange_indexes, reverse=True)
+                       if messages[index].get("role") == "tool"
+                       and isinstance(messages[index].get("content"), str)]
+            for index in replies:
+                rows[index] = {**messages[index], "content": ""}
+            restored = render()
+            if restored is not None:
+                for index in replies:
+                    restored = grow_message(index, messages[index], restored)
+        if restored is None:
+            for index in exchange_indexes:
+                rows.pop(index)
+        else:
+            prepared = restored
+
+    omissions = source_omissions(snapshot, prepared)
+    for index, row in enumerate(messages):
+        if rows.get(index) != row:
+            omissions.append(slot_bytes(f"message:{index}", "message", len(json.dumps(row).encode()),
+                len(json.dumps(rows[index]).encode()) if index in rows else 0, role=row.get("role")))
+    suffix = tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
+    return prepared, omissions, suffix

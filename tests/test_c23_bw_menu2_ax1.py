@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from _journal import measurement_events
 from kernel_native_tools import NativeToolBatch
 from stateframe.runner import resolve_opt_in_switches
 from test_allocation_replay_corpus import CASE_METADATA, _run_case, _source_root
@@ -33,15 +34,16 @@ def test_recorded_profile_hits_send_two_byte_wall_on_release(
     assert suspension["floor_bytes"] > suspension["cap"]
 
 
-@pytest.mark.host_sandbox
-@pytest.mark.parametrize("case_id", LEGACY_TAPES)
-def test_send_two_preserves_the_launch_menu(tmp_path: Path, case_id: str, monkeypatch) -> None:
+def _capture_second_request(tmp_path, case_id, monkeypatch, *, historical_byte_wall):
     source = _source_root()
     registry = source / "stateframe" / "engine" / "switch-registry.json"
-    # Replaying this assertion against 0.10.2 must reach the recorded byte wall.
-    if SWITCH in json.loads(registry.read_bytes())["switches"]:
-        overrides = CASE_METADATA[case_id]["profile_settings"]["switch_overrides"]
+    switches = json.loads(registry.read_bytes())["switches"]
+    overrides = CASE_METADATA[case_id]["profile_settings"]["switch_overrides"]
+    if SWITCH in switches:
         monkeypatch.setitem(overrides, SWITCH, "on")
+    if historical_byte_wall and "STATEFRAME_HERO_SOURCE_EVIDENCE" in switches:
+        # The 0.10.2 cap was calibrated for the paged working set.
+        monkeypatch.setitem(overrides, "STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
     result = _run_case(tmp_path, case_id, stop_after_provider_requests=2, source_root=source)
     assert result.endpoint_requests == result.served_steps == 2, (
         result.summary.get("engine_terminal") if result.summary else result.evidence[-4000:]
@@ -51,13 +53,39 @@ def test_send_two_preserves_the_launch_menu(tmp_path: Path, case_id: str, monkey
     names = {schema["function"]["name"] for schema in json.loads(first)}
     assert {"run_tests", "read", "edit"} <= names
     assert second == first
-    assert result.request_bytes[1] <= 82_026
     wire = tmp_path / "run" / "wire" / "0002.request.json"
     messages = json.loads(wire.read_bytes())["messages"]
     assert any("characters of check output omitted]" in (row.get("content") or "")
                for row in messages if row["role"] == "user")
     assert any("multi-selector oracle" in row["content"] and "AssertionError" in row["content"]
                for row in messages if row["role"] == "tool")
+    return result
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("case_id", LEGACY_TAPES)
+def test_send_two_preserves_the_launch_menu(tmp_path: Path, case_id: str, monkeypatch) -> None:
+    result = _capture_second_request(tmp_path, case_id, monkeypatch, historical_byte_wall=True)
+    assert result.request_bytes[1] <= 82_026
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("case_id", LEGACY_TAPES)
+def test_whole_source_send_two_keeps_the_check_result_within_its_seal(tmp_path, case_id, monkeypatch):
+    result = _capture_second_request(tmp_path, case_id, monkeypatch, historical_byte_wall=False)
+    wire = json.loads((tmp_path / "run/wire/0002.request.json").read_bytes())
+    authored = [row["content"] for row in wire["messages"] if row["role"] == "user"]
+    assert any(text.startswith("[CONTINUATION LIMITS |") for text in authored)
+    assert any(text.startswith("[Current source: tests/") for text in authored)
+    events = measurement_events(tmp_path / "run")
+    proof, = (row for row in events if row["kind"] == "working_set_prepared"
+              and row["body_sha256"] == result.request_hashes[1])
+    capacity, = (row for row in events if row["kind"] == "working_set_capacity"
+                 and row["request_id"] == proof["request_id"])
+    assert proof["proof_passed"] is True
+    assert proof["measurement_method"] == capacity["measurement_method"] == "tokenize"
+    assert proof["total"] == result.request_bytes[1] <= proof["cap"]
+    assert 0 < capacity["prompt_tokens"] <= capacity["prompt_limit"]
 
 
 def test_long_check_reasons_keep_legacy_bytes_unless_enabled(monkeypatch) -> None:

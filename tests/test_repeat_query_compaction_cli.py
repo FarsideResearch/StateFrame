@@ -26,6 +26,7 @@ FIXTURE = Path(__file__).resolve()
 ROOT = FIXTURE.parents[1]
 BASE = "47db805430cb312c05b5b487cc9ff78771723003"
 UNTOUCHED = "29765b39820fd39800fd7292f52fb5bcb81e6069"  # 0.9.9, the immediate branch base
+PUBLIC_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # 0.10.9
 MODEL = "repeat-compaction-mock"
 TASK = "Find NEEDLE in app.py and report its value without changing files."
 MATCH = "app.py:1:NEEDLE = 7"
@@ -254,17 +255,26 @@ def _wire_metrics(label, decisions):
     print(f"{label} decision bytes {[len(raw) for raw in decisions]}; adjacent LCP bytes {adjacent}")
 
 
-def _env(root, scratch):
+def _stateframe_home_for_scratch(scratch):
     from _stateframe_home import isolated_stateframe_home
 
+    scratch_home = (scratch / "stateframe-home").resolve()
+    real_home = (Path.home() / ".stateframe").resolve()
+    return str(scratch_home) if scratch_home != real_home else isolated_stateframe_home()
+
+
+def _env(root, scratch):
+    isolated_home = _stateframe_home_for_scratch(scratch)
     return {
         **{name: value for name, value in os.environ.items()
-           if not name.startswith(("STATEFRAME_", "REACT_", "KERNEL_", "LONG_HORIZON_"))},
+           if not name.startswith(("STATEFRAME_", "REACT_", "KERNEL_", "LONG_HORIZON_"))
+           and name != "LLAMA_CPP_TOKENIZE_URL"},
         "PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "src/stateframe/engine"))),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0",
         "TMPDIR": str(scratch),
-        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "HOME": isolated_home,
+        "STATEFRAME_HOME": isolated_home,
     }
 
 
@@ -400,7 +410,7 @@ raise SystemExit(main())
 def _cli_commands(tmp_path, endpoint, *, trim=4, switches=None, task=TASK,
                   advisory=None, checkpoint=False, old_checkpoint=False, minimal_profile=False,
                   root=ROOT, source="NEEDLE = 7\n", notice=False, test_command=None,
-                  settled_checkpoint=False):
+                  settled_checkpoint=False, hero_off=False):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text(source, encoding="utf-8")
@@ -412,6 +422,10 @@ def _cli_commands(tmp_path, endpoint, *, trim=4, switches=None, task=TASK,
         "STATEFRAME_CHECKPOINT_EVERY": "1", "KERNEL_INTERVENTIONS": "1",
         "REACT_NATIVE_TOOL_BATCHES": "1", "STATEFRAME_PROVIDER": "llama.cpp", **(switches or {}),
     })
+    if hero_off:
+        from _hero_profile import disable_hero_profile
+
+        disable_hero_profile(profile)
     if checkpoint:
         # Publish the checkpoint after the batch-producing send before the
         # second sibling is selected. A prior checkpoint could replay the
@@ -739,7 +753,6 @@ def _worker(scratch, monkeypatch, script, *, switches=None, source="NEEDLE = 7\n
     import history_compaction
     import kernel_navigation_pages
     import kernel_stall_observation
-    from _stateframe_home import isolated_stateframe_home
     from capability_capacity_preflight import CapacityRefusal
     from capability_release_runner import prepare_request
     from kernel_measurement import ACTIVE_REQUEST
@@ -760,7 +773,7 @@ def _worker(scratch, monkeypatch, script, *, switches=None, source="NEEDLE = 7\n
     results = run / "worker/results"
     journals = run / "worker/measurement-runs"
     journals.mkdir(parents=True)
-    stateframe_home = isolated_stateframe_home()
+    stateframe_home = _stateframe_home_for_scratch(scratch)
     for name in list(os.environ):
         if name.startswith(("STATEFRAME_", "REACT_", "KERNEL_", "LONG_HORIZON_")):
             monkeypatch.delenv(name)
@@ -1138,6 +1151,11 @@ def _parity_case(scratch, case, presentation):
     limit = None
     test_command = None
     switches = {"REACT_HISTORY_COMPACTION": "off"}
+    if presentation == "history":
+        # The 0.10.10 worker default predates the HERO allocator default.
+        switches["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
+        if Path.cwd().resolve() == ROOT:
+            switches["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     if case in {"consecutive", "quoted", "stall"}:
         steps = _repeats()
         if case == "quoted":
@@ -1170,7 +1188,8 @@ def _parity_case(scratch, case, presentation):
         if presentation == "product":
             assert limit is None
             run, audit = _product_parity_run(scratch, script, switches=switches, source=source,
-                                             task=task, notice=notice, test_command=test_command)
+                                             task=task, notice=notice, test_command=test_command,
+                                             hero_off=True)
             _assert_only_submission_retries(run, script.decisions, len(steps))
             probe["stall"] = [event for event in audit if event["kind"] == "stall"]
         else:
@@ -1222,7 +1241,8 @@ def _parity_case(scratch, case, presentation):
     return script.decisions, script.summaries
 
 
-def _product_parity_run(scratch, script, *, switches, source, task, notice, test_command):
+def _product_parity_run(scratch, script, *, switches, source, task, notice, test_command,
+                        hero_off=False):
     from _journal import measurement_events
 
     from stateframe.request_records import list_request_records, read_request_record
@@ -1230,7 +1250,7 @@ def _product_parity_run(scratch, script, *, switches, source, task, notice, test
     root = Path.cwd()
     initial, _, run, audit = _cli_commands(
         scratch, script.endpoint, root=root, trim=1000000, switches=switches, source=source,
-        task=task, notice=notice, test_command=test_command,
+        task=task, notice=notice, test_command=test_command, hero_off=hero_off,
     )
     result = _run_cli(initial, root, scratch, run)
     assert result.returncode == 0, _cli_output(result, run)
@@ -1265,12 +1285,44 @@ decisions, summaries = scenario(scratch, case, presentation)
 """
 
 
-def _compare_control_bytes(tmp_path, control_trees, case, presentation):
+def _assert_cycling_submission(run, decisions, *, current):
+    from _journal import measurement_events
+
+    summary = json.loads((run / "summary.json").read_bytes())
+    terminal = summary["engine_terminal"]
+    assert summary["succeeded"] and summary["engine_result"] == "SUBMITTED"
+    assert summary["edits"] == 0 and summary["candidate_files_written"] == []
+    assert terminal["submission"]["label"] == "no_change" and terminal["submission"]["source"] == "model"
+    assert summary["check_source"] == "command" and summary["runner_kind"] == "generic"
+    assert summary["tests_after"]["exit_code"] == 0
+    assert summary["tests_after"]["candidate_sha256"] == summary["candidate_sha256"]
+
+    events = measurement_events(run)
+    receipt, = (event for event in events if event["kind"] == "check_receipt")
+    assert receipt["selector"] == "@check" and receipt["outcome"] == "PASS" and receipt["execution_complete"]
+    assert receipt["execution_id"] and receipt["host_execution_id"] == receipt["execution_id"]
+    assert receipt["revision"] == terminal["done_facts"]["current_revision"]
+    skipped = [event["reason"] for event in events if event["kind"] == "early_done_gate_skipped"]
+    refused = [(event["refusal_index"], event["refusal_bound"], event["reason"])
+               for event in events if event["kind"] == "early_done_refused"]
+    if current:
+        assert skipped == ["green"] and not refused
+        assert len(decisions) == 22  # one check, twenty greps, one model submission
+    else:
+        assert skipped == ["bound"]
+        assert refused == [(index, 2, "no_mutation_and_no_green_check") for index in (1, 2)]
+        assert len(decisions) == 24
+        _assert_only_submission_retries(run, decisions, 21)
+
+
+def _compare_control_bytes(tmp_path, control_trees, case, presentation, *, selected_labels=None):
     from _timeouts import scaled
     from engine_run import host_load_factor
 
     captured = {}
-    for label, root in control_trees.items():
+    labels = selected_labels or ("pinned", "untouched", "candidate")
+    for label in labels:
+        root = control_trees[label]
         scratch = tmp_path / label
         scratch.mkdir()
         environment = _env(root, scratch)
@@ -1286,22 +1338,50 @@ def _compare_control_bytes(tmp_path, control_trees, case, presentation):
         _wire_metrics(f"{case}/{presentation}/{label}", decisions)
         if summaries:
             print(f"{case}/{label} summary bytes {[len(raw) for raw in summaries]}")
-    baseline = captured["pinned"]
-    for label in ("untouched", "candidate"):
-        for role, before, after in zip(("decision", "summary"), baseline, captured[label], strict=True):
-            assert len(before) == len(after), f"{case}/{label}: {role} count changed"
-            for index, (expected, actual) in enumerate(zip(before, after, strict=True), start=1):
-                prefix = len(os.path.commonprefix((expected, actual)))
-                assert actual == expected, (
-                    f"{case}/{label}: {role} {index}: expected {len(expected)} bytes, "
-                    f"got {len(actual)}; common prefix {prefix} bytes"
-                )
+    baseline_label = labels[0]
+    baseline = captured[baseline_label]
+    candidate_expected = baseline
+    if (case, presentation) == ("cycling", "product"):
+        for label, (decisions, _) in captured.items():
+            _assert_cycling_submission(tmp_path / label / "run", decisions, current=label == "candidate")
+        # The released runner asked for two retries after the first model done.
+        # Its entire trace remains the control for every historical comparison.
+        candidate_expected = (baseline[0][:-2], baseline[1])
+    for label, actual_group in captured.items():
+        if label == baseline_label:
+            continue
+        expected_groups = candidate_expected if label == "candidate" else baseline
+        for role, expected_group, actual in zip(
+                ("decision", "summary"), expected_groups, actual_group, strict=True):
+            assert len(expected_group) == len(actual), (
+                f"{case}/{label} versus {baseline_label}: {role} count changed")
+            for index, (expected, actual_bytes) in enumerate(zip(expected_group, actual, strict=True), start=1):
+                prefix = len(os.path.commonprefix((expected, actual_bytes)))
+                assert actual_bytes == expected, (
+                    f"{case}/{label} versus {baseline_label}: {role} {index}: "
+                    f"expected {len(expected)} bytes, got {len(actual_bytes)}; "
+                    f"common prefix {prefix} bytes")
+    return baseline
 
 
 @pytest.mark.parametrize("case", ["no-repeat", "consecutive", "quoted", "stall", "cycling"])
 @pytest.mark.parametrize("presentation", ["history", "product"])
 def test_unaffected_requests_match_pinned_wire_bytes(tmp_path, control_trees, case, presentation):
     _compare_control_bytes(tmp_path, control_trees, case, presentation)
+
+
+def test_cycling_product_requests_match_c37_with_hero_off(tmp_path, tmp_path_factory):
+    from tools.pinned_tree import pinned_tree
+
+    published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    decisions, summaries = _compare_control_bytes(
+        tmp_path, {"0.10.9": published, "candidate": ROOT}, "cycling", "product",
+        selected_labels=("0.10.9", "candidate"))
+    original = json.loads((FIXTURE.parent / "fixtures/repeat_query_cycling_history.json").read_bytes())
+    assert original["commit"] == "c37ddf28a802528455988f833cd4f8a6513eefe0"
+    assert original["scenario"] == "cycling/product"
+    assert [sha256(body).hexdigest() for body in decisions] == original["decision_sha256"]
+    assert [sha256(body).hexdigest() for body in summaries] == original["summary_sha256"]
 
 
 @pytest.mark.parametrize("typed", ["on", "off"])

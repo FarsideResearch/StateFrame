@@ -240,7 +240,105 @@ def _visible_read_page(content: object) -> Mapping[str, object] | None:
         return None
     return {"path": fields["path"], "revision": fields["revision"],
             "start_line": start, "end_line": end,
+            "total_lines": total, "content": exact,
+            "truncated": fields["truncated"] == "true",
             "start_column": first, "end_column": None if exact.endswith("\n") else last}
+
+
+def _sent_read_messages(measurement: object) -> Sequence[Mapping[str, object]] | None:
+    from kernel_pilot import ACTIVE_RUNTIME
+
+    for runtime in (ACTIVE_RUNTIME.get(), measurement,
+                    getattr(measurement, "presentation_runtime", None),
+                    getattr(measurement, "completion_owner_runtime", None)):
+        messages = getattr(runtime, "_last_wire_messages_for_reads", None)
+        if messages is not None:
+            return messages
+    return None
+
+
+def _requested_source_bytes_visible(
+        messages: Sequence[Mapping[str, object]] | None, path: str,
+        source_bytes: bytes | None, revision: object, effective_range: object,
+) -> bool:
+    """Prove the exact requested source lines are carried in this request."""
+    if (messages is None or not isinstance(source_bytes, bytes)
+            or not isinstance(revision, str)
+            or "sha256:" + hashlib.sha256(source_bytes).hexdigest() != revision):
+        return False
+    try:
+        source = source_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    lines = source.splitlines(keepends=True)
+    bounds = effective_range if isinstance(effective_range, Mapping) else {}
+    first, last = bounds.get("start_line"), bounds.get("end_line")
+    if type(first) is not int or type(last) is not int:
+        first, last = 1, len(lines)
+    if not lines or not 1 <= first <= last <= len(lines):
+        return False
+
+    wanted_path = path.replace("\\", "/").strip().removeprefix("./")
+    from kernel_request_source_window import (
+        _model_window_segments, parse_model_source_window, verify_model_source_window,
+    )
+
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        page = _visible_read_page(content) if message.get("role") == "tool" else None
+        if (page is not None
+                and str(page.get("path", "")).replace("\\", "/").removeprefix("./")
+                == wanted_path
+                and page.get("revision") == revision
+                and page.get("truncated") is False
+                and page.get("start_column") == 0):
+            start, end = page.get("start_line"), page.get("end_line")
+            page_text = page.get("content")
+            if (type(start) is int and type(end) is int
+                    and 1 <= start <= first <= last <= end <= len(lines)
+                    and isinstance(page_text, str)
+                    and page_text == "".join(lines[start - 1:end])):
+                return True
+            continue
+
+        metadata = parse_model_source_window(content)
+        if (metadata is None
+                or str(metadata.get("path", "")).replace("\\", "/").removeprefix("./")
+                != wanted_path
+                or metadata.get("revision") != revision
+                or not verify_model_source_window(content, path=wanted_path, source=source)):
+            continue
+        if metadata.get("status") == "COMPLETE":
+            return True
+        for row, _text in _model_window_segments(content, metadata):
+            start, end = row.get("start_line"), row.get("end_line")
+            if (type(start) is int and type(end) is int
+                    and 1 <= start <= first <= last <= end <= len(lines)
+                    and row.get("start_column", 0) == 0
+                    and row.get("end_column") in (None, len(lines[end - 1].rstrip("\r\n")))):
+                return True
+    return False
+
+
+def _cached_complete_file(content: str, metadata: Mapping[str, object],
+                          revision: object) -> bytes | None:
+    """Return cached bytes only when the cached page proves the full file."""
+    start, selected_end, total = (metadata.get("start_line"),
+                                  metadata.get("selected_end_line"),
+                                  metadata.get("total_lines"))
+    lines = content.splitlines(keepends=True)
+    raw = content.encode("utf-8")
+    if (start == 1 and type(selected_end) is int and type(total) is int
+            and selected_end == total == len(lines)
+            and metadata.get("truncated") is False
+            and isinstance(revision, str)
+            and "sha256:" + hashlib.sha256(raw).hexdigest() == revision):
+        return raw
+    return None
 
 
 def read_span_visible(
@@ -537,6 +635,7 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                  visible_messages: Sequence[Mapping[str, object]] | None = None,
                  page_line_limit: int | None = None,
                  page_byte_limit: int | None = None,
+                 fit_on_next_request: bool = False,
                  ) -> tuple[str, str, bytes | None]:
     """Read ``p`` exactly as the runner does.  Returns (result_class, observation, bytes)."""
     import sys
@@ -558,7 +657,30 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
     read_bytes: bytes | None = None
     from kernel_reread_result_truth import enabled as result_truth_enabled, result_note
     from kernel_read_receipts import enabled as allocator_enabled
+    from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+    # An accepted paging layout already owns continuation admission. Its byte
+    # budget and cursor witness must survive the next native read.
+    paging = getattr(getattr(measurement, "working_set_state", None), "paging_layout", None)
+    source_first = (paging is None and fit_on_next_request
+                    and getattr(measurement, "_active_capture", None) is not None
+                    and source_first_enabled() and getattr(measurement, "owner", None) is not None
+                    and _receipt_relative_path(root, p) is not None)
     result_truth = result_truth_enabled() or allocator_enabled()
+    sent_messages = _sent_read_messages(measurement)
+    if sent_messages is not None:
+        visible_messages = sent_messages
+    read_arguments = args if isinstance(args, Mapping) else {}
+    plain_read = start == 0 and not any(
+        read_arguments.get(key) not in (None, "", 0)
+        for key in ("line", "start_line", "end_line", "cursor", "symbol", "column",
+                    "max_lines", "max_chars", "page_size")
+    )
+    # Whole-source recovery needs a request boundary to fit or an explicit
+    # provider-wire view from a standalone caller. Legacy paging stays intact.
+    whole_file_read = plain_read and hero_source_evidence_enabled() and (
+        source_first or (not fit_on_next_request and visible_messages is not None)
+    )
     if delivery is not None:
         # A requested read is chargeable even when authorization or the host
         # reports a typed failure; callers must not silently erase its receipt.
@@ -574,10 +696,14 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
     delivery_elapsed_ns = 0
     delivery_segment_started: int | None = started
     try:
+        # The next request, with its actual output allocation and template, owns
+        # fitting. The pager still bounds I/O and honors caller coordinates.
         request = normalize_read_request(
             args, default_start_line=start + 1,
-            page_line_limit=page_line_limit,
-            page_byte_limit=page_byte_limit,
+            page_line_limit=None if source_first or whole_file_read else page_line_limit,
+            page_byte_limit=None if source_first or whole_file_read else page_byte_limit,
+            prefer_full_range=source_first,
+            whole_file=whole_file_read,
         )
         if not p.exists():
             if delivery is not None:
@@ -632,7 +758,7 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
             )
             if stale is not None:
                 return stale
-        if (cached_page is not None and read_captures_enabled()
+        if (cached_page is not None and read_captures_enabled() and not source_first
                 and str(cached_page[1].get("metadata", {}).get("result_class", "OK")) == "OK"):
             # A1b: a cached page that overflows the fresh-exposure allowance is
             # re-rendered shorter by the live path instead of being replayed whole.
@@ -678,16 +804,29 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
             observation = cached_observation
             from kernel_gate_switches import deliver_requested_bytes_enabled
             deliver_requested = deliver_requested_bytes_enabled() or result_truth
+            cached_full_source = _cached_complete_file(
+                cached_content, cached_metadata, cache_entry.revision)
+            visibility_range = (None if whole_file_read
+                                else cached_metadata.get("effective_range"))
+            requested_content_visible = (
+                not cached_metadata.get("truncated") and _requested_source_bytes_visible(
+                    visible_messages, display, cached_full_source, cache_entry.revision,
+                    visibility_range,
+                )
+            )
             from kernel_code_bookmarks import enabled as bookmarks_enabled
             repeat_request = (_unchanged_request_number(
                 measurement, page, request.arguments, start)
                 if bookmarks_enabled() else None)
+            if repeat_request is not None and not requested_content_visible:
+                repeat_request = None
             if (repeat_request is not None and not _withheld_from_wire(
                     measurement, root, p, cached_metadata.get("effective_range"))):
                 dedup_receipt["status"] = "UNCHANGED_VISIBLE"
                 observation = _unchanged_text(display, repeat_request)
             elif (not deliver_requested and not _withheld_from_wire(
                     measurement, root, p, cached_metadata.get("effective_range"))
+                    and requested_content_visible
                     and _visible_in_messages(visible_messages, cached_observation)):
                 dedup_receipt["status"] = "UNCHANGED_VISIBLE"
                 observation = _reuse_text(
@@ -740,7 +879,8 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                 note = result_note(
                     measurement, identity, generation, cache_entry.revision, step,
                     requested_range=cached_metadata.get("requested_range"),
-                    effective_range=cached_metadata.get("effective_range"))
+                    effective_range=cached_metadata.get("effective_range"),
+                    content_present=requested_content_visible)
                 if note:
                     observation += "\n" + note
             return str(cached_metadata.get("result_class", "OK")), observation, None
@@ -829,7 +969,7 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
             reuse_dispatch = None
         shaped: dict[str, object] = {}
         source = deliver_source(read_bytes, display, start, args=request, metadata_out=shaped)
-        if read_captures_enabled():
+        if read_captures_enabled() and not source_first:
             # A1b admission BEFORE capture: the capture covers exactly the delivered range.
             from kernel_read_admission import admit as admit_fresh_page
             source = admit_fresh_page(
@@ -879,11 +1019,20 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
             number = replay.get(dedup_key) if isinstance(replay, Mapping) else None
             if type(number) is int and number > 0:
                 duplicate = {"delivered_request_number": number}
+        visibility_range = (None if whole_file_read
+                            else source.metadata.get("effective_range"))
+        requested_content_visible = (
+            not source.metadata.get("truncated") and _requested_source_bytes_visible(
+                visible_messages, display, read_bytes,
+                source.metadata.get("revision"), visibility_range,
+            )
+        )
         repeat_request = (_unchanged_request_number(
             measurement, duplicate, request.arguments, start)
             if bookmarks_enabled() else None)
-        if repeat_request is not None and _withheld_from_wire(
-                measurement, root, p, source.metadata.get("effective_range")):
+        if repeat_request is not None and (
+                not requested_content_visible or _withheld_from_wire(
+                    measurement, root, p, source.metadata.get("effective_range"))):
             repeat_request = None
         dedup_receipt: dict[str, object] = {
             "schema": "stateframe-read-dedup/1",
@@ -901,6 +1050,7 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                 observation = _unchanged_text(display, repeat_request)
             elif (not deliver_requested and not _withheld_from_wire(
                     measurement, root, p, source.metadata.get("effective_range"))
+                    and requested_content_visible
                     and _visible_in_messages(visible_messages, prior_text)):
                 dedup_receipt["status"] = "UNCHANGED_VISIBLE"
                 observation = _reuse_text(
@@ -982,7 +1132,9 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                         "reason": "reuse_planner_unavailable", "budget_charge": 1,
                     }
                 if deliver_requested:
-                    if repeat_request is not None or (exact_reuse and not result_truth):
+                    if (repeat_request is not None
+                            or (exact_reuse and not result_truth
+                                and requested_content_visible)):
                         reuse = delivery.get("read_reuse")
                         reuse_status = (reuse.get("status")
                                         if isinstance(reuse, Mapping) else None)
@@ -1035,7 +1187,8 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                 measurement, identity, _workspace_generation(measurement),
                 source.metadata.get("revision"), step,
                 requested_range=source.metadata.get("requested_range"),
-                effective_range=source.metadata.get("effective_range"))
+                effective_range=source.metadata.get("effective_range"),
+                content_present=requested_content_visible)
             if note:
                 observation += "\n" + note
         return source.result_class, observation, None if source.result_class == "BINARY" else read_bytes
@@ -1180,6 +1333,28 @@ def emit_read_receipt(bolt: object, root: Path, p: Path, raw: str, start: int,
         receipts[-1]["new_evidence"] = True
 
 
+def dispatch_certified_task_page_read(capture: object, arguments: Mapping[str, object], *,
+                            runtime: object) -> tuple[str, str, dict[str, object]] | None:
+    """Serve a sealed task continuation without creating product read authority."""
+    from kernel_working_set_paging import read_task_page
+
+    if getattr(getattr(runtime, "working_set_state", None), "paging_layout", None) is None:
+        return None
+    page = read_task_page(capture, arguments)
+    if page is None:
+        return None
+    if page.result_class == "OK":
+        from kernel_read_admission import admit
+        raw = capture.ticket_identity["text"].encode()
+        request = normalize_read_request(arguments)
+        page = admit(runtime, raw=raw, display=str(arguments["path"]), start=0, request=request,
+                     source=page, visible_messages=None, task_page=True)
+    scope = getattr(runtime, "_read_attempt_scope", None)
+    if scope is not None:
+        scope.finish(page.result_class)
+    return page.result_class, page.text, {**page.metadata, "task_page": True}
+
+
 def dispatch_live_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                        args: object, measurement: object, step: object,
                        bolt: object, policy: object | None, resolved_path: str,
@@ -1195,7 +1370,7 @@ def dispatch_live_read(root: Path, p: Path, raw: str, display: str, start: int, 
         root, p, raw, display, start, args=args, measurement=measurement,
         step=step, policy=policy, delivery=delivery,
         visible_messages=visible_messages, page_line_limit=page_line_limit,
-        page_byte_limit=page_byte_limit,
+        page_byte_limit=page_byte_limit, fit_on_next_request=True,
     )
     from kernel_read_once import note_for as read_once_note_for
     read_once_note = read_once_note_for(
@@ -1246,3 +1421,74 @@ def dispatch_live_read(root: Path, p: Path, raw: str, display: str, start: int, 
             delivery.get("delivery_status") == "REUSED_PROVEN"
             or (isinstance(dedup, Mapping) and dedup.get("status") == "UNCHANGED_VISIBLE")))
     return result, observation, source_bytes, delivery
+
+
+def dispatch_task_page_read(root: Path, task: str | None, path: str, args: object, *,
+                            measurement: object, bolt: object,
+                            ) -> tuple[str, str, dict[str, object]]:
+    """Deliver a verified virtual task page through the ordinary read receipts."""
+    from kernel_guaranteed_floor import TASK_HEAD_CHARS
+    from kernel_source_delivery import MAX_READ_CHARS
+
+    options = dict(args) if isinstance(args, Mapping) else {}
+    if task is None:
+        delivery = {
+            "result_class": "ERROR", "host_outcome": "ENVIRONMENT",
+            "delivery_status": "WITHHELD", "requested_bytes_delivered": 0,
+            "error_type": "TaskPageUnavailable",
+        }
+        observation = (
+            f"Read failed for {path}: the verified task page's original content is unavailable."
+        )
+        emit_read_receipt(bolt, root, root / path, path, 0, "ERROR", delivery)
+        return "ERROR", observation, delivery
+
+    raw = task.encode("utf-8")
+    requested = options.get("max_chars", TASK_HEAD_CHARS)
+    maximum = min(requested, MAX_READ_CHARS) if type(requested) is int else requested
+    options["max_chars"] = maximum
+    request = normalize_read_request(options, default_start_line=1)
+    source = deliver_source(raw, path, 0, args=request)
+
+    delivery = dict(source.metadata)
+    result = source.result_class
+    observation = source.text.replace("[read page]", "[Task page]", 1)
+    page_bytes = b""
+    if result == "OK":
+        page_bytes = source.content.encode("utf-8")
+        delivery.update(
+            host_outcome="OBSERVED",
+            delivery_status="DELIVERED",
+            requested_bytes_delivered=len(page_bytes),
+        )
+        if read_captures_enabled():
+            try:
+                capture = capture_read(
+                    measurement, path=path, metadata=source.metadata,
+                    payload=source.content, original_page=observation,
+                    source="page_cache", arguments=request.arguments,
+                )
+            except Exception as error:
+                capture_failed(measurement, error)
+                result = "ERROR"
+                observation = f"Read failed for {path}: {type(error).__name__}."
+                delivery.update(
+                    host_outcome="ENVIRONMENT", delivery_status="WITHHELD",
+                    requested_bytes_delivered=0, error_type=type(error).__name__,
+                )
+            else:
+                ledger = getattr(measurement, "read_capture_ledger", None)
+                if capture is not None and ledger is not None:
+                    delivery["working_set_repeat_capture"] = (
+                        len(ledger.by_identity(capture.identity)) > 1)
+
+    if result == "OK":
+        from kernel_serve_reads import enabled as serve_reads_enabled, note_read_outcome
+
+        if serve_reads_enabled():
+            note_read_outcome(measurement, path, result, bytes_read=len(page_bytes))
+    new_evidence = result == "OK" and note_read_evidence(measurement, path, delivery)
+    emit_read_receipt(
+        bolt, root, root / path, path, 0, result, delivery, new_evidence=new_evidence,
+    )
+    return result, observation, delivery

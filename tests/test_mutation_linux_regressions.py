@@ -519,6 +519,8 @@ def test_m1_interrupt_resume_preserves_committed_report_effect_linux(tmp_path):
 @pytest.mark.host_sandbox
 @pytest.mark.skipif(sys.platform != "linux", reason=_LINUX_REASON)
 def test_m2_interrupt_resume_keeps_disabled_hook_disabled_linux(tmp_path):
+    from engine_run import run_monitored
+
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README.md").write_text("# Demo note\n\nThe project opened in 2026.\n",
@@ -541,11 +543,12 @@ def test_m2_interrupt_resume_keeps_disabled_hook_disabled_linux(tmp_path):
     ])
     first_endpoint = f"http://127.0.0.1:{first_server.server_port}/v1"
     try:
-        first = subprocess.run(
+        first = run_monitored(
             _run_command(repo, first_run, profile_one, first_endpoint,
-                         "Create an offline observer for tool metadata.", mutations="authored",
+                         "Prepare the offline observer and report its registration. Do not change repository files.",
+                         mutations="authored",
                          max_turns=12),
-            env=environment_one, capture_output=True, text=True, timeout=420, check=False,
+            env=environment_one, run_dir=first_run, expected_seconds=420, step="register offline observer",
         )
         assert first.returncode == 0, first.stdout[-5000:] + first.stderr[-5000:]
         first_script.assert_consumed()
@@ -598,7 +601,7 @@ def test_m2_interrupt_resume_keeps_disabled_hook_disabled_linux(tmp_path):
         rows = _interrupt_and_resume(
             _run_command(
                 repo, run_dir, profile_two, endpoint,
-                "Read README.md and summarize its note.", mutations="authored",
+                "Inspect README.md and report its note without changing repository files.", mutations="authored",
                 extra_args=("--mutation-hook", "observer:post_tool"),
             ),
             environment_two, run_dir, endpoint, gate,
@@ -655,7 +658,8 @@ def test_m3_broker_fetch_returns_status_and_body_linux(tmp_path):
         rows = _interrupt_and_resume(
             _run_command(
                 repo, run_dir, profile, endpoint,
-                "Extract the public title and readable text from the URL in page_source.py.",
+                "Inspect the URL in page_source.py and report its public title and readable text "
+                "without changing repository files.",
                 mutations="prebuilt",
                 extra_args=(
                     "--target", "page_source.py",

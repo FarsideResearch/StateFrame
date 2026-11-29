@@ -15,6 +15,7 @@ import pytest
 
 import kernel_read_admission as admission
 import kernel_working_set_live as live
+import kernel_working_set_proof as working_set_proof
 from kernel_source_delivery import SourceDelivery, deliver_source, normalize_read_request
 from kernel_working_set_stop import ReasonCode
 from test_read_receipts_admission import Journal
@@ -50,6 +51,14 @@ def events(rt, **match):
             if e["kind"] == admission.EVENT and all(e.get(k) == v for k, v in match.items())]
 
 
+def test_legacy_snapshot_without_paging_flag_defaults_to_inactive():
+    """A pre-paging certificate shape remains valid only for inactive paging."""
+    working_set_proof._validate_paging_authority(SimpleNamespace(), SimpleNamespace())
+    with pytest.raises(working_set_proof.CertificateError, match="paging authority"):
+        working_set_proof._validate_paging_authority(
+            SimpleNamespace(paging_active=True), SimpleNamespace())
+
+
 @pytest.fixture
 def envelope(monkeypatch):
     """Stub priced envelope: BASE fixed bytes plus LINE_BYTES per proposed fresh line.
@@ -62,7 +71,8 @@ def envelope(monkeypatch):
     def snapshot(runtime, visible_messages, *, byte_cap):
         return SimpleNamespace(byte_cap=BASE + knobs["allowance"], base=BASE,
                                snapshot_digest="digest", sources=(), protected_paths=(),
-                               current_revisions=())
+                               current_revisions=(), paging_active=False,
+                               recovery_allowed=False, recovery_owner_allowed=False)
 
     def floor(snap, pages=(), *, require_feasible=False, measure=None, violations_out=None):
         counts = [slot.identity.last_line - slot.identity.first_line + 1 for slot, _ in pages]

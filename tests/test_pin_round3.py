@@ -10,18 +10,29 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import CaptureJournal
 from stateframe import profiles
 from kernel_framefit_receipt_history import ReceiptHistory
-from kernel_read_exec import dispatch_live_read, execute_read
+from kernel_read_exec import dispatch_live_read
 from kernel_stateframe_runtime import StateFrameRuntime, note_provider_request
 from kernel_tool_call_loop_breaker import UnboundedProgressWatch
 
 
 def test_shipped_profile_numbers_repeated_read_and_charges_batch_once(tmp_path, monkeypatch):
+    _assert_repeated_read_batch(tmp_path, monkeypatch, allocator=profiles.load(profiles.DEFAULT)[
+        "STATEFRAME_WORKING_SET_ALLOCATOR"])
+
+
+def test_pageable_repeat_notices_still_charge_only_one_batch(tmp_path, monkeypatch):
+    _assert_repeated_read_batch(tmp_path, monkeypatch, allocator="off")
+
+
+def _assert_repeated_read_batch(tmp_path, monkeypatch, *, allocator):
     switches = profiles.load(profiles.DEFAULT)
     assert switches["STATEFRAME_F4"] == "on"
     assert switches["STATEFRAME_FRAMEFIT"] == "on"
     assert switches["STATEFRAME_CODE_BOOKMARKS"] == "on"
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     for name in ("STATEFRAME_CODE_BOOKMARKS", "STATEFRAME_DELIVER_REQUESTED_BYTES"):
         monkeypatch.setenv(name, switches[name])
 
@@ -36,15 +47,15 @@ def test_shipped_profile_numbers_repeated_read_and_charges_batch_once(tmp_path, 
     runtime.owner = owner
     runtime.retained = None
     runtime.step_ledger = None
-    runtime.journal = SimpleNamespace(emit=lambda *_args, **_kwargs: None)
+    runtime.journal = CaptureJournal(tmp_path / "audit/events.jsonl")
 
-    first_delivery = {}
-    status, first, _ = execute_read(
+    status, first, _, first_delivery = dispatch_live_read(
         tmp_path, source, "module.py", "module.py", 0,
         args={"path": "module.py"}, measurement=runtime, step=1,
-        delivery=first_delivery)
+        bolt=owner, policy=None, resolved_path="module.py", visible_messages=[])
     assert status == "OK"
-    note_provider_request(runtime, [{"role": "tool", "content": first}])
+    previous = [{"role": "tool", "content": first}]
+    note_provider_request(runtime, previous)
     assert runtime._frame_budget_request_count == 1
     note_provider_request(runtime, [])
     assert runtime._frame_budget_request_count == 2
@@ -62,11 +73,16 @@ def test_shipped_profile_numbers_repeated_read_and_charges_batch_once(tmp_path, 
         result, observation, _content, delivery = dispatch_live_read(
             tmp_path, source, "module.py", "module.py", 0,
             args={"path": "module.py"}, measurement=runtime, step=index + 2,
-            bolt=owner, policy=None, resolved_path="module.py")
+            bolt=owner, policy=None, resolved_path="module.py", visible_messages=previous)
         assert result == "OK"
-        assert "unchanged since request 1" in observation
-        assert delivery["unchanged_since_request"] is True
-        assert delivery["requested_bytes_delivered"] == 0
+        if allocator == "off":
+            assert "unchanged since request 1" in observation
+            assert delivery["unchanged_since_request"] is True
+            assert delivery["requested_bytes_delivered"] == 0
+        else:
+            assert source.read_text() in observation
+            assert delivery["working_set_repeat_capture"] is True
+            assert delivery["requested_bytes_delivered"] == len(source.read_bytes())
         row = dict(receipts[-1], request_id="batch" if index == 0 else f"action-{index}")
         batch.append(row)
         watch.observe({}, batch, boundary=index + 7, batch_origin="batch",

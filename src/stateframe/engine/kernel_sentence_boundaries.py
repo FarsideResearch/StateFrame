@@ -25,13 +25,14 @@ def _is_nonterminal_abbreviation(text: str, terminal_index: int) -> bool:
     return text[start:terminal_index].lower() in _NONTERMINAL_ABBREVIATIONS
 
 
-def sentence_ranges(text: str) -> tuple[tuple[int, int], ...]:
+def sentence_ranges(text: str, *, split_semicolons: bool = False) -> tuple[tuple[int, int], ...]:
     """Return source ranges ending at terminal runs followed by whitespace or EOF.
 
     Punctuation inside backticks or quotes and digit-dot-digit decimals stays
     untouched. Closing brackets and quotes immediately after a terminal run
     remain part of that sentence. Periods inside dotted references, URLs, and
-    complete nonterminal abbreviations do not create boundaries.
+    complete nonterminal abbreviations do not create boundaries. Callers can
+    opt in to clause boundaries at unquoted semicolons.
     """
     ranges: list[tuple[int, int]] = []
     start = 0
@@ -57,6 +58,12 @@ def sentence_ranges(text: str) -> tuple[tuple[int, int], ...]:
         if char in "'\"" and _opens_quote(text, index, char):
             quote = char
             index += 1
+            continue
+
+        if split_semicolons and char == ";":
+            index += 1
+            ranges.append((start, index))
+            start = index
             continue
 
         if char not in _TERMINALS:

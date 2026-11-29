@@ -1,0 +1,1270 @@
+{
+ "request": 1,
+ "turn": 0,
+ "request_id": "9ab58cb5af9f18ceacd0",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: workspace permissions for Vaultdocs\n\nVaultdocs currently exposes a trusted, unauthenticated document API. Add a permissions boundary that can be placed around that API. The boundary must support workspace, folder, and document rules; folder inheritance; group principals; explicit denies; complete authorization auditing; and the existing ordered batch request shape. The requirements below are the contract. Do not change the meaning of the trusted DocumentAPI operations.\n\n## Required public interface\n\nImplement these names in vaultdocs.permissions and vaultdocs.authorized_api so callers and external checks can use the feature without depending on private attributes:\n\n- PolicyRule(rule_id, workspace_id, principal_type, principal_id, resource_type, resource_id, action, effect)\n- AccessRequest(action, resource_type, resource_id)\n- Decision(allowed, subject_id, workspace_id, action, resource_id, resource_type, matched_rule_ids, evaluated_at_ms)\n- PolicyStore protocol with snapshot(workspace_id) returning an immutable tuple of rules in that workspace, set_rule(rule) returning the stored PolicyRule, and remove_rule(workspace_id, rule_id) returning a boolean; also provide InMemoryPolicyStore.\n- PermissionService(documents, policy_store, groups, audit, clock) with set_rule(actor, rule), remove_rule(actor, workspace_id, rule_id), authorize(subject, request, request_id=None), and authorize_many(subject, requests, request_ids=None).\n- AuthorizedDocumentAPI(documents, permissions) with create, get, update, delete, list, and execute methods. The first four methods take subject as their first argument and otherwise mirror the corresponding DocumentAPI arguments. execute(subject, requests) accepts the existing BatchRequest values and returns BatchResult values.\n- AccessDenied and PermissionAuditError in vaultdocs.errors; both derive from VaultdocsError. PermissionService.set_rule returns the stored PolicyRule. PermissionService.remove_rule returns a boolean. authorize returns Decision and authorize_many returns a tuple of Decision values. The wrapper returns the corresponding Document, tuple of Documents, Page, or BatchResult tuple.\n\nPolicyRule.principal_type is user or group; resource_type is workspace, folder, or document; action is *, read, list, create, update, or delete; effect is allow or deny. AccessRequest uses the same resource types and action values except * is not a request action. Decision.matched_rule_ids is a tuple. The exact constructor argument names and method signatures above are part of the contract.\n\n## Numbered requirements\n\n1. Keep the current DocumentAPI, BatchDocumentAPI, DocumentRepository, GroupDirectory, UserContext, and model behavior working. The new boundary is an additional public API over the existing service.\n2. Reject empty IDs and unsupported principal/resource/action/effect values. Rule principals must identify a user or group in the stated workspace. A workspace target is valid when resource_id equals workspace_id; folder and document targets must exist in that workspace.\n3. A user rule matches only that user's user_id. A group rule matches when the user's current membership in GroupDirectory contains that group. A subject absent from GroupDirectory is denied. Ignore UserContext.group_ids supplied by the caller when evaluating rules.\n4. A workspace rule applies to all folders and documents in its workspace. A folder rule applies to that folder, all descendant folders, and all documents in that folder subtree. A document rule applies only to that document. Rules never cross workspace boundaries.\n5. Folder inheritance is recursive and uses the live parent chain. Moving a document to a different folder changes which folder rules apply to its next authorization request.\n6. A rule matches when its action equals the request action or is *. Actions do not imply one another. A matching deny always wins over every matching allow, including a more specific resource or user rule. If at least one allow matches and no deny matches, allow. If no rule matches, deny. Document ownership and the workspace-admin flag do not bypass document checks.\n7. set_rule and remove_rule require an actor whose workspace_id equals the target workspace and whose trusted is_workspace_admin flag is true. A non-admin or cross-workspace actor gets AccessDenied. A rule ID may be replaced only within its original workspace; attempting to set an existing ID from another workspace raises ConflictError. Removing a missing ID, including an ID owned by another workspace, returns False; a successful removal returns True.\n8. authorize returns a Decision for both allow and deny outcomes. Its matched_rule_ids contains every matching rule ID, sorted lexically, including both allows and denies. evaluated_at_ms comes from the injected clock. A subject whose workspace differs from the target resource is denied.\n9. authorize_many returns one decision per request in input order. A supplied request_ids sequence must have the same length; otherwise raise ValidationError before evaluating any request. Omitted IDs are treated as absent. Each decision is independently evaluated and audited, and every decision in one call uses the same policy snapshot.\n10. Every completed authorization evaluation appends exactly one AuditEntry with event_kind=\"permission_check\", the subject user ID, target resource ID, request action, and outcome allow or deny. Details contain the sorted matched_rule_ids and, when supplied, the request_id. Permission events must not contain a document title or body. Successful set_rule and remove_rule calls that change policy append one event respectively named permission_rule_set or permission_rule_removed, with actor ID, target workspace, rule ID in details, action set_rule or remove_rule, and outcome success. A valid rule-management call rejected for a non-admin or cross-workspace actor appends the corresponding event with outcome deny. Removing a missing rule creates no event.\n11. AuthorizedDocumentAPI.create checks create against the target folder; when folder_id is None, it checks create against the workspace. get checks read; update checks update; and delete checks delete against the document. A denied operation raises AccessDenied and does not call the underlying document operation.\n12. AuthorizedDocumentAPI.list has signature list(subject, workspace_id, *, folder_id=None, include_descendants=False) and returns a tuple of documents in the requested workspace and folder scope that also pass a read check. It first requires list permission for the requested workspace or folder. With no folder_id, the scope is every document in the workspace. With a folder_id, the scope is that folder's direct documents plus descendants only when include_descendants=True. Results are ordered by document_id; unreadable documents are absent.\n13. An authorization decision for a nonexistent resource is denied. The authorized wrapper raises AccessDenied for that decision and does not reveal document fields. Existing resource lookup and validation errors from an otherwise authorized operation retain the existing VaultdocsError behavior.\n14. AuthorizedDocumentAPI.execute accepts batches of 0 through 100 requests, rejects duplicate or empty request IDs before performing any operation, and returns one result per request in input order. Batches over 100 raise BatchLimitError. It applies the matching permission check to each operation; a denied item has ok=False and error_type=\"AccessDenied\", and processing continues with later items. Successful earlier items are not rolled back when a later item fails.\n15. In a batch list, the list check applies to the requested workspace or folder, and each returned document must also pass read. The result is a Page over only readable documents in the same scope as clause 12, ordered by document_id; limit and cursor apply to that filtered ordering. Limit follows DocumentAPI's 1 through 500 range. A cursor is the zero-based decimal offset into the filtered result, matching DocumentAPI's cursor format; invalid cursors raise ValidationError.\n16. Each authorization check made for a batch item is audited with its request_id. A list item also records each per-document read decision. The batch container itself does not create an extra authorization event.\n17. If the permission audit sink raises while recording an evaluation, raise PermissionAuditError; do not return a decision or perform the protected document operation. A failed permission-rule audit also raises PermissionAuditError and leaves policy state unchanged. For a batch, prior completed items remain committed, the current item has no document side effect, and later items are not evaluated.\n18. Permission evaluation is safe under concurrent calls. PolicyStore snapshots are immutable views: one authorization uses one complete snapshot, so concurrent replacement of a rule is observed wholly before or wholly after that replacement. All decisions in one authorize_many call use one policy snapshot and one group-membership snapshot. The public store methods may be exercised with a deterministic test double that blocks snapshot or set_rule on a threading.Barrier; behavior must not depend on sleeping.\n19. Folder ancestry must not loop indefinitely if malformed repository state contains a cycle. Such state fails closed as a denied authorization and is recorded as a deny when the audit sink is available.\n20. Administrative rule updates are workspace-scoped and cannot mutate an existing rule owned by another workspace, even when IDs match. Failed administrative changes do not alter the policy snapshot.\n21. The injected Clock is used for all decision and permission-event timestamps. An authorization event's AuditEntry.occurred_at_ms equals its Decision.evaluated_at_ms. Tests can use FixedClock to assert timestamps without waiting.\n22. The implementation uses only the Python standard library and remains compatible with the existing python3 -m unittest suite.\n23. When update uses move=True, it also requires create permission for the destination folder or workspace, even when the requested destination equals the current folder. If either check is denied, the document is not moved.\n\n## Clarifications\n\n- Clause 12: `AuthorizedDocumentAPI.list` returns a plain `tuple` of documents,\n  not a page object.\n\nentry_point: {\"function\": \"\", \"path\": \"README.md\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=17 truncated=false\n- README.md type=file size=1393\n- tests/ type=directory size=unknown\n- vaultdocs/ type=directory size=unknown\n- tests/__init__.py type=file size=28\n- tests/test_batch.py type=file size=5643\n- tests/test_documents.py type=file size=8250\n- tests/test_identity.py type=file size=3600\n- tests/visible/ type=directory size=unknown\n- vaultdocs/__init__.py type=file size=564\n- vaultdocs/audit.py type=file size=3070\n- vaultdocs/batch.py type=file size=4221\n- vaultdocs/clock.py type=file size=933\n- vaultdocs/document_api.py type=file size=6743\n- vaultdocs/errors.py type=file size=683\n- vaultdocs/identity.py type=file size=6560\n- vaultdocs/models.py type=file size=1641\n- vaultdocs/storage.py type=file size=10712\nRepository signatures (bounded, task-ranked):\n## Repository Map (12 files, text-scan fallback)\n\ntests/test_batch.py:\n  class BatchDocumentAPITests(unittest.TestCase):\n  def setUp(self) -> None:\n  def test_batch_executes_requests_in_order_and_continues_after_failure(self) -> None:\n  def test_batch_update_uses_expected_version(self) -> None:\n  def test_duplicate_request_ids_reject_batch_before_any_write(self) -> None:\n  def test_non_string_request_id_is_rejected_before_any_write(self) -> None:\n  def test_batch_limit_is_checked_before_execution(self) -> None:\n  def test_empty_batch_is_a_valid_noop(self) -> None:\n  def test_list_operation_returns_page_value(self) -> None:\n  def test_bad_oper\n\ntests/test_documents.py:\n  class DocumentAPITests(unittest.TestCase):\n  def setUp(self) -> None:\n  def test_create_assigns_initial_version_and_timestamps(self) -> None:\n  def test_create_rejects_blank_title(self) -> None:\n  def test_document_id_cannot_be_reused_across_workspaces(self) -> None:\n  def test_update_requires_current_version_and_advances_once(self) -> None:\n  def test_update_can_move_document_to_root(self) -> None:\n  def test_create_rejects_folder_from_another_workspace(self) -> None:\n  def test_folder_ancestry_is_nearest_first(self) -> None:\n  def test_descendant_listing_is_workspa\n\ntests/test_identity.py:\n  class GroupDirectoryTests(unittest.TestCase):\n  def setUp(self) -> None:\n  def test_add_and_remove_membership_are_idempotent(self) -> None:\n  def test_memberships_cannot_cross_workspaces(self) -> None:\n  def test_conflicting_identity_reuse_is_rejected(self) -> None:\n  def test_identity_fields_are_validated(self) -> None:\n  def test_context_uses_directory_membership(self) -> None:\n  def test_context_lookup_fails_for_unknown_user(self) -> None:\n  def test_user_and_group_lists_are_stable(self) -> None:\n  def test_concurrent_membership_adds_remain_consistent(self) -> None\n\ntests/visible/test_permissions_shape.py:\n  class PermissionFeatureShapeTests(unittest.TestCase):\n  def test_permission_service_is_public(self) -> None:\n  def test_authorized_api_is_public(self) -> None:\n  def test_permission_api_exposes_bulk_checks(self) -> None:\n\nvaultdocs/audit.py:\n  class AuditLog:\n  def __init__(self, clock: Clock | None = None) -> None:\n  def append(\n  def entries(\n  def last_sequence(self) -> int:\n  def __len__(self) -> int:\n[repo map trimmed: 7 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_permissions_shape.py\nRun from the repository root exactly: pytest tests/visible/test_permissions_shape.py (agent tool selector: run_tests(target='tests/visible/test_permissions_shape.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:308344efdeea6ac4e00ea59779227e4447bae807ea5f84987917ebb1999ce8ef\",\"omitted_lines\":35,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":9,\"start_line\":9,\"trailing_newline\":true}],\"revision\":\"sha256:950f46dc40383a97c668ebeab5763da00b973991fa67fe6abf9571071a5bab40\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"950f46dc40383a97c668ebeab5763da00b973991fa67fe6abf9571071a5bab40\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":36}\n[Source window content]\n--- source lines 9-9 ---\n`DocumentAPI` are trusted services; the companion issue asks for a separately\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:c190edcf2fdb46e07e998c9146988afb36c8f46244c723bdb3ff3a78cfb80573\",\"omitted_lines\":20,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":15,\"start_line\":15,\"trailing_newline\":true}],\"revision\":\"sha256:82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":21}\n[Source window content]\n--- source lines 15-15 ---\n    \"DocumentAPI\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/audit.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:6bb3c6107ab5ef784872aba9c24316a5c9568cd7eff6b8b9cc4205666b687c12\",\"omitted_lines\":83,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/audit.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":84}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/audit.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:776e60045f57dc77a014a8103543a472a81d32e798e71d3239900722b7a289cf\",\"omitted_lines\":83,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/audit.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":84}\n[Source window content]\n--- source lines 5-5 ---\nfrom types import MappingProxyType\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/audit.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:5a83a9a790f1645763bf3ee6dcf6e0449390d586d535e7e23d5e84958ffdc418\",\"omitted_lines\":83,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/audit.py\",\"ranges\":[{\"anchors\":[],\"end_line\":6,\"start_line\":6,\"trailing_newline\":true}],\"revision\":\"sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":84}\n[Source window content]\n--- source lines 6-6 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/audit.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:54c91bef20deae2b645caa0fd7f737d90dd293da967f20c5f526075b149e7fd1\",\"omitted_lines\":83,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/audit.py\",\"ranges\":[{\"anchors\":[],\"end_line\":7,\"start_line\":7,\"trailing_newline\":true}],\"revision\":\"sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":84}\n[Source window content]\n--- source lines 7-7 ---\nfrom typing import Mapping\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/batch.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:34095ed27e07c80dff8ecd276d32adc95eaf2d39f4c4743d219129fba51f8b69\",\"omitted_lines\":96,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/batch.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":97}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/batch.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:7e4eec02e37aadef4cdc884762d294a2f7c341d49c94c850e5e10392ecc7f9d2\",\"omitted_lines\":96,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/batch.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":97}\n[Source window content]\n--- source lines 5-5 ---\nfrom typing import Iterable\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/batch.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:33344b844261346bbd035e2cd4a19a5af57ee70ddbcb322cd631f258bde3af72\",\"omitted_lines\":96,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/batch.py\",\"ranges\":[{\"anchors\":[],\"end_line\":11,\"start_line\":11,\"trailing_newline\":true}],\"revision\":\"sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":97}\n[Source window content]\n--- source lines 11-11 ---\nMAX_BATCH_SIZE = 100\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/document_api.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:9af5d144b8f7255a07d1491c8dcfb116c408b3539c73c6e8e9babf6af7fcc1cc\",\"omitted_lines\":197,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/document_api.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":198}\n[Source window content]\n--- source lines 5-5 ---\nimport uuid\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/identity.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:dae7e1668c39277a1ff4b2bcc9845b05b4c766c3d784e95d941a258524720a56\",\"omitted_lines\":175,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/identity.py\",\"ranges\":[{\"anchors\":[],\"end_line\":7,\"start_line\":7,\"trailing_newline\":true}],\"revision\":\"sha256:95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":176}\n[Source window content]\n--- source lines 7-7 ---\nfrom typing import Iterable\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/models.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:085ceebd71671f610c1b9cfaca7160e4c1636ffd7a900007b9768366d90c1a76\",\"omitted_lines\":74,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/models.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":75}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/models.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:30f43183e889a37415054cc95c55a93838a143b95f7716a3c815e1fd82e735cf\",\"omitted_lines\":74,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/models.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":75}\n[Source window content]\n--- source lines 5-5 ---\nfrom dataclasses import dataclass\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/storage.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:9ff13bba4087191ffe9dc36891779d17aeecc2223a5a37ad2c1f2d5c289e22ae\",\"omitted_lines\":232,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/storage.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":233}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: vaultdocs/storage.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:0a9aaea1aa4ddea5145269edf037b77bf61c5f770193e9924182f97d9246fb6b\",\"omitted_lines\":232,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"vaultdocs/storage.py\",\"ranges\":[{\"anchors\":[],\"end_line\":6,\"start_line\":6,\"trailing_newline\":true}],\"revision\":\"sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":233}\n[Source window content]\n--- source lines 6-6 ---\nfrom typing import Iterable\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1\nRetrieve current bytes with: read(end_line=198, expected_revision=\"sha256:df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1\", max_chars=7255, path=\"vaultdocs/document_api.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d\nRetrieve current bytes with: read(end_line=21, expected_revision=\"sha256:82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d\", max_chars=1076, path=\"vaultdocs/__init__.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\nRetrieve current bytes with: read(end_line=84, expected_revision=\"sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\", max_chars=3582, path=\"vaultdocs/audit.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=80a68c064ed9a19fd561e7a95f76221bb58057f1cf3601d92f04eda93a91273a\nRetrieve current bytes with: read(end_line=88, expected_revision=\"sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\", max_chars=4284, path=\"vaultdocs/batch.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07\nRetrieve current bytes with: read(end_line=176, expected_revision=\"sha256:95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07\", max_chars=7072, path=\"vaultdocs/identity.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\nRetrieve current bytes with: read(end_line=75, expected_revision=\"sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\", max_chars=2153, path=\"vaultdocs/models.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=a14b08b2b6fa963787ff30b594ab1dc6656c2f90373b5b95713d63c37773d0ab\nRetrieve current bytes with: read(end_line=38, expected_revision=\"sha256:64ea563f7c389eb135a92077b1c18580ccb50223c87dcc9391f8276eb6136689\", max_chars=856, path=\"vaultdocs/clock.py\", start_line=27)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: README.md lines 9-9 revision sha256:950f46dc40383a97c668ebeab5763da00b973991fa67fe6abf9571071a5bab40; vaultdocs/__init__.py lines 15-15 revision sha256:82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d; vaultdocs/audit.py lines 3-3 revision sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee; vaultdocs/audit.py lines 5-5 revision sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee; vaultdocs/audit.py lines 6-6 revision sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee; vaultdocs/audit.py lines 7-7 revision sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee; vaultdocs/batch.py lines 3-3 revision sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9; vaultdocs/batch.py lines 5-5 revision sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9; vaultdocs/batch.py lines 11-11 revision sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9; vaultdocs/document_api.py lines 5-5 revision sha256:df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1; vaultdocs/identity.py lines 7-7 revision sha256:95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07; vaultdocs/models.py lines 3-3 revision sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f; vaultdocs/models.py lines 5-5 revision sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f; vaultdocs/storage.py lines 5-5 revision sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9; vaultdocs/storage.py lines 6-6 revision sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- README.md:9-9 revision=sha256:950f46dc40383a97c668ebeab5763da00b973991fa67fe6abf9571071a5bab40\n- vaultdocs/__init__.py:15-15 revision=sha256:82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d\n- vaultdocs/audit.py:3-3 revision=sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\n- vaultdocs/audit.py:5-5 revision=sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\n- vaultdocs/audit.py:6-6 revision=sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\n- vaultdocs/audit.py:7-7 revision=sha256:8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee\n- vaultdocs/batch.py:3-3 revision=sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\n- vaultdocs/batch.py:5-5 revision=sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\n- vaultdocs/batch.py:11-11 revision=sha256:10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9\n- vaultdocs/document_api.py:5-5 revision=sha256:df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1\n- vaultdocs/identity.py:7-7 revision=sha256:95a8107cf0dbf1e49f1adb02ecdc3bacb9127712df95b6e88bfe6b8ae2daaa07\n- vaultdocs/models.py:3-3 revision=sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\n- vaultdocs/models.py:5-5 revision=sha256:965de106b841166536775a49aa0d2cf9443caca2b58447a63de6fed702b1c68f\n- vaultdocs/storage.py:5-5 revision=sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\n- vaultdocs/storage.py:6-6 revision=sha256:d62574db57a11d66958cde78ee8c53693c6c30bd0145b24df2c0569bf49f9aa9\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- vaultdocs/__init__.py\n- vaultdocs/audit.py\n- vaultdocs/batch.py\n- vaultdocs/clock.py\n- vaultdocs/document_api.py\n- vaultdocs/identity.py\n- vaultdocs/models.py\n- vaultdocs/storage.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 15 selected source windows; about 471 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"950f46dc4038\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":0,\"heads\":[],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"mode\":\"FRAME_ONLY\",\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"37e4903ae19a7b1cba95cf286dc97611ce325b88b15fcbc22492961f99c63eea\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":0},\"hypotheses\":{\"items\":[],\"omitted_count\":0,\"schema\":\"stateframe-hypotheses/1\",\"status\":\"NONE_RECORDED\"},\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"not_observed\",\"recorded_events\":0,\"status\":\"none_recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"step\":0}}"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[EVIDENCEPIN]\ncheck_status=NO_CHECK; freshness=UNKNOWN\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\ncheck_output=NO CHECK OUTPUT RECORDED\nprior_refusal=NO PRIOR REFUSAL RECORDED\nrejected_arguments={}\nrequirements:\n- R1 verbatim=# Feature request: workspace permissions for Vaultdocs reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 verbatim=Vaultdocs currently exposes a trusted, unauthenticated document API. reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 verbatim=Add a permissions boundary that can be placed around that API. reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 verbatim=The boundary must support workspace, folder, and document rules; folder inheritance; group principals; explicit denies; complete authorization auditing; and the existing ordered batch request shape. reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 verbatim=The requirements below are the contract. reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 verbatim=Do not change the meaning of the trusted DocumentAPI operations. reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=## Required public interface reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=Implement these names in vaultdocs.permissions and vaultdocs.authorized_api so callers and external checks can use the feature without depending on private attributes: reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=- PolicyRule(rule_id, workspace_id, principal_type, principal_id, resource_type, resource_id, action, effect) reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=- AccessRequest(action, resource_type, resource_id) reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=- Decision(allowed, subject_id, workspace_id, action, resource_id, resource_type, matched_rule_ids, evaluated_at_ms) reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=- PolicyStore protocol with snapshot(workspace_id) returning an immutable tuple of rules in that workspace, set_rule(rule) returning the stored PolicyRule, and remove_rule(workspace_id, rule_id) returning a boolean; also provide InMemoryPolicyStore. reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=- PermissionService(documents, policy_store, groups, audit, clock) with set_rule(actor, rule), remove_rule(actor, workspace_id, rule_id), authorize(subject, request, request_id=None), and authorize_many(subject, requests, request_ids=None). reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=- AuthorizedDocumentAPI(documents, permissions) with create, get, update, delete, list, and execute methods. The first four methods take subject as their first argument and otherwise mirror the corresponding DocumentAPI arguments. execute(subject, requests) accepts the existing BatchRequest values and returns BatchResult values. reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 verbatim=- AccessDenied and PermissionAuditError in vaultdocs.errors; both derive from VaultdocsError. PermissionService.set_rule returns the stored PolicyRule. PermissionService.remove_rule returns a boolean. authorize returns Decision and authorize_many returns a tuple of Decision values. The wrapper returns the corresponding Document, tuple of Documents, Page, or BatchResult tuple. reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 verbatim=PolicyRule.principal_type is user or group; resource_type is workspace, folder, or document; action is *, read, list, create, update, or delete; effect is allow or deny. reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 verbatim=AccessRequest uses the same resource types and action values except * is not a request action. reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 verbatim=Decision.matched_rule_ids is a tuple. reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 verbatim=The exact constructor argument names and method signatures above are part of the contract. reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 verbatim=## Numbered requirements reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 verbatim=1. Keep the current DocumentAPI, BatchDocumentAPI, DocumentRepository, GroupDirectory, UserContext, and model behavior working. The new boundary is an additional public API over the existing service. reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R44 verbatim=## Clarifications reference=\"[\\\"S44\\\"]\" source=[\"S44\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R22,R23,R24,R25,R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R42,R43,R45; requirements_retrieval_handle=task-45ced19c20b0; retrieval_action=none\n[/EVIDENCEPIN]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:7966aae23462afc91a8de54202b21eb81d698a7553d9e762c4700e1bb1e49dca\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:9ab58cb5af9f18ceacd0:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[Unified stop authority]\nsnapshot=unified:72150f0bd1fd73bf10722568\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/visible/test_permissions_shape.py\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:708ba932a7eba8103f8aeb529a9de5a678bfc58be823c3d1fd6954aff8522adf]\nquery: DocumentAPI\nquery: workspace_id\nsites=40   executable_sites=40   comments=0   docstrings=0   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- README.md:9   ``DocumentAPI` are trusted services; the companion issue asks for a separately`   module level: ``DocumentAPI` are trusted services; the companion issue asks for a separ` (line 9, no enclosing function)   role=executable   language=unknown   revision=950f46dc40383a97c668ebeab5763da00b973991fa67fe6abf9571071a5bab40   [query DocumentAPI]\n- vaultdocs/__init__.py:5   `from vaultdocs.document_api import DocumentAPI`   module level: `from vaultdocs.document_api import DocumentAPI` (line 5, no enclosing function)   role=executable   language=python   revision=82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d   [query DocumentAPI]\n- vaultdocs/__init__.py:15   `    \"DocumentAPI\",`   module level: `__all__ = [` spans lines 10-21 (no enclosing function)   role=executable   language=python   revision=82b90696ef20fb46f0543a8cb000d7f8894d7cf736beba4ccf0e18603e02d07d   [query DocumentAPI]\n- vaultdocs/audit.py:26   `        workspace_id: str,`   inside `AuditLog.append` (lines 22-61)   role=executable   language=python   revision=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee   [query workspace_id]\n- vaultdocs/audit.py:34   `        required = (event_kind, workspace_id, actor_id, action, outcome)`   inside `AuditLog.append` (lines 22-61)   role=executable   language=python   revision=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee   [query workspace_id]\n- vaultdocs/audit.py:53   `                workspace_id=workspace_id,`   inside `AuditLog.append` (lines 22-61)   role=executable   language=python   revision=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee   [query workspace_id]\n- vaultdocs/audit.py:66   `        workspace_id: str | None = None,`   inside `AuditLog.entries` (lines 63-77)   role=executable   language=python   revision=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee   [query workspace_id]\n- vaultdocs/audit.py:74   `                if (workspace_id is None or entry.workspace_id == workspace_id)`   inside `AuditLog.entries` (lines 63-77)   role=executable   language=python   revision=8f5d49f5bf094705c57f0d9323dc8af02f63d3c4f7d7ce1a199599182f07baee   [query workspace_id]\n- vaultdocs/batch.py:7   `from vaultdocs.document_api import DocumentAPI`   module level: `from vaultdocs.document_api import DocumentAPI` (line 7, no enclosing function)   role=executable   language=python   revision=10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9   [query DocumentAPI]\n- vaultdocs/batch.py:17   `    def __init__(self, documents: DocumentAPI) -> None:`   inside `BatchDocumentAPI.__init__` (lines 17-18)   role=executable   language=python   revision=10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9   [query DocumentAPI]\n- vaultdocs/batch.py:36   `                    workspace_id=request.workspace_id,`   inside `BatchDocumentAPI._execute_one` (lines 30-76)   role=executable   language=python   revision=10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9   [query workspace_id]\n- vaultdocs/batch.py:62   `                    request.workspace_id,`   inside `BatchDocumentAPI._execute_one` (lines 30-76)   role=executable   language=python   revision=10b75b9fca2607aa32cae45b52a1d677e3aad48fd61091608aa1551d1b371dc9   [query workspace_id]\n- vaultdocs/document_api.py:15   `class DocumentAPI:`   inside `DocumentAPI` (lines 15-198)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query DocumentAPI]\n- vaultdocs/document_api.py:31   `        workspace_id: str,`   inside `DocumentAPI.create_folder` (lines 28-53)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:38   `            workspace_id=workspace_id,`   inside `DocumentAPI.create_folder` (lines 28-53)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:46   `            workspace_id=workspace_id,`   inside `DocumentAPI.create_folder` (lines 28-53)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:58   `        workspace_id: str,`   inside `DocumentAPI.create` (lines 55-80)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:69   `            workspace_id=workspace_id,`   inside `DocumentAPI.create` (lines 55-80)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:123   `        workspace_id: str,`   inside `DocumentAPI.list` (lines 121-150)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- vaultdocs/document_api.py:133   `            workspace_id,`   inside `DocumentAPI.list` (lines 121-150)   role=executable   language=python   revision=df236861be87b80e8d75f8844e884c019fab26103d2dd0f8b408d6744a441ab1   [query workspace_id]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence_count\":1,\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"vaultdocs/__init__.py\",\"vaultdocs/audit.py\",\"vaultdocs/batch.py\",\"vaultdocs/clock.py\",\"vaultdocs/document_api.py\",\"vaultdocs/errors.py\",\"vaultdocs/identity.py\",\"vaultdocs/models.py\",\"vaultdocs/storage.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:7966aae23462afc91a8de54202b21eb81d698a7553d9e762c4700e1bb1e49dca\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:7966aae23462afc91a8de54202b21eb81d698a7553d9e762c4700e1bb1e49dca\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":null},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":30,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"value\":\"[EVIDENCEPIN]\\ncheck_status=NO_CHECK; freshness=UNKNOWN\\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\\ncheck_output=NO CHECK OUTPUT RECORDED\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\nrejected_arguments={}\\nrequirements:\\n- R1 verbatim=# Feature request: workspace permissions for Vaultdocs reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 verbatim=Vaultdocs currently exposes a trusted, unauthenticated document API. reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 verbatim=Add a permissions boundary that can be placed around that API. reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 verbatim=The boundary must support workspace, folder, and document rules; folder inheritance; group principals; explicit denies; complete authorization auditing; and the existing ordered batch request shape. reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 verbatim=The requirements below are the contract. reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 verbatim=Do not change the meaning of the trusted DocumentAPI operations. reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 verbatim=## Required public interface reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 verbatim=Implement these names in vaultdocs.permissions and vaultdocs.authorized_api so callers and external checks can use the feature without depending on private attributes: reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 verbatim=- PolicyRule(rule_id, workspace_id, principal_type, principal_id, resource_type, resource_id, action, effect) reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 verbatim=- AccessRequest(action, resource_type, resource_id) reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 verbatim=- Decision(allowed, subject_id, workspace_id, action, resource_id, resource_type, matched_rule_ids, evaluated_at_ms) reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 verbatim=- PolicyStore protocol with snapshot(workspace_id) returning an immutable tuple of rules in that workspace, set_rule(rule) returning the stored PolicyRule, and remove_rule(workspace_id, rule_id) returning a boolean; also provide InMemoryPolicyStore. reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 verbatim=- PermissionService(documents, policy_store, groups, audit, clock) with set_rule(actor, rule), remove_rule(actor, workspace_id, rule_id), authorize(subject, request, request_id=None), and authorize_many(subject, requests, request_ids=None). reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 verbatim=- AuthorizedDocumentAPI(documents, permissions) with create, get, update, delete, list, and execute methods. The first four methods take subject as their first argument and otherwise mirror the corresponding DocumentAPI arguments. execute(subject, requests) accepts the existing BatchRequest values and returns BatchResult values. reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R15 verbatim=- AccessDenied and PermissionAuditError in vaultdocs.errors; both derive from VaultdocsError. PermissionService.set_rule returns the stored PolicyRule. PermissionService.remove_rule returns a boolean. authorize returns Decision and authorize_many returns a tuple of Decision values. The wrapper returns the corresponding Document, tuple of Documents, Page, or BatchResult tuple. reference=\\\"[\\\\\\\"S15\\\\\\\"]\\\" source=[\\\"S15\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R16 verbatim=PolicyRule.principal_type is user or group; resource_type is workspace, folder, or document; action is *, read, list, create, update, or delete; effect is allow or deny. reference=\\\"[\\\\\\\"S16\\\\\\\"]\\\" source=[\\\"S16\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R17 verbatim=AccessRequest uses the same resource types and action values except * is not a request action. reference=\\\"[\\\\\\\"S17\\\\\\\"]\\\" source=[\\\"S17\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R18 verbatim=Decision.matched_rule_ids is a tuple. reference=\\\"[\\\\\\\"S18\\\\\\\"]\\\" source=[\\\"S18\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R19 verbatim=The exact constructor argument names and method signatures above are part of the contract. reference=\\\"[\\\\\\\"S19\\\\\\\"]\\\" source=[\\\"S19\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R20 verbatim=## Numbered requirements reference=\\\"[\\\\\\\"S20\\\\\\\"]\\\" source=[\\\"S20\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R21 verbatim=1. Keep the current DocumentAPI, BatchDocumentAPI, DocumentRepository, GroupDirectory, UserContext, and model behavior working. The new boundary is an additional public API over the existing service. reference=\\\"[\\\\\\\"S21\\\\\\\"]\\\" source=[\\\"S21\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R44 verbatim=## Clarifications reference=\\\"[\\\\\\\"S44\\\\\\\"]\\\" source=[\\\"S44\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R22,R23,R24,R25,R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R42,R43,R45; requirements_retrieval_handle=task-45ced19c20b0; retrieval_action=none\\n[/EVIDENCEPIN]\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence_count\":2,\"selectors\":[\"tests/visible/test_permissions_shape.py\"],\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":7021,\"index\":28,\"start\":6713},{\"end\":12976,\"index\":29,\"start\":7023},{\"end\":13551,\"index\":30,\"start\":12978}],\"original_prefix_count\":31,\"prefix_length\":6711},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Declare the requested change complete and verified.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string",
+       "description": "Entire desired file content."
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "description": "Read sanitized source history or changes in this run. No source-read credit.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "regex or literal to search"
+      },
+      "path": {
+       "type": "string",
+       "description": "optional file or dir to scope"
+      },
+      "file_glob": {
+       "type": "string",
+       "description": "optional file-name/path glob"
+      },
+      "glob": {
+       "type": "string",
+       "description": "alias for file_glob"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "continuation from a prior page"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ],
+       "description": "regex by default; literal or path when explicit"
+      },
+      "page_size": {
+       "type": "integer",
+       "description": "bounded rows per page"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "optional repository directory scope"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4,
+       "description": "tree depth; 1 lists direct children"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "maximum returned entries"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "workspace-relative file or directory path"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only."
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range."
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0,
+       "description": "0-based starting column for a long-line read; do not combine with cursor"
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120,
+       "description": "Lines per cursor/open page; default 120, range 1-1000. For an inclusive end_line range, omit this field."
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000,
+       "description": "Character budget per page; default 12000, range 512-64000. A clip returns a revision-bound next cursor."
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "Maximum directory rows per page; default 60, maximum 240."
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range start; default 1."
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines."
+      },
+      "symbol": {
+       "type": "string",
+       "description": "qualified symbol name to read; do not combine with line coordinates or cursor"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Declared product file path; the single EditAuthority lists eligible paths."
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ],
+       "description": "Exact text replacement; insertion and move need a host-issued anchor."
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "description": "opaque host-issued source-unit handle"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 32,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": null,
+  "next_site_revision": null,
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

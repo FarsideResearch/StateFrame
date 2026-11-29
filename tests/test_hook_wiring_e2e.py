@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _journal import measurement_events
 from _timeouts import scaled
 
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
@@ -42,7 +43,8 @@ def _hook_file(tmp_path: Path, hooks: list[dict]) -> Path:
     return config
 
 
-def _run(tmp_path: Path, steps: list[dict], hooks: list[dict] | None):
+def _run(tmp_path: Path, steps: list[dict], hooks: list[dict] | None, *,
+         task: str = "Inspect and update VALUE.", max_turns: int = 8):
     repo = _repo(tmp_path)
     config = _hook_file(tmp_path, hooks) if hooks is not None else None
     script = Script({"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}})
@@ -62,7 +64,7 @@ def _run(tmp_path: Path, steps: list[dict], hooks: list[dict] | None):
                 "--repo",
                 str(repo),
                 "--task",
-                "Inspect and update VALUE.",
+                task,
                 "--endpoint",
                 f"http://127.0.0.1:{server.server_port}/v1",
                 "--model",
@@ -72,7 +74,7 @@ def _run(tmp_path: Path, steps: list[dict], hooks: list[dict] | None):
                 "--test-python",
                 sys.executable,
                 "--max-turns",
-                "8",
+                str(max_turns),
                 *(["--hooks", str(config)] if config is not None else []),
                 "--quiet",
             ],
@@ -110,6 +112,7 @@ def test_no_hooks_tool_call_run_tests_has_bound_route_arguments(tmp_path):
         [_step("run_tests", target="tests/test_value.py"),
          _step("done", summary="Checks passed.")],
         None,
+        task="Run the tests and report the result. Do not change any files.",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not records
@@ -117,7 +120,7 @@ def test_no_hooks_tool_call_run_tests_has_bound_route_arguments(tmp_path):
     assert any(b"pytest exit 0" in request for request in wire)
 
 
-def test_pre_tool_deny_prevents_native_edit_and_post_tool_sees_denied(tmp_path):
+def _run_denied_edit(tmp_path: Path, *, task: str, max_turns: int = 8):
     guard = {
         "name": "guard",
         "event": "pre_tool",
@@ -134,7 +137,7 @@ def test_pre_tool_deny_prevents_native_edit_and_post_tool_sees_denied(tmp_path):
         "tools": ["str_replace"],
         "argv": [sys.executable, "-c", "pass"],
     }
-    result, run, records, wire = _run(
+    return _run(
         tmp_path,
         [
             _step(
@@ -147,6 +150,15 @@ def test_pre_tool_deny_prevents_native_edit_and_post_tool_sees_denied(tmp_path):
             _step("done", summary="The guard refused the edit and checks passed."),
         ],
         [guard, audit],
+        task=task,
+        max_turns=max_turns,
+    )
+
+
+def test_pre_tool_deny_prevents_native_edit_and_post_tool_sees_denied(tmp_path):
+    result, run, records, wire = _run_denied_edit(
+        tmp_path,
+        task="Exercise the edit denial hook and run the tests. Do not change any files.",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (run / "workspace/pkg/value.py").read_text() == "VALUE = 1\n"
@@ -156,6 +168,20 @@ def test_pre_tool_deny_prevents_native_edit_and_post_tool_sees_denied(tmp_path):
         if record["event"] in {"pre_tool", "post_tool"}
     ] == [("pre_tool", "guard"), ("post_tool", "audit")]
     assert any(b"REFUSED HOOK_DENIED: guard: blocked" in request for request in wire)
+
+
+def test_pre_tool_denial_leaves_a_requested_product_change_outstanding(tmp_path):
+    result, run, _records, wire = _run_denied_edit(
+        tmp_path, task="Update pkg/value.py to set VALUE to 2.", max_turns=4,
+    )
+    assert result.returncode != 0
+    assert (run / "workspace/pkg/value.py").read_text() == "VALUE = 1\n"
+    assert any(b"REFUSED HOOK_DENIED: guard: blocked" in request for request in wire)
+    assert any(b"pytest exit 0" in request for request in wire)
+    terminal = json.loads((run / "engine-result.json").read_text())["result"]
+    assert terminal.get("submission") is None
+    assert any(event["kind"] == "public_change_assessed" and event["outcome"] == "NEEDS_WORK"
+               and event["outstanding_ids"] for event in measurement_events(run))
 
 
 def test_writer_receipt_and_note_follow_native_edit(tmp_path):

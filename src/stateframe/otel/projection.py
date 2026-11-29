@@ -19,6 +19,7 @@ from .operations import (
     outcome_for,
     terminal_fields,
 )
+from .phases import Boundary, PHASE_COVERAGE, PhaseBoundaries
 from .schema import coverage_merge
 from .types import (
     AttrKey,
@@ -82,6 +83,7 @@ class Projector:
         self._unit_starts: dict[tuple, tuple[SourceOccurrence, int]] = {}
         self._completed_units: set[tuple] = set()
         self._boundary_occurrences: dict[tuple[int, bytes | None, int | None], SourceOccurrence] = {}
+        self._phases: PhaseBoundaries | None = None
 
     def consume(self, row: SourceOccurrence) -> tuple[Projection, ...]:
         if type(row) is not SourceOccurrence or type(row.row) is not dict:
@@ -117,6 +119,15 @@ class Projector:
             self._coverage = coverage_merge(self._coverage, Coverage(False, ((Reason.DISCOVERY_LIMIT, None),)))
             return ()
         self._seen_occurrences.add(occurrence_key)
+        phase = row.row.get("_phase")
+        if isinstance(phase, Boundary):
+            # The reader can identify replay after it extracts the boundaries.
+            if row.row.get("replayed") is not True:
+                if self._phases is None:
+                    self._phases = PhaseBoundaries()
+                self._phases.add(row, phase)
+            if "kind" not in row.row:
+                return ()
         if (_valid_epoch(row.epoch_ns) and family in {Family.JOURNAL, Family.PLAIN}
                 and (space_key not in self._boundary_occurrences
                      or row.epoch_ns > self._boundary_occurrences[space_key].epoch_ns
@@ -171,6 +182,46 @@ class Projector:
             spans = self._terminal(row)
             output.append(Projection(identity, space, row.cursor, tuple(spans), self._coverage))
         return tuple(output)
+
+    def finish_phases(self) -> list[SafeSpan]:
+        phases = self._phases
+        if phases is None:
+            return []
+        self._phases = None
+        spans: list[SafeSpan] = []
+        for name, first, last, error in phases.pairs():
+            # Replay reconciliation may mark the shared source rows after
+            # consume() captured their phase boundaries.
+            if first.row.get("replayed") is True or last.row.get("replayed") is True:
+                continue
+            span = accounting.paired_span(
+                self.key, name, self.trace_id, first, last, self._phase_parent(first.space),
+                self._base_attrs(first.space, "record", "observed_boundary", True),
+                error=error,
+            )
+            if span is not None:
+                spans.append(span)
+        for space, missing in phases.missing.items():
+            anchor = self._boundary_occurrences.get(_space_key(space)) or self._attempt_anchor_occurrences.get(space.attempt)
+            if anchor is None:
+                continue
+            # A separate span lets a later opt-in report coverage even if the
+            # collector has already acknowledged the existing context spans.
+            identity = accounting.keyed_identity(self.key, "phase-missing", (
+                anchor.cursor.head or b"", namespace_bytes(space), missing.to_bytes(8, "big"),
+            ), 32)
+            record = replace(anchor, space=space, cursor=replace(anchor.cursor, head=identity))
+            span = accounting.point_span(
+                self.key, PHASE_COVERAGE, self.trace_id, record, self._phase_parent(space),
+                [*self._base_attrs(space, "record", "observed_boundary", False),
+                 SafeAttr(AttrKey.PHASE_MISSING_COUNT, missing)],
+            )
+            if span is not None:
+                spans.append(span)
+        return spans
+
+    def _phase_parent(self, space: Namespace) -> bytes | None:
+        return self._parent(space) or self._attempt_contexts.get(space.attempt) or self._run_context
 
     def _contexts_from_spec(self, occurrence: SourceOccurrence) -> list[SafeSpan]:
         run_epoch = occurrence.epoch_ns

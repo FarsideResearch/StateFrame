@@ -8,6 +8,20 @@ from pathlib import Path
 from stateframe.engine.kernel_journal_store import journal_paths, open_journal
 
 
+class CaptureJournal:
+    """In-memory events with a real location for content-addressed page blobs."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.events: list[dict[str, object]] = []
+
+    def emit(self, kind: str, **fields: object) -> dict[str, object]:
+        row = {"kind": kind, **fields}
+        self.events.append(row)
+        return {**row, "event_id": f"event-{len(self.events)}"}
+
+
 def measurement_journal_paths(run_dir: str | Path) -> list[Path]:
     """Return measurement-journal paths for a run, whether live or sealed."""
     return journal_paths(Path(run_dir) / "worker" / "measurement-runs")
@@ -26,6 +40,16 @@ def measurement_events(run_dir: str | Path) -> list[dict[str, object]]:
                     raise ValueError(f"measurement event in {path} is not a JSON object")
                 events.append(event)
     return events
+
+
+def measurement_blob(run_dir: str | Path, reference: str) -> bytes:
+    """Read a blob referenced by the run's measurement journal."""
+    paths = measurement_journal_paths(run_dir)
+    if len(paths) != 1:
+        raise ValueError(f"expected one measurement journal in {run_dir}, found {len(paths)}")
+    from stateframe.engine.kernel_measurement import _read_journal_blob
+
+    return _read_journal_blob(paths[0], reference)
 
 
 def _journal_path(path_or_run_dir: str | Path) -> Path:

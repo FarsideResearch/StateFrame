@@ -208,6 +208,98 @@ def test_restore_refuses_a_file_that_is_neither_pre_nor_postimage(tmp_path, inst
     assert (saved.repo / "a.txt").read_bytes() == b"unexpected"
 
 
+def test_checkpoint_execution_copy_follows_the_recorded_mutation_dispatch(tmp_path, installed, monkeypatch):
+    import kernel_tool_tape as tape
+
+    saved = _workspace_runtime(tmp_path)
+    restored = _round_trip(saved)
+    (saved.repo / "a.txt").write_bytes(b"A")
+    _commit(saved.journal, "call", "a.txt", b"A", b"B")
+    execution = tmp_path / "execution"
+    execution.mkdir()
+    (execution / "a.txt").write_bytes(b"A")
+    kernel_mutate_runtime.install(_runtime(tmp_path, run_dir=saved.run_dir, repo=saved.repo))
+    kernel_mutate_runtime._active = restored
+
+    monkeypatch.setattr(tape, "_active_tape", tape.ToolTape(saved.run_dir))
+    monkeypatch.setattr(tape, "_replay_active", False)
+    fields = {"op": "use", "id": "writer"}
+    restored._taped(fields, "call", lambda: "held result")
+    monkeypatch.setattr(tape, "_replay_active", True)
+    monkeypatch.setattr(restored, "_use", lambda *_a, **_k: pytest.fail("replay launched the writer"))
+
+    kernel_mutate_runtime.rebind_after_checkpoint()
+    assert (saved.repo / "a.txt").read_bytes() == b"B"
+    assert (execution / "a.txt").read_bytes() == b"A"
+
+    assert restored.dispatch(fields, "call", execution_workspace=execution).endswith("held result")
+
+    assert (execution / "a.txt").read_bytes() == (saved.repo / "a.txt").read_bytes() == b"B"
+    assert len([row for row in saved.journal.events() if row.get("kind") == "EFFECT_COMMITTED"]) == 1
+
+
+def test_materialize_committed_effect_rejects_conflicting_execution_bytes(tmp_path):
+    from kernel_mutate_edits import EditConflict
+
+    runtime = _workspace_runtime(tmp_path)
+    _commit(runtime.journal, "call", "a.txt", b"A", b"B")
+    execution = tmp_path / "execution"
+    execution.mkdir()
+    destination = execution / "a.txt"
+    destination.write_bytes(b"independent edit")
+
+    with pytest.raises(EditConflict, match="differs from the committed edit"):
+        runtime.materialize_committed_edit("call", execution)
+    assert destination.read_bytes() == b"independent edit"
+    destination.write_bytes(b"A")
+    runtime.materialize_committed_edit("call", execution)
+    runtime.materialize_committed_edit("call", execution)
+    assert destination.read_bytes() == b"B"
+
+
+@pytest.mark.parametrize("failure", [None, "preimage", "mirror_write"])
+def test_live_mutation_commits_only_after_both_workcopies_are_written(tmp_path, monkeypatch, failure):
+    import kernel_mutate_edits as edits
+
+    repo = tmp_path / "workspace"
+    execution = tmp_path / "execution"
+    for workspace in (repo, execution):
+        workspace.mkdir()
+        (workspace / "a.txt").write_bytes(b"A")
+    runtime = _runtime(tmp_path, repo=repo, policy=MutationPolicy(
+        level="authored", write_globs=("a.txt",)))
+    staged = runtime.stage_edit_proposals("call", [{
+        "op": "replace", "path": "a.txt", "base_sha256": runtime.file_digest(repo / "a.txt"),
+        "text": "B",
+    }])
+
+    real_write = edits._write_at
+    count = 0
+
+    def fail_execution_write(*args):
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise OSError("execution copy write failed")
+        real_write(*args)
+
+    if failure == "preimage":
+        (execution / "a.txt").write_bytes(b"independent edit")
+    elif failure == "mirror_write":
+        monkeypatch.setattr(edits, "_write_at", fail_execution_write)
+
+    if failure is None:
+        assert runtime.commit_edit_proposals(staged, cleanup_ok=True, execution_workspace=execution).committed
+        assert (repo / "a.txt").read_bytes() == (execution / "a.txt").read_bytes() == b"B"
+        assert runtime.edit_state("call") == "COMMITTED"
+    else:
+        with pytest.raises((OSError, edits.EditConflict)):
+            runtime.commit_edit_proposals(staged, cleanup_ok=True, execution_workspace=execution)
+        assert (repo / "a.txt").read_bytes() == b"A"
+        assert (execution / "a.txt").read_bytes() == (b"independent edit" if failure == "preimage" else b"A")
+        assert runtime.edit_state("call") == "REFUSED"
+
+
 def test_mutation_journal_is_live_run_data_never_checkpointed():
     assert "mutations" in kernel_checkpoint.SKIP_RUN_ENTRIES
 

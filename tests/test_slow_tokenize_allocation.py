@@ -1,6 +1,7 @@
 """Slow /tokenize replies must not invalidate the final source proof."""
 from __future__ import annotations
 
+import hashlib
 import json
 from urllib.request import Request, urlopen
 
@@ -50,6 +51,7 @@ def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
         tokenize_delay_s=TOKENIZE_DELAY_SECONDS,
         tokenize_slow_calls=SLOW_TOKENIZE_CALLS,
         tokenize_timeout_s=TOKENIZE_TIMEOUT_SECONDS,
+        historical_allocation=True,
     )
 
     assert outcome.delayed_tokenize_calls == SLOW_TOKENIZE_CALLS, (
@@ -94,3 +96,25 @@ def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
         and event.get("tokenize_failure_reason") == "timeout"
         for event in outcome.measurement_events
     ), f"{case_id}: fallback reason was not recorded in measurement events"
+
+
+@pytest.mark.host_sandbox
+def test_shipped_slow_tokenize_proves_the_whole_source_floor_before_send(tmp_path):
+    from _journal import measurement_blob
+    from kernel_working_set_stop import Suspension
+
+    outcome = corpus._run_case(
+        tmp_path, "legacy-guard22", tokenize_delay_s=TOKENIZE_DELAY_SECONDS,
+        tokenize_slow_calls=SLOW_TOKENIZE_CALLS, tokenize_timeout_s=TOKENIZE_TIMEOUT_SECONDS,
+    )
+    assert outcome.delayed_tokenize_calls == SLOW_TOKENIZE_CALLS
+    assert outcome.engine_result == "BLOCKED" and outcome.endpoint_requests == 0
+    assert not outcome.request_hashes
+    stopped, = (row for row in outcome.measurement_events if row["kind"] == "working_set_blocked")
+    suspension = Suspension.from_document(stopped["suspension"])
+    assert suspension.reason_code.value == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    assert suspension.proof is not None
+    suspension.proof.validate()
+    wire = json.loads(measurement_blob(tmp_path / "run", stopped["mandatory_envelope_blob_ref"])).encode()
+    assert hashlib.sha256(wire).hexdigest() == suspension.proof.body_sha256
+    assert len(wire) == suspension.proof.mandatory_bytes > suspension.proof.byte_cap

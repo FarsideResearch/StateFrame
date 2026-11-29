@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import stat
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -97,7 +98,7 @@ def test_persistent_directory_fsync_failure_is_bounded_and_fails_closed(
             lease.close()
 
 
-def test_child_cleanup_reports_typed_handoff_failure_without_closing_lease() -> None:
+def test_child_cleanup_reports_typed_handoff_failure_without_closing_lease(monkeypatch) -> None:
     tree = ast.parse(Path(_child.__file__).read_text(encoding="utf-8"))
     main = next(node for node in tree.body
                 if isinstance(node, ast.FunctionDef) and node.name == "_main")
@@ -128,6 +129,9 @@ def test_child_cleanup_reports_typed_handoff_failure_without_closing_lease() -> 
             raise handoff_error
 
     lease = Lease()
+    checkpoint_finishes: list[bool] = []
+    monkeypatch.setitem(sys.modules, "kernel_checkpoint", SimpleNamespace(
+        finish_background_writer=lambda: checkpoint_finishes.append(True)))
     events: list[tuple[tuple[object, ...], dict[str, object]]] = []
     namespace = {
         "mutation_runtime": None,
@@ -137,6 +141,8 @@ def test_child_cleanup_reports_typed_handoff_failure_without_closing_lease() -> 
         "result": {"result": "SUBMITTED"},
         "status": 0,
         "previous_term": signal.getsignal(signal.SIGTERM),
+        "teardown": None,
+        "_finish_checkpoint_writer": _child._finish_checkpoint_writer,
         "signal": signal,
         "emit": lambda *args, **kwargs: events.append((args, kwargs)),
         "SlotHandoffDurabilityError": parallel_resources.SlotHandoffDurabilityError,
@@ -152,4 +158,5 @@ def test_child_cleanup_reports_typed_handoff_failure_without_closing_lease() -> 
         "error": "SlotHandoffDurabilityError",
     }
     assert namespace["status"] == 1
+    assert checkpoint_finishes == [True]
     assert any(kwargs.get("error") == "SlotHandoffDurabilityError" for _, kwargs in events)

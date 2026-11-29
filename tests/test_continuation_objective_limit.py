@@ -169,8 +169,24 @@ def test_twelve_thousand_character_task_reaches_first_request_and_full_context(
 
 def test_unsupported_require_pinned_switch_records_preflight_refusal(
         tmp_path, monkeypatch) -> None:
+    from repo_intel_core.ts_dispatch import (
+        bind_outline_capability_listener,
+        report_outline_parser_capability,
+        reset_outline_capability_listener,
+    )
+
     monkeypatch.setenv("STATEFRAME_REQUIRE_PINNED", "1")
-    _, run_dir, requests = _run_twelve_thousand_character_task(tmp_path, monkeypatch)
+    previous_listener_reports = []
+    token = bind_outline_capability_listener(
+        lambda *report: previous_listener_reports.append(report))
+    try:
+        _, run_dir, requests = _run_twelve_thousand_character_task(tmp_path, monkeypatch)
+        report_outline_parser_capability({
+            "language": "python", "parser": "ast", "capability": "complete",
+            "completeness": "full",
+        })
+    finally:
+        reset_outline_capability_listener(token)
 
     events = measurement_events(run_dir)
     refusals = [event for event in events if event.get("kind") == "stateframe_switch_preflight_refused"]
@@ -181,6 +197,8 @@ def test_unsupported_require_pinned_switch_records_preflight_refusal(
     assert refusal["failure_origin"] == "harness"
     assert refusal["dispatch"] is False
     assert not any(event.get("kind") == "continuation_transition" for event in events)
+    assert previous_listener_reports == [("python", "ast", "complete", "full")]
+    assert not any(event.get("kind") == "outline_parser_capability" for event in events)
     assert requests == []
 
 

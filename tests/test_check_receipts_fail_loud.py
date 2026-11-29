@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import CaptureJournal
 from kernel_check_receipts import (
     _check_execution_context,
     _next_check_execution_ordinal,
@@ -61,8 +62,9 @@ def test_wire_revision_mapping_failure_is_visible() -> None:
         current_wire_revision(runtime)
 
 
-def test_receipt_lookup_refuses_failed_live_revision() -> None:
+def test_receipt_lookup_refuses_failed_live_revision(tmp_path) -> None:
     runtime = SimpleNamespace(
+        journal=CaptureJournal(tmp_path / "audit/events.jsonl"),
         binding=_unavailable_binding("live revision unavailable"),
         _check_output_receipts={"check-receipt:old": {
             "revision": "sha256:old", "selector": "tests/test_old.py", "stdout": "stale output",

@@ -47,6 +47,8 @@ def _drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, protocol: str | N
     private_temp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(private_temp))
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "stateframe-home"))
+    # This private scripted endpoint has no leased provider slot.
+    monkeypatch.delenv("REACT_SLOT_ID", raising=False)
     monkeypatch.setenv("KERNEL_INTERVENTIONS", "1")
     monkeypatch.setenv("STATEFRAME_IDEALPATH", "off")
     if protocol is None:

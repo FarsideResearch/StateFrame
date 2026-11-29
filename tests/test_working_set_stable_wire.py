@@ -3,10 +3,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import kernel_cache_layout_candidate as cache_candidate
@@ -16,8 +12,6 @@ import test_read_admission_qualification as qualification
 from kernel_final_wire_allocation import build_qualified_request
 from kernel_request_seal import RequestSealError
 from test_stable_wire import Journal
-from _stateframe_home import isolated_stateframe_home
-from tools.pinned_tree import pinned_tree
 
 REASON = "working_set_allocator_incompatible"
 
@@ -112,34 +106,7 @@ def test_refusal_preserves_existing_stable_epoch_and_prefix(monkeypatch):
 
 @pytest.mark.parametrize("stable_mode", ["off", "on"])
 def test_allocator_off_provider_bytes_match_carried_3b(tmp_path, tmp_path_factory, stable_mode):
-    """Exercise actual provider serialization with both stable switch settings."""
-    root = Path(__file__).resolve().parents[1]
-    base = pinned_tree("56af0dc6d6c7b632808070e137b9d95f66db882e", tmp_path_factory)
-    driver = '''
-import json, sys
-from pathlib import Path
-import pytest
-from test_request_determinism import _run_scripted_example, EXAMPLES
-with pytest.MonkeyPatch.context() as patch:
-    patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
-    from stateframe import runner
-    runner.test_interpreter.choose = lambda *args, **kwargs: (sys.executable, "parity test interpreter")
-    patch.setenv("SF_LAB_DETFIX3", "on")
-    hashes, _, _ = _run_scripted_example(
-        patch, "discount_bug", EXAMPLES["discount_bug"], Path(sys.argv[1]))
-    Path(sys.argv[2]).write_text(json.dumps(hashes))
-'''
-    results = []
-    for label, tree in (("base", base), ("current", root)):
-        destination = tmp_path / f"{label}.json"
-        environment = {k: v for k, v in os.environ.items() if not k.startswith("STATEFRAME_")}
-        environment["STATEFRAME_HOME"] = isolated_stateframe_home()
-        environment["STATEFRAME_STABLE_WIRE"] = stable_mode
-        environment["PYTHONPATH"] = os.pathsep.join(str(tree / path) for path in
-            ("src", "src/stateframe/engine", "tests"))
-        result = subprocess.run(
-            [sys.executable, "-c", driver, str(tmp_path / label), str(destination)],
-            cwd=tree, env=environment, capture_output=True, text=True, timeout=600, check=False)
-        assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-        results.append(json.loads(destination.read_text()))
-    assert results[0] and results[0] == results[1]
+    from test_working_set_off_parity_base import allocator_off_wires
+
+    release, current = allocator_off_wires(tmp_path_factory, stable_wire=stable_mode)
+    assert release and current == release

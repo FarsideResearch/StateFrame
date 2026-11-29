@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -15,6 +16,9 @@ from kernel_stateframe_call_coverage import (
     CONTRACT, FRONTIER_BYTES, FRONTIER_COUNT, FRONTIER_ID_BYTES, CoverageSession, context_index,
 )
 from kernel_evictfix_mode import enabled as evictfix_enabled
+
+COVERAGE_VALIDATOR = "kernel_stateframe_capacity.validate_coverage"
+COVERAGE_OMISSION_FIELD = "framefit5.action_ledger.coverage_omission"
 
 
 def _bytes(value: object) -> bytes:
@@ -340,14 +344,93 @@ def _fold_superseded(ledger: dict[str, object], context: Mapping[str, object],
         _fold(ledger, {"call_ids": sorted(superseded)}, kind="test", coverage=coverage)
 
 
-def validate_coverage(frame: Mapping[str, object], action_context: object) -> None:
+def _coverage_degradation(missing_ids: set[str]) -> dict[str, object]:
+    ordered = sorted(missing_ids)
+    missing_bytes = sum(len(call_id.encode("utf-8")) for call_id in ordered)
+    return {
+        "schema": "stateframe-action-coverage-degraded/1",
+        "kind": "framefit_action_coverage_degraded",
+        "missing_id_count": len(ordered),
+        "bytes": missing_bytes,
+        "missing_ids_sha256": _sha(ordered),
+        "notice": (
+            f"Prior typed action coverage for {len(ordered)} call IDs "
+            f"({missing_bytes} identity bytes) was omitted to fit this request; "
+            "treat older actions as unknown."
+        ),
+    }
+
+
+def _coverage_degradation_is_journaled(index: object, details: Mapping[str, object]) -> bool:
+    journal = getattr(index, "journal", None)
+    cursor = getattr(journal, "receipt_cursor", None)
+    records_since = getattr(journal, "cached_records_since", None)
+    if not callable(cursor) or not callable(records_since):
+        return False
+    try:
+        sequence = getattr(cursor(), "sequence", None)
+        if type(sequence) is not int or sequence < 0:
+            return False
+        records = records_since(max(0, sequence - 32))
+        return any(
+            isinstance(row, Mapping)
+            and row.get("kind") == "framefit_action_coverage_degraded"
+            and row.get("missing_id_count") == details["missing_id_count"]
+            and row.get("bytes") == details["bytes"]
+            and row.get("missing_ids_sha256") == details["missing_ids_sha256"]
+            for row in records
+        )
+    except Exception:
+        return False
+
+
+def _record_coverage_degradation(frame: Mapping[str, object], action_context: object,
+                                 missing_ids: set[str]) -> dict[str, object]:
+    """Publish an explicit typed omission and journal the lost coverage."""
+    details = _coverage_degradation(missing_ids)
+    ledger = frame.get("action_ledger")
+    previous = ledger.get("coverage_omission") if isinstance(ledger, Mapping) else None
+    same_omission = isinstance(previous, Mapping) and all(
+        previous.get(key) == details[key]
+        for key in ("schema", "kind", "missing_id_count", "bytes", "missing_ids_sha256")
+    )
+    if isinstance(ledger, dict):
+        ledger["coverage_omission"] = details
+    index = context_index(action_context)
+    if same_omission and index is not None and _coverage_degradation_is_journaled(index, details):
+        return details
+    journal = index.journal if index is not None else None
+    fields = {
+        "producer": "kernel_stateframe_capacity",
+        "missing_id_count": details["missing_id_count"],
+        "bytes": details["bytes"],
+        "missing_ids_sha256": details["missing_ids_sha256"],
+        "dispatch": False,
+    }
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        try:
+            emit("framefit_action_coverage_degraded", **fields)
+            return details
+        except Exception:
+            pass
+    fallback = {"journaled": False, **fields, "kind": "framefit_action_coverage_degraded"}
+    print("[stateframe] " + json.dumps(fallback, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")), file=sys.stderr)
+    return details
+
+
+def validate_coverage(frame: Mapping[str, object], action_context: object) -> set[str]:
     """Prove producer coverage using the explicitly selected coverage contract.
 
     Legacy digests enumerate every ID. journal-call-coverage/1 carries only a
     bounded recent frontier: its complete digest (including the original row
     chain, unique-ID count and ID chain) MUST match a durable host proof. Every
     producer ID must exist in that proof or in a retained typed row. Missing
-    host authority never falls back to treating the frontier as full coverage.
+    IDs are returned and journaled as an explicit omission; the frontier is
+    never treated as full coverage. When IDs are missing this validator records
+    ``action_ledger.coverage_omission`` in the frame, so callers must include
+    that write in the serialized request body and certificate they publish.
     """
     from kernel_stateframe_framefit5 import FrameFit5Error
 
@@ -355,19 +438,20 @@ def validate_coverage(frame: Mapping[str, object], action_context: object) -> No
     if "history_digest" not in ledger:
         index = context_index(action_context)
         if index is None:
-            return
+            return set()
         index.sync()
         if not index.proofs:
-            return
+            return set()
     digest = ledger.get("history_digest", {})
     if "coverage_contract" in digest:
         if digest["coverage_contract"] != CONTRACT or context_index(action_context) is None:
             raise FrameFit5Error("call coverage validation requires its host index")
     if not isinstance(action_context, Mapping):
-        return
+        return set()
     missing = _expected_ids(action_context) - ledger_ids(ledger, action_context)
     if missing:
-        raise FrameFit5Error("compacted frame lacks prior typed action coverage")
+        _record_coverage_degradation(frame, action_context, missing)
+    return missing
 
 
 def _reads_in_action_order(rows: Sequence[Mapping[str, object]],
@@ -483,6 +567,23 @@ def refresh_read_ranges(messages: list[dict[str, object]],
             message["content"] = _serialize_state_message(payload)
 
 
+def _omit_heads_for_retired_read(frame: dict[str, object], fact: Mapping[str, object]) -> None:
+    """Keep the optional head panel in sync with the remaining read dependencies."""
+    from kernel_stateframe_headcarry import _panel, owed_read_rows
+
+    panel = frame.get("headcarry")
+    if not isinstance(panel, Mapping) or not panel.get("heads") or not owed_read_rows([fact]):
+        return
+    if any(row.get("path") == fact.get("path") for row in owed_read_rows(frame["read_facts"])):
+        return
+    # Imported heads can also depend on the retired read. Rebuild the panel on
+    # the next projection, using the remaining dependencies.
+    frame["headcarry"] = _panel(
+        [], omitted_count=panel["omitted_count"] + len(panel["heads"]),
+        deduplicated_count=panel["deduplicated_count"], byte_budget=panel["byte_budget"],
+    )
+
+
 def fit_protected_frame(body: dict[str, object], *,
                         semantic_messages: Sequence[Mapping[str, object]] = (),
                         action_context: Mapping[str, object] | None = None,
@@ -501,7 +602,8 @@ def fit_protected_frame(body: dict[str, object], *,
     """Compact only under pressure, measuring rows, facts and pins in one envelope.
 
     Non-historical authority and the newest exchange cannot be compacted. If even
-    exact identity coverage cannot fit, the finalizer must refuse that minimum.
+    exact identity coverage cannot fit, keep the best fitting frame and mark the
+    missing history in both the typed ledger and journal.
     """
     from kernel_stateframe_envelope import STATE_HEADER
     from kernel_request_budget import _wire_bytes
@@ -701,16 +803,11 @@ def fit_protected_frame(body: dict[str, object], *,
         # Superseded checks were previously represented only by a count. When
         # folding history, retain their exact IDs in the same typed digest too.
         _fold_superseded(ledger, context, coverage)
-        if needs_coverage and coverage is not None:
-            missing_ids = _expected_ids(context) - (ledger_ids(ledger) | coverage.covered_ids)
-            if missing_ids:
-                # RW may attach a valid receipt digest from an older coverage
-                # prefix. Repair only its missing identities via CI's row fold,
-                # preserving a nonempty history and its hash/count invariants.
-                _fold(ledger, {"call_ids": sorted(missing_ids)},
-                      kind="call_identity", coverage=coverage)
         # Existing bounded receipts retain only an ID prefix plus its hash.
-        # Preserve the full identity even when its recent detail survives fitting.
+        # Existing rows preserve their full identity even when detail survives.
+        # Producer IDs absent from the current rows are added after ordinary
+        # reductions, so a failed coverage repair can fall back to a fitting
+        # frame with an explicit omission notice.
         covered_ids = ledger_ids(ledger) | (coverage.covered_ids if coverage else set())
         for field in ("reads", "edits", "unclassified_actions"):
             for row in ledger.get(field, []):
@@ -870,6 +967,7 @@ def fit_protected_frame(body: dict[str, object], *,
         summary = frame.setdefault("historical_read_facts", {"count": 0, "sha256": _sha([])})
         summary["count"] += 1
         summary["sha256"] = _sha([summary["sha256"], old])
+        _omit_heads_for_retired_read(frame, old)
         size = publish()
 
     # Journal-applied edits are duplicated in two views. Drop old repetitions
@@ -943,10 +1041,71 @@ def fit_protected_frame(body: dict[str, object], *,
     missing = original_ids - covered
     # An oversized ID may have been expanded from its bounded row's exact hash.
     missing -= {call_id[:160] for call_id in covered if len(call_id) > 160}
-    if missing:
-        raise FrameFit5Error("capacity projection lost prior action identities")
-    if _expected_ids(context) - covered:
-        raise FrameFit5Error("compacted frame lacks prior typed action coverage")
+    missing_coverage = missing | (_expected_ids(context) - covered)
+    if missing_coverage:
+        # Coverage is the last protected layer. Try to restore the exact missing
+        # identities after all ordinary frame reductions have run. A host proof
+        # keeps the retained representation bounded; legacy frames retain the
+        # exact IDs in their typed history digest.
+        digest_was_present = "history_digest" in ledger
+        previous_digest = copy.deepcopy(ledger.get("history_digest"))
+        previous_coverage = ({
+            "legacy_ids": set(coverage.legacy_ids),
+            "added": list(coverage.added),
+            "chain": coverage.chain,
+            "frontier": list(coverage.frontier),
+            "digest": copy.deepcopy(coverage.digest),
+        } if coverage is not None else None)
+        _fold(ledger, {"call_ids": sorted(missing_coverage)}, kind="call_identity",
+              coverage=coverage)
+        digest = ledger.get("history_digest")
+        repaired_size = publish()
+        if (under_pressure(repaired_size) and coverage is not None
+                and isinstance(digest, dict) and coverage.minimize_frontier(digest)):
+            repaired_size = publish()
+        if under_pressure(repaired_size) and frame.get("code_bookmarks"):
+            frame.pop("code_bookmarks", None)
+            states[0]["content"] = _serialize_state_message(payload)
+            refresh_messages(messages, required_deferred_paths=known_deferred_paths)
+            repaired_size = publish()
+        if under_pressure(repaired_size):
+            from kernel_open_site_capacity import location_inventory_candidate
+
+            compact_sites = location_inventory_candidate(frame)
+            if compact_sites is not None:
+                frame["open_sites"] = compact_sites["open_sites"]
+                frame["site_inventory_encoding"] = compact_sites["site_inventory_encoding"]
+                _repair_receipts(frame, messages, context, coverage)
+                repaired_size = publish()
+        repaired_covered = ledger_ids(ledger) | (coverage.covered_ids if coverage else set())
+        still_missing = (original_ids - repaired_covered)
+        still_missing -= {call_id[:160] for call_id in repaired_covered if len(call_id) > 160}
+        still_missing |= _expected_ids(context) - repaired_covered
+        if still_missing or under_pressure(repaired_size):
+            # Restore the best measured compacted candidate and carry a bounded
+            # typed notice where the exact identity rows could not fit.
+            if digest_was_present:
+                ledger["history_digest"] = previous_digest
+            else:
+                ledger.pop("history_digest", None)
+            if coverage is not None and previous_coverage is not None:
+                newly_added = set(coverage.added) - set(previous_coverage["added"])
+                coverage.ids.difference_update(newly_added)
+                coverage.legacy_ids = previous_coverage["legacy_ids"]
+                coverage.added = previous_coverage["added"]
+                coverage.chain = previous_coverage["chain"]
+                coverage.frontier = previous_coverage["frontier"]
+                coverage.digest = previous_coverage["digest"]
+            restored_covered = ledger_ids(ledger) | (
+                coverage.covered_ids if coverage is not None else set()
+            )
+            omitted_ids = original_ids - restored_covered
+            omitted_ids -= {call_id[:160] for call_id in restored_covered if len(call_id) > 160}
+            omitted_ids |= _expected_ids(context) - restored_covered
+            _record_coverage_degradation(frame, context, omitted_ids or missing_coverage)
+            size = publish()
+        else:
+            size = repaired_size
     validate_read_ranges(frame, messages)
     if coverage is not None:
         coverage.commit()

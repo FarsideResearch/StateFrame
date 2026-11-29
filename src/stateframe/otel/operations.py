@@ -6,16 +6,16 @@ import math
 
 RUNTIMES = frozenset({
     "completed", "hook_blocked", "continuation_blocked", "suspended", "blocked", "cancelled", "budget_stop",
-    "recovery_required", "hook_containment", "engine_error", "context_too_small", "incomplete",
-    "missing_result", "startup_error", "mutation_containment", "unknown", "interrupted", "wrong_test",
+    "recovery_required", "hook_containment", "engine_error", "context_too_small", "incomplete", "stalled",
+    "missing_result", "startup_error", "mutation_containment", "unknown", "interrupted", "wrong_test", "partial",
 })
-CHECKS = frozenset({"pass", "fail", "not_run", "incomplete", "no_progress", "unknown"})
+CHECKS = frozenset({"pass", "fail", "not_run", "incomplete", "no_progress", "unverified", "unknown"})
 ARTIFACTS = frozenset({"saved", "partial", "none", "unknown"})
 DELIVERIES = frozenset({"saved", "applied", "refused", "apply_failed", "none", "unknown"})
 RESUMES = frozenset({"initial", "checkpoint", "replay", "restart_live", "fallback", "unknown"})
 OUTCOMES = frozenset({
     "ok", "error", "refused", "blocked", "cancelled", "timed_out", "exhausted", "recovery_required",
-    "incomplete", "interrupted", "unknown",
+    "incomplete", "interrupted", "partial", "unknown",
 })
 EXECUTIONS = frozenset({"executed", "replayed", "reexecuted", "not_dispatched", "unknown"})
 TOOLS = frozenset({
@@ -48,7 +48,7 @@ def terminal_fields(summary: dict[str, object]) -> tuple[str, str, str, str, str
     runtime = _runtime(summary.get("runtime_outcome"), result, terminal)
     if result == "TEST_REPORTED_WRONG":
         runtime = "wrong_test"
-    check = _fixed(summary.get("check_outcome"), CHECKS, "unknown")
+    check = "unverified" if result == "PARTIAL" else _fixed(summary.get("check_outcome"), CHECKS, "unknown")
     artifact = _fixed(summary.get("artifact"), ARTIFACTS, "unknown")
     delivery = _delivery(summary, result, artifact)
     resume = _resume(summary.get("resume"))
@@ -80,8 +80,10 @@ def outcome_for(runtime: str, check: str, delivery: str, result: str | None) -> 
         return "exhausted"
     if runtime == "interrupted":
         return "interrupted"
-    if runtime in {"incomplete", "wrong_test"}:
+    if runtime in {"incomplete", "wrong_test", "stalled"}:
         return "incomplete"
+    if runtime == "partial":
+        return "partial"
     if runtime == "completed" and check in {"pass", "not_run", "unknown"} and delivery not in {
         "refused", "apply_failed",
     }:
@@ -104,6 +106,7 @@ def fixed_outcome(value: object) -> str:
         return value
     aliases = {
         "COMMITTED": "ok", "COMMITTED_UNVERIFIED": "ok", "SUBMITTED": "ok", "PASS": "ok", "DONE": "ok",
+        "PARTIAL": "partial",
         "REFUSED": "refused", "BLOCKED": "blocked", "CANCELLED": "cancelled", "CANCELED": "cancelled",
         "TIMED_OUT": "timed_out", "BUDGET_EXHAUSTED": "exhausted", "RECOVERY_REQUIRED": "recovery_required",
         "ENGINE_ERROR": "error", "HARNESS_CONTRACT": "error", "FINALIZATION_ERROR": "error",
@@ -142,8 +145,14 @@ def epoch_seconds_ns(value: object) -> int | None:
 def _runtime(value: object, result: str | None, terminal: dict[str, object]) -> str:
     if result == "BLOCKED":
         return "suspended" if terminal.get("resumable") is True else "blocked"
+    # Older summaries called this observed terminal missing. Genuine errors,
+    # cancellation and deadlines keep their host-projected outcome.
+    if result == "STALLED" and value in ("missing_result", "unknown"):
+        return "stalled"
     if type(value) is str and value in RUNTIMES:
         return value
+    if result == "STALLED":
+        return "stalled"
     if result in {"HOOK_BLOCKED", "CONTINUATION_BLOCKED"}:
         return "hook_blocked" if result == "HOOK_BLOCKED" else "continuation_blocked"
     if result in ERROR_RESULTS or (result is not None and result.startswith("ERR:")):
@@ -165,6 +174,8 @@ def _runtime(value: object, result: str | None, terminal: dict[str, object]) -> 
         return value
     if result == "SUBMITTED" or result == "DONE_ACCEPTED":
         return "completed"
+    if result == "PARTIAL":
+        return "partial"
     if result == "REFUSED":
         return "blocked"
     if result is None:

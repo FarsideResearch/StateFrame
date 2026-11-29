@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from _timeouts import scaled
+from _journal import CaptureJournal
 from kernel_read_exec import dispatch_live_read, execute_read, record_serialized_read_pages
 from kernel_request_tool_surface import _apply_request_tool_floor, _request_tool_floor_schemas
 from kernel_agent_schemas import BUILTIN_SCHEMAS
@@ -35,10 +36,9 @@ def _names(tools):
 
 
 def _runtime(root: Path):
-    events = []
     runtime = StateFrameRuntime.__new__(StateFrameRuntime)
     runtime.owner = SimpleNamespace(root=root, _receipts=[])
-    runtime.journal = SimpleNamespace(emit=lambda kind, **fields: events.append({"kind": kind, **fields}))
+    runtime.journal = CaptureJournal(root / "audit/events.jsonl")
     runtime._base_tool_menu = lambda tools, _messages: list(tools)
     runtime._code_bookmarks_active = True
     runtime.stateframe_framefit_mode = "on"
@@ -60,7 +60,7 @@ def _runtime(root: Path):
     }
     runtime._latest_check_receipt = failure
     runtime.host_check_receipts = [failure]
-    return runtime, events
+    return runtime, runtime.journal.events
 
 
 def _read(runtime, request_id: str, path: str, *, unchanged: bool = True):
@@ -129,6 +129,8 @@ def test_bookmarks_off_repeated_read_matches_release_bytes(tmp_path, monkeypatch
     import importlib.util
 
     monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "off")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
     monkeypatch.setenv("STATEFRAME_DELIVER_REQUESTED_BYTES", "on")
     baseline_source = subprocess.check_output([
         "git", "show",
@@ -158,6 +160,8 @@ def test_bookmarks_off_repeated_read_matches_release_bytes(tmp_path, monkeypatch
                 args={"path": "module.py"}, measurement=runtime, step=number,
                 delivery=delivery)
             replies.append((result, observation, content, delivery))
+            if number == 1:
+                runtime._last_wire_messages_for_reads = [{"role": "tool", "content": observation}]
             if number == 1 and module is not baseline:
                 record_serialized_read_pages(
                     runtime, [{"role": "tool", "content": observation}], number)
@@ -220,10 +224,13 @@ def test_resumed_dispatch_preserves_failure_identity_and_request_bytes(tmp_path,
     assert wire(live) == wire(resumed)
 
 
-def test_abrupt_restart_replays_delivered_default_page_bytes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allocator", ["off", "on"])
+def test_abrupt_restart_replays_delivered_default_page_bytes(tmp_path, monkeypatch, allocator):
     from kernel_continuation_journal import ContinuationJournal
 
     monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "on")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", allocator)
     monkeypatch.setenv("STATEFRAME_DELIVER_REQUESTED_BYTES", "on")
     source = tmp_path / "module.py"
     source.write_text("VALUE = 1\n")
@@ -239,13 +246,13 @@ from kernel_continuation_journal import ContinuationJournal
 from kernel_read_exec import execute_read, record_serialized_read_pages
 from kernel_reread_result_truth import checkpoint_replay
 root, parent, marker = map(Path, sys.argv[2:])
+journal = ContinuationJournal(parent, 'page-restart', {'origin': 'fixture'})
 measurement = SimpleNamespace(owner=SimpleNamespace(workspace_revision=1), retained=None,
-    step_ledger=None, _frame_budget_request_count=1)
+    step_ledger=None, _frame_budget_request_count=1, journal=journal)
 status, first, _ = execute_read(root, root / 'module.py', 'module.py', 'module.py', 0,
     args={'path': 'module.py'}, measurement=measurement, step=1, delivery={})
 assert status == 'OK'
 record_serialized_read_pages(measurement, [{'role': 'tool', 'content': first}], 1)
-journal = ContinuationJournal(parent, 'page-restart', {'origin': 'fixture'})
 journal.emit('continuation_worker_checkpoint', checkpoint={
     'code_bookmark_replay': checkpoint_replay(measurement)})
 marker.write_text(json.dumps({'path': str(journal.path), 'head': journal.head}))
@@ -273,7 +280,8 @@ os._exit(0)
 
     def measurement():
         return SimpleNamespace(owner=SimpleNamespace(workspace_revision=1), retained=None,
-                               step_ledger=None, _frame_budget_request_count=1)
+                               step_ledger=None, _frame_budget_request_count=1,
+                               journal=CaptureJournal(tmp_path / "audit/events.jsonl"))
 
     uninterrupted = measurement()
     status, first, _ = execute_read(tmp_path, source, "module.py", "module.py", 0,
@@ -291,15 +299,20 @@ os._exit(0)
         delivery = {}
         status, text, _ = execute_read(tmp_path, source, "module.py", "module.py", 0,
                                        args=args, measurement=runtime, step=2,
-                                       delivery=delivery)
+                                       delivery=delivery, visible_messages=[{"role": "tool", "content": first}])
         assert status == "OK"
         return text.encode(), delivery["requested_bytes_delivered"]
 
     live_bytes, live_count = reply(uninterrupted, {"path": "module.py"})
     resumed_bytes, resumed_count = reply(resumed, {"path": "module.py"})
     assert live_bytes == resumed_bytes
-    assert b"unchanged since request 1" in resumed_bytes
-    assert live_count == resumed_count == 0
+    assert live_count == resumed_count
+    if allocator == "off":
+        assert b"unchanged since request 1" in resumed_bytes
+        assert resumed_count == 0
+    else:
+        assert b"VALUE = 1\n" in resumed_bytes
+        assert resumed_count == len(b"VALUE = 1\n")
     legacy = dict(checkpoint["code_bookmark_replay"])
     legacy["schema"] = "stateframe-code-bookmark-read-replay/2"
     legacy.pop("pages")
@@ -348,6 +361,46 @@ def test_inactive_replay_keeps_bookmark_state_and_menu(tmp_path, monkeypatch):
     restore_replay(resumed, snapshot)
     assert resumed._code_bookmarks_active is False
     assert _names(_menu(runtime, "request-15")) == _names(_menu(resumed, "request-15"))
+
+
+def test_watch_settles_discarded_native_suffix_once_across_restart(tmp_path, monkeypatch):
+    from kernel_measurement import ACTIVE_REQUEST
+    from kernel_native_tools import NativeToolBatch
+    from kernel_tool_call_loop_breaker import stop_unbounded_no_progress
+
+    monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "on")
+    runtime, events = _runtime(tmp_path)
+    runtime.system_outcome = None
+    runtime.step_limit = None
+    batch = runtime.native_batch = NativeToolBatch()
+    watch = UnboundedProgressWatch(threshold=2)
+    watch.observe(runtime.binding(), [], boundary=0)
+    calls = [{"id": name, "type": "function", "function": {"name": name, "arguments": "{}"}}
+             for name in ("parallel", "list_files")]
+    tools = [{"type": "function", "function": {"name": name}} for name in ("parallel", "list_files")]
+    for number, start in enumerate((1, 5)):
+        capture = SimpleNamespace(journal=runtime.journal, request_id=f"origin-{number}",
+                                  snapshot_id=f"snapshot-{number}")
+        token = ACTIVE_REQUEST.set(capture)
+        try:
+            batch.next(lambda *args, **kwargs: ("", calls), [], tools=tools)
+        finally:
+            ACTIVE_REQUEST.reset(token)
+        assert batch.inflight["function"]["name"] == "parallel"
+        assert [call["function"]["name"] for call in batch.pending] == ["list_files"]
+        assert not stop_unbounded_no_progress(runtime, watch, boundary=start)
+        assert watch.streak == number
+        batch.action_closed({"step_record_id": f"step-{number}", "result": "BLOCKED"})
+        assert (batch.index, batch.size, batch.inflight, batch.pending) == (1, 2, None, [])
+        assert stop_unbounded_no_progress(runtime, watch, boundary=start + 1) == (number == 1)
+        assert watch.streak == number + 1
+        if number == 0:
+            watch = UnboundedProgressWatch.from_snapshot(json.loads(json.dumps(watch.snapshot())))
+            for boundary in (start + 1, start + 2):
+                assert not stop_unbounded_no_progress(runtime, watch, boundary=boundary)
+                assert watch.streak == 1
+    assert runtime.system_outcome == "stalled"
+    assert sum(row["kind"] == "native_batch_discarded" for row in events) == 2
 
 
 def test_watch_charges_one_unchanged_native_batch_and_restores_tail(monkeypatch):

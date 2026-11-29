@@ -44,6 +44,89 @@ def test_tool_and_mutation_capabilities_are_exact():
     assert UNIT_BLOCKED_TOOL['function']['parameters']['properties']['detail']['maxLength'] == 300
 
 
+def test_ordinary_worker_does_not_import_unit_policy_at_entry(monkeypatch):
+    import sys
+
+    from kernel_information_policy import InformationPolicy
+    from probes import react_repair
+
+    class EntryChecked(Exception):
+        pass
+
+    def project(self, row):
+        monkeypatch.delitem(sys.modules, "kernel_unit_policy", raising=False)
+        return row
+
+    def stop_after_entry():
+        assert "kernel_unit_policy" not in sys.modules
+        raise EntryChecked
+
+    monkeypatch.setattr(InformationPolicy, "worker_row", project)
+    monkeypatch.setattr(react_repair, "_staged_phases_enabled", stop_after_entry)
+    with pytest.raises(EntryChecked):
+        react_repair.work({"repo": "build", "_skip_db": True})
+
+
+def test_worker_waits_for_partial_policy_import_and_applies_create_scope(monkeypatch):
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+    import importlib
+    from importlib.machinery import SourceFileLoader
+    import sys
+    from threading import Event
+
+    from _timeouts import scaled
+    from kernel_information_policy import InformationPolicy
+    from probes import react_repair
+
+    initializing, proceed = Event(), Event()
+    spec = make_spec(check=False)
+    spec = replace(spec, contract=replace(spec.contract, owns=()))
+    execute = SourceFileLoader.exec_module
+    import_name = builtins.__import__
+    projected = {}
+
+    def load_policy(loader, module):
+        if module.__name__ != "kernel_unit_policy":
+            return execute(loader, module)
+        initializing.set()
+        assert proceed.wait(scaled(20))
+        execute(loader, module)
+        module.install(module.UnitPolicy(spec))
+
+    def observe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "kernel_unit_policy" and globals is vars(react_repair):
+            proceed.set()
+        return import_name(name, globals, locals, fromlist, level)
+
+    class Projected(Exception):
+        pass
+
+    def stop_after_projection():
+        raise Projected
+
+    monkeypatch.setattr(SourceFileLoader, "exec_module", load_policy)
+    monkeypatch.setattr(builtins, "__import__", observe_import)
+    monkeypatch.setattr(react_repair, "_staged_phases_enabled", stop_after_projection)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def project(self, row):
+            monkeypatch.delitem(sys.modules, "kernel_unit_policy")
+            imports.append(pool.submit(importlib.import_module, "kernel_unit_policy"))
+            assert initializing.wait(scaled(20))
+            return projected
+
+        imports = []
+        monkeypatch.setattr(InformationPolicy, "worker_row", project)
+        try:
+            with pytest.raises(Projected):
+                react_repair.work({"repo": "build", "_skip_db": True})
+        finally:
+            proceed.set()
+        imports[0].result()
+
+    assert projected["entry"] == {"create_path": "pkg/new.py", "absent_paths": ["pkg/new.py"]}
+
+
 @pytest.mark.parametrize("editor", ["edit_source", "rewrite_source"])
 def test_unit_classifies_protocol_mutations_without_offering_them(editor):
     policy = UnitPolicy(make_spec())

@@ -206,6 +206,31 @@ def test_explicitly_frozen_stateframe_owner_is_not_rewritten():
     assert body["messages"][2] in json.loads(rendered.wire)["messages"]
 
 
+@pytest.mark.parametrize("previous,current,expected", [
+    (None, None, None),
+    ({"request_id": "older", "route": "submit", "budget_wire_digest": "old"}, None, {}),
+    ({"request_id": "older"}, {"request_id": "active", "route": "repair"},
+     {"request_id": "active", "route": "repair"}),
+])
+def test_budget_projection_binds_current_owner_and_never_inherits_previous_authority(
+        monkeypatch, previous, current, expected):
+    import kernel_request_budget as budget
+    import kernel_stateframe_framefit5 as framefit5
+
+    views = []
+    def assemble(messages, _semantic, **kwargs):
+        views.append(kwargs["owner_contract"])
+        return messages
+
+    monkeypatch.setattr(budget, "_frame_only_runtime", lambda _: True)
+    monkeypatch.setattr(framefit5, "assemble_framefit5_request", assemble)
+    runtime = SimpleNamespace(_completion_owner_request_contract=previous)
+    capture = SimpleNamespace(request_id="active", request_action_contract=current)
+    budget._project_or_assemble_request_messages([], {}, runtime=runtime, capture=capture,
+                                                allocation_plan=None, sources={})
+    assert views == [expected]
+
+
 def test_user_read_page_does_not_gain_uncertified_closure_authority(tmp_path, monkeypatch):
     text = "exact source\n"
     _, _, page, plan = retained(tmp_path, monkeypatch, text, 1, 1)
@@ -530,6 +555,12 @@ def test_wire_truth_refuses_unbound_capture_witnesses(gate_case, drift):
     context = capture._wire_truth_context
     binding = capture._frame_candidate_inputs["source_delivery_witness_binding"]
     target = next(w for w in binding["witnesses"] if w.receipt_identity.path == "a.py")
+    if drift == "request":
+        without_witnesses = verify_final_source_delivery(
+            context["source_plan"], body["messages"], sources=context["source_contents"],
+            payload=wire,
+        )
+        assert not source_delivery_satisfied(without_witnesses), without_witnesses
     if drift == "missing_window":
         body["messages"][target.message_index]["content"] = "required read page removed"
         wire = json.dumps(body).encode()

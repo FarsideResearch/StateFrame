@@ -127,11 +127,18 @@ def test_scripted_parallel_call_reaches_parent_executor(tmp_path, monkeypatch):
         "run_identity_seed": "parent-seed",
     })
     tools = _tools_for_probe_modes(probe_gate_on=False, observation_probe_on=False)
-    args = {"subframes": [{"id": name, "outcome": "Update source", "owns": [f"{name}.py"],
+    args = {"subframes": [{"id": name, "goal": "Update source", "owns": [f"{name}.py"],
                            "creates": [], "exports": [], "consumes": [], "reads": [],
                            "requirements": [], "check": {"tests": []}}
                           for name in ("a", "b")]}
     assert dispatch_tool_call(tools, "parallel", args).name == "parallel"
+    legacy = dict(args["subframes"][0])
+    legacy["outcome"] = legacy.pop("goal")
+    normalized, expansions = kernel_parallel.normalize_goal_aliases(
+        {"subframes": [legacy, args["subframes"][1]]})
+    assert normalized == args
+    assert [event["source"] for event in expansions] == ["outcome"]
+    assert dispatch_tool_call(tools, "parallel", normalized).name == "parallel"
     malformed = {"subframes": [{**args["subframes"][0], "unexpected": "refuse after tape intent"}]}
     assert dispatch_tool_call(tools, "parallel", malformed).name == "parallel"
     with pytest.raises(kernel_parallel.ParallelInputError, match="unexpected"):
@@ -139,19 +146,24 @@ def test_scripted_parallel_call_reaches_parent_executor(tmp_path, monkeypatch):
     observed = []
     protected_test = run / "parent/tests/test_a.py"
 
-    def executor(context, arguments, *, host, store_root):
+    def executor(context, arguments, *, host, store_root, schema_errors, input_expansions):
+        assert schema_errors == ()
+        assert input_expansions == expansions
         observed.append((context.mode, context.parent_seed, arguments, host, store_root))
         assert context.protected("tests/test_a.py") is True
         assert context.protected("a.py") is False
         snapshot = DirectorySnapshot(run / "parent", 0)
-        request = kernel_parallel._request(arguments, "call-1", context.mode)
+        planned, _ = kernel_parallel._complete_arguments(
+            arguments, snapshot, context.limits, input_expansions=input_expansions)
+        request = kernel_parallel._request(planned, "call-1", context.mode)
         assert admit(request, snapshot, (), context.limits,
                      protected=context.protected, case_insensitive=False).status == "ADMITTED"
         protected_args = {"subframes": [
             {**arguments["subframes"][0], "owns": ["tests/test_a.py"]},
             arguments["subframes"][1],
         ]}
-        protected_request = kernel_parallel._request(protected_args, "call-1", context.mode)
+        protected_plan, _ = kernel_parallel._complete_arguments(protected_args, snapshot, context.limits)
+        protected_request = kernel_parallel._request(protected_plan, "call-1", context.mode)
         refusal = admit(protected_request, snapshot, (), context.limits,
                         protected=context.protected, case_insensitive=False)
         assert refusal.status == "REFUSED"
@@ -162,7 +174,8 @@ def test_scripted_parallel_call_reaches_parent_executor(tmp_path, monkeypatch):
     monkeypatch.setattr(kernel_parallel, "execute_parallel", executor)
     runtime = SimpleNamespace(current_tool_call_id="call-1")
     call_name, result = _execute_parent_parallel(
-        runtime, object(), run / "parent", set(), {str(protected_test)}, None, "call-1", args, run)
+        runtime, object(), run / "parent", set(), {str(protected_test)}, None, "call-1",
+        normalized, run, input_expansions=expansions)
     assert call_name == "call-1"
     assert result.observation == "REFUSED OWNERSHIP_OVERLAP"
     assert observed == [("2", "parent-seed", args, None, run / "parallel/call-1")]

@@ -333,6 +333,8 @@ _host_authorship""".split())
 _REGENERATED = frozenset("""provider_adapter_contract request_action_contract _lean_required_source_paths
 _request_measurement _frame_candidate_measurement
 _frame_request_allocation_candidate _frame_candidate_inputs _replacement_allocation _replacement_lineage
+_frame_candidate_counter _frame_candidate_fallback_fit _hero_output_reserve_reduced
+_code_bookmark_transition _final_cache_layout_record _stable_wire_reserves_record
 _visibility_required_paths
 release_precomposed_host_text _release_prefix_boundary _release_prefix_replan_used _release_prefix_qualified
 _framefit5_owner_presentation_contract
@@ -517,7 +519,6 @@ def _prepare_replacement_candidate(runtime: object, original: object, preparatio
                         transport_body: Mapping[str, object], *, deadline: float | None,
                         boundary_recovery: bool = False,
                         boundary_recovery_body: Mapping[str, object] | None = None):
-    from kernel_measurement import RequestCapture
     from kernel_stateframe_runtime import PreparedRequest
     from kernel_completion_owner import (
         assert_request_action_contract, establish_request_action_contract, _tool_name,

@@ -62,12 +62,26 @@ class RouteTable:
 
     def resolve(self, role: str, *, unit_class: str | None = None) -> dict[str, object]:
         """Unit settings overlay the request role field by field."""
+        return self._resolve_scope(role, unit_class)
+
+    def resolve_with_origins(self, role: str, *, unit_class: str | None = None
+                             ) -> tuple[dict[str, object], dict[str, tuple[str, str]]]:
+        """Return effective settings and their (layer, scope), including equal overrides."""
+        origins = {field: (layer, role) for field, layer in self.sources[role].items()}
+        return self._resolve_scope(role, unit_class, origins), origins
+
+    def _resolve_scope(self, role: str, unit_class: str | None,
+                       origins: dict[str, tuple[str, str]] | None = None) -> dict[str, object]:
         result = dict(self.roles[role])
         if unit_class is not None:
             for name in ("unit", f"unit.{unit_class}"):
-                if name in self.roles:
-                    result.update({key: value for key, value in self.roles[name].items()
-                                   if self.sources[name].get(key) != "default"})
+                for field, value in self.roles.get(name, {}).items():
+                    layer = self.sources[name].get(field)
+                    if layer == "default":
+                        continue
+                    result[field] = value
+                    if origins is not None and layer is not None:
+                        origins[field] = (layer, name)
         return result
 
 

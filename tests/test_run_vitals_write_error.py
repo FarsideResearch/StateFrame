@@ -19,6 +19,22 @@ from kernel_stateframe_runtime import StateFrameRuntime
 from probes import react_repair
 
 
+# Fault injection deliberately closes the writer before the runtime can finish.
+pytestmark = pytest.mark.usefixtures("isolated_pilot_context")
+
+
+def test_closed_vitals_writer_releases_context_for_the_next_check(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
+         "--basetemp", str(tmp_path / "worker"),
+         "tests/test_run_vitals_write_error.py::test_journal_close_failure_keeps_writer_poisoned",
+         "tests/test_sandbox_exec_missing_interpreter.py::test_bwrap_lookalike_on_stdout_is_check_output"],
+        cwd=root, capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def _runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

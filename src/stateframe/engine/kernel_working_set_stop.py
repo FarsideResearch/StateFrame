@@ -19,11 +19,15 @@ else:
 
 
 class ReasonCode(str, Enum):
+    SYSTEM_TOOL_SURFACE_OVER_CAP = "SYSTEM_TOOL_SURFACE_OVER_CAP"
+    HERO_REQUIRED_SOURCE_OVER_CAP = "HERO_REQUIRED_SOURCE_OVER_CAP"
     MANDATORY_ENVELOPE_OVER_CAP = "MANDATORY_ENVELOPE_OVER_CAP"
     # The mandatory floor itself (fixed + protected + pins) cannot fit the cap:
     # the same measured proof, reported when no candidate below the floor exists.
     FLOOR_INFEASIBLE = "FLOOR_INFEASIBLE"
+    # Retained for compatibility with earlier journals.
     BYTE_POLICY_DOMAIN_EXHAUSTED = "BYTE_POLICY_DOMAIN_EXHAUSTED"
+    NO_PROGRESS = "NO_PROGRESS"
     TOKEN_ADMISSION_SEARCH_EXHAUSTED = "TOKEN_ADMISSION_SEARCH_EXHAUSTED"
     ACTIVE_OBLIGATION_LIMIT = "ACTIVE_OBLIGATION_LIMIT"
     RECOVERY_ROUTE_UNAVAILABLE = "RECOVERY_ROUTE_UNAVAILABLE"
@@ -33,8 +37,14 @@ class ReasonCode(str, Enum):
 
 
 BLOCKING_REASONS = frozenset(ReasonCode)
+SUSPENSION_REASON_OVERRIDES = {
+    ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED: ReasonCode.PREPARATION_CONTRACT_FAILURE,
+    ReasonCode.MANDATORY_ENVELOPE_OVER_CAP: ReasonCode.NO_PROGRESS,
+    ReasonCode.FLOOR_INFEASIBLE: ReasonCode.NO_PROGRESS,
+}
 MANDATORY_ENVELOPE_REASONS = frozenset({
-    ReasonCode.MANDATORY_ENVELOPE_OVER_CAP, ReasonCode.FLOOR_INFEASIBLE})
+    ReasonCode.MANDATORY_ENVELOPE_OVER_CAP, ReasonCode.FLOOR_INFEASIBLE,
+    ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP, ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP})
 _VIOLATED_LIMITS = frozenset({"serialized_bytes", "token_count_unavailable", "prompt_tokens",
     "frame_tokens", "output_allocation", "context_tokens", "protected_capacity"})
 
@@ -47,14 +57,23 @@ class MandatoryEnvelopeEvidence:
     body_sha256: str
     breakdown: tuple[tuple[str, int], ...]
     measurement_method: str = "serialized_bytes"
+    measured_tokens: int | None = None
+    token_cap: int | None = None
 
     def validate(self) -> None:
         if (type(self.mandatory_bytes) is not int or type(self.byte_cap) is not int
-                or self.byte_cap < 0 or self.mandatory_bytes <= self.byte_cap):
-            raise ValueError("mandatory envelope must exceed the cap")
+                or self.byte_cap < 0 or self.mandatory_bytes <= 0):
+            raise ValueError("invalid mandatory envelope capacity")
+        if self.measurement_method == "serialized_bytes":
+            if (self.mandatory_bytes <= self.byte_cap
+                    or self.measured_tokens is not None or self.token_cap is not None):
+                raise ValueError("mandatory envelope must exceed the byte cap")
+        elif (self.measurement_method != "tokenize"
+                or type(self.measured_tokens) is not int or type(self.token_cap) is not int
+                or not 0 <= self.token_cap < self.measured_tokens):
+            raise ValueError("mandatory envelope must exceed the exact token cap")
         if (len(self.body_sha256) != 64
-                or any(c not in "0123456789abcdef" for c in self.body_sha256)
-                or self.measurement_method != "serialized_bytes"):
+                or any(c not in "0123456789abcdef" for c in self.body_sha256)):
             raise ValueError("invalid mandatory envelope measurement")
         names = [name for name, _ in self.breakdown]
         if (not names or len(names) != len(set(names))
@@ -64,10 +83,12 @@ class MandatoryEnvelopeEvidence:
             raise ValueError("mandatory envelope breakdown must cover exact bytes")
 
     def document(self) -> dict[str, object]:
+        tokens = ({"measured_tokens": self.measured_tokens, "token_cap": self.token_cap}
+                  if self.measurement_method == "tokenize" else {})
         return {"mandatory_bytes": self.mandatory_bytes, "byte_cap": self.byte_cap,
                 "body_sha256": self.body_sha256, "breakdown": dict(self.breakdown),
                 "measurement_method": self.measurement_method,
-                "verified": True, "mandatory_only": True}
+                "verified": True, "mandatory_only": True, **tokens}
 
 
 @dataclass(frozen=True)
@@ -75,18 +96,25 @@ class MandatoryEnvelopeProof:
     mandatory_wire: bytes = field(repr=False)
     byte_cap: int
     breakdown: tuple[tuple[str, int], ...]
+    measured_tokens: int | None = None
+    token_cap: int | None = None
 
     def evidence(self) -> MandatoryEnvelopeEvidence:
         if not isinstance(self.mandatory_wire, bytes):
             raise ValueError("mandatory envelope requires exact serialized bytes")
         return MandatoryEnvelopeEvidence(len(self.mandatory_wire), self.byte_cap,
-            hashlib.sha256(self.mandatory_wire).hexdigest(), self.breakdown)
+            hashlib.sha256(self.mandatory_wire).hexdigest(), self.breakdown,
+            "tokenize" if self.measured_tokens is not None else "serialized_bytes",
+            self.measured_tokens, self.token_cap)
 
     def validate(self) -> None:
         self.evidence().validate()
 
     def document(self) -> dict[str, object]:
         return self.evidence().document()
+
+
+_CAP_PROVENANCE_ORDER = ("calibrated", "transport", "provider_retry", "caller")
 
 
 @dataclass(frozen=True)
@@ -105,6 +133,8 @@ class Suspension:
     cap: int = 0
     section_breakdown: tuple[tuple[str, int], ...] = ()
     detail: str = ""
+    cap_provenance: tuple[str, ...] = ()
+    preparation_reason: ReasonCode | None = None
 
     def validate(self) -> None:
         if (type(self.floor_bytes) is not int or self.floor_bytes < 0
@@ -117,9 +147,18 @@ class Suspension:
                        for row in self.section_breakdown)
                 or len(dict(self.section_breakdown)) != len(self.section_breakdown)):
             raise ValueError("invalid suspension byte diagnostics")
+        if (not isinstance(self.cap_provenance, tuple)
+                or self.cap_provenance != tuple(source for source in _CAP_PROVENANCE_ORDER
+                                               if source in self.cap_provenance)):
+            raise ValueError("invalid suspension cap provenance")
         if (not isinstance(self.reason_code, ReasonCode)
                 or self.reason_code not in BLOCKING_REASONS):
             raise ValueError("BLOCKED requires a typed preparation reason")
+        if self.preparation_reason is not None and (
+            not isinstance(self.preparation_reason, ReasonCode)
+            or SUSPENSION_REASON_OVERRIDES.get(self.preparation_reason) is not self.reason_code
+        ):
+            raise ValueError("invalid allocator reason for suspension")
         if (type(self.due_ordinal) is not int or self.due_ordinal < 1
                 or not all(isinstance(value, str) and value for value in (
                     self.logical_request_id, self.trials_ref, self.recovery_condition))
@@ -136,14 +175,15 @@ class Suspension:
             if (not isinstance(digest, str) or len(digest) != 64
                     or any(c not in "0123456789abcdef" for c in digest)):
                 raise ValueError("invalid suspension digest")
-        if self.reason_code in MANDATORY_ENVELOPE_REASONS:
-            if (not isinstance(self.proof, (MandatoryEnvelopeProof, MandatoryEnvelopeEvidence))
+        proof_required = self.reason_code in MANDATORY_ENVELOPE_REASONS | {ReasonCode.NO_PROGRESS}
+        if proof_required or self.proof is not None:
+            if (self.reason_code not in MANDATORY_ENVELOPE_REASONS | {ReasonCode.NO_PROGRESS}
+                    or not isinstance(self.proof, (MandatoryEnvelopeProof, MandatoryEnvelopeEvidence))
                     or not self.minimum_policy_candidate_ref
-                    or self.violated_limits != ("serialized_bytes",)):
+                    or self.violated_limits != (("prompt_tokens",) if self.proof.token_cap is not None
+                                                else ("serialized_bytes",))):
                 raise ValueError("suspension requires typed mandatory-envelope evidence")
             self.proof.validate()
-        elif self.proof is not None:
-            raise ValueError("non-floor suspension cannot carry mandatory-envelope evidence")
 
     def document(self) -> dict[str, object]:
         self.validate()
@@ -156,14 +196,23 @@ class Suspension:
                 "minimum_policy_candidate_ref": self.minimum_policy_candidate_ref,
                 "trials_ref": self.trials_ref, "recovery_condition": self.recovery_condition,
                 "floor_bytes": self.floor_bytes, "cap": self.cap,
-                "section_breakdown": dict(self.section_breakdown), "detail": self.detail}
+                "section_breakdown": dict(self.section_breakdown), "detail": self.detail,
+                **({"preparation_reason": self.preparation_reason.value} if self.preparation_reason else {}),
+                **({"cap_provenance": list(self.cap_provenance)} if self.cap_provenance else {})}
 
     @classmethod
     def from_document(cls, value: Mapping[str, object]) -> Suspension:
         fields = dict(value)
         fields["reason_code"] = ReasonCode(fields["reason_code"])
+        if "preparation_reason" in fields:
+            fields["preparation_reason"] = ReasonCode(fields["preparation_reason"])
         fields["violated_limits"] = tuple(fields["violated_limits"])
         fields["section_breakdown"] = tuple(dict(fields.get("section_breakdown", {})).items())
+        if "cap_provenance" in fields:
+            provenance = fields["cap_provenance"]
+            if not isinstance(provenance, list):
+                raise ValueError("invalid suspension cap provenance document")
+            fields["cap_provenance"] = tuple(provenance)
         if fields["proof"] is not None:
             proof = dict(fields["proof"])
             if proof.pop("verified", None) is not True or proof.pop("mandatory_only", None) is not True:
@@ -185,23 +234,36 @@ class WorkingSetSuspended(Exception):
 
     def outcome(self) -> dict[str, object]:
         document = self.suspension.document()
-        problem = {"reason_code": "WORKING_SET_ALLOCATION_BLOCKED", **self.counts,
+        reason = _terminal_reason(self.suspension)
+        problem = {**self.counts, "reason_code": reason,
                    "suspension": document}
-        return {"result": "BLOCKED", "reason_code": "WORKING_SET_ALLOCATION_BLOCKED",
+        return {"result": "BLOCKED", "reason_code": reason,
+                "allocation_reason_code": (self.suspension.preparation_reason or self.suspension.reason_code).value,
                 "accepted": False, "certified": False, "resumable": True,
                 "suspension": document, "problems": [problem]}
 
 
+def _terminal_reason(suspension: Suspension) -> str:
+    if suspension.reason_code in {ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP,
+                                  ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP}:
+        return suspension.reason_code.value
+    if suspension.proof is not None:
+        return "WORKING_SET_ALLOCATION_BLOCKED"
+    if suspension.reason_code is ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED:
+        return ReasonCode.PREPARATION_CONTRACT_FAILURE.value
+    return suspension.reason_code.value
+
+
 def is_suspended_result(result: Mapping[str, object]) -> bool:
     if (not enabled() or result.get("result") != "BLOCKED"
-            or result.get("reason_code") != "WORKING_SET_ALLOCATION_BLOCKED"
             or result.get("resumable") is not True):
         return False
     try:
-        Suspension.from_document(result["suspension"])
+        suspension = Suspension.from_document(result["suspension"])
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
-    return True
+    # Old engine results used the umbrella reason for every durable suspension.
+    return result.get("reason_code") in (_terminal_reason(suspension), "WORKING_SET_ALLOCATION_BLOCKED")
 
 
 def record_problem(runtime: object, problem: Mapping[str, object]) -> None:
@@ -218,7 +280,7 @@ def suspend(runtime: object, suspension: Suspension) -> None:
         return
     suspension.validate()
     evidence_refs = {}
-    if suspension.reason_code in MANDATORY_ENVELOPE_REASONS:
+    if suspension.proof is not None:
         if not isinstance(suspension.proof, MandatoryEnvelopeProof):
             raise ValueError("a new suspension requires freshly verified mandatory bytes")
         if __package__:

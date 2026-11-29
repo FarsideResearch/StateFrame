@@ -1,8 +1,12 @@
 """Compact edit contracts keep even explicitly declared large product sets bounded."""
 from __future__ import annotations
 
+import copy
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -36,9 +40,35 @@ def test_limits_stay_in_step():
 
 
 def test_small_whole_repo_surface_is_byte_identical_to_71739465():
-    result = parity.surfaces(50)
+    # Runtime preparation installs its frame overlay process-wide. Observe both states
+    # in one fresh checkout interpreter, even after another test has prepared a request.
+    root = Path(__file__).resolve().parents[1]
+    probe = """
+import json, sys
+sys.path[:0] = sys.argv[1:]
+import edit_scope_parity as parity
+from kernel_v30_bonehead_contracts import install
+historical = parity.surfaces(50)
+install()
+print(json.dumps([historical, parity.surfaces(50)]))
+"""
+    observed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe, str(root / "tests"),
+         str(root / "src"), str(root / "src/stateframe/engine")],
+        env={**os.environ, "STATEFRAME_BOUND_EDIT": "off", "STATEFRAME_MODEL_PROFILE": "small"},
+        check=True, capture_output=True, text=True,
+    )
+    result, installed = json.loads(observed.stdout)
     assert {name: parity.digest(value) for name, value in result.items()} == PARITY_MODE_DIGESTS_50
     assert parity.digest(result) == PARITY_DIGEST_50
+
+    # The public 0.10.9 runtime adds these two contract fields only to authority frames.
+    expected = copy.deepcopy(result)
+    for surface in expected.values():
+        scope = surface["frame_True"]["action_prerequisites"]["edit_scope"]
+        scope["mode"] = surface["contract"]["mode"]
+        scope["tool_matrix"] = surface["contract"]["tool_matrix"]
+    assert installed == expected
 
 
 def test_limit_sized_set_is_still_listed():

@@ -30,7 +30,7 @@ def _step(tool, **arguments):
     return {"tool": tool, "arguments": arguments}
 
 
-def _scripted_run(folder, tree, *, compact=None, full="off"):
+def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
     folder.mkdir()
     repo = folder / "repo"
     (repo / "tests").mkdir(parents=True)
@@ -79,7 +79,9 @@ def _scripted_run(folder, tree, *, compact=None, full="off"):
 
     server = serve(script)
     server.RequestHandlerClass = WireHandler
-    profile = json.loads((tree / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    from _hero_profile import worker_profile
+
+    profile = worker_profile(tree, reference=reference)
     profile["switches"][FULL_SWITCH] = full
     profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
     profile_path = folder / "profile.json"
@@ -139,8 +141,9 @@ def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, full, compact):
     base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        pinned = executor.submit(_scripted_run, tmp_path / "pinned", base, full=full)
-        current = executor.submit(_scripted_run, tmp_path / "current", ROOT, compact=compact, full=full)
+        pinned = executor.submit(_scripted_run, tmp_path / "pinned", base, full=full, reference=base)
+        current = executor.submit(_scripted_run, tmp_path / "current", ROOT, compact=compact, full=full,
+                                  reference=base)
         assert current.result() == pinned.result()
 
 

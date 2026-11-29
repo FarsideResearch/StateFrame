@@ -64,6 +64,7 @@ class AttrKey(StrEnum):
     INCARNATION = "stateframe.incarnation"
     REASON = "stateframe.reason"
     COUNT = "stateframe.count"
+    PHASE_MISSING_COUNT = "stateframe.phase.missing_count"
     DURATION_NS = "stateframe.duration_ns"
     DURATION_S = "stateframe.duration_s"
 

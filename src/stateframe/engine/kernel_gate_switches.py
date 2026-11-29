@@ -15,6 +15,8 @@ from collections.abc import Mapping
 IDLE_GOVERNOR_ENV = "STATEFRAME_IDLE_GOVERNOR"
 REPEAT_GATE_ENV = "STATEFRAME_REPEAT_GATE"
 DELIVER_REQUESTED_BYTES_ENV = "STATEFRAME_DELIVER_REQUESTED_BYTES"
+SIBLING_CUE_ENV = "STATEFRAME_SIBLING_CUE"
+VISIBLE_REFRESH_ENV = "STATEFRAME_VISIBLE_REFRESH"
 
 
 def _switch(name: str, environ: Mapping[str, str] | None) -> bool:
@@ -43,3 +45,29 @@ def deliver_requested_bytes_enabled(environ: Mapping[str, str] | None = None) ->
     if value not in {"on", "off"}:
         raise ValueError(f"{DELIVER_REQUESTED_BYTES_ENV} must be on or off, got {value!r}")
     return value == "on"
+
+
+def sibling_cue_mode(environ: Mapping[str, object] | None = None) -> str:
+    source = os.environ if environ is None else environ
+    value = str(source.get(SIBLING_CUE_ENV, "off") or "off").strip().lower()
+    if value not in {"off", "on"}:
+        raise ValueError(f"{SIBLING_CUE_ENV} must be off or on")
+    return value
+
+
+def sibling_cue_enabled(runtime: object | None = None) -> bool:
+    configured = getattr(runtime, "stateframe_sibling_cue_mode", None)
+    if configured is None:
+        return sibling_cue_mode() == "on"
+    value = str(configured or "off").strip().lower()
+    if value not in {"off", "on"}:
+        raise ValueError(f"{SIBLING_CUE_ENV} must be off or on")
+    return value == "on"
+
+
+def visible_refresh_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if environ is None else environ
+    value = source.get(VISIBLE_REFRESH_ENV, "off")
+    if not isinstance(value, str) or value.strip().lower() not in {"off", "on"}:
+        raise ValueError(f"{VISIBLE_REFRESH_ENV} must be off or on")
+    return value.strip().lower() == "on"

@@ -176,6 +176,8 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("STATEFRAME_")}
     environment["STATEFRAME_HOME"] = isolated_stateframe_home()
+    # This case measures pageable source in a workspace larger than the HERO floor.
+    environment["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     environment.pop("LLAMA_CPP_TOKENIZE_URL", None)
     environment["PYTHONPATH"] = str(ROOT / "src")
     server = serve(script)

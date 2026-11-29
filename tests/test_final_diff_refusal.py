@@ -48,7 +48,6 @@ def test_cli_shows_completed_summary_when_final_diff_is_refused(
     if stale_diff:
         (run_dir / "final.diff").write_text(_STALE_DIFF, encoding="utf-8")
     summary = _summary(run_dir)
-    monkeypatch.setattr(cli, "_run_options", lambda _args, _endpoint: object())
     monkeypatch.setattr(cli, "run", lambda _options, printer: summary)
 
     result = cli.main([

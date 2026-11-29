@@ -84,11 +84,13 @@ independence. The engine does not invent missing interfaces or silently drop own
 
 `owns` names existing files the subframe may edit. `creates` names only paths that do not exist yet; if a target already
 exists, admission refuses the plan with `CREATE_EXISTS` and the model must retry with that path under `owns`.
-Name the independent outcomes and their files in the task so the model can plan the split. Each subframe receives
-its owned files and selected test source on its first request.
+Name the independent outcomes and their files in the task so the model can plan the split.
 
-Each subframe sees its complete owned source on its first request, its declared support, and only committed dependency
-interfaces. Other producers' source bodies do not appear in its model-facing request; diagnostics can withhold those
+Each subframe receives its owned files, selected test source, declared support, and committed dependency
+interfaces. The allocator can defer an owned file on the first request and supply its pages through reads.
+An edit requires a complete view of that file at its current revision on the request authorizing the edit.
+If that view exceeds the subframe's capacity, admission records the refusal before calling the provider.
+Other producers' source bodies do not appear in its model-facing request; diagnostics can withhold those
 bodies while raw evidence remains in the run record. Its tool menu is restricted to its owned work,
 declared creation, reads, and checks. Deletes and moves remain parent operations. A check that writes files is marked
 `INVALID` and cannot change the proposal. The subframe seals a proposal; the parent validates scope, fresh base digests,

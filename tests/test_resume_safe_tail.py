@@ -2,7 +2,138 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import kernel_continuation_restart as restart
+import pytest
+
+
+@pytest.mark.parametrize("summary_before_checkpoint", [False, True], ids=["flush-on-close", "already-flushed"])
+def test_interrupted_request_preparation_and_effectful_recovery_tails(
+    tmp_path, monkeypatch, summary_before_checkpoint,
+):
+    import kernel_reason_log as reasons
+    from kernel_continuation_journal import ContinuationJournal, JournalError
+
+    # Each worker run owns its reason log. Preserve the outer process's log.
+    monkeypatch.setattr(reasons, "_STATE", {})
+    reasons.reset_for_tests()
+    reasons.configure(level="WARN", problems_path=tmp_path / "problems.jsonl")
+
+    audit = ["framefit_action_coverage_degraded", "framefit_prior_context_degraded",
+             "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified"]
+    reconcile = ["boundary_failure", "boundary_live_recovery", "boundary_recovery_refit",
+                 "check_replay_archive_lookup_failed", "context_capacity_refused",
+                 "empty_turn_recovery", "output_reserve_retry", "output_reserve_retry_refit_failed",
+                 "public_change_assessed", "public_change_capture_mismatch",
+                 "public_change_notice_limit_reached", "tool_call_truncated_by_limit",
+                 "turn_contract_rebuilt", "visible_case_receipt", "visible_cases_pinned",
+                 "visible_refresh_done_refused"]
+    # Read what an interrupted worker actually wrote, including the audit-only
+    # prefix. The first effectful record must still refuse checkpoint fast-resume.
+    journal = ContinuationJournal(tmp_path, "interrupted-fit", {})
+    try:
+        assert reasons.emit_reason("fallback", "interrupted-fit", "prepare", "refitting the request",
+                                   "initial request exceeded its budget", journal=journal)
+        if summary_before_checkpoint:
+            assert reasons.flush_summary(journal) is not None
+        checkpoint = journal.emit("worker_checkpoint", checkpoint_kind="fixture")
+        for kind in audit + reconcile:
+            last = journal.emit(kind, request_id="request", dispatch=False)
+    finally:
+        journal.close()
+    # The checkpoint predates the preparation tail in both close-time paths.
+    assert journal.head and journal.head != checkpoint["record_hash"]
+    with pytest.raises(JournalError, match="trusted journal head mismatch"):
+        ContinuationJournal.resume(journal.path, task_id="interrupted-fit", manifest={},
+                                   expected_head=checkpoint["record_hash"])
+    restored = ContinuationJournal.resume(journal.path, task_id="interrupted-fit", manifest={},
+                                          expected_head=journal.head)
+    try:
+        records = list(restored.records(rebuild=True))
+        summaries = [row for row in records if row["kind"] == "reason_log_summary"]
+        assert len(summaries) == 1
+        if summary_before_checkpoint:
+            assert summaries[0]["sequence"] < checkpoint["sequence"]
+        else:
+            assert summaries[0]["sequence"] > last["sequence"]
+        tail = [row for row in records
+                if checkpoint["sequence"] < row["sequence"] <= last["sequence"]]
+    finally:
+        restored.close()
+    assert [row["kind"] for row in tail] == audit + reconcile
+    prepared = tail[:len(audit)]
+    assert restart.resume_tail_rejection_reason(prepared) is None
+    for row in tail[len(audit):]:
+        reason = restart.resume_tail_rejection_reason([*prepared, row])
+        assert reason and row["kind"] in reason and "requires reconciliation" in reason
+
+
+def test_native_sidecar_refusal_is_safe_after_a_durable_checkpoint(tmp_path, monkeypatch):
+    _assert_native_sidecar_resume(tmp_path, monkeypatch, close_summary=False)
+
+
+def test_closed_sidecar_journal_authenticates_after_a_reason_summary(tmp_path, monkeypatch):
+    _assert_native_sidecar_resume(tmp_path, monkeypatch, close_summary=True)
+
+
+def _assert_native_sidecar_resume(tmp_path, monkeypatch, *, close_summary):
+    import kernel_reason_log as reasons
+    from kernel_continuation_journal import ContinuationJournal, JournalError
+    from kernel_measurement import digest
+    from probes.react_repair import _admit_native_sidecar
+
+    monkeypatch.setattr(reasons, "_STATE", {})
+    reasons.reset_for_tests()
+    reasons.configure(level="WARN", problems_path=tmp_path / "problems.jsonl")
+    if close_summary:
+        assert reasons.emit_reason("fallback", "sidecar-summary", "prepare", "using fallback",
+                                   "a prior optional observation was unavailable", journal=False)
+    tool = {"function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}
+    saved = {"conversation": [{"role": "user", "content": "Read app.py."}], "runtime": {}}
+    with ContinuationJournal(tmp_path, "native-sidecar-tail", {}) as journal:
+        checkpoint = journal.emit("continuation_worker_checkpoint", checkpoint=saved,
+                                  checkpoint_hash=digest(saved))
+        capture = SimpleNamespace(journal=journal, request_id="read-1")
+        assert not _admit_native_sidecar(capture, [tool], "read", "decision_delta", {"private": True})
+        row, = [event for event in journal.records() if event["sequence"] > checkpoint["sequence"]]
+        path = journal.path
+
+    final_head = journal.head
+    assert (final_head != row["record_hash"]) is close_summary
+    stale_head = row["record_hash"] if close_summary else checkpoint["record_hash"]
+    closed_bytes = path.read_bytes()
+    with pytest.raises(JournalError, match="trusted journal head mismatch"):
+        ContinuationJournal.resume(path, task_id="native-sidecar-tail", manifest={}, expected_head=stale_head)
+    assert path.read_bytes() == closed_bytes
+    if close_summary:
+        damaged = tmp_path / "damaged" / path.parent.name / path.name
+        damaged.parent.mkdir(parents=True)
+        assert closed_bytes.count(b'"not_advertised"') == 1
+        damaged.write_bytes(closed_bytes.replace(b'"not_advertised"', b'"unrecognized"'))
+        with pytest.raises(JournalError, match="journal hash mismatch"):
+            ContinuationJournal.resume(damaged, task_id="native-sidecar-tail", manifest={}, expected_head=final_head)
+    with ContinuationJournal.resume(path, task_id="native-sidecar-tail", manifest={},
+                                    expected_head=final_head) as restored:
+        records = list(restored.records(rebuild=True))
+    anchor, = [event for event in records if event["record_hash"] == final_head]
+    tail = [event for event in records if checkpoint["sequence"] < event["sequence"] <= anchor["sequence"]]
+    if close_summary:
+        assert tail == [row, anchor]
+        assert anchor["kind"] == "reason_log_summary" and anchor["previous_hash"] == row["record_hash"]
+        assert anchor["producer"] == "kernel_reason_log" and anchor["dispatch"] is False
+    else:
+        assert tail == [row]
+    stored = next(event for event in records if event["sequence"] == checkpoint["sequence"])
+    assert stored["checkpoint"] == saved and stored["checkpoint_hash"] == digest(saved)
+    assert (row["kind"], row["request_id"], row["tool"], row["field"], row["reason"], row["dispatch"]) == (
+        "native_sidecar_refused", "read-1", "read", "decision_delta", "not_advertised", False,
+    )
+    refusal_tail = [event for event in tail if event["sequence"] <= row["sequence"]]
+    assert refusal_tail == [row]
+    assert restart.resume_tail_rejection_reason(refusal_tail) is None
+    reason = restart.resume_tail_rejection_reason([*refusal_tail, {"kind": "host_check_bundle_source"}])
+    assert reason and "host_check_bundle_source" in reason
 
 
 def test_census_events_from_killed_worker_are_admitted_for_resume() -> None:
@@ -19,6 +150,18 @@ def test_census_events_from_killed_worker_are_admitted_for_resume() -> None:
         "callsite_census_incremental_shadow",
     ):
         assert rejection_reason(kind) is None, kind
+
+
+@pytest.mark.parametrize("kind", (
+    "plan_observation_proposal",
+    "plan_observation_selected",
+    "plan_observation_delivered",
+    "plan_observation_commitment",
+))
+def test_plan_observation_events_are_admitted_for_resume(kind: str) -> None:
+    assert kind in restart.SAFE_TAIL
+    assert kind not in restart.DOCUMENTED_REJECT
+    assert restart.resume_tail_rejection_reason([{"kind": kind}]) is None
 
 
 def test_real_repro_neighbor_has_a_named_reconciliation_reason() -> None:

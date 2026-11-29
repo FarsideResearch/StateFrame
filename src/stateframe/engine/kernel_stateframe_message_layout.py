@@ -15,6 +15,11 @@ from typing import cast
 
 STATEFRAME_PREFIX = "[StateFrame]\n"
 TASK_PREFIX = "Task:"
+TASK_MESSAGE_REFERENCE = "See the task message."
+
+
+def is_working_note(message: Mapping[str, object]) -> bool:
+    return message.get("_stateframe_model_working_note") is True
 
 
 class StateFrameMessageLayoutError(ValueError):

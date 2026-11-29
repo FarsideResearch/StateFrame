@@ -90,6 +90,45 @@ def allocation_keywords(candidate):
             if name != "source_delivery_witness_binding"}
 
 
+def _allow_calibrated_prompt_overage(receipt, capture):
+    """Keep a calibrated estimate overage advisory after final trimming/refitting."""
+    failures = receipt.get("final_validation_failures")
+    if (receipt.get("measure_method") != "calibrated_bytes"
+            or not isinstance(failures, list)
+            or "request_tokens_exceed_max_prompt_tokens" not in failures):
+        return receipt
+    measurement = receipt.get("measurement")
+    measured_tokens = measurement.get("prompt_tokens") if isinstance(measurement, Mapping) else None
+    token_limit = receipt.get("max_prompt_tokens")
+    if (type(measured_tokens) is not int or type(token_limit) is not int
+            or measured_tokens <= token_limit):
+        return receipt
+    rejection_method = receipt.get("fallback_rejection_method")
+    rejection_bound = receipt.get("fallback_rejection_bound")
+    if (rejection_method in {"tokenize", "verified_byte_bound"}
+            and type(rejection_bound) is int and rejection_bound > token_limit):
+        return receipt
+    receipt["estimated_prompt_overage"] = {
+        "prompt_tokens": measured_tokens, "max_prompt_tokens": token_limit,
+        "measure_method": "calibrated_bytes",
+    }
+    receipt["final_validation_failures"] = [
+        failure for failure in failures
+        if failure != "request_tokens_exceed_max_prompt_tokens"
+    ]
+    receipt["status"] = "HOST_BLOCKED" if receipt["final_validation_failures"] else "READY"
+    capture.request_budget_final_wire = receipt
+    journal = getattr(capture, "journal", None)
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        emit("estimated_prompt_overage_advisory",
+             producer="kernel_final_wire_allocation",
+             request_id=getattr(capture, "request_id", None),
+             prompt_tokens=measured_tokens, max_prompt_tokens=token_limit,
+             dispatch=False)
+    return receipt
+
+
 def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_counter,
                              fitted_inputs, fitted_delivery, *, meter, endpoint, key):
     """Fit the final transport body before its budget proof can reject growth."""
@@ -99,6 +138,7 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
         FrameFit5ImpossibleMinimum, carry_final_request_tokens,
         final_request_tokens, finalize_frame_candidate,
     )
+    from kernel_working_set_live import hero_output_reserve_limits, hero_send_prompt_limit
     from kernel_cache_layout_candidate import (
         replay_stable_wire_decision, replay_stable_wire_windows,
     )
@@ -122,6 +162,15 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
 
     bounded = os.environ.get("STATEFRAME_TURN_BOUNDED_QUALIFICATION") == "on"
 
+    def prompt_ceiling():
+        inputs = candidate._frame_candidate_inputs
+        fitted_ceiling = inputs["token_ceiling"]
+        certificate = getattr(candidate, "_working_set_certificate", None)
+        reserve_limits = hero_output_reserve_limits(getattr(certificate, "snapshot", None))
+        ordinary_limit = (reserve_limits["expected_prompt_limit"]
+                          if reserve_limits is not None else fitted_ceiling)
+        return hero_send_prompt_limit(candidate, ordinary_limit, fitted_ceiling)
+
     def measure_fit(value):
         if bounded:
             size = len(json.dumps(value).encode())
@@ -130,10 +179,13 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
             tokens, method = final_request_tokens(value, meter, candidate)
             size = None
         inputs = candidate._frame_candidate_inputs
-        if size is None and tokens <= inputs["token_ceiling"]:
+        token_ceiling = prompt_ceiling()
+        prompt_fits = tokens <= token_ceiling or (
+            method == "calibrated_bytes" and value == fitted_body)
+        if size is None and prompt_fits:
             size = len(json.dumps(value).encode())
-        return (size is not None and tokens <= inputs["token_ceiling"]
-                and size <= inputs["byte_ceiling"]), tokens, method, size
+        return (size is not None and prompt_fits and size <= inputs["byte_ceiling"],
+                tokens, method, size)
 
     def is_exact(result):
         # A frozen counter can report its original method during an outage.
@@ -153,6 +205,9 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
         name: copy.deepcopy(value) for name, value in fitted_inputs.items()
         if name != "_final_layout_trim"
     }
+    if "source_plan" in fitted_inputs:
+        candidate._request_source_closure_override = copy.deepcopy(fitted_inputs["source_plan"])
+    candidate._frame_candidate_fallback_fit = fitted_counter.method == "calibrated_bytes"
     candidate.request_source_final_delivery = copy.deepcopy(fitted_delivery)
     candidate._stateframe_page_log_pending = None
     recovered = copy.deepcopy(fitted_body)
@@ -174,11 +229,15 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
         if not is_exact(result):
             tokens, method = final_request_tokens(recovered, meter, candidate)
             size = len(json.dumps(recovered).encode())
+            if (method == "calibrated_bytes"
+                    and size <= candidate._frame_candidate_inputs["byte_ceiling"]):
+                # The final wire proof checks a recovered tokenizer on the send body.
+                return recovered, True
         raise FrameFit5ImpossibleMinimum({
             "request_bytes": size,
             "prompt_tokens": tokens, "measure_method": method,
             "max_request_bytes": candidate._frame_candidate_inputs["byte_ceiling"],
-            "max_prompt_tokens": candidate._frame_candidate_inputs["token_ceiling"],
+            "max_prompt_tokens": prompt_ceiling(),
         })
     return recovered, True
 
@@ -236,9 +295,19 @@ def _validate_qualified_product_body(runtime, candidate, body, *, reuse):
             frame_index = request_frame_index(messages, capture=candidate)
             if structural_class(messages, frame_index, capture=candidate) == "frame":
                 state_rows = [messages[frame_index]]
-        frame = _state_payload(state_rows[0])[1]["framefit5"]
-        optional, inventory = selection_from_frame(*optional_inputs, frame)
-        selection = {"frame_selection": FrameSelectionProposal(freeze(optional), freeze(inventory), b"{}")}
+        framefit5 = None
+        if state_rows:
+            payload = _state_payload(state_rows[0])[1]
+            framefit5 = payload.get("framefit5")
+        if isinstance(framefit5, Mapping):
+            optional, inventory = selection_from_frame(*optional_inputs, framefit5)
+            selection = {"frame_selection": FrameSelectionProposal(
+                freeze(optional), freeze(inventory), b"{}")}
+        else:
+            # Some terminal/recovery requests have no product frame to select
+            # optional inputs from. Validate them against the frozen candidate
+            # inputs rather than indexing an absent frame row.
+            selection = {"optional_inputs": optional_inputs}
     return validate_final_product_boundary(
         runtime, body["messages"], body.get("tools"), refresh_sources=False,
         refresh_headcarry=False, **selection,
@@ -275,6 +344,47 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
     from kernel_body_serialization_memo import qualification_reuse_enabled
 
     reuse = qualification_reuse_enabled()
+
+    def build_candidate():
+        from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
+        from kernel_guaranteed_floor import FloorRequired
+        from kernel_wire_truth_gate import WireTruthBlocked
+
+        use_floor = working_set_enabled() and getattr(capture, "_qualified_adapter", None) is not None
+        if use_floor and getattr(capture, "_guaranteed_floor_requested", False):
+            return _build_qualified_request(
+                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                reuse=reuse, input_digest=input_digest, recovery="floor")
+        try:
+            return _build_qualified_request(
+                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                reuse=reuse, input_digest=input_digest, recovery="normal" if use_floor else None)
+        except FrameFit5ImpossibleMinimum:
+            if (working_set_enabled() or getattr(capture, "_capacity_retry_compact_tool_prose", False)
+                    or not body.get("tools")):
+                raise
+            # Rebind the full owner menu and remeasure the same evidence before refusing
+            # a legacy request. This pass only shortens descriptive tool prose.
+            return _build_qualified_request(
+                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                reuse=reuse, input_digest=input_digest, recovery="compact_tool_prose")
+        except (FloorRequired, WireTruthBlocked) as error:
+            if not use_floor:
+                if isinstance(error, FloorRequired):
+                    return _build_qualified_request(
+                        capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                        reuse=reuse, input_digest=input_digest, recover_capacity=True)
+                raise
+            if (capture.qualified_request is not None
+                    or (isinstance(error, WireTruthBlocked)
+                        and set(error.failed) != {"source_delivery_incomplete"})):
+                raise
+            capture.journal.emit("guaranteed_floor_recovery", request_id=capture.request_id,
+                                 step=capture.step, cause=type(error).__name__, dispatch=False)
+        return _build_qualified_request(
+            capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+            reuse=reuse, input_digest=input_digest, recovery="floor")
+
     if reuse and working_set_enabled():
         from kernel_working_set_proof import qualification_proof
         old_allocation = (getattr(capture, "_replacement_allocation", None)
@@ -287,18 +397,18 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
             lineage = identity["request_lineage"]
             generation = identity["generation"] + 1
         with qualification_proof(capture.request_id, lineage, generation):
-            return _build_qualified_request(capture, runtime, body, endpoint=endpoint,
-                                            key=key, deadline=deadline, reuse=True,
-                                            input_digest=input_digest)
-    return _build_qualified_request(capture, runtime, body, endpoint=endpoint, key=key,
-                                    deadline=deadline, reuse=reuse, input_digest=input_digest)
+            return build_candidate()
+    return build_candidate()
 
 
-def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline, reuse, input_digest):
+def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline, reuse, input_digest,
+                             recovery=None, recover_capacity=False):
     from kernel_context import token_estimate
     from kernel_context_capacity import enforce_context_capacity
     from kernel_frame_allocation_capture import finalize_frame_candidate, capture_candidate
-    from kernel_final_wire_budget import reconcile_frozen_budget, snapshot_revalidation_inputs
+    from kernel_final_wire_budget import (
+        capacity_failures_only, reconcile_frozen_budget, snapshot_revalidation_inputs,
+    )
     from kernel_launch_identity_cost import enforce_provider_body, reasoning_profile
     from kernel_read_receipts import enabled as working_set_enabled
     from kernel_read_reuse_visibility import prepare_final_visibility
@@ -322,7 +432,23 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     candidate, context = detached_context(capture, runtime)
     candidate._tokenize_deadline = deadline
     candidate._tokenize_endpoint = routed_tokenize_endpoint(capture) or endpoint
+    from kernel_working_set_exact import collect_byte_ceilings, degrade_enabled, recovery_enabled
+    recovery_exact = recovery_enabled()
+    if recovery_exact:
+        from kernel_request_budget import HARD_MAX_REQUEST_BYTES
+
+        candidate._working_set_recovery_exact = False
+        candidate._working_set_byte_ceilings = collect_byte_ceilings(
+            candidate, calibrated=HARD_MAX_REQUEST_BYTES)
     body = copy.deepcopy(body)
+    if recovery == "floor":
+        # Previous proposals describe placement. The floor takes fresh proofs
+        # and retains the prior allocation's lineage when captured below.
+        candidate._frame_request_allocation_candidate = None
+        candidate._replacement_allocation = None
+        from kernel_boundary_recovery import recovery_request_menu
+
+        body["tools"], _ = recovery_request_menu(context, require_read=True)
     truth = capture_context(candidate, context, body, side_call=False)
     from kernel_wire_truth_facts import require_fact_context
     truth = require_fact_context(truth)
@@ -368,9 +494,18 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         dialect=provider_capabilities.dialect,
     )
     from kernel_stateframe_tool_stable import tool_mode
+
+    if working_set_enabled():
+        from kernel_working_set_state import state_for
+
+        if state_for(context).compact_tool_prose:
+            candidate._capacity_retry_compact_tool_prose = True
+    elif recovery == "compact_tool_prose":
+        candidate._capacity_retry_compact_tool_prose = True
     author_final_tool_surface(candidate, context, body, request_id=candidate.request_id,
                               stabilize_cache_tools=True,
-                              bind_current_surface=tool_mode() in {"on", "shadow"},
+                              bind_current_surface=(recovery in {"compact_tool_prose", "floor"}
+                                                    or tool_mode() in {"on", "shadow"}),
                               final_fit_pending=True)
     if not isinstance(candidate.request_action_contract, Mapping):
         log_seal_violation("qualified request lacks owner authority")
@@ -408,6 +543,14 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                            request_id=candidate.request_id, step=candidate.step,
                            changed=stable != body, scope="host_fields", dispatch=False)
     body = render_candidate(candidate, context, stable)
+    if recovery == "floor":
+        from kernel_stateframe_framefit5 import _task_and_latest_turn, _wire_messages
+
+        semantic = getattr(candidate, "_framefit5_semantic_messages", body["messages"])
+        _, suffix, _, _ = _task_and_latest_turn(semantic)
+        # Bind to the same canonical escaping the assembler applied. Old
+        # optional source layouts can index these messages differently.
+        candidate._framefit5_newest_user_suffix = _wire_messages(suffix)
     from kernel_cache_layout_candidate import compose_stable_guidance
     body = compose_stable_guidance(candidate, body)
     maybe_append_greenfact(body["messages"], context, journal=candidate.journal,
@@ -416,27 +559,349 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     from kernel_cache_layout_candidate import pending_publication
     from kernel_cache_layout_view import semantic_messages
     before_fit_bytes = len(json.dumps(body).encode())
+    from kernel_working_set_live import assert_certified_body
+
+    def publish_layout_record(candidate):
+        layout_record = getattr(candidate, "_final_cache_layout_record", None)
+        if isinstance(layout_record, Mapping):
+            try:
+                capture._final_cache_layout_record = dict(layout_record)
+            except (AttributeError, TypeError):
+                pass
+    def emit_source_qualification(candidate, visibility, visibility_receipt, digest, allocated):
+        from kernel_continuation_journal import journal_safe_fields
+        candidate.journal.emit("request_source_final_wire", request_id=candidate.request_id,
+                               original_request_id=getattr(capture, "_replacement_lineage", candidate.request_id),
+                               body_sha256="sha256:" + digest,
+                               source_delivery=journal_safe_fields(candidate.request_source_final_delivery),
+                               dispatch=False)
+        candidate.journal.emit("read_reuse_visibility_checked", producer="kernel_read_reuse_visibility",
+                               request_id=candidate.request_id, step=candidate.step,
+                               result=visibility_receipt["result"],
+                               missing_range_count=len(visibility_receipt["missing_ranges"]),
+                               pins_added=visibility.get("pins_added", 0),
+                               body_sha256=visibility_receipt["body_sha256"], dispatch=False)
+        if visibility_receipt["result"] is True:
+            receipt = candidate.request_source_final_delivery
+            deferred = set(receipt.get("deferred_paths", ()))
+            notice_present = bool(receipt.get("deferred_notice_verified"))
+            if allocated is not None and allocated.rendered.certificate.body_sha256 == digest:
+                # Omission can narrow source-delivery authority while the exact
+                # submitted menu still declares routes for deferred source.
+                declared = allocated.rendered.certificate.declared_deferred_paths
+                deferred.update(declared)
+                notice_present = notice_present or bool(declared)
+            candidate.journal.emit("boundary_recovery_final_source_menu_checked",
+                                   producer="kernel_final_wire_allocation", request_id=candidate.request_id,
+                                   step=candidate.step, phase="candidate_qualification",
+                                   body_sha256="sha256:" + digest,
+                                   read_available=bool(receipt.get("read_tool_available")),
+                                   deferred_path_count=len(deferred),
+                                   deferred_notice_present=notice_present,
+                                   dispatch=False)
+
+    def qualify_wire(candidate, context, body, allocated, *,
+                     initial_visibility=visibility, projection_recovered=False, recovery_trial=False):
+        """Run the provider, source, product and seal checks for this body."""
+        candidate.journal.emit("final_wire_rebudgeted", producer="kernel_final_wire_allocation",
+                               request_id=candidate.request_id, step=candidate.step,
+                               before=before_fit_bytes, after=len(json.dumps(body).encode()),
+                               phase="complete_envelope_fit", dispatch=False)
+        problems = lint_tools(body.get("tools"))
+        if problems:
+            raise ToolSchemaContractError(problems)
+        extensions = candidate._request_capture_pre_wire_extensions(
+            body, endpoint, key, deadline=deadline, runtime=context, read_only=True,
+        )
+        product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
+        # Output normalization can change body identity and prompt reserves. It
+        # precedes the final receipt, whose measurement is carried into the seal.
+        if allocated is None:
+            enforce_context_capacity(candidate, body, endpoint=endpoint, key=key)
+            # The qualified path seals its own wire and bypasses RequestCapture's final
+            # serializer. Keep typed panel metadata through classification and fitting,
+            # then remove private fields from the body that final measurement seals.
+            body = _prepare_qualified_hook_body(context, body, candidate.request_id)
+            body, refitted = _recover_post_fit_growth(
+                candidate, context, body, fitted_body, fitted_counter,
+                fitted_inputs, fitted_delivery,
+                meter=_request_token_meter(context, candidate), endpoint=endpoint, key=key,
+            )
+        else:
+            assert_certified_body(body, allocated)
+            # Hook admission is validation only; private metadata was stripped by
+            # the oracle before costing. Any rewrite violates the certificate.
+            checked_body = _prepare_qualified_hook_body(context, body, candidate.request_id)
+            assert_certified_body(checked_body, allocated)
+            refitted = False
+        if projection_recovered or refitted:
+            # The earlier extension and product receipts described the rejected
+            # projection. Rebind both against the canonical recovered body.
+            extensions = candidate._request_capture_pre_wire_extensions(
+                body, endpoint, key, deadline=deadline, runtime=context, read_only=True)
+            product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
+        budget = dict(getattr(candidate, "request_budget_final_wire", None) or {})
+        budget["max_request_bytes"] = candidate._frame_candidate_inputs["byte_ceiling"]
+        candidate.request_budget_final_wire = budget
+        if allocated is not None:
+            from kernel_frame_source_snapshot import verify_source_coverage_claims
+            # Freeze removes owned legacy coverage panels; the allocator generates
+            # its own facts. Any remaining marker belongs to an opaque fixed owner.
+            # This seam is read-only even in production: never heal certified bytes.
+            verify_source_coverage_claims(body["messages"], strict=True, owned_indexes=(),
+                                          journal=candidate.journal, request_id=candidate.request_id)
+        # Keep classification metadata on the candidate for allocation readers, but
+        # prove capacity and bind the seal against the exact provider wire copy.
+        wire_body = _finalize_provider_request_body(capture, body, provider_capabilities)
+        if recovery_trial:
+            assert_certified_body(wire_body, allocated)
+        frozen_inputs = snapshot_revalidation_inputs(candidate, context, wire_body)
+        budget = reconcile_frozen_budget(candidate, context, wire_body,
+                                        frozen_inputs=frozen_inputs, allow_estimated_overage=True)
+        if budget.get("final_validation_failures"):
+            failures = set(budget["final_validation_failures"])
+            floor_retry = (recovery == "normal" and failures <= {
+                "request_bytes_exceed_max_request_bytes", "request_tokens_exceed_max_prompt_tokens",
+                "source_delivery_unqualified",
+            })
+            capacity_retry = (
+                allocated is not None and not recovery_trial and not recover_capacity
+                and degrade_enabled() and capacity_failures_only(budget["final_validation_failures"])
+            )
+            if floor_retry or capacity_retry:
+                from kernel_guaranteed_floor import FloorRequired
+
+                raise FloorRequired("final wire exceeds request capacity or source proof")
+            log_seal_violation("candidate failed final budget/source/menu proof",
+                               ",".join(budget["final_validation_failures"]))
+            raise RequestSealError("candidate failed final budget/source/menu proof: " +
+                                   ",".join(budget["final_validation_failures"]))
+        if recovery_trial:
+            from kernel_capacity_retry import RETRY_DENOMINATOR, RETRY_NUMERATOR, RetryLimits
+
+            retry = getattr(candidate, "_capacity_retry_limits", None)
+            measured = candidate._request_measurement
+            if isinstance(retry, RetryLimits) and (
+                (retry.max_output_tokens is not None
+                 and measured.output_tokens > retry.max_output_tokens)
+                or (retry.provider_limit_tokens is not None
+                    and measured.prompt_tokens + measured.output_tokens
+                    > retry.provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR)
+            ):
+                raise RequestSealError("recovered request exceeds provider retry capacity")
+        candidate._frame_candidate_inputs.update(
+            byte_ceiling=budget["max_request_bytes"], token_ceiling=budget["max_prompt_tokens"],
+            measurement_identity=budget["measure_method"],
+        )
+        body = wire_body
+        if reuse:
+            from kernel_body_serialization_memo import plain_wire
+            wire, wire_digest = plain_wire(body, snapshot=True)
+        else:
+            wire = json.dumps(body).encode()
+            wire_digest = None
+        if (getattr(candidate, "_capacity_retry_compact_tool_prose", False)
+                and candidate._request_measurement.body_sha256
+                != "sha256:" + (wire_digest or hashlib.sha256(wire).hexdigest())):
+            frozen_inputs = snapshot_revalidation_inputs(candidate, context, body)
+            budget = reconcile_frozen_budget(
+                candidate, context, body, frozen_inputs=frozen_inputs, allow_estimated_overage=True,
+            )
+            if budget.get("final_validation_failures"):
+                log_seal_violation("capacity retry failed final provider budget proof",
+                                   ",".join(budget["final_validation_failures"]))
+                raise RequestSealError("capacity retry failed final provider budget proof: " +
+                                       ",".join(budget["final_validation_failures"]))
+            candidate._frame_candidate_inputs.update(
+                byte_ceiling=budget["max_request_bytes"],
+                token_ceiling=budget["max_prompt_tokens"],
+                measurement_identity=budget["measure_method"],
+            )
+        if allocated is not None:
+            assert_certified_body(body, allocated)
+            if wire != allocated.wire:
+                wire_digest = None
+            wire = allocated.wire
+        candidate._assert_wire_string_hygiene(wire)
+        if allocated is not None:
+            from kernel_working_set_live import certified_visibility
+            visibility, visibility_receipt = certified_visibility(allocated)
+        else:
+            visibility, visibility_receipt = qualify_visibility(
+                candidate, context, wire, initial_visibility, candidate.request_source_final_delivery,
+                candidate._frame_candidate_inputs["sources"],
+            )
+        if not recovery_trial:
+            emit_source_qualification(candidate, visibility, visibility_receipt,
+                                      wire_digest or hashlib.sha256(wire).hexdigest(), allocated)
+        if visibility_receipt["result"] is not True:
+            from kernel_request_visibility import SourceVisibilityRecoveryError
+
+            raise SourceVisibilityRecoveryError(visibility, visibility_receipt)
+        candidate._wire_truth_runtime = context
+        candidate._wire_truth_side_call = False
+        candidate._wire_truth_context = require_fact_context(
+            capture_context(candidate, context, body, side_call=False))
+        if (allocated is not None
+                and allocated.rendered.certificate.snapshot.omitted_wire_facts):
+            # The certified budget fit omitted the authored fact carrier. The
+            # gate still proves whole-file delivery and the live tool authority.
+            candidate._wire_truth_context["required_facts"] = {}
+        try:
+            check = check_wire(wire, candidate._wire_truth_context, emit=candidate.journal.emit,
+                               attempt=1, allow_done_repair=False, capture=candidate,
+                               frozen_inputs=frozen_inputs)
+        except WireTruthBlocked as blocked:
+            if recovery_trial:
+                raise
+            # Preserve source placement from the rejected, unsent candidate. The
+            # repair path must reassemble and seal a new request before dispatch.
+            blocked.source_layout_proposal = capture_candidate(
+                runtime=context, capture=candidate, body=body,
+                previous_allocation=getattr(capture, "_replacement_allocation", None),
+                request_lineage=getattr(capture, "_replacement_lineage", None),
+                **allocation_keywords(candidate),
+            ).to_bytes()
+            raise
+        if check.wire != wire or check.verdict not in {"PASS", "DISABLED"}:
+            log_seal_violation("candidate wire truth changed or rejected the proven bytes")
+            raise RequestSealError("candidate wire truth changed or rejected the proven bytes")
+        if allocated is not None:
+            assert_certified_body(body, allocated)
+        # Every body producer and proof above precedes the sole allocation capture.
+        allocation = capture_candidate(runtime=context, capture=candidate, body=body,
+                                       previous_allocation=getattr(capture, "_replacement_allocation", None),
+                                       request_lineage=getattr(capture, "_replacement_lineage", None),
+                                       **allocation_keywords(candidate))
+        if allocated is not None:
+            assert_certified_body(body, allocated)
+        metadata = {
+            "request_kind": getattr(capture, "request_kind", None),
+            "adapter": getattr(capture, "_qualified_adapter", None),
+            "request_action_contract": candidate.request_action_contract,
+            "_request_source_closure_override": candidate._request_source_closure_override,
+            "request_source_final_delivery": candidate.request_source_final_delivery,
+            "request_budget_final_wire": candidate.request_budget_final_wire,
+            "final_tool_surface": candidate.final_tool_surface,
+            "framefit5_product_validation": product_validation,
+            "runtime_authority": {name: copy.deepcopy(getattr(context, name, None))
+                                  for name in ("_completion_owner_request_contract",
+                                               "_completion_owner_dispatch_tools",
+                                               "completion_menu", "offered_tools")},
+            "request_extensions": extensions, "visibility_check": visibility,
+            "visibility_receipt": visibility_receipt,
+            "host_contribution": getattr(candidate, "release_precomposed_host_text", None),
+        }
+        if allocated is not None:
+            metadata["working_set_assignment_digest"] = allocated.assignment_digest
+        record = QualifiedRequest(
+            request_id=capture.request_id, wire=wire,
+            body_digest=wire_digest or hashlib.sha256(wire).hexdigest(), allocation=allocation,
+            metadata=freeze(metadata), binding=freeze(runtime.binding()),
+            input_digest=input_digest, owner_presentation=candidate.owner_presentation,
+            deadline=deadline, lineage=allocation.identity["request_lineage"],
+            measurement=candidate._request_measurement,
+        )
+        candidate.frame_request_allocation = allocation
+        candidate.framefit5_product_validation = product_validation
+        record.validate(candidate, context, body)
+        # Snapshot can fail on identity drift, so construct it before publication.
+        candidate.qualified_request = record
+        preparation = PreparationInput.capture(candidate, context, body)
+        return record, body, metadata, allocation, check, preparation
+
+
+    def reconcile_suffix(candidate, body):
+        from kernel_frame_source_snapshot import reconciled_source_coverage_suffix
+
+        candidate._framefit5_newest_user_suffix = reconciled_source_coverage_suffix(
+            semantic_messages(body["messages"]),
+            getattr(candidate, "_framefit5_newest_user_suffix", ()))
+
+    recovered_wire = None
+
+    def final_check(proposal, closure):
+        from stateframe.startup_cache_writes import collect_deferred_writes
+        from kernel_completion_owner import RequestActionContractError
+        from kernel_frame_request_allocation import FrameRequestAllocationError
+        from kernel_frame_source_snapshot import SourceCoverageClaimError
+        from kernel_provider_dialect import ProviderBoundaryContractError
+        from kernel_request_reprepare import RequestPreparationContractError
+        from kernel_stateframe_framefit5 import FrameFit5Error
+        from kernel_working_set_proof import CertificateError
+
+        nonlocal recovered_wire
+        trial_capture, trial_context = detached_context(candidate, context)
+        trial_body = json.loads(proposal.wire)
+        trial_capture._request_source_closure_override = copy.deepcopy(dict(closure))
+        reconcile_suffix(trial_capture, trial_body)
+        try:
+            with collect_deferred_writes("exact-token-count"):
+                result = qualify_wire(trial_capture, trial_context, trial_body, proposal,
+                                      recovery_trial=True)
+                record = result[0]
+                gate = getattr(trial_capture, "_qualified_request_gate", None)
+                if callable(gate):
+                    gate(record, trial_capture, trial_context)
+                record.validate(trial_capture, trial_context, result[1])
+                assert_certified_body(result[1], proposal)
+        except (CertificateError, FrameRequestAllocationError, FrameFit5Error,
+                ProviderBoundaryContractError, RequestActionContractError,
+                RequestPreparationContractError, RequestSealError, SourceCoverageClaimError, ToolSchemaContractError, WireTruthBlocked):
+            return False
+        emit_source_qualification(trial_capture, result[2]["visibility_check"],
+                                  result[2]["visibility_receipt"], record.body_digest, proposal)
+        recovered_wire = trial_capture, trial_context, result
+        return True
+
     if working_set_enabled():
         # Stable wire was explicitly refused before candidate construction: its
         # append-only source placement is not certified by the allocator yet.
         # CARRY-NOTE: legacy cache-layout fail-open and _recover_post_fit_growth
         # remain in the 0.6.23 OFF branch; ON keeps the allocator authoritative.
+        # Fit recovery notes before certification so they cannot displace source evidence.
+        frame_ceiling = getattr(context, "frame_ceiling", None)
+        if (type(frame_ceiling) is int and frame_ceiling > 0
+                and isinstance(body.get("messages"), list)):
+            from kernel_length_cutoff import fit_working_note_tail
+
+            # Leave room for typed owner fields added during certified rendering.
+            note_fit_ceiling = max(1, frame_ceiling - min(256, frame_ceiling // 16))
+            def working_note_fits() -> bool:
+                return token_estimate({
+                    "messages": body["messages"], "tools": body.get("tools", []),
+                }) <= note_fit_ceiling
+
+            fit_working_note_tail(body["messages"], working_note_fits)
         from kernel_working_set_live import prepare_live
         from kernel_working_set_stop import WorkingSetSuspended
+        original_tools = body.get("tools")
         try:
             body, allocated = prepare_live(candidate, context, body,
                 dialect=provider_capabilities.dialect,
-                reasoning_mode=reasoning_profile(manifest=capture.journal.manifest).mode)
+                reasoning_mode=reasoning_profile(manifest=capture.journal.manifest).mode,
+                final_check=final_check if recovery_exact or degrade_enabled() else None,
+                recover_capacity=recover_capacity,
+                recovery=recovery,
+                detected_context_tokens=getattr(provider_capabilities, "context_tokens", None),
+                _fit_output_for_seal=True)
         except WorkingSetSuspended:
             # The blocked event is already durable. Preserve its checkpoint
             # authority without publishing any unsent source/layout changes.
             runtime.working_set_state = copy.deepcopy(context.working_set_state)
             raise
-        from kernel_frame_source_snapshot import reconciled_source_coverage_suffix
-        # Allocation ownership must describe the same healed suffix as the wire.
-        candidate._framefit5_newest_user_suffix = reconciled_source_coverage_suffix(
-            semantic_messages(body["messages"]),
-            getattr(candidate, "_framefit5_newest_user_suffix", ()))
+        if body.get("tools") != original_tools:
+            # Tool prose is part of the owner seal. Rebind it through the same
+            # author that owns compact capacity-retry surfaces.
+            from kernel_working_set_live import assert_certified_body
+
+            candidate._capacity_retry_compact_tool_prose = True
+            author_final_tool_surface(candidate, context, body, request_id=candidate.request_id,
+                                      stabilize_cache_tools=True, bind_current_surface=True,
+                                      final_fit_pending=True)
+            assert_certified_body(body, allocated)
+        if recovered_wire is None:
+            reconcile_suffix(candidate, body)
         projection_recovered = False
     else:
         if not reuse:
@@ -468,199 +933,19 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             fitted_inputs, fitted_delivery,
             meter=_request_token_meter(context, candidate), endpoint=endpoint, key=key,
         )
-    layout_record = getattr(candidate, "_final_cache_layout_record", None)
-    if isinstance(layout_record, Mapping):
-        try:
-            capture._final_cache_layout_record = dict(layout_record)
-        except (AttributeError, TypeError):
-            pass
-    candidate.journal.emit("final_wire_rebudgeted", producer="kernel_final_wire_allocation",
-                           request_id=candidate.request_id, step=candidate.step,
-                           before=before_fit_bytes, after=len(json.dumps(body).encode()),
-                           phase="complete_envelope_fit", dispatch=False)
-    problems = lint_tools(body.get("tools"))
-    if problems:
-        raise ToolSchemaContractError(problems)
-    extensions = candidate._request_capture_pre_wire_extensions(
-        body, endpoint, key, deadline=deadline, runtime=context, read_only=True,
-    )
-    product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
-    # Output normalization can change body identity and prompt reserves. It
-    # precedes the final receipt, whose measurement is carried into the seal.
-    if allocated is None:
-        enforce_context_capacity(candidate, body, endpoint=endpoint, key=key)
-        # The qualified path seals its own wire and bypasses RequestCapture's final
-        # serializer. Keep typed panel metadata through classification and fitting,
-        # then remove private fields from the body that final measurement seals.
-        body = _prepare_qualified_hook_body(context, body, candidate.request_id)
-        body, refitted = _recover_post_fit_growth(
-            candidate, context, body, fitted_body, fitted_counter,
-            fitted_inputs, fitted_delivery,
-            meter=_request_token_meter(context, candidate), endpoint=endpoint, key=key,
-        )
+    measurement_trial = getattr(candidate, "_working_set_measurement_trial", None)
+    if recovered_wire is None:
+        publish_layout_record(candidate)
+        if measurement_trial is None:
+            result = qualify_wire(candidate, context, body, allocated,
+                                  projection_recovered=projection_recovered)
+        else:
+            with measurement_trial.validation_scope():
+                result = qualify_wire(candidate, context, body, allocated)
     else:
-        from kernel_working_set_live import assert_certified_body
-        assert_certified_body(body, allocated)
-        # Hook admission is validation only; private metadata was stripped by
-        # the oracle before costing. Any rewrite violates the certificate.
-        checked_body = _prepare_qualified_hook_body(context, body, candidate.request_id)
-        assert_certified_body(checked_body, allocated)
-        refitted = False
-    if projection_recovered or refitted:
-        # The earlier extension and product receipts described the rejected
-        # projection. Rebind both against the canonical recovered body.
-        extensions = candidate._request_capture_pre_wire_extensions(
-            body, endpoint, key, deadline=deadline, runtime=context, read_only=True)
-        product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
-    budget = dict(getattr(candidate, "request_budget_final_wire", None) or {})
-    budget["max_request_bytes"] = candidate._frame_candidate_inputs["byte_ceiling"]
-    candidate.request_budget_final_wire = budget
-    if allocated is not None:
-        from kernel_frame_source_snapshot import verify_source_coverage_claims
-        # Freeze removes owned legacy coverage panels; the allocator generates
-        # its own facts. Any remaining marker belongs to an opaque fixed owner.
-        # This seam is read-only even in production: never heal certified bytes.
-        verify_source_coverage_claims(body["messages"], strict=True, owned_indexes=(),
-                                      journal=candidate.journal, request_id=candidate.request_id)
-    # Keep classification metadata on the candidate for allocation readers, but
-    # prove capacity and bind the seal against the exact provider wire copy.
-    wire_body = _finalize_provider_request_body(capture, body, provider_capabilities)
-    frozen_inputs = snapshot_revalidation_inputs(candidate, context, wire_body)
-    budget = reconcile_frozen_budget(candidate, context, wire_body,
-                                    frozen_inputs=frozen_inputs)
-    if budget.get("final_validation_failures"):
-        log_seal_violation("candidate failed final budget/source/menu proof",
-                           ",".join(budget["final_validation_failures"]))
-        raise RequestSealError("candidate failed final budget/source/menu proof: " +
-                               ",".join(budget["final_validation_failures"]))
-    candidate._frame_candidate_inputs.update(
-        byte_ceiling=budget["max_request_bytes"], token_ceiling=budget["max_prompt_tokens"],
-        measurement_identity=budget["measure_method"],
-    )
-    body = wire_body
-    if reuse:
-        from kernel_body_serialization_memo import plain_wire
-        wire, wire_digest = plain_wire(body, snapshot=True)
-    else:
-        wire = json.dumps(body).encode()
-        wire_digest = None
-    if (getattr(candidate, "_capacity_retry_compact_tool_prose", False)
-            and candidate._request_measurement.body_sha256
-            != "sha256:" + (wire_digest or hashlib.sha256(wire).hexdigest())):
-        frozen_inputs = snapshot_revalidation_inputs(candidate, context, body)
-        budget = reconcile_frozen_budget(
-            candidate, context, body, frozen_inputs=frozen_inputs,
-        )
-        if budget.get("final_validation_failures"):
-            log_seal_violation("capacity retry failed final provider budget proof",
-                               ",".join(budget["final_validation_failures"]))
-            raise RequestSealError("capacity retry failed final provider budget proof: " +
-                                   ",".join(budget["final_validation_failures"]))
-        candidate._frame_candidate_inputs.update(
-            byte_ceiling=budget["max_request_bytes"],
-            token_ceiling=budget["max_prompt_tokens"],
-            measurement_identity=budget["measure_method"],
-        )
-    if allocated is not None:
-        assert_certified_body(body, allocated)
-        if wire != allocated.wire:
-            wire_digest = None
-        wire = allocated.wire
-    candidate._assert_wire_string_hygiene(wire)
-    if allocated is not None:
-        from kernel_working_set_live import certified_visibility
-        visibility, visibility_receipt = certified_visibility(allocated)
-    else:
-        visibility, visibility_receipt = qualify_visibility(
-            candidate, context, wire, visibility, candidate.request_source_final_delivery,
-            candidate._frame_candidate_inputs["sources"],
-        )
-    from kernel_continuation_journal import journal_safe_fields
-    candidate.journal.emit("request_source_final_wire", request_id=candidate.request_id,
-                           original_request_id=getattr(capture, "_replacement_lineage", candidate.request_id),
-                           body_sha256="sha256:" + (wire_digest or hashlib.sha256(wire).hexdigest()),
-                           source_delivery=journal_safe_fields(candidate.request_source_final_delivery),
-                           dispatch=False)
-    candidate.journal.emit("read_reuse_visibility_checked", producer="kernel_read_reuse_visibility",
-                           request_id=candidate.request_id, step=candidate.step,
-                           result=visibility_receipt["result"],
-                           missing_range_count=len(visibility_receipt["missing_ranges"]),
-                           pins_added=visibility.get("pins_added", 0),
-                           body_sha256=visibility_receipt["body_sha256"], dispatch=False)
-    if visibility_receipt["result"] is not True:
-        from kernel_request_visibility import SourceVisibilityRecoveryError
-
-        raise SourceVisibilityRecoveryError(visibility, visibility_receipt)
-    candidate.journal.emit("boundary_recovery_final_source_menu_checked",
-                           producer="kernel_final_wire_allocation", request_id=candidate.request_id,
-                           step=candidate.step, phase="candidate_qualification",
-                           read_available=bool(candidate.request_source_final_delivery.get("read_tool_available")),
-                           deferred_path_count=len(candidate.request_source_final_delivery.get("deferred_paths", ())),
-                           deferred_notice_present=bool(candidate.request_source_final_delivery.get("deferred_notice_verified")),
-                           dispatch=False)
-    candidate._wire_truth_runtime = context
-    candidate._wire_truth_side_call = False
-    candidate._wire_truth_context = require_fact_context(
-        capture_context(candidate, context, body, side_call=False))
-    try:
-        check = check_wire(wire, candidate._wire_truth_context, emit=candidate.journal.emit,
-                           attempt=1, allow_done_repair=False, capture=candidate,
-                           frozen_inputs=frozen_inputs)
-    except WireTruthBlocked as blocked:
-        # Preserve source placement from the rejected, unsent candidate. The
-        # repair path must reassemble and seal a new request before dispatch.
-        blocked.source_layout_proposal = capture_candidate(
-            runtime=context, capture=candidate, body=body,
-            previous_allocation=getattr(capture, "_replacement_allocation", None),
-            request_lineage=getattr(capture, "_replacement_lineage", None),
-            **allocation_keywords(candidate),
-        ).to_bytes()
-        raise
-    if check.wire != wire or check.verdict not in {"PASS", "DISABLED"}:
-        log_seal_violation("candidate wire truth changed or rejected the proven bytes")
-        raise RequestSealError("candidate wire truth changed or rejected the proven bytes")
-    if allocated is not None:
-        assert_certified_body(body, allocated)
-    # Every body producer and proof above precedes the sole allocation capture.
-    allocation = capture_candidate(runtime=context, capture=candidate, body=body,
-                                   previous_allocation=getattr(capture, "_replacement_allocation", None),
-                                   request_lineage=getattr(capture, "_replacement_lineage", None),
-                                   **allocation_keywords(candidate))
-    if allocated is not None:
-        assert_certified_body(body, allocated)
-    metadata = {
-        "request_kind": getattr(capture, "request_kind", None),
-        "adapter": getattr(capture, "_qualified_adapter", None),
-        "request_action_contract": candidate.request_action_contract,
-        "_request_source_closure_override": candidate._request_source_closure_override,
-        "request_source_final_delivery": candidate.request_source_final_delivery,
-        "request_budget_final_wire": candidate.request_budget_final_wire,
-        "final_tool_surface": candidate.final_tool_surface,
-        "framefit5_product_validation": product_validation,
-        "runtime_authority": {name: copy.deepcopy(getattr(context, name, None))
-                              for name in ("_completion_owner_request_contract",
-                                           "_completion_owner_dispatch_tools",
-                                           "completion_menu", "offered_tools")},
-        "request_extensions": extensions, "visibility_check": visibility,
-        "visibility_receipt": visibility_receipt,
-        "host_contribution": getattr(candidate, "release_precomposed_host_text", None),
-    }
-    if allocated is not None:
-        metadata["working_set_assignment_digest"] = allocated.assignment_digest
-    record = QualifiedRequest(
-        request_id=capture.request_id, wire=wire,
-        body_digest=wire_digest or hashlib.sha256(wire).hexdigest(), allocation=allocation,
-        metadata=freeze(metadata), binding=freeze(runtime.binding()),
-        input_digest=input_digest, owner_presentation=candidate.owner_presentation,
-        deadline=deadline, lineage=allocation.identity["request_lineage"],
-        measurement=candidate._request_measurement,
-    )
-    candidate.frame_request_allocation = allocation
-    candidate.framefit5_product_validation = product_validation
-    record.validate(candidate, context, body)
-    # Snapshot can fail on identity drift, so construct it before publication.
-    candidate.qualified_request = record
-    preparation = PreparationInput.capture(candidate, context, body)
+        candidate, context, result = recovered_wire
+        publish_layout_record(candidate)
+    record, body, metadata, allocation, check, preparation = result
     from kernel_request_candidate import runtime_authority_fields
     runtime_updates = {name: copy.deepcopy(getattr(context, name))
                        for name in runtime_authority_fields(context) if hasattr(context, name)}
@@ -691,6 +976,8 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         "_frame_candidate_counter": candidate._frame_candidate_counter,
         "_frame_candidate_fallback_fit": candidate._frame_candidate_fallback_fit,
         "_frame_candidate_inputs": copy.deepcopy(candidate._frame_candidate_inputs),
+        "_hero_output_reserve_reduced": copy.deepcopy(
+            getattr(candidate, "_hero_output_reserve_reduced", None)),
         "_code_bookmark_transition": copy.deepcopy(
             getattr(candidate, "_code_bookmark_transition", (False, []))),
         "_tokenize_endpoint": candidate._tokenize_endpoint,
@@ -698,6 +985,22 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     }
     if allocated is not None:
         capture_updates["_working_set_certificate"] = allocated.rendered.certificate
+        if getattr(candidate, "_working_set_byte_ceilings", None) is not None:
+            capture_updates["_working_set_byte_ceilings"] = candidate._working_set_byte_ceilings
+            capture_updates["_working_set_recovery_exact"] = getattr(
+                candidate, "_working_set_recovery_exact", False)
+        if recovery == "floor" or allocated.rendered.certificate.snapshot.guaranteed_floor:
+            capture_updates["_guaranteed_floor_used"] = True
+        if recovery == "floor" or allocated.rendered.certificate.snapshot.omission_notice:
+            capture_updates["_framefit5_newest_user_suffix"] = copy.deepcopy(
+                candidate._framefit5_newest_user_suffix)
+        # A normal allocator choice remains the working set's menu on later
+        # sends. Compacting a rejected legacy request before a bounded provider
+        # retry is a one-request normalization, not a new run-wide choice.
+        retry_normalization = (getattr(candidate, "_capacity_retry_limits", None) is not None
+                               and not allocated.rendered.certificate.snapshot.source_first)
+        capture_updates["_working_set_compact_tool_prose"] = (
+            getattr(candidate, "_capacity_retry_compact_tool_prose", False) and not retry_normalization)
     # A subframe's sealed frame carries the owner protocol of the final (rebound)
     # contract; the live host frame must project that same protocol, or every
     # later validation of this sealed request replans forever. Allocator-ON only.
@@ -718,11 +1021,13 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                          allocation_digest=allocation.digest,
                          generation=allocation.identity["generation"], dispatch=False)
     gate = getattr(capture, "_qualified_request_gate", None)
-    if callable(gate):
+    if callable(gate) and recovered_wire is None:
         gate(record, capture, runtime)
     record.validate(capture, runtime, body)
     if allocated is not None:
         assert_certified_body(body, allocated)
+    if measurement_trial is not None:
+        measurement_trial.commit()
     # Internal candidate construction may have no enclosing adapter. It does
     # not grant transport admission; physical send requires a bound gate.
     capture._qualified_request_gate_passed = callable(gate)

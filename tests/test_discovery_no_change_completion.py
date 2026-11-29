@@ -92,11 +92,13 @@ def test_empty_discovery_done_without_a_named_read_path_refuses_once(tmp_path: P
     assert case.summary.get("succeeded") is False
     assert not case.summary.get("verification")
     terminal = case.summary.get("engine_terminal") or {}
+    assert terminal["reason_code"] == "DISCOVERY_SCOPE_NEEDS_TARGET"
     assert terminal.get("candidate_paths") == []
     message = str(terminal.get("message", ""))
     assert "No files changed" in message
     assert message.count("done refused") == 1
     assert "no product file has been changed yet" in message
+    assert "--target PATH" in message and "--edit PATH" in message
     assert json.loads(case.process.stdout) == case.summary
 
     assert len(case.requests) == 2  # one read and one done/refusal, no second done

@@ -1,0 +1,68 @@
+"""Threaded storage checks using a barrier rather than time delays."""
+
+import threading
+import unittest
+
+from migration import MemoryProfileStore
+
+
+class StoreConcurrencyTests(unittest.TestCase):
+    def test_simultaneous_unique_inserts_are_all_visible(self):
+        store = MemoryProfileStore()
+        worker_count = 8
+        gate = threading.Barrier(worker_count)
+        errors = []
+        errors_lock = threading.Lock()
+
+        def insert_one(profile_id):
+            try:
+                gate.wait(timeout=2)
+                store.insert(profile_id, {"display_name": f"Person {profile_id}"})
+            except BaseException as exc:
+                with errors_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=insert_one, args=(profile_id,))
+            for profile_id in range(1, worker_count + 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(store.count(), worker_count)
+        self.assertEqual(store.list_ids(), list(range(1, worker_count + 1)))
+
+    def test_same_identifier_race_has_one_winner(self):
+        store = MemoryProfileStore()
+        gate = threading.Barrier(2)
+        outcomes = []
+        outcomes_lock = threading.Lock()
+
+        def insert_named(name):
+            gate.wait(timeout=2)
+            try:
+                store.insert(1, {"display_name": name})
+                result = "inserted"
+            except ValueError:
+                result = "duplicate"
+            with outcomes_lock:
+                outcomes.append(result)
+
+        threads = [
+            threading.Thread(target=insert_named, args=("Ada",)),
+            threading.Thread(target=insert_named, args=("Grace",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertCountEqual(outcomes, ["inserted", "duplicate"])
+        self.assertEqual(store.count(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

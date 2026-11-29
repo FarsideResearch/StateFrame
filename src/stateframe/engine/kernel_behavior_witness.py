@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -314,6 +314,22 @@ def _latest_record(records: object, clause_id: str, revision: object) -> Mapping
 def _passed_record(records: object, clause_id: str, revision: object) -> bool:
     latest = _latest_record(records, clause_id, revision)
     return latest is not None and _text(latest.get("result")).upper() == "PASS"
+
+
+def current_case_results(runtime: object, clauses: Iterable[str]) -> tuple[str, ...]:
+    """Return host-observed case results for exact public clauses on the live binding."""
+    wanted = frozenset(clauses)
+    revision = _json_digest(_current_revision(runtime))
+    latest: dict[tuple[str, str, str], str] = {}
+    for record in _sequence(getattr(runtime, "behavior_witness_records", ())):
+        if (isinstance(record, Mapping) and record.get("admitted") is True
+                and record.get("revision_digest") == revision and record.get("revision_matches") is True
+                and record.get("observation_bridge") and record.get("receipt_id")):
+            clause, entrypoint = _text(record.get("clause")), _text(record.get("entrypoint"))
+            if clause in wanted:
+                case = _json_digest({key: record.get(key) for key in ("input", "call_args", "call_kwargs")})
+                latest[clause, entrypoint, case] = _text(record.get("result"))
+    return tuple(latest.values())
 
 
 def _typed_receipt_passes(assessment: Mapping[str, object]) -> bool:

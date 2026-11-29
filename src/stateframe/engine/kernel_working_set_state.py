@@ -28,6 +28,8 @@ MAX_RETAINED_RESIDENTS = MAX_ACTIVE_OBLIGATIONS - NATIVE_BATCH_RESERVE
 SCHEMA = "stateframe-working-set/1"
 State = Literal["DUE", "RESIDENT", "DEGRADED", "RETIRING", "DISCHARGED", "SUPERSEDED"]
 Mode = Literal["F", "D", "O"]
+PagingLayout = Literal["plain", "final_cache", "stable_first"]
+_PAGING_LAYOUTS = frozenset({"plain", "final_cache", "stable_first"})
 EVENT_KINDS = frozenset({"working_set_capture", "working_set_submission",
                         "working_set_response", "working_set_blocked"})
 # Item-1 audit rows. They are SAFE_TAIL for the resume gate, but the reducer still
@@ -80,6 +82,28 @@ def rebuild_ledger(runtime: object, records: Iterable[Mapping[str, object]]) -> 
     return ledger
 
 
+def _valid_read_cursor(identity: ReceiptIdentity, cursor: object) -> bool:
+    return valid_degradation_route(identity, {
+        "path": identity.path, "cursor": cursor, "max_lines": 1,
+    })
+
+
+def _cursor_position(cursor: object, revision: str):
+    if __package__:
+        from .kernel_working_set_recovery import _cursor_position as resolve
+    else:
+        from kernel_working_set_recovery import _cursor_position as resolve
+    return resolve(cursor, revision)
+
+
+def valid_degradation_route(identity: ReceiptIdentity, arguments: object) -> bool:
+    if __package__:
+        from .kernel_working_set_recovery import valid_degradation_route as validate
+    else:
+        from kernel_working_set_recovery import valid_degradation_route as validate
+    return validate(identity, arguments)
+
+
 @dataclass
 class ReadObligation:
     obligation_id: str
@@ -92,8 +116,12 @@ class ReadObligation:
     recovery_pin: bool = False
     superseded_by: str | None = None
     previous_mode: Mode | None = None
+    degraded_cursor: str | None = None
 
     def validate(self) -> None:
+        if self.degraded_cursor is not None and not _valid_read_cursor(
+                self.identity, self.degraded_cursor):
+            raise ValueError("invalid accepted read continuation")
         if (not self.obligation_id or not self.capture_ids
                 or len(set(self.capture_ids)) != len(self.capture_ids)
                 or not all(isinstance(c, str) and c for c in self.capture_ids)
@@ -117,7 +145,9 @@ class WorkingSetState:
         self.use_ordinal = 0
         self.capture_index_root: str | None = None
         self.pending: dict[str, dict[str, object]] = {}
+        self.compact_tool_prose = False
         self.accepted_exposure_id: str | None = None
+        self.paging_layout: PagingLayout | None = None
         self.overflow_count = 0
         self.suspension = None
         # Journal position of the last reduced read audit row; makes replay of
@@ -144,13 +174,22 @@ class WorkingSetState:
         return tuple(sorted(self._active.values(), key=lambda o: o.admission_ordinal))
 
     def checkpoint(self) -> dict[str, object]:
+        paging_layout = getattr(self, "paging_layout", None)
+        active = []
+        for obligation in self.active_obligations():
+            row = asdict(obligation)
+            if obligation.degraded_cursor is None:
+                row.pop("degraded_cursor")
+            active.append(json.loads(json.dumps(row)))
         return {"schema": SCHEMA,
-                "active": [json.loads(json.dumps(asdict(o))) for o in self.active_obligations()],
+                "active": active,
                 **{key: copy.deepcopy(getattr(self, key)) for key in (
                     *CHECKPOINT_COUNTERS, "capture_index_root", "pending",
                     "accepted_exposure_id")},
                 "open_read_attempt": self.open_read_attempt,
                 "interrupted_reads": list(self.interrupted_reads),
+                **({"paging_layout": paging_layout} if paging_layout is not None else {}),
+                **({"compact_tool_prose": True} if self.compact_tool_prose else {}),
                 "suspension": self.suspension.document() if self.suspension else None}
 
     @classmethod
@@ -158,8 +197,18 @@ class WorkingSetState:
         state = cls()
         if not isinstance(document, Mapping) or document.get("schema") != SCHEMA:
             raise ValueError("invalid working-set checkpoint schema")
-        if set(document) != set(state.checkpoint()):
+        optional = {"paging_layout", "compact_tool_prose"}
+        if set(document) - optional != set(state.checkpoint()):
             raise ValueError("invalid working-set checkpoint fields")
+        paging_layout = document.get("paging_layout")
+        if "paging_layout" in document and (
+                not isinstance(paging_layout, str) or paging_layout not in _PAGING_LAYOUTS):
+            raise ValueError("invalid accepted paging layout")
+        state.paging_layout = paging_layout
+        compact = document.get("compact_tool_prose", False)
+        if "compact_tool_prose" in document and compact is not True:
+            raise ValueError("invalid working-set checkpoint fields")
+        state.compact_tool_prose = compact
         for name in CHECKPOINT_COUNTERS:
             value = document[name]
             if type(value) is not int or value < 0:
@@ -206,8 +255,13 @@ class WorkingSetState:
             raise ValueError("invalid working-set pending submission")
         for request_id, row in pending.items():
             if (not isinstance(request_id, str) or not request_id
-                    or set(row) not in ({"body_sha256", "ordinal", "assignments"},
-                                        {"body_sha256", "ordinal", "assignments", "transport_attempt_id"})
+                    or not isinstance(row, dict)
+                    or set(row) - {"paging_layout", "transport_attempt_id"} !=
+                       {"body_sha256", "ordinal", "assignments"}
+                    or ("paging_layout" in row and (
+                        not isinstance(row["paging_layout"], str)
+                        or row["paging_layout"] not in _PAGING_LAYOUTS
+                        or "transport_attempt_id" not in row))
                     or ("transport_attempt_id" in row and (
                         not isinstance(row["transport_attempt_id"], str) or not row["transport_attempt_id"]))
                     or type(row["ordinal"]) is not int or row["ordinal"] != state.logical_ordinal
@@ -219,6 +273,10 @@ class WorkingSetState:
                         or not isinstance(assignment.get("capture_ids"), (tuple, list))
                         or not set(assignment["capture_ids"]) <= set(state._active[oid].capture_ids)):
                     raise ValueError("invalid working-set assignment")
+                if "degraded_cursor" in assignment and (
+                        assignment["mode"] != "D" or not _valid_read_cursor(
+                            state._active[oid].identity, assignment["degraded_cursor"])):
+                    raise ValueError("invalid working-set pending continuation")
         state.pending = copy.deepcopy(pending)
         if document["suspension"] is not None:
             if __package__:
@@ -276,9 +334,10 @@ class WorkingSetState:
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("read audit row without attempt id")
         if record["kind"] == "read_attempt":
-            if self.open_read_attempt is not None:
-                self._interrupt_open_read()
-            self.open_read_attempt = attempt_id
+            if record.get("dispatched") is not False:
+                if self.open_read_attempt is not None:
+                    self._interrupt_open_read()
+                self.open_read_attempt = attempt_id
         elif attempt_id == self.open_read_attempt:
             self.open_read_attempt = None
         self.read_sequence = sequence
@@ -357,22 +416,89 @@ class WorkingSetState:
 
     def _submission(self, event: Mapping[str, object]) -> None:
         request_id = event["request_id"]
+        if "compact_tool_prose" in event and event["compact_tool_prose"] is not True:
+            raise ValueError("invalid working-set tool prose mode")
         previous = self.pending.get(request_id)
         attempt_id = event.get("transport_attempt_id")
+        paging_layout = event.get("paging_layout")
+        if paging_layout is not None and (
+                not isinstance(paging_layout, str) or paging_layout not in _PAGING_LAYOUTS
+                or attempt_id is None
+                or not isinstance(event["body_sha256"], str)
+                or len(event["body_sha256"]) != 64
+                or any(c not in "0123456789abcdef" for c in event["body_sha256"])):
+            raise ValueError("paging layout requires a bound transport attempt and body digest")
         if attempt_id is not None and (not isinstance(attempt_id, str) or not attempt_id):
             raise ValueError("invalid working-set transport attempt")
+
+        byte_wall_degraded = event.get("byte_wall_degraded", ())
+        if (not isinstance(byte_wall_degraded, (tuple, list))
+                or not all(isinstance(oid, str) and oid for oid in byte_wall_degraded)
+                or len(set(byte_wall_degraded)) != len(byte_wall_degraded)
+                or not set(byte_wall_degraded) <= set(event["modes"])):
+            raise ValueError("invalid byte-wall degraded obligations")
+        byte_wall_degraded = set(byte_wall_degraded)
+        degraded_reads = event.get("degraded_reads", ())
+        if (not isinstance(degraded_reads, (tuple, list))
+                or any(not isinstance(oid, str) or event["modes"].get(oid) != "D"
+                       for oid in degraded_reads)
+                or (degraded_reads and paging_layout is None)):
+            raise ValueError("degraded reads require paged submission authority")
+        degraded_reads = set(degraded_reads)
+        degradation_receipts = event.get("degradation_receipts", {})
+        if not isinstance(degradation_receipts, Mapping):
+            raise ValueError("invalid working-set degradation receipts")
+
         if previous is not None and (attempt_id is None
                 or attempt_id == previous.get("transport_attempt_id")):
             if previous["body_sha256"] != event["body_sha256"]:
                 raise ValueError("working-set submitted wire changed")
+            if previous.get("paging_layout") != paging_layout:
+                raise ValueError("working-set submitted paging layout changed")
             return
+
         assignments = {}
+        used_degradation_receipts = set()
         for oid, mode in event["modes"].items():
+            cursor = None
             entry = self._active[oid]
             if mode not in {"F", "D", "O"}:
                 raise ValueError("invalid working-set mode")
-            if (entry.state == "DUE" or entry.recovery_pin) and mode != "F":
-                raise ValueError("fresh debt and recovery pins are F-only")
+            degraded_fresh = (oid in byte_wall_degraded and entry.state == "DUE"
+                              and not entry.recovery_pin and mode == "D")
+            if oid in byte_wall_degraded and not degraded_fresh:
+                raise ValueError("byte-wall degradation requires fresh unpinned debt")
+            receipt = degradation_receipts.get(oid)
+            receipted_degradation = False
+            if entry.state == "DUE" and mode != "F":
+                if mode != "D":
+                    raise ValueError("fresh debt is F-only except for certified degradation")
+                if isinstance(receipt, Mapping):
+                    if (receipt.get("path") != entry.identity.path
+                            or receipt.get("revision") != entry.identity.revision
+                            or receipt.get("reason") != "byte_cap"
+                            or not valid_degradation_route(
+                                entry.identity, receipt.get("read_arguments"))):
+                        raise ValueError("fresh debt degradation receipt differs from source")
+                    receipted_degradation = True
+                    used_degradation_receipts.add(oid)
+                    if receipt.get("prefix_delivered") is True:
+                        args = receipt["read_arguments"]
+                        cursor = args.get("cursor")
+                        if cursor is None:
+                            digest = entry.identity.revision.removeprefix("sha256:")
+                            cursor = f"read1:{digest}:{args['start_line']}:{args.get('column', 0)}"
+                        if not _valid_read_cursor(entry.identity, cursor):
+                            raise ValueError("fresh prefix lacks a valid continuation")
+                elif oid not in degraded_reads and not degraded_fresh:
+                    raise ValueError("fresh debt degradation requires certified page authority")
+            elif receipt is not None:
+                raise ValueError("working-set degradation receipt is not for fresh debt")
+            if entry.recovery_pin and mode != "F":
+                raise ValueError("recovery pins are F-only")
+            if (entry.state == "DUE" and mode != "F"
+                    and not (oid in degraded_reads or degraded_fresh or receipted_degradation)):
+                raise ValueError("fresh debt degradation lacks certified authority")
             if entry.state == "RETIRING" and mode == "D":
                 # Retirement is O; a resident without a valid retirement
                 # representation (protected, or no recovery route) stays F and
@@ -383,26 +509,33 @@ class WorkingSetState:
                     or (entry.state != "DUE" and entry.previous_mode is not None
                         and ranks[mode] > ranks[entry.previous_mode])):
                 raise ValueError("promotion requires a reread or recovery")
-            assignments[oid] = {"mode": mode, "capture_ids": list(entry.capture_ids)}
+            assignments[oid] = {"mode": mode, "capture_ids": list(entry.capture_ids),
+                                **({"degraded_cursor": cursor} if cursor else {})}
+        if set(degradation_receipts) != used_degradation_receipts:
+            raise ValueError("working-set degradation receipt is unused")
+        self.compact_tool_prose |= event.get("compact_tool_prose") is True
         if previous is None:
             self.logical_ordinal += 1
         # A physical retry replaces pending authority without aging obligations.
         self.pending = {request_id: {"body_sha256": event["body_sha256"],
             "ordinal": self.logical_ordinal, "assignments": assignments,
+            **({"paging_layout": paging_layout} if paging_layout is not None else {}),
             **({"transport_attempt_id": attempt_id} if attempt_id is not None else {})}}
 
     def _response(self, event: Mapping[str, object]) -> None:
         request_id = event["request_id"]
         submitted = self.pending.get(request_id)
         if (submitted is None or submitted["body_sha256"] != event["body_sha256"]
-                or (event.get("transport_attempt_id") is not None
-                    and event["transport_attempt_id"] != submitted.get("transport_attempt_id"))):
+                or ((event.get("transport_attempt_id") is not None or "paging_layout" in submitted)
+                    and event.get("transport_attempt_id") != submitted.get("transport_attempt_id"))):
             return
         disposition = event["disposition"]
         if disposition not in {"accepted", "failed", "discarded"}:
             raise ValueError("invalid response disposition")
         if disposition == "accepted":
             self.accepted_exposure_id = event["response_id"]
+            if getattr(self, "paging_layout", None) is None:
+                self.paging_layout = submitted.get("paging_layout")
             kept = []
             for oid, assignment in submitted["assignments"].items():
                 entry = self._active.get(oid)
@@ -412,6 +545,12 @@ class WorkingSetState:
                 if entry.state == "RETIRING" and mode == "F":
                     kept.append(entry)
                 entry.previous_mode = mode
+                if "degraded_cursor" in assignment:
+                    cursor = assignment["degraded_cursor"]
+                    previous = _cursor_position(entry.degraded_cursor, entry.identity.revision)
+                    current = _cursor_position(cursor, entry.identity.revision)
+                    if previous is None or current[:2] > previous[:2]:
+                        entry.degraded_cursor = cursor
                 self.use_ordinal += 1
                 entry.last_use_ordinal = self.use_ordinal
                 entry.recovery_pin = False
@@ -458,10 +597,22 @@ def record_capture(runtime: object, capture: ReadCapture, *, recovery_pin: bool 
 
 
 def record_submission(runtime: object, *, request_id: str, body_sha256: str,
-                      modes: Mapping[str, Mode], transport_attempt_id: str | None = None) -> None:
+                      modes: Mapping[str, Mode], transport_attempt_id: str | None = None,
+                      paging_layout: PagingLayout | None = None,
+                      degraded_reads: tuple[str, ...] = (),
+                      byte_wall_degraded: tuple[str, ...] = (),
+                      degradation_receipts: Mapping[str, object] | None = None,
+                      compact_tool_prose: bool = False,
+                      delivered_reads: tuple[Mapping[str, object], ...] = ()) -> None:
     emit_event(runtime, "working_set_submission", request_id=request_id,
                body_sha256=body_sha256, modes=dict(modes),
-               **({"transport_attempt_id": transport_attempt_id} if transport_attempt_id is not None else {}))
+               **({"degraded_reads": list(degraded_reads)} if degraded_reads else {}),
+               **({"paging_layout": paging_layout} if paging_layout is not None else {}),
+               **({"transport_attempt_id": transport_attempt_id} if transport_attempt_id is not None else {}),
+               **({"compact_tool_prose": True} if compact_tool_prose else {}),
+               **({"delivered_reads": list(delivered_reads)} if delivered_reads else {}),
+               **({"degradation_receipts": dict(degradation_receipts)} if degradation_receipts else {}),
+               **({"byte_wall_degraded": list(byte_wall_degraded)} if byte_wall_degraded else {}))
 
 
 def record_response(runtime: object, *, request_id: str, response_id: str,
@@ -473,7 +624,7 @@ def record_response(runtime: object, *, request_id: str, response_id: str,
 
 
 def observe_submission(runtime: object, capture: object, wire: bytes, *,
-                       transport_attempt_id: str | None = None) -> None:
+                        transport_attempt_id: str | None = None) -> None:
     if not enabled():
         return
     if __package__:
@@ -483,6 +634,11 @@ def observe_submission(runtime: object, capture: object, wire: bytes, *,
     if not is_auxiliary(capture):
         certificate = getattr(capture, "_working_set_certificate", None)
         modes = {}
+        byte_wall_degraded = []
+        paging_layout = None
+        degraded_reads = []
+        degradation_receipts = {}
+        delivered_reads = []
         if certificate is not None:
             from kernel_working_set_proof import verify_certificate
             if certificate.snapshot.request_id != capture.request_id:
@@ -491,15 +647,72 @@ def observe_submission(runtime: object, capture: object, wire: bytes, *,
             names = {"FULL": "F", "DEGRADED": "D", "DEFERRED": "O"}
             selected = dict(certificate.assignment)
             active = {o.obligation_id for o in state_for(runtime).active_obligations()}
-            for slot in certificate.snapshot.sources:
+            snapshot = certificate.snapshot
+            degraded_slots = set(snapshot.byte_wall_degraded_slots)
+            for slot in snapshot.sources:
                 for oid in slot.obligation_ids:
-                    if oid in active:
-                        modes[oid] = names[selected[slot.key]]
-            if set(modes) != active:
+                    if oid not in active:
+                        continue
+                    modes[oid] = names[selected[slot.key]]
+                    if slot.key in degraded_slots:
+                        byte_wall_degraded.append(oid)
+                    elif selected[slot.key] == "DEGRADED" and slot.state == "DUE":
+                        witness = next(w for w in certificate.witnesses if w.slot_id == slot.key)
+                        degradation_receipts[oid] = {
+                            "path": slot.identity.path,
+                            "revision": slot.identity.revision,
+                            "reason": "byte_cap",
+                            "read_arguments": json.loads(witness.recovery_arguments),
+                            **({"prefix_delivered": True} if witness.payload_end is not None else {}),
+                        }
+            # Omitted obligations remain active and receive no exposure.
+            if set(modes) != active and not snapshot.omission_notice:
                 raise ValueError("certificate does not cover active obligations")
+            if certificate.paging_active:
+                if not degraded_slots:
+                    paging_layout = certificate.layout
+                paged = {page.witness.parent_slot_id: page.degrade_read
+                         for page in snapshot.source_pages}
+                for slot in snapshot.sources:
+                    if slot.key in paged and slot.key not in degraded_slots:
+                        for oid in slot.obligation_ids:
+                            if oid not in modes:
+                                continue
+                            if paged[slot.key] and slot.state in {"DUE", "RESIDENT", "DEGRADED"}:
+                                modes[oid] = "D"
+                                degraded_reads.append(oid)
+                            else:
+                                modes.pop(oid, None)
+            if snapshot.source_first:
+                slots = {slot.key: slot for slot in snapshot.sources if slot.capture_ids}
+                for witness in certificate.witnesses:
+                    slot = slots.get(witness.slot_id)
+                    if slot is None or witness.payload_start is None:
+                        continue
+                    count = dict(snapshot.degrade_excerpts).get(slot.key)
+                    delivered = slot.payload if count is None else slot.payload[:count]
+                    lines = delivered.splitlines(keepends=True)
+                    identity = slot.identity
+                    size = witness.payload_end - witness.payload_start
+                    delivered_reads.append({
+                        "capture_ids": list(slot.capture_ids), "path": identity.path,
+                        "revision": identity.revision, "mode": witness.mode,
+                        "range": {"start_line": identity.first_line,
+                                  "end_line": identity.first_line + max(0, len(lines) - 1)},
+                        "message_index": witness.message_index,
+                        "payload_start": witness.payload_start, "payload_end": witness.payload_end,
+                        "source_byte_start": identity.byte_start,
+                        "source_byte_end": (identity.byte_start + size
+                                            if identity.byte_start is not None else None),
+                    })
         record_submission(runtime, request_id=capture.request_id,
                           body_sha256=hashlib.sha256(wire).hexdigest(), modes=modes,
-                          transport_attempt_id=transport_attempt_id)
+                          transport_attempt_id=transport_attempt_id, paging_layout=paging_layout,
+                          degraded_reads=tuple(degraded_reads),
+                          byte_wall_degraded=tuple(byte_wall_degraded),
+                          degradation_receipts=degradation_receipts,
+                          delivered_reads=tuple(delivered_reads),
+                          compact_tool_prose=getattr(capture, "_working_set_compact_tool_prose", False))
 
 
 def observe_response(runtime: object, capture: object, *, disposition: str,

@@ -86,7 +86,7 @@ def test_gate_never_runs_with_the_allocator_off(
     from probes.react_repair import _unit_edit_needs_sent_view
 
     owned = _owned_file(tmp_path)
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     assert _unit_edit_needs_sent_view(_unit({PATH}), op="edit", path=PATH, file=owned) is False
     monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
     assert _unit_edit_needs_sent_view(_unit({PATH}), op="edit", path=PATH, file=owned) is True
@@ -109,8 +109,8 @@ def test_gate_skips_missing_and_symlinked_owned_paths(
 
 def test_created_path_edit_is_outside_the_gate_by_documented_scope(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import kernel_unit_policy
     from probes.react_repair import _unit_edit_needs_sent_view
+    from test_unit_visibility import policy
 
     monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
     owned = _owned_file(tmp_path)
@@ -122,7 +122,7 @@ def test_created_path_edit_is_outside_the_gate_by_documented_scope(
     assert _unit_edit_needs_sent_view(unit, op="edit", path=PATH, file=owned) is True
     # The scope rests on this: a unit edits only through tools anchored on current bytes.
     # A new unit edit tool must revisit the created-path exclusion (CHANGELOG, helper docstring).
-    assert kernel_unit_policy._MUTATING_TOOLS == {"str_replace", "insert_before", "file_create"}
+    assert policy((PATH,)).mutating_tools == {"str_replace", "insert_before", "file_create"}
 
 
 def test_edit_gate_refusal_path_never_dereferences_capture_directly() -> None:

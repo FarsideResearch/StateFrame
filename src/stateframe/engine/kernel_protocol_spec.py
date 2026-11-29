@@ -58,6 +58,24 @@ class EventRef:
 
 _SWITCH_REFS = (
     SwitchRef(
+        "STATEFRAME_WORKING_SET_ALLOCATOR", "kernel_read_receipts", "enabled",
+        ("off", "on"), "on", "certify provider source allocation",
+    ),
+    SwitchRef(
+        "STATEFRAME_DELIVER_REQUESTED_BYTES", "kernel_gate_switches",
+        "deliver_requested_bytes_enabled", ("off", "on"), "on",
+        "deliver requested source bytes", "DELIVER_REQUESTED_BYTES_ENV",
+    ),
+    SwitchRef(
+        "STATEFRAME_SOURCE_WORKING_SET", "kernel_stateframe_f4", "source_working_set_enabled",
+        ("off", "on"), "on", "carry the source working set", "SOURCE_WORKING_SET_ENV",
+    ),
+    SwitchRef(
+        "STATEFRAME_HERO_SOURCE_EVIDENCE", "kernel_read_receipts", "hero_source_evidence_enabled",
+        ("off", "on"), "on",
+        "prioritize whole task source and public check evidence", "HERO_SOURCE_EVIDENCE_ENV",
+    ),
+    SwitchRef(
         "STATEFRAME_PAGE_LOG", "kernel_stateframe_page_log", "mode",
         ("off", "shadow", "on"), "off",
         "render typed cache pages and frame deltas inside C4c before sealing", "MODE_ENV",
@@ -294,6 +312,11 @@ _SWITCH_REFS = (
         "STATEFRAME_STALL_OBSERVATION", "kernel_lean", "stall_observation_enabled",
         ("off", "on"), "off", "one bounded observation after three unproductive source queries",
         "STALL_ENV",
+    ),
+    SwitchRef(
+        "STATEFRAME_SIBLING_CUE", "kernel_sibling_cue", "mode",
+        ("off", "on"), "off", "one public sibling method as convention evidence after two no-edit rounds",
+        "MODE_ENV",
     ),
     SwitchRef(
         "STATEFRAME_TEST_RUN_SPANS", "kernel_test_run_spans", "mode",

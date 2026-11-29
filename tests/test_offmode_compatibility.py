@@ -63,6 +63,39 @@ def test_disabled_source_window_never_imports_mutation_runtime(tmp_path, monkeyp
     assert runtime._request_source_closure["new_output_target"] == "output/result.txt"
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_materialized_report_stays_out_of_automatic_source_evidence(
+        tmp_path, monkeypatch, declared):
+    from kernel_frame_source_snapshot import frame_source_snapshot
+    from kernel_request_source_window import verify_final_source_delivery
+
+    monkeypatch.setenv("STATEFRAME_MUTATIONS", "authored")
+    monkeypatch.setattr(mutations, "_active", object())
+    target = tmp_path / "reports/result.txt"
+    target.parent.mkdir()
+    target.write_text("private report content\n", encoding="utf-8")
+    runtime = SimpleNamespace(target=target, owner=SimpleNamespace(
+        root=tmp_path,
+        task_row={"msg": "Write reports/result.txt.", "new_file_roots": ["reports"] if declared else []},
+    ))
+    messages = []
+
+    assert bound_runtime_sources(messages, runtime, max_request_bytes=4096) == {
+        "changed": False, "windowed": 0, "paths": (),
+    }
+    assert messages == []
+    if declared:
+        plan = runtime._request_source_closure
+        assert plan["new_output_target"] == "reports/result.txt"
+        assert plan["units"] == []
+        assert frame_source_snapshot(runtime, plan) == {}
+        assert verify_final_source_delivery(plan, [], payload={"messages": []}, sources={})[
+            "new_output_without_source"
+        ] is True
+    else:
+        assert not hasattr(runtime, "_request_source_closure")
+
+
 @pytest.mark.parametrize("level", ("off", "prebuilt", "authored"))
 def test_new_output_closure_propagates_unavailable_editable_paths(tmp_path, monkeypatch, level):
     import kernel_request_source_window as window
@@ -199,8 +232,9 @@ def test_parity_command_compares_raw_bytes_and_exercises_resume(
     calls = []
 
     def capture(tree, python, launcher, example, repo, run_dir, *, stable_tool_head,
-                final_cache_layout, resume):
+                final_cache_layout, resume, profile_reference):
         assert final_cache_layout == "on"
+        assert profile_reference == baseline
         calls.append((tree, example, resume))
         run_dir.mkdir()
         body = b'{"a":1,"b":2}' if tree == baseline else candidate_body

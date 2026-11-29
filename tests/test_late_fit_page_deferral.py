@@ -158,6 +158,8 @@ def _finalize_case(
         return receipt
 
     with monkeypatch.context() as patch:
+        # Only the legacy sender invokes this fitter after assembling source windows.
+        patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
         patch.setenv("STATEFRAME_CODE_BOOKMARKS", "on")
         patch.setattr(narrow, "finalize_frame_candidate", finalize_with_read)
         patch.setattr(kernel_completion_owner, "_current_tool_admission",

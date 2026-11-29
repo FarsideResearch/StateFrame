@@ -287,7 +287,8 @@ def test_unit_projection_expands_location_sites_before_scoping(monkeypatch, tmp_
         scope_typed_state_for_unit(state, _planted_unit())
 
 
-def test_allocation_authority_uses_unit_scoped_sites_and_ledger(monkeypatch, tmp_path):
+@pytest.fixture
+def scoped_allocation(monkeypatch, tmp_path):
     unit = _planted_unit()
     owned_site = {"path": "pkg/reader.py", "line": 1, "revision": "sha256:reader"}
     sibling_site = {"path": "pkg/other.py", "line": 1, "revision": "sha256:sibling"}
@@ -302,7 +303,11 @@ def test_allocation_authority_uses_unit_scoped_sites_and_ledger(monkeypatch, tmp
         "last_verdict": {},
         "action_ledger": {
             "schema": "ledger/1",
-            "reads": [{"path": "pkg/other.py"}],
+            "reads": [
+                {"path": "pkg/other.py"},
+                *[{"kind": "read", "path": "pkg/reader.py", "call_id": f"owned-{n}",
+                   "content_sha256": f"{n:064x}"} for n in range(5)],
+            ],
             "edits": [],
             "applied_edits": [],
             "last_test": None,
@@ -363,6 +368,13 @@ def test_allocation_authority_uses_unit_scoped_sites_and_ledger(monkeypatch, tmp
         optional_heads={"panel": None, "dependency_revisions": {}},
     )
 
+    return allocation, runtime, request_messages, owned_site, sibling_site
+
+
+def test_allocation_authority_uses_unit_scoped_sites_and_ledger(scoped_allocation):
+    allocation, runtime, request_messages, owned_site, sibling_site = scoped_allocation
+    site_id = identity(owned_site)
+    site_inventory = allocation.site_inventory
     allocation_validation.validate_allocation_authority(
         allocation, runtime, request_messages, check_layout=False,
     )
@@ -399,6 +411,75 @@ def test_allocation_authority_uses_unit_scoped_sites_and_ledger(monkeypatch, tmp
         allocation_validation.validate_allocation_authority(
             allocation, runtime, request_messages, check_layout=False,
         )
+
+
+@pytest.mark.parametrize("minimum", [False, True], ids=["recent", "minimum"])
+def test_compact_unit_history_requires_exact_host_rows(scoped_allocation, monkeypatch, minimum):
+    from kernel_working_set_prepare import _compact_history
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    allocation, runtime, messages, *_ = scoped_allocation
+    header, encoded = messages[1]["content"].split("\n", 1)
+    payload = json.loads(encoded)
+    frame = payload["state"]["framefit5"]
+
+    def validate():
+        wire = [messages[0], {**messages[1], "content": header + "\n" + json.dumps(payload)}]
+        allocation_validation.validate_allocation_authority(allocation, runtime, wire, check_layout=False)
+
+    _compact_history(frame, minimum=minimum)
+    digest = frame["action_ledger"]["history_digest"]
+    assert digest["row_count"] == (5 if minimum else 2)
+    validate()
+    # A digest for the right call IDs cannot authorize different source bytes.
+    digest["rows_sha256"] = "f" * 64
+    with pytest.raises(FrameAllocationReplanNeeded, match="unit-scoped serialized ledger"):
+        validate()
+
+
+def test_compact_unit_history_validates_both_host_delivery_orders(scoped_allocation, monkeypatch):
+    import hashlib
+    from copy import deepcopy
+
+    from kernel_stateframe_capacity import drop_unbacked_range_pins
+    from kernel_working_set_prepare import _compact_history
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    allocation, runtime, messages, *_ = scoped_allocation
+    header, encoded = messages[1]["content"].split("\n", 1)
+    payload = json.loads(encoded)
+    frame = payload["state"]["framefit5"]
+    pin = "old line\n"
+    receipt = {
+        "pinned_range": pin,
+        "content_sha256": hashlib.sha256(pin.encode()).hexdigest(),
+        "revision": "sha256:old",
+        "lines": {"start": 1, "end": 1, "total": 1},
+    }
+    host = runtime._framefit_action_context["framefit5"]
+    host["action_ledger"]["reads"][1].update(receipt)
+    frame["action_ledger"]["reads"][0].update(receipt)
+    allocation.identity["ledger_digest"] = identity(frame["action_ledger"])
+
+    def validate(projected):
+        wire = [messages[0], {**messages[1], "content": header + "\n" + json.dumps({
+            "state": {"framefit5": projected},
+        })}]
+        allocation_validation.validate_allocation_authority(allocation, runtime, wire, check_layout=False)
+
+    delivery_first = deepcopy(frame)
+    drop_unbacked_range_pins(delivery_first["action_ledger"], messages, frame)
+    assert "pinned_range" not in delivery_first["action_ledger"]["reads"][0]
+    history_first = deepcopy(frame)
+    forged = deepcopy(frame)
+    forged["action_ledger"]["reads"][0]["pinned_range"] = "changed line\n"
+    for view in (delivery_first, history_first, forged):
+        _compact_history(view, minimum=True)
+    assert delivery_first["action_ledger"]["history_digest"] != history_first["action_ledger"]["history_digest"]
+    validate(delivery_first)
+    validate(history_first)
+    with pytest.raises(FrameAllocationReplanNeeded, match="unit-scoped serialized ledger"):
+        validate(forged)
 
 
 def test_scoped_allocation_capture_binds_host_projected_ledger(monkeypatch, tmp_path):

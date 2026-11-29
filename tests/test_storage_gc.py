@@ -18,7 +18,8 @@ from stateframe.resume import hold_run_lock
 
 def _finished_run(root, name="finished", *, result="SUBMITTED"):
     run = root / name
-    (run / "env").mkdir(parents=True)
+    run.mkdir(mode=0o700, parents=True)
+    (run / "env").mkdir()
     (run / "env/data.bin").write_bytes(b"environment" * 100)
     (run / "env/pyvenv.cfg").write_text(
         f"implementation = {sys.implementation.name}\n"

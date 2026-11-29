@@ -8,6 +8,7 @@ import threading
 
 
 _HOST = ContextVar("startup_cache_writer", default=None)
+_DEFERRED_WRITES = ContextVar("candidate_cache_writes", default=None)
 _CHILD = None
 _MAX_PENDING = 512
 _DRAIN_SECONDS = 5
@@ -112,6 +113,20 @@ def writer_scope(report, *, child=False):
             _HOST.reset(token)
 
 
+@contextmanager
+def collect_deferred_writes(cache):
+    writes = []
+    token = _DEFERRED_WRITES.set((cache, writes))
+    try:
+        yield writes
+    finally:
+        _DEFERRED_WRITES.reset(token)
+
+
 def defer(cache, write):
+    staged = _DEFERRED_WRITES.get()
+    if staged is not None and cache == staged[0]:
+        staged[1].append((cache, write))
+        return True
     writer = active_writer()
     return writer.submit(cache, write) if writer is not None else write()

@@ -1,0 +1,1241 @@
+{
+ "request": 16,
+ "turn": 32,
+ "request_id": "d96e1d7ef45a1164ba3b",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: online profile schema migration\n\nReplace the all-at-once cutover with an online migration from `display_name`\nto `first_name` and `last_name`. Existing readers and writers must keep working\nwhile rows are being converted. Progress must survive process reconstruction,\nand the migration must remain reversible after modern writes begin.\n\n## Public interfaces\n\nAdd `OnlineMigration(store, repository=None)` with `start()`,\n`backfill(limit)`, `finish()`, `rollback()`, and `status()` methods. `start`,\n`finish`, `rollback`, and `status` return `MigrationStatus`; `backfill` returns\n`BackfillProgress`. `MigrationPhase` has the values `legacy`, `backfilling`,\nand `modern`. `BackfillProgress` exposes `examined`, `migrated`, `cursor`, and\n`complete`. Define `OnlineMigration` in `migration.runner` and export it,\n`MigrationError`, `SchemaMismatch`, and `BackfillProgress` from `migration`.\n\nUse the existing `MemoryProfileStore` as the injectable storage contract. Its\n`transaction()` boundary is atomic. `inject_crash(boundary, commit_number=1)`\ncounts successive store transactions reaching a commit boundary after arming,\nstarting at 1, and is one-shot. `boundary` is `before_commit` or\n`after_commit`. The selected transaction raises `InjectedCrash`; a\n`before_commit` crash persists none of its changes, while an `after_commit`\ncrash raises only after every mutation in that transaction is durable.\nReconstructing `OnlineMigration` with the same store\nrepresents process restart. Tests may inject a barrier-controlled store;\nelapsed sleeps are not part of the contract. When `repository` is omitted,\nthe migration creates a `ProfileRepository` over `store`; a supplied\nrepository must use the same store or construction raises `ValueError`.\n\nThe existing `ProfileRepository.create(profile_id, display_name)`,\n`update_display_name(profile_id, display_name)`, `read(profile_id)`,\n`delete(profile_id)`, `list_profiles()`, and `OfflineMigration.run()` remain\npublic. Name canonicalization stays as documented in `repo/README.md`.\n\n## Requirements\n\n1. A fresh store is in schema version 1 and phase `legacy`. In that phase a\n   profile row has `display_name`, and repository create, update, and read\n   retain their existing behavior. `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\")`. `status()` returns the current store\n   `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`,\n   cursor zero, and high-water zero.\n2. `start()` in phase `legacy` requires schema version 1, records the largest\n   profile id present as `high_water` (zero for an empty store), sets phase to\n   `backfilling`, and returns a status with cursor zero. The schema version\n   remains 1. It does not change or remove any profile row. Calling `start()`\n   again while `backfilling` returns\n   the existing status without resetting progress or `high_water`.\n3. Calling `start()` in phase `modern`, or starting from a schema version\n   other than 1 while phase is `legacy`, raises `MigrationError` without\n   changing rows, schema version, or status.\n4. While phase is `backfilling`, schema version remains 1 and\n   `SchemaCatalog.columns` is exactly\n   `(\"profile_id\", \"display_name\", \"first_name\", \"last_name\")`. Every\n   successful repository create or update stores the same canonical name in\n   both `display_name` and the normalized\n   `first_name`/`last_name` fields. This applies to identifiers above\n   `high_water` as well as existing identifiers.\n5. While phase is `backfilling`, `read()` uses normalized fields when both are\n   present. If either normalized field is absent and `display_name` exists,\n   it reads the legacy value. If both normalized fields are present but the\n   pair is invalid under clause 7, it raises `SchemaMismatch` even when a\n   valid legacy value is also present. If no complete usable representation\n   exists, it raises `SchemaMismatch`.\n6. `backfill(limit)` requires phase `backfilling` and a positive integer\n   `limit`; booleans and floats are not integers for this validation. It\n   examines at most `limit` existing profile ids greater than the saved cursor\n   and no greater than `high_water`, in ascending numeric order. It reports\n   the number examined and the number of rows whose two normalized fields\n   were not both present before the call. Outside `backfilling`, it raises\n   `MigrationError` without changing data or status.\n7. A normalized name pair is valid when both fields are strings,\n   `first_name` is exactly one non-whitespace token, and `last_name` is empty\n   or equals `\" \".join(last_name.split())`; `first_name` must also equal\n   `\" \".join(first_name.split())`. An examined row with a valid pair is not\n   counted as migrated and its current name is not overwritten. A row with\n   absent or partial normalized fields and a valid legacy value gains a\n   complete pair derived from that value. A complete but invalid pair, or an\n   absent or partial pair without a valid legacy value, raises\n   `SchemaMismatch` and changes nothing.\n8. The returned cursor is the last examined id; if there are no remaining\n   ids, it becomes `high_water`. `complete` is true exactly when no unexamined\n   id at or below `high_water` remains. A deleted row is not recreated.\n9. Row changes and checkpoint changes for one `backfill` call are atomic. A\n   `before_commit` crash leaves all rows and the saved cursor as they were\n   before that call. An `after_commit` crash leaves all row changes and the\n   advanced cursor durable together. Reconstructed migration state resumes\n   after the last committed cursor without skipping an unconverted row.\n10. A malformed legacy row makes `backfill` raise `SchemaMismatch`; no row in\n   that call is partially changed and the cursor does not advance.\n11. Repository writes and a backfill call may overlap. Their row changes are\n    serialized by the store. If the repository write commits later, its value\n    is the final value. If backfill commits later, it must detect an already\n    dual-written row and preserve that value. In either order, the legacy and\n    normalized representations agree with the latest committed repository\n    write; backfill must not restore a superseded name.\n12. For an empty store, `start()` records high-water zero and the first\n    positive-limit `backfill()` returns complete progress with zero examined,\n    zero migrated, and cursor zero.\n13. `finish()` is allowed only in phase `backfilling`, after all ids through\n    `high_water` are examined and every current row has valid normalized\n    fields. It atomically removes `display_name` from all rows, sets schema\n    version 2, sets phase `modern`, and returns status with cursor equal to\n    `high_water`. If the preconditions fail, it raises `MigrationError` and\n   changes nothing. With `high_water` zero, the all-ids-examined precondition\n   is true at cursor zero without a prior backfill call. Calling `finish()`\n   again in `modern` is an idempotent no-op returning the current status.\n14. In phase `modern`, repository create and update write only normalized\n    columns, and read uses those columns. An invalid normalized pair raises\n    `SchemaMismatch`. Schema version is 2 and `SchemaCatalog.columns` is\n    exactly `(\"profile_id\", \"first_name\", \"last_name\")`.\n15. `rollback()` from `backfilling` or `modern` atomically converts every row\n    to the legacy shape and sets schema version 1 and phase `legacy`. For a\n    row with valid normalized fields, those fields define its canonical\n    `display_name`; otherwise a valid legacy field is canonicalized using the\n    existing name codec and retained. It removes\n    normalized columns and resets cursor and high-water to zero. Profile ids\n    and public `Profile` values are preserved. Calling `rollback()` in\n    `legacy` is an idempotent no-op.\n16. If rollback encounters a row with neither usable representation, it\n    raises `SchemaMismatch` and leaves all rows, schema metadata, and progress\n    unchanged.\n17. A before-commit crash during `finish()` or `rollback()` changes nothing;\n    an after-commit crash leaves the complete new phase, schema version, and\n    row shapes visible together. Reconstructed components read that committed\n    state consistently.\n18. `OfflineMigration.run()` remains a no-op when schema version is 2. It\n    raises `MigrationError` without modifying data if called during phase\n    `backfilling`; its existing version-1 all-at-once behavior otherwise\n    remains compatible.\n19. Invalid limits, invalid phase transitions, malformed rows, and crashes\n    must not leave a partially advanced schema or progress record.\n20. Repository create, update, and delete operations are serialized with\n    `start()`, `finish()`, and `rollback()`. A write committed before a phase\n    transition is included in that transition; a write committed after it\n    uses the new phase's row shape. A delete committed before a transition remains deleted.\n    A read overlapping a successful transition returns a complete public\n    `Profile` or `ProfileNotFound` if the row was deleted; it never fails only\n    because the row shape changed during the read.\n\n## Clarifications\n\n- Clause 8: the call that examines the last remaining ID stores `high_water` as\n  the cursor in that same call. A call that finds no remaining ID also stores\n  `high_water`. \"Remaining\" means IDs above the cursor that still exist when the\n  call runs, so IDs that were deleted do not hold the cursor back.\n- For `finish`, \"all IDs examined\" means the stored cursor equals `high_water`.\n\nentry_point: {\"function\": \"\", \"path\": \"migration/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=17 truncated=false\n- migration/ type=directory size=unknown\n- README.md type=file size=1501\n- tests/ type=directory size=unknown\n- migration/__init__.py type=file size=824\n- migration/codec.py type=file size=1921\n- migration/repository.py type=file size=2881\n- migration/runner.py type=file size=1568\n- migration/schema.py type=file size=1207\n- migration/store.py type=file size=6900\n- migration/types.py type=file size=1727\n- tests/__init__.py type=file size=65\n- tests/test_codec.py type=file size=1715\n- tests/test_repository.py type=file size=10540\n- tests/test_runner.py type=file size=5748\n- tests/test_schema.py type=file size=2798\n- tests/test_store_concurrency.py type=file size=2269\n- tests/visible/ type=directory size=unknown\nRepository signatures (bounded, task-ranked):\n## Repository Map (12 files, text-scan fallback)\n\nmigration/codec.py:\n  def normalize_display_name(value: str) -> str:\n  def decode_display_name(value: str) -> tuple[str, str]:\n  def encode_display_name(first_name: str, last_name: str) -> str:\n  def decode_row(row: dict[str, object]) -> tuple[str, str]:\n\nmigration/repository.py:\n  class ProfileRepository:\n  def __init__(self, store: MemoryProfileStore, catalog: SchemaCatalog | None = None) -> None:\n  def create(self, profile_id: int, display_name: str) -> Profile:\n  def read(self, profile_id: int) -> Profile:\n  def update_display_name(self, profile_id: int, display_name: str) -> Profile:\n  def delete(self, profile_id: int) -> bool:\n  def list_profiles(self) -> list[Profile]:\n  def count(self) -> int:\n  def _split(value: str) -> tuple[str, str]:\n\nmigration/runner.py:\n  class OfflineMigration:\n  def __init__(self, store: MemoryProfileStore, catalog: SchemaCatalog | None = None) -> None:\n  def run(self) -> int:\n\nmigration/schema.py:\n  class SchemaCatalog:\n  def __init__(self, store: MemoryProfileStore) -> None:\n  def version(self) -> int:\n  def columns(self) -> tuple[str, ...]:\n  def set_version(self, version: int) -> None:\n  def has_column(self, column: str) -> bool:\n  def require_column(self, column: str) -> None:\n\nmigration/store.py:\n  class InjectedCrash(RuntimeError):\n  class MemoryProfileStore:\n  def __init__(self) -> None:\n  def inject_crash(self, boundary: str, commit_number: int = 1) -> None:\n  def clear_crash(self) -> None:\n  def transaction(self) -> Iterator[MemoryProfileStore]:\n  def _advance_commit(self) -> str | None:\n  def _restore(self, snapshot: tuple[dict[int, dict[str, object]], int, MigrationStatus | None]) -> None:\n  def insert(self, profile_id: int, row: dict[str, object]) -> None:\n  def get(self, profile_id: int) -> dict[str, object] | None:\n  def require(self, profile_id: int) -> di\n\nmigration/types.py:\n  class MigrationError(Exception):\n  class ProfileNotFound(MigrationError):\n  class SchemaMismatch(MigrationError):\n  class MigrationPhase(str, Enum):\n  class Profile:\n  def display_name(self) -> str:\n  class MigrationStatus:\n  class BackfillProgress:\n  def validate_profile_id(profile_id: int) -> int:\n  def validate_name(value: str, field_name: str) -> str:\n[repo map trimmed: 6 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_feature_shape.py\nRun from the repository root exactly: pytest tests/visible/test_feature_shape.py (agent tool selector: run_tests(target='tests/visible/test_feature_shape.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: migration/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:b3ae1f6b61775b98eb92a2675dcc058a05836f00340b374abca66d573bc57fa4\",\"omitted_lines\":60,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"migration/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":37,\"start_line\":28,\"trailing_newline\":true}],\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":70}\n[Source window content]\n--- source lines 28-37 ---\nclass Profile:\n    \"\"\"Public profile view independent from physical row layout.\"\"\"\n\n    profile_id: int\n    first_name: str\n    last_name: str\n\n    @property\n    def display_name(self) -> str:\n        return \" \".join(part for part in (self.first_name, self.last_name) if part)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: migration/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:b283e9c0432070ab21fe76f8c1db705ccdb3934465677226f93498fbf1bd2d70\",\"omitted_lines\":64,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"migration/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":46,\"start_line\":41,\"trailing_newline\":true}],\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":70}\n[Source window content]\n--- source lines 41-46 ---\nclass MigrationStatus:\n    \"\"\"Persisted progress view for an offline migration.\"\"\"\n\n    phase: MigrationPhase\n    cursor: int\n    high_water: int\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: migration/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:af9681a133016cae52c26d9fd2c98b61a8afc90a2b6c75ae3fc1b02338cfd8c0\",\"omitted_lines\":69,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"migration/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":1,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":70}\n[Source window content]\n--- source lines 1-1 ---\n\"\"\"Data types shared by the migration components.\"\"\"\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: migration/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:db5e006829641b585738b954cefbbbfd96ad4bc8f42b6a1716884d9706b1d9da\",\"omitted_lines\":69,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"migration/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":70}\n[Source window content]\n--- source lines 5-5 ---\nfrom dataclasses import dataclass\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=migration/store.py revision=sha256:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b lines=1-2/172 requested=lines:1-2 effective=lines:1-2@0:1 clip=max_lines chars=72 bytes=72 truncated=true decoded_with_replacement=false\n170 more lines; page with cursor=read1:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b:3:0\n\"\"\"Thread-safe in-memory profile storage with atomic batch support.\"\"\"\n\n"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339\nRetrieve current bytes with: read(end_line=47, expected_revision=\"sha256:a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339\", max_chars=2433, path=\"migration/codec.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b\nRetrieve current bytes with: read(end_line=34, expected_revision=\"sha256:55ff9b7072f6ba3bd8ba7b83084d7290fe20c904170072b677b04162dc17311b\", max_chars=1336, path=\"migration/__init__.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a\nRetrieve current bytes with: read(end_line=65, expected_revision=\"sha256:522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a\", max_chars=3393, path=\"migration/repository.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1\nRetrieve current bytes with: read(end_line=38, expected_revision=\"sha256:e166e5b2ea76d8a4eac059d0ea0c9755b1deb9bb9e22ab6a988c3e0d2c85a9d1\", max_chars=1719, path=\"migration/schema.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=223d1a9f61837a742f857d6a9fe16987ba275861b1fa62367b040f0ca4d7fd0f\nRetrieve current bytes with: read(end_line=39, expected_revision=\"sha256:223d1a9f61837a742f857d6a9fe16987ba275861b1fa62367b040f0ca4d7fd0f\", max_chars=2080, path=\"migration/runner.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: migration/store.py lines 1-2 revision sha256:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b; migration/types.py lines 1-70 revision sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f; migration/types.py lines 28-37 revision sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f; migration/types.py lines 41-46 revision sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f; migration/types.py lines 1-1 revision sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f; migration/types.py lines 5-5 revision sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- migration/store.py:1-2 revision=sha256:7260d95c0f108bbabb84508cac0e5a87d32d82c1c81103e9929e2999175fe27b\n- migration/types.py:1-1 revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\n- migration/types.py:1-70 revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\n- migration/types.py:5-5 revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\n- migration/types.py:28-37 revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\n- migration/types.py:41-46 revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- migration/__init__.py\n- migration/codec.py\n- migration/repository.py\n- migration/runner.py\n- migration/schema.py\n- migration/store.py\n- migration/types.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 6 selected source windows; about 2309 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"55ff9b7072f6\",\"schema\":\"stateframe-f4/1\",\"state\":{\"action_prerequisites\":{\"edit_scope\":{\"editable_paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"mode\":\"whole_file\",\"normalization\":{\"definition_parser_required\":false,\"explicit_text_fallback\":\"str_replace\",\"mode\":\"complete-file\",\"requires_authoritative_base\":true,\"schema\":\"edit-normalization/1\"},\"shortcuts\":[{\"label\":\"edit replaces the complete file at the selected path\",\"mode\":\"whole_file\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"tool\":\"edit\"}],\"tool_matrix\":{\"edit\":{\"operation\":\"replace_entry_function_or_top_level\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"whole_file_paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"]},\"str_replace\":{\"operation\":\"replace_exact_text\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"]},\"typed_plan\":{\"composition\":\"exact old-text match against current source\",\"operations\":[\"replace\"]}}},\"run_tests\":\"Use the explicit public check paths listed in completion_contract.\",\"str_replace\":\"Use a unique exact old_str from the current source.\",\"typed_edit_contract\":{\"legacy_old_str\":\"exactly-one-match compatibility path\",\"operations\":[\"replace\"]}},\"action_prerequisites_omitted\":0,\"advisories\":[],\"blockers\":[],\"facts\":{},\"facts_omitted\":1,\"frame_continuity\":{\"carried_fields\":[\"action_prerequisites\",\"completion_contract\",\"facts\",\"history_findings\",\"hypotheses\",\"hypothesis_state\",\"model_claims\",\"negative_work\",\"objective\",\"obligations\",\"read_memory\",\"required_public_checks\",\"source_access\",\"world\"],\"omitted_counts\":{\"hypotheses\":7,\"objective\":1,\"read_memory\":32},\"schema\":\"stateframe-frame-continuity/1\",\"source\":\"live_runtime_frame\"},\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"history_digest\":{\"call_ids\":[\"native_05764ff51f583d616ca4_0\",\"native_270d9e3d73c89134f538_0\",\"native_270d9e3d73c89134f538_1\",\"native_270d9e3d73c89134f538_2\",\"native_270d9e3d73c89134f538_3\",\"native_270d9e3d73c89134f538_4\",\"native_270d9e3d73c89134f538_5\",\"native_27166ca8a4eeff7550d9_0\",\"native_3a6d3570f6b16a62cb69_0\",\"native_41c6dca5f14abf909ef0_0\",\"native_41c6dca5f14abf909ef0_1\",\"native_41c6dca5f14abf909ef0_2\",\"native_41c6dca5f14abf909ef0_3\",\"native_41c6dca5f14abf909ef0_4\",\"native_41c6dca5f14abf909ef0_5\",\"native_425e99beee73243ec170_0\",\"native_473ed6a594abea60a5e9_0\",\"native_5f3fb6fab27370aae995_0\",\"native_7aea3f5258a7ab5c46d8_0\",\"native_7d6a7dd81a190b3544fa_0\",\"native_836ec37811f21842ee02_0\",\"native_836ec37811f21842ee02_1\",\"native_836ec37811f21842ee02_2\",\"native_836ec37811f21842ee02_3\",\"native_836ec37811f21842ee02_4\",\"native_836ec37811f21842ee02_5\",\"native_836ec37811f21842ee02_6\",\"native_836ec37811f21842ee02_7\",\"native_df6abecbee816bf6b65d_0\",\"native_e1179ba48bbe0e87df5a_0\",\"native_e39f150294d385d47508_0\",\"native_fad40cc34e7def220d4e_0\"],\"kind\":\"action_history_digest\",\"kind_counts\":{\"assistant_note\":6,\"read\":24,\"unclassified_tool_action\":8},\"row_count\":38,\"rows_sha256\":\"db7a3e8d8f37f8f31b5f49049a44708091b66da1e7c5e55453aa8e995bb30fc2\",\"source_text\":\"not_carried\",\"tool_counts\":{\"read\":32}},\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":1,\"heads\":[],\"omitted_count\":8,\"omitted_line\":\"omitted 8 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"historical_read_facts\":{\"count\":9,\"sha256\":\"ed3a49b2ab9992a567997a33e7c2ffaa97f971b9884cdab6cdc092acdefeb2e6\"},\"mode\":\"FRAME_ONLY\",\"open_work\":{\"next_site_available\":true,\"next_site_source\":\"last_read_or_edit_region\",\"open_edit_site_count\":1,\"open_requirement_ids\":\"UNKNOWN\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"ce9ce2dca2d9874ceeb7b9841e61c80d8b7302a95f36cca8223fe4ddb2921370\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"findings\":[],\"schema\":\"stateframe-history-findings/1\"},\"history_findings_omitted\":0,\"hypotheses\":[{\"claim\":\"L\",\"status\":\"UNVERIFIED\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"I need to read the remaining source files I haven't seen yet: `store.py`, `codec\",\"event_id\":\"sha256:1e798905950d30eddfdd07575c1970201beca3390606515c6ac4d6cac5ab2409\",\"frame_step\":19,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:1e798905950d30eddfdd07575c1970201beca3390606515c6ac4d6cac5ab2409\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":19,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read all the remaining source files to understand the full codebase befor\",\"event_id\":\"sha256:efa6a118c1c9082d01ce6a5d1ac47b49a92c8cc9261ef17d1d17956b9ca39057\",\"frame_step\":20,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:efa6a118c1c9082d01ce6a5d1ac47b49a92c8cc9261ef17d1d17956b9ca39057\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":20,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read the remaining source files I need to understand the full codebase.\",\"event_id\":\"sha256:299184979b0c9ca9ec374bc42915a3c3253c6ad509535a318d93aff8c35b2f5b\",\"frame_step\":21,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:299184979b0c9ca9ec374bc42915a3c3253c6ad509535a318d93aff8c35b2f5b\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":21,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read all the remaining source files I need to understand the full codebas\",\"event_id\":\"sha256:cac30d5948b7151aa514f22fccb7797a432f629f9650827c5831ccccb81531fe\",\"frame_step\":22,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:cac30d5948b7151aa514f22fccb7797a432f629f9650827c5831ccccb81531fe\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":22,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read all remaining source files I need to understand the full codebase.\",\"event_id\":\"sha256:c3905e705c20d7ccaed119eadbf7cd148aeada28a79b6256c282be257687b7ab\",\"frame_step\":30,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:c3905e705c20d7ccaed119eadbf7cd148aeada28a79b6256c282be257687b7ab\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":30,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read all the remaining source files I need to understand the full codebas\",\"event_id\":\"sha256:6378cbb88c829d77e7e5f2b0c85332df31afa92a5c851b578e1c71965ba7e88f\",\"frame_step\":31,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:6378cbb88c829d77e7e5f2b0c85332df31afa92a5c851b578e1c71965ba7e88f\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":31,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\"},\"claim\":\"Let me read the remaining source files to understand the existing codebase.\",\"event_id\":\"sha256:88cf73527300f93bd423f448fab8320ff0ca0dc987fa307ee1c2a426fa88b35c\",\"frame_step\":32,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:88cf73527300f93bd423f448fab8320ff0ca0dc987fa307ee1c2a426fa88b35c\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":32,\"step_status\":\"attributed\"}],\"hypotheses_omitted\":7,\"hypothesis_state\":{},\"hypothesis_state_omitted\":1,\"model_claims\":[],\"model_claims_omitted\":0,\"negative_work\":[],\"negative_work_omitted\":0,\"objective\":{\"acceptance_tests\":[],\"constraints\":[],\"failure_signature\":\"\",\"kind\":\"single_function_repair\",\"public_requirements\":\"See the task message.\",\"target\":{\"path\":\"migration/__init__.py\"}},\"objective_omitted\":1,\"obligations\":{\"current_public_checks\":\"not_yet_verified\",\"public_requirements\":\"review_against_objective\"},\"obligations_omitted\":0,\"read_memory\":[],\"read_memory_omitted\":35,\"required_public_checks\":[\"tests/visible/test_feature_shape.py\"],\"required_public_checks_omitted\":0,\"source_access\":{\"included\":false,\"no_read_call_required_for_this_included_source\":false,\"path\":\"migration/__init__.py\",\"target_kind\":\"unknown\"},\"source_access_omitted\":0,\"step\":32,\"world\":{},\"world_omitted\":1}}"
+  },
+  {
+   "role": "assistant",
+   "content": "Let me read the remaining source files to understand the existing codebase.",
+   "tool_calls": [
+    {
+     "id": "native_7d6a7dd81a190b3544fa_0",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\":\"migration/types.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "native_7d6a7dd81a190b3544fa_0",
+   "content": "[read page] path=migration/types.py revision=sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f lines=1-70/70 requested=lines:1-120 effective=lines:1-70@0:17 clip=none chars=1727 bytes=1727 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Data types shared by the migration components.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom enum import Enum\n\n\nclass MigrationError(Exception):\n    \"\"\"Base exception for invalid migration operations.\"\"\"\n\n\nclass ProfileNotFound(MigrationError):\n    \"\"\"Raised when a profile identifier is not present.\"\"\"\n\n\nclass SchemaMismatch(MigrationError):\n    \"\"\"Raised when row contents do not match the active schema.\"\"\"\n\n\nclass MigrationPhase(str, Enum):\n    LEGACY = \"legacy\"\n    BACKFILLING = \"backfilling\"\n    MODERN = \"modern\"\n\n\n@dataclass(frozen=True)\nclass Profile:\n    \"\"\"Public profile view independent from physical row layout.\"\"\"\n\n    profile_id: int\n    first_name: str\n    last_name: str\n\n    @property\n    def display_name(self) -> str:\n        return \" \".join(part for part in (self.first_name, self.last_name) if part)\n\n\n@dataclass(frozen=True)\nclass MigrationStatus:\n    \"\"\"Persisted progress view for an offline migration.\"\"\"\n\n    phase: MigrationPhase\n    cursor: int\n    high_water: int\n\n\n@dataclass(frozen=True)\nclass BackfillProgress:\n    \"\"\"Result of one bounded backfill call.\"\"\"\n\n    examined: int\n    migrated: int\n    cursor: int\n    complete: bool\n\n\ndef validate_profile_id(profile_id: int) -> int:\n    \"\"\"Reject booleans and non-positive profile identifiers.\"\"\"\n    if isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0:\n        raise ValueError(\"profile_id must be a positive integer\")\n    return profile_id\n\n\ndef validate_name(value: str, field_name: str) -> str:\n    \"\"\"Require text while leaving canonicalization to the codec.\"\"\"\n    if not isinstance(value, str):\n        raise TypeError(f\"{field_name} must be text\")\n    return value\n\n[read] requested bytes are unchanged since request 13; Current requested content is in this result."
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:d96e1d7ef45a1164ba3b:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:565539197d2ba39b3b5d6f8815204436728b9c9c7340d4ecd1ba57ac16678af8]\nquery: display_name\nquery: first_name\nquery: last_name\nsites=40   executable_sites=40   comments=0   docstrings=0   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- README.md:5   `schema has one `display_name` field; schema version 2 has `first_name` and`   module level: `schema has one `display_name` field; schema version 2 has `first_name` a` (line 5, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query display_name]\n- README.md:5   `schema has one `display_name` field; schema version 2 has `first_name` and`   module level: `schema has one `display_name` field; schema version 2 has `first_name` a` (line 5, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query first_name]\n- README.md:6   ``last_name` fields. The codec trims and collapses whitespace, keeps the first`   module level: ``last_name` fields. The codec trims and collapses whitespace, keeps the ` (line 6, no enclosing function)   role=executable   language=unknown   revision=a0b0864b3fe2bca0949a660c64bc630d1184337ff5f66194498388effbb80938   [query last_name]\n- migration/codec.py:11   `        raise TypeError(\"display_name must be text\")`   inside `normalize_display_name` (lines 8-15)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:14   `        raise ValueError(\"display_name must contain at least one non-space character\")`   inside `normalize_display_name` (lines 8-15)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:25   `def encode_display_name(first_name: str, last_name: str) -> str:`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:25   `def encode_display_name(first_name: str, last_name: str) -> str:`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:27   `    if not isinstance(first_name, str) or not isinstance(last_name, str):`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:27   `    if not isinstance(first_name, str) or not isinstance(last_name, str):`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:29   `    first = \" \".join(first_name.split())`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:30   `    last = \" \".join(last_name.split())`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:32   `        raise ValueError(\"first_name must contain at least one non-space character\")`   inside `encode_display_name` (lines 25-33)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:38   `    if \"first_name\" in row and \"last_name\" in row:`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:38   `    if \"first_name\" in row and \"last_name\" in row:`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:39   `        first = row[\"first_name\"]`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query first_name]\n- migration/codec.py:40   `        last = row[\"last_name\"]`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query last_name]\n- migration/codec.py:44   `    legacy = row.get(\"display_name\")`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/codec.py:47   `    raise SchemaMismatch(\"row has neither a complete normalized name nor display_name\")`   inside `decode_row` (lines 36-47)   role=executable   language=python   revision=a70f9261d3bb4ca67bcae64ca6657bd86dc031953cb5da6afc6157e7778fc339   [query display_name]\n- migration/repository.py:18   `    def create(self, profile_id: int, display_name: str) -> Profile:`   inside `ProfileRepository.create` (lines 18-28)   role=executable   language=python   revision=522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a   [query display_name]\n- migration/repository.py:21   `        normalized = normalize_display_name(validate_name(display_name, \"display_name\"))`   inside `ProfileRepository.create` (lines 18-28)   role=executable   language=python   revision=522e85fa7b517a52a9b152104cc652a7836a24c026e3168c86e4c6b06d1aab0a   [query display_name]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, never a claim. CRITICAL rows block done.\n- advisory state.writer `first_name`: 0 writers in product code (migration/types.py:32) -> READ: read `migration/types.py` and decide which transition must set `first_name`\n\n[NATIVE BATCH RECEIPTS]\nEvery queued call has an explicit host receipt.\ncall 0 read: APPLIED\n\n[Unified stop authority]\nsnapshot=unified:848a7a2f72141a0a6e59096b\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/visible/test_feature_shape.py\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[EVIDENCEPIN]\ncheck_status=NO_CHECK; freshness=UNKNOWN\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\ncheck_output=NO CHECK OUTPUT RECORDED\nprior_refusal=NO PRIOR REFUSAL RECORDED\nrejected_arguments={}\nrequirements:\n- R1 verbatim=# Feature request: online profile schema migration reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 verbatim=Replace the all-at-once cutover with an online migration from `display_name` to `first_name` and `last_name`. reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 verbatim=Existing readers and writers must keep working while rows are being converted. reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 verbatim=Progress must survive process reconstruction, and the migration must remain reversible after modern writes begin. reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 verbatim=## Public interfaces reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 verbatim=Add `OnlineMigration(store, repository=None)` with `start()`, `backfill(limit)`, `finish()`, `rollback()`, and `status()` methods. reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=`start`, `finish`, `rollback`, and `status` return `MigrationStatus`; `backfill` returns `BackfillProgress`. reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=`MigrationPhase` has the values `legacy`, `backfilling`, and `modern`. reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=`BackfillProgress` exposes `examined`, `migrated`, `cursor`, and `complete`. reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=Define `OnlineMigration` in `migration.runner` and export it, `MigrationError`, `SchemaMismatch`, and `BackfillProgress` from `migration`. reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=Use the existing `MemoryProfileStore` as the injectable storage contract. reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=Its `transaction()` boundary is atomic. reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=`inject_crash(boundary, commit_number=1)` counts successive store transactions reaching a commit boundary after arming, starting at 1, and is one-shot. reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=`boundary` is `before_commit` or `after_commit`. reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 verbatim=The selected transaction raises `InjectedCrash`; a `before_commit` crash persists none of its changes, while an `after_commit` crash raises only after every mutation in that transaction is durable. reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 verbatim=Reconstructing `OnlineMigration` with the same store represents process restart. reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 verbatim=Tests may inject a barrier-controlled store; elapsed sleeps are not part of the contract. reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 verbatim=When `repository` is omitted, the migration creates a `ProfileRepository` over `store`; a supplied repository must use the same store or construction raises `ValueError`. reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 verbatim=The existing `ProfileRepository.create(profile_id, display_name)`, `update_display_name(profile_id, display_name)`, `read(profile_id)`, `delete(profile_id)`, `list_profiles()`, and `OfflineMigration.run()` remain public. reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 verbatim=Name canonicalization stays as documented in `repo/README.md`. reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 verbatim=## Requirements reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 verbatim=1. A fresh store is in schema version 1 and phase `legacy`. In that phase a profile row has `display_name`, and repository create, update, and read retain their existing behavior. `SchemaCatalog.columns` is exactly `(\"profile_id\", \"display_name\")`. `status()` returns the current store `MigrationStatus`; a fresh or rolled-back store reports phase `legacy`, cursor zero, and high-water zero. reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 verbatim=3. Calling `start()` in phase `modern`, or starting from a schema version other than 1 while phase is `legacy`, raises `MigrationError` without changing rows, schema version, or status. reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R42 verbatim=## Clarifications reference=\"[\\\"S42\\\"]\" source=[\"S42\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R23,R25,R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43,R44; requirements_retrieval_handle=task-331093543c1c; retrieval_action=none\n[/EVIDENCEPIN]\n\n[WIRE_READ_CONTRACT] {\"read_contract\":{\"clip_reason\":null,\"effective_range\":{\"byte_end\":1727,\"byte_start\":0,\"end_column\":17,\"end_line\":70,\"start_column\":0,\"start_line\":1},\"next_cursor\":null,\"requested_range\":{\"end_line\":120,\"end_line_explicit\":false,\"kind\":\"lines\",\"start_line\":1}},\"receipt_id\":\"b5f1879d231018afb43f\",\"schema\":\"read-contract-wire/1\"}\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence\":[{\"n\":2,\"source\":\"completion authority\",\"state\":\"NOT_ACCEPTED\"},{\"source\":\"completion authority\",\"state\":\"UNKNOWN\"}],\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"completion_contract\"],\"value\":{\"automatic_success_stop\":false,\"completion_submission_status\":\"BLOCKED\",\"required_public_checks\":[\"tests/visible/test_feature_shape.py\"],\"requirements_review\":\"Check the public objective; tests may cover only part of it.\",\"requirements_review_status\":\"REQUIRED\"}},{\"path\":[\"state\",\"completion_contract_omitted\"],\"value\":0},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence\":[{\"n\":2,\"source\":\"public-check authority\",\"state\":\"DENY\"}],\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"mode\":\"whole_file\",\"shortcuts\":[{\"label\":\"edit replaces the complete file at the selected path\",\"mode\":\"whole_file\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"tool\":\"edit\"}],\"tool_matrix\":{\"edit\":{\"operation\":\"replace_entry_function_or_top_level\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"],\"whole_file_paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"]},\"str_replace\":{\"operation\":\"replace_exact_text\",\"paths\":[\"README.md\",\"migration/__init__.py\",\"migration/codec.py\",\"migration/repository.py\",\"migration/runner.py\",\"migration/schema.py\",\"migration/store.py\",\"migration/types.py\"]},\"typed_plan\":{\"composition\":\"exact old-text match against current source\",\"operations\":[\"replace\"]}}}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":{\"action_guidance\":{\"first_matching_tool\":\"str_replace\",\"max_calls_to_edit\":2,\"preferred_tool\":\"str_replace\",\"unchanged_rereads\":0},\"content_sha256\":\"d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"current_bytes\":\"\\\"\\\"\\\"Data types shared by the migration components.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom dataclasses import dataclass\\nfrom enum import Enum\\n\\n\\nclass MigrationError(Exception):\\n    \\\"\\\"\\\"Base exception for invalid migration operations.\\\"\\\"\\\"\\n\\n\\nclass ProfileNotFound(MigrationError):\\n    \\\"\\\"\\\"Raised when a profile identifier is not present.\\\"\\\"\\\"\\n\\n\\nclass SchemaMismatch(MigrationError):\\n    \\\"\\\"\\\"Raised when row contents do not match the active schema.\\\"\\\"\\\"\\n\\n\\nclass MigrationPhase(str, Enum):\\n    LEGACY = \\\"legacy\\\"\\n    BACKFILLING = \\\"backfilling\\\"\\n    MODERN = \\\"modern\\\"\\n\\n\\n@dataclass(frozen=True)\\nclass Profile:\\n    \\\"\\\"\\\"Public profile view independent from physical row layout.\\\"\\\"\\\"\\n\\n    profile_id: int\\n    first_name: str\\n    last_name: str\\n\\n    @property\\n    def display_name(self) -> str:\\n        return \\\" \\\".join(part for part in (self.first_name, self.last_name) if part)\\n\\n\\n@dataclass(frozen=True)\\nclass MigrationStatus:\\n    \\\"\\\"\\\"Persisted progress view for an offline migration.\\\"\\\"\\\"\\n\\n    phase: MigrationPhase\\n    cursor: int\\n    high_water: int\\n\\n\\n@dataclass(frozen=True)\\nclass BackfillProgress:\\n    \\\"\\\"\\\"Result of one bounded backfill call.\\\"\\\"\\\"\\n\\n    examined: int\\n    migrated: int\\n    cursor: int\\n    complete: bool\\n\\n\\ndef validate_profile_id(profile_id: int) -> int:\\n    \\\"\\\"\\\"Reject booleans and non-positive profile identifiers.\\\"\\\"\\\"\\n    if isinstance(profile_id, bool) or not isinstance(profile_id, int) or profile_id <= 0:\\n        raise ValueError(\\\"profile_id must be a positive integer\\\")\\n    return profile_id\\n\\n\\ndef validate_name(value: str, field_name: str) -> str:\\n    \\\"\\\"\\\"Require text while leaving canonicalization to the codec.\\\"\\\"\\\"\\n    if not isinstance(value, str):\\n        raise TypeError(f\\\"{field_name} must be text\\\")\\n    return value\\n\",\"current_line\":\"\\\"\\\"\\\"Data types shared by the migration components.\\\"\\\"\\\"\",\"line\":1,\"lines\":{\"end\":70,\"start\":1,\"total\":70},\"literal\":\"\",\"path\":\"migration/types.py\",\"read_this_request\":true,\"revision\":\"sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f\",\"schema\":\"stateframe-framefit4-open-edit-site/1\",\"source\":\"last_read_or_edit_region\"}},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":20,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"],\"span\":[0,573]},{\"message\":20,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"span\":[575,6166]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence\":[{\"n\":5,\"revision\":\"af8a31a64fb7\",\"source\":\"public-check authority\",\"state\":\"UNKNOWN\"},{\"n\":6,\"revision\":\"af8a31a64fb7\",\"source\":\"public-check authority\",\"state\":\"FAILED\"}],\"revision\":\"af8a31a64fb7\",\"selectors\":[\"tests/visible/test_feature_shape.py\"],\"selectors_omitted\":0,\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence\":[{\"n\":4,\"source\":\"submission authority\",\"state\":\"BLOCKED\"}],\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":7422,\"index\":16,\"start\":1168},{\"end\":7723,\"index\":17,\"start\":7424},{\"end\":7817,\"index\":18,\"start\":7725},{\"end\":8123,\"index\":19,\"start\":7819},{\"end\":14291,\"index\":20,\"start\":8125},{\"end\":14643,\"index\":21,\"start\":14293}],\"original_prefix_count\":22,\"prefix_length\":1166},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Declare the requested change complete and verified.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string",
+       "description": "Entire desired file content."
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "description": "Read sanitized source history or changes in this run. No source-read credit.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "regex or literal to search"
+      },
+      "path": {
+       "type": "string",
+       "description": "optional file or dir to scope"
+      },
+      "file_glob": {
+       "type": "string",
+       "description": "optional file-name/path glob"
+      },
+      "glob": {
+       "type": "string",
+       "description": "alias for file_glob"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "continuation from a prior page"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ],
+       "description": "regex by default; literal or path when explicit"
+      },
+      "page_size": {
+       "type": "integer",
+       "description": "bounded rows per page"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "optional repository directory scope"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4,
+       "description": "tree depth; 1 lists direct children"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "maximum returned entries"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "workspace-relative file or directory path"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only."
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range."
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0,
+       "description": "0-based starting column for a long-line read; do not combine with cursor"
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120,
+       "description": "Lines per cursor/open page; default 120, range 1-1000. For an inclusive end_line range, omit this field."
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000,
+       "description": "Character budget per page; default 12000, range 512-64000. A clip returns a revision-bound next cursor."
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "Maximum directory rows per page; default 60, maximum 240."
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range start; default 1."
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines."
+      },
+      "symbol": {
+       "type": "string",
+       "description": "qualified symbol name to read; do not combine with line coordinates or cursor"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Declared product file path; the single EditAuthority lists eligible paths."
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ],
+       "description": "Exact text replacement; insertion and move need a host-issued anchor."
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "description": "opaque host-issued source-unit handle"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 25,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": "migration/types.py",
+  "next_site_revision": "sha256:d3ff4f8898e2420e467fed52e0ab5afca38221832c07b76b570b6a9371f7191f",
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

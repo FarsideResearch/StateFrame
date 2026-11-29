@@ -58,6 +58,7 @@ _REQUIREMENT = re.compile(
     r"update|valid|without|work|default|normalize|own|rename|use|replace|avoid)\b",
     re.IGNORECASE,
 )
+_FILE_OPERATION = re.compile(r"\b(?:create|modify|edit|delete|remove|move|fix|set)\b", re.I)
 _CLAUSE_BOUNDARY = re.compile(
     r"(?:;\s*|:\s+(?=(?:[`A-Za-z]|\d))|\s+(?=(?:without|while|still)\b)|"
     r",\s+(?=(?:while|without|still|also|so|reject|preserve|carry|accept|"
@@ -431,21 +432,23 @@ def _is_preamble(clause: str) -> bool:
     return not any(re.search(r"\b" + word + r"\b", lower) for word in action_words)
 
 
-def _candidate_clauses(text: str) -> list[str]:
+def _candidate_clauses(text: str, *, exact_source: bool = False) -> list[str]:
     normalized = _normalized_brief(text)
     candidates: list[str] = []
     boundary_pattern = _CLAUSE_BOUNDARY if lossless_enabled() else _SHIPPED_CLAUSE_BOUNDARY
-    for raw in _sentence_chunks(normalized):
+    sentences = ([normalized[start:end] for start, end in sentence_ranges(normalized, split_semicolons=True)]
+                 if exact_source else _sentence_chunks(normalized))
+    for raw in sentences:
         if (_DIAGNOSTIC_LINE.search(raw.strip())
                 or raw.strip().lower().startswith(("at ", "keyerror"))):
             continue
-        local_boundaries = [match.start() for match in boundary_pattern.finditer(raw)]
+        local_boundaries = [] if exact_source else [match.start() for match in boundary_pattern.finditer(raw)]
         points = [0, *local_boundaries, len(raw)]
         merged: list[str] = []
         raw_parts = [raw[left:right] for left, right in zip(points, points[1:])]
         for raw_part in raw_parts:
             clause = _clean_clause(raw_part)
-            if not clause or not _REQUIREMENT.search(clause):
+            if not clause or not (_REQUIREMENT.search(clause) or exact_source and _FILE_OPERATION.search(clause)):
                 continue
             lower = clause.lower()
             previous = merged[-1] if merged else ""
@@ -744,18 +747,19 @@ def _public_test_runner_clause(clause: str) -> bool:
 
 
 def extract_obligations(brief: str, manifest: object = None, *,
-                        source_id: str = "brief") -> tuple[Obligation, ...]:
+                        source_id: str = "brief",
+                        require_source_spans: bool = False) -> tuple[Obligation, ...]:
     """Extract stable obligations from host-provided public text and files."""
     if not isinstance(brief, str):
         raise TypeError("brief must be a string")
-    if not lossless_enabled():
+    if not (require_source_spans or lossless_enabled()):
         return _extract_legacy_obligations(brief, manifest)
     result: list[Obligation] = []
     # TASK.md labels describe the task, but cannot be mapped to a concrete
     # observable by themselves. Preserve them as advisory work IDs so terminal
     # submissions can disclose them without turning them into host blockers.
     tagged_candidates: list[tuple[str, str | None, SourceSpan]] = []
-    extract = _candidate_clauses if enabled() else _legacy_candidate_clauses
+    extract = _candidate_clauses if require_source_spans or enabled() else _legacy_candidate_clauses
     from kernel_requirements_ledger import (
         _MetadataPrefixState, _TASK_METADATA_MENTION, _task_metadata_label, _ticket_segments,
     )
@@ -765,7 +769,8 @@ def extract_obligations(brief: str, manifest: object = None, *,
     previous_field = False
     previous_end = 0
     overflow_found = False
-    for start_byte, end_byte, text in _ticket_segments(brief):
+    segments = _source_lines(brief) if require_source_spans else _ticket_segments(brief)
+    for start_byte, end_byte, text in segments:
         raw_gap = encoded[previous_end:start_byte].decode("utf-8")
         gap = raw_gap.replace("\r\n", "\n").replace("\r", "\n")
         prefix_state.advance(raw_gap)
@@ -777,7 +782,7 @@ def extract_obligations(brief: str, manifest: object = None, *,
         if mentioned or continuation:
             clauses = [" ".join(text.split())]
         else:
-            clauses = extract(text)
+            clauses = _candidate_clauses(text, exact_source=True) if require_source_spans else extract(text)
         for clause, left, right in _clause_occurrences(text, clauses):
             if len(tagged_candidates) >= MAX_EXTRACTED_OCCURRENCES:
                 overflow_found = True
@@ -804,6 +809,15 @@ def extract_obligations(brief: str, manifest: object = None, *,
     if overflow_found:
         result.append(_overflow_obligation({item.id for item in result}))
     return tuple(result)
+
+
+def _source_lines(brief: str):
+    offset = 0
+    for line in brief.splitlines(keepends=True):
+        end = offset + len(line.encode("utf-8"))
+        if line.strip():
+            yield offset, end, line
+        offset = end
 
 
 def _extract_legacy_obligations(brief: str, manifest: object = None) -> tuple[Obligation, ...]:

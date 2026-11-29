@@ -223,8 +223,8 @@ def _lean_source_plan_view(
 def _bound_source_delivery_paths(
         messages: object, context: Mapping[str, object], wire: bytes,
         plan: Mapping[str, object],
-) -> set[str] | None:
-    """Use a host receipt only when it proves this exact wire and this plan's revisions."""
+) -> tuple[set[str], set[str]] | None:
+    """Bind attached bytes and deferred read routes separately to this wire."""
     if not isinstance(messages, list):
         return None
     budget = context.get("budget_verdict")
@@ -289,11 +289,20 @@ def _bound_source_delivery_paths(
         return None
 
     verified: set[str] = set()
+    verified_deferred: set[str] = set()
     for path in planned_paths:
         row = raw_results.get(path)
         if not isinstance(row, Mapping):
             return None
         expected_revision = str(revisions.get(path, "") or "").strip()
+        status = str(row.get("status", "")).upper()
+        proof_status = str(row.get("proof_status", "")).upper()
+        if (status == "DEFERRED" and proof_status == "VERIFIED" and path in deferred
+                and expected_revision and row.get("revision") == expected_revision):
+            # A bound read route promises a lookup at the current revision. It
+            # neither exposes nor authorizes edits against an older unit.
+            verified_deferred.add(path)
+            continue
         for unit in units_by_path.get(path, ()):
             unit_revision = str(unit.get("revision", "") or "").strip()
             if expected_revision and unit_revision and unit_revision != expected_revision:
@@ -301,15 +310,15 @@ def _bound_source_delivery_paths(
             expected_revision = expected_revision or unit_revision
         if expected_revision and str(row.get("revision", "") or "").strip() != expected_revision:
             return None
-        status = str(row.get("status", "")).upper()
-        proof_status = str(row.get("proof_status", "")).upper()
-        if status in {"COMPLETE", "DEFERRED"} and proof_status == "VERIFIED":
+        if status == "COMPLETE" and proof_status == "VERIFIED" and path not in deferred:
             verified.add(path)
         elif status == "NOT_SELECTED" and proof_status == "VERIFIED" and path not in plan_deferred:
             continue
         else:
             return None
-    return verified
+    if deferred != verified_deferred:
+        return None
+    return verified, verified_deferred
 
 
 def _source_failures(messages: object, context: Mapping[str, object],
@@ -361,6 +370,7 @@ def _source_failures(messages: object, context: Mapping[str, object],
                 for path in raw_deferred if str(path).strip()
             }
     verified_source_paths: set[str] = set()
+    verified_deferred_paths: set[str] = set()
     if isinstance(plan, Mapping) and plan.get("units"):
         try:
             from kernel_request_source_window import (
@@ -386,7 +396,7 @@ def _source_failures(messages: object, context: Mapping[str, object],
                 if not isinstance(unit, Mapping):
                     failures.append(f"source_unit_invalid:{index}")
             if exact_source_paths is not None:
-                verified_source_paths = exact_source_paths
+                verified_source_paths, verified_deferred_paths = exact_source_paths
             elif plan_units or requested_deferred_paths:
                 # First prove complete/deferred paths from the exact payload.
                 # A unit handle may be absent from bounded context while its
@@ -412,20 +422,20 @@ def _source_failures(messages: object, context: Mapping[str, object],
                 else:
                     path_results = receipt.get("paths")
                     if isinstance(path_results, Mapping):
-                        verified_source_paths = {
-                            str(path).replace("\\", "/").strip()
-                            for path, row in path_results.items()
-                            if isinstance(row, Mapping)
-                            and str(row.get("status", "")).upper()
-                            in {"COMPLETE", "DEFERRED"}
-                            and str(row.get("proof_status", "")).upper() == "VERIFIED"
-                        }
+                        for path, row in path_results.items():
+                            if not isinstance(row, Mapping) or row.get("proof_status") != "VERIFIED":
+                                continue
+                            normalized = str(path).replace("\\", "/").strip()
+                            if row.get("status") == "COMPLETE":
+                                verified_source_paths.add(normalized)
+                            elif row.get("status") == "DEFERRED":
+                                verified_deferred_paths.add(normalized)
             for index, unit in enumerate(plan_units):
                 if not isinstance(unit, Mapping):
                     continue
                 handle = str(unit.get("unit_handle", unit.get("unit_id", "")) or "")
                 path = str(unit.get("path", "")).replace("\\", "/").strip()
-                if (handle in omitted and path not in verified_source_paths
+                if (handle in omitted and path not in verified_source_paths and path not in verified_deferred_paths
                         and handle not in content):
                     failures.append(
                         f"source_omission_unretrievable:{index}:{path}:plan_unit"

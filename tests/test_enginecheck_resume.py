@@ -86,14 +86,15 @@ def test_too_short_uninterrupted_run_is_a_harness_error() -> None:
 
 
 def _three_turn_scenario() -> Scenario:
-    """Two reads then done: three provider requests, with a named output file the engine can write."""
+    """Two reads then done, with three provider requests over a fixed workspace."""
     return Scenario(
         files={
             "target.py": b"def add(a, b):\n    return a + b\n",
             "helper.py": b"VALUE = 2\n",
             "notes.md": b"# notes\n",
         },
-        task="Read target.py and helper.py, then update notes.md.",
+        task="Read target.py and helper.py without changing any files.",
+        cli_args=("--target", "notes.md"),
         steps=[
             {"tool": "read", "required": True, "arguments": {"path": "target.py"}},
             {"tool": "read", "required": True, "arguments": {"path": "helper.py"}},

@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     if __package__:
+        from .kernel_working_set_paging import PageWitness
         from .kernel_working_set_snapshot import SourceSlot
         from .kernel_working_set_windows import EnclosingGuard
     else:
+        from kernel_working_set_paging import PageWitness
         from kernel_working_set_snapshot import SourceSlot
         from kernel_working_set_windows import EnclosingGuard
 
@@ -31,6 +33,9 @@ else:
     from kernel_working_set_cache import frozen, source_frozen, trial_render, wire_bytes
     from kernel_read_receipts import ReceiptIdentity, line_digests_with_numbers
     from kernel_working_set_snapshot import PreparationSnapshot
+
+
+SHARED_READ_NOTICE = "Source for this read is included in this request."
 
 
 def digest(value: bytes) -> str:
@@ -105,6 +110,9 @@ class AssignmentCertificate:
     body_sha256: str
     witnesses: tuple[CarrierWitness, ...]
     deferred_plan_witness: DeferredPlanWitness | None = None
+    page_witnesses: tuple[PageWitness, ...] = ()
+    paging_active: bool = False
+    declared_deferred_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -292,6 +300,12 @@ def _covered_by_standing_window(snapshot: PreparationSnapshot, slot: SourceSlot)
 
 
 def _range_protected(snapshot: PreparationSnapshot, slot: SourceSlot) -> bool:
+    # A proposed read already owes its own FULL carrier. Overlap alone does
+    # not make a wider source plan into read debt. Edit and traceback paths
+    # stay protected separately. A source without a recovery route stays FULL.
+    if (slot.plan_only and slot.state in {"CLOSURE", "PLAN"} and not slot.capture_ids
+            and slot.previous_mode is None):
+        return False
     identity = slot.identity
     first, last = identity.first_line, identity.last_line
     return type(first) is int and type(last) is int and any(
@@ -300,14 +314,25 @@ def _range_protected(snapshot: PreparationSnapshot, slot: SourceSlot) -> bool:
     )
 
 
-@source_frozen
-def _slot_modes(snapshot: PreparationSnapshot, slot: SourceSlot) -> tuple[core.Mode, ...]:
-    if slot.state == "DUE" or slot.recovery_pin:
+@frozen
+def _release_slot_modes(snapshot: PreparationSnapshot, slot: SourceSlot) -> tuple[core.Mode, ...]:
+    pageable = slot.key in snapshot.degrade_due_keys
+    if slot.kind == "task_source":
+        return (core.FULL,)
+    if slot.state == "DUE":
+        return (core.FULL, core.DEGRADED) if pageable else (core.FULL,)
+    if slot.recovery_pin:
         return (core.FULL,)
     if stale_resident(snapshot, slot):
         # Obsolete bytes are never carried again, protected path or not: the
         # typed stale notice retires them without a recovery route.
         return (core.DEFERRED,)
+    if slot.state == "DEGRADED":
+        # A smaller envelope cannot promote previously degraded exposure.
+        return (core.DEGRADED,) if pageable else (core.DEFERRED,)
+    if (snapshot.omission_notice and slot.key in snapshot.recent_source_keys
+            and slot.state == "RETIRING" and slot.previous_mode == "F"):
+        return (core.FULL, core.DEFERRED)
     if slot.state == "RETIRING" and slot.previous_mode not in {"D", "O"}:
         # Reserve retirement needs a valid retirement representation: a
         # callable route or explicit unavailable-read notice for an unprotected
@@ -318,9 +343,16 @@ def _slot_modes(snapshot: PreparationSnapshot, slot: SourceSlot) -> tuple[core.M
                     and not _recoverable(snapshot, slot))):
             return (core.FULL,)
         return (core.DEFERRED,)
-    if (slot.state in {"RETIRING", "DISCHARGED", "SUPERSEDED", "DEGRADED"}
+    if (slot.state in {"RETIRING", "DISCHARGED", "SUPERSEDED"}
             or slot.previous_mode in {"D", "O"}):
         return (core.DEFERRED,)
+    if pageable:
+        if slot.state in {"CLOSURE", "PLAN"}:
+            return ((core.FULL, core.DEGRADED, core.DEFERRED) if snapshot.omission_notice
+                    else (core.FULL, core.DEFERRED))
+        return (core.FULL, core.DEGRADED)
+    if snapshot.guaranteed_floor and _recoverable(snapshot, slot):
+        return (core.FULL, core.DEFERRED)
     path_protected = slot.identity.path in snapshot.protected_paths
     if path_protected or _range_protected(snapshot, slot):
         if path_protected and _unit_active() and _covered_by_standing_window(snapshot, slot):
@@ -343,6 +375,19 @@ def _slot_modes(snapshot: PreparationSnapshot, slot: SourceSlot) -> tuple[core.M
     return (core.FULL, core.DEFERRED)
 
 
+def _slot_modes(snapshot: PreparationSnapshot, slot: SourceSlot) -> tuple[core.Mode, ...]:
+    for page in snapshot.source_pages:
+        if page.witness.parent_slot_id == slot.key:
+            if slot.key in snapshot.byte_wall_degraded_slots:
+                if slot.state != "DUE" or slot.recovery_pin:
+                    raise ValueError("byte-wall page requires unpinned fresh debt")
+                return (core.DEGRADED,)
+            if (slot.state == "DUE" or slot.recovery_pin) and not page.degrade_read:
+                raise ValueError("paging cannot replace fresh debt or a recovery pin")
+            return (core.DEFERRED,)
+    return _release_slot_modes(snapshot, slot)
+
+
 # The adapter uses this same domain authority; it must never infer modes from
 # the cost of a notice or from model-authored source claims.
 domain = _slot_modes
@@ -351,7 +396,7 @@ domain = _slot_modes
 def _tier(snapshot: PreparationSnapshot, slot: SourceSlot) -> core.PriorityTier:
     if slot.state == "DUE":
         return core.PriorityTier.FRESH
-    if (slot.recovery_pin or slot.identity.path in snapshot.protected_paths
+    if (slot.kind == "task_source" or slot.recovery_pin or slot.identity.path in snapshot.protected_paths
             or _range_protected(snapshot, slot)):
         return core.PriorityTier.PROTECTED
     if slot.previous_mode is not None:
@@ -393,11 +438,28 @@ def _recovery_arguments(snapshot: PreparationSnapshot, slot: SourceSlot) -> byte
         return json.dumps({"status": "UNAVAILABLE", "reason": reason},
                           sort_keys=True, separators=(",", ":")).encode()
     if __package__:
-        from .kernel_working_set_recovery import validate_recovery
+        from .kernel_working_set_recovery import RecoveryRouteUnavailable, validate_recovery
     else:
-        from kernel_working_set_recovery import validate_recovery
-    arguments = validate_recovery(snapshot, slot)
+        from kernel_working_set_recovery import RecoveryRouteUnavailable, validate_recovery
+    try:
+        arguments = validate_recovery(snapshot, slot)
+    except RecoveryRouteUnavailable:
+        if slot.state not in {"DEGRADED", "CLOSURE", "PLAN"}:
+            raise
+        return _degradation_arguments(snapshot, slot)
     return json.dumps(arguments, sort_keys=True, separators=(",", ":")).encode()
+
+
+@source_frozen
+def _degradation_arguments(snapshot: PreparationSnapshot, slot: SourceSlot) -> bytes:
+    if not snapshot.recovery_allowed or not snapshot.recovery_owner_allowed:
+        raise ValueError("degraded source requires a live read route")
+    if __package__:
+        from .kernel_working_set_recovery import degradation_arguments
+    else:
+        from kernel_working_set_recovery import degradation_arguments
+    return json.dumps(degradation_arguments(snapshot, slot), sort_keys=True,
+                      separators=(",", ":")).encode()
 
 
 def _recovery_unavailable_reason(snapshot: PreparationSnapshot) -> str | None:
@@ -440,6 +502,21 @@ def _notice(snapshot: PreparationSnapshot, slot: SourceSlot) -> str:
             f"Retrieve current bytes with: {call}.")
 
 
+@source_frozen
+def _degraded_notice(snapshot: PreparationSnapshot, slot: SourceSlot) -> str:
+    arguments = json.loads(_degradation_arguments(snapshot, slot))
+    call = "read(" + ", ".join(f"{key}={json.dumps(value, ensure_ascii=False)}"
+                               for key, value in sorted(arguments.items())) + ")"
+    notice = ("[Source read degraded for request size]\n"
+              f"Continue with: {call}.")
+    if "cursor" not in arguments:
+        notice += " Use the returned cursor to page the remaining source."
+    excerpt = dict(snapshot.degrade_excerpts).get(slot.key, 0)
+    if excerpt:
+        return notice + "\nCaptured source prefix:\n" + slot.payload[:excerpt]
+    return notice
+
+
 @frozen
 def _payload_interval(slot: SourceSlot) -> tuple[int, int]:
     payload = slot.payload.encode("utf-8")
@@ -464,16 +541,28 @@ def _payload_interval(slot: SourceSlot) -> tuple[int, int]:
 
 def _fixed_tool_carrier(messages, page: str) -> int | None:
     """Reuse exact read bytes even when the host appended an advisory line."""
+    return next(_fixed_tool_carriers(messages, page), None)
+
+
+def _fixed_tool_carriers(messages, page: str):
     for index, message in enumerate(messages):
         content = message.get("content")
         if (message.get("role") == "tool" and isinstance(content, str)
                 and (content == page or content.startswith(page + "\n"))):
-            return index
-    return None
+            yield index
+
+
+def _read_call_ids(messages):
+    return {
+        call.get("id") for message in messages if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or ()
+        if isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)
+        and call["function"].get("name") == "read" and isinstance(call.get("id"), str)
+    }
 
 
 @frozen
-def snapshot_digest(snapshot: PreparationSnapshot) -> str:
+def snapshot_digest(snapshot: PreparationSnapshot, *, degraded: bool | None = None) -> str:
     # Dataclasses are recursively frozen; represent all authority, including
     # presentation/carrier coordinates, rather than just the fixed envelope.
     from dataclasses import asdict
@@ -482,12 +571,57 @@ def snapshot_digest(snapshot: PreparationSnapshot) -> str:
             return {"bytes": value.hex()}
         raise TypeError("unsupported preparation authority")
     authority = asdict(snapshot)
+    if not snapshot.source_first:
+        authority.pop("source_first")
+    if not snapshot.public_check_output:
+        authority.pop("public_check_output")
+    if not snapshot.hero_source_evidence:
+        authority.pop("hero_source_evidence")
+    if snapshot.expected_output_tokens is None:
+        authority.pop("expected_output_tokens")
+    if not snapshot.omitted_wire_facts:
+        authority.pop("omitted_wire_facts")
+    if not snapshot.guaranteed_floor:
+        authority.pop("guaranteed_floor")
+    if not snapshot.omission_notice:
+        authority.pop("omission_notice")
+        authority.pop("recent_source_keys")
     if snapshot.provider_reasoning_effort is None:
         authority.pop("provider_reasoning_effort")
     if not snapshot.protected_ranges:
         authority.pop("protected_ranges")
     if not snapshot.truthful_read_panels:
         authority.pop("truthful_read_panels")
+    if not snapshot.paging_active:
+        for name in ("paging_active", "page_witnesses", "source_pages", "task_page"):
+            authority.pop(name)
+    else:
+        for page in authority["source_pages"]:
+            if not page["degrade_read"]:
+                page.pop("degrade_read")
+    if not snapshot.byte_wall_degraded_slots:
+        authority.pop("byte_wall_degraded_slots")
+    if degraded is False:
+        for source in authority["sources"]:
+            source.pop("degraded_page", None)
+            source.pop("degraded_payload_start", None)
+        authority.pop("degrade_due_keys", None)
+        authority.pop("degrade_excerpts", None)
+        messages = json.loads(snapshot.fixed_body)["messages"]
+        authority["truth_message_indexes"] = tuple(
+            index for index in snapshot.truth_message_indexes
+            if not (messages[index].get("role") == "user"
+                    and str(messages[index].get("content", "")).startswith(
+                        "[WIRE_READ_CONTRACT] ")))
+    else:
+        for source in authority["sources"]:
+            if source.get("degraded_page") is None:
+                source.pop("degraded_page", None)
+                source.pop("degraded_payload_start", None)
+        if not snapshot.degrade_due_keys:
+            authority.pop("degrade_due_keys")
+        if not snapshot.degrade_excerpts:
+            authority.pop("degrade_excerpts")
     return digest(json.dumps(authority, default=encode,
                              sort_keys=True, separators=(",", ":")).encode())
 
@@ -528,7 +662,8 @@ def _normalize(body, snapshot):
     # Output is normalized before costing. Never mutate it after certification.
     output_key = "max_completion_tokens" if "max_completion_tokens" in result else "max_tokens"
     output = result.get(output_key)
-    if type(output) is int and snapshot.context_limit is not None:
+    if (type(output) is int and snapshot.context_limit is not None
+            and snapshot.expected_output_tokens is None):
         available = (snapshot.context_limit - snapshot.prompt_limit
                      - snapshot.output_reserve - snapshot.safety_reserve)
         if available < 1:
@@ -571,6 +706,27 @@ def _current_source_map(current, locations) -> str | None:
     return render_source_map(entries)
 
 
+def _covered_closure_location(slot, full_carriers):
+    """Reuse a previously rendered complete-line carrier at an exact byte offset."""
+    identity = slot.identity
+    for earlier, location in full_carriers.get((identity.path, identity.revision), ()):
+        previous = earlier.identity
+        offset = identity.first_line - previous.first_line
+        count = identity.last_line - identity.first_line + 1
+        if offset < 0 or identity.last_line > previous.last_line:
+            continue
+        span = previous.lossy_span
+        if span is not None and span.first_column:
+            continue
+        lines = earlier.payload.splitlines(keepends=True)
+        if "".join(lines[offset:offset + count]) != slot.payload:
+            continue
+        owner, index, start, _ = location
+        start += len("".join(lines[:offset]).encode())
+        return owner, index, start, start + len(slot.payload.encode())
+    return None
+
+
 def _render_assignment(snapshot: PreparationSnapshot,
                        assignment: Mapping[str, core.Mode] | core.Assignment,
                        layout: str = "plain", *, wire_only: bool = False):
@@ -597,6 +753,12 @@ def _render_assignment(snapshot: PreparationSnapshot,
     categories = {}
     ordered = sorted(snapshot.slots, key=lambda s: (s.admission_ordinal, s.key))
     revisions = dict(snapshot.current_revisions)
+    pages = {page.witness.parent_slot_id: page for page in snapshot.source_pages}
+    page_recoveries = {}
+    replacing_reads = bool(snapshot.byte_wall_degraded_slots) or any(page.degrade_read for page in pages.values())
+    full_pages = {slot.page for slot in ordered if modes[slot.key] == core.FULL} if replacing_reads else ()
+    read_calls = _read_call_ids(messages) if replacing_reads else ()
+    replaced_carriers = {}
     presentation_order = ordered
     if layout == "stable_first":
         # Reorder presentation only. The certificate still lists witnesses in
@@ -612,11 +774,67 @@ def _render_assignment(snapshot: PreparationSnapshot,
 
         presentation_order = sorted(ordered, key=prefix_priority)
     deferred_plan = []
+    full_pages = {slot.page for slot in ordered if modes[slot.key] == core.FULL}
+    excerpts = dict(snapshot.degrade_excerpts)
+    fixed_degradations = {}
+    full_carriers = {}
+    compact_carriers = core.DEGRADED in modes.values() and not _unit_active()
+    read_call_ids = set()
+    if snapshot.source_first:
+        # Render containing intervals first, so an explicit subrange can share
+        # its exact bytes with a whole-file read of the same revision.
+        path_order = {}
+        for slot in presentation_order:
+            path_order.setdefault(slot.identity.path, len(path_order))
+        priority_paths = {slot.identity.path for slot in ordered if slot.kind == "task_source"}
+        presentation_order = sorted(presentation_order, key=lambda slot: (
+            slot.identity.path not in priority_paths, path_order[slot.identity.path], -len(slot.payload)))
+        read_call_ids = {call.get("id") for message in messages if message.get("role") == "assistant"
+                         for call in (message.get("tool_calls") or ())
+                         if isinstance(call, dict) and isinstance(call.get("function"), dict)
+                         and call["function"].get("name") == "read"}
+
+    def reuse_tool_replies(slot, location):
+        # The match is to an authenticated captured page in a tool reply. Call
+        # IDs and replies remain paired even when another row carries the bytes.
+        if not read_call_ids:
+            return
+        if __package__:
+            from .kernel_read_exec import _visible_read_page
+        else:
+            from kernel_read_exec import _visible_read_page
+
+        def coordinates(page):
+            if page is None:
+                return None
+            return {**page, "path": page["path"].removeprefix("./")}
+
+        original = coordinates(_visible_read_page(slot.page))
+        exact = set(_fixed_tool_carriers(messages, slot.page))
+        for index, message in enumerate(messages):
+            if (location[:2] == ("fixed", index) or message.get("role") != "tool"
+                    or message.get("tool_call_id") not in read_call_ids):
+                continue
+            content = message.get("content")
+            if index in exact or (original is not None
+                    and coordinates(_visible_read_page(content)) == original
+                    and content.split("\n", 2)[2].startswith(slot.payload)):
+                message["content"] = SHARED_READ_NOTICE
+
+    stabilize_handles = any(modes[key] != core.FULL for key in snapshot.degrade_due_keys)
     for slot in presentation_order:
         mode = modes[slot.key]
         if mode == core.FULL:
+            if snapshot.source_first or (compact_carriers and slot.state in {"CLOSURE", "PLAN"}):
+                covering = _covered_closure_location(slot, full_carriers)
+                if covering is not None:
+                    if snapshot.source_first:
+                        reuse_tool_replies(slot, covering)
+                    locations[slot.key] = covering
+                    continue
             payload_start, payload_end = _payload_interval(slot)
-            key = (slot.identity, slot.page, slot.standalone_page, slot.standalone_payload_start)
+            key = (slot.identity, slot.page, slot.standalone_page, slot.standalone_payload_start,
+                   slot.degraded_page if stabilize_handles else None)
             if key in shared:
                 locations[slot.key] = shared[key]
                 continue
@@ -635,21 +853,80 @@ def _render_assignment(snapshot: PreparationSnapshot,
                     page = slot.standalone_page
                     payload_start = slot.standalone_payload_start
                     payload_end = payload_start + len(slot.payload.encode())
+                elif stabilize_handles and slot.degraded_page is not None:
+                    page = slot.degraded_page
+                    payload_start = slot.degraded_payload_start
+                    payload_end = payload_start + len(slot.payload.encode())
                 location = ("generated", len(generated), payload_start, payload_end)
                 generated.append({"role": "user", "content": page})
                 categories[len(generated) - 1] = "full_source"
             locations[slot.key] = shared[key] = location
+            if snapshot.source_first:
+                reuse_tool_replies(slot, location)
+            if compact_carriers or snapshot.source_first:
+                identity = slot.identity
+                full_carriers.setdefault((identity.path, identity.revision), []).append((slot, location))
         else:
-            if deferred_plan_slot(slot):
+            if slot.key in pages:
+                material = pages[slot.key]
+                if __package__:
+                    from .kernel_working_set_paging import (
+                        byte_wall_degraded_source_page_carrier, source_page_carrier,
+                    )
+                else:
+                    from kernel_working_set_paging import (
+                        byte_wall_degraded_source_page_carrier, source_page_carrier,
+                    )
+                native_page = slot.key in snapshot.byte_wall_degraded_slots
+                if native_page:
+                    page, arguments = byte_wall_degraded_source_page_carrier(
+                        snapshot, slot, material, body=body)
+                else:
+                    page, arguments = source_page_carrier(snapshot, slot, material)
+                page_recoveries[slot.key] = json.dumps(
+                    arguments, sort_keys=True, separators=(",", ":")).encode()
+                if (native_page or material.degrade_read) and slot.page not in full_pages:
+                    replaced = replaced_carriers.get(slot.page)
+                    if replaced is None:
+                        for index in _fixed_tool_carriers(messages, slot.page):
+                            if messages[index].get("tool_call_id") not in read_calls:
+                                continue
+                            suffix = messages[index]["content"][len(slot.page):]
+                            messages[index]["content"] = page + suffix
+                            replaced = replaced_carriers.setdefault(slot.page, (index, page))
+                    if replaced is not None and replaced[1] == page:
+                        locations[slot.key] = ("fixed", replaced[0], None, None)
+                        continue
+                if native_page:
+                    raise ValueError("degraded native page requires its captured read reply")
+                locations[slot.key] = ("generated", len(generated), None, None)
+                generated.append({"role": "user", "content": page})
+                categories[len(generated) - 1] = "full_source"
+                continue
+            if mode == core.DEFERRED and deferred_plan_slot(slot):
                 deferred_plan.append(slot.key)
                 continue
-            locations[slot.key] = ("generated", len(generated), None, None)
-            generated.append({"role": "user", "content": _notice(snapshot, slot)})
+            notice = (_degraded_notice(snapshot, slot) if mode == core.DEGRADED
+                      else _notice(snapshot, slot))
+            excerpt = excerpts.get(slot.key, 0) if mode == core.DEGRADED else 0
+            start = len(notice[:-excerpt].encode()) if excerpt else None
+            end = len(notice.encode()) if excerpt else None
+            if mode == core.DEGRADED and slot.page not in full_pages:
+                if slot.page not in fixed_degradations:
+                    for index in _fixed_tool_carriers(messages, slot.page):
+                        fixed_degradations.setdefault(slot.page, (index, notice))
+                        messages[index]["content"] = notice + messages[index]["content"][len(slot.page):]
+                fixed = fixed_degradations.get(slot.page)
+                if fixed is not None and fixed[1] == notice:
+                    locations[slot.key] = ("fixed", fixed[0], start, end)
+                    continue
+            locations[slot.key] = ("generated", len(generated), start, end)
+            generated.append({"role": "user", "content": notice})
             categories[len(generated) - 1] = "deferred_notices"
 
     full = [s for s in ordered if modes[s.key] == core.FULL]
     current = [s for s in full if revisions.get(s.identity.path) == s.identity.revision]
-    if current:
+    if current and not snapshot.source_first:
         # Range-scoped facts: a second disjoint or historical capture of this
         # path receives no authority from the first one's FULL witness.
         facts = "[Host fact]\nCurrent source bytes attached to this request: " + "; ".join(
@@ -671,23 +948,54 @@ def _render_assignment(snapshot: PreparationSnapshot,
         categories[len(generated)] = "host_facts"
         generated.append({"role": "user", "content": source_map})
     deferred_paths = set(snapshot.deferred_paths)
-    deferred_paths.update(s.identity.path for s in ordered if modes[s.key] != core.FULL)
     # Mirror the live closure proof: every plan unit the FULL carriers do not
     # cover with whole lines (clipped page, lossy span) is a plan deferral and
     # must be declared here, or the mainline late-deferral reconciliation
     # (reconcile_owner_source_delivery) judges it lost for want of a notice.
     deferred_paths.update(uncovered_plan_unit_paths(snapshot, full, revisions))
+    # A native read result already replaced by its exact, host-generated
+    # continuation carries its own route. Do not repeat that path in a general
+    # notice unless an explicit closure/deferred obligation still requires it.
+    current_revision_paths = set(revisions)
+    route_only_paths = {
+        slot.identity.path for slot in ordered
+        if (modes[slot.key] == core.DEGRADED and slot.page in fixed_degradations
+            and slot.identity.path not in current_revision_paths)
+    }
+    deferred_paths.update(
+        slot.identity.path for slot in ordered
+        if modes[slot.key] != core.FULL and slot.identity.path not in route_only_paths
+        and not (snapshot.source_first and slot.capture_ids and stale_resident(snapshot, slot))
+    )
+    declared_deferred_paths = ()
     if deferred_paths:
         if __package__:
-            from .kernel_request_source_window import _render_truthful_deferred_source_notice
+            from .kernel_request_source_window import (
+                _normalized_deferred_paths, _render_truthful_deferred_source_notice,
+            )
         else:
-            from kernel_request_source_window import _render_truthful_deferred_source_notice
+            from kernel_request_source_window import (
+                _normalized_deferred_paths, _render_truthful_deferred_source_notice,
+            )
+        declared_deferred_paths = _normalized_deferred_paths(sorted(deferred_paths))
         deferred_notice_index = len(generated)
         categories[len(generated)] = "deferred_notices"
+        delivered_ranges = tuple(
+            (s.identity.path, s.identity.revision, s.identity.first_line, s.identity.last_line)
+            for s in current)
+        if snapshot.source_first:
+            if __package__:
+                from .kernel_working_set_facts import _shown_intervals
+            else:
+                from kernel_working_set_facts import _shown_intervals
+
+            delivered_ranges = tuple(
+                (path, revision, first, last)
+                for path, revision in sorted({(s.identity.path, s.identity.revision) for s in current})
+                for first, last in _shown_intervals(current, path, revision))
         notice = _render_truthful_deferred_source_notice(
-            sorted(deferred_paths), delivered_source_ranges=tuple(
-                (s.identity.path, s.identity.revision, s.identity.first_line, s.identity.last_line)
-                for s in current), range_deferrals=snapshot.truthful_read_panels)
+            declared_deferred_paths, delivered_source_ranges=delivered_ranges,
+            range_deferrals=snapshot.truthful_read_panels)
         reason = _recovery_unavailable_reason(snapshot)
         if reason is not None:
             notice += f"\nRead recovery unavailable in this request: {reason}."
@@ -701,9 +1009,19 @@ def _render_assignment(snapshot: PreparationSnapshot,
         if carrier not in counted:
             chars += len(slot.payload)
             counted.add(carrier)
-    categories[len(generated)] = "coverage"
-    generated.append({"role": "user", "content":
-                      f"kept {len(carriers)} selected source windows; about {chars} chars of source fit"})
+    if not snapshot.source_first and (carriers or not snapshot.omission_notice):
+        categories[len(generated)] = "coverage"
+        generated.append({"role": "user", "content":
+                          f"kept {len(carriers)} selected source windows; about {chars} chars of source fit"})
+    if snapshot.public_check_output:
+        categories[len(generated)] = "host_facts"
+        generated.append({"role": "user", "content": snapshot.public_check_output})
+    if snapshot.omission_notice:
+        if __package__:
+            from .kernel_working_set_omission import NOTICE
+        else:
+            from kernel_working_set_omission import NOTICE
+        generated.append({"role": "user", "content": NOTICE})
     body["messages"] = messages[:insertion] + generated + messages[insertion:]
     if __package__:
         from .kernel_working_set_facts import rebuild_delivery_truth
@@ -722,6 +1040,17 @@ def _render_assignment(snapshot: PreparationSnapshot,
     # Deleted advisory blocks must not shift fixed-tool witness coordinates.
     unhealed_messages = tuple(body["messages"])
     reconcile_source_coverage(body["messages"], owned_indexes=truth_indexes)
+    if fixed_degradations:
+        if __package__:
+            from .kernel_release_wire_claims import READ_PREFIX
+        else:
+            from kernel_release_wire_claims import READ_PREFIX
+
+        # The original effective range and next cursor describe the capture.
+        # The compact tool row now owns delivery and the earlier continuation.
+        obsolete = {id(unhealed_messages[i]) for i in truth_indexes
+                    if str(unhealed_messages[i].get("content", "")).startswith(READ_PREFIX)}
+        body["messages"] = [m for m in body["messages"] if id(m) not in obsolete]
     healed_indexes = {id(message): index for index, message in enumerate(body["messages"])}
     plain = _normalize(body, snapshot)
     if layout in {"final_cache", "stable_first"}:
@@ -733,11 +1062,12 @@ def _render_assignment(snapshot: PreparationSnapshot,
     else:
         body = plain
     wire = wire_bytes(body, snapshot, layout)
+    degraded = any(mode == core.DEGRADED for mode in modes.values())
     if wire_only:
         # Plain normalization preserves whole source rows and their indexes.
         # Validate snapshot serialization now, including malformed authority;
         # no trial may hide a contract error until after policy selection.
-        snapshot_digest(snapshot)
+        snapshot_digest(snapshot, degraded=degraded)
         return wire
     witnesses = []
     sections = {"full_source": 0, "deferred_notices": 0, "host_facts": 0, "coverage": 0}
@@ -778,16 +1108,20 @@ def _render_assignment(snapshot: PreparationSnapshot,
             raise ValueError("provider normalization changed source carrier")
         raw = content.encode()
         if owner == "fixed" and physical_index not in classified:
-            sections["full_source"] += len(json.dumps(physical[physical_index]).encode())
+            category = "deferred_notices" if modes[slot.key] == core.DEGRADED else "full_source"
+            sections[category] += len(json.dumps(physical[physical_index]).encode())
             classified.add(physical_index)
         witnesses.append(CarrierWitness(slot.key, slot.obligation_ids, slot.identity,
             modes[slot.key].name, physical_index, 0, len(raw), digest(raw),
             payload_start, payload_end,
             slot.recovery_arguments if modes[slot.key] == core.FULL
-            else _recovery_arguments(snapshot, slot)))
+            else page_recoveries[slot.key] if slot.key in page_recoveries
+            else (_degradation_arguments(snapshot, slot)
+                  if modes[slot.key] == core.DEGRADED
+                  else _recovery_arguments(snapshot, slot))))
     sections["fixed_and_layout"] = len(wire) - sum(sections.values())
     selected = tuple(sorted((key, mode.name) for key, mode in modes.items()))
-    snap_digest = snapshot_digest(snapshot)
+    snap_digest = snapshot_digest(snapshot, degraded=degraded)
     assignment_digest = digest(json.dumps([snap_digest, layout, selected], separators=(",", ":")).encode())
     aggregate = None
     if deferred_plan:
@@ -795,9 +1129,13 @@ def _render_assignment(snapshot: PreparationSnapshot,
         if index is None:
             raise ValueError("layout changed the deferred plan carrier")
         raw = physical[index]["content"].encode()
-        aggregate = DeferredPlanWitness(tuple(deferred_plan), index, 0, len(raw), digest(raw))
+        deferred_set = set(deferred_plan)
+        aggregate = DeferredPlanWitness(tuple(slot.key for slot in ordered if slot.key in deferred_set),
+                                        index, 0, len(raw), digest(raw))
     certificate = AssignmentCertificate(snapshot, selected, layout, snap_digest,
-        assignment_digest, digest(wire), tuple(witnesses), aggregate)
+        assignment_digest, digest(wire), tuple(witnesses), aggregate,
+        snapshot.page_witnesses, snapshot.paging_active,
+        declared_deferred_paths=declared_deferred_paths)
     return RenderedCandidate(wire, certificate, tuple(sections.items()))
 
 

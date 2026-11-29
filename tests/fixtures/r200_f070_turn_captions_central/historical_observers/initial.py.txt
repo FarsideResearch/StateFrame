@@ -1,0 +1,135 @@
+def _chart_observer():
+    """Standalone source for the pinned hook. Runs with the workspace read-only."""
+    import hashlib
+    import json
+    import os
+    import re
+    import stat
+    import sys
+
+    width, height = 64, 32
+    header = b"P5\n64 32\n255\n"
+    font = {
+        "A": ("010", "101", "111", "101", "101"),
+        "B": ("110", "101", "110", "101", "110"),
+        "0": ("111", "101", "101", "101", "111"),
+        "1": ("010", "110", "010", "010", "111"),
+    }
+    glyphs = {
+        label: tuple(bytes(0 if pixel == "1" else 255 for pixel in row) for row in rows)
+        for label, rows in font.items()
+    }
+
+    def read_file(path, maximum):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            data = stream.read(maximum + 1)
+        if len(data) > maximum:
+            raise ValueError("file exceeds the supported size")
+        return data
+
+    def neutral_question(caption):
+        claim = re.fullmatch(rb"Category ([AB]) has a value of (?:1 unit|(?:[2-9]|10) units)\.\n?", caption)
+        if claim is None:
+            raise ValueError("unsupported central caption claim")
+        return f"What value does category {claim[1].decode('ascii')} show, in units?"
+
+    def category(question):
+        return re.fullmatch(r"What value does category ([AB]) show, in units\?", question)[1]
+
+    def read_visible(raster, question):
+        # Recognize the entire supported viewport, including its visible 0 and 10 ticks.
+        pixels = raster[len(header):]
+        if not raster.startswith(header) or len(pixels) != width * height:
+            raise ValueError("unsupported raster viewport")
+        expected = bytearray(b"\xff" * len(pixels))
+
+        def mark(x, y, size):
+            start = y * width + x
+            expected[start:start + size] = bytes(size)
+
+        def glyph(label, x, y):
+            for dy, row in enumerate(glyphs[label]):
+                start = (y + dy) * width + x
+                expected[start:start + len(row)] = row
+
+        mark(12, 21, 41)
+        for y in (22, 23):
+            mark(12, y, 1)
+            mark(52, y, 1)
+        glyph("0", 11, 25)
+        glyph("1", 48, 25)
+        glyph("0", 52, 25)
+
+        rows = {}
+        for y in (2, 10):
+            observed = tuple(pixels[row * width + 2:row * width + 5] for row in range(y, y + 5))
+            label = next((name for name in "AB" if observed == glyphs[name]), None)
+            if label is None or label in rows:
+                raise ValueError("unrecognized or ambiguous category glyphs")
+            bar_start = (y + 1) * width + 12
+            bar_width = len(pixels[bar_start:bar_start + 41].split(b"\xff", 1)[0])
+            if not 4 <= bar_width <= 40 or bar_width % 4:
+                raise ValueError("unsupported bar endpoint")
+            glyph(label, 2, y)
+            for bar_y in range(y + 1, y + 4):
+                mark(12, bar_y, bar_width)
+            rows[label] = (bar_width // 4, y, 12 + bar_width)
+        if pixels != expected:
+            raise ValueError("unsupported marks, scale, or layout")
+        return rows[category(question)]
+
+    def source_answer(raw_rows, question):
+        rows = json.loads(raw_rows)
+        values = {}
+        if type(rows) is not list or len(rows) != 2:
+            raise ValueError("unsupported source rows")
+        for row in rows:
+            if (type(row) is not list or len(row) != 2 or row[0] not in ("A", "B")
+                    or row[0] in values or type(row[1]) is not int or not 1 <= row[1] <= 10):
+                raise ValueError("unsupported source rows")
+            values[row[0]] = row[1]
+        return values[category(question)]
+
+    def compare(revision, question, visible, rows, source):
+        value, y, end = visible
+        finding = "Chart and source agree" if value == source else "Discrepancy"
+        return (
+            f"{revision} at {width}x{height}px. {question}\n"
+            f"{finding}: the chart shows {value} units and the source rows show {source} units "
+            f"(rows.json sha256={hashlib.sha256(rows).hexdigest()}).\n"
+            f"Visible category {category(question)} at x=2, y={y} labels the bar from "
+            f"x=12 to x={end} (exclusive). The axis spans 0 to 10 units from x=12 to x=52."
+        )
+
+    event = json.load(sys.stdin)
+    if (event["event"] != "post_tool" or event["hook"] != "chart-caption-audit"
+            or event["data"].get("chart_caption_audit") is not True):
+        return
+    revision = "chart.pgm"
+    try:
+        raster = read_file("chart.pgm", 4096)
+    except (OSError, ValueError):
+        print(f"{revision}: audit abstained because the raster is unavailable or unsupported.")
+        return
+    revision += f" sha256={hashlib.sha256(raster).hexdigest()}"
+    try:
+        question = neutral_question(read_file(sys.argv[1], 128))
+        visible = read_visible(raster, question)
+    except ValueError as error:
+        print(f"{revision}: audit abstained because of {error}.")
+        return
+    except OSError:
+        print(f"{revision}: audit abstained because the pinned caption is unavailable.")
+        return
+    try:
+        rows = read_file(sys.argv[2], 256)
+        source = source_answer(rows, question)
+    except (OSError, ValueError, RecursionError):
+        print(f"{revision}: audit abstained because the pinned source rows are unavailable or unsupported.")
+        return
+    print(compare(revision, question, visible, rows, source))
+
+
+_chart_observer()

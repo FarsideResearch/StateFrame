@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import time
 
 from kernel_frame_request_allocation import FrameRequestAllocation
@@ -36,6 +37,109 @@ _seal_violation = log_seal_violation
 class RequestSealError(RuntimeError):
     harness_contract = True
     outcome = "HARNESS_CONTRACT"
+
+
+def context_window_and_margin(capture: object) -> tuple[int, int]:
+    """Return the request's sealed context window and its existing safety margin."""
+    from kernel_endpoint_size import hero_margin_for_context
+    from kernel_request_budget import ENDPOINT_SIZE
+
+    certificate = getattr(capture, "_working_set_certificate", None)
+    snapshot = getattr(certificate, "snapshot", None)
+    values = [
+        getattr(snapshot, "context_limit", None),
+        getattr(ENDPOINT_SIZE, "context_tokens", None),
+    ]
+    route = getattr(capture, "frame_route", None)
+    route_settings = getattr(route, "settings", None)
+    if isinstance(route_settings, Mapping):
+        values.append(route_settings.get("context_tokens"))
+    explicit_n_ctx = os.environ.get("STATEFRAME_N_CTX", "")
+    if explicit_n_ctx.isdecimal() and int(explicit_n_ctx) > 0:
+        values.append(int(explicit_n_ctx))
+    windows = [value for value in values if type(value) is int and value > 0]
+    n_ctx = min(windows) if windows else ENDPOINT_SIZE.context_tokens
+
+    reserve = getattr(snapshot, "output_reserve", None)
+    safety = getattr(snapshot, "safety_reserve", None)
+    if (type(reserve) is int and reserve >= 0
+            and type(safety) is int and safety >= 0):
+        margin = reserve + safety
+    elif ENDPOINT_SIZE.expected_output_tokens is not None:
+        margin = hero_margin_for_context(n_ctx)
+    else:
+        margin = max(0, int(ENDPOINT_SIZE.safety_tokens))
+    return n_ctx, margin
+
+
+def assert_context_fit(prompt_tokens: int | None, max_tokens: int, n_ctx: int, margin: int, *,
+                       capture: object | None = None) -> None:
+    """Refuse a request whose final prompt and output exceed the sealed context."""
+    if (type(max_tokens) is not int or max_tokens < 1
+            or type(n_ctx) is not int or n_ctx < 1
+            or type(margin) is not int or margin < 0):
+        raise ValueError("context fit requires valid output, window, and margin values")
+    if type(prompt_tokens) is int and prompt_tokens >= 0 and (
+            prompt_tokens + max_tokens <= n_ctx
+            and prompt_tokens + max_tokens + margin <= n_ctx):
+        return
+    measured = str(prompt_tokens) if type(prompt_tokens) is int else "unknown"
+    message = (f"prompt_tokens={measured} plus max_tokens={max_tokens} and margin={margin} "
+               f"exceeds n_ctx={n_ctx}")
+    journal = getattr(capture, "journal", None)
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        emit("context_capacity_refused", producer="kernel_request_seal",
+             request_id=getattr(capture, "request_id", None),
+             step=getattr(capture, "step", None),
+             reason="prompt_and_output_exceed_context", prompt_tokens=prompt_tokens,
+             max_tokens=max_tokens, n_ctx=n_ctx, margin=margin,
+             outcome="HARNESS_CONTRACT", failure_origin="harness", dispatch=False)
+    log_seal_violation("request prompt and output exceed context", message)
+    raise RequestSealError(message)
+
+
+def fit_output_to_context(capture: object, body: dict[str, object], *,
+                          prompt_tokens: int, allow_mutation: bool = True) -> dict[str, int] | None:
+    """Fit the final provider output cap against the measured prompt and slot."""
+    output_key = next((key for key in ("max_completion_tokens", "max_tokens", "n_predict")
+                       if key in body), None)
+    if output_key is None:
+        return None
+    configured = body.get(output_key)
+    if type(configured) is not int or configured < 1:
+        return None
+    n_ctx, margin = context_window_and_margin(capture)
+    available = n_ctx - prompt_tokens - margin
+    fitted = min(configured, available)
+    if fitted < 1:
+        assert_context_fit(prompt_tokens, configured, n_ctx, margin, capture=capture)
+    previous = getattr(capture, "_max_tokens_fitted", None)
+    if (fitted == configured and isinstance(previous, Mapping)
+            and previous.get("fitted") == configured
+            and previous.get("prompt_tokens") == prompt_tokens
+            and previous.get("n_ctx") == n_ctx and previous.get("margin") == margin):
+        return dict(previous)
+    if fitted < configured:
+        if not allow_mutation:
+            assert_context_fit(prompt_tokens, configured, n_ctx, margin, capture=capture)
+        body[output_key] = fitted
+        receipt = {
+            "configured": configured,
+            "fitted": fitted,
+            "prompt_tokens": prompt_tokens,
+            "n_ctx": n_ctx,
+            "margin": margin,
+        }
+        journal = getattr(capture, "journal", None)
+        emit = getattr(journal, "emit", None)
+        if callable(emit):
+            emit("max_tokens_fitted", producer="kernel_request_seal",
+                 request_id=getattr(capture, "request_id", None),
+                 step=getattr(capture, "step", None), **receipt, dispatch=False)
+        capture._max_tokens_fitted = receipt
+    assert_context_fit(prompt_tokens, fitted, n_ctx, margin, capture=capture)
+    return receipt if fitted < configured else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +300,18 @@ class QualifiedRequest:
             candidate, authority["request_budget_final_wire"], request_id=self.request_id,
             logical_request_id=self.lineage,
             tokenizer_identity=meter.tokenizer_identity(candidate, endpoint=endpoint),
+            capture=capture,
         )
+        prompt_tokens = (self.measurement.prompt_tokens
+                         if type(self.measurement.prompt_tokens) is int
+                         else self.measurement.rejection_bound)
+        output_key = next((key for key in ("max_completion_tokens", "max_tokens", "n_predict")
+                           if key in candidate), None)
+        output = candidate.get(output_key) if output_key is not None else None
+        if type(output) is not int:
+            output = self.measurement.output_tokens
+        n_ctx, margin = context_window_and_margin(capture)
+        assert_context_fit(prompt_tokens, output, n_ctx, margin, capture=capture)
         capacity = self.allocation.capacity
         if (capacity["byte_ceiling"] != self.measurement.max_request_bytes
                 or capacity["token_ceiling"] != self.measurement.max_prompt_tokens

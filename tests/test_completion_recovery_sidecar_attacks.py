@@ -752,7 +752,7 @@ def test_public_loopback_completion_run_needs_no_sidecar(tmp_path):
     }
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Review the small repository and finish.", "--endpoint", endpoint,
+        "--task", "Review the small repository without changing any files.", "--endpoint", endpoint,
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", "3", "--quiet",
     ]
@@ -767,7 +767,8 @@ def test_public_loopback_completion_run_needs_no_sidecar(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     summary = json.loads((run / "summary.json").read_text())
     assert summary["succeeded"] is True
-    assert len(script.requests) >= 1
+    assert len(script.requests) == 1
+    script.assert_consumed()
     assert not list(run.rglob("completion-progress-*.sqlite3"))
 
 
@@ -844,6 +845,11 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
     second_recovery_request = script.requests[2]
     assert second_recovery_request.get("messages")
     _assert_request_has_no_internal_recovery_fields(second_recovery_request)
+    rows = measurement_events(run)
+    assessments = [event["outcome"] for event in rows if event["kind"] == "public_change_assessed"]
+    assert assessments and set(assessments) == {"NEEDS_WORK"}
+    assert not any(event["kind"] == "done_sealed" for event in rows)
+    assert int((run / "workspace" / ".check-count").read_text()) >= 1
     assert not list(run.rglob("completion-progress-*.sqlite3"))
 
 

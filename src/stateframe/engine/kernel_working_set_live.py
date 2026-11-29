@@ -4,16 +4,39 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
+from typing import NoReturn
 
-from kernel_reason_log import emit_refusal
+from kernel_reason_log import emit_reason, emit_refusal
 from kernel_request_seal import RequestSealError
 from kernel_working_set_cache import transaction
 
 
 STABLE_FIRST_ENV = "STATEFRAME_WORKING_SET_STABLE_FIRST"
+_SIBLING_CUE_PREFIX = "Convention evidence from "
+
+
+def _without_optional_sibling_cue(body):
+    """Return a copy without the single generated cue, if one is present."""
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    if not isinstance(messages, list):
+        return None
+    cue_indexes = [
+        index for index, message in enumerate(messages)
+        if (isinstance(message, Mapping)
+            and message.get("role") == "user"
+            and message.get("_request_budget_section") == "optional"
+            and isinstance(message.get("content"), str)
+            and message["content"].startswith(_SIBLING_CUE_PREFIX))
+    ]
+    if len(cue_indexes) != 1:
+        return None
+    result = copy.deepcopy(dict(body))
+    result["messages"].pop(cue_indexes[0])
+    return result
 
 
 def assert_certified_body(body, prepared) -> None:
@@ -24,6 +47,81 @@ def assert_certified_body(body, prepared) -> None:
         raise RequestSealError("validator changed certified working-set body")
     from kernel_working_set_proof import verify_certificate
     verify_certificate(prepared.wire, prepared.rendered.certificate)
+
+
+def _reconcile_coverage_before_certification(body, runtime, capture) -> bool:
+    """Run the coverage writer on the final candidate before publishing its certificate.
+
+    The final product validator may record missing action-ledger coverage in
+    a FRAME_ONLY request. This pass runs after allocator transforms; a write
+    sends the exact updated body through a fresh allocation and certification.
+    """
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    if not isinstance(messages, list):
+        return False
+    from kernel_stateframe_framefit5 import PRODUCT_MODE, _serialize_state_message
+    from kernel_host_authorship import ledger_of, row_kinds, structural_class
+    from kernel_stateframe_capacity import (
+        COVERAGE_OMISSION_FIELD, COVERAGE_VALIDATOR, validate_coverage,
+    )
+
+    ledger = ledger_of(capture) or ledger_of(runtime)
+    kinds = row_kinds(ledger, messages, capture=capture)
+    state_indexes = [index for index, message in enumerate(messages)
+                     if kinds[index] == "state"
+                     or message.get("_stateframe_host_state") is True]
+    if not state_indexes:
+        state_indexes = [index for index in range(len(messages))
+                         if structural_class(messages, index, capture=capture) == "frame"]
+    state_rows = []
+    for index in state_indexes:
+        message = messages[index]
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str):
+            continue
+        try:
+            payload = json.loads(content.split("\n", 1)[1])
+        except (TypeError, ValueError, RecursionError):
+            continue
+        state = payload.get("state") if isinstance(payload, dict) else None
+        frame = state.get("framefit5") if isinstance(state, Mapping) else None
+        if (isinstance(frame, dict) and frame.get("mode") == PRODUCT_MODE
+                and isinstance(frame.get("action_ledger"), dict)):
+            state_rows.append((message, payload, state, frame))
+    if len(state_rows) != 1:
+        return False
+
+    message, payload, state, frame = state_rows[0]
+    before_wire = json.dumps(body).encode()
+    before_frame = copy.deepcopy(frame)
+    validate_coverage(frame, getattr(runtime, "_framefit_action_context", None))
+    if frame == before_frame:
+        return False
+    payload["state"] = state
+    message["content"] = _serialize_state_message(payload)
+    after_wire = json.dumps(body).encode()
+    prefix = 0
+    limit = min(len(before_wire), len(after_wire))
+    while prefix < limit and before_wire[prefix] == after_wire[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < limit - prefix
+           and before_wire[len(before_wire) - suffix - 1]
+           == after_wire[len(after_wire) - suffix - 1]):
+        suffix += 1
+    journal = getattr(capture, "journal", None)
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        emit("working_set_recertified",
+             event_schema="stateframe-working-set-recertified/1",
+             producer="kernel_working_set_live", request_id=str(capture.request_id),
+             validator=COVERAGE_VALIDATOR,
+             changed_fields=[COVERAGE_OMISSION_FIELD],
+             changed_bytes=len(before_wire) + len(after_wire) - 2 * (prefix + suffix),
+             before_body_sha256="sha256:" + hashlib.sha256(before_wire).hexdigest(),
+             after_body_sha256="sha256:" + hashlib.sha256(after_wire).hexdigest(),
+             dispatch=False)
+    return True
 
 
 def certified_visibility(prepared):
@@ -71,7 +169,9 @@ def _recovery_conditions():
     # All refusals stop durably. Search exhaustion is not infeasibility and
     # has neither a mandatory proof nor a fabricated minimum candidate.
     return {
-        ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED: "retry with a wider byte-policy search or more capacity",
+        ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED: "replan the read as a smaller revision-bound page",
+        ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP: "increase capacity for the required whole files",
+        ReasonCode.NO_PROGRESS: "no certified request representation can advance this run",
         ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED: "retry token admission with more search budget or capacity",
         ReasonCode.RECOVERY_ROUTE_UNAVAILABLE: "restore an authorized recovery route and retry",
         ReasonCode.ACTIVE_OBLIGATION_LIMIT: "reduce active obligations or increase the active limit",
@@ -81,14 +181,19 @@ def _recovery_conditions():
     }
 
 
-def allocator_context_floor(snapshot, result, *, size=None):
-    """Return the normal small-context terminal only for a proven allocator floor.
+def _allocator_floor_detail(result):
+    proof = getattr(result, "proof", None)
+    measured_tokens = getattr(proof, "measured_tokens", None)
+    detail = {"request_bytes": result.floor_bytes, "prompt_tokens": measured_tokens,
+              "measure_method": "tokenize" if measured_tokens is not None else "calibrated_bytes",
+              "allocator_floor": True}
+    if proof is not None:
+        detail["mandatory_envelope_proof"] = proof.document()
+    return detail
 
-    The allocator's measured complete minimum is already represented by
-    ``floor_bytes``. Convert that wire floor with the same conservative byte
-    calibration used by the legacy context-floor path. Other allocator
-    refusals, explicit prompt budgets, and normal-sized slots remain untouched.
-    """
+
+def allocator_context_floor(snapshot, result, *, size=None):
+    """Return the normal small-context terminal only for a proven allocator floor."""
     from kernel_working_set_stop import ReasonCode
     if getattr(result, "reason", None) is not ReasonCode.FLOOR_INFEASIBLE:
         return None
@@ -99,8 +204,7 @@ def allocator_context_floor(snapshot, result, *, size=None):
             or endpoint_size.context_tokens >= DEFAULT_CONTEXT_TOKENS):
         return None
     from kernel_context_floor import context_floor
-    return context_floor({"request_bytes": result.floor_bytes,
-                          "measure_method": "calibrated_bytes"}, size=endpoint_size)
+    return context_floor(_allocator_floor_detail(result), size=endpoint_size)
 
 
 def _snapshot_failed(runtime, failure, *, request_id: str):
@@ -114,45 +218,50 @@ def _snapshot_failed(runtime, failure, *, request_id: str):
     from kernel_working_set_stop import Suspension, suspend
     reason = _snapshot_failure_reason(failure)
     error_type = getattr(failure, "error_type", "missing")
+    detail = getattr(failure, "detail", "")
     state = state_for(runtime)
     diagnostic = {"request_id": request_id, "reason": reason.value, "error_type": error_type}
+    if detail:
+        diagnostic["detail"] = detail
     suspend(runtime, Suspension(reason, request_id, state.next_due_ordinal,
         hashlib.sha256(json.dumps(diagnostic, sort_keys=True).encode()).hexdigest(),
         hashlib.sha256(json.dumps(state.checkpoint(), sort_keys=True).encode()).hexdigest(),
         (), None, None, _blob(runtime, "[]"), _recovery_conditions()[reason],
-        detail=f"snapshot construction failed: {error_type}: {reason.value}"))
+        detail=detail or f"snapshot construction failed: {error_type}: {reason.value}"))
 
 
-def _blocked(runtime, snapshot, result):
-    capacity_stop = allocator_context_floor(snapshot, result)
-    if capacity_stop is not None:
+def _blocked(runtime, snapshot, result, *, cap_provenance: tuple[str, ...] = ()) -> NoReturn:
+    if allocator_context_floor(snapshot, result) is not None:
+        # The worker records this as CONTEXT_TOO_SMALL. A resumable allocator
+        # suspension in the same journal would contradict that terminal state.
         from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
-        raise FrameFit5ImpossibleMinimum({
-            "request_bytes": result.floor_bytes,
-            "prompt_tokens": None,
-            "measure_method": "calibrated_bytes",
-            "allocator_floor": True,
-        })
+        raise FrameFit5ImpossibleMinimum(_allocator_floor_detail(result))
     from kernel_read_receipts import _blob
     from kernel_working_set_state import state_for
-    from kernel_working_set_stop import MANDATORY_ENVELOPE_REASONS, Suspension, suspend
+    from kernel_working_set_stop import SUSPENSION_REASON_OVERRIDES, Suspension, suspend
     recovery = _recovery_conditions()
     state = state_for(runtime)
+    reason = SUSPENSION_REASON_OVERRIDES.get(result.reason, result.reason)
+    detail = result.detail
     trials = _blob(runtime, json.dumps([asdict(t) for t in result.trials]))
     minimum = (_blob(runtime, result.proof.mandatory_wire.decode())
                if result.proof is not None else None)
-    floor = result.reason in MANDATORY_ENVELOPE_REASONS
-    limits = (("serialized_bytes",) if floor else
+    floor = result.proof is not None
+    limits = ((("prompt_tokens",) if result.proof.token_cap is not None else ("serialized_bytes",)) if floor else
               result.trials[-1].violated_limits if result.trials else ())
-    suspend(runtime, Suspension(result.reason, snapshot.request_id, snapshot.due_ordinal,
+    suspension = Suspension(reason, snapshot.request_id, snapshot.due_ordinal,
         snapshot.snapshot_digest, hashlib.sha256(json.dumps(state.checkpoint(),
             sort_keys=True).encode()).hexdigest(), limits, result.proof,
         minimum, trials, ("reduce the mandatory envelope or increase capacity" if floor
                          else recovery[result.reason]), floor_bytes=result.floor_bytes,
-        cap=result.cap, section_breakdown=result.section_breakdown, detail=result.detail))
+        cap=result.cap, section_breakdown=result.section_breakdown, detail=detail,
+        cap_provenance=cap_provenance,
+        preparation_reason=result.reason if reason is not result.reason else None)
+    suspend(runtime, suspension)
+    raise AssertionError("working-set suspension requires an enabled allocator")
 
 
-def live_measure(meter):
+def live_measure(meter, *, stable_exact=False, tokenize_limits=None):
     """The one token authority: preparation and read admission measure alike."""
     from kernel_context import token_estimate
     from kernel_frame_allocation_capture import calibrated_estimate, _remember_exact_pair
@@ -160,27 +269,143 @@ def live_measure(meter):
 
     def measure(wire):
         value = json.loads(wire)
-        tokens, method = meter.measure(value)
+        before = meter.tokenizer_identity(value) if stable_exact else None
+        tokens, method = (meter.measure(value) if tokenize_limits is None else
+                          meter._measure_with_wire_bytes(value, len(wire), tokenize_limits=tokenize_limits))
+        identity = meter.tokenizer_identity(value)
         if method == "calibrated_bytes":
             tokens = calibrated_estimate(value, meter)
         elif method == "tokenize":
-            _remember_exact_pair(value, meter, tokens)
-        return Measurement(tokens, token_estimate(value), method,
-                           meter.tokenizer_identity(value))
+            if stable_exact and (not identity or before != identity or meter._namespace != identity):
+                meter.discard_candidate_count()
+                method = "tokenizer_identity_changed"
+            else:
+                _remember_exact_pair(value, meter, tokens)
+        return Measurement(tokens, token_estimate(value), method, identity)
 
     return measure
 
 
-def read_admission_measure(runtime):
-    """Admission's measurer, built like preparation's; None keeps the frozen offline ratio."""
+def hero_output_reserve_limits(snapshot):
+    """Return the ordinary and minimum-output prompt ceilings for implicit HERO."""
+    if (not getattr(snapshot, "source_first", False)
+            or type(getattr(snapshot, "context_limit", None)) is not int
+            or type(getattr(snapshot, "expected_output_tokens", None)) is not int):
+        return None
+    from kernel_request_budget import ENDPOINT_SIZE
+    from kernel_endpoint_size import DEFAULT_HERO_MIN_OUTPUT_TOKENS
+
+    if ENDPOINT_SIZE.budget_explicit:
+        return None
+    minimum = ENDPOINT_SIZE.minimum_output_tokens
+    if type(minimum) is not int or minimum < 1:
+        minimum = DEFAULT_HERO_MIN_OUTPUT_TOKENS
+    margin = snapshot.output_reserve + snapshot.safety_reserve
+    normal = snapshot.context_limit - snapshot.expected_output_tokens - margin
+    reduced = snapshot.context_limit - minimum - margin
+    if normal < 1 or reduced <= normal:
+        return None
+    return {"expected_prompt_limit": normal, "reduced_prompt_limit": reduced,
+            "minimum_output_tokens": minimum, "margin_tokens": margin}
+
+
+def hero_send_prompt_limit(capture, ordinary_limit, candidate_limit=None, *, output_tokens=None,
+                           marker=None, require_marker=False):
+    """Select the single certified HERO prompt ceiling shared by seal and retries."""
+    certificate = getattr(capture, "_working_set_certificate", None)
+    snapshot = getattr(certificate, "snapshot", None)
+    limits = hero_output_reserve_limits(snapshot)
+    fitted = candidate_limit if type(candidate_limit) is int and candidate_limit >= 0 else None
+    selected = min(ordinary_limit, fitted) if fitted is not None else ordinary_limit
+    capture_marker = getattr(capture, "_hero_output_reserve_reduced", None)
+    if marker is None and not require_marker:
+        marker = capture_marker
+    if (limits is None or not isinstance(marker, Mapping)
+            or not isinstance(capture_marker, Mapping)
+            or dict(marker) != dict(capture_marker)):
+        return selected
+    marker_expected = marker.get("expected_prompt_limit")
+    marker_reduced = marker.get("reduced_prompt_limit")
+    marker_tokens = marker.get("prompt_tokens")
+    if (marker.get("request_id") != getattr(capture, "request_id", None)
+            or type(marker_expected) is not int
+            or type(marker_reduced) is not int
+            or type(marker_tokens) is not int
+            or marker_expected < 1
+            or marker_expected > limits["expected_prompt_limit"]
+            or marker_reduced != snapshot.prompt_limit
+            or marker_reduced > limits["reduced_prompt_limit"]
+            or marker.get("window_tokens") != snapshot.context_limit
+            or marker.get("minimum_output_tokens") != limits["minimum_output_tokens"]
+            or marker.get("margin_tokens") != limits["margin_tokens"]
+            or (output_tokens is not None and marker.get("output_tokens") != output_tokens)
+            or marker_tokens <= marker_expected or marker_tokens > marker_reduced):
+        return selected
+    return min(fitted, marker_reduced) if fitted is not None else marker_reduced
+
+
+def _emit_output_reserve_reduced_once(capture, event):
+    """Journal one successful reduced-reserve decision for this logical request."""
+    journal = capture.journal
+    request_id = event["request_id"]
+    emitted = getattr(journal, "_hero_output_reserve_reduced_requests", None)
+    if not isinstance(emitted, set):
+        emitted = set()
+        try:
+            journal._hero_output_reserve_reduced_requests = emitted
+        except (AttributeError, TypeError):
+            emitted = None
+    if emitted is not None:
+        if request_id in emitted:
+            return
+        emitted.add(request_id)
+    journal.emit("output_reserve_reduced", **event)
+
+
+def read_admission_measure(runtime, *, exact_above=None, tokenizer_identity=None):
+    """Measure admission floors, requiring stable exact counts above the proxy cap."""
     from kernel_request_budget import _request_token_meter
 
     capture = getattr(runtime, "_active_capture", None)
     try:
         meter = _request_token_meter(runtime, capture)
     except Exception:
-        return None
-    return live_measure(meter) if meter is not None else None
+        meter = None
+    measure = live_measure(meter) if meter is not None else None
+    if exact_above is None:
+        return measure
+    exact_measure = live_measure(meter, stable_exact=True) if meter is not None else None
+
+    def measure_floor(wire):
+        if measure is not None and len(wire) <= exact_above:
+            return measure(wire)
+        if exact_measure is not None:
+            measured = exact_measure(wire)
+            if measured.method == "tokenize" and measured.tokenizer_identity == tokenizer_identity:
+                return measured
+            if measured.method == "tokenizer_identity_changed":
+                why = (
+                    "tokenizer identity changed during exact read admission measurement "
+                    "above the calibrated byte cap"
+                )
+            elif measured.method == "tokenize":
+                why = (
+                    "exact tokenizer measurement identity did not match the required "
+                    "identity above the calibrated byte cap"
+                )
+            else:
+                why = "exact tokenizer count was unavailable above the calibrated byte cap"
+        else:
+            why = (
+                "no tokenizer meter was available to produce an exact token count "
+                "above the calibrated byte cap"
+            )
+        emit_refusal("working_set_live", what="read admission refused",
+                     why=why,
+                     journal=False)
+        raise RequestSealError("read admission above the calibrated byte cap requires exact tokens")
+
+    return measure_floor
 
 
 # Admitted pages replace a pending read's row; the placeholder only reserves protocol bytes.
@@ -252,6 +477,9 @@ def _price_enclosing_guard(control, guards, measure, *, closure, receipt):
     if (not measured.contract_valid
             or measured.method != control.measurement.method
             or measured.tokenizer_identity != control.measurement.tokenizer_identity
+            # An optional guard should never spend past the prompt budget,
+            # including when the required control uses the offline byte bound.
+            or measured.prompt_tokens > certificate.snapshot.prompt_limit
             or _violations(certificate.snapshot, rendered, measured)):
         return None
     trial = Trial(certificate.assignment_digest, certificate.body_sha256,
@@ -274,61 +502,321 @@ def _validate_enclosing_guard(capture, runtime, body, prepared, optional_inputs)
     finally:
         capture._working_set_certificate = control
 
+def _report_closure_refusal(plan, receipt, prepared) -> None:
+    from kernel_request_source_window import _safe_framefit_path
 
-def prepare_live(capture, runtime, body, *, dialect, reasoning_mode):
-    """Prepare a certified wire, retrying plain if its cache-layout proof fails."""
+    status = receipt.get("status")
+    reason = ("WORKING_SET_CLOSURE_PARTIAL" if status == "PARTIAL"
+              else "WORKING_SET_CLOSURE_UNVERIFIED")
+    authorization = receipt.get("workspace_authorization", {})
+    authorized = authorization.get("status") == "VERIFIED"
+    category = "source_closure" if authorized else "workspace_authorization"
+    revisions = plan.get("revisions", {})
+    rejected = (row.get("path") for rows in (receipt.get("proof_failures", ()),
+                                             plan.get("omissions", ()))
+                for row in rows if isinstance(row, Mapping))
+    paths = sorted({path for value in rejected
+                    if (path := _safe_framefit_path(value)) is not None and path == value and path in revisions})
+    hint = ("Retry with a narrower task and workspace-relative sources." if authorized
+            else "Refresh workspace access and retry.")
+    dropped = plan.get("optional_evidence_drop", {}).get("dropped_bytes", 0)
+    emit_reason("refusal", reason, "working_set_live", "working-set closure proof refused",
+                "source evidence did not satisfy final closure proof", journal=False,
+                reason_code=reason, evidence_category=category,
+                source_path=paths[0] if paths else "unknown",
+                measured=len(prepared.wire), limit=prepared.cap, bounds_unit="serialized_bytes",
+                dropped=dropped, dropped_unit="ticket_utf8_bytes", recovery_hint=hint)
+
+
+class _OutputRefit(Exception):
+    def __init__(self, body, snapshot, plan, original_plan):
+        self.body = body
+        self.snapshot = snapshot
+        self.plan = plan
+        self.original_plan = original_plan
+
+
+def source_request_context(body, runtime, detected_context_tokens):
+    """Resolve the source profile and provider window for fitting a live request."""
+    from kernel_endpoint_size import CONTEXT_ENV
+    from kernel_read_receipts import source_first_enabled
+    from kernel_request_budget import ENDPOINT_CONTEXT_TOKENS
+
+    output = body.get("max_completion_tokens", body.get("max_tokens"))
+    active = (type(output) is int and output > 0 and source_first_enabled()
+              and getattr(runtime, "_active_capture", None) is not None
+              and getattr(runtime, "owner", None) is not None)
+    context = (min(ENDPOINT_CONTEXT_TOKENS, detected_context_tokens)
+               if active and detected_context_tokens is not None and CONTEXT_ENV not in os.environ
+               else None)
+    return active, context
+
+
+def with_source_request_budget(snapshot, *, byte_cap, prompt_limit, context_tokens):
+    from kernel_endpoint_size import hero_expected_output_for_context, hero_margin_for_context
+    from kernel_request_budget import ENDPOINT_SIZE
+
+    context = context_tokens or snapshot.context_limit
+    result = replace(snapshot, byte_cap=byte_cap, prompt_limit=prompt_limit,
+                     context_limit=context, frame_limit=None)
+    expected = ENDPOINT_SIZE.expected_output_tokens
+    if expected is not None:
+        result = replace(result, output_reserve=0, safety_reserve=hero_margin_for_context(context),
+                         expected_output_tokens=hero_expected_output_for_context(expected, context))
+    return result
+
+
+def prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=None,
+                 detected_context_tokens=None, recover_capacity=False, final_check=None,
+                 _fit_output_for_seal=False):
+    """Prepare a request, recertifying a fitted output limit before any dispatch."""
+    refit = None
+    for attempt in range(3):
+        try:
+            return _prepare_live(
+                capture, runtime, body if refit is None else refit.body,
+                dialect=dialect, reasoning_mode=reasoning_mode, recovery=recovery,
+                detected_context_tokens=detected_context_tokens, recover_capacity=recover_capacity,
+                final_check=final_check, _fit_output_for_seal=_fit_output_for_seal,
+                _context_fit_passes=attempt, _fitted_snapshot=refit.snapshot if refit else None,
+                _fitted_plan=refit.plan if refit else None, _original_plan=refit.original_plan if refit else None,
+            )
+        except _OutputRefit as retry:
+            refit = retry
+    emit_refusal("working_set_live", what="working-set certification refused",
+                 why="output limit changed on all three preparation attempts", journal=False)
+    raise RequestSealError("working-set output did not stabilize before certification")
+
+
+def _certified_control_frame(body, capture):
+    """Read the allocator's frame from the host-owned slot in its semantic wire."""
     from kernel_cache_layout_view import semantic_messages
-    from kernel_frame_allocation_capture import FrozenRequestCounter
+    from kernel_stable_wire_ownership import request_frame_index
+    from kernel_stateframe_framefit5 import _state_payload
+
+    messages = semantic_messages(body["messages"])
+    frame_index = request_frame_index(messages, capture=capture)
+    return _state_payload(messages[frame_index])[1]["framefit5"]
+
+
+def _coverage_refit_snapshot(snapshot, updated_body, capture):
+    """Apply the validator's ledger write to the original allocation inputs."""
+    from kernel_stable_wire_ownership import request_frame_index
+    from kernel_stateframe_framefit5 import _serialize_state_message, _state_payload
+
+    fixed = json.loads(snapshot.fixed_body)
+    messages = fixed["messages"]
+    index = request_frame_index(messages, capture=capture)
+    payload, state = _state_payload(messages[index])
+    updated = _certified_control_frame(updated_body, capture)
+    state["framefit5"]["action_ledger"]["coverage_omission"] = updated["action_ledger"]["coverage_omission"]
+    payload["state"] = state
+    messages[index]["content"] = _serialize_state_message(payload)
+    return replace(snapshot, fixed_body=json.dumps(fixed).encode())
+
+
+def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=None,
+                 detected_context_tokens=None, recover_capacity=False, final_check=None,
+                 _fit_output_for_seal=False,
+                 _context_fit_passes=0, _fitted_snapshot=None, _fitted_plan=None,
+                 _original_plan=None):
+    """Prepare a certified wire, retrying plain if its cache-layout proof fails."""
+    from kernel_frame_allocation_capture import (
+        FrozenRequestCounter, normalize_framefit5_candidate_body,
+    )
     from kernel_frame_optional_allocation import snapshot_optional_inputs
     from kernel_frame_source_snapshot import frame_source_snapshot
-    from kernel_request_budget import _request_token_meter
+    from kernel_request_budget import (
+        FREE_STAGE,
+        _lean_request_limits, _request_token_meter,
+    )
     from kernel_request_candidate import candidate_source_plan
-    from kernel_request_source_window import verify_final_source_delivery, source_delivery_satisfied
+    from kernel_request_source_window import (
+        source_delivery_satisfied, verify_final_source_delivery, zero_byte_source_path,
+    )
     from kernel_final_wire_budget import capture_source_witness_binding
-    from kernel_stateframe_framefit5 import FrameFit5Error, _state_payload, _workspace_root
-    from kernel_working_set_prepare import Blocked, prepare_candidate
+    from kernel_stateframe_framefit5 import FrameFit5Error, _workspace_root
+    from kernel_working_set_prepare import (
+        Blocked, PreparedCandidate, prepare_candidate, prepare_reclaimed_candidate,
+        qualify_recovery_candidate, recovery_exact_cap, richest_release_candidate,
+    )
+    from kernel_working_set_proof import full_capture_witnesses
     from kernel_working_set_shadow import freeze_shadow, SnapshotFailure
-    from kernel_working_set_windows import frozen_enclosing_guards
+    from kernel_working_set_stop import ReasonCode
+    from kernel_guaranteed_floor import FloorRequired, original_task_text, prepare_floor
+    from kernel_working_set_omission import (
+        message_omissions, prepare_omission, slot_bytes,
+        source_omissions, with_notice,
+    )
+    from kernel_stable_wire_ownership import request_frame_index
+    from kernel_read_receipts import (
+        enabled as working_set_enabled, hero_source_evidence_enabled,
+    )
+    from kernel_working_set_exact import (
+        byte_wall_degrade_enabled, collect_byte_ceilings, recovery_enabled, trial_measurement,
+    )
 
-    plan = _source_plan_with_deferred_omissions(copy.deepcopy(candidate_source_plan(capture, runtime)))
+    chain_recovery = recovery_enabled()
+    capture._hero_output_reserve_reduced = None
+    body = normalize_framefit5_candidate_body(body, capture=capture, runtime=runtime)
+
+    output = body.get("max_completion_tokens", body.get("max_tokens"))
+    source_first, context_tokens = source_request_context(body, runtime, detected_context_tokens)
+    budget_options = {"source_first": source_first, "context_tokens": context_tokens}
+    offline_bytes, prompt_limit = _lean_request_limits(body, FREE_STAGE, **budget_options)
+    exact_bytes, _ = _lean_request_limits(
+        body, FREE_STAGE, exact_tokenizer=True, **budget_options)
+
+    original_plan = (candidate_source_plan(capture, runtime)
+                     if _original_plan is None else _original_plan)
+    plan = (_source_plan_with_deferred_omissions(copy.deepcopy(original_plan))
+            if _fitted_plan is None else copy.deepcopy(_fitted_plan))
+    missing_plan = object()
+    prior_plan = getattr(runtime, "_request_source_closure", missing_plan)
     runtime._request_source_closure = plan
-    snapshot = freeze_shadow(body, runtime, request_id=capture.request_id,
-                             dialect=dialect, reasoning_mode=reasoning_mode)
+    snapshot_options = {"request_id": capture.request_id, "dialect": dialect,
+                        "reasoning_mode": reasoning_mode}
+    if source_first:
+        snapshot_options["source_first"] = True
+    try:
+        if _fitted_snapshot is None:
+            # Resolve stable coverage omissions before fitting. The final pass on
+            # the prepared body below catches coverage completed during preparation.
+            _reconcile_coverage_before_certification(body, runtime, capture)
+            snapshot = freeze_shadow(body, runtime, **snapshot_options)
+        else:
+            # Output fitting changes the envelope after qualification. Reuse the
+            # same source snapshot and plan while preparing its fitted body.
+            snapshot = _fitted_snapshot
+    finally:
+        if chain_recovery:
+            if prior_plan is missing_plan:
+                del runtime._request_source_closure
+            else:
+                runtime._request_source_closure = prior_plan
     if isinstance(snapshot, SnapshotFailure) or snapshot is None:
+        if recovery == "normal" and getattr(snapshot, "reason", "") == "SOURCE_SNAPSHOT_UNSTABLE":
+            raise FloorRequired("working-set source snapshot changed")
         # Persist an orderly, resumable stop before publishing any request.
         _snapshot_failed(runtime, snapshot, request_id=capture.request_id)
         emit_refusal("working_set_live", what="working-set snapshot refused",
                      why="snapshot unavailable before publish", journal=False)
         raise RequestSealError("working-set snapshot: " + getattr(snapshot, "reason", "missing"))
-    ceiling = getattr(runtime, "frame_ceiling", None)
     from kernel_cache_layout_candidate import final_layout_mode
-    snapshot = replace(snapshot, frame_limit=ceiling if type(ceiling) is int and ceiling > 0 else None,
-                       layouts=("plain", "final_cache") if final_layout_mode() == "on" else ("plain",))
-    meter = _request_token_meter(runtime, capture)
     limits = getattr(capture, "_capacity_retry_limits", None)
+
+    def apply_live_limits(value, *, include_capacity_retry=True):
+        ceiling = getattr(runtime, "frame_ceiling", None)
+        value = replace(
+            value,
+            frame_limit=ceiling if type(ceiling) is int and ceiling > 0 else None,
+            layouts=("plain", "final_cache") if final_layout_mode() == "on" else ("plain",),
+        )
+        if source_first:
+            value = with_source_request_budget(value, byte_cap=exact_bytes, prompt_limit=prompt_limit,
+                                               context_tokens=context_tokens)
+        if include_capacity_retry and limits is not None:
+            value = replace(
+                value,
+                byte_cap=min(value.byte_cap, limits.max_request_bytes),
+                prompt_limit=min(value.prompt_limit, limits.max_prompt_tokens),
+            )
+        retry_prompt_limit = getattr(capture, "_hero_output_reserve_retry_prompt_limit", None)
+        if source_first and type(retry_prompt_limit) is int and retry_prompt_limit > 0:
+            reserve_limits = hero_output_reserve_limits(value)
+            if reserve_limits is not None:
+                value = replace(value, prompt_limit=min(
+                    retry_prompt_limit, reserve_limits["reduced_prompt_limit"]))
+        return value
+
+    # Preserve the original byte policy supplied to the allocator. In
+    # source-first mode the exact-token domain may expand the live snapshot,
+    # but that expansion is a trial ceiling, never calibrated provenance.
+    if source_first:
+        offline_bytes = min(offline_bytes, snapshot.byte_cap)
+    calibrated_cap = offline_bytes if chain_recovery and source_first else None
+    if _fitted_snapshot is None:
+        snapshot = apply_live_limits(snapshot, include_capacity_retry=False)
+    if calibrated_cap is None:
+        calibrated_cap = snapshot.byte_cap
+    chain_degrade = byte_wall_degrade_enabled()
+    ceilings = collect_byte_ceilings(capture, calibrated=calibrated_cap)
+    if chain_recovery or (chain_degrade and ceilings.release_cap < snapshot.byte_cap):
+        capture._working_set_byte_ceilings = ceilings
+        snapshot = replace(snapshot, byte_cap=ceilings.release_cap)
+    paging_layout = getattr(getattr(runtime, "working_set_state", None), "paging_layout", None)
+    if chain_recovery and paging_layout is not None:
+        snapshot = replace(snapshot, layouts=(paging_layout,))
     if limits is not None:
         snapshot = replace(snapshot, byte_cap=min(snapshot.byte_cap, limits.max_request_bytes),
                            prompt_limit=min(snapshot.prompt_limit, limits.max_prompt_tokens))
-    guards = frozen_enclosing_guards(snapshot, plan, getattr(runtime, "_empirical_frame_sources", {}))
+    from kernel_working_set_windows import frozen_enclosing_guards
+    guards = frozen_enclosing_guards(snapshot, plan,
+                                     getattr(runtime, "_empirical_frame_sources", {}))
+    meter = _request_token_meter(runtime, capture)
+    rejected_limits = set()
 
     measure = live_measure(meter)
+    if source_first:
+        measure_candidate = measure
 
-    def qualify(prepared, *, frozen_sources=None):
+        def measure(wire):
+            measured = measure_candidate(wire)
+            if measured.method == "calibrated_bytes" and len(wire) > offline_bytes:
+                rejected_limits.add("calibrated_bytes")
+                return replace(measured, method="verified_byte_bound")
+            if measured.prompt_tokens > snapshot.prompt_limit:
+                rejected_limits.add("prompt_tokens")
+            return measured
+
+    def retry_exact(snapshot):
+        if limits is not None:
+            ceiling = min(exact_bytes, limits.max_request_bytes)
+        else:
+            ceiling = exact_bytes
+        if ceiling <= snapshot.byte_cap:
+            return snapshot, None
+
+        def exact_or_offline(wire):
+            measured = measure(wire)
+            if measured.method != "tokenize" and len(wire) > snapshot.byte_cap:
+                return replace(measured, method="verified_byte_bound")
+            return measured
+
+        expanded = replace(snapshot, byte_cap=ceiling)
+        return expanded, prepare_candidate(expanded, measure=exact_or_offline)
+
+    omissions = []
+    reasons = []
+    owner_loss = getattr(capture, "request_source_delivery_regression", None)
+    if isinstance(owner_loss, Mapping) and owner_loss.get("genuine_loss"):
+        reasons.append("FINAL_SOURCE_DELIVERY_LOST")
+        for path in sorted(set(owner_loss["lost_paths"]) | set(owner_loss["undeclared_deferred_paths"])):
+            sizes = [len(slot.payload.encode()) for slot in snapshot.sources
+                     if slot.identity.path == path]
+            size = owner_loss.get("lost_path_bytes", {}).get(path, sum(sizes) if sizes else None)
+            omissions.append(slot_bytes("owner-source:" + path, "source_delivery", size, path=path))
+
+    chain_recovered = None
+
+    def qualify(prepared, source_plan=plan, *, omitted=False, detached=False,
+                frozen_sources=None):
         """Bind the closure proof to this certified body and its assignment."""
+        if chain_recovered is not None and prepared is chain_recovered[0] and not detached:
+            return chain_recovered[1]
         body = json.loads(prepared.wire)
         assert_certified_body(body, prepared)
         certificate = prepared.rendered.certificate
-        if frozen_sources is None:
+        if not chain_recovery and not detached:
             capture._working_set_certificate = certificate
         selected = dict(certificate.assignment)
-        closure = copy.deepcopy(plan)
-        sources = frame_source_snapshot(runtime, closure) if frozen_sources is None else frozen_sources
+        closure = copy.deepcopy(dict(source_plan))
+        if source_plan is not plan and "workspace_authorization" in original_plan:
+            closure["workspace_authorization"] = copy.deepcopy(original_plan["workspace_authorization"])
         # CARRY-NOTE: bind closure proof to this certified assignment, never a legacy selector.
         from kernel_working_set_facts import _covered
         full = [slot for slot in certificate.snapshot.sources if selected[slot.key] == "FULL"]
-        full_capture_ids = {slot.key for slot in full if slot.capture_ids}
-        verified_capture_witnesses = tuple(w for w in certificate.witnesses
-                                           if w.slot_id in full_capture_ids)
+        verified_capture_witnesses = full_capture_witnesses(certificate)
         # Every plan unit not covered FULL by whole lines is deferred. The
         # renderer declares the same set via uncovered_plan_unit_paths, so
         # late-deferral reconciliation finds each notice on re-verification.
@@ -339,52 +827,487 @@ def prepare_live(capture, runtime, body, *, dialect, reasoning_mode):
             if not _covered(full, path, revisions.get(path), unit["start_line"], unit["end_line"]):
                 deferred.add(path)
         closure["deferred_paths"] = sorted(deferred)
+        if omitted:
+            # The omitted scope has no source-delivery authority on this wire.
+            # Keep the exact proof for covered paths and leave the omitted debt
+            # available in the original source plan and capture ledger.
+            closure["units"] = [unit for unit in closure.get("units", ()) if unit["path"] not in deferred]
+            kept_paths = {unit["path"] for unit in closure["units"]}
+            declared = set(closure.get("paths", ())) | set(closure.get("revisions", {}))
+            kept_paths.update(path for path in declared - deferred if zero_byte_source_path(closure, path))
+            deferred.update(declared - kept_paths)
+            closure["paths"] = sorted(kept_paths)
+            closure["revisions"] = {path: revision for path, revision in closure.get("revisions", {}).items()
+                                    if path in kept_paths}
+            closure["omissions"] = [row for row in closure.get("omissions", ())
+                                    if row.get("path") not in deferred]
+            closure["deferred_paths"] = []
+            closure["working_set_omitted_paths"] = sorted(deferred)
+        sources = (frame_source_snapshot(runtime, closure) if frozen_sources is None
+                   else frozen_sources)
         closure["source_contents"] = sources
-        if frozen_sources is None:
+        if not chain_recovery and not detached:
             capture._request_source_closure_override = closure
         receipt = verify_final_source_delivery(closure, body["messages"], sources=sources,
                                                payload=prepared.wire,
                                                verified_capture_witnesses=verified_capture_witnesses)
+        binding = (capture_source_witness_binding(
+            certificate, closure, sources, verified_capture_witnesses,
+        ) if source_delivery_satisfied(receipt) else None)
         if frozen_sources is not None:
-            # A multiline predicate can itself contain source framing text.
-            # An advisory message must never acquire a delivery location.
             note = certificate.snapshot.enclosing_guard.message()
             location = f"$.messages[{body['messages'].index(note)}].content"
             if any(location in rows for rows in receipt.get("final_message_locations", {}).values()):
                 raise ValueError("enclosing guard was interpreted as source delivery")
-        binding = (capture_source_witness_binding(
-            certificate, closure, sources, verified_capture_witnesses,
-        ) if source_delivery_satisfied(receipt) else None)
         return body, closure, sources, receipt, binding
+
+    def bind_inputs(prepared, proof):
+        body, closure, sources, receipt, witness_binding = proof
+        certificate = prepared.rendered.certificate
+        measured = prepared.measurement
+        frame = _certified_control_frame(body, capture)
+        optional = snapshot_optional_inputs(frame, _workspace_root(runtime))
+        capture._frame_candidate_counter = FrozenRequestCounter.capture(
+            body, meter, measured.prompt_tokens, measured.method, str(capture.request_id))
+        capture._frame_candidate_fallback_fit = measured.method == "calibrated_bytes"
+        capture._frame_candidate_inputs = {
+            "source_plan": closure, "sources": sources, "receipt": copy.deepcopy(receipt),
+            "optional_inputs": optional, "byte_ceiling": certificate.snapshot.byte_cap,
+            "token_ceiling": certificate.snapshot.prompt_limit, "measurement_identity": measured.method,
+        }
+        if witness_binding is not None:
+            capture._frame_candidate_inputs["source_delivery_witness_binding"] = witness_binding
+
+    def check_output_fit(prepared, proposed_body):
+        if not _fit_output_for_seal:
+            return
+        from kernel_request_seal import assert_context_fit, context_window_and_margin, fit_output_to_context
+
+        fitted = dict(proposed_body)
+        key = next((key for key in ("max_completion_tokens", "max_tokens", "n_predict") if key in fitted), None)
+        if key is None:
+            return
+        prompt = prepared.measurement.prompt_tokens
+        receipt = fit_output_to_context(capture, fitted, prompt_tokens=prompt)
+        if receipt is None or fitted[key] == proposed_body[key]:
+            return
+        if _context_fit_passes >= 2:
+            window, margin = context_window_and_margin(capture)
+            assert_context_fit(prompt, proposed_body[key], window, margin, capture=capture)
+        fixed = json.loads(snapshot.fixed_body)
+        fixed[key] = fitted[key]
+        raise _OutputRefit(fitted, replace(snapshot, fixed_body=json.dumps(fixed).encode()), plan, original_plan)
+
+    def passes_final_check(prepared, proof):
+        if final_check is None:
+            return True
+        # The seal runs on a detached copy of this capture. Give it the exact
+        # same source proofs, policy ceilings and count as ordinary publication.
+        prior = vars(capture).copy()
+        try:
+            bind_inputs(prepared, proof)
+            capture._working_set_certificate = prepared.rendered.certificate
+            capture._request_source_closure_override = proof[1]
+            capture.request_source_final_delivery = proof[3]
+            capture._working_set_byte_ceilings = ceilings
+            capture._working_set_recovery_exact = prepared.measurement.method == "tokenize"
+            check_output_fit(prepared, proof[0])
+            return final_check(prepared, proof[1])
+        finally:
+            vars(capture).clear()
+            vars(capture).update(prior)
+
+    def prepare_candidate_attempt(candidate_snapshot):
+        if not chain_recovery:
+            return prepare_candidate(candidate_snapshot, measure=measure), None, None
+        with trial_measurement(meter) as candidate_trial:
+            def count(wire):
+                measured_candidate = candidate_trial.measure(wire)
+                if (source_first and measured_candidate.method == "calibrated_bytes"
+                        and len(wire) > offline_bytes):
+                    rejected_limits.add("calibrated_bytes")
+                    measured_candidate = replace(measured_candidate,
+                                                 method="verified_byte_bound")
+                if measured_candidate.prompt_tokens > candidate_snapshot.prompt_limit:
+                    rejected_limits.add("prompt_tokens")
+                return measured_candidate
+
+            candidate = prepare_candidate(candidate_snapshot, measure=count)
+            proof = qualify(candidate) if isinstance(candidate, PreparedCandidate) else None
+            if proof is not None and source_delivery_satisfied(proof[3]):
+                candidate_trial.select(candidate.wire)
+            return candidate, proof, candidate_trial
 
     def proof_failures(receipt):
         return sorted({str(row.get("kind", "unknown")) for row in
                        receipt.get("proof_failures", ()) if isinstance(row, dict)})
 
+    def offer_recovery(rendered, rank, baseline, source_plan):
+        from collections import Counter
+        measured = None
+        prepared = None
+        proof = None
+        result = "capacity_refused"
+        certificate = rendered.certificate
+        try:
+            with trial_measurement(meter) as candidate_trial:
+                candidate_trial.stable_identity = True
+
+                def count(wire):
+                    nonlocal measured
+                    measured = candidate_trial.measure(wire)
+                    return measured
+
+                prepared = qualify_recovery_candidate(
+                    rendered, ceilings=ceilings, measure=count, require_exact=rank == 1,
+                    floor_bytes=baseline.floor_bytes)
+                if prepared is not None:
+                    if any(page.degrade_read for page in certificate.snapshot.source_pages):
+                        prepared = replace(prepared, fits_without_degrade=False)
+                    proof = qualify(prepared, source_plan, detached=True)
+                    result = "closure_refused"
+                    if source_delivery_satisfied(proof[3]):
+                        prior = vars(capture).copy()
+                        accepted = False
+                        try:
+                            candidate_trial.select(prepared.wire)
+                            result = "final_refused"
+                            if passes_final_check(prepared, proof):
+                                accepted = True
+                                result = "accepted"
+                                capture._working_set_certificate = prepared.rendered.certificate
+                                capture._request_source_closure_override = proof[1]
+                                capture.request_source_final_delivery = proof[3]
+                                capture._working_set_byte_ceilings = ceilings
+                                capture._working_set_recovery_exact = (
+                                    prepared.measurement.method == "tokenize")
+                                capture._working_set_measurement_trial = candidate_trial
+                        finally:
+                            if not accepted:
+                                vars(capture).clear()
+                                vars(capture).update(prior)
+        except Exception as error:
+            from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+            from kernel_working_set_proof import CertificateError
+            from kernel_working_set_recovery import RecoveryRouteUnavailable
+            if isinstance(error, CertificateError):
+                result = "certificate_refused"
+            elif isinstance(error, (FrameAllocationReplanNeeded, RequestSealError,
+                                    RecoveryRouteUnavailable, ValueError)):
+                result = "closure_refused"
+            else:
+                raise
+        capture.journal.emit(
+            "working_set_prepared", request_id=capture.request_id, dispatch=False,
+            recovery_rank=rank, recovery_result=result, original_cap=baseline.cap,
+            cap_provenance=ceilings.binding_sources(baseline.cap), exact_cap=recovery_exact_cap(rendered, ceilings),
+            body_sha256=certificate.body_sha256, total=len(rendered.wire),
+            assignment_digest=prepared.assignment_digest if prepared else certificate.assignment_digest,
+            floor=baseline.floor_bytes, cap=prepared.cap if prepared else baseline.cap,
+            fits_without_degrade=bool(prepared and prepared.fits_without_degrade),
+            prompt_tokens=measured.prompt_tokens if measured is not None else None,
+            measurement_method=measured.method if measured is not None else None,
+            source_modes=dict(Counter(name for _, name in certificate.assignment)),
+            section_breakdown=dict(rendered.section_breakdown), proof_passed=result == "accepted")
+        if result == "accepted":
+            return prepared, proof, candidate_trial
+        return None
+
+    def chain_recovery_attempt(frozen, blocked):
+        """Use chain's opt-in capacity routes before HERO's omission fallback."""
+        from kernel_working_set_stop import MANDATORY_ENVELOPE_REASONS, MandatoryEnvelopeProof
+
+        recoverable = {ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED, *MANDATORY_ENVELOPE_REASONS}
+        if chain_degrade:
+            recoverable.add(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED)
+        if (not (chain_recovery or chain_degrade)
+                or (not chain_degrade and allocator_context_floor(frozen, blocked) is not None)
+                or blocked.reason not in recoverable):
+            return None
+        byte_wall_trigger = chain_degrade and blocked.reason in {
+            ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED, ReasonCode.FLOOR_INFEASIBLE,
+            ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED,
+        }
+
+        def offer(rendered, rank, source_plan=plan):
+            return offer_recovery(rendered, rank, blocked, source_plan)
+
+
+        from kernel_working_set_proof import CertificateError
+        from kernel_working_set_recovery import RecoveryRouteUnavailable
+
+        try:
+            rich = richest_release_candidate(frozen)
+        except (CertificateError, RecoveryRouteUnavailable, ValueError):
+            rich = None
+        reclaimed = None
+        if rich is not None:
+            accepted = offer(rich, 1)
+            if accepted is not None:
+                return accepted
+            from kernel_working_set_reclaim import project_duplicate_envelope
+            reclaimed = project_duplicate_envelope(rich)
+            if reclaimed is not None:
+                accepted = offer(reclaimed, 2)
+                if accepted is not None:
+                    return accepted
+
+        if chain_degrade and blocked.reason is ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED:
+            with trial_measurement(meter) as search:
+                reduced = prepare_reclaimed_candidate(frozen, search.measure)
+            if isinstance(reduced, PreparedCandidate) and (
+                    reclaimed is None or reduced.wire != reclaimed.wire):
+                accepted = offer(reduced.rendered, 2)
+                if accepted is not None:
+                    return accepted
+
+        from kernel_obligation_assess import UnavailableEvidence
+        from kernel_request_evidence_closure import ticket_identity_for_runtime
+        from kernel_request_source_window import _parent_sources, _path_from_runtime, editable_product_paths
+        from kernel_working_set_paging import ClosureInputs, iter_paged_candidates
+
+        ticket = ticket_identity_for_runtime(runtime)
+        if ticket is not None:
+            paths = editable_product_paths(runtime)
+            if not isinstance(paths, UnavailableEvidence):
+                revisions = original_plan.get("revisions", {})
+                target_path = _path_from_runtime(runtime)
+                inputs = ClosureInputs(root=_workspace_root(runtime), paths=tuple(paths),
+                    ticket=ticket, target_path=target_path if isinstance(target_path, str) else None,
+                    parent_sources=_parent_sources(runtime), revisions=tuple(sorted(revisions.items())))
+                paging_inputs = ((reclaimed.certificate.snapshot, frozen)
+                                 if reclaimed is not None else (frozen,))
+                for paging_input in paging_inputs:
+                    for proposal in iter_paged_candidates(
+                            paging_input, original_task=ticket.text.encode(), closure_inputs=inputs):
+                        if isinstance(proposal, Blocked):
+                            if (proposal.reason in MANDATORY_ENVELOPE_REASONS
+                                    and isinstance(proposal.proof, MandatoryEnvelopeProof)
+                                    and proposal.proof.byte_cap == proposal.cap == frozen.byte_cap):
+                                proposal.proof.validate()
+                                blocked = proposal
+                            continue
+                        accepted = offer(proposal.rendered, 3, proposal.closure)
+                        if accepted is not None:
+                            return accepted
+        if byte_wall_trigger:
+            from kernel_working_set_paging import iter_byte_wall_degraded_candidates
+            for rendered in iter_byte_wall_degraded_candidates(frozen, root=_workspace_root(runtime)):
+                accepted = offer(rendered, 4)
+                if accepted is not None:
+                    return accepted
+        if chain_degrade:
+            from kernel_guaranteed_floor import floor_source_contents, iter_degraded_floors
+            sources = floor_source_contents(runtime, frozen, frame_source_snapshot(runtime, plan))
+            paging_inputs = ((reclaimed.certificate.snapshot, frozen)
+                             if reclaimed is not None else (frozen,))
+            for paging_input in paging_inputs:
+                for rendered in iter_degraded_floors(paging_input, sources):
+                    accepted = offer(rendered, 4)
+                    if accepted is not None:
+                        return accepted
+            if limits is not None and blocked.proof is not None:
+                from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
+                raise FrameFit5ImpossibleMinimum(_allocator_floor_detail(blocked))
+        return None
+
+    def has_mandatory_source(frozen):
+        return (source_first and frozen.hero_source_evidence
+                and any(slot.kind == "task_source" for slot in frozen.sources))
+
+    def fail_open(reason, *, blocked=None):
+        nonlocal chain_recovered
+        mandatory_source = has_mandatory_source(snapshot)
+        reserve_limits = hero_output_reserve_limits(snapshot)
+        # Try the measured whole-source envelope before paying for alternate
+        # page assignments that cannot reduce its mandatory sources.
+        retry_source_tokens = (mandatory_source and limits is None and reserve_limits is not None
+                               and blocked is not None and blocked.proof is None
+                               and blocked.reason is ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED)
+        if blocked is not None and not retry_source_tokens:
+            chain_recovered = chain_recovery_attempt(snapshot, blocked)
+            if chain_recovered is not None:
+                return chain_recovered[0]
+            if (chain_recovery or chain_degrade
+                    or (recovery == "floor" and blocked.proof is not None
+                        and working_set_enabled())):
+                _blocked(runtime, snapshot, blocked,
+                         cap_provenance=ceilings.binding_sources(blocked.cap))
+        reasons.append(reason)
+        reduced_prompt_limit = (reserve_limits["reduced_prompt_limit"]
+                                if limits is None and reserve_limits is not None else None)
+        frame_ceiling = getattr(runtime, "frame_ceiling", None)
+        omission_snapshot = snapshot
+        if (source_first and snapshot.hero_source_evidence
+                and type(frame_ceiling) is int and frame_ceiling > 0):
+            omission_snapshot = replace(snapshot, prompt_limit=min(snapshot.prompt_limit, frame_ceiling))
+            if reduced_prompt_limit is not None:
+                reduced_prompt_limit = min(reduced_prompt_limit, frame_ceiling)
+        fixed_messages = json.loads(snapshot.fixed_body)["messages"]
+        try:
+            frame_index = request_frame_index(fixed_messages, capture=capture)
+        except ValueError:
+            frame_index = None
+        omission_measure = measure
+        if mandatory_source:
+            cap = ceilings.exact_cap(min(exact_bytes, snapshot.byte_cap))
+
+            def omission_measure(wire):
+                count = measure(wire)
+                # The ordinary meter sizes its preflight from the provisional
+                # output field. Whole-file fitting has its own verified byte
+                # domain and may reduce that output after an exact count.
+                if count.method == "verified_byte_bound" and len(wire) <= cap:
+                    exact = live_measure(meter, stable_exact=True,
+                                         tokenize_limits=(cap, omission_snapshot.prompt_limit))(wire)
+                    if exact.method == "tokenize" and exact.tokenizer_identity == count.tokenizer_identity:
+                        return exact
+                return count
+        result, dropped, suffix = prepare_omission(
+            omission_snapshot, measure=omission_measure, frame_index=frame_index,
+            newest_suffix=getattr(capture, "_framefit5_newest_user_suffix", ()),
+            original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
+            offline_byte_limit=offline_bytes,
+            reduced_prompt_limit=reduced_prompt_limit)
+        if isinstance(result, Blocked):
+            retry_original = retry_source_tokens and result.proof is None
+            if (blocked is None or retry_original) and (chain_recovery or chain_degrade):
+                # Try paging at the original search wall, or at the first
+                # measured wall when the omission notice itself caused it.
+                chain_recovered = chain_recovery_attempt(snapshot, blocked if retry_original else result)
+                if chain_recovered is not None:
+                    return chain_recovered[0]
+            if (result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP
+                    or (snapshot.hero_source_evidence
+                        and result.reason is ReasonCode.PREPARATION_CONTRACT_FAILURE)):
+                emit_refusal("working_set_live", what="required HERO source exceeds capacity",
+                             why=result.detail, measured=result.total_bytes, limit=result.cap,
+                             journal=False)
+                _blocked(runtime, snapshot, result)
+            if result.reason is ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP:
+                proof = result.proof
+                measured = proof.measured_tokens if proof.token_cap is not None else result.total_bytes
+                limit = proof.token_cap if proof.token_cap is not None else result.cap
+                emit_reason("refusal", result.reason.value, "working_set_live",
+                    "provider surface exceeds request capacity", "system and tools exceed the limit",
+                    measured=measured, limit=limit, journal=False)
+                _blocked(runtime, snapshot, result)
+            if (recovery == "floor" or recover_capacity) and working_set_enabled():
+                _blocked(runtime, snapshot, result,
+                         cap_provenance=ceilings.binding_sources(result.cap))
+            emit_refusal("working_set_live", what="required request exceeds capacity",
+                         why=result.detail, journal=False)
+            raise FloorRequired(result.detail)
+        capture._framefit5_newest_user_suffix = suffix
+        omissions.extend(dropped)
+        return result
+
+    abbreviated = False
     prepared = None
-    if (os.environ.get(STABLE_FIRST_ENV, "off").strip().lower() == "on"
-            and "final_cache" in snapshot.layouts):
+    prepared_trial = None
+    prepared_trial_wire = None
+    attempt_proof = None
+    attempt_trial = None
+    attempt_trial_wire = None
+    if (not recover_capacity and recovery != "floor"
+            and os.environ.get(STABLE_FIRST_ENV, "off").strip().lower() == "on"
+            and "final_cache" in snapshot.layouts
+            and (not chain_recovery or paging_layout is None)):
         # Measure and certify the preferred layout separately from the legacy search.
         stable_snapshot = replace(snapshot, layouts=("stable_first",))
-        stable = prepare_candidate(stable_snapshot, measure=measure)
+        stable, stable_proof, stable_trial = prepare_candidate_attempt(stable_snapshot)
         if isinstance(stable, Blocked):
             capture.journal.emit("final_cache_layout_failed_open", request_id=capture.request_id,
                                  reason="stable_first_preparation_failed",
                                  allocator_reason=stable.reason.value, vital=True)
         else:
-            proof = qualify(stable)
+            proof = stable_proof if stable_proof is not None else qualify(stable)
             if source_delivery_satisfied(proof[3]):
                 snapshot, prepared = stable_snapshot, stable
+                prepared_trial = stable_trial
+                prepared_trial_wire = stable.wire if stable_trial is not None else None
                 body, closure, sources, receipt, witness_binding = proof
             else:
                 capture.journal.emit("final_cache_layout_failed_open", request_id=capture.request_id,
                                      reason="stable_first_closure_proof_failed",
                                      failures=proof_failures(proof[3]), vital=True)
-    if prepared is None:
-        prepared = prepare_candidate(snapshot, measure=measure)
+    if recovery == "floor" and any(slot.kind == "task_source" for slot in snapshot.sources):
+        prepared = fail_open("WORKING_SET_ALLOCATION_BLOCKED")
+        abbreviated = True
+        body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=True)
+    elif recovery == "floor":
+        floor_byte_limit = min(exact_bytes, limits.max_request_bytes) if limits is not None else exact_bytes
+        floor_snapshot = snapshot
+        floor_measure = measure
+        if working_set_enabled():
+            floor_snapshot = replace(snapshot, byte_cap=min(snapshot.byte_cap, offline_bytes))
+
+            def measure_floor(wire):
+                measured = measure(wire)
+                # A verified-byte rejection is not an exact token count. Keep
+                # the conservative byte ceiling so an overflow retains its proof.
+                if measured.method == "verified_byte_bound":
+                    return replace(measured, method="calibrated_bytes")
+                return measured
+
+            floor_measure = measure_floor
+        try:
+            prepared = prepare_floor(
+                floor_snapshot, measure=floor_measure, exact_bytes=floor_byte_limit,
+                original_task=original_task_text(capture),
+                qualifies=lambda option: source_delivery_satisfied(qualify(option)[3]))
+        except FloorRequired:
+            prepared = fail_open("WORKING_SET_ALLOCATION_BLOCKED")
+            abbreviated = True
         if isinstance(prepared, Blocked):
-            _blocked(runtime, snapshot, prepared)
-        body, closure, sources, receipt, witness_binding = qualify(prepared)
+            prepared = fail_open(prepared.reason.value, blocked=prepared)
+            abbreviated = True
+        body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=abbreviated)
+    elif prepared is None:
+        prepared, attempt_proof, attempt_trial = prepare_candidate_attempt(snapshot)
+        attempt_trial_wire = prepared.wire if isinstance(prepared, PreparedCandidate) else None
+        if (isinstance(prepared, Blocked)
+                and ((recovery == "normal" and prepared.reason is ReasonCode.FLOOR_INFEASIBLE)
+                     or (prepared.reason is ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED
+                         and prepared.trials
+                         and all(trial.measurement.method == "tokenize"
+                                 and trial.violated_limits == ("serialized_bytes",)
+                                 for trial in prepared.trials)))):
+            # A serialized-byte proxy can reject before the search measures a
+            # single candidate. Only an exact count can expand its ceiling.
+            expanded, exact = retry_exact(snapshot)
+            if exact is not None and not isinstance(exact, Blocked):
+                snapshot, prepared = expanded, exact
+                attempt_proof = attempt_trial = attempt_trial_wire = None
+        cue_retry = (prepared.reason in {ReasonCode.FLOOR_INFEASIBLE,
+                        ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED,
+                        ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED}
+                     if isinstance(prepared, Blocked) else
+                     limits is not None and prepared.measurement.prompt_tokens > limits.max_prompt_tokens)
+        if cue_retry:
+            cue_free_body = _without_optional_sibling_cue(body)
+            if cue_free_body is not None:
+                cue_free_snapshot = freeze_shadow(cue_free_body, runtime, **snapshot_options)
+                if not isinstance(cue_free_snapshot, SnapshotFailure) and cue_free_snapshot is not None:
+                    body = cue_free_body
+                    snapshot = apply_live_limits(cue_free_snapshot)
+                    if chain_recovery or (chain_degrade and ceilings.release_cap < snapshot.byte_cap):
+                        snapshot = replace(snapshot, byte_cap=min(snapshot.byte_cap, ceilings.release_cap))
+                    prepared, attempt_proof, attempt_trial = prepare_candidate_attempt(snapshot)
+                    attempt_trial_wire = (prepared.wire if isinstance(prepared, PreparedCandidate)
+                                          else None)
+        if isinstance(prepared, Blocked):
+            blocked = prepared
+            prepared = fail_open(blocked.reason.value, blocked=blocked)
+            abbreviated = chain_recovered is None or chain_recovered[0] is not prepared
+            attempt_proof = attempt_trial = attempt_trial_wire = None
+        proof = (attempt_proof if attempt_proof is not None and not abbreviated
+                 and attempt_trial_wire == prepared.wire
+                 else qualify(prepared, omitted=abbreviated))
+        body, closure, sources, receipt, witness_binding = proof
+        if (attempt_trial is not None and attempt_trial_wire == prepared.wire
+                and source_delivery_satisfied(receipt)):
+            prepared_trial, prepared_trial_wire = attempt_trial, attempt_trial_wire
     retried_plain = False
     if (not source_delivery_satisfied(receipt)
             and prepared.rendered.certificate.layout == "final_cache"
@@ -397,63 +1320,288 @@ def prepare_live(capture, runtime, body, *, dialect, reasoning_mode):
             reason="closure_proof_failed", vital=True, status=str(receipt.get("status")),
             failures=proof_failures(receipt))
         snapshot = replace(snapshot, layouts=("plain",))
-        prepared = prepare_candidate(snapshot, measure=measure)
+        prepared, attempt_proof, attempt_trial = prepare_candidate_attempt(snapshot)
+        attempt_trial_wire = prepared.wire if isinstance(prepared, PreparedCandidate) else None
         if isinstance(prepared, Blocked):
-            _blocked(runtime, snapshot, prepared)
-        body, closure, sources, receipt, witness_binding = qualify(prepared)
+            blocked = prepared
+            prepared = fail_open(blocked.reason.value, blocked=blocked)
+            abbreviated = chain_recovered is None or chain_recovered[0] is not prepared
+            attempt_proof = attempt_trial = attempt_trial_wire = None
+        proof = (attempt_proof if attempt_proof is not None and not abbreviated
+                 and attempt_trial_wire == prepared.wire
+                 else qualify(prepared, omitted=abbreviated))
+        body, closure, sources, receipt, witness_binding = proof
+        if (attempt_trial is not None and attempt_trial_wire == prepared.wire
+                and source_delivery_satisfied(receipt)):
+            prepared_trial, prepared_trial_wire = attempt_trial, attempt_trial_wire
+    if (chain_recovered is None and not abbreviated and limits is not None
+            and prepared.measurement.prompt_tokens > limits.max_prompt_tokens):
+        # A learned retry ceiling also bounds calibrated offline estimates.
+        # Transport checks this same prompt count before it retries.
+        prepared = fail_open(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED.value)
+        abbreviated = True
+        body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=True)
+    if chain_recovery and not abbreviated and chain_recovered is None:
+        # A legal lower-resolution assignment may now fit the calibrated domain.
+        # Reprice the full requested sources before committing an omission.
+        from kernel_working_set_proof import CertificateError
+        from kernel_working_set_recovery import RecoveryRouteUnavailable
+
+        modes = dict(prepared.rendered.certificate.assignment)
+        reduced = {slot.key for slot in snapshot.sources if slot.payload and modes.get(slot.key) != "FULL"}
+        if reduced:
+            try:
+                rich = richest_release_candidate(snapshot)
+            except (CertificateError, RecoveryRouteUnavailable, ValueError):
+                rich = None
+            if (rich is not None and ceilings.release_cap < len(rich.wire) <= recovery_exact_cap(rich, ceilings)
+                    and any(key in reduced and mode == "FULL" for key, mode in rich.certificate.assignment)):
+                chain_recovered = offer_recovery(rich, 1, prepared, plan)
+                if chain_recovered is not None:
+                    prepared, proof, _trial = chain_recovered
+                    body, closure, sources, receipt, witness_binding = proof
+    # The legacy fitter already supplies per-page retrieval routes. Preserve its
+    # qualified assignment unless an owner lost evidence or a newer policy applies.
+    report_omissions = hero_source_evidence_enabled() or chain_recovery or chain_degrade or bool(reasons)
+    if not abbreviated and chain_recovered is None and report_omissions:
+        dropped = source_omissions(snapshot, prepared)
+        shortened = message_omissions(snapshot, prepared.rendered.certificate.snapshot)
+        recently_used = set(snapshot.recent_source_keys)
+        requested = {slot.key for slot in snapshot.sources if slot.capture_ids}
+        needs_priority = any(slot["slot_id"] in recently_used | (requested if source_first else set())
+                             and slot["original_bytes"] for slot in dropped)
+        if (reasons or dropped or shortened) and source_delivery_satisfied(receipt):
+            with_omissions = None if needs_priority else with_notice(
+                prepared, measure, strict_prompt_limit=limits is not None)
+            if with_omissions is None:
+                prepared = fail_open("WORKING_SET_ALLOCATION_BLOCKED")
+                abbreviated = True
+            else:
+                prepared = with_omissions
+                omissions.extend(dropped + shortened)
+                if dropped or shortened:
+                    reasons.append("WORKING_SET_ALLOCATION_BLOCKED")
+            body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=abbreviated)
+        elif reasons and not source_delivery_satisfied(receipt):
+            prepared = fail_open("FINAL_SOURCE_DELIVERY_LOST")
+            abbreviated = True
+            body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=True)
+    if ((chain_recovery or (chain_degrade and has_mandatory_source(snapshot))) and chain_recovered is None
+            and prepared.measurement.method == "tokenize"):
+        # Omission and guaranteed-floor writers may create a fresh snapshot
+        # after the ordinary allocation bound its count. Certify that snapshot
+        # with the exact measurement before freezing the final validation inputs.
+        certificate = prepared.rendered.certificate
+        identity = prepared.measurement.tokenizer_identity
+        if identity and not certificate.snapshot.tokenizer_identity:
+            from kernel_working_set_prepare import render_fixed_assignment
+
+            rebound = render_fixed_assignment(replace(certificate.snapshot, tokenizer_identity=identity),
+                                              assignment=certificate.assignment, layout=certificate.layout)
+            if rebound.wire != prepared.wire:
+                raise RequestSealError("binding the measured tokenizer changed the working-set wire")
+            prepared = replace(prepared, rendered=rebound)
+            body, closure, sources, receipt, witness_binding = qualify(prepared, omitted=abbreviated)
     if not source_delivery_satisfied(receipt):
-        emit_refusal("working_set_live", what="working-set closure proof refused",
-                     why="closure proof failed: " + str(receipt.get("status")), journal=False)
+        _report_closure_refusal(closure, receipt, prepared)
+        if recovery == "normal":
+            raise FloorRequired("working-set closure proof")
         raise RequestSealError(("cache_layout_refused: " if retried_plain else "") +
                                "certified working-set failed closure proof: " +
                                str(receipt.get("status")) + ":" + ",".join(proof_failures(receipt)))
-    # The guard projection preserves the control's typed frame and optional inputs.
-    frame = next(_state_payload(m)[1]["framefit5"] for m in semantic_messages(body["messages"])
-                 if str(m.get("content", "")).startswith("[StateFrame]\n"))
-    optional = snapshot_optional_inputs(frame, _workspace_root(runtime))
+    if chain_recovery and chain_recovered is None:
+        capture._working_set_certificate = prepared.rendered.certificate
+        capture._request_source_closure_override = closure
+        capture.request_source_final_delivery = receipt
+        capture._working_set_byte_ceilings = ceilings
+        capture._working_set_recovery_exact = prepared.measurement.method == "tokenize"
+
+    # Detached recovery already ran final_check before committing its trial.
+    if chain_recovered is None and (
+            recover_capacity or not passes_final_check(
+                prepared, (body, closure, sources, receipt, witness_binding))):
+        rejected = Blocked(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED,
+            prepared.floor_bytes, prepared.total_bytes, prepared.cap,
+            prepared.rendered.section_breakdown, prepared.trials,
+            detail="ordinary allocation failed final capacity proof")
+        chain_recovered = chain_recovery_attempt(snapshot, rejected)
+        if chain_recovered is None:
+            _blocked(runtime, snapshot, rejected,
+                     cap_provenance=ceilings.binding_sources(rejected.cap))
+        prepared, proof, trial = chain_recovered
+        body, closure, sources, receipt, witness_binding = proof
+        snapshot = prepared.rendered.certificate.snapshot
+
     guard_firing = {}
-    if guards:
+    if guards and chain_recovered is None:
+        control = prepared
+        control_body, control_closure, control_sources, control_receipt, _binding = qualify(control)
+        frame = _certified_control_frame(control_body, capture)
+        optional = snapshot_optional_inputs(frame, _workspace_root(runtime))
         try:
-            guarded = _price_enclosing_guard(prepared, guards, measure, closure=closure, receipt=receipt)
-            proof = qualify(guarded, frozen_sources=sources) if guarded is not None else None
-            if proof is not None and source_delivery_satisfied(proof[3]):
-                _validate_enclosing_guard(capture, runtime, proof[0], guarded, optional)
+            with trial_measurement(meter) as guard_trial:
+                guarded = _price_enclosing_guard(control, guards, guard_trial.measure,
+                    closure=control_closure, receipt=control_receipt)
+                if guarded is not None:
+                    guarded_proof = qualify(guarded, detached=True, frozen_sources=control_sources)
+                    if source_delivery_satisfied(guarded_proof[3]):
+                        _validate_enclosing_guard(capture, runtime, guarded_proof[0], guarded, optional)
+                        if passes_final_check(guarded, guarded_proof):
+                            guard_trial.select(guarded.wire)
+                            prepared_trial, prepared_trial_wire = guard_trial, guarded.wire
+                            prepared, proof = guarded, guarded_proof
+                            body, closure, sources, receipt, witness_binding = guarded_proof
+                            guard = prepared.rendered.certificate.snapshot.enclosing_guard
+                            guard_firing["enclosing_guard"] = {
+                                "path": guard.path, "revision": guard.revision, "arm": guard.arm,
+                                "range": [guard.first_line, guard.last_line],
+                                "headers": [[header.first_line, header.last_line]
+                                            for header in guard.headers],
+                            }
         except (ValueError, RequestSealError, FrameFit5Error, AssertionError):
-            # The optional projection must never invalidate the proven control.
-            proof = None
-        if proof is not None and source_delivery_satisfied(proof[3]):
-            prepared = guarded
-            body, closure, sources, receipt, witness_binding = proof
-            capture._working_set_certificate = prepared.rendered.certificate
-            capture._request_source_closure_override = closure
-            guard = prepared.rendered.certificate.snapshot.enclosing_guard
-            guard_firing["enclosing_guard"] = {
-                "path": guard.path, "revision": guard.revision, "arm": guard.arm,
-                "range": [guard.first_line, guard.last_line],
-                "headers": [[header.first_line, header.last_line] for header in guard.headers],
-            }
-    certificate = prepared.rendered.certificate
-    capture.request_source_final_delivery = receipt
+            # Optional context never invalidates the already qualified control.
+            pass
+    if chain_recovery and chain_recovered is None:
+        if (prepared_trial is not None and prepared_trial_wire == prepared.wire
+                and source_delivery_satisfied(receipt)):
+            capture._working_set_measurement_trial = prepared_trial
+        else:
+            with trial_measurement(meter) as publication_trial:
+                publication_measurement = publication_trial.measure(prepared.wire)
+                if (source_first and publication_measurement.method == "calibrated_bytes"
+                        and len(prepared.wire) > offline_bytes):
+                    publication_measurement = replace(publication_measurement,
+                                                      method="verified_byte_bound")
+                if (publication_measurement.prompt_tokens != prepared.measurement.prompt_tokens
+                        or publication_measurement.tokenizer_identity !=
+                           prepared.measurement.tokenizer_identity):
+                    raise RequestSealError("working-set measurement changed before publication")
+                publication_trial.select(prepared.wire)
+            capture._working_set_measurement_trial = publication_trial
+
+    certified_body = json.loads(prepared.wire)
+    # Check against the exact candidate after every allocator transform. A
+    # producer-coverage context can become complete during preparation; if its
+    # validator writes an omission, refit from this candidate's source slots
+    # and page authority. A new snapshot of its rendered text would turn a
+    # previously authorized task handle into an ordinary user message.
+    if _reconcile_coverage_before_certification(certified_body, runtime, capture):
+        amended = _coverage_refit_snapshot(prepared.rendered.certificate.snapshot, certified_body, capture)
+        capture._working_set_certificate = None
+        return _prepare_live(
+            capture, runtime, certified_body, dialect=dialect,
+            reasoning_mode=reasoning_mode, recovery=recovery,
+            detected_context_tokens=detected_context_tokens,
+            recover_capacity=recover_capacity, final_check=final_check,
+            _fit_output_for_seal=_fit_output_for_seal,
+            _context_fit_passes=_context_fit_passes,
+            _fitted_snapshot=amended, _fitted_plan=plan, _original_plan=original_plan,
+        )
     measured = prepared.measurement
-    capture._frame_candidate_counter = FrozenRequestCounter.capture(
-        body, meter, measured.prompt_tokens, measured.method, str(capture.request_id))
-    capture._frame_candidate_fallback_fit = measured.method == "calibrated_bytes"
-    capture._frame_candidate_inputs = {
-        "source_plan": closure, "sources": sources, "receipt": copy.deepcopy(receipt),
-        "optional_inputs": optional, "byte_ceiling": certificate.snapshot.byte_cap,
-        "token_ceiling": certificate.snapshot.prompt_limit, "measurement_identity": measured.method,
-    }
-    if witness_binding is not None:
-        capture._frame_candidate_inputs["source_delivery_witness_binding"] = witness_binding
-    capture.journal.emit("working_set_prepared", request_id=capture.request_id,
-        body_sha256=certificate.body_sha256, assignment_digest=prepared.assignment_digest,
-        proof_passed=True, floor=prepared.floor_bytes, total=prepared.total_bytes,
-        cap=prepared.cap, fits_without_degrade=prepared.fits_without_degrade,
-        measurement_method=measured.method, dispatch=False, **guard_firing)
+    check_output_fit(prepared, certified_body)
+    certificate = prepared.rendered.certificate
+    capture._working_set_certificate = certificate
+    if chain_recovery and chain_recovered is None:
+        capture._request_source_closure_override = closure
+        capture._working_set_byte_ceilings = ceilings
+        capture._working_set_recovery_exact = prepared.measurement.method == "tokenize"
+    capture.request_source_final_delivery = receipt
+    bind_inputs(prepared, (body, closure, sources, receipt, witness_binding))
+    output = body.get("max_completion_tokens", body.get("max_tokens", output))
+    tokenized = measured.method == "tokenize"
+    measured_byte_limit = exact_bytes if tokenized else offline_bytes
+    byte_limit = certificate.snapshot.byte_cap
+    if source_first:
+        byte_limit = min(byte_limit, measured_byte_limit)
+        reserve_limits = hero_output_reserve_limits(snapshot)
+        if (tokenized and reserve_limits is not None
+                and measured.prompt_tokens > snapshot.prompt_limit
+                and certificate.snapshot.prompt_limit > snapshot.prompt_limit
+                and measured.prompt_tokens <= certificate.snapshot.prompt_limit
+                and certificate.snapshot.prompt_limit <= reserve_limits["reduced_prompt_limit"]):
+            reduced_event = {
+                "event_schema": "stateframe-output-reserve-reduced/1",
+                "producer": "kernel_working_set_live", "fact_owner": "HOST",
+                "request_id": capture.request_id, "step": capture.step,
+                "window_tokens": certificate.snapshot.context_limit,
+                "expected_prompt_limit": snapshot.prompt_limit,
+                "prompt_limit": certificate.snapshot.prompt_limit,
+                "prompt_tokens": measured.prompt_tokens,
+                "expected_output_tokens": snapshot.expected_output_tokens,
+                "minimum_output_tokens": reserve_limits["minimum_output_tokens"],
+                "margin_tokens": reserve_limits["margin_tokens"],
+                "output_tokens": output, "dispatch": False,
+            }
+            capture._hero_output_reserve_reduced = {
+                "request_id": capture.request_id,
+                "window_tokens": certificate.snapshot.context_limit,
+                "prompt_tokens": measured.prompt_tokens,
+                "expected_prompt_limit": snapshot.prompt_limit,
+                "reduced_prompt_limit": certificate.snapshot.prompt_limit,
+                "minimum_output_tokens": reserve_limits["minimum_output_tokens"],
+                "margin_tokens": reserve_limits["margin_tokens"],
+                "output_tokens": output,
+            }
+            _emit_output_reserve_reduced_once(capture, reduced_event)
+    retry_binds = (limits is not None and (limits.max_prompt_tokens < prompt_limit
+                   or limits.max_request_bytes < measured_byte_limit))
+    capture.journal.emit("working_set_capacity", request_id=capture.request_id,
+        producer="kernel_working_set_live", dispatch=False,
+        body_sha256=certificate.body_sha256,
+        window_tokens=snapshot.context_limit,
+        detected_window_tokens=detected_context_tokens,
+        retry_window_tokens=getattr(limits, "provider_limit_tokens", None),
+        output_tokens=output,
+        **({"expected_output_tokens": snapshot.expected_output_tokens}
+           if snapshot.expected_output_tokens is not None else {}),
+        margin_tokens=snapshot.output_reserve + snapshot.safety_reserve,
+        prompt_tokens=measured.prompt_tokens, prompt_limit=certificate.snapshot.prompt_limit,
+        byte_limit=byte_limit,
+        measurement_method=measured.method, layout=certificate.layout,
+        capacity_retry=limits is not None,
+        active_limit=("capacity_retry" if retry_binds else
+                      "prompt_tokens" if tokenized else "calibrated_bytes"),
+        rejected_limits=sorted(rejected_limits | {limit for trial in prepared.trials
+                                                  for limit in trial.violated_limits}))
+    if chain_recovered is None:
+        capture.journal.emit("working_set_prepared", request_id=capture.request_id,
+            body_sha256=certificate.body_sha256, assignment_digest=prepared.assignment_digest,
+            proof_passed=True, floor=prepared.floor_bytes, total=prepared.total_bytes,
+            cap=prepared.cap, fits_without_degrade=prepared.fits_without_degrade,
+            measurement_method=measured.method, dispatch=False, **guard_firing)
+    if reasons or omissions:
+        capture.journal.emit("working_set_omission", request_id=capture.request_id,
+            disposition="degrade", reasons=sorted(set(reasons)), slots=omissions, total=prepared.total_bytes,
+            cap=prepared.cap, body_sha256=certificate.body_sha256, dispatch=False)
+    for degrade in degradation_receipts(prepared):
+        capture.journal.emit("working_set_degrade_receipt", **degrade)
+    evidence_drop = closure.get("optional_evidence_drop")
+    if evidence_drop:
+        capture.journal.emit("working_set_optional_evidence_dropped",
+                            request_id=capture.request_id, body_sha256=certificate.body_sha256,
+                            **evidence_drop)
     return body, prepared
 
 
-def read_admission_snapshot(runtime, visible_messages, *, byte_cap):
+def degradation_receipts(prepared):
+    certificate = prepared.rendered.certificate
+    slots = {slot.key: slot for slot in certificate.snapshot.sources}
+    for witness in certificate.witnesses:
+        if witness.mode != "DEGRADED":
+            continue
+        slot = slots[witness.slot_id]
+        count = dict(certificate.snapshot.degrade_excerpts).get(slot.key, 0)
+        excerpt = slot.payload[:count]
+        yield {"request_id": certificate.snapshot.request_id, "slot_id": slot.key,
+               "path": slot.identity.path, "revision": slot.identity.revision,
+               "reason": "byte_cap", "read_arguments": json.loads(witness.recovery_arguments),
+               "page_lines": len(excerpt.splitlines()), "page_chars": count,
+               "page_bytes": len(excerpt.encode()),
+               "floor": prepared.floor_bytes, "total": prepared.total_bytes,
+               "cap": prepared.cap, "body_sha256": certificate.body_sha256}
+
+
+def read_admission_snapshot(runtime, visible_messages, *, byte_cap, deferred_replies=None):
     """Freeze the same renderer inputs as preparation, before fresh capture.
 
     Owner-visible history is often missing schemas and the typed frame. Prefer
@@ -523,7 +1671,9 @@ def read_admission_snapshot(runtime, visible_messages, *, byte_cap):
         exchange = []
         for call in calls:
             name = call["function"]["name"]
-            if name == "read":
+            if deferred_replies is not None and call["id"] in deferred_replies:
+                content = deferred_replies[call["id"]]
+            elif name == "read":
                 content = PENDING_READ_PLACEHOLDER
             else:
                 content = pending_result_reserve(call)
@@ -546,7 +1696,7 @@ def read_admission_snapshot(runtime, visible_messages, *, byte_cap):
     if admission_plan is not plan:
         snapshot_runtime = copy.copy(runtime)
         snapshot_runtime._request_source_closure = admission_plan
-    snapshot = freeze_shadow(body, snapshot_runtime, request_id="read-admission",
+    snapshot = freeze_shadow(body, snapshot_runtime, request_id="read-admission", read_reservation=True,
                              dialect=getattr(authority, "dialect", "llama.cpp"),
                              reasoning_mode=getattr(authority, "reasoning_mode", "on"))
     if snapshot is None or isinstance(snapshot, SnapshotFailure):
@@ -563,18 +1713,160 @@ def read_admission_snapshot(runtime, visible_messages, *, byte_cap):
     # instead of letting an inapplicable cache projection destroy floor authority.
     layouts = (("plain", "final_cache") if final_layout_mode() == "on" and len(calls) <= 1
                else ("plain",))
+    paging = {}
+    state = getattr(runtime, "working_set_state", None)
+    wall_layout = getattr(state, "paging_layout", None)
+    prompt_limit = snapshot.prompt_limit
+    if wall_layout is not None:
+        # Multi-call reservations use extra protocol rows and may not have a
+        # valid cache projection. Their plain floor is still conservative.
+        if len(calls) <= 1:
+            layouts = (wall_layout,)
+        byte_cap = min(byte_cap, getattr(authority, "byte_cap", byte_cap))
+        prompt_limit = min(prompt_limit, getattr(authority, "prompt_limit", prompt_limit))
+        from kernel_working_set_paging import source_page_carrier, verify_task_carrier
+        slots = {slot.key: slot for slot in snapshot.sources}
+        pages = []
+        for material in getattr(authority, "source_pages", ()):
+            slot = slots.get(material.witness.parent_slot_id)
+            if slot is not None:
+                try:
+                    source_page_carrier(snapshot, slot, material)
+                except ValueError:
+                    continue
+                pages.append(material)
+        paging = {"paging_active": True, "source_pages": tuple(pages),
+                  "page_witnesses": tuple(material.witness for material in pages)}
+        if getattr(authority, "task_page", None) is not None:
+            task = replace(snapshot, **paging, task_page=authority.task_page)
+            try:
+                verify_task_carrier(task, json.loads(task.fixed_body))
+            except ValueError:
+                pass
+            else:
+                paging["task_page"] = authority.task_page
+                if (authority.byte_cap > byte_cap and qualified is not None and certificate is not None
+                        and getattr(capture, "_working_set_recovery_exact", False)):
+                    # The certified cap already includes the sealed request's hard limits.
+                    byte_cap = authority.byte_cap
+                    snapshot = replace(snapshot, tokenizer_identity=authority.tokenizer_identity)
     return replace(snapshot,
         byte_cap=min(byte_cap, limits.max_request_bytes) if limits is not None else byte_cap,
-        prompt_limit=min(snapshot.prompt_limit, limits.max_prompt_tokens) if limits is not None
-                     else snapshot.prompt_limit,
+        prompt_limit=min(prompt_limit, limits.max_prompt_tokens) if limits is not None
+                     else prompt_limit,
         frame_limit=ceiling if type(ceiling) is int and ceiling > 0 else None,
-        layouts=layouts)
+        layouts=layouts, **paging)
+
+
+@transaction
+def read_admission_basis(snapshot, *, runtime=None):
+    """Keep one certified envelope for the base quote and all reads in its batch."""
+    from kernel_working_set_prepare import compact_menu_snapshot, enable_overcap_degradation
+
+    cost = len(read_admission_floor(snapshot).wire)
+    if cost < snapshot.byte_cap:
+        return snapshot, cost
+
+    # A source plan can span more than one read. Preparation can defer it
+    # with a revision-bound page route. Pending edits, recovery pins and
+    # captured reads retain their ordinary admission domains.
+    pageable = {slot.key for slot in snapshot.sources
+                if slot.state in {"CLOSURE", "PLAN"} and not slot.capture_ids
+                and slot.previous_mode is None and not slot.recovery_pin
+                and slot.kind != "task_source" and slot.identity.path not in snapshot.protected_paths}
+    if pageable:
+        pressure = enable_overcap_degradation(snapshot, measured_pressure=True)
+        extra = tuple(key for key in pressure.degrade_due_keys
+                      if key in pageable and key not in snapshot.degrade_due_keys)
+        if extra:
+            snapshot = replace(snapshot, degrade_due_keys=(*snapshot.degrade_due_keys, *extra))
+            cost = len(read_admission_floor(snapshot).wire)
+    if cost >= snapshot.byte_cap:
+        compact = compact_menu_snapshot(snapshot)
+        if compact is not snapshot:
+            compact_cost = len(read_admission_floor(compact).wire)
+            if compact_cost < cost:
+                snapshot, cost = compact, compact_cost
+    if runtime is not None and cost >= snapshot.byte_cap:
+        exact = measured_read_basis(runtime, snapshot)
+        if exact is not None:
+            return exact
+    return snapshot, cost
+
+
+def measured_read_basis(runtime, snapshot, *, retry_proxy=False):
+    """Reprice the complete read envelope using its sealed tokenizer and hard limits."""
+    from kernel_request_budget import (
+        ENDPOINT_MAX_REQUEST_BYTES, FREE_STAGE, HARD_MAX_REQUEST_BYTES, _lean_request_limits,
+    )
+    from kernel_request_measurement import RequestMeasurement
+    from kernel_working_set_exact import collect_byte_ceilings
+
+    if (snapshot.byte_cap != HARD_MAX_REQUEST_BYTES
+            or HARD_MAX_REQUEST_BYTES != ENDPOINT_MAX_REQUEST_BYTES):
+        return None
+    capture = getattr(runtime, "_active_capture", None)
+    record = getattr(capture, "qualified_request", None)
+    certificate = getattr(capture, "_working_set_certificate", None)
+    bound = getattr(record, "measurement", None)
+    if record is not None and (
+            not isinstance(bound, RequestMeasurement) or bound.method != "tokenize"
+            or not bound.tokenizer_identity or bound.request_id != record.request_id
+            or bound.body_sha256 != "sha256:" + record.body_digest
+            or bound.request_bytes != len(record.wire)
+            or (certificate is not None and certificate.body_sha256 != record.body_digest)):
+        return None
+    prompt_limit = snapshot.prompt_limit
+    if bound is not None:
+        prompt_limit = min(prompt_limit, bound.max_prompt_tokens)
+    if (bound is not None and certificate is not None and certificate.snapshot.guaranteed_floor
+            and bound.request_bytes > snapshot.byte_cap):
+        maximum = min(certificate.snapshot.byte_cap, bound.max_request_bytes)
+        identity = bound.tokenizer_identity
+    elif retry_proxy:
+        # Before the first native batch there may be no retained certificate.
+        # Reopen only the allocator's generated proxy. The active tokenizer
+        # must independently prove the new full envelope and every later page.
+        body = json.loads(snapshot.fixed_body)
+        options = {"source_first": snapshot.source_first,
+                   "context_tokens": snapshot.context_limit if snapshot.source_first else None}
+        offline, _ = _lean_request_limits(body, FREE_STAGE, **options)
+        if (offline != snapshot.byte_cap or (bound is not None and bound.max_request_bytes != offline)
+                or (certificate is not None and certificate.snapshot.byte_cap != offline)):
+            return None
+        maximum, tokens = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **options)
+        prompt_limit = min(prompt_limit, tokens)
+        if bound is not None:
+            identity = bound.tokenizer_identity
+        else:
+            from kernel_request_budget import _request_token_meter
+            try:
+                meter = _request_token_meter(runtime, capture)
+                identity = meter.tokenizer_identity(body) if meter is not None else None
+            except (ValueError, OSError, RuntimeError):
+                return None
+            if not identity:
+                return None
+    else:
+        return None
+    ceilings = collect_byte_ceilings(capture, calibrated=snapshot.byte_cap)
+    limit = ceilings.exact_cap(maximum)
+    if limit <= snapshot.byte_cap:
+        return None
+    trial = replace(snapshot, byte_cap=limit, prompt_limit=prompt_limit, tokenizer_identity=identity)
+    measure = read_admission_measure(runtime, exact_above=0, tokenizer_identity=identity)
+    try:
+        floor = read_admission_floor(trial, require_feasible=True, measure=measure)
+    except (RequestSealError, OSError, RuntimeError):
+        return None
+    return (trial, len(floor.wire)) if floor is not None else None
 
 
 @transaction
 def read_admission_floor(snapshot, pages=(), *, require_feasible=False, measure=None,
-                         violations_out=None):
-    """Render the allocator floor with every proposed fresh page FULL-only.
+                         violations_out=None, degradation_sources=None,
+                         allow_degradation=False):
+    """Price the allocator floor, with optional revision-bound degradation routes.
 
     ``measure`` is preparation's live meter (see ``live_measure``); without it
     feasibility falls back to the frozen offline ratio. ``violations_out``, when a
@@ -582,12 +1874,17 @@ def read_admission_floor(snapshot, pages=(), *, require_feasible=False, measure=
     value is unchanged for every caller.
     """
     from kernel_working_set_prepare import (
+        MAX_MEASUREMENTS,
+        Measurement,
         _minimum_completion,
         _offline_measure,
         _violations,
+        compact_menu_snapshot,
+        enable_overcap_degradation,
     )
     from kernel_working_set_proof import verify_certificate
     from kernel_working_set_render import propose_slots
+    from kernel_source_delivery import SourceDelivery
 
     body = json.loads(snapshot.fixed_body)
     sources = list(snapshot.sources)
@@ -595,35 +1892,74 @@ def read_admission_floor(snapshot, pages=(), *, require_feasible=False, measure=
     protected_ranges = set(snapshot.protected_ranges)
     revisions = dict(snapshot.current_revisions)
     for slot, call_id in pages:
+        carrier = next((row for row in body["messages"]
+                        if row.get("role") == "tool" and row.get("tool_call_id") == call_id), None)
+        if isinstance(slot, SourceDelivery):
+            if carrier is None or snapshot.task_page is None:
+                raise ValueError("task continuation lacks a reserved native carrier")
+            carrier["content"] = slot.text
+            continue
         sources.append(slot)
         identity = slot.identity
         if identity.path not in protected:
             protected_ranges.add((identity.path, identity.first_line, identity.last_line))
-        # The proposed page is a positive current-revision observation. Include
-        # its host fact even for paths absent from the previous source plan.
-        revisions[slot.identity.path] = slot.identity.revision
-        carrier = next((row for row in body["messages"]
-                        if row.get("role") == "tool" and row.get("tool_call_id") == call_id), None)
+        # A proposed page is a positive current-revision observation, including
+        # paths absent from the snapshot's original source plan.
+        revisions[identity.path] = identity.revision
         if carrier is not None:
             carrier["content"] = slot.page
-    # Price all promised ranges together. Pending edits retain the path-level
-    # protection already present on the snapshot.
+
     trial = replace(snapshot, fixed_body=json.dumps(body).encode(), sources=tuple(sources),
                     protected_ranges=tuple(sorted(protected_ranges)),
                     current_revisions=tuple(sorted(revisions.items())))
+    if allow_degradation:
+        trial = enable_overcap_degradation(trial, extend_existing=True)
     _, floor = _minimum_completion(trial, tuple(propose_slots(trial)))
     verify_certificate(floor.wire, floor.certificate)
+    if allow_degradation and len(floor.wire) > trial.byte_cap:
+        compact = compact_menu_snapshot(trial)
+        if compact is not trial:
+            trial = enable_overcap_degradation(compact, extend_existing=True)
+            _, floor = _minimum_completion(trial, tuple(propose_slots(trial)))
+            verify_certificate(floor.wire, floor.certificate)
+
+    # This floor is a size quote, never the dispatch candidate. The complete
+    # candidate is independently verified by preparation before it can be sent.
     if require_feasible or violations_out is not None:
-        from kernel_working_set_prepare import Measurement
-        raw = measure(floor.wire) if measure is not None else _offline_measure(trial, floor.wire)
+        if measure is None:
+            raw = _offline_measure(trial, floor.wire)
+            # Without a live meter, the frozen ratio supplies the byte ceiling
+            # for the prompt limit. A live outage already has its own hard cap.
+            offline_cap = math.floor(trial.prompt_limit * trial.bytes_per_token)
+            trial = replace(trial, byte_cap=min(trial.byte_cap, offline_cap))
+        else:
+            raw = measure(floor.wire)
         measured = raw if isinstance(raw, Measurement) else Measurement(*raw)
-        violations = _violations(trial, floor, measured)
+        if not measured.contract_valid:
+            violations = ("measurement_contract",)
+        else:
+            violations = _violations(trial, floor, measured)
+        if violations and degradation_sources is not None:
+            from itertools import islice
+            from kernel_guaranteed_floor import iter_degraded_floors
+
+            proposals = (proposal for proposal in iter_degraded_floors(trial, degradation_sources)
+                         if len(proposal.wire) <= trial.byte_cap)
+            for proposal in islice(proposals, MAX_MEASUREMENTS):
+                verify_certificate(proposal.wire, proposal.certificate)
+                proposed_raw = (measure(proposal.wire) if measure is not None
+                                else _offline_measure(trial, proposal.wire))
+                proposed_measurement = (proposed_raw if isinstance(proposed_raw, Measurement)
+                                        else Measurement(*proposed_raw))
+                if not proposed_measurement.contract_valid:
+                    continue
+                if not _violations(trial, proposal, proposed_measurement):
+                    return proposal
         if violations_out is not None:
             violations_out.extend(violations)
         if require_feasible and violations:
             return None
     return floor
-
 
 def read_admission_slot(source, *, path, arguments, ordinal):
     """Create a detached proposal with capture-identical byte/line authority."""
@@ -646,5 +1982,5 @@ def read_admission_slot(source, *, path, arguments, ordinal):
     digests, numbers = line_digests_with_numbers(source.content, identity.first_line)
     key = f"admission-{ordinal}"
     return SourceSlot(key, (key,), identity, source.content, source.text, digests, numbers,
-                      json.dumps(dict(arguments)).encode(), ordinal, ordinal, "DUE",
+                      json.dumps({**arguments, "path": path}).encode(), ordinal, ordinal, "DUE",
                       payload_start=source.text.encode().find(source.content.encode()))

@@ -13,6 +13,7 @@ request is not checked: no wire carried it, so nothing false reached the model.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import sys
@@ -37,7 +38,7 @@ CASE = ROOT / "tests" / "retention_replay" / "hosted-read-squeeze"
 SECONDS_PER_TURN = 240
 
 
-def _replay(tmp_path: Path, turns: int, allocator: str = "off") -> Path:
+def _run_tape(tmp_path: Path, turns: int, allocator: str, *, historical_source: bool) -> tuple[Path, int]:
     case = json.loads((CASE / "case.json").read_text(encoding="utf-8"))
     with gzip.open(CASE / "script.json.gz", "rt", encoding="utf-8") as source:
         script = json.load(source)
@@ -54,6 +55,9 @@ def _replay(tmp_path: Path, turns: int, allocator: str = "off") -> Path:
         PYTHONHASHSEED="0",
     )
     budget = scaled(SECONDS_PER_TURN * turns)
+    if historical_source:
+        # The recorded 82,026-byte provider predates mandatory whole-source delivery.
+        environment["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     with TapeServer(script) as endpoint:
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", case["task"],
@@ -65,24 +69,47 @@ def _replay(tmp_path: Path, turns: int, allocator: str = "off") -> Path:
         if allocator == "off":
             environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
         else:
-            # Exercise the shipped default, with no allocator switch or custom profile.
+            # The allocator itself must be enabled by the shipped profile.
             assert "STATEFRAME_WORKING_SET_ALLOCATOR" not in environment
             profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
             assert profile["switches"]["STATEFRAME_WORKING_SET_ALLOCATOR"] == "on"
         run_monitored(command, expected_seconds=budget + 120, run_dir=run_dir,
                       step="retention replay", env=environment,
                       progress_probe=lambda: endpoint.request_count)
-        # An aborted or stalled run would audit only a prefix and could pass vacuously.
-        assert endpoint.request_count >= turns, (
-            f"replay served {endpoint.request_count} of {turns} recorded turns")
+        sent = endpoint.request_count
     spec = json.loads((run_dir / "spec.json").read_text())
     assert spec["environment"]["STATEFRAME_WORKING_SET_ALLOCATOR"] == allocator
+    from kernel_read_receipts import hero_source_evidence_enabled
+    assert hero_source_evidence_enabled(spec["environment"]) is not historical_source
+    return run_dir, sent
+
+
+def _replay(tmp_path: Path, turns: int, allocator: str = "off") -> Path:
+    run_dir, sent = _run_tape(tmp_path, turns, allocator, historical_source=True)
+    # An aborted or stalled run would audit only a prefix and could pass vacuously.
+    assert sent >= turns, f"replay served {sent} of {turns} recorded turns"
     result = _engine_result(run_dir)
     assert result is not None and not result.startswith("ERR"), (
         f"replay ended with engine result {result!r}, not a completed run")
     if allocator == "on":
         assert result != "BLOCKED", "ordinary read pressure must paginate, never suspend"
     return run_dir
+
+
+def test_hosted_archive_shipped_source_requires_its_complete_envelope(tmp_path: Path) -> None:
+    from _journal import measurement_blob, measurement_events
+    from kernel_working_set_stop import Suspension
+
+    run, sent = _run_tape(tmp_path, 1, "on", historical_source=False)
+    assert sent == 0
+    assert _engine_result(run) == "BLOCKED"
+    event, = (row for row in measurement_events(run) if row["kind"] == "working_set_blocked")
+    stop = Suspension.from_document(event["suspension"])
+    assert stop.reason_code.value == "HERO_REQUIRED_SOURCE_OVER_CAP" and stop.proof is not None
+    stop.proof.validate()
+    wire = json.loads(measurement_blob(run, event["mandatory_envelope_blob_ref"])).encode()
+    assert hashlib.sha256(wire).hexdigest() == stop.proof.body_sha256
+    assert len(wire) == stop.proof.mandatory_bytes > stop.proof.byte_cap
 
 
 def _engine_result(run_dir: Path) -> str | None:

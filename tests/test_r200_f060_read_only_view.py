@@ -14,6 +14,8 @@ from threading import Thread
 from types import SimpleNamespace
 
 import pytest
+
+from _hero_profile import historical_profile_args
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 from tools.pinned_tree import pinned_tree
@@ -121,15 +123,17 @@ def memo_run(tmp_path):
     )
     run = tmp_path / "run"
 
-    def cli(checkout, value, endpoint, *args, allocator="on"):
+    def cli(checkout, value, endpoint, *args, allocator="on", reference=None):
         env = {key: val for key, val in os.environ.items() if not key.startswith("STATEFRAME_")}
         env.update(PYTHONPATH=str(checkout / "src"), STATEFRAME_HOME=isolated_stateframe_home(),
                    STATEFRAME_PROVIDER="llama.cpp", STATEFRAME_WORKING_SET_ALLOCATOR=allocator,
                    STATEFRAME_CHECKPOINT="off", STATEFRAME_TRANSPORT_MAX_ATTEMPTS="1")
         if value is not None:
             env[SWITCH] = value
+        profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
         return subprocess.run(
-            [sys.executable, str(launcher), *args, "--endpoint", endpoint, "--quiet"],
+            [sys.executable, str(launcher), *args, "--endpoint", endpoint, "--quiet",
+             *(profile_args if args[0] == "run" else [])],
             env=env, capture_output=True, text=True, timeout=scaled(240), check=False,
         )
 
@@ -165,10 +169,10 @@ def test_f060_read_only_view_off_request_bytes_match_pinned_099(
         traces = []
         for label, checkout, value in (("base", base, None), ("unset", ROOT, None),
                                         ("false", ROOT, "false")):
-            first = cli(checkout, value, endpoint, *_run_args(repo, run, 4), allocator=allocator)
+            first = cli(checkout, value, endpoint, *_run_args(repo, run, 4), allocator=allocator, reference=base)
             assert len(requests) == 2, _diagnostic(first, run)
             second = cli(checkout, value, endpoint, "resume", str(run),
-                         allocator=allocator)
+                         allocator=allocator, reference=base)
             assert len(requests) == 4, _diagnostic(second, run)
             replay = json.loads((run / "spec.json").read_bytes())["resume"]
             assert len(replay["tape"]) == 1 and not replay.get("restart_live")

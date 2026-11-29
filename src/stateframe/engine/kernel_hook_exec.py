@@ -1177,11 +1177,13 @@ class HookRunner:
         data: Mapping[str, object],
         match: Mapping[str, object] | None = None,
         label: str = "",
+        before_writers: HookDefinition | None = None,
     ) -> EventResult:
         token = _RUN_PATH.set(str(self.run_dir))
         try:
             return self._run_event(
-                event, boundary=boundary, data=data, match=match, label=label
+                event, boundary=boundary, data=data, match=match, label=label,
+                before_writers=before_writers,
             )
         finally:
             _RUN_PATH.reset(token)
@@ -1194,6 +1196,7 @@ class HookRunner:
         data: Mapping[str, object],
         match: Mapping[str, object] | None,
         label: str,
+        before_writers: HookDefinition | None,
     ) -> EventResult:
         if event not in (
             "session_start",
@@ -1229,6 +1232,31 @@ class HookRunner:
                 selected.append((index, hook))
             elif hook.event == event and matches(hook, **match_values):
                 selected.append((index, hook))
+        if before_writers is not None:
+            priority_index = next(
+                (
+                    position
+                    for position, (_, hook) in enumerate(selected)
+                    if hook is before_writers
+                ),
+                None,
+            )
+            first_writer_index = next(
+                (
+                    position
+                    for position, (_, hook) in enumerate(selected)
+                    if hook.writes == "changed"
+                ),
+                None,
+            )
+            if (
+                priority_index is not None
+                and first_writer_index is not None
+                and first_writer_index < priority_index
+            ):
+                # Preserve ordinary hook order unless a selected writer would run first.
+                prioritized = selected.pop(priority_index)
+                selected.insert(first_writer_index, prioritized)
         if selected and container_active():
             if __package__:
                 from .kernel_execution_boundary import BoundaryRefused

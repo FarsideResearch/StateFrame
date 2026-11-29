@@ -29,6 +29,7 @@ from kernel_frame_request_allocation import (
 from kernel_paged_source import locate_symbol, source_revision, symbol_outline
 from kernel_request_evidence_closure import (
     SourceClosureWatch,
+    TicketIdentity,
     build_source_closure,
     closure_plan_for_runtime,
     initialization_fact,
@@ -1072,6 +1073,48 @@ def _target_in_path_facts(runtime: object, facts: WorkspacePathFacts,
                                    "REQUEST_SOURCE_TARGET_UNAVAILABLE")
 
 
+_CONVERSATION_HISTORY = re.compile(
+    r"(?:previous conversation|prior conversation|earlier conversation|conversation history|"
+    r"earlier session|continuation context):", re.IGNORECASE)
+_CONVERSATION_ROLE = re.compile(r"(?:user|assistant|tool):", re.IGNORECASE)
+_CURRENT_REQUEST = re.compile(r"(?:current task|current request):", re.IGNORECASE)
+_MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _source_selection_text(text: str) -> tuple[str, int]:
+    """Exclude labeled prior dialogue from selection, keeping the task untouched."""
+    lines = text.splitlines(keepends=True)
+    history_start = None
+    fence = None
+    for index, line in enumerate(lines):
+        if match := _MARKDOWN_FENCE.match(line):
+            marker, rest = match.groups()
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not rest.strip():
+                fence = None
+            continue
+        if (fence is not None or line.startswith(("    ", "\t"))
+                or index > 0 and lines[index - 1].strip()):
+            continue
+        heading = line.strip()
+        if history_start is not None and _CURRENT_REQUEST.fullmatch(heading):
+            before = "".join(lines[:history_start])
+            if before.strip() or any(row.strip() for row in lines[index + 1:]):
+                active = (before + "".join(lines[index:])).strip()
+                return active, len("".join(lines[history_start:index]).encode())
+            return text, 0
+        if history_start is None and _CONVERSATION_HISTORY.fullmatch(heading):
+            dialogue = next((row.strip() for row in lines[index + 1:] if row.strip()), "")
+            if _CONVERSATION_ROLE.match(dialogue):
+                history_start = index
+    if history_start is not None:
+        active = "".join(lines[:history_start]).strip()
+        if active:
+            return active, len("".join(lines[history_start:]).encode())
+    return text, 0
+
+
 def _ticket_text(runtime: object) -> str:
     identity = ticket_identity_for_runtime(runtime)
     if identity is not None:
@@ -1093,6 +1136,13 @@ def _ticket_text(runtime: object) -> str:
     if isinstance(ordinary_brief, str):
         values.append(ordinary_brief)
     return "\n".join(dict.fromkeys(value.strip() for value in values if value.strip()))
+
+
+def _source_ticket_text(runtime: object) -> str:
+    from kernel_read_receipts import enabled as working_set_enabled
+
+    text = _ticket_text(runtime)
+    return _source_selection_text(text)[0] if working_set_enabled() else text
 
 
 def _target_names(runtime: object, ticket: str) -> tuple[str, ...]:
@@ -1510,6 +1560,14 @@ def _model_window_segments(content: str, metadata: Mapping[str, object]) -> list
             if isinstance(declared[index], Mapping)]
 
 
+def range_expansion_handle(path, revision, ranges) -> str:
+    """Identify continuation by source coordinates, independent of selection hints."""
+    coordinates = [[row["start_line"], row["end_line"]] for row in ranges]
+    return "expand:" + _digest(json.dumps({
+        "path": path.replace("\\", "/"), "revision": revision, "ranges": coordinates,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
 def verify_model_source_window(
         content: object, *, path: str, source: str | None = None, owner: str | None = None,
 ) -> bool:
@@ -1608,13 +1666,14 @@ def verify_model_source_window(
                 "path": path.replace("\\", "/"), "revision": source_revision(source),
                 "ranges": [dict(row) for row, _text in segments],
             }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-            if handle != expected:
+            coordinate_handle = range_expansion_handle(path, source_revision(source), ranges)
+            if handle not in (expected, coordinate_handle):
                 return False
     return True
 
 
 def _allocated_prefix_snapshot(
-        layout: Mapping[str, object], prefix_start: int, suffix_start: int,
+        layout: Mapping[str, object], prefix_start: int, state_index: int, suffix_start: int,
 ) -> dict[int, Mapping[str, object]]:
     from kernel_stateframe_framefit5 import FrameFit5Error
 
@@ -1633,7 +1692,8 @@ def _allocated_prefix_snapshot(
         if carrier.get("kind") == "prepared_source":
             expected[carrier.get("location")] = carrier.get("message")
     if (suffix_start < prefix_start
-            or sorted(expected) != list(range(prefix_start, suffix_start))):
+            or sorted(expected) != [index for index in range(prefix_start, suffix_start)
+                                    if index != state_index]):
         raise FrameFit5Error("frame-only source allocation prefix locations are not contiguous")
     return expected
 
@@ -1690,10 +1750,11 @@ def _validate_frame_request_allocation_placement(
          if message.get("role") != "system"),
         len(messages),
     )
-    state_index = first_non_system + 1
+    state_index = layout.get("state_index", first_non_system + 1)
     if (first_non_system >= len(messages)
             or messages[first_non_system] != escape_state_marker_data(task)
-            or state_index >= len(messages)
+            or type(state_index) is not int
+            or not first_non_system < state_index < min(len(messages), suffix_start)
             or not str(messages[state_index].get("content") or "").startswith(
                 STATE_HEADER + "\n",
             )):
@@ -1705,8 +1766,8 @@ def _validate_frame_request_allocation_placement(
     ]
     if state_indexes != [state_index]:
         raise FrameFit5Error("frame-only source allocation requires one StateFrame")
-    prefix_start = state_index + 1
-    expected_prefix = _allocated_prefix_snapshot(layout, prefix_start, suffix_start)
+    prefix_start = first_non_system + 1
+    expected_prefix = _allocated_prefix_snapshot(layout, prefix_start, state_index, suffix_start)
     for location, message in expected_prefix.items():
         if (type(location) is not int or not isinstance(message, Mapping)
                 or location >= len(messages)
@@ -2655,7 +2716,7 @@ def bound_source_message(
     total_lines = len(blob.lines) if blob else _line_count(source)
     if not total_lines:
         return content
-    ticket = _ticket_text(runtime)
+    ticket = _source_ticket_text(runtime)
     resolve_anchors = _anchor_ranges if source_fit is None else source_fit.anchor_ranges
     anchors = resolve_anchors(source, runtime, ticket, path=path, is_target=is_target)
     without_head = [anchor for anchor in anchors if anchor[2] != "module-head"]
@@ -2801,6 +2862,9 @@ def bound_runtime_sources(
         source_fit: SourceFit | None = None,
 ) -> dict[str, object]:
     """Window exact target source blocks until the protected set is bounded."""
+    from kernel_public_localization import public_path
+    from stateframe.workcopy import frame_source_path_allowed
+
     target = getattr(runtime, "target", None)
     root = getattr(getattr(runtime, "owner", None), "root", None)
     path = _path_from_runtime(runtime)
@@ -2913,10 +2977,15 @@ def bound_runtime_sources(
         _public_path(path)
     except ValueError:
         return {"changed": False, "windowed": 0, "paths": ()}
-    if not Path(target).is_file():
+    target_is_file = Path(target).is_file()
+    public_source = public_path(path) == path and frame_source_path_allowed(path)
+    if not target_is_file or not public_source:
         owner = getattr(runtime, "owner", None)
         row = getattr(owner, "task_row", {})
         roots = row.get("new_file_roots", ()) if isinstance(row, Mapping) else ()
+        declared_output = isinstance(roots, (list, tuple)) and path.split("/", 1)[0] in roots
+        if not public_source and not declared_output:
+            return {"changed": False, "windowed": 0, "paths": ()}
         editable = editable_product_paths(runtime)
         if isinstance(editable, UnavailableEvidence):
             return editable
@@ -2924,9 +2993,10 @@ def bound_runtime_sources(
         if os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}:
             from kernel_mutate_runtime import service as mutation_service
             mutations = mutation_service()
-        if (not Path(target).exists() and isinstance(roots, (list, tuple))
-                and path.split("/", 1)[0] in roots
-                and (not editable or mutations is not None)):
+        # A newly materialized output can remain outside public source scope.
+        # Its output admission does not authorize carrying its bytes as evidence.
+        if (declared_output and (target_is_file or not Path(target).exists())
+                and (not any(relative != path for relative in editable) or mutations is not None)):
             ticket = _ticket_text(runtime)
             if ticket:
                 plan = build_source_closure(Path(root), (), ticket).as_dict()
@@ -2953,7 +3023,9 @@ def bound_runtime_sources(
     source = admission.plan["source_contents"].get(path) if admission is not None else None
     if source is None:
         try:
-            source = Path(target).read_text(encoding="utf-8")
+            from kernel_request_evidence_closure import read_product_source_text
+
+            source = read_product_source_text(Path(target))
         except (OSError, UnicodeError):
             return {"changed": False, "windowed": 0, "paths": ()}
     source_hash = source_fit.blob(source).revision if source_fit is not None else source_revision(source)
@@ -2967,7 +3039,7 @@ def bound_runtime_sources(
     non_source_bytes += sum(len(str(tool).encode("utf-8")) for tool in tools)
     non_source_bytes += len(f"[Current source: {path}]\n".encode("utf-8"))
     resolve_anchors = _anchor_ranges if source_fit is None else source_fit.anchor_ranges
-    anchors = resolve_anchors(source, runtime, _ticket_text(runtime), path=path, is_target=True)
+    anchors = resolve_anchors(source, runtime, _source_ticket_text(runtime), path=path, is_target=True)
     reservation_key = (source, path, max_request_bytes, non_source_bytes, anchors)
     reservations = source_fit.reservations if source_fit is not None else {}
     if reservation_key not in reservations:
@@ -2989,7 +3061,7 @@ def bound_runtime_sources(
     changed_paths: list[str] = []
     acquired_paths: list[str] = []
     omission_receipts: list[dict[str, object]] = []
-    ticket = _ticket_text(runtime)
+    ticket = _source_ticket_text(runtime)
     identity = ticket_identity_for_runtime(runtime)
     declared_paths = editable_product_paths(runtime)
     if isinstance(declared_paths, UnavailableEvidence):
@@ -3019,10 +3091,24 @@ def bound_runtime_sources(
     else:
         sites = ()
     if identity is not None or ticket:
+        from kernel_read_receipts import enabled as working_set_enabled
+
+        compact_units = working_set_enabled()
         ticket_key = identity.sha256 if identity is not None else _digest(ticket)
         parent_key = tuple(sorted((name, source_revision(value))
                                   for name, value in parent_sources.items()))
         closure_key = (*input_key, ticket_key, path, parent_key)
+        state = getattr(runtime, "working_set_state", None)
+        paging_layout = getattr(state, "paging_layout", None)
+        joined = ()
+        if paging_layout is not None:
+            joined = tuple(sorted({(entry.identity.path, entry.identity.revision)
+                                   for entry in state.active_obligations()}))
+            closure_key = (*closure_key, ("paged", paging_layout, joined))
+        if compact_units:
+            closure_key = (*closure_key, compact_units)
+        if identity is not None and ticket != identity.text:
+            closure_key = (*closure_key, _digest(ticket))
         if source_fit is not None:
             closure_key = (*closure_key, source_resolver_key())
         admission_key = (
@@ -3049,11 +3135,25 @@ def bound_runtime_sources(
                 return freshness
             if not freshness:
                 with profile_active_host_span("request_source_closure_build"):
+                    join_options = {"join_revisions": joined} if joined else {}
+                    selection = (TicketIdentity(identity.task_id, ticket)
+                                 if identity is not None and ticket != identity.text else identity or ticket)
                     closure = build_source_closure(
-                        base, declared_paths, identity or ticket, target_path=path,
+                        base, declared_paths, selection, target_path=path,
                         parent_sources=parent_sources, watch=watch,
+                        compact_units=compact_units, **join_options,
                     )
                 cached_closure = closure.as_dict()
+                if identity is not None and ticket != identity.text:
+                    # Source selection uses the active request. The authorization
+                    # and model message still bind the exact complete ticket.
+                    cached_closure["ticket_sha256"] = identity.sha256
+                    _, dropped = _source_selection_text(identity.text)
+                    cached_closure["optional_evidence_drop"] = {
+                        "reason": "LABELED_CONVERSATION_HISTORY",
+                        "evidence_category": "historical_source_hints",
+                        "dropped_bytes": dropped,
+                    }
                 closure_cache[closure_key] = copy.deepcopy(cached_closure)
             if source_fit is not None:
                 if (watch.current()
@@ -4041,6 +4141,12 @@ def verify_final_source_delivery(
     if dropped_paths and not selected_paths and not proof_failure and receipt.get("status") == "UNKNOWN":
         receipt["status"] = "COMPLETE"
         receipt["dropped_source_claims_verified"] = True
+    if (isinstance(plan.get("working_set_omitted_paths"), list)
+            and not selected_paths and not declared_paths and not revision_paths
+            and not deferred_paths and not proof_failure and authorization_verified
+            and receipt.get("status") == "UNKNOWN"):
+        receipt["status"] = "COMPLETE"
+        receipt["working_set_omitted_paths"] = plan["working_set_omitted_paths"]
     if (plan.get("new_output_target") and not selected_paths and not declared_paths
             and not revision_paths and not deferred_paths and not proof_failure
             and receipt.get("status") == "UNKNOWN"):
@@ -4851,11 +4957,13 @@ def _eligible_editable_path(base: Path, relative: str) -> bool:
 
 def _read_product_file(root: Path, relative: str, *,
                        journal: object = None) -> str | None | UnavailableEvidence:
-    path = (Path(root) / relative)
+    from kernel_request_evidence_closure import read_product_source_text
+
+    path = Path(root) / relative
     try:
         if path.stat().st_size > _MAX_FILE_BYTES:
             return None
-        return path.read_text(encoding="utf-8")
+        return read_product_source_text(path)
     except (OSError, UnicodeDecodeError):
         return _source_unavailable(journal, "REQUEST_SOURCE_FILE_UNAVAILABLE")
 
@@ -4910,7 +5018,7 @@ def _task_requested_source_paths(runtime: object) -> set[str]:
     except (OSError, TypeError, ValueError):
         return set()
     requested: set[str] = set()
-    for match in _PATH.finditer(_ticket_text(runtime)):
+    for match in _PATH.finditer(_source_ticket_text(runtime)):
         path = _safe_framefit_path(match.group(0).rstrip(".,;:!?)]}'\""))
         if path is None:
             continue
@@ -5398,7 +5506,7 @@ def literal_inventory_block(runtime: object
     root = getattr(getattr(runtime, "owner", None), "root", None)
     if root is None:
         return None, {}
-    ticket = _ticket_text(runtime)
+    ticket = _source_ticket_text(runtime)
     tokens = literal_tokens(ticket, exclude=(entry_symbol(runtime),))
     paths = editable_product_paths(runtime)
     if isinstance(paths, UnavailableEvidence):
@@ -5723,7 +5831,7 @@ def module_head_blocks(runtime: object,
             return coordinates
         if coordinates and coordinates.get("owners_listed"):
             blocks.append(owner_coordinate_block(coordinates))
-    ticket = _ticket_text(runtime)
+    ticket = _source_ticket_text(runtime)
     absent = bool(entry) and entry.get("status") in {"NOT_FOUND", "REFERENCED_ONLY",
                                                      "FOUND_OUTSIDE_DECLARED"}
     if not absent and not _MODULE_HEAD_TRIGGER.search(ticket):
@@ -6222,7 +6330,7 @@ def reconcile_owner_source_delivery(
         runtime: object | None, capture: object,
         previous: object, final: Mapping[str, object], *, tools: object = None,
 ) -> dict[str, object] | None:
-    """Post-owner receipt check: raise only on genuine loss, else record a typed event.
+    """Record delivery regression so final preparation can omit or restore the source.
 
     Returns the regression verdict (also stored on ``capture``), or None when
     the final receipt is satisfied or there was no satisfied receipt before.
@@ -6232,33 +6340,29 @@ def reconcile_owner_source_delivery(
     if not isinstance(previous, Mapping) or not source_delivery_satisfied(previous):
         return None
     verdict = classify_final_delivery_regression(previous, final, tools=tools)
+    previous_proofs = _normalized_key_map(previous.get("paths"))
+    delivered_proofs = previous.get("delivery_proofs")
+    if isinstance(delivered_proofs, Mapping) and verdict["genuine_loss"]:
+        lost_sizes = {}
+        for path in verdict["lost_paths"]:
+            proofs = delivered_proofs.get(path)
+            if not isinstance(proofs, (list, tuple)) or path not in previous_proofs:
+                continue
+            sizes = [proof.get("delivered_bytes") for proof in proofs if isinstance(proof, Mapping)]
+            if sizes and all(type(size) is int and size >= 0 for size in sizes):
+                lost_sizes[path] = sum(sizes)
+        if lost_sizes:
+            verdict["lost_path_bytes"] = lost_sizes
     setattr(capture, "request_source_delivery_regression", copy.deepcopy(verdict))
-    if verdict["genuine_loss"]:
-        if verdict["lost_paths"]:
-            detail = "pages absent from the admitted request: " + ", ".join(verdict["lost_paths"])
-            if verdict["undeclared_deferred_paths"]:
-                detail += "; deferred without a notice on the wire: " + ", ".join(
-                    verdict["undeclared_deferred_paths"])
-        elif verdict["read_tool_dropped"]:
-            detail = "read tool dropped by admission while pages are deferred: " + ", ".join(
-                sorted(set(verdict["deferred_paths"]) | set(verdict["undeclared_deferred_paths"])))
-        elif verdict["unexplained_failure_kinds"]:
-            detail = ("final receipt unsatisfied for a reason the reconciliation does not "
-                      "qualify: " + ", ".join(verdict["unexplained_failure_kinds"]))
-        elif verdict["undeclared_deferred_paths"]:
-            detail = ("final receipt unsatisfied; deferred without a notice on the wire: "
-                      + ", ".join(verdict["undeclared_deferred_paths"]))
-        else:
-            detail = ("final receipt unsatisfied for a reason the reconciliation does not "
-                      f"qualify: status={verdict['final_status']}")
-        raise RuntimeError("final source delivery lost after owner admission (" + detail + ")")
     from kernel_harden8 import record_failure
     record_failure(
         runtime,
         "completion_owner.source_delivery_receipt",
         RuntimeError(
-            f"{verdict['reason']}: deferred={verdict['deferred_paths']} "
+            f"{verdict['reason']}: lost={verdict['lost_paths']} deferred={verdict['deferred_paths']} "
             f"late={verdict['late_deferred_paths']} "
+            f"undeclared={verdict['undeclared_deferred_paths']} "
+            f"failures={verdict['unexplained_failure_kinds']} "
             f"notice_verified={verdict['deferred_notice_verified']} "
             f"read_admitted={verdict['read_tool_admitted']} "
             f"rows={verdict['deferred_rows']}"

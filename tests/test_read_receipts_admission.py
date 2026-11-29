@@ -231,7 +231,7 @@ def test_fixed_estimate_is_messages_plus_reserve_and_pin_wins():
 
 
 def test_off_is_byte_identical_and_emits_nothing(tmp_path, monkeypatch):
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     monkeypatch.setattr(admission, "request_byte_cap", lambda: 1_000)
     big_file(tmp_path, "giant.py")
     rt = runtime(tmp_path, fixed=1_000)

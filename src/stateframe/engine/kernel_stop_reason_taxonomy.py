@@ -31,6 +31,7 @@ MAX_SCAN_EVENTS = 4096
 MAX_TEXT = 160
 
 DONE_ACCEPTED = "DONE_ACCEPTED"
+PARTIAL = "PARTIAL"
 RESPONSE_BUDGET_EXHAUSTED = "RESPONSE_BUDGET_EXHAUSTED"
 TOOL_CALL_CAP = "TOOL_CALL_CAP"
 TOOL_CALL_LOOP_BREAKER = "TOOL_CALL_LOOP_BREAKER"
@@ -58,6 +59,7 @@ BUDGET_STOP_REASONS = frozenset({
 })
 STOP_REASONS = frozenset({
     DONE_ACCEPTED,
+    PARTIAL,
     *BUDGET_STOP_REASONS,
     TOOL_CALL_LOOP_BREAKER,
     HARNESS_ERROR,
@@ -538,7 +540,7 @@ def _classify_reason(result: Mapping[str, object], system_outcome: object,
     if acceptance_source == "done_seal":
         # A stored model seal is terminal authority; prior refused done attempts
         # remain history and cannot relabel the accepted final submission.
-        return DONE_ACCEPTED, evidence
+        return (PARTIAL if result.get("result") == PARTIAL else DONE_ACCEPTED), evidence
     explicit_values = []
     if system_outcome is not None:
         explicit_values.append(system_outcome)

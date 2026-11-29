@@ -962,6 +962,7 @@ def test_hosted_history_compaction_without_cache_uses_strict_request(monkeypatch
 
     monkeypatch.setenv("LONG_HORIZON_PROTOCOL", "on")
     monkeypatch.setenv("STATEFRAME_PROMPT_CACHE", "off")
+    monkeypatch.delenv("REACT_SLOT_ID", raising=False)
     body = history_compaction.summary_request(
         [{"role": "user", "content": "Earlier conversation."}], model="hosted-model",
     )
@@ -982,6 +983,23 @@ def test_hosted_history_compaction_without_cache_uses_strict_request(monkeypatch
     assert "chat_template_kwargs" not in strict
     assert "reasoning_effort" not in strict
     assert_openai_chat_body(strict)
+
+
+def test_explicit_summary_slot_requires_provider_proof_even_without_prompt_cache(monkeypatch):
+    from probes.history_compaction import summary_request
+
+    monkeypatch.setenv("LONG_HORIZON_PROTOCOL", "on")
+    monkeypatch.setenv("STATEFRAME_PROMPT_CACHE", "off")
+    monkeypatch.setenv("REACT_SLOT_ID", "5")
+    body = summary_request([{"role": "user", "content": "Earlier conversation."}],
+                           model="hosted-model")
+    assert body["id_slot"] == 5 and body["cache_prompt"] is False
+    with pytest.raises(ProviderCapabilityError, match="id_slot"):
+        require_selected_request_features(
+            ProviderCapabilities("openai-strict"), body, call_purpose="history_compaction",
+            environ={"LONG_HORIZON_PROTOCOL": "on", "STATEFRAME_PROMPT_CACHE": "off",
+                     "REACT_SLOT_ID": "5"},
+        )
 
 
 def test_plain_loop_journals_prompt_cache_pin_degradation(tmp_path):

@@ -210,11 +210,21 @@ def test_switches_off_checkpoint_has_no_request_counter(tmp_path, monkeypatch):
 
 
 def test_read_free_checkpoint_kill_and_resume_preserves_later_notice(tmp_path, monkeypatch):
+    _assert_later_read_after_resume(tmp_path, monkeypatch, allocator="off")
+
+
+def test_read_free_checkpoint_restores_full_page_delivery(tmp_path, monkeypatch):
+    _assert_later_read_after_resume(tmp_path, monkeypatch, allocator="on")
+
+
+def _assert_later_read_after_resume(tmp_path, monkeypatch, *, allocator):
+    from _journal import CaptureJournal
     from kernel_continuation_restart import WorkerResumeError, restore_provider_request_count
     from kernel_read_exec import execute_read
     from kernel_stateframe_runtime import note_provider_request
 
     monkeypatch.setenv("STATEFRAME_CODE_BOOKMARKS", "on")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     monkeypatch.setenv("STATEFRAME_DELIVER_REQUESTED_BYTES", "on")
     monkeypatch.setenv("KERNEL_CONTINUATION_RESTART", "1")
     source = tmp_path / "module.py"
@@ -229,6 +239,7 @@ def test_read_free_checkpoint_kill_and_resume_preserves_later_notice(tmp_path, m
     def measurement(count):
         return SimpleNamespace(owner=SimpleNamespace(workspace_revision=1),
                                retained=None, step_ledger=None,
+                               journal=CaptureJournal(tmp_path / str(count) / "events.jsonl"),
                                _frame_budget_request_count=count)
 
     uninterrupted = measurement(4)
@@ -239,16 +250,21 @@ def test_read_free_checkpoint_kill_and_resume_preserves_later_notice(tmp_path, m
     def two_reads(runtime):
         status, first, _ = execute_read(tmp_path, source, "module.py", "module.py", 0,
                                         args={"path": "module.py"}, measurement=runtime,
-                                        step=5, delivery={})
+                                        step=5, delivery={}, visible_messages=[])
         assert status == "OK"
-        note_provider_request(runtime, [{"role": "tool", "content": first}])
+        previous = [{"role": "tool", "content": first}]
+        note_provider_request(runtime, previous)
         note_provider_request(runtime, [])
         status, repeated, _ = execute_read(tmp_path, source, "module.py", "module.py", 0,
                                            args={"path": "module.py"}, measurement=runtime,
-                                           step=6, delivery={})
+                                           step=6, delivery={}, visible_messages=previous)
         assert status == "OK"
         return repeated.encode()
 
     actual = two_reads(resumed)
     assert actual == two_reads(uninterrupted)
-    assert b"unchanged since request 5" in actual
+    if allocator == "off":
+        assert b"unchanged since request 5" in actual
+    else:
+        assert source.read_bytes() in actual
+        assert b"current requested content is in this result" in actual.lower()

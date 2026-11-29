@@ -199,3 +199,87 @@ def test_live_host_frame_carries_the_sealed_owner_protocol(sealed_subframe):
     live = runtime._framefit_action_context["framefit5"]["owner_protocol"]
     assert live == frame["owner_protocol"]
     _assert_live_authority(runtime, json.loads(record.wire)["messages"], spec)
+
+
+def test_schema_only_owner_protocol_recovers_serialized_continuation_limits():
+    from kernel_host_authorship import HostAuthorship, author_block, author_row
+
+    limit_line = (
+        "[CONTINUATION LIMITS | stateframe-continuation-limits/1] "
+        "model_decisions_remaining=3; tool_attempts_remaining=12"
+    )
+    ledger = HostAuthorship(0)
+    author_block(ledger, "continuation_limits", limit_line)
+    system = author_row(ledger, "system", limit_line, kind="state", site="test")
+    runtime = SimpleNamespace(_host_authorship=ledger)
+    source = [
+        system,
+        _state_message({**_host_frame(), "owner_protocol": {
+            "schema": "stateframe-framefit5-owner/1",
+        }}),
+    ]
+
+    result = attach_owner_protocol(source, source, runtime, _contract())
+
+    assert _wire_frame(result)["owner_protocol"]["continuation_limits"] == limit_line
+
+
+def test_scoped_schema_only_protocol_preserves_signed_continuation_limits(monkeypatch):
+    from kernel_completion_owner import (
+        assert_request_action_contract,
+        establish_request_action_contract,
+        _wire_continuation_limits,
+    )
+    from kernel_host_authorship import ledger_of
+    from kernel_read_fixes import ContinuationLimits
+
+    monkeypatch.setenv("STATEFRAME_HOST_ROW_IDENTITY", "off")
+    limits = ContinuationLimits(3, mode="response", output_reservation_tokens=24000)
+
+    class Journal:
+        task_id = "scoped-continuation-limits"
+
+        def emit(self, *_args, **_kwargs):
+            pass
+
+        def request_records(self, _request_id):
+            return []
+
+    runtime = SimpleNamespace(
+        journal=Journal(), owner=SimpleNamespace(root="."), system_outcome=None,
+        continuation_limits=limits,
+    )
+    tools = _schemas(("read",))
+    serialized_limits = limits.render_continuation_limits()
+    request_contract = establish_request_action_contract(
+        runtime, [{"role": "system", "content": serialized_limits}], tools,
+        request_id="scoped-continuation-limits", preserve_input_surface=True,
+        framefit5_preassembly=True,
+    )
+    assert ledger_of(runtime) is None
+    assert limits.charge_response(step=1)
+    assert "model_decisions_remaining=2" in limits.render_continuation_limits()
+
+    source = [
+        {"role": "system", "content": serialized_limits},
+        _state_message({
+            **_host_frame(),
+            "owner_protocol": {"schema": "stateframe-framefit5-owner/1"},
+        }),
+    ]
+    assert _wire_continuation_limits(source, expected_digest="0" * 64) is None
+    scoped = [
+        {"role": "system", "content": serialized_limits},
+        _state_message({
+            **_host_frame(),
+            "subframe_scope": {"schema": "stateframe-subframe-state-scope/1"},
+            "owner_protocol": {"schema": "stateframe-framefit5-owner/1"},
+        }),
+    ]
+    attached = attach_owner_protocol(scoped, source, runtime, request_contract)
+
+    assert_request_action_contract(
+        None, attached, tools, request_id="scoped-continuation-limits",
+        frozen_contract=request_contract,
+    )
+    assert _wire_frame(attached)["owner_protocol"]["continuation_limits"] == serialized_limits

@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import threading
+import unittest
+
+from vaultdocs.errors import ConflictError, NotFoundError, ValidationError
+from vaultdocs.identity import Group, GroupDirectory, User, UserContext, user_ids
+
+
+class GroupDirectoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = GroupDirectory()
+        self.directory.add_user(User("u1", "w1", "Ari"))
+        self.directory.add_user(User("u2", "w1", "Bea"))
+        self.directory.add_group(Group("g1", "w1", "Editors"))
+
+    def test_add_and_remove_membership_are_idempotent(self) -> None:
+        self.assertTrue(self.directory.add_member("w1", "g1", "u1"))
+        self.assertFalse(self.directory.add_member("w1", "g1", "u1"))
+        self.assertEqual(self.directory.members_of("w1", "g1"), frozenset({"u1"}))
+        self.assertTrue(self.directory.remove_member("w1", "g1", "u1"))
+        self.assertFalse(self.directory.remove_member("w1", "g1", "u1"))
+
+    def test_memberships_cannot_cross_workspaces(self) -> None:
+        with self.assertRaises(NotFoundError):
+            self.directory.add_member("w1", "g1", "u3")
+        with self.assertRaises(NotFoundError):
+            self.directory.add_member("w2", "g1", "u1")
+
+    def test_conflicting_identity_reuse_is_rejected(self) -> None:
+        with self.assertRaises(ConflictError):
+            self.directory.add_user(User("u1", "w1", "Different Name"))
+        with self.assertRaises(ConflictError):
+            self.directory.add_group(Group("g1", "w1", "Different Group"))
+
+    def test_identity_fields_are_validated(self) -> None:
+        with self.assertRaises(ValidationError):
+            self.directory.add_user(User(" ", "w1", "Name"))
+        with self.assertRaises(ValidationError):
+            self.directory.add_group(Group("g2", "w1", " "))
+        with self.assertRaises(ValidationError):
+            self.directory.add_user(User("u3", "w1", None))  # type: ignore[arg-type]
+
+    def test_context_uses_directory_membership(self) -> None:
+        self.directory.add_member("w1", "g1", "u1")
+        supplied = UserContext("u1", "w1", frozenset({"forged"}), True)
+
+        actual = GroupDirectory.validate_context(supplied, self.directory)
+
+        self.assertEqual(actual.group_ids, frozenset({"g1"}))
+        self.assertTrue(actual.is_workspace_admin)
+
+    def test_context_lookup_fails_for_unknown_user(self) -> None:
+        with self.assertRaises(NotFoundError):
+            self.directory.context_for("w1", "missing")
+
+    def test_user_and_group_lists_are_stable(self) -> None:
+        self.directory.add_user(User("u0", "w1", "Zed"))
+        self.directory.add_group(Group("g0", "w1", "Archive"))
+
+        self.assertEqual(user_ids(self.directory.list_users("w1")), ("u0", "u1", "u2"))
+        self.assertEqual(
+            tuple(group.group_id for group in self.directory.list_groups("w1")),
+            ("g0", "g1"),
+        )
+
+    def test_concurrent_membership_adds_remain_consistent(self) -> None:
+        barrier = threading.Barrier(3)
+        outcomes: list[bool] = []
+
+        def add_member() -> None:
+            barrier.wait()
+            outcomes.append(self.directory.add_member("w1", "g1", "u2"))
+
+        workers = [threading.Thread(target=add_member) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        barrier.wait()
+        for worker in workers:
+            worker.join()
+
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.directory.members_of("w1", "g1"), frozenset({"u2"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

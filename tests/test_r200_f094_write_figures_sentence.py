@@ -69,7 +69,10 @@ raise SystemExit(cli.main(sys.argv[2:]))
 
 
 def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
-         document: dict[str, object], *, skills: tuple[str, ...] = ()) -> tuple[tuple[bytes, ...], tuple[bytes, ...]]:
+         document: dict[str, object], *, reference: Path,
+         skills: tuple[str, ...] = ()) -> tuple[tuple[bytes, ...], tuple[bytes, ...]]:
+    from _hero_profile import historical_profile_args
+
     script = Script(document)
     requests: list[bytes] = []
     pending, interrupted = Event(), Event()
@@ -99,6 +102,7 @@ def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
                        STATEFRAME_PROVIDER="llama.cpp")
     if switch is not None:
         environment[SWITCH] = switch
+    profile_args = historical_profile_args(checkout, reference, environment)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -115,7 +119,7 @@ def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
             launched = time.time()
             first = subprocess.Popen(
                 command("run", "--repo", str(repo), "--run-dir", str(run), "--model", "scripted",
-                        "--test-python", sys.executable, "--shell", "off",
+                        "--test-python", sys.executable, "--shell", "off", *profile_args,
                         "--task", "Write the comparison from metrics.csv to figure.txt.",
                         *(argument for skill in skills for argument in ("--skill", skill))),
                 env=environment, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -178,12 +182,12 @@ def test_f094_write_figures_sentence_off_request_bytes_match_pinned_099(tmp_path
             encoding="utf-8",
         )
         selected = ("./skills/comparison-caption",)
-        baseline = _run(pinned, repo, run, None, document, skills=selected)
+        baseline = _run(pinned, repo, run, None, document, skills=selected, reference=pinned)
         assert b"comparison-caption" in baseline[0][0]
         assert b"USER-PROVIDED SKILL INSTRUCTIONS: comparison-caption" in baseline[0][-1]
         run.rename(work / "baseline")
         for name, setting in (("unset", None), ("off", "off"), ("false", "false")):
-            current = _run(ROOT, repo, run, setting, document, skills=selected)
+            current = _run(ROOT, repo, run, setting, document, skills=selected, reference=pinned)
             for expected_attempt, actual_attempt in zip(baseline, current, strict=True):
                 for expected, actual in zip(expected_attempt, actual_attempt, strict=True):
                     assert actual == expected, (name, first_difference(expected, actual))

@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 from types import SimpleNamespace
 
+import pytest
+
 from kernel_source_view import file_floor_messages
 from stateframe.engine.kernel_stateframe_action_ledger import (
     _fallback_edit_open_site_locator,
@@ -42,14 +44,18 @@ def _read_args() -> dict[str, object]:
 
 
 def test_max_chars_clipped_page_is_refused_with_allocator_off(monkeypatch) -> None:
-    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.setenv(SWITCH, "off")
     revision = _sha(SOURCE.encode("utf-8"))
     result = _clipped_read(revision, "max_chars", 683, 2100)
     assert _read_site_window(_read_args(), result) is None
 
 
-def test_max_chars_clipped_page_is_accepted_with_allocator_on(monkeypatch) -> None:
-    monkeypatch.setenv(SWITCH, "on")
+@pytest.mark.parametrize("setting", [None, "on"], ids=["shipped", "explicit"])
+def test_max_chars_clipped_page_is_accepted_with_allocator_on(monkeypatch, setting) -> None:
+    if setting is None:
+        monkeypatch.delenv(SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(SWITCH, setting)
     revision = _sha(SOURCE.encode("utf-8"))
     result = _clipped_read(revision, "max_chars", 683, 2100)
     parsed = _read_site_window(_read_args(), result)
@@ -60,14 +66,14 @@ def test_max_chars_clipped_page_is_accepted_with_allocator_on(monkeypatch) -> No
 
 def test_max_lines_clipped_page_is_still_accepted_with_allocator_off(monkeypatch) -> None:
     # The historical clip set is {none, max_lines}; that path must not regress with the switch off.
-    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.setenv(SWITCH, "off")
     revision = _sha(SOURCE.encode("utf-8"))
     result = _clipped_read(revision, "max_lines", 683, 2100)
     assert _read_site_window(_read_args(), result) is not None
 
 
 def test_fallback_edit_without_prior_read_anchors_line_one_with_allocator_off(monkeypatch) -> None:
-    monkeypatch.delenv(SWITCH, raising=False)
+    monkeypatch.setenv(SWITCH, "off")
     args = {"path": PATH, "old_str": "VALUE = 1\n", "new_str": "VALUE = 2\n"}
     locator = _fallback_edit_open_site_locator(
         "str_replace", args, "str_replace applied.", {}, _sha(b"post-edit source")
@@ -78,8 +84,12 @@ def test_fallback_edit_without_prior_read_anchors_line_one_with_allocator_off(mo
     assert locator["last_read_revision"] == ""
 
 
-def test_fallback_edit_without_prior_read_is_none_with_allocator_on(monkeypatch) -> None:
-    monkeypatch.setenv(SWITCH, "on")
+@pytest.mark.parametrize("setting", [None, "on"], ids=["shipped", "explicit"])
+def test_fallback_edit_without_prior_read_is_none_with_allocator_on(monkeypatch, setting) -> None:
+    if setting is None:
+        monkeypatch.delenv(SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(SWITCH, setting)
     args = {"path": PATH, "old_str": "VALUE = 1\n", "new_str": "VALUE = 2\n"}
     locator = _fallback_edit_open_site_locator(
         "str_replace", args, "str_replace applied.", {}, _sha(b"post-edit source")

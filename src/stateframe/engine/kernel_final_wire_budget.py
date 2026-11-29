@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 
+from kernel_reason_log import emit_refusal
+
 
 def _is_nonstring_sequence(value):
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
@@ -252,19 +254,31 @@ def snapshot_revalidation_inputs(capture, runtime, body):
     plan = getattr(capture, "_request_source_closure_override", None)
     if not isinstance(plan, Mapping):
         plan = getattr(runtime, "_request_source_closure", None)
+    from kernel_working_set_exact import frozen_byte_ceilings
+
+    ceilings = frozen_byte_ceilings(capture)
+    frame_inputs = getattr(capture, "_frame_candidate_inputs", None)
+    candidate_sources = (frame_inputs.get("sources") if ceilings is not None
+                         and isinstance(frame_inputs, Mapping)
+                         and getattr(capture, "_working_set_certificate", None) is not None
+                         else None)
+    sources = (candidate_sources if isinstance(candidate_sources, Mapping)
+               else _source_delivery_sources(capture, runtime))
     receipt = getattr(capture, "request_budget_final_wire", None)
     frozen = {
         "tools_digest": schema_digest(tools),
         "plan": copy.deepcopy(dict(plan)) if isinstance(plan, Mapping) else None,
-        "sources": copy.deepcopy(_source_delivery_sources(capture, runtime)),
+        "sources": copy.deepcopy(sources),
         "max_request_bytes": (receipt.get("max_request_bytes", _MISSING)
                               if isinstance(receipt, Mapping) else _MISSING),
     }
-    frame_inputs = getattr(capture, "_frame_candidate_inputs", None)
     binding = (frame_inputs.get("source_delivery_witness_binding")
                if isinstance(frame_inputs, Mapping) else None)
     if isinstance(binding, Mapping):
         frozen["source_delivery_witness_binding"] = copy.deepcopy(dict(binding))
+    if ceilings is not None:
+        frozen["working_set_byte_ceilings"] = ceilings
+        frozen["working_set_recovery_exact"] = getattr(capture, "_working_set_recovery_exact", False)
     return frozen
 
 
@@ -287,7 +301,15 @@ def _stateframe_json_failures(body: Mapping[str, object]) -> tuple[str, ...]:
     return ()
 
 
-def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None):
+def capacity_failures_only(failures) -> bool:
+    """Whether a failed final proof may be retried with a smaller envelope."""
+    return bool(failures) and set(failures) <= {
+        "request_bytes_exceed_max_request_bytes", "request_tokens_exceed_max_prompt_tokens",
+    }
+
+
+def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
+                            allow_estimated_overage=False, allow_output_fit=True):
     from kernel_body_serialization_memo import plain_wire, qualification_reuse_enabled
     from kernel_completion_owner import dispatch_tool_call
     from kernel_continuation_journal import journal_safe_fields
@@ -339,6 +361,11 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None):
                          else str(tool.get("name", "")))
     receipt = dict(getattr(capture, "request_budget_final_wire", {}) or {})
     receipt.pop("pass_gates_degraded", None)
+    for name in ("estimated_prompt_overage", "fallback_estimate_fit",
+                 "fallback_rejection_bound", "fallback_rejection_method"):
+        receipt.pop(name, None)
+    receipt.pop("output_reserve_reduced", None)
+    receipt.pop("max_tokens_fitted", None)
     if frozen_inputs is not None:
         if frozen_inputs["max_request_bytes"] is _MISSING:
             receipt.pop("max_request_bytes", None)
@@ -365,52 +392,130 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None):
         _lean_request_limits, _request_token_meter,
     )
     from kernel_frame_allocation_capture import final_request_tokens
+    from kernel_request_measurement import (
+        prompt_capacity_failed, prompt_estimate_over_limit,
+    )
+
     meter = _request_token_meter(runtime, capture)
     request_id = str(getattr(capture, "request_id", ""))
+    from kernel_working_set_exact import frozen_byte_ceilings
+
+    ceilings = (frozen_inputs.get("working_set_byte_ceilings") if frozen_inputs is not None
+                else frozen_byte_ceilings(capture))
+    exact_recovery = (frozen_inputs.get("working_set_recovery_exact", False)
+                      if frozen_inputs is not None else
+                      getattr(capture, "_working_set_recovery_exact", False))
+    if exact_recovery:
+        from kernel_request_seal import RequestSealError
+
+        certificate = getattr(capture, "_working_set_certificate", None)
+        mismatch = None
+        if certificate is None:
+            mismatch = "recovered request has no certificate"
+        elif "sha256:" + certificate.body_sha256 != receipt["body_sha256"]:
+            mismatch = "recovered request differs from the certified provider wire"
+        elif not certificate.snapshot.tokenizer_identity:
+            mismatch = "recovered certificate lacks a bound tokenizer identity"
+        elif certificate.snapshot.tokenizer_identity != meter.tokenizer_identity(body):
+            mismatch = "tokenizer identity changed after recovery certification"
+        if mismatch is not None:
+            emit_refusal("final_wire_budget", what="exact-recovery certificate refused", why=mismatch, journal=False)
+            raise RequestSealError("recovered tokenizer or provider wire identity changed")
     if reuse:
         tokens, method = final_request_tokens(body, meter, capture, wire_bytes=len(wire))
     else:
         tokens, method = final_request_tokens(body, meter, capture)
-    exact_rejection = None
+    if exact_recovery and method != "tokenize":
+        emit_refusal("final_wire_budget", what="exact-recovery measurement refused",
+                     why="recovered request lacks exact tokenizer measurement", journal=False)
+        raise RequestSealError("recovered request lacks exact measurement authority")
+    from kernel_request_seal import fit_output_to_context
+
+    max_tokens_fitted = fit_output_to_context(
+        capture, body, prompt_tokens=tokens,
+        allow_mutation=(allow_output_fit
+                        and getattr(capture, "_working_set_certificate", None) is None),
+    )
+    if max_tokens_fitted is not None:
+        receipt["max_tokens_fitted"] = dict(max_tokens_fitted)
+        wire = plain_wire(body) if reuse else json.dumps(body).encode()
+        receipt.update({
+            "request_bytes": len(wire),
+            "body_sha256": "sha256:" + hashlib.sha256(wire).hexdigest(),
+        })
+    fallback_measurement = None
     if (method == "calibrated_bytes"
             and getattr(capture, "_frame_candidate_fallback_fit", False) is True):
-        rejection_bound, bound_method = meter.measure(body)
-        # A recovered tokenizer is independent evidence against a calibrated
-        # undercount. While it is down, the offline byte envelope remains hard;
-        # the conservative fallback rejection bound is retained as diagnostic.
-        if bound_method in {"tokenize", "verified_byte_bound"}:
-            exact_rejection = rejection_bound
-        receipt["fallback_estimate_fit"] = True
-        receipt["fallback_rejection_bound"] = rejection_bound
-    offline_limit, token_limit = _lean_request_limits(body, FREE_STAGE)
-    verified_limit = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True)[0]
+        fallback_measurement = meter.measure(body)
+    certificate = getattr(capture, "_working_set_certificate", None)
+    snapshot = getattr(certificate, "snapshot", None)
+    source_first = getattr(snapshot, "source_first", False)
+    budget_options = {"source_first": source_first,
+                      "context_tokens": snapshot.context_limit if source_first else None}
+    offline_limit, token_limit = _lean_request_limits(body, FREE_STAGE, **budget_options)
+    verified_limit = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **budget_options)[0]
     byte_limit = verified_limit if method in {"tokenize", "verified_byte_bound"} else offline_limit
-    previous_limit = receipt.get("max_request_bytes")
-    generated_limits = {offline_limit, HARD_MAX_REQUEST_BYTES, verified_limit}
-    previous_measurement = receipt.get("measurement")
-    if isinstance(previous_measurement, Mapping):
-        previous_body = {**body, "max_tokens": previous_measurement.get("output_tokens")}
-        generated_limits.update((_lean_request_limits(previous_body, FREE_STAGE)[0],
-                                 _lean_request_limits(previous_body, FREE_STAGE, exact_tokenizer=True)[0]))
-    if (type(previous_limit) is int and previous_limit >= 0
-            and previous_limit not in generated_limits):
-        byte_limit = min(byte_limit, previous_limit)
-    if not (isinstance(contract, Mapping) and contract.get("contract_kind") == "lean_stable_surface"):
+    if ceilings is not None:
+        byte_limit = ceilings.exact_cap(byte_limit)
+    else:
+        previous_limit = receipt.get("max_request_bytes")
+        generated_limits = {offline_limit, HARD_MAX_REQUEST_BYTES, verified_limit}
+        previous_measurement = receipt.get("measurement")
+        if isinstance(previous_measurement, Mapping):
+            previous_body = {**body, "max_tokens": previous_measurement.get("output_tokens")}
+            generated_limits.update((
+                _lean_request_limits(previous_body, FREE_STAGE, **budget_options)[0],
+                _lean_request_limits(previous_body, FREE_STAGE, exact_tokenizer=True,
+                                     **budget_options)[0],
+            ))
+        if (type(previous_limit) is int and previous_limit >= 0
+                and previous_limit not in generated_limits):
+            byte_limit = min(byte_limit, previous_limit)
+    # A certified allocation can only describe capacity it actually proved.
+    if snapshot is not None:
+        byte_limit = min(byte_limit, snapshot.byte_cap)
+    if source_first and method == "calibrated_bytes":
+        byte_limit = min(byte_limit, HARD_MAX_REQUEST_BYTES)
+    if (not source_first and not (isinstance(contract, Mapping)
+            and contract.get("contract_kind") == "lean_stable_surface")):
         token_limit = min(token_limit, ENDPOINT_PROMPT_TOKEN_BUDGET)
     fitted_inputs = getattr(capture, "_frame_candidate_inputs", None)
     fitted_ceiling = fitted_inputs.get("token_ceiling") if isinstance(fitted_inputs, Mapping) else None
+    ordinary_token_limit = token_limit
     if type(fitted_ceiling) is int and fitted_ceiling >= 0:
-        token_limit = min(token_limit, fitted_ceiling)
-    if exact_rejection is not None and exact_rejection > token_limit:
-        failures.append("request_tokens_exceed_max_prompt_tokens")
+        from kernel_working_set_live import hero_send_prompt_limit
+
+        token_limit = hero_send_prompt_limit(capture, token_limit, fitted_ceiling)
+        if token_limit > ordinary_token_limit:
+            marker = getattr(capture, "_hero_output_reserve_reduced", None)
+            if isinstance(marker, Mapping):
+                receipt["output_reserve_reduced"] = copy.deepcopy(dict(marker))
     measurement = meter.bind_measurement(
         body, tokens=tokens, method=method, request_id=request_id,
         max_request_bytes=byte_limit, max_prompt_tokens=token_limit,
         wire=wire,
     )
+    if exact_recovery and measurement.tokenizer_identity != certificate.snapshot.tokenizer_identity:
+        emit_refusal("final_wire_budget", what="exact-recovery budget binding refused",
+                     why="tokenizer identity changed while binding the recovered request budget",
+                     journal=False)
+        raise RequestSealError("recovered tokenizer identity changed during budget binding")
     capture._request_measurement = measurement
     receipt.update({**meter.journal_fields(method), **measurement.receipt_fields()})
-    if tokens > token_limit:
+    if fallback_measurement is not None:
+        # Keep the probe's method and bound together. The meter's journal
+        # fields can still carry an earlier fallback bound.
+        rejection_bound, bound_method = fallback_measurement
+        receipt.update(fallback_estimate_fit=True, fallback_rejection_method=bound_method)
+        if bound_method in {"tokenize", "verified_byte_bound"}:
+            receipt["fallback_rejection_bound"] = rejection_bound
+            if rejection_bound > token_limit:
+                failures.append("request_tokens_exceed_max_prompt_tokens")
+        else:
+            receipt.setdefault("fallback_rejection_bound", rejection_bound)
+    if ((prompt_capacity_failed(tokens, token_limit, method)
+         or prompt_estimate_over_limit(tokens, token_limit, method))
+            and "request_tokens_exceed_max_prompt_tokens" not in failures):
         failures.append("request_tokens_exceed_max_prompt_tokens")
     max_request_bytes = receipt.get("max_request_bytes")
     if (type(max_request_bytes) is int and max_request_bytes >= 0
@@ -476,6 +581,10 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None):
             failures.append("source_delivery_unqualified")
     receipt["status"] = "HOST_BLOCKED" if failures else "READY"
     receipt["final_validation_failures"] = failures
+    if allow_estimated_overage:
+        from kernel_final_wire_allocation import _allow_calibrated_prompt_overage
+
+        _allow_calibrated_prompt_overage(receipt, capture)
     capture.request_budget_final_wire = receipt
     emit = getattr(getattr(capture, "journal", None), "emit", None)
     if callable(emit):
