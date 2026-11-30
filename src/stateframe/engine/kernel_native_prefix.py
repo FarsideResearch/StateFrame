@@ -62,6 +62,14 @@ def delivered_source(messages, path, revision):
             raw = content[len(prefix):].partition("\n")[2]
             if working_source_block(path, raw, exists=True) == content:
                 candidates.append(raw)
+        if content.startswith(f"[Current source: {path}]\n[Model source window]\n"):
+            if __package__:
+                from .kernel_request_source_window import complete_model_source
+            else:
+                from kernel_request_source_window import complete_model_source
+            raw = complete_model_source(content, path=path, revision=revision)
+            if raw is not None:
+                return raw
         header = f"[Retained source: {path}]\n[Source metadata]\n"
         marker, end = f"\n[Source content: {path}]\n", f"\n[End source content: {path}]"
         if content.startswith(header) and marker in content and content.endswith(end):
@@ -88,18 +96,7 @@ def delivered_source(messages, path, revision):
     raise ContinuationError("native prefix: complete target source was not delivered")
 
 
-def validate(evidence, state, data):
-    from kernel_continuation_evidence import binding_versions
-    require(evidence.native_prefix, "authority disabled")
-    require(data.get("native_selected_ref") not in evidence.native_consumed, "selection already consumed")
-    selected = evidence.event(data.get("native_selected_ref"), "native_batch_action_selected")
-    fence = evidence.event(data.get("dispatch_ref"), "step_dispatch_binding")
-    index = selected.get("batch_index")
-    require(type(index) is int and 0 < index < 16, "not a queued action")
-    require(selected["sequence"] < fence["sequence"], "selection follows dispatch")
-    require(selected.get("request_id") == data.get("request_id")
-            and selected.get("dispatch_snapshot_id") == data.get("snapshot_id"),
-            "selection belongs to another request")
+def _origin_delivery(evidence, selected):
     origin = selected.get("origin_request_id")
     events = evidence.native_validation_events(origin)
     batch = one([e for e in events if e["kind"] == "native_batch_received"
@@ -116,6 +113,50 @@ def validate(evidence, state, data):
     prepared = one([e for e in events if e["kind"] == "request_prepared"
                     and e.get("request_id") == origin], "missing or duplicate prepared request")
     final_delivery = validate_prepared_delivery(evidence.final_delivery_events(submitted), prepared, submitted, payload)
+    return events, batch, response, prepared, payload, final_delivery
+
+
+def queued_unit_edit_messages(evidence, queue, *, request_id, snapshot_id, path, revision):
+    """Resolve the generating send for this selected sibling at the same file revision."""
+    require(evidence.native_prefix, "authority disabled")
+    selected = evidence.event(queue.selected_ref, "native_batch_action_selected")
+    index = selected.get("batch_index")
+    require(type(index) is int and 0 < index < 16 and index == queue.index - 1
+            and selected.get("new_model_request") is False
+            and selected.get("request_id") == request_id
+            and selected.get("dispatch_snapshot_id") == snapshot_id
+            and selected.get("origin_request_id") == queue.origin
+            and selected.get("origin_response_event_id") == queue.origin_response_event_id
+            and selected.get("origin_snapshot_id") == queue.origin_snapshot, "foreign queued selection")
+    _events, batch, response, _prepared, payload, final = _origin_delivery(evidence, selected)
+    require(final and response.get("event_id") == queue.origin_response_event_id
+            and batch.get("origin_snapshot_id") == queue.origin_snapshot, "foreign generating send")
+    binding = batch.get("origin_binding")
+    files = binding.get("product_files") if isinstance(binding, dict) else None
+    require(isinstance(files, dict) and files.get(path) == revision, "target revision changed")
+    messages = payload.get("messages")
+    require(isinstance(messages, list), "missing delivered messages")
+    # The single-action gate accepts empty input immediately. A queued action must
+    # still have actually received that empty file on the generating request.
+    if revision == "sha256:" + hashlib.sha256(b"").hexdigest():
+        delivered_source(messages, path, revision)
+    return messages
+
+
+def validate(evidence, state, data):
+    from kernel_continuation_evidence import binding_versions
+    require(evidence.native_prefix, "authority disabled")
+    require(data.get("native_selected_ref") not in evidence.native_consumed, "selection already consumed")
+    selected = evidence.event(data.get("native_selected_ref"), "native_batch_action_selected")
+    fence = evidence.event(data.get("dispatch_ref"), "step_dispatch_binding")
+    index = selected.get("batch_index")
+    require(type(index) is int and 0 < index < 16, "not a queued action")
+    require(selected["sequence"] < fence["sequence"], "selection follows dispatch")
+    require(selected.get("request_id") == data.get("request_id")
+            and selected.get("dispatch_snapshot_id") == data.get("snapshot_id"),
+            "selection belongs to another request")
+    origin = selected.get("origin_request_id")
+    events, batch, response, prepared, payload, final_delivery = _origin_delivery(evidence, selected)
     choices = response.get("response", {}).get("choices", [])
     require(len(choices) == 1 and choices[0].get("finish_reason") != "length",
             "ambiguous or truncated provider choice")

@@ -7599,14 +7599,25 @@ def _unit_edit_needs_sent_view(unit: object, *, op: str, path: str,
                 and file.is_file() and not file.is_symlink() and allocator_enabled())
 
 
-def _admit_sent_edit(prepared: object, *, path: str, source: bytes) -> tuple[bool, str, str]:
+def _admit_sent_edit(prepared: object, *, path: str, source: bytes, batch=None,
+                     continuation=None) -> tuple[bool, str, str]:
     """Admit a child edit only against the sent wire (FU-070-ALLOC)."""
     from kernel_edit_admission import admit_unit_edit
 
-    return admit_unit_edit(
-        _sent_request_messages(prepared), path=path, source=source,
-        request_id=getattr(getattr(prepared, "capture", None), "request_id", "") or "",
-        legacy_complete=_never_legacy_complete)
+    capture = getattr(prepared, "capture", None)
+    request_id = getattr(capture, "request_id", "") or ""
+    if batch is not None and batch.index > 1:
+        revision = "sha256:" + hashlib.sha256(source).hexdigest()
+        messages = (continuation.engine.queued_unit_edit_messages(
+            batch, request_id=request_id, snapshot_id=getattr(capture, "snapshot_id", None),
+            path=path, revision=revision) if continuation is not None else [])
+        if not messages:
+            return False, "incomplete_view", f"cannot verify the generating request and current source of {path}"
+        request_id = batch.origin or ""
+    else:
+        messages = _sent_request_messages(prepared)
+    return admit_unit_edit(messages, path=path, source=source, request_id=request_id,
+                           legacy_complete=_never_legacy_complete)
 
 
 def _enforce_unit_first_request(runtime: object, prepared: object, tools: object,
@@ -15145,7 +15156,8 @@ def work(d, *, resume=None):
                                         _unit, op=_op, path=_edit_norm, file=_edit_file):
                                     _edit_raw = _edit_file.read_bytes()
                                     _edit_ok, _edit_why, _edit_detail = _admit_sent_edit(
-                                        _prepared, path=_edit_norm, source=_edit_raw)
+                                        _prepared, path=_edit_norm, source=_edit_raw,
+                                        batch=native_batch, continuation=measurement.continuation)
                                     if not _edit_ok:
                                         measurement.journal.emit(
                                             "edit_admission_refused", path=_edit_norm,

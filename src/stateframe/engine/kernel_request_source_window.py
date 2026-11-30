@@ -1996,6 +1996,24 @@ def _generated_window_ranges(
     return ranges, owner
 
 
+def complete_model_source(content: str, *, path: str, revision: str) -> str | None:
+    """Recover exact whole-file bytes only from a current, complete host carrier."""
+    meta = parse_model_source_window(content)
+    if (meta is None or meta.get("status") != "COMPLETE" or meta.get("path") != path
+            or meta.get("revision") != revision or meta.get("sha256") != revision.removeprefix("sha256:")
+            or not isinstance(meta.get("ranges"), list)
+            or any(not isinstance(row, dict) or "start_column" in row or "end_column" in row
+                   for row in meta["ranges"])):
+        return None
+    segments = _model_window_segments(content, meta)
+    source = "".join(text.removesuffix("\n") if row.get("trailing_newline") is False else text
+                     for row, text in segments)
+    if (source_revision(source) != revision or
+            _generated_window_ranges(content, path=path, revision=revision, source=source) is None):
+        return None
+    return source
+
+
 def _coalesce_generated_source_windows(
         messages: list[dict[str, object]], plan: Mapping[str, object] | None,
         sources: Mapping[str, str] | None, *,

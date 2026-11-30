@@ -364,6 +364,19 @@ class ContinuationExecutive:
                 raise ContinuationError("committed transition was not projected")
             return event
 
+    def queued_unit_edit_messages(self, batch, *, request_id, snapshot_id, path, revision):
+        """A selected worker sibling can cite only its own verified provider send."""
+        if __package__:
+            from .kernel_native_prefix import queued_unit_edit_messages
+        else:
+            from kernel_native_prefix import queued_unit_edit_messages
+        with self.journal.ownership():
+            try:
+                return queued_unit_edit_messages(self._evidence, batch, request_id=request_id,
+                                                 snapshot_id=snapshot_id, path=path, revision=revision)
+            except ContinuationError:
+                return []
+
     def current_source_evidence(self, reference: str, current_binding: dict) -> dict:
         """Return validated observed source, without granting completion authority."""
         with self.journal.ownership():

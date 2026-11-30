@@ -242,3 +242,38 @@ def test_whole_file_executor_proof_parity(tmp_path, replacement) -> None:
     else:
         assert receipt.startswith("edit applied."), receipt
         assert sources.texts[path].encode() == target.read_bytes() == replacement.encode()
+
+
+@pytest.mark.parametrize("terminal", ["", "\n", "\r\n"])
+def test_current_complete_model_window_is_exact_source_for_native_prefix(terminal):
+    from kernel_native_prefix import delivered_source
+    from kernel_request_source_window import _render_ranges, project_source_window
+
+    source = "line one\nsecond line" + terminal
+    lines = source.splitlines(keepends=True)
+    raw = _render_ranges(lines, [{"start_line": 1, "end_line": 2}], path=PATH,
+                         total_lines=2, revision=revision(source))
+    message = {"role": "user", "content": project_source_window(raw)}
+    assert delivered_source([message], PATH, revision(source)) == source
+
+
+@pytest.mark.parametrize("fault", ["partial", "stale", "other-path", "tool", "body", "extra", "column"])
+def test_native_prefix_requires_exact_current_complete_wire_window(fault):
+    from kernel_native_prefix import delivered_source
+    from kernel_request_source_window import _render_ranges, project_source_window
+
+    source = "line one\nsecond line\n"
+    lines = source.splitlines(keepends=True)
+    raw = _render_ranges(lines, [{"start_line": 1, "end_line": 1 if fault == "partial" else 2}],
+                         path=PATH, total_lines=2, revision=revision(source))
+    content = project_source_window(raw)
+    if fault == "body":
+        content = content.replace("second line", "modified line")
+    elif fault == "column":
+        content = content.replace('"anchors":', '"start_column":2,"anchors":')
+    elif fault == "extra":
+        content += "\nextra content"
+    message = {"role": "tool" if fault == "tool" else "user", "content": content}
+    with pytest.raises(ContinuationError, match="not delivered"):
+        delivered_source([message], "other.py" if fault == "other-path" else PATH,
+                         revision("changed\n") if fault == "stale" else revision(source))
