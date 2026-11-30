@@ -1092,6 +1092,33 @@ def _requirement_key(row: Mapping[str, object]) -> tuple[str, int]:
     return ident, version
 
 
+def _validate_reopening_history(ledger: Mapping[str, Any]) -> None:
+    """Validate the host's additive invalidation metadata independently of the base schema."""
+    def valid_refs(refs: object) -> bool:
+        return isinstance(refs, list) and bool(refs) and all(isinstance(ref, str) and ref for ref in refs)
+
+    events = ledger.get("invalidation_events", [])
+    if not isinstance(events, list):
+        raise LedgerError("invalidation_events must be a list")
+    for event in events:
+        if (not isinstance(event, Mapping)
+                or set(event) != {"event", "requirement_id", "reason", "evidence_ids", "notice"}
+                or event["event"] != "REQUIREMENT_REOPENED" or event["reason"] != "EVIDENCE_STALE"
+                or not isinstance(event["requirement_id"], str) or not event["requirement_id"]
+                or not isinstance(event["notice"], str) or not event["notice"]
+                or not valid_refs(event["evidence_ids"])):
+            raise LedgerError("invalid requirement reopening event")
+    for row in ledger.get("requirements", ()):
+        if "invalidation_reason" in row and row["invalidation_reason"] != "EVIDENCE_STALE":
+            raise LedgerError("invalid requirement invalidation reason")
+        assessment = row.get("assessment")
+        if isinstance(assessment, Mapping):
+            if "reopened_from" in assessment and assessment["reopened_from"] != "satisfied":
+                raise LedgerError("invalid previous requirement status")
+            if "stale_evidence_ids" in assessment and not valid_refs(assessment["stale_evidence_ids"]):
+                raise LedgerError("invalid stale requirement evidence references")
+
+
 def validate_ledger(ledger: Mapping[str, Any], schema_path: str | Path | None = None) -> bool:
     """Validate JSON shape plus host-only exact-span/reference invariants."""
     if not isinstance(ledger, Mapping):
@@ -1208,6 +1235,7 @@ def validate_ledger(ledger: Mapping[str, Any], schema_path: str | Path | None = 
         basis = coordination.get("decision_basis")
         if not isinstance(basis, Mapping) or not str(basis.get("published_revision", "")):
             raise LedgerError("coordination decision basis needs published_revision")
+    _validate_reopening_history(ledger)
     schema = Path(schema_path) if schema_path is not None else _default_schema_path()
     if schema.is_file():
         shape = json.loads(schema.read_text(encoding="utf-8"))
@@ -1229,14 +1257,19 @@ def validate_ledger(ledger: Mapping[str, Any], schema_path: str | Path | None = 
             base_shape = dict(ledger)
             base_shape.pop("coordination", None)
             base_shape.pop("spine", None)
+            base_shape.pop("invalidation_events", None)
             base_shape["requirements"] = [
                 {
                     key: value for key, value in requirement.items()
-                    if key not in {"scenario_provenance", "oracle_provenance", "spine"}
+                    if key not in {"scenario_provenance", "oracle_provenance", "spine", "invalidation_reason"}
                 }
                 for requirement in base_shape.get("requirements", ())
                 if isinstance(requirement, Mapping)
             ]
+            for row in base_shape["requirements"]:
+                if isinstance(row.get("assessment"), Mapping):
+                    row["assessment"] = {key: value for key, value in row["assessment"].items()
+                                         if key not in {"reopened_from", "stale_evidence_ids"}}
             jsonschema.Draft202012Validator(shape).validate(base_shape)
     if "spine" in ledger:
         # The typed S1 contract is an additive projection of these rows.  Its
@@ -1480,7 +1513,8 @@ def reopen_dirty_requirements(
         notices.append(notice)
         events.append({"event": "REQUIREMENT_REOPENED", "requirement_id": ident,
                        "reason": "EVIDENCE_STALE", "evidence_ids": hit, "notice": notice})
-    result["invalidation_events"] = events
+    if notices:
+        result["invalidation_events"] = events
     return result, tuple(notices)
 
 

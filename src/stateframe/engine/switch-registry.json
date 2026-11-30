@@ -1,6 +1,6 @@
 {
  "schema": "stateframe-switch-registry/1",
- "sources_sha256": "sha256:136d0ba5fa053247a6b940ccd9c9b0747b3a7920dc23ad96abc78bb306296c2b",
+ "sources_sha256": "sha256:f1a16995a0594ec9d470ff233bf35defd5780fde04c5f706f1633cdfc94cf8d1",
  "switches": [
   "STATEFRAME_",
   "STATEFRAME_A9_BYTE_WALL_RECOVERY",
