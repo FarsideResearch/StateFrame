@@ -153,7 +153,7 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
-When a coding task has several requirements and uses pytest, the default profile keeps a ledger that links each requirement to its source in the brief. StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. The running guide explains how to limit these calls or turn them off in your user configuration. [Running guide](docs/guide/running.md#common-flags)
+When a coding task has several requirements and uses pytest, the default profile keeps a ledger that links each requirement to its source in the brief. StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, those signatures show declared input types so a generated test can construct the objects the project expects. The running guide explains how to limit these calls or turn them off in your user configuration. [Running guide](docs/guide/running.md#common-flags)
 
 Set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell or a custom profile to get one check against the task's own sentences when the model first says it is done. StateFrame returns those sentences as a numbered checklist and asks the model to check them before finishing. The setting is off by default and makes no separate evaluator call, but the refusal can add model steps and requests. Request bytes are unchanged when the setting is off. It does not run when the task has fewer than two sentences or fewer than two model steps remain. See [Running](docs/guide/running.md#closing-check-requirement-recheck) for measurements and details.
 

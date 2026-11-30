@@ -275,13 +275,44 @@ def test_author_input_has_only_spec_source_check_and_public_signatures(tmp_path:
     prompt = witness.author_input(
         "The public function doubles its input.", _obligation(), root)
 
-    assert "def stateframe.api.double(value) -> int" in prompt
+    assert "def stateframe.api.double(value: int) -> int" in prompt
     assert "Double one integer." in prompt
     assert "The public function doubles its input." in prompt
     assert "Call the public function and verify its result." in prompt
     assert "implementation_body_witness_leak_7f2e" not in prompt
     assert "agent_test_witness_leak_c91a" not in prompt
     assert "agent_obligation_summary_must_not_be_in_prompt" not in prompt
+
+
+def test_public_input_types_preserve_call_shape_and_hide_values(tmp_path: Path) -> None:
+    (tmp_path / "orders.py").write_text(
+        "class Order: pass\n"
+        "class Registry:\n"
+        "    async def register(self, item: 'Order', /, *siblings: Order, "
+        "owner: list[Order] | None = hidden_default(), **options: str): pass\n"
+        "def inspect_item(value: typing.Annotated[Order, secret_metadata], "
+        "mode: typing.Literal['secret_mode'], raw: hidden_factory(), *args): pass\n",
+        encoding="utf-8",
+    )
+
+    api = witness._public_api_signatures(tmp_path)
+    assert "register(self, item: Order, /, *siblings: Order, owner: list[Order] | None=..., **options: str)" in api
+    assert "inspect_item(value, mode, raw, *args)" in api
+    for private_value in ("hidden_default", "secret_metadata", "secret_mode", "hidden_factory"):
+        assert private_value not in api
+
+
+def test_unusable_forward_annotations_preserve_parameter_kinds(tmp_path: Path) -> None:
+    long_type = "X" * 513
+    wide_union = " | ".join(["int"] * 96)
+    (tmp_path / "service.py").write_text(
+        f"def run(target: 'invalid[', /, *, keys: '{long_type}', "
+        f"flags: {wide_union} = None): pass\n",
+        encoding="utf-8",
+    )
+
+    api = witness._public_api_signatures(tmp_path)
+    assert "def service.run(target, /, *, keys, flags=...)" in api
 
 
 def test_public_api_signatures_include_dataclass_and_namedtuple_fields_without_bodies(
@@ -949,7 +980,7 @@ def test_author_input_includes_public_api_from_bundled_project_root(tmp_path: Pa
 
     prompt = witness.author_input("Spec text.", _obligation(), project)
 
-    assert "shop.pricing.apply_discount(price, percent) -> int" in prompt
+    assert "shop.pricing.apply_discount(price: int, percent: int) -> int" in prompt
     assert "Apply a percentage discount." in prompt
     assert "bundled_pricing_implementation_leak_72ce" not in prompt
 
@@ -1026,7 +1057,7 @@ def test_author_input_excludes_colocated_agent_test_api_and_docstring(tmp_path: 
 
     prompt = witness.author_input("Spec text.", _obligation(), root)
 
-    assert "stateframe.api.public_api(value) -> int" in prompt
+    assert "stateframe.api.public_api(value: int) -> int" in prompt
     assert "test_agent_test_leak_51ab" not in prompt
     assert "Agent test docstring leak 8d0c." not in prompt
 

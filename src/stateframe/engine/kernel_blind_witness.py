@@ -125,43 +125,44 @@ def _module_name(path: str) -> str:
     return ".".join(parts)
 
 
-def _render_params(signature: object) -> str:
-    params = list(getattr(signature, "params", ()))
-    varargs = getattr(signature, "varargs", None)
-    varkw = getattr(signature, "varkw", None)
-    rendered: list[str] = []
-    inserted_star = False
-    for index, param in enumerate(params):
-        kind = getattr(param, "kind", "pos")
-        name = str(getattr(param, "name", "arg"))
-        if kind == "kwonly" and not varargs and not inserted_star:
-            rendered.append("*")
-            inserted_star = True
-        default = "=..." if bool(getattr(param, "has_default", False)) else ""
-        rendered.append(name + default)
-        if kind == "posonly" and (
-            index + 1 == len(params) or getattr(params[index + 1], "kind", None) != "posonly"
-        ):
-            rendered.append("/")
-    if varargs:
-        rendered.append("*" + str(varargs))
-        inserted_star = True
-    elif any(getattr(param, "kind", None) == "kwonly" for param in params) and not inserted_star:
-        rendered.append("*")
-    if varkw:
-        rendered.append("**" + str(varkw))
-    return ", ".join(rendered)
+def _public_parameter(arg: ast.arg) -> ast.arg:
+    """Keep type references, withholding executable expressions and literal metadata."""
+    annotation = arg.annotation
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = (ast.parse(annotation.value, mode="eval").body
+                          if len(annotation.value) <= 512 else None)
+        except (SyntaxError, ValueError, RecursionError):
+            annotation = None
+    if annotation is not None:
+        allowed = (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.BitOr,
+                   ast.Tuple, ast.List, ast.Load)
+        for count, part in enumerate(ast.walk(annotation), start=1):
+            if count > 64:
+                annotation = None
+                break
+            if isinstance(part, ast.Constant) and (part.value is None or part.value is Ellipsis):
+                continue
+            if (not isinstance(part, allowed)
+                    or isinstance(part, ast.Name) and part.id in {"Literal", "Annotated"}
+                    or isinstance(part, ast.Attribute) and part.attr in {"Literal", "Annotated"}):
+                annotation = None
+                break
+    return ast.arg(arg=arg.arg, annotation=annotation)
 
 
-def _definition_signature(definition: Def) -> str:
-    signature = definition.signature
-    if definition.kind == "class":
-        bases = ", ".join(definition.bases)
-        return f"class {definition.qualname}({bases})" if bases else f"class {definition.qualname}"
-    rendered = f"def {definition.qualname}({_render_params(signature)})"
-    if definition.returns:
-        rendered += f" -> {definition.returns}"
-    return rendered
+def _render_params(args: ast.arguments) -> str:
+    # Preserve Python's argument order, including bare '*', without exposing defaults.
+    public = ast.arguments(
+        posonlyargs=[_public_parameter(arg) for arg in args.posonlyargs],
+        args=[_public_parameter(arg) for arg in args.args],
+        vararg=_public_parameter(args.vararg) if args.vararg else None,
+        kwonlyargs=[_public_parameter(arg) for arg in args.kwonlyargs],
+        kw_defaults=[ast.Constant(value=Ellipsis) if value is not None else None for value in args.kw_defaults],
+        kwarg=_public_parameter(args.kwarg) if args.kwarg else None,
+        defaults=[ast.Constant(value=Ellipsis) for _ in args.defaults],
+    )
+    return ast.unparse(public)
 
 
 def _annotated_fields(node: ast.ClassDef) -> tuple[str, ...]:
@@ -341,6 +342,11 @@ def _public_api_signatures(repo_root: str | Path) -> str:
 
         # Cross-file facts own signatures; AST identifies descriptors and documentation.
         fact_defs = {item.qualname: item for item in facts.defs}
+        arguments_by_line = {
+            (node.lineno, node.name): node.args
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
         property_getters = _property_getters(tree)
         rendered_properties: set[str] = set()
         docstrings: dict[str, str] = {}
@@ -396,13 +402,19 @@ def _public_api_signatures(repo_root: str | Path) -> str:
                 doc = _first_line(ast.get_docstring(getter, clean=True))
                 lines.append(rendered + (f" — {doc}" if doc else ""))
                 continue
-            rendered = _definition_signature(definition)
-            rendered = rendered.replace(definition.qualname, qualified_name, 1)
             if definition.kind == "class":
+                bases = ", ".join(definition.bases)
+                rendered = f"class {qualified_name}({bases})" if bases else f"class {qualified_name}"
                 doc = docstrings.get(definition.qualname, "")
                 lines.append(rendered + (f" — {doc}" if doc else ""))
                 lines.extend(f"    {field}" for field in class_fields.get(definition.qualname, ()))
                 continue
+            args = arguments_by_line.get((definition.lineno, name_parts[-1]))
+            if args is None:
+                continue
+            rendered = f"def {qualified_name}({_render_params(args)})"
+            if definition.returns:
+                rendered += f" -> {definition.returns}"
             doc = docstrings.get(definition.qualname, "")
             lines.append(rendered + (f" — {doc}" if doc else ""))
     return "\n".join(lines)
