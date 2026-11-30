@@ -592,6 +592,10 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     body = compose_stable_guidance(candidate, body)
     maybe_append_greenfact(body["messages"], context, journal=candidate.journal,
                            turn=candidate.step, request_id=candidate.request_id)
+    if getattr(candidate, "_early_witness_observation", None) is not None:
+        from kernel_early_witness_wire import attach_witness
+
+        body["messages"] = attach_witness(candidate, context, body["messages"])
     allocated = None
     from kernel_cache_layout_candidate import pending_publication
     from kernel_cache_layout_view import semantic_messages
