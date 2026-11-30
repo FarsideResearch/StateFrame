@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.9 (2026-11-30)
+
+- Kept a confirmed failure from a configured check visible in the model's compact working context after it ran an unrelated check.
+
 ## 0.11.8 (2026-11-30)
 
 - Fixed an early witness result getting dropped when StateFrame rebuilt a compact request. A current result can reach the next model request after fitting, with its source requirement and observed failure.

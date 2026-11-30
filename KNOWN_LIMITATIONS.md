@@ -272,6 +272,8 @@ Large briefs and endpoints with few available slots can delay the first coding t
 
 Early witness observations reflect the product revision and test execution named in the result. The main request must have room for the observation, and a later edit can make it stale. Witness results remain subject to the separate completion checks.
 
+A configured failure stays eligible for the model's compact working context while its product revision is current and its test scope has no newer overlapping result. With editable tests, the stored execution must also match the current test harness. StateFrame gives priority to a confirmed failure scoped entirely to configured selectors.
+
 Ordinary non-verbose `go test` output reports package success without a positive test count, so it receives the weaker `verified by check command` label. Use `go test -v` to include named passing tests for test verification.
 
 Go and Rust command paths are implemented but their toolchains are not exercised on this project's automated gates. A repository with no tests can still finish from a passing declared build or type check, an agent-written check with a failing parent and passing candidate, or an unverified result when no check exists. Structured wrong-test evidence is advertised on an explicit `--protect-tests task|off` selection, or `all` for a generic runner; omitting the new flags preserves the 0.2.6 request schema.
