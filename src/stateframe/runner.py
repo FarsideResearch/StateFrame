@@ -6614,6 +6614,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         printer(f"Removed run env ({removed['env'] / 1e6:,.0f} MB); run finished. "
                 "Use --keep-run-env to keep it.")
     if outcomes.resume_hint_applies(summary):
-        limit = " --max-turns <more>" if summary["runtime_outcome"] == "budget_stop" else ""
+        if summary.get("engine_result") == outcomes.DEADLINE_EXCEEDED:
+            limit = " --run-timeout-seconds <seconds>"
+        else:
+            limit = " --max-turns <more>" if summary["runtime_outcome"] == "budget_stop" else ""
         printer(f"stopped before finishing; continue it with: stateframe resume {run_dir}{limit}")
     return summary

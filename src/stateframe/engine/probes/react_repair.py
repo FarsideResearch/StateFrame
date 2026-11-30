@@ -12818,6 +12818,15 @@ def work(d, *, resume=None):
                     if _budget_mode == "response"
                     else remaining(step_cap, step + 1))
 
+        def _budget_stop_reason(cap_reason: str) -> str:
+            # Use the cause observed by admission, before time can cross another limit.
+            return "deadline_exceeded" if _budget.deadline_refused else cap_reason
+
+        def _tool_limit_refusal() -> str:
+            if _budget.deadline_refused:
+                return "REFUSED DEADLINE_EXCEEDED: sandbox deadline reached"
+            return "REFUSED TOOL_CALL_CAP: tool-call limit reached"
+
         measurement._long_horizon_capacity_terminal_emitted = False
 
         def _capacity_details(refusal: object) -> tuple[dict, int | None, int | None]:
@@ -12970,9 +12979,9 @@ def work(d, *, resume=None):
             elif reached(_loop_limit, current_step + 1):
                 reason = "step_budget"
             elif not _budget.can_start_response():
-                reason = "response_budget"
+                reason = "run_deadline" if _budget.deadline_refused else "response_budget"
             elif not _budget.can_start_tool_call():
-                reason = "tool_budget"
+                reason = "run_deadline" if _budget.deadline_refused else "tool_budget"
             if reason is not None:
                 emit_edit_nturn_skipped_budget(
                     measurement.journal,
@@ -13307,6 +13316,9 @@ def work(d, *, resume=None):
         if _checkpoint_restored:
             try:
                 from kernel_host_done_facts import rebind_workspace_snapshots
+                from kernel_read_fixes import rebind_checkpoint_wall_time
+
+                rebind_checkpoint_wall_time(_budget)
                 rebind_workspace_snapshots(measurement, REPOS.get("build"))
             except Exception as _error:  # noqa: BLE001 - a failed rebind must fall back to replay
                 _kernel_checkpoint.refuse_restored_setup(POC.parent, _error)
@@ -13518,9 +13530,9 @@ def work(d, *, resume=None):
             bolt.current_step = step        # E331: turn-stamps every kernel trace event
             if (_budget_mode == "response"
                     and not _budget.can_start_tool_call()):
+                measurement.system_outcome = _budget_stop_reason("tool_call_cap")
                 if native_batch is not None:
-                    native_batch.discard_pending("tool_call_cap")
-                measurement.system_outcome = "tool_call_cap"
+                    native_batch.discard_pending(measurement.system_outcome)
                 break
             if measurement.system_outcome in {
                     'invalidate_attempt', 'quarantine_harness', 'unit_blocked',
@@ -13784,8 +13796,8 @@ def work(d, *, resume=None):
                 tool_calls_seen += 1
                 _forced_observation = None
                 if not _budget.register_tool_call(step=step, tool="parallel"):
-                    measurement.system_outcome = "tool_call_cap"
-                    _forced_observation = "REFUSED TOOL_CALL_CAP: tool-call limit reached"
+                    measurement.system_outcome = _budget_stop_reason("tool_call_cap")
+                    _forced_observation = _tool_limit_refusal()
                 else:
                     # This synthetic first action is benchmark input, so validate it
                     # against the run's declared tool surface. State-aware menu gates
@@ -14405,6 +14417,7 @@ def work(d, *, resume=None):
             _turn_owner_after_charge = copy.deepcopy(
                 getattr(measurement, "_completion_owner_state", None))
             if _provider_request and not _response_charged:
+                _response_stop = _budget_stop_reason("response_budget_exhausted")
                 _record_prepared_provider_not_dispatched(
                     measurement, _prepared, provider_request=_provider_request,
                     reason_code="response_budget_unavailable")
@@ -14413,7 +14426,7 @@ def work(d, *, resume=None):
                     _green_then_exhaust_decision = submit_if_ready(measurement)
                     if getattr(_green_then_exhaust_decision, "accepted", False):
                         break
-                measurement.system_outcome = "response_budget_exhausted"
+                measurement.system_outcome = _response_stop
                 break
             if (_requested_evidence_on and _provider_request and not _frame_routes.ROUTES_ACTIVE
                     and not getattr(_prepared.capture, "self_plan_wants_plan", False)
@@ -14829,17 +14842,17 @@ def work(d, *, resume=None):
                                 _regen_msgs, _regen_uncapped = msgs, _uncapped_messages
                             if not provider_dispatch_allowed(_prepared):
                                 _route_stopped = True
-                                measurement.system_outcome = "response_budget_exhausted"
+                                measurement.system_outcome = _budget_stop_reason("response_budget_exhausted")
                                 break
                             if _completion_owner_on and not owner_boundary(measurement, provider_request=True):
                                 _route_stopped = True
-                                measurement.system_outcome = "response_budget_exhausted"
+                                measurement.system_outcome = _budget_stop_reason("response_budget_exhausted")
                                 break
                             allowed = (owner_charge_response(measurement, _budget, step=step)
                                        if _completion_owner_on else _budget.charge_response(step=step))
                             if not allowed:
                                 _route_stopped = True
-                                measurement.system_outcome = "response_budget_exhausted"
+                                measurement.system_outcome = _budget_stop_reason("response_budget_exhausted")
                                 break
                             _capture_token = measurement.activate(_prepared)
                         _route_split = _route_split_holder.pop("withheld", None)
@@ -14988,15 +15001,15 @@ def work(d, *, resume=None):
                         measurement.current_tool_call_id = tool_call_id
                         tool_calls_seen += 1
                         if not _budget.register_tool_call(step=step, tool=_name):
-                            measurement.system_outcome = "tool_call_cap"
+                            measurement.system_outcome = _budget_stop_reason("tool_call_cap")
                             if native_batch is not None:
-                                native_batch.skip_inflight("tool_call_cap")
+                                native_batch.skip_inflight(measurement.system_outcome)
                             if _pending_hook_action is not None:
                                 from kernel_hook_wiring import DispatchOutcome
 
                                 _hook_wiring_for_run.finalize_action(
                                     _name, _args, tool_call_id,
-                                    "REFUSED TOOL_CALL_CAP: tool-call limit reached",
+                                    _tool_limit_refusal(),
                                     measurement, bolt, created_this_run,
                                     outcome=DispatchOutcome("refused", False, None, ()),
                                 )
@@ -20950,13 +20963,15 @@ def work(d, *, resume=None):
             # The range() boundary can be reached immediately after the last
             # allowed call, so there is no next iteration to report the cap.
             _budget.can_start_tool_call()
-            measurement.system_outcome = "tool_call_cap"
+            measurement.system_outcome = _budget_stop_reason("tool_call_cap")
         if (not _limit_partial_submission and getattr(measurement, "_partial_done_notice", None) is not None
-                and measurement.system_outcome in {None, "tool_call_cap", "response_budget_exhausted"}):
+                and measurement.system_outcome in {
+                    None, "tool_call_cap", "response_budget_exhausted", "deadline_exceeded",
+                }):
             # The first done already returned its notice. If a hard limit prevented
             # another call, give the host a chance to capture that exact candidate.
             limit_reason = None
-            if _budget._sandbox_seconds_remaining() == 0:
+            if _budget.deadline_refused or _budget._sandbox_seconds_remaining() == 0:
                 limit_reason = "sandbox_deadline"
             elif _budget_mode == "response" and _budget.tool_attempts_remaining == 0:
                 limit_reason = "tool_call_cap"
@@ -21425,10 +21440,14 @@ def work(d, *, resume=None):
                           else None)
         from kernel_read_receipts import finish_pending
         finish_pending(measurement, error=sys.exc_info()[1])
-        measurement.finish({"result": _hook_terminal or (
-                                "RUN_INCOMPLETE" if measurement.system_outcome == "run_incomplete"
-                                else _finish_result),
-                            "steps": _reported_steps(),
+        _bounded_terminal = {
+            "run_incomplete": "RUN_INCOMPLETE",
+            "deadline_exceeded": "DEADLINE_EXCEEDED",
+        }.get(measurement.system_outcome, _finish_result)
+        _deadline_stop = ({"stop_reason": _bounded_terminal}
+                          if _bounded_terminal == "DEADLINE_EXCEEDED" else {})
+        measurement.finish({"result": _hook_terminal or _bounded_terminal,
+                            **_deadline_stop, "steps": _reported_steps(),
                             "edits": _finish_progress.edits,
                             "tests": _finish_progress.checks,
                             "behaviour": behaviour,

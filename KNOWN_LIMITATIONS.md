@@ -8,6 +8,10 @@ A started run keeps the configuration and profile it recorded. To apply an edit
 to either file, start another run. Resume requires the same engine that started
 the original run. Use the matching release when the engine has changed.
 
+Starting the resumed attempt and verifying its recorded requests can consume
+part of an explicitly requested wall-clock allowance. A run that has also used
+all its decisions needs a larger `--max-turns` value to continue.
+
 The engine continues to require explicit command-line grants for unrestricted shell,
 full shell network access, or enabling web tools. A shared config file can restrict
 these capabilities. See the [configuration guide](docs/guide/configuration.md).

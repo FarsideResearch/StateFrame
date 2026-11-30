@@ -7,11 +7,12 @@ bytes.
 from __future__ import annotations
 
 from kernel_step_limits import UNBOUNDED_GUIDANCE, limit_text, reached, remaining
+import math
 import os
 import time
 import weakref
 from dataclasses import dataclass
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 
 # A resumed run's deadline once its replayed steps are done: the time that was left at the
@@ -20,6 +21,35 @@ _RESUMED_DEADLINE_MONOTONIC: float | None = None
 # The newest continuation ledger of this process: the wire record asks it for the live
 # countdown so a resume keeps the run's time without that countdown ever reaching the model.
 _LIVE_LIMITS: "weakref.ReferenceType[ResponseBudget] | None" = None
+_REPLAY_WALL_LABEL: Callable[[], str | None] | None = None
+_CHECKPOINT_WALL_OVERRIDE: tuple[float, float] | None = None
+
+
+def install_replay_wall_label_provider(provider: Callable[[], str | None]) -> None:
+    """Supply the original presentation field while rebuilding a taped send."""
+    global _REPLAY_WALL_LABEL
+    _REPLAY_WALL_LABEL = provider
+
+
+def install_checkpoint_wall_override(deadline: float, allowance: float) -> None:
+    """Accept the current wrapper's explicit wall-time replacement."""
+    if not math.isfinite(deadline) or not math.isfinite(allowance) or allowance <= 0:
+        raise ValueError("checkpoint wall override requires a finite deadline and positive allowance")
+    global _CHECKPOINT_WALL_OVERRIDE
+    _CHECKPOINT_WALL_OVERRIDE = (deadline, allowance)
+
+
+def rebind_checkpoint_wall_time(limits: ResponseBudget) -> None:
+    """Use the current attempt's clock after restore while preserving ledger counts."""
+    if _CHECKPOINT_WALL_OVERRIDE is None:
+        return
+    from kernel_checkpoint import rebase_host_monotonic_deadline
+
+    deadline, allowance = _CHECKPOINT_WALL_OVERRIDE
+    limits.sandbox_deadline_monotonic = rebase_host_monotonic_deadline(deadline)
+    limits.sandbox_time_allowance_seconds = allowance
+    global _LIVE_LIMITS
+    _LIVE_LIMITS = weakref.ref(limits)
 
 
 def sandbox_time_left() -> dict[str, float | None] | None:
@@ -279,6 +309,11 @@ class ResponseBudget:
             _LIVE_LIMITS = weakref.ref(self)
 
     @property
+    def deadline_refused(self) -> bool:
+        """An admission observed and recorded expiry of the sandbox deadline."""
+        return self._deadline_reported
+
+    @property
     def tool_call_cap(self) -> int | None:
         return (self.limit * self.tool_multiplier
                 if self.mode == "response" and self.limit is not None else None)
@@ -511,6 +546,10 @@ def _time_left_text(limits: object, seconds: object) -> str:
     deadline still stops the run (``continuation_deadline_exhausted``); the model is told that
     a wall allowance exists and how large it was declared.
     """
+    if _REPLAY_WALL_LABEL is not None:
+        recorded = _REPLAY_WALL_LABEL()
+        if recorded is not None:
+            return recorded
     if seconds is None:
         return "unbounded"
     allowance = getattr(limits, "sandbox_time_allowance_seconds", None)

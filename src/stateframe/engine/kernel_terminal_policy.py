@@ -17,7 +17,8 @@ _SUBFRAME_BLOCK_AUTHORITY = object()
 
 HARD_BUDGET_OUTCOMES = frozenset({
     "attempt_budget_exhausted", "bounded", "budget_exhausted", "ceiling_reached",
-    "failed_budget", "fuel_exhausted", "response_budget_exhausted", "step_budget_exhausted",
+    "deadline_exceeded", "failed_budget", "fuel_exhausted", "response_budget_exhausted",
+    "step_budget_exhausted",
     "tool_call_cap",
 })
 DONE_OUTCOMES = frozenset({"accepted", "completed", "uncertified_submit"})
