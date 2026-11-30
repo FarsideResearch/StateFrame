@@ -27,6 +27,14 @@ pytest_plugins = ("must_run_plugin", "_orphan_guard")
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _isolated_tokenizer_override():
+    """Let each test select its own tokenizer, including for inherited CLI environments."""
+    with pytest.MonkeyPatch.context() as env:
+        env.delenv("LLAMA_CPP_TOKENIZE_URL", raising=False)
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolated_stateframe_home(tmp_path_factory):
     """Runs under test build env seeds and user state; keep them out of the real ~/.stateframe."""
     import os

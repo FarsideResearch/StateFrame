@@ -390,14 +390,19 @@ def test_unqualified_platform_refuses_mutate_once_and_the_run_continues(tmp_path
         raise execute.MutationPlatformError(
             "cannot qualify Python runtime libraries: ldd is unavailable (FileNotFoundError)")
 
-    runtime = MutationRuntime(level="prebuilt", journal=Journal(tmp_path),
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    (repo / "sample.txt").write_text("first\n")
+    runtime = MutationRuntime(level="prebuilt", journal=Journal(tmp_path), repo=repo,
                               policy=MutationPolicy(level="prebuilt"), executor_factory=factory)
-    runtime._dispatch = lambda *_args: runtime._ensure_executor()
-    first = runtime.dispatch({"op": "use", "id": "file_facts", "args": "{}"}, "call-1")
-    second = runtime.dispatch({"op": "use", "id": "file_facts", "args": "{}"}, "call-2")
-    for reply in (first, second):
+    fields = {"op": "use", "id": "file_facts", "args": json.dumps({
+        "input": {"input_id": "in0"}, "inputs": ["sample.txt"]})}
+    for call_id in ("call-1", "call-2"):
+        reply = runtime.dispatch(fields, call_id)
         assert reply.startswith("REFUSED MUTATION_PLATFORM_UNQUALIFIED ")
         assert "ldd is unavailable" in reply
-    assert calls == [1]
     with pytest.raises(MutationUnavailable):
         runtime._ensure_executor()
+    catalog = runtime.dispatch({"op": "catalog"}, "call-3")
+    assert "mutation catalog:" in catalog and "file_facts" in catalog
+    assert calls == [1]

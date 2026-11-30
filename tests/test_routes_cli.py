@@ -806,12 +806,43 @@ def test_resume_run_skips_unproven_pending_across_endpoint_moves_and_refusal(tmp
             server.server_close()
 
 
+def _scope_routed_replay_providers(monkeypatch):
+    import kernel_cache_layout_candidate as layout
+
+    # A real resumed child installs callbacks for its own recording.
+    for name in ("_REPLAY_LAYOUT_DECISION_PROVIDER", "_REPLAY_STABLE_WIRE_DECISION_PROVIDER",
+                 "_REPLAY_STABLE_WIRE_WINDOWS_PROVIDER", "_REPLAY_STABLE_WIRE_RESERVES_PROVIDER"):
+        monkeypatch.setattr(layout, name, None)
+
+
+def test_routed_replay_provider_scope_restores_enclosing_callbacks(monkeypatch):
+    import kernel_cache_layout_candidate as layout
+
+    callbacks = {
+        "_REPLAY_LAYOUT_DECISION_PROVIDER": layout.install_replay_layout_decision_provider,
+        "_REPLAY_STABLE_WIRE_DECISION_PROVIDER": layout.install_replay_stable_wire_decision_provider,
+        "_REPLAY_STABLE_WIRE_WINDOWS_PROVIDER": layout.install_replay_stable_wire_windows_provider,
+        "_REPLAY_STABLE_WIRE_RESERVES_PROVIDER": layout.install_replay_stable_wire_reserves_provider,
+    }
+    original = {}
+    for name in callbacks:
+        original[name] = lambda: None
+        monkeypatch.setattr(layout, name, original[name])
+    with monkeypatch.context() as child:
+        _scope_routed_replay_providers(child)
+        for name, install in callbacks.items():
+            assert getattr(layout, name) is None
+            install(lambda: None)
+    assert all(getattr(layout, name) is callback for name, callback in original.items())
+
+
 def test_three_resumes_skip_unproven_pending_through_chained_endpoint_and_model_moves(tmp_path, monkeypatch):
     # Stub the engine launch and Python probe to choose the kill points. Route validation, attempt
     # archival, the child wire recorder, replay checks, and scripted-server HTTP sends run for real.
     monkeypatch.syspath_prepend(str(Path(_child.__file__).parent / "engine"))
     import kernel_bounded_http
 
+    _scope_routed_replay_providers(monkeypatch)
     scripts = [Script({"model": model}) for model in ("base", "small", "middle", "latest", "final")]
     active = []
     for script in scripts:

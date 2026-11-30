@@ -19,14 +19,15 @@ class SnapshotFailure:
     request_id: str
     error_type: str
     reason: str = "PREPARATION_CONTRACT_FAILURE"
+    detail: str = ""
 
 
 def freeze_shadow(body, runtime, *, request_id: str, dialect="llama.cpp",
-                  reasoning_mode="on") -> PreparationSnapshot | SnapshotFailure | None:
+                  reasoning_mode="on", source_first=False, read_reservation=False,
+                  ) -> PreparationSnapshot | SnapshotFailure | None:
     """Detach before legacy fitting can remove a required source carrier.
 
-    Diagnostic errors are typed and contain no captured source or exception
-    text. A broken shadow must not change legacy dispatch or its result.
+    Diagnostics carry typed reasons and host-computed capacity details. A broken shadow must not change legacy dispatch or its result.
     """
     if not enabled():
         return None
@@ -45,13 +46,15 @@ def freeze_shadow(body, runtime, *, request_id: str, dialect="llama.cpp",
         snapshot = freeze_preparation(body, runtime, request_id=request_id,
             byte_cap=HARD_MAX_REQUEST_BYTES, prompt_limit=ENDPOINT_PROMPT_TOKEN_BUDGET,
             frame_limit=frame_limit,
-            layouts=("plain", "final_cache"), dialect=dialect, reasoning_mode=reasoning_mode)
+            layouts=("plain", "final_cache"), dialect=dialect, reasoning_mode=reasoning_mode,
+            source_first=source_first, read_reservation=read_reservation)
         return replace(snapshot, context_limit=ENDPOINT_CONTEXT_TOKENS,
                        output_reserve=ENDPOINT_THINKING_BUDGET_TOKENS,
                        safety_reserve=ENDPOINT_SAFETY_HEADROOM_TOKENS)
+    except SnapshotConstructionError as error:
+        return SnapshotFailure(request_id, type(error).__name__, error.reason, error.detail)
     except Exception as error:
         return SnapshotFailure(request_id, type(error).__name__,
-            error.reason if isinstance(error, SnapshotConstructionError) else
             "CAPTURE_BLOB_UNAVAILABLE" if isinstance(error, FileNotFoundError)
             else "PREPARATION_CONTRACT_FAILURE")
 

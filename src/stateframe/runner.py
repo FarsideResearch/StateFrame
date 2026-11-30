@@ -37,7 +37,7 @@ from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discove
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
 from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, _is_loopback
-from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, widened_scope_paths
+from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, repo_relative, widened_scope_paths
 from .engine import kernel_reason_log as _reason_log
 from .engine.kernel_custom_tools import CustomToolError, load_tool_files
 from .engine.kernel_mcp_tools import load_mcp_files, discover as discover_mcp
@@ -581,6 +581,7 @@ class RunOptions:
     protected_test_globs: list[str] = field(default_factory=list)
     protect_tests: str | None = None
     checks: list[str] = field(default_factory=list)
+    _checks_discovered: bool = field(default=False, init=False, repr=False)
     edit_paths: list[str] = field(default_factory=list)
     target: str | None = None
     run_dir: Path | None = None
@@ -1052,6 +1053,19 @@ def _is_user_test_command(options: "RunOptions") -> bool:
                 and options.check_source == DECLARED_TEST_SOURCE)
 
 
+def _bind_visible_gate_task_metadata(row: dict[str, object], *, enabled: bool,
+                                     runner_kind: str, test_command: tuple[str, ...],
+                                     target: str | None = None) -> None:
+    """Pass the pytest command and any target that may identify an output to the gate."""
+    if enabled and runner_kind == "pytest":
+        row["test_command"] = list(test_command)
+        if target and not row.get("scoped_edits"):
+            target_path = repo_relative(target)
+            # A starting-file hint under input/ leaves the case's input pins in force.
+            if not target_path.startswith("input/"):
+                row["visible_target_path"] = target_path
+
+
 def _check_tool_option(spec: Mapping[str, object]) -> dict[str, str]:
     record = spec.get("check_tool_root")
     root = record.get("root") if isinstance(record, Mapping) else None
@@ -1068,6 +1082,14 @@ def _outer_test_python(options: "RunOptions") -> str | None:
 CONTEXT_TOKENS_ENV = "STATEFRAME_CONTEXT_TOKENS"
 PROMPT_BUDGET_ENV = "STATEFRAME_PROMPT_BUDGET"
 CONTEXT_ENV_NAMES = (CONTEXT_TOKENS_ENV, PROMPT_BUDGET_ENV)
+HERO_OUTPUT_ENV = "STATEFRAME_HERO_OUTPUT_TOKENS"
+HERO_EXPECTED_OUTPUT_ENV = "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"
+HERO_MIN_OUTPUT_ENV = "STATEFRAME_HERO_MIN_OUTPUT_TOKENS"
+HERO_SIZING_ENV = (HERO_OUTPUT_ENV, HERO_EXPECTED_OUTPUT_ENV, HERO_MIN_OUTPUT_ENV)
+HERO_SOURCE_EVIDENCE_ENV = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+DEFAULT_HERO_OUTPUT_TOKENS = 48_000
+DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS = 36_000
+DEFAULT_HERO_MIN_OUTPUT_TOKENS = 16_000
 DEFAULT_CONTEXT_TOKENS = 65_536
 DEFAULT_PROMPT_BUDGET = 33_344
 WRITE_FIGURES_SENTENCE_SWITCH = "STATEFRAME_R200_F094_WRITE_FIGURES_SENTENCE"
@@ -1094,6 +1116,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_FL_WRITER_ANCHOR": ("off", "on"),
     "STATEFRAME_R200_R082_MINIMIZE_REMAINING_SITES": ("off", "on"),
     "STATEFRAME_PUBLIC_IDENTIFIER_SLOT": ("off", "on"),
+    "STATEFRAME_CONFIG_PROVENANCE": ("off", "on"),
     "STATEFRAME_WORKSPACE_OBJECTS": ("on", "off"),  # object-backed workspace snapshots
     "STATEFRAME_PROMPT_CACHE_UNPINNED": ("off", "on"),  # let llama.cpp choose a slot; default off
     "STATEFRAME_EXACT_TOKEN_COUNT_CACHE": ("off", "on"),
@@ -1108,6 +1131,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_TURN_GENERATION_OVERLAP": ("off", "on"),
     "STATEFRAME_TURN_INDEXED_READS": ("off", "on"),
     "STATEFRAME_TURN_PANELS": ("off", "on"),
+    "STATEFRAME_SIBLING_CUE": ("off", "on"),  # quote one public sibling after two no-edit rounds
     "STATEFRAME_UNIT_PLAN_V2": ("off", "on"),  # index-ordered multi-file unit plan
     "STATEFRAME_SEAM_RECALL": ("off", "on"),  # cross-file seam_violations recall
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
@@ -1117,6 +1141,8 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_DATA_WORKSPACE": ("off", "on"),  # data workspace evidence packets; off is byte-identical
     "STATEFRAME_REPORT_DENOMINATORS": ("off", "on"),
     WRITE_FIGURES_SENTENCE_SWITCH: ("off", "on"),  # draft source-bound comparison captions before renderer choice
+    "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
+    "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
     "STATEFRAME_KEEP_RUN_ENV": ("on", "off"),  # host-side finished-run retention policy
@@ -1124,6 +1150,11 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_CACHE_LAYOUT": ("on", "off"),
     "STATEFRAME_WORKING_SET_ALLOCATOR": ("on", "off"),  # certified working-set allocation and read-time admission
     "STATEFRAME_ENCLOSING_GUARD": ("off", "on"),  # off-screen Python if headers
+    "STATEFRAME_A9_BYTE_WALL_RECOVERY": ("off", "on"),  # exact-token full-page recovery; opt-in
+    "STATEFRAME_BYTE_WALL_DEGRADE": ("off", "on"),  # opt-in exact pages for over-cap requests
+    "STATEFRAME_DELIVER_REQUESTED_BYTES": ("on", "off"),
+    "STATEFRAME_SOURCE_WORKING_SET": ("on", "off"),
+    HERO_SOURCE_EVIDENCE_ENV: ("on", "off"),  # whole task source and public check evidence
     "STATEFRAME_EVICTFIX": ("on", "legacy"),
     "STATEFRAME_MICROGRAPH": ("on", "off"),  # experimental; the engine defaults to off
     "STATEFRAME_MIGRATION_SITE_PARTITION": ("off", "on"),
@@ -1136,6 +1167,9 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_EDIT_SCOPE_WIDEN": ("on", "off"),  # scoped runs admit an edited product file outside the scope
     "STATEFRAME_REQUIREMENT_RECHECK": ("on", "off"),  # first done answered once with the task's requirement checklist
     "STATEFRAME_TASK_HIERARCHY": ("off", "on"),
+    "STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE": ("on", "off"),
+    "STATEFRAME_VISIBLE_REFRESH": ("off", "on"),  # interim HERO stack: herob visible-failure refresh
+    "STATEFRAME_GREEN_PARTIAL_DONE": ("on", "off"),  # public file-operation coverage before submission
     "STATEFRAME_QGATES": ("off", "on"),  # typed intake and first-edit question gates; off by default
     "STATEFRAME_OBLIGATION_SEED_LOSSLESS": ("on", "off"),  # exact seed occurrences and overflow reporting
     "STATEFRAME_OUTCOME_MILESTONES": ("off", "on"),
@@ -1191,6 +1225,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_COLLAB_DRIFT": ("off", "on"),  # edits on a file that moved since delivery merge instead of refusing; off by default
     "STATEFRAME_STRICT_DRIFT": ("off", "on"),  # on forces today's SOURCE_CHANGED refusal even with COLLAB_DRIFT on
     "STATEFRAME_GUIDE_TASK_PACK": ("off", "neither", "ordering", "result_check", "both"),
+    "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": ("on", "off"),
 }
 PARALLEL_CONTROL_SWITCHES = frozenset({
     "STATEFRAME_PARALLEL_DROP_TOOL_AFTER_TERMINAL",
@@ -1248,6 +1283,9 @@ OPT_IN_ALIASES = {
     "STATEFRAME_VIABLE_ALTERNATIVES": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_TASK_HIERARCHY": {"false": "off"},
     "STATEFRAME_PUBLIC_IDENTIFIER_SLOT": {"false": "off", "0": "off"},
+    "STATEFRAME_PLAN_OBSERVATION_VALUE": {"0": "off", "false": "off"},
+    "STATEFRAME_PROPOSITION_FOOTNOTES": {"false": "off", "0": "off"},
+    "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": {"true": "on", "1": "on", "false": "off", "0": "off"},
 }
 # The host can consume these settings without an engine reader. Parallel and launch inputs
 # cross the child boundary as typed spec records. Schedule witness can also have an engine reader.
@@ -1259,9 +1297,11 @@ HOST_ONLY_SWITCHES = frozenset({
     "STATEFRAME_PARALLEL_SLOTS",
     "STATEFRAME_TURN_MINIMAL_LAUNCH",
 }) | PARALLEL_LIMIT_SHELL_SWITCHES
-# Legacy unless the user opts in, on every engine that reads the switch (read eviction fix: slower on long runs
-# in this release, and no measured edit gain). Applied by the runner so the default never depends on the engine's own.
-OPT_IN_RUNNER_DEFAULTS = {"STATEFRAME_EVICTFIX": "legacy"}
+_BYTE_WALL_RUNNER_DEFAULTS = {
+    "STATEFRAME_A9_BYTE_WALL_RECOVERY": "off",
+    "STATEFRAME_BYTE_WALL_DEGRADE": "off",
+}
+OPT_IN_RUNNER_DEFAULTS = {"STATEFRAME_EVICTFIX": "legacy", **_BYTE_WALL_RUNNER_DEFAULTS}
 
 
 CHECK_SETTINGS = ("STATEFRAME_CHECK_STALL_SECONDS", "STATEFRAME_PUBLIC_CHECK_CPU_SECONDS")
@@ -1540,7 +1580,7 @@ def resolve_exec_rpc_env() -> dict[str, str]:
 SHELL_SETTINGS = frozenset({
     "STATEFRAME_ENDPOINT", "STATEFRAME_MODEL", "STATEFRAME_ALLOW_REMOTE_ENDPOINT", "STATEFRAME_KEEP_CHECKPOINTS",
     "STATEFRAME_ENDPOINT_MAX_JSON_BYTES",
-    "STATEFRAME_CONTEXT_TOKENS", "STATEFRAME_PROMPT_BUDGET", "STATEFRAME_ROUTES",
+    "STATEFRAME_CONTEXT_TOKENS", "STATEFRAME_PROMPT_BUDGET", "STATEFRAME_ROUTES", *HERO_SIZING_ENV,
     "STATEFRAME_EXEC_RPC_SECONDS", "STATEFRAME_STARTUP_PROBE_SECONDS", PLAIN_WALL_SETTING,
     *PARALLEL_TIMING_SETTINGS,
     *CHECKPOINT_ENV, *OPT_IN_SWITCHES, *CHECK_SETTINGS,
@@ -1579,7 +1619,8 @@ def _engine_endpoint_size(values: dict[str, str], engine_dir: Path = ENGINE_DIR)
     import importlib.util
     spec = importlib.util.spec_from_file_location("_sf_endpoint_size", source)
     module = importlib.util.module_from_spec(spec)
-    saved = {name: os.environ.pop(name) for name in CONTEXT_ENV_NAMES if name in os.environ}
+    saved = {name: os.environ.pop(name) for name in (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV)
+             if name in os.environ}
     sys.modules[spec.name] = module  # dataclasses resolve their module through sys.modules while loading
     try:
         spec.loader.exec_module(module)  # its import-time default must not read the user's shell values
@@ -1598,28 +1639,58 @@ def resolve_context(profile_env: dict[str, str] | None = None,
                     engine_dir: Path = ENGINE_DIR) -> tuple[int, int, str, dict[str, str]]:
     """``(slot tokens, prompt budget, how the budget was chosen, env to hand the engine)``.
 
-    With neither name set anywhere, the defaults apply and nothing is handed over (the engine's own
-    defaults are the same values). A set name needs an engine that reads it."""
+    Pin the output reservation for composed HERO runs before starting the engine."""
     profile_env = profile_env or {}
     raw = {name: os.environ.get(name, "").strip() or str(profile_env.get(name, "")).strip()
-           for name in CONTEXT_ENV_NAMES}
+           for name in (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV)}
+    supported = engine_switches(engine_dir)
+
+    def setting(name, default):
+        return (os.environ.get(name, "").strip() or
+                str(profile_env.get(name, default)).strip()).lower()
+
+    hero_enabled = (
+        HERO_SOURCE_EVIDENCE_ENV in supported
+        and setting("STATEFRAME_WORKING_SET_ALLOCATOR", "on") == "on"
+        and setting("STATEFRAME_AGENT_LOOP", "full") != "plain"
+        and setting("STATEFRAME_LEAN", "off") != "on"
+        and setting("STATEFRAME_SOURCE_WORKING_SET", "on") == "on"
+        and setting("STATEFRAME_DELIVER_REQUESTED_BYTES", "on") == "on"
+        and setting(HERO_SOURCE_EVIDENCE_ENV, "on") == "on"
+    )
+    if hero_enabled:
+        raw[HERO_OUTPUT_ENV] = raw[HERO_OUTPUT_ENV] or str(DEFAULT_HERO_OUTPUT_TOKENS)
+        if HERO_EXPECTED_OUTPUT_ENV in supported:
+            raw[HERO_EXPECTED_OUTPUT_ENV] = (
+                raw[HERO_EXPECTED_OUTPUT_ENV] or str(DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS))
+        if HERO_MIN_OUTPUT_ENV in supported:
+            raw[HERO_MIN_OUTPUT_ENV] = (
+                raw[HERO_MIN_OUTPUT_ENV] or str(DEFAULT_HERO_MIN_OUTPUT_TOKENS))
+    else:
+        for name in HERO_SIZING_ENV:
+            raw[name] = ""
     if not any(raw.values()):
         return DEFAULT_CONTEXT_TOKENS, DEFAULT_PROMPT_BUDGET, "default", {}
     # Supported only when the engine reads BOTH names (its context-size resolver). An older engine reads
     # STATEFRAME_CONTEXT_TOKENS with a different, frame-only meaning (kernel_model_profile), so handing it the
     # slot would change frame sizes without changing the prompt budget: refuse instead.
-    unread = [name for name, value in raw.items() if value]
-    if not set(CONTEXT_ENV_NAMES) <= engine_switches(engine_dir):
-        raise RunError(f"{', '.join(unread)} is set, but this engine has a fixed context size "
+    handed = {name: value for name, value in raw.items() if value}
+    if not (handed.keys() | set(CONTEXT_ENV_NAMES)) <= engine_switches(engine_dir):
+        raise RunError(f"{', '.join(handed)} is set, but this engine has a fixed context size "
                        f"({DEFAULT_CONTEXT_TOKENS:,}-token slot, {DEFAULT_PROMPT_BUDGET:,}-token prompt budget); "
                        "unset it to run with those sizes")
-    engine_size = _engine_endpoint_size({name: value for name, value in raw.items() if value}, engine_dir)
+    engine_size = _engine_endpoint_size(handed, engine_dir)
     if engine_size is not None:
         # The engine's own resolver is the one rule (and its refusal text is what the user sees either way).
         slot, budget = engine_size.context_tokens, engine_size.prompt_budget
-        how = ("budget set explicitly" if engine_size.budget_explicit
-               else f"budget derived from slot at {DEFAULT_PROMPT_BUDGET}/{DEFAULT_CONTEXT_TOKENS}")
-        handed = {name: value for name, value in raw.items() if value}
+        how = ("budget set explicitly" if engine_size.budget_explicit else
+               f"budget derived from {raw[HERO_EXPECTED_OUTPUT_ENV]} expected output tokens"
+               if raw[HERO_EXPECTED_OUTPUT_ENV] else
+               f"budget derived from the {engine_size.output_tokens:,}-token output reservation"
+               if raw[HERO_OUTPUT_ENV] else
+               f"budget derived from slot at {DEFAULT_PROMPT_BUDGET}/{DEFAULT_CONTEXT_TOKENS}")
+        if raw[HERO_OUTPUT_ENV]:
+            handed[HERO_OUTPUT_ENV] = str(engine_size.output_tokens)
         return slot, budget, how, handed
     slot = _positive_int(CONTEXT_TOKENS_ENV, raw[CONTEXT_TOKENS_ENV]) if raw[CONTEXT_TOKENS_ENV] \
         else DEFAULT_CONTEXT_TOKENS
@@ -2070,6 +2141,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     environment = profiles.load(options.profile)
     _apply_operator_reasoning_effort(environment)
     opt_in = resolve_opt_in_switches(parallel_enabled=mode != "off")
+    # Byte-wall defaults fill gaps in the profile. EVICTFIX keeps the release's shell opt-in rule.
+    for name in _BYTE_WALL_RUNNER_DEFAULTS:
+        if name in environment and not os.environ.get(name, "").strip():
+            opt_in.pop(name, None)
     if (WRITE_FIGURES_SENTENCE_SWITCH in os.environ
             and WRITE_FIGURES_SENTENCE_SWITCH not in opt_in):
         # Explicit false/off from the shell still overrides a profile's opt-in.
@@ -2288,7 +2363,12 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     row = build_row(work, task=options.task, checks=options.checks or None, target=options.target,
                      edit_paths=options.edit_paths or None, runner_kind=options.runner_kind,
                      test_command=test_argv, protected_test_globs=protected_globs,
-                     protect_tests=options.protect_tests)
+                     protect_tests=options.protect_tests,
+                     preserve_utf8_bytes=HERO_OUTPUT_ENV in options._context_env)
+    if HERO_OUTPUT_ENV in options._context_env:
+        large_source_paths = editable_large_files(work, row)
+        if large_source_paths:
+            row["required_large_source_paths"] = sorted(large_source_paths)
     if row.get("scoped_edits") and not options.target and not options.edit_paths:
         chosen = sorted(row["files"])
         printer(f"edit scope: {len(chosen)} file(s) chosen from the task and its checks "
@@ -2334,13 +2414,37 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
                                        if measurements is not None else skills_digest(records)),
                      **({"measurements": measurements} if measurements is not None else {})}
     _write_json_atomic(skills_file, skills_record, mode=0o600)
-    environment.update(options._context_env)
     environment.update(resolve_exec_rpc_env())
     environment.update(resolve_plain_wall_env())
     environment.update(resolve_parallel_timing_env(parallel_enabled=mode != "off"))
     environment.update(opt_in)
     environment.update(options.extra_env)
+    for name in HERO_SIZING_ENV:
+        environment.pop(name, None)
+    environment.update(options._context_env)
+    if (HERO_OUTPUT_ENV not in environment
+            and options.profile == profiles.DEFAULT
+            and environment.get("REACT_REASONING_BUDGET_TOKENS") == "-1"
+            and "REACT_REASONING_BUDGET_TOKENS" not in options.extra_env):
+        environment.pop("REACT_REASONING_BUDGET_TOKENS")
+    visible_gate_enabled = (environment.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off")
+                            .strip().lower() == "on")
+    _bind_visible_gate_task_metadata(row, enabled=visible_gate_enabled,
+                                     runner_kind=options.runner_kind, test_command=test_argv,
+                                     target=options.target)
+    if visible_gate_enabled and options.runner_kind == "pytest" and options.checks and not options._checks_discovered:
+        row["visible_acceptance_cases"] = list(options.checks)
     _normalize_pytest_expectations(environment)
+    chart_switch = "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL"
+    if chart_switch in environment:
+        project_sources = len(project_hooks.hooks.files) if project_hooks.hooks is not None else 0
+        if environment[chart_switch] != "on" or hooks is None or not any(
+            hook.name == "chart-caption-audit" and hook.source_index >= project_sources
+            for hook in hooks.definitions
+        ):
+            environment.pop(chart_switch)
+    if environment.get("STATEFRAME_CONFIG_PROVENANCE") == "off":
+        environment.pop("STATEFRAME_CONFIG_PROVENANCE")
     environment.pop(_STARTUP_SWITCH, None)
     # Promotion uses the recorded setting even on engines without a schedule-witness reader.
     host_schedule_witness = None
@@ -2436,8 +2540,12 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     for name in opt_in:
         if name not in environment:
             continue
-        environment_sources[name] = ("ambient:" + name if name in CHECK_SETTINGS or os.environ.get(name, "").strip()
-                                     else "runner:default-" + OPT_IN_RUNNER_DEFAULTS[name])
+        if name in options.extra_env:
+            environment_sources[name] = "runner:extra-env"
+        elif name in CHECK_SETTINGS or os.environ.get(name, "").strip():
+            environment_sources[name] = "ambient:" + name
+        elif name in OPT_IN_RUNNER_DEFAULTS:
+            environment_sources[name] = "runner:default-" + OPT_IN_RUNNER_DEFAULTS[name]
     if options._cache_slot_degraded:
         environment_sources["STATEFRAME_PROMPT_CACHE"] = "runner:optional-pin-degraded"
         environment_sources["SF_PROMPT_CACHE_PIN_DEGRADED_REASON"] = "runner:provider-capability-degradation"
@@ -2504,6 +2612,13 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     }
     if options._send1_wave4:
         spec[_STARTUP_SPEC_KEY] = True
+    if environment.get("STATEFRAME_CONFIG_PROVENANCE") == "on":
+        observation = _probe_config_provenance(
+            work.copy, row["msg"],
+            execution_boundary_active=options._execution_boundary is not None,
+        )
+        if observation is not None:
+            spec["config_provenance"] = observation
     if options.parallel_mode != "off":
         spec["parallel_subframe_max_requests_explicit"] = unit_cap_explicit
     if options.parallel_mode != "off" and parallel_slots is not None:
@@ -2864,12 +2979,66 @@ def _route_defaults(options: RunOptions) -> dict[str, object]:
         "endpoint": options.endpoint.base_url, "model": options.endpoint.model,
         "api_key_env": options.endpoint.api_key_env,
         "temperature": float(switches.get("REACT_TEMP", "1.0")),
-        "max_tokens": int(switches.get("REACT_MAX_OUTPUT_TOKENS", "24000")),
+        "max_tokens": int(options._context_env.get(
+            HERO_OUTPUT_ENV, switches.get("REACT_MAX_OUTPUT_TOKENS", "24000"))),
         "timeout_s": float(switches.get("REACT_REQUEST_TIMEOUT_S", "1800")),
         "slot": options._cache_slot,
         "context_tokens": options._context_tokens,
         "allow_remote": not _is_loopback(options.endpoint.base_url),
     }
+
+
+def _probe_config_provenance(root: Path, task: str, *,
+                             execution_boundary_active: bool = False) -> dict[str, object] | None:
+    from .engine.kernel_execution_policy import (
+        ExecutionPolicyError, capability_report, run_sandboxed,
+    )
+    from .engine.kernel_test_isolation import host_task_network
+
+    # The outer container boundary deliberately replaces per-command sandboxing for
+    # ordinary tools. A host-selected shared container network does likewise for
+    # network isolation. A provenance probe is arbitrary task code, so it must not
+    # run in either broader boundary.
+    if execution_boundary_active or host_task_network() == "container":
+        return None
+
+    with _workspace_engine_imports():
+        from kernel_host_facts import (
+            CONFIG_PROVENANCE_LIMIT,
+            ConfigProvenance,
+            config_provenance_declaration,
+            config_provenance_revision,
+            digest,
+            parse_config_provenance_json,
+        )
+
+        declaration = config_provenance_declaration(task)
+        if declaration is None:
+            return None
+        argv, paths = declaration
+        revision = config_provenance_revision(root, paths)
+        if revision is None:
+            return None
+        try:
+            capabilities = capability_report()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if (not capabilities.available or not capabilities.network_isolated
+                or not capabilities.path_contained):
+            return None
+        try:
+            probe = run_sandboxed(argv, root, env={}, output_limit=CONFIG_PROVENANCE_LIMIT,
+                                  readonly_workspace=True)
+            if (probe.completed.returncode or probe.timed_out or probe.output_truncated
+                    or probe.cleanup_finding or probe.execution_stop is not None
+                    or not probe.capabilities.network_isolated or not probe.capabilities.path_contained
+                    or config_provenance_revision(root, paths) != revision):
+                return None
+            result = parse_config_provenance_json(probe.completed.stdout)
+        except (ExecutionPolicyError, OSError, ValueError, RecursionError):
+            return None
+    fact = ConfigProvenance.from_probe(result, digest({"argv": argv, "paths": paths}), revision)
+    return fact.to_dict() if fact is not None else None
 
 
 def _resolve_routes(options: RunOptions) -> routes.RouteTable:
@@ -2965,11 +3134,8 @@ def _probe_routes(options: RunOptions, printer=print, *, resume_roles: dict | No
             if request_role == "unit":
                 continue
             for unit_class in sorted(classes):
-                settings = table.resolve(request_role, unit_class=unit_class)
-                sources = dict(table.sources[request_role])
-                for name in ("unit", f"unit.{unit_class}"):
-                    for route_field in overrides.get(name, ()):
-                        sources[route_field] = table.sources[name][route_field]
+                settings, origins = table.resolve_with_origins(request_role, unit_class=unit_class)
+                sources = {field: layer for field, (layer, _scope) in origins.items()}
                 yield f"{request_role} (unit {unit_class})", settings, sources
 
     from .engine.kernel_routing_schema import routing_v2
@@ -3257,9 +3423,11 @@ def _provider_preflight_records(options: RunOptions) -> dict[str, dict[str, obje
 
     environment = _provider_environment(options)
     selected = reasoning_profile(environ=environment)
+    record_context = environment.get("STATEFRAME_WORKING_SET_ALLOCATOR") == "on"
     return {
         origin: {
-            **capability.to_record(),
+            **{key: value for key, value in capability.to_record().items()
+               if key != "context_tokens" or record_context},
             "reasoning_controls": reasoning_controls_summary(
                 capability.dialect, reasoning_off=selected.off, environ=environment,
             ),
@@ -4513,6 +4681,10 @@ def summarize(run: Path, started: float,
         summary["parallel"] = _parallel_summary(run)
     summary["cached_share_display"] = _cache_share_line(summary)
     if spec_diagnostic is None:
+        observation = spec.get("config_provenance")
+        if isinstance(observation, dict):
+            summary["config_provenance"] = {"observation": observation,
+                                            "delivery": _config_provenance_delivery(run, sends, observation)}
         route_spec = spec.get("routes")
         accounting = spec.get("route_accounting")
         if isinstance(route_spec, dict) and isinstance(route_spec.get("roles"), dict):
@@ -4523,14 +4695,23 @@ def summarize(run: Path, started: float,
     result = outcomes.terminal_receipt(run)
     summary["engine_result"] = result.get("result")
     summary["engine_terminal"] = {key: result[key] for key in (
-        "result", "reason_code", "error", "error_type", "error_message", "failure_origin", "behaviour",
+        "result", "reason_code", "allocation_reason_code", "error", "error_type", "error_message",
+        "failure_origin", "behaviour",
         "done_facts", "submission", "labels", "claims", "resumable", "suspension", "problems",
         "minimum_context_tokens", "configured_context_tokens", "minimum_prompt_tokens",
         "minimum_measure_method", "message", "candidate_paths")
         if key in result}
+    if result.get("result") == "PARTIAL":
+        summary["engine_terminal"].update({key: result[key] for key in (
+            "outcome", "result_class", "stop_reason", "certified", "uncertified",
+        ) if key in result})
     if result.get("result") == "HARNESS_TRANSPORT":
         summary["engine_terminal"]["provider_transport_failure"] = outcomes.provider_transport_failure(
             run, result)
+    turn_limit = spec.get("max_turns")
+    if type(turn_limit) is int and turn_limit > 0 and result.get("result") == "RESPONSE_BUDGET_EXHAUSTED":
+        summary["engine_terminal"].update(result=outcomes.USER_LIMIT_REACHED,
+                                          reason_code=outcomes.USER_LIMIT_REACHED)
     # Replay refusals keep their actionable detail in the event, not the terminal receipt.
     # Preserve it for the final CLI summary and --json, which suppresses live events.
     log_path = run / "engine.log"
@@ -4560,6 +4741,49 @@ def summarize(run: Path, started: float,
         if key in result:
             summary[key] = result[key]
     return summary
+
+
+def _config_provenance_delivery(run: Path, sends: list[dict], observation: dict) -> list[dict]:
+    from .replay_tape import wire_stem
+
+    delivery = []
+    for send in sends:
+        index = send.get("send")
+        if type(index) is not int or index <= 0:
+            continue
+        try:
+            wire = wire_stem(run / "wire", index).with_suffix(".request.json").read_bytes()
+            if hashlib.sha256(wire).hexdigest() != send.get("request_sha256"):
+                continue
+            frames = []
+            for message in json.loads(wire).get("messages", ()):
+                if not isinstance(message, dict) or message.get("role") != "user":
+                    continue
+                content = message.get("content")
+                if not isinstance(content, str):
+                    continue
+                candidates = [content]
+                _header, separator, encoded = content.partition("\n")
+                if separator:
+                    candidates.append(encoded)
+                for candidate in candidates:
+                    try:
+                        payload = json.loads(candidate)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    state = payload.get("state", payload)
+                    frame = state.get("framefit5") if isinstance(state, dict) else None
+                    if isinstance(frame, dict):
+                        frames.append(frame)
+                        break
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+            continue
+        if len(frames) == 1 and isinstance(frames[0], dict):
+            delivery.append({"send": index, "request_sha256": send["request_sha256"],
+                             "present": frames[0].get("config_provenance") == observation})
+    return delivery
 
 
 def succeeded(summary: dict[str, object]) -> bool:
@@ -4691,7 +4915,7 @@ def run(options: RunOptions, printer=print) -> dict[str, object]:
     try:
         with _wall_deadline(options):
             options._context_tokens, options._prompt_budget, how, options._context_env = resolve_context(
-                profiles.load(options.profile))
+                {**profiles.load(options.profile), **options.extra_env})
             options._context_display = how
             options._send1_wave4 = _startup_optimization_enabled()
             with _sigterm_as_interrupt():
@@ -5034,9 +5258,14 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             _check_engine_python(options)
             options._capabilities = dict(spec.get("capabilities") or {})
             started_env = spec.get("environment") or {}
+            sizing_env = {name: started_env[name] for name in (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV)
+                          if name in started_env}
+            size = _engine_endpoint_size(sizing_env) if HERO_OUTPUT_ENV in sizing_env else None
             options._context_tokens = int(started_env.get(CONTEXT_TOKENS_ENV) or DEFAULT_CONTEXT_TOKENS)
-            options._prompt_budget = int(started_env.get(PROMPT_BUDGET_ENV)
-                                         or derived_prompt_budget(options._context_tokens))
+            options._prompt_budget = (size.prompt_budget if size is not None else
+                                      int(started_env.get(PROMPT_BUDGET_ENV)
+                                          or derived_prompt_budget(options._context_tokens)))
+            options._context_env = sizing_env
             for name in CONTEXT_ENV_NAMES:
                 now = os.environ.get(name, "").strip()
                 if now and now != str(started_env.get(name, "")):
@@ -5288,8 +5517,8 @@ def _session_end_is_final(summary: dict[str, object]) -> bool:
     # may be resumed, and replay must not collide with a second session_end event id.
     terminal = summary.get("engine_terminal") or {}
     result = terminal.get("result") if isinstance(terminal, dict) else None
-    return isinstance(result, str) and (result in {"SUBMITTED", "HOOK_BLOCKED", "CONTINUATION_BLOCKED"}
-                                        | outcomes.SEAL_FAILURES)
+    return isinstance(result, str) and result in (
+        outcomes.SUBMISSION_RESULTS | outcomes.SEAL_FAILURES | {"HOOK_BLOCKED", "CONTINUATION_BLOCKED"})
 
 
 def _wave4_provider_preflight(options: RunOptions) -> tuple[list[str], list[str]]:
@@ -5385,6 +5614,7 @@ def _run(options: RunOptions, started: float, printer=print) -> dict[str, object
                 options.check_source = DECLARED_TEST_SOURCE
                 if not options.checks:
                     options.checks = discovered_tests
+                    options._checks_discovered = True
         options.runner_kind, command_argv = parse_command(options.test_cmd, options.runner_kind)
         if options.runner_kind == "generic" and not command_argv and options.check_source != "none":
             raise ValueError("a generic runner requires --test-cmd")
@@ -5597,6 +5827,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             path: work.baseline[path] for path in spec["public_row"].get("protected_test_paths", ())
             if path in work.baseline
         }
+    visible_command = (options.runner_kind == "pytest" and bool(options.test_cmd)
+                       and spec["environment"].get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE") == "on")
     before = ({"command": None, "exit_code": None, "passed": None, "tail": "no check available"}
               if test_cmd is None else run_test_cmd(
                   test_cmd.replace("python ", shlex.quote(_tests_python(options)) + " ", 1)
@@ -5606,11 +5838,32 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                           check_settings=check_settings, test_python=_outer_test_python(options),
                           runner_kind=options.runner_kind,
                           capture_output=options.protect_tests in {"task", "off"},
-                          required_test_ledger=(required_ledger_enabled and required_ledger is not None
-                                                and options.runner_kind == "pytest"),
+                          required_test_ledger=(visible_command or (required_ledger_enabled and required_ledger is not None
+                                                and options.runner_kind == "pytest")),
                           protected_test_hashes=protected_test_hashes,
                           execution_boundary=execution_boundary,
                           **_check_tool_option(spec)))
+    if visible_command:
+        # The declared command may select by directory, marker, -k, or plugin.
+        # Preserve the actual baseline identities, including initial failures.
+        row = spec["public_row"]
+        report = before.get("required_test_report") or {}
+        if report.get("complete"):
+            cases = sorted(set(row.get("visible_acceptance_cases", ())) | set(report["outcomes"]))
+            if cases:
+                row["visible_acceptance_cases"] = cases
+        else:
+            # Fail-fast can end a baseline after its first failure, although
+            # pytest collected the whole selection. Pin that inventory separately.
+            _, argv = parse_command(options.test_cmd, "pytest")
+            if Path(argv[0]).name in {"pytest", "py.test"}:
+                row["visible_collection_args"] = list(argv[1:])
+            elif argv[1:3] == ("-m", "pytest"):
+                row["visible_collection_args"] = list(argv[3:])
+            else:
+                row["visible_selection_error"] = (before.get("required_test_report_reason")
+                                                  or "baseline collection incomplete")
+        _write_json_atomic(run_dir / "spec.json", spec)
     observe_required_run("baseline", before)
     printer(f"before: {test_cmd or '(none)'} -> {outcomes.check_label(before)} "
             f"(exit {before['exit_code']})")
@@ -5670,6 +5923,14 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     try:
         candidate = final_candidate(run_dir)
         if candidate is not None:
+            if (outcomes.sealed_artifact_digest(terminal) is None
+                    and all(spec["environment"].get(name, "off").strip().lower() == "on"
+                            for name in ("STATEFRAME_GREEN_PARTIAL_DONE", "STATEFRAME_DONE_IS_SUBMIT"))):
+                # Unsealed captures include worker setup overlays. Leave unchanged public
+                # fixtures at their original bytes, as the submit gate does for seals.
+                for path, source in spec["public_row"]["public_tests"].items():
+                    if candidate.get(path) == source.encode("utf-8"):
+                        del candidate[path]
             artifact_digest = _artifact_digest(candidate)
             out_of_task_scope = (_out_of_task_scope_paths(candidate, task_scope, work.baseline)
                                  if task_scope else set())

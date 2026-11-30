@@ -187,7 +187,8 @@ def _scripted_run(tmp_path, *, env_overrides=None, slots=None):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("STATEFRAME_")}
     environment.update({"PYTHONPATH": str(ROOT / "src"),
-                        "STATEFRAME_FINAL_CACHE_LAYOUT": "on", "STATEFRAME_STABLE_WIRE": "on"})
+                        "STATEFRAME_FINAL_CACHE_LAYOUT": "on", "STATEFRAME_STABLE_WIRE": "on",
+                        "STATEFRAME_WORKING_SET_ALLOCATOR": "off"})
     environment["STATEFRAME_HOME"] = isolated_stateframe_home()
     environment.update(env_overrides or {})
     try:

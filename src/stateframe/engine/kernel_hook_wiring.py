@@ -4,19 +4,366 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextlib import contextmanager
+from copy import copy, deepcopy
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import stat
 
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 from kernel_effects import effect_policy_for_run
 from kernel_hook_exec import HookRunner
-from kernel_hooks import PanelEntry, event_id, render_panel, sanitize
+from kernel_hooks import PanelEntry, event_id, matches, render_panel, sanitize
 
 _ACTIVE = None
+_CHART_HOOK = "chart-caption-audit"
+_CHART_PATHS = ("chart.pgm", "render.py")
+_CHART_FILES = ("chart_audit.py", "caption.txt", "rows.json")
+# Helper shipped at 25a309ff. Keep executing the exact file the user pinned.
+_BASE_CHART_HELPER = "4224a98f75b9cc39dc5a7e708dba2b9273f52631606ac87d6012ccd766b6ea2a"
+# Helper shipped at the review base b589bbd0. Existing bundles stay usable across
+# the stitch while unrecognized or locally edited helpers remain rejected.
+_REVIEW_BASE_CHART_HELPER = "71d07f97947b4e919ef3c0cf5a7afad90c111e24e6e34785623833d591af238a"
+
+
+def _chart_renderer_invocation(name, args) -> bool:
+    """Accept only a direct Python invocation of the constrained chart exporter."""
+    if name != "shell" or not isinstance(args, Mapping):
+        return False
+    command = args.get("command")
+    if not isinstance(command, str):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(words[0]).name):
+        return False
+    script_index = 2 if len(words) > 1 and words[1] == "-B" else 1
+    if len(words) <= script_index or words[script_index] not in {"render.py", "./render.py"}:
+        return False
+    remaining = words[script_index + 1:]
+    return not remaining or (len(remaining) == 1 and re.fullmatch(r"[AB]{2}", remaining[0]) is not None)
+
+
+def _workspace_renderer_sha256(root: Path) -> str | None:
+    """Hash only a bounded regular render.py without following workspace symlinks."""
+    try:
+        fd = os.open(root / "render.py", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                source = stream.read(65537)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    if len(source) > 65536:
+        return None
+    return hashlib.sha256(source).hexdigest()
+
+
+def _chart_observer():
+    """Standalone source for the pinned hook. Runs with the workspace read-only."""
+    import hashlib
+    import json
+    import os
+    import re
+    import stat
+    import sys
+
+    width, height = 64, 32
+    font = {
+        "A": ("010", "101", "111", "101", "101"),
+        "B": ("110", "101", "110", "101", "110"),
+        "0": ("111", "101", "101", "101", "111"),
+        "1": ("010", "110", "010", "010", "111"),
+    }
+    glyphs = {
+        label: tuple(bytes(0 if pixel == "1" else 255 for pixel in row) for row in rows)
+        for label, rows in font.items()
+    }
+
+    def read_file(path, maximum):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            data = stream.read(maximum + 1)
+        if len(data) > maximum:
+            raise ValueError("file exceeds the supported size")
+        return data
+
+    def neutral_question(caption):
+        claim = re.fullmatch(
+            rb"Category ([AB]) has a value of (1 unit|(?:[2-9]|10) units)\.\n?", caption
+        )
+        if claim is None:
+            raise ValueError("unsupported central caption claim")
+        answer = int(claim[2].split(b" ", 1)[0])
+        question = f"What value does category {claim[1].decode('ascii')} show, in units?"
+        return question, answer
+
+    def category(question):
+        return re.fullmatch(r"What value does category ([AB]) show, in units\?", question)[1]
+
+    def read_visible(pixels, viewport, question):
+        if viewport not in ((64, 32), (390, 195), (1440, 720)):
+            raise ValueError("unsupported raster viewport")
+        # Recognize only exact nearest-neighbor exports of the fixed font and scale.
+        # Sampling alone could miss extra marks between the sampled pixels.
+        w, h = viewport
+        xs = [(x * w + width - 1) // width for x in range(width + 1)]
+        ys = [(y * h + height - 1) // height for y in range(height + 1)]
+        if viewport != (width, height):
+            native = bytearray()
+            for y in range(height):
+                row = bytes(pixels[ys[y] * w + x] for x in xs[:-1])
+                expanded = b"".join(bytes([pixel]) * (xs[x + 1] - xs[x]) for x, pixel in enumerate(row))
+                if pixels[ys[y] * w:ys[y + 1] * w] != expanded * (ys[y + 1] - ys[y]):
+                    raise ValueError("unsupported marks, scale, or layout")
+                native.extend(row)
+            pixels = bytes(native)
+        expected = bytearray(b"\xff" * len(pixels))
+
+        def mark(x, y, size):
+            start = y * width + x
+            expected[start:start + size] = bytes(size)
+
+        def glyph(label, x, y):
+            for dy, row in enumerate(glyphs[label]):
+                start = (y + dy) * width + x
+                expected[start:start + len(row)] = row
+
+        mark(12, 21, 41)
+        for y in (22, 23):
+            mark(12, y, 1)
+            mark(52, y, 1)
+        glyph("0", 11, 25)
+        glyph("1", 48, 25)
+        glyph("0", 52, 25)
+
+        rows = {}
+        for y in (2, 10):
+            observed = tuple(pixels[row * width + 2:row * width + 5] for row in range(y, y + 5))
+            label = next((name for name in "AB" if observed == glyphs[name]), None)
+            if label is None or label in rows:
+                raise ValueError("unrecognized or ambiguous category glyphs")
+            bar_start = (y + 1) * width + 12
+            bar_width = len(pixels[bar_start:bar_start + 41].split(b"\xff", 1)[0])
+            if not 4 <= bar_width <= 40 or bar_width % 4:
+                raise ValueError("unsupported bar endpoint")
+            glyph(label, 2, y)
+            for bar_y in range(y + 1, y + 4):
+                mark(12, bar_y, bar_width)
+            rows[label] = (bar_width // 4, y, 12 + bar_width)
+        if pixels != expected:
+            raise ValueError("unsupported marks, scale, or layout")
+        value, y, end = rows[category(question)]
+        return value, xs[2], ys[y], xs[12], xs[end], xs[52]
+
+    def source_answer(raw_rows, question):
+        rows = json.loads(raw_rows)
+        values = {}
+        if type(rows) is not list or len(rows) != 2:
+            raise ValueError("unsupported source rows")
+        for row in rows:
+            if (type(row) is not list or len(row) != 2 or row[0] not in ("A", "B")
+                    or row[0] in values or type(row[1]) is not int or not 1 <= row[1] <= 10):
+                raise ValueError("unsupported source rows")
+            values[row[0]] = row[1]
+        return values[category(question)]
+
+    def compare(revision, question, caption, visible, source):
+        chart, label_x, y, start, end, last_tick = visible
+        if caption == chart == source:
+            finding = "Caption, rendered chart, and source agree."
+        elif caption != source and chart == source:
+            finding = "Caption answer conflicts with the rendered chart and source."
+        elif chart != source and caption == source:
+            finding = "Rendered-chart answer conflicts with the caption and source."
+        elif caption == chart:
+            finding = "Caption and rendered chart agree, but conflict with the source."
+        else:
+            finding = "Caption, rendered chart, and source answers all differ."
+        return (
+            f"{revision}. {question}\n"
+            f"Independent answers: caption={units(caption)}; rendered chart={units(chart)}; "
+            f"source rows={units(source)}. {finding}\n"
+            f"Visible category {category(question)} at x={label_x}, y={y} labels the bar from "
+            f"x={start} to x={end} (exclusive). The axis spans 0 to 10 units from x={start} to x={last_tick}."
+        )
+
+    def units(value):
+        return f"{value} unit" if value == 1 else f"{value} units"
+
+    event = json.load(sys.stdin)
+    data = event["data"]
+    if (event["event"] != "post_tool" or event["hook"] != "chart-caption-audit"
+            or data.get("chart_caption_audit") is not True):
+        return
+    try:
+        raster = read_file("chart.pgm", 1440 * 720 + 64)
+    except (OSError, ValueError):
+        print("chart.pgm: audit abstained because the raster is unavailable or unsupported.")
+        return
+    raster_sha = hashlib.sha256(raster).hexdigest()
+    revision = f"chart.pgm sha256={raster_sha}"
+    header = re.match(rb"P5\n([1-9][0-9]{0,4}) ([1-9][0-9]{0,4})\n255\n", raster)
+    viewport = None
+    if header:
+        viewport = (int(header[1]), int(header[2]))
+        revision += f" at {viewport[0]}x{viewport[1]}px"
+
+    renderer_sha = None
+    if "chart.pgm" in data.get("changed_paths", ()):
+        binding = data.get("chart_binding", {})
+        candidate = binding.get("renderer") if isinstance(binding, dict) else None
+        if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{64}", candidate):
+            renderer_sha = candidate
+    else:
+        # An edit to render.py does not establish the provenance of an older raster.
+        binding = data.get("chart_binding", {})
+        if binding.get("raster") == raster_sha:
+            renderer_sha = binding.get("renderer")
+    revision += (f"; renderer render.py sha256={renderer_sha}" if renderer_sha
+                 else "; renderer revision unverified")
+    try:
+        rows = read_file(sys.argv[2], 256)
+    except (OSError, ValueError):
+        print(f"{revision}: audit abstained because the pinned source rows are unavailable or unsupported.")
+        return
+    revision += f"; rows.json sha256={hashlib.sha256(rows).hexdigest()}"
+    try:
+        question, caption_answer = neutral_question(read_file(sys.argv[1], 128))
+        if viewport is None or len(raster) - header.end() != viewport[0] * viewport[1]:
+            raise ValueError("unsupported raster viewport")
+        visible = read_visible(raster[header.end():], viewport, question)
+    except ValueError as error:
+        print(f"{revision}: audit abstained because of {error}.")
+        return
+    except OSError:
+        print(f"{revision}: audit abstained because the pinned caption is unavailable.")
+        return
+    try:
+        source = source_answer(rows, question)
+    except (ValueError, RecursionError):
+        print(f"{revision}: audit abstained because the pinned source rows are unavailable or unsupported.")
+        return
+    print(compare(revision, question, caption_answer, visible, source))
+
+
+def _chart_observer_source():
+    import inspect
+
+    return (inspect.getsource(_chart_observer) + "\n\n_chart_observer()\n").encode("utf-8")
+
+
+def write_chart_audit_bundle(directory: Path) -> Path:
+    """Create a --hooks bundle beside the author's caption.txt and immutable rows.json.
+
+    The fixture exports chart.pgm from render.py. The baseline P5 viewport is 64x32,
+    with A and B in either order, black 3x5 glyphs, and a linear 0-10 unit axis.
+    Exact nearest-neighbor exports at 390x195 and 1440x720 are supported.
+    Caption: Category A has a value of 4 units. Rows: [["A", 4], ["B", 7]].
+    """
+    helper, caption, rows = _CHART_FILES
+    for path in (caption, rows):
+        if not (directory / path).is_file():
+            raise ValueError(f"chart audit bundle needs {path} in {directory}")
+    config = directory / "chart-caption-audit.json"
+    if config.exists():
+        raise FileExistsError(config)
+    with (directory / helper).open("xb") as stream:
+        stream.write(_chart_observer_source())
+    with config.open("x", encoding="utf-8") as stream:
+        json.dump({"schema": "stateframe-hooks/1", "hooks": [{
+            "name": _CHART_HOOK, "event": "post_tool", "changed": True,
+            "paths": _CHART_PATHS, "argv": ("{python}", *_CHART_FILES),
+            "files": _CHART_FILES, "network": "none", "writes": "none",
+        }]}, stream, indent=2)
+        stream.write("\n")
+    return config
+
+
+def _rich_chart_request_fits(capture, runtime, body, *, dialect, reasoning_mode):
+    from kernel_cache_layout_candidate import final_layout_mode
+    from kernel_capacity_retry import compact_tool_prose
+    from kernel_frame_allocation_capture import normalize_framefit5_candidate_body
+    from kernel_request_budget import _request_token_meter
+    from kernel_request_candidate import candidate_source_plan
+    from kernel_working_set_live import (
+        STABLE_FIRST_ENV, _source_plan_with_deferred_omissions, live_measure,
+        source_request_context,
+    )
+    from kernel_working_set_prepare import _violations
+    from kernel_working_set_render import _slot_modes, preview_assignment
+    from kernel_working_set_shadow import PreparationSnapshot, freeze_shadow
+
+    preview = copy(runtime)
+    preview._request_source_closure = _source_plan_with_deferred_omissions(
+        deepcopy(candidate_source_plan(capture, runtime))
+    )
+    priced = normalize_framefit5_candidate_body(deepcopy(body), capture=capture, runtime=preview)
+    source_first, _ = source_request_context(priced, preview, None)
+    limits = getattr(capture, "_capacity_retry_limits", None)
+    # The allocator can compact tool prose for a capacity retry. Price that
+    # representation with every source slot intact before dropping the chart.
+    if limits is not None:
+        compact_tool_prose(priced)
+    snapshot = freeze_shadow(priced, preview, request_id=capture.request_id,
+                             dialect=dialect, reasoning_mode=reasoning_mode, source_first=source_first)
+    if not isinstance(snapshot, PreparationSnapshot):
+        return False
+    ceiling = getattr(runtime, "frame_ceiling", None)
+    layouts = ("plain",)
+    if final_layout_mode() == "on":
+        layouts += ("final_cache",)
+        if os.environ.get(STABLE_FIRST_ENV, "off").strip().lower() == "on":
+            layouts += ("stable_first",)
+    snapshot = replace(snapshot, frame_limit=ceiling if type(ceiling) is int and ceiling > 0 else None,
+                       layouts=layouts)
+    if limits is not None:
+        snapshot = replace(snapshot, byte_cap=min(snapshot.byte_cap, limits.max_request_bytes),
+                           prompt_limit=min(snapshot.prompt_limit, limits.max_prompt_tokens))
+    assignment = {slot.key: _slot_modes(snapshot, slot)[0] for slot in snapshot.slots}
+    measure = live_measure(_request_token_meter(runtime, capture))
+    # The ordinary allocator owns the actual certificate and any later fallback.
+    for layout in snapshot.layouts:
+        rendered = preview_assignment(snapshot, assignment, layout)
+        measured = measure(rendered.wire)
+        if not measured.contract_valid or _violations(snapshot, rendered, measured):
+            return False
+    return True
+
+
+@contextmanager
+def _chart_hook_payload(chart_hook, binding):
+    if chart_hook is None:
+        yield
+        return
+    import kernel_hook_exec
+
+    build_payload = kernel_hook_exec.build_payload
+
+    def build(event, hook, *, data, **fields):
+        # Add activation before the runner hashes and tapes the observer input.
+        if hook is chart_hook:
+            data = {**data, "chart_caption_audit": True}
+            if binding:
+                data["chart_binding"] = binding
+        return build_payload(event, hook, data=data, **fields)
+
+    kernel_hook_exec.build_payload = build
+    try:
+        yield
+    finally:
+        kernel_hook_exec.build_payload = build_payload
 
 
 def active_wiring():
@@ -108,6 +455,28 @@ class HookWiring:
         self.state["actions"] = self._actions
         self._last_panel = None
         self._panel_admission = None
+        self._chart_panel_included = False
+        self._chart_panel_suppressed = False
+        self._chart_fallback_panel = None
+        self._chart_panel_request_id = None
+        self._working_set_prepare = None
+        self._legacy_fit_replies = None
+        self._legacy_fit_sources = None
+        self._chart_hook = None
+        if spec.get("environment", {}).get("STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL") == "on":
+            chart_helpers = {
+                _BASE_CHART_HELPER,
+                _REVIEW_BASE_CHART_HELPER,
+                hashlib.sha256(_chart_observer_source()).hexdigest(),
+            }
+            for hook in hooks.for_event("post_tool"):
+                if (
+                    hook.name == _CHART_HOOK and hook.changed and hook.paths == _CHART_PATHS
+                    and hook.network == hook.writes == "none" and hook.argv[1:] == _CHART_FILES
+                    and tuple(item.relative for item in hook.files) == _CHART_FILES
+                    and hook.files[0].sha256 in chart_helpers
+                ):
+                    self._chart_hook = hook
         _ACTIVE = self
 
     def __reduce__(self):
@@ -125,6 +494,19 @@ class HookWiring:
             )
         )
         self._open_runner(root, runtime, policy)
+        if self._chart_hook is not None:
+            from kernel_read_receipts import enabled as working_set_enabled
+            if working_set_enabled():
+                import kernel_working_set_live
+                self._working_set_prepare = kernel_working_set_live.prepare_live
+                kernel_working_set_live.prepare_live = self._prepare_working_set_with_chart
+            else:
+                import kernel_execution_reply_budget
+                import kernel_frame_source_snapshot
+                self._legacy_fit_replies = kernel_execution_reply_budget.fit_execution_replies
+                self._legacy_fit_sources = kernel_frame_source_snapshot.fit_recent_read_windows
+                kernel_execution_reply_budget.fit_execution_replies = self._fit_legacy_replies_with_chart
+                kernel_frame_source_snapshot.fit_recent_read_windows = self._fit_legacy_sources_with_chart
         runtime.journal.emit(
             "user_hook_config",
             digest=self.hooks.digest,
@@ -264,11 +646,14 @@ class HookWiring:
             if result.decision == "deny"
             else None
         )
-        self._actions[call_id] = {
+        action = {
             "name": name,
             "args": args,
             "refusal": refusal,
         }
+        if self._chart_hook is not None and _chart_renderer_invocation(name, args):
+            action["chart_renderer_before"] = _workspace_renderer_sha256(self.runner.workspace)
+        self._actions[call_id] = action
         return refusal
 
     def dispatch_outcome(self, name, call_id, runtime) -> DispatchOutcome:
@@ -398,32 +783,70 @@ class HookWiring:
     ):
         if self.runner is None:
             raise RuntimeError("hook workspace is not bound")
-        self._actions.pop(call_id, None)
+        self._last_panel = None
+        self._chart_panel_included = False
+        self._chart_panel_suppressed = False
+        self._chart_fallback_panel = None
+        action = self._actions.pop(call_id, {})
         changed_paths = outcome.applied_paths or ()
-        result = self.runner.run_event(
-            "post_tool",
-            boundary=f"post_tool:{call_id}",
-            data={
-                "tool": name,
-                "call_id": call_id,
-                "args": args,
-                "status": outcome.status,
-                "executed": outcome.executed,
-                "exit_code": outcome.exit_code,
-                "output": reply,
-                "changed_paths": changed_paths,
-                "deleted_paths": outcome.deleted_paths,
-            },
-            match={
-                "tool": name,
-                "changed_paths": changed_paths,
-                "deleted_paths": outcome.deleted_paths,
-                "applied_paths_available": outcome.applied_paths is not None,
-            },
-            label=f"after {name}, call {call_id}",
+        chart_match = self._chart_hook is not None and matches(
+            self._chart_hook, tool=name, changed_paths=changed_paths,
+            deleted_paths=outcome.deleted_paths,
         )
+        raster_changed = self._chart_hook is not None and (
+            "chart.pgm" in changed_paths or "chart.pgm" in outcome.deleted_paths
+        )
+        if raster_changed:
+            self.state.pop("chart_binding", None)
+        if chart_match or raster_changed:
+            self.state["pending_notes"].pop(_CHART_HOOK, None)
+            self.state["pending_ids"].pop(_CHART_HOOK, None)
+        binding = self.state.get("chart_binding")
+        if raster_changed:
+            before = action.get("chart_renderer_before")
+            if (chart_match and isinstance(before, str)
+                    and _workspace_renderer_sha256(self.runner.workspace) == before):
+                # The exact exporter ran while render.py stayed byte-identical.
+                # Resizers and arbitrary shell edits remain unverified.
+                binding = {"renderer": before}
+            else:
+                binding = None
+        with _chart_hook_payload(self._chart_hook if chart_match else None, binding):
+            result = self.runner.run_event(
+                "post_tool",
+                boundary=f"post_tool:{call_id}",
+                data={
+                    "tool": name,
+                    "call_id": call_id,
+                    "args": args,
+                    "status": outcome.status,
+                    "executed": outcome.executed,
+                    "exit_code": outcome.exit_code,
+                    "output": reply,
+                    "changed_paths": changed_paths,
+                    "deleted_paths": outcome.deleted_paths,
+                },
+                match={
+                    "tool": name,
+                    "changed_paths": changed_paths,
+                    "deleted_paths": outcome.deleted_paths,
+                    "applied_paths_available": outcome.applied_paths is not None,
+                },
+                label=f"after {name}, call {call_id}",
+                before_writers=self._chart_hook,
+            )
         self._record_runs(result)
         for entry in result.entries:
+            if raster_changed and chart_match and entry.hook == _CHART_HOOK:
+                identity = re.match(r"chart\.pgm sha256=([0-9a-f]{64})(?: at \d+x\d+px)?; "
+                                    r"renderer render\.py sha256=([0-9a-f]{64})", entry.text)
+                if identity:
+                    self.state["chart_binding"] = {"raster": identity[1], "renderer": identity[2]}
+            if chart_match and entry.hook == _CHART_HOOK and (
+                hashlib.sha256(entry.text.encode()).hexdigest()
+                == self.state.get("chart_audit_delivered_sha256")
+            ):
+                continue
             self.state["pending_notes"][entry.hook] = vars(entry)
             matching = next(
                 (
@@ -493,11 +916,30 @@ class HookWiring:
             )
 
     def panel(self, runtime=None):
+        active_capture = getattr(runtime, "_active_capture", None)
+        capacity_refit = getattr(active_capture, "_capacity_retry_limits", None) is not None
+        request_id = getattr(active_capture, "request_id", None)
+        # The primary send consumed its pending notes. Keep its chart admission
+        # decision for a refit of the same logical request, including ordinary
+        # notes in the fallback. A later request must build from its own pending notes.
+        if (capacity_refit and self._chart_panel_included
+                and self._last_panel is not None
+                and type(request_id) is str and request_id
+                and request_id == self._chart_panel_request_id):
+            panel = self._chart_fallback_panel if self._chart_panel_suppressed else self._last_panel
+            return panel.message
+        self._last_panel = None
+        self._chart_panel_included = False
+        self._chart_panel_suppressed = False
+        self._chart_fallback_panel = None
+        self._chart_panel_request_id = None
+        chart = self.state["pending_notes"].get(_CHART_HOOK) if self._chart_hook else None
         entries = (
             *self.start_context,
-            *(PanelEntry(**entry) for entry in self.state["pending_notes"].values()),
+            *(PanelEntry(**entry) for entry in self.state["pending_notes"].values()
+              if entry is not chart),
         )
-        if not entries:
+        if not entries and chart is None:
             return None
         meter = getattr(runtime, "_request_token_meter", None)
         bind_tokenizer_auth = getattr(meter, "bind_tokenizer_auth", None)
@@ -515,8 +957,96 @@ class HookWiring:
                     return measured
             return len(content.encode("utf-8"))
 
+        if chart is not None:
+            panel = render_panel((*entries, PanelEntry(**chart)), room_tokens=None, count_tokens=count)
+            if panel.message is not None and panel.omitted_bytes == 0:
+                panel = replace(panel, message={
+                    **panel.message,
+                    "_request_budget_reservation": "required_truth",
+                })
+                self._chart_panel_included = True
+                self._chart_fallback_panel = render_panel(entries, room_tokens=None, count_tokens=count)
+                self._last_panel = panel
+                self._chart_panel_request_id = (
+                    request_id if type(request_id) is str and request_id else None
+                )
+                return panel.message
         self._last_panel = render_panel(entries, room_tokens=None, count_tokens=count)
         return self._last_panel.message
+
+    def _prepare_working_set_with_chart(self, capture, runtime, body, **settings):
+        if self._chart_panel_included and self._last_panel.message in body["messages"]:
+            try:
+                fit_settings = {
+                    name: settings[name]
+                    for name in ("dialect", "reasoning_mode")
+                    if name in settings
+                }
+                fits = _rich_chart_request_fits(capture, runtime, body, **fit_settings)
+            except (OSError, RuntimeError, TimeoutError, TypeError, ValueError):
+                fits = False
+            self._chart_panel_suppressed = not fits
+            if not fits:
+                body = {**body, "messages": list(body["messages"])}
+                self._remove_chart_panel(body["messages"])
+        return self._working_set_prepare(capture, runtime, body, **settings)
+
+    def _chart_panel_index(self, messages):
+        if self._chart_panel_included and isinstance(messages, list):
+            panel = self._last_panel.message
+            return next((index for index, message in enumerate(messages)
+                         if isinstance(message, Mapping) and message.get("role") == panel["role"]
+                         and message.get("content") == panel["content"]), None)
+        return None
+
+    def _remove_chart_panel(self, messages):
+        index = self._chart_panel_index(messages)
+        if index is None:
+            return False
+        fallback = self._chart_fallback_panel.message
+        if fallback is None:
+            del messages[index]
+        else:
+            messages[index] = {**messages[index], "content": fallback["content"]}
+        return True
+
+    def _fit_legacy_replies_with_chart(self, body, *, max_request_bytes, measure_bytes,
+                                       max_request_tokens=None, measure_tokens=None):
+        messages = body.get("messages")
+        if self._chart_panel_index(messages) is not None and (
+            self._chart_panel_suppressed or measure_bytes() > max_request_bytes
+            or (max_request_tokens is not None and measure_tokens is not None
+                and measure_tokens() > max_request_tokens)
+        ):
+            self._remove_chart_panel(messages)
+            self._chart_panel_suppressed = True
+        return self._legacy_fit_replies(
+            body, max_request_bytes=max_request_bytes, measure_bytes=measure_bytes,
+            max_request_tokens=max_request_tokens, measure_tokens=measure_tokens,
+        )
+
+    def _fit_legacy_sources_with_chart(self, body, windows, *, fits, candidate_nonfit=None, **settings):
+        if self._chart_panel_index(body.get("messages")) is None:
+            return self._legacy_fit_sources(body, windows, fits=fits,
+                                            candidate_nonfit=candidate_nonfit, **settings)
+
+        def fits_with_fallback(trial):
+            if fits(trial):
+                return True
+            return self._remove_chart_panel(trial["messages"]) and fits(trial)
+
+        def nonfit_with_fallback(trial):
+            if self._chart_panel_suppressed:
+                self._remove_chart_panel(trial["messages"])
+            if candidate_nonfit is None or not candidate_nonfit(trial):
+                return False
+            return not self._remove_chart_panel(trial["messages"]) or candidate_nonfit(trial)
+
+        fitted = self._legacy_fit_sources(body, windows, fits=fits_with_fallback,
+                                          candidate_nonfit=nonfit_with_fallback, **settings)
+        if self._chart_panel_index(fitted.get("messages")) is None:
+            self._chart_panel_suppressed = True
+        return fitted
 
     def sent(self, wire=None, request_id=None):
         admission = self._panel_admission
@@ -548,18 +1078,33 @@ class HookWiring:
                 admission, Mapping
             ) else 0
             ids = (*self.start_ids, *self.state["pending_ids"].values())
-            self.runner.record_delivery(
-                ids,
-                request_id=request_id,
-                admitted_bytes=admitted,
-                omitted_bytes=max(0, requested - admitted),
-                dropped=admitted == 0,
-            )
+            if self._chart_hook is not None and _CHART_HOOK in self.state["pending_ids"]:
+                chart_id = self.state["pending_ids"][_CHART_HOOK]
+                chart_text = self.state["pending_notes"][_CHART_HOOK]["text"].encode()
+                if not self._chart_panel_included or self._chart_panel_suppressed:
+                    ids = tuple(ident for ident in ids if ident != chart_id)
+                    self.runner.record_delivery(
+                        (chart_id,), request_id=request_id, admitted_bytes=0,
+                        omitted_bytes=len(chart_text), dropped=True,
+                    )
+                elif admitted:
+                    self.state["chart_audit_delivered_sha256"] = hashlib.sha256(chart_text).hexdigest()
+            if ids:
+                self.runner.record_delivery(
+                    ids,
+                    request_id=request_id,
+                    admitted_bytes=admitted,
+                    omitted_bytes=max(0, requested - admitted),
+                    dropped=admitted == 0,
+                )
             self.state["consumed_ids"].extend(self.state["pending_ids"].values())
         self._panel_admission = None
         self.state["pending_notes"].clear()
         self.state["pending_ids"].clear()
-        self._last_panel = None
+        if not self._chart_panel_included:
+            self._last_panel = None
+            self._chart_panel_suppressed = False
+            self._chart_fallback_panel = None
 
     def admit_panel(self, body, wire, request_id):
         """Carry the typed panel's exact identity to the physical send boundary."""
@@ -586,6 +1131,23 @@ class HookWiring:
                 "role": role,
                 "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
             }
+        elif self._chart_panel_included:
+            # The working-set allocator can strip the private section marker
+            # before this boundary. Match the full panel rendered by this wiring.
+            panel = self._chart_fallback_panel if self._chart_panel_suppressed else self._last_panel
+            expected = panel.message
+            located = [
+                index for index, message in enumerate(messages if isinstance(messages, list) else ())
+                if expected is not None and isinstance(message, Mapping)
+                and message.get("role") == expected["role"]
+                and message.get("content") == expected["content"]
+            ]
+            if len(located) == 1:
+                identity = {
+                    "index": located[0],
+                    "role": expected["role"],
+                    "content_sha256": hashlib.sha256(expected["content"].encode("utf-8")).hexdigest(),
+                }
         elif (
             isinstance(self._panel_admission, Mapping)
             and self._panel_admission.get("request_id") == request_id
@@ -605,10 +1167,8 @@ class HookWiring:
                     == carried.get("content_sha256")
                 ):
                     identity = dict(carried)
-        requested = (
-            self._last_panel.delivered_bytes + self._last_panel.omitted_bytes
-            if self._last_panel is not None else 0
-        )
+        panel = self._chart_fallback_panel if self._chart_panel_suppressed else self._last_panel
+        requested = panel.delivered_bytes + panel.omitted_bytes if panel is not None else 0
         self._panel_admission = {
             "request_id": request_id,
             "identity": identity,
@@ -680,7 +1240,30 @@ class HookWiring:
 
     def close(self):
         global _ACTIVE
+        if self._working_set_prepare is not None:
+            import kernel_working_set_live
+            if kernel_working_set_live.prepare_live == self._prepare_working_set_with_chart:
+                kernel_working_set_live.prepare_live = self._working_set_prepare
+        if self._legacy_fit_replies is not None:
+            import kernel_execution_reply_budget
+            import kernel_frame_source_snapshot
+            if kernel_execution_reply_budget.fit_execution_replies == self._fit_legacy_replies_with_chart:
+                kernel_execution_reply_budget.fit_execution_replies = self._legacy_fit_replies
+            if kernel_frame_source_snapshot.fit_recent_read_windows == self._fit_legacy_sources_with_chart:
+                kernel_frame_source_snapshot.fit_recent_read_windows = self._legacy_fit_sources
         if self.runner is not None:
             self.runner.close()
         if _ACTIVE is self:
             _ACTIVE = None
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=write_chart_audit_bundle.__doc__)
+    parser.add_argument("--write-chart-audit-bundle", type=Path, required=True, metavar="DIRECTORY")
+    args = parser.parse_args()
+    try:
+        print(write_chart_audit_bundle(args.write_chart_audit_bundle))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))

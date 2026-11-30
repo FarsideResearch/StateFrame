@@ -251,11 +251,13 @@ def test_discount_requests_match_immediate_release(
 
     baseline = capture(
         baseline_checkout, baseline_python, launcher, script, repo, run_dir,
+        profile_reference=baseline_checkout,
         stable_tool_head="off", final_cache_layout="off", source_on_pythonpath=False, test_python=sys.executable,
     )
     run_dir.rename(tmp_path / "baseline-run")
     current = capture(
         ROOT, current_python, launcher, script, repo, run_dir,
+        profile_reference=baseline_checkout,
         stable_tool_head="off", final_cache_layout="off", source_on_pythonpath=False, test_python=sys.executable,
     )
 

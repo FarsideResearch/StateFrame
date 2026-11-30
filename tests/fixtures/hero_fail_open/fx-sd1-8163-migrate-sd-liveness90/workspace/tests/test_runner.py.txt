@@ -1,0 +1,128 @@
+"""Tests for the existing all-at-once schema migration."""
+
+import unittest
+
+from migration import MemoryProfileStore, OfflineMigration, ProfileRepository, SchemaCatalog
+from migration.types import MigrationPhase, MigrationStatus, SchemaMismatch
+
+
+class OfflineMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryProfileStore()
+        self.catalog = SchemaCatalog(self.store)
+        self.repository = ProfileRepository(self.store, self.catalog)
+        self.runner = OfflineMigration(self.store, self.catalog)
+
+    def test_run_converts_all_rows_and_updates_schema(self):
+        self.repository.create(1, "Ada Lovelace")
+        self.repository.create(4, "Grace Hopper")
+        self.assertEqual(self.runner.run(), 2)
+        self.assertEqual(self.catalog.version, 2)
+        self.assertEqual(self.store.get(1), {"first_name": "Ada", "last_name": "Lovelace"})
+        self.assertEqual(self.repository.read(4).display_name, "Grace Hopper")
+
+    def test_run_on_empty_store_updates_schema(self):
+        self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(self.catalog.version, 2)
+
+    def test_run_is_idempotent_after_success(self):
+        self.repository.create(1, "Ada")
+        self.assertEqual(self.runner.run(), 1)
+        self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(self.store.count(), 1)
+
+    def test_unexpected_legacy_row_rolls_back_everything(self):
+        self.repository.create(1, "Ada")
+        self.store.insert(2, {"bad": "shape"})
+        with self.assertRaises(SchemaMismatch):
+            self.runner.run()
+        self.assertEqual(self.catalog.version, 1)
+        self.assertEqual(self.store.get(1), {"display_name": "Ada"})
+
+    def test_injected_before_commit_crash_rolls_back(self):
+        self.repository.create(1, "Ada Lovelace")
+        self.store.inject_crash("before_commit")
+        with self.assertRaises(RuntimeError):
+            self.runner.run()
+        self.assertEqual(self.catalog.version, 1)
+        self.assertEqual(self.store.get(1), {"display_name": "Ada Lovelace"})
+
+    def test_injected_after_commit_crash_leaves_complete_schema(self):
+        self.repository.create(1, "Ada Lovelace")
+        self.store.inject_crash("after_commit")
+        with self.assertRaises(RuntimeError):
+            self.runner.run()
+        self.assertEqual(self.catalog.version, 2)
+        self.assertEqual(self.repository.read(1).display_name, "Ada Lovelace")
+
+    def test_direct_version_two_start_has_modern_status(self):
+        self.catalog.set_version(2)
+        self.store.migration = MigrationStatus(MigrationPhase.MODERN, 0, 0)
+        self.assertEqual(self.runner.run(), 0)
+
+    def test_unsupported_schema_version_fails_cleanly(self):
+        self.store._schema_version = 5
+        with self.assertRaises(ValueError):
+            self.runner.run()
+
+    def test_run_converts_single_token_without_inventing_last_name(self):
+        self.repository.create(7, "Ada")
+        self.assertEqual(self.runner.run(), 1)
+        self.assertEqual(self.store.get(7), {"first_name": "Ada", "last_name": ""})
+        self.assertEqual(self.repository.read(7).display_name, "Ada")
+
+    def test_run_preserves_multiword_last_name_and_identifier_order(self):
+        self.repository.create(12, "Jean Luc Picard")
+        self.repository.create(2, "Ada van Lovelace")
+        self.assertEqual(self.runner.run(), 2)
+        self.assertEqual(self.store.get(12), {"first_name": "Jean", "last_name": "Luc Picard"})
+        self.assertEqual([item.profile_id for item in self.repository.list_profiles()], [2, 12])
+
+    def test_non_text_legacy_value_rolls_back_all_rows(self):
+        self.repository.create(1, "Ada")
+        self.store.insert(2, {"display_name": 42})
+        with self.assertRaises(SchemaMismatch):
+            self.runner.run()
+        self.assertEqual(self.store.schema_version, 1)
+        self.assertEqual(self.store.get(1), {"display_name": "Ada"})
+        self.assertEqual(self.store.get(2), {"display_name": 42})
+
+    def test_schema_catalog_tracks_cutover_after_migration(self):
+        self.repository.create(1, "Ada Lovelace")
+        self.runner.run()
+        self.assertEqual(self.catalog.columns, ("profile_id", "first_name", "last_name"))
+        self.catalog.require_column("first_name")
+        with self.assertRaises(ValueError):
+            self.catalog.require_column("display_name")
+
+    def test_after_commit_crash_remains_idempotent_on_next_run(self):
+        self.repository.create(1, "Ada Lovelace")
+        self.store.inject_crash("after_commit")
+        with self.assertRaises(RuntimeError):
+            self.runner.run()
+        self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(self.store.count(), 1)
+        self.assertEqual(self.repository.read(1).display_name, "Ada Lovelace")
+
+    def test_existing_modern_data_is_not_rewritten(self):
+        self.catalog.set_version(2)
+        self.store.insert(1, {"first_name": "Ada", "last_name": "Lovelace"})
+        self.assertEqual(self.runner.run(), 0)
+        self.assertEqual(self.store.get(1), {"first_name": "Ada", "last_name": "Lovelace"})
+
+    def test_invalid_legacy_full_name_leaves_schema_unchanged(self):
+        self.store.insert(1, {"display_name": " \t "})
+        with self.assertRaises(ValueError):
+            self.runner.run()
+        self.assertEqual(self.store.schema_version, 1)
+        self.assertEqual(self.store.get(1), {"display_name": " \t "})
+
+    def test_completed_status_is_recorded(self):
+        self.repository.create(1, "Ada")
+        self.runner.run()
+        self.assertEqual(self.store.migration.phase, MigrationPhase.MODERN)
+        self.assertEqual(self.store.migration.cursor, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

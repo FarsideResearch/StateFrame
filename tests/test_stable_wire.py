@@ -875,19 +875,26 @@ def test_stable_wire_events_are_registered_and_counted():
     assert snapshot["cache_layout_fail_open"] == 1
 
 
-def test_checkpoint_round_trip_preserves_next_projection_bytes(monkeypatch):
-    from kernel_continuation_restart import restore_runtime_field_values, runtime_fields
+@pytest.mark.parametrize("allocator", [None, "off"])
+def test_checkpoint_round_trip_preserves_next_projection_bytes(monkeypatch, allocator):
+    from kernel_continuation_restart import restore_runtime_field_values, snapshot_runtime_field_values
 
     monkeypatch.setenv("STATEFRAME_STABLE_WIRE", "on")
+    if allocator is None:
+        monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    else:
+        monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     monkeypatch.setattr("kernel_continuation_restart.RUNTIME_FIELDS", ("sentinel",))
     first = _window(revision=_revision("1"))
     second = _window(revision=_revision("2"))
     runtime = SimpleNamespace(sentinel=None, _stable_wire_state=None)
     _invoke(monkeypatch, _body([first]), runtime)
-    assert "_stable_wire_state" in runtime_fields(runtime)
-    saved = {field: copy.deepcopy(getattr(runtime, field)) for field in runtime_fields(runtime)}
+    saved = snapshot_runtime_field_values(runtime)
+    assert "_stable_wire_state" in saved
+    assert ("working_set_state" in saved) == (allocator is None)
     resumed = SimpleNamespace(sentinel=None, _stable_wire_state=None)
     restore_runtime_field_values(resumed, saved)
+    assert snapshot_runtime_field_values(resumed) == saved
 
     after_restart, _, _ = _invoke(monkeypatch, _body([second]), resumed)
     uninterrupted, _, _ = _invoke(monkeypatch, _body([second]), runtime)

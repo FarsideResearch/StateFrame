@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import unittest
+
+from vaultdocs.audit import AuditLog
+from vaultdocs.clock import FixedClock
+from vaultdocs.document_api import DocumentAPI
+from vaultdocs.errors import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+    WorkspaceMismatchError,
+)
+from vaultdocs.models import Document, Folder
+from vaultdocs.storage import DocumentRepository
+
+
+class DocumentAPITests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FixedClock(1_000)
+        self.audit = AuditLog(self.clock)
+        self.repository = DocumentRepository()
+        self.api = DocumentAPI(self.repository, self.audit, self.clock)
+
+    def test_create_assigns_initial_version_and_timestamps(self) -> None:
+        document = self.api.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="Field note",
+            body="A short entry",
+            document_id="d1",
+        )
+
+        self.assertEqual(document.document_id, "d1")
+        self.assertEqual(document.version, 1)
+        self.assertEqual(document.created_at_ms, 1_000)
+        self.assertEqual(document.updated_at_ms, 1_000)
+        self.assertEqual(self.api.get("d1"), document)
+
+    def test_create_rejects_blank_title(self) -> None:
+        with self.assertRaises(ValidationError):
+            self.api.create(
+                workspace_id="w1",
+                owner_id="u1",
+                title="  ",
+                body="body",
+                document_id="d1",
+            )
+
+        self.assertEqual(self.api.document_count("w1"), 0)
+
+    def test_document_id_cannot_be_reused_across_workspaces(self) -> None:
+        self.api.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="First",
+            body="one",
+            document_id="shared",
+        )
+        with self.assertRaises(WorkspaceMismatchError):
+            self.api.create(
+                workspace_id="w2",
+                owner_id="u2",
+                title="Second",
+                body="two",
+                document_id="shared",
+            )
+
+    def test_update_requires_current_version_and_advances_once(self) -> None:
+        self.api.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="First",
+            body="one",
+            document_id="d1",
+        )
+        self.clock.advance(25)
+
+        updated = self.api.update("d1", expected_version=1, body="two")
+
+        self.assertEqual(updated.version, 2)
+        self.assertEqual(updated.title, "First")
+        self.assertEqual(updated.body, "two")
+        self.assertEqual(updated.updated_at_ms, 1_025)
+        with self.assertRaises(ConflictError):
+            self.api.update("d1", expected_version=1, title="stale")
+
+    def test_update_can_move_document_to_root(self) -> None:
+        folder = self.api.create_folder(workspace_id="w1", name="North", folder_id="f1")
+        self.api.create(
+            workspace_id="w1",
+            owner_id="u1",
+            title="Entry",
+            body="body",
+            folder_id=folder.folder_id,
+            document_id="d1",
+        )
+
+        moved = self.api.update("d1", expected_version=1, move=True, folder_id=None)
+
+        self.assertIsNone(moved.folder_id)
+        self.assertEqual(moved.version, 2)
+
+    def test_create_rejects_folder_from_another_workspace(self) -> None:
+        self.api.create_folder(workspace_id="w2", name="Remote", folder_id="f2")
+
+        with self.assertRaises(WorkspaceMismatchError):
+            self.api.create(
+                workspace_id="w1",
+                owner_id="u1",
+                title="Entry",
+                body="body",
+                folder_id="f2",
+                document_id="d1",
+            )
+
+    def test_folder_ancestry_is_nearest_first(self) -> None:
+        self.api.create_folder(workspace_id="w1", name="Root", folder_id="f1")
+        self.api.create_folder(
+            workspace_id="w1", name="Branch", parent_id="f1", folder_id="f2"
+        )
+        self.api.create_folder(
+            workspace_id="w1", name="Leaf", parent_id="f2", folder_id="f3"
+        )
+
+        self.assertEqual(
+            tuple(folder.folder_id for folder in self.api.folder_ancestry("f3")),
+            ("f2", "f1"),
+        )
+
+    def test_descendant_listing_is_workspace_scoped_and_sorted(self) -> None:
+        self.api.create_folder(workspace_id="w1", name="Root", folder_id="f1")
+        self.api.create_folder(
+            workspace_id="w1", name="Child", parent_id="f1", folder_id="f2"
+        )
+        self.api.create_folder(workspace_id="w2", name="Other", folder_id="f3")
+        self._create("d2", "w1", "f2")
+        self._create("d1", "w1", "f1")
+        self._create("d3", "w2", "f3")
+
+        page = self.api.list("w1", folder_id="f1", include_descendants=True)
+
+        self.assertEqual(tuple(doc.document_id for doc in page.items), ("d1", "d2"))
+
+    def test_pagination_cursor_advances_without_duplicates(self) -> None:
+        for document_id in ("d3", "d1", "d2"):
+            self._create(document_id, "w1", None)
+
+        first = self.api.list("w1", limit=2)
+        second = self.api.list("w1", limit=2, cursor=first.next_cursor)
+
+        self.assertEqual(tuple(doc.document_id for doc in first.items), ("d1", "d2"))
+        self.assertEqual(tuple(doc.document_id for doc in second.items), ("d3",))
+        self.assertIsNone(second.next_cursor)
+
+    def test_invalid_pagination_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self.api.list("w1", limit=0)
+        with self.assertRaises(ValidationError):
+            self.api.list("w1", cursor="not-an-offset")
+        with self.assertRaises(ValidationError):
+            self.api.list("w1", limit=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            self.api.list("w1", cursor=1)  # type: ignore[arg-type]
+
+    def test_delete_checks_version_and_removes_document(self) -> None:
+        self._create("d1", "w1", None)
+        with self.assertRaises(ConflictError):
+            self.api.delete("d1", expected_version=2)
+
+        removed = self.api.delete("d1", expected_version=1)
+
+        self.assertEqual(removed.document_id, "d1")
+        with self.assertRaises(NotFoundError):
+            self.api.get("d1")
+
+    def test_document_activity_records_operations_in_order(self) -> None:
+        self._create("d1", "w1", None)
+        self.api.get("d1")
+        self.api.update("d1", expected_version=1, title="Renamed")
+        self.api.delete("d1")
+
+        actions = tuple(entry.action for entry in self.audit.entries(workspace_id="w1"))
+        self.assertEqual(actions, ("create", "read", "update", "delete"))
+        self.assertEqual(tuple(entry.sequence for entry in self.audit.entries()), (1, 2, 3, 4))
+
+    def test_audit_details_are_immutable_snapshots(self) -> None:
+        self._create("d1", "w1", None)
+        entry = self.audit.entries()[0]
+
+        with self.assertRaises(TypeError):
+            entry.details["version"] = 99  # type: ignore[index]
+
+        self.assertEqual(entry.details["version"], 1)
+
+    def test_repository_accepts_identical_idempotent_folder_put(self) -> None:
+        folder = Folder("f1", "w1", "Root", None, 1000)
+
+        self.assertEqual(self.repository.put_folder(folder), folder)
+        self.assertEqual(self.repository.put_folder(folder), folder)
+
+    def test_repository_rejects_replacement_with_stale_version(self) -> None:
+        original = Document("d1", "w1", "u1", None, "Title", "Body", 1, 10, 10)
+        self.repository.put_document(original)
+        replacement = Document("d1", "w1", "u1", None, "Title", "New", 2, 10, 20)
+        self.repository.replace_document(replacement, expected_version=1)
+
+        with self.assertRaises(ConflictError):
+            self.repository.replace_document(original, expected_version=1)
+
+    def _create(self, document_id: str, workspace_id: str, folder_id: str | None) -> Document:
+        return self.api.create(
+            workspace_id=workspace_id,
+            owner_id="u1",
+            title=document_id,
+            body="body",
+            folder_id=folder_id,
+            document_id=document_id,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

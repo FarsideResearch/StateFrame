@@ -11,11 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from engine_run import run_monitored
 
 from stateframe import runner
 from stateframe.engine.kernel_mutate_records import Journal
@@ -157,7 +158,8 @@ def _step(op: str, ident: str | None = None, args: dict | None = None) -> dict:
     return {"tool": "mutate", "required": True, "arguments": fields}
 
 
-def _writer_run(tmp_path: Path, *extra: str) -> tuple[Path, Path, dict]:
+def _writer_run(tmp_path: Path, *extra: str, max_turns: int = 20,
+                expected_exit_code: int = 0) -> tuple[Path, Path, dict]:
     from stateframe.scripted_endpoint import Script, serve
 
     repo = tmp_path / "repo"
@@ -180,27 +182,29 @@ def _writer_run(tmp_path: Path, *extra: str) -> tuple[Path, Path, dict]:
     environment = {**os.environ, "PYTHONPATH": str(SRC), "STATEFRAME_MUTATIONS": "authored",
                    "HOME": str(home), "STATEFRAME_HOME": str(home / ".stateframe")}
     try:
-        result = subprocess.run(
+        result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Append to notes.",
              "--target", "reader.py", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
-             "--model", "scripted", "--run-dir", str(run), "--quiet", "--max-turns", "20",
+             "--model", "scripted", "--run-dir", str(run), "--quiet", "--max-turns", str(max_turns),
              "--test-python", sys.executable, "--mutation-write", "notes.txt",
              "--check", "test_notes.py", *extra],
-            env=environment, capture_output=True, text=True, timeout=420)
+            env=environment, run_dir=run, expected_seconds=420, step="committed writer effect")
         script.assert_consumed()
     finally:
         server.shutdown()
         server.server_close()
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    assert result.returncode == expected_exit_code, result.stdout[-4000:] + result.stderr[-4000:]
     committed = [row for row in Journal(run).events() if row.get("kind") == "EFFECT_COMMITTED"]
     assert len(committed) == 1, committed
+    assert [(item["path"], item["pre_sha256"], item["post_sha256"])
+            for item in committed[0]["files"]] == [("notes.txt", _sha(PRE), _sha(POST))]
     return repo, run, json.loads((run / "summary.json").read_text())
 
 
 @pytest.mark.host_sandbox
 @pytest.mark.skipif(sys.platform != "linux", reason="mutation launches require the Linux sandbox")
 def test_committed_replace_of_existing_file_survives_finish(tmp_path):
-    repo, run, summary = _writer_run(tmp_path)
+    repo, run, summary = _writer_run(tmp_path, "--edit", "notes.txt")
     assert (run / "workspace" / "notes.txt").read_bytes() == POST
     assert (repo / "notes.txt").read_bytes() == PRE  # not in place: the original is untouched
     assert summary["check_outcome"] == "pass", summary.get("check_outcome")
@@ -210,8 +214,23 @@ def test_committed_replace_of_existing_file_survives_finish(tmp_path):
 @pytest.mark.host_sandbox
 @pytest.mark.skipif(sys.platform != "linux", reason="mutation launches require the Linux sandbox")
 def test_committed_replace_of_existing_file_survives_finish_in_place(tmp_path):
-    repo, run, summary = _writer_run(tmp_path, "--in-place")
+    repo, run, summary = _writer_run(tmp_path, "--edit", "notes.txt", "--in-place")
     assert (run / "workspace" / "notes.txt").read_bytes() == POST
     assert (repo / "notes.txt").read_bytes() == POST
     assert summary["check_outcome"] == "pass", summary.get("check_outcome")
     assert not _conflicts(run)
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.skipif(sys.platform != "linux", reason="mutation launches require the Linux sandbox")
+def test_committed_write_grant_does_not_unpin_visible_check_input(tmp_path):
+    repo, run, summary = _writer_run(tmp_path, "--in-place", max_turns=5, expected_exit_code=1)
+    assert (run / "workspace" / "notes.txt").read_bytes() == POST
+    assert (repo / "notes.txt").read_bytes() == PRE
+    assert summary["check_outcome"] == "pass"
+    assert summary["succeeded"] is False
+    assert summary["applied_in_place"] == []
+    request = json.loads((run / "wire" / "0005.request.json").read_text())
+    assert any(message["role"] == "tool" and
+               "test_notes.py::test_notes: pinned input notes.txt was edited" in message.get("content", "")
+               for message in request["messages"])

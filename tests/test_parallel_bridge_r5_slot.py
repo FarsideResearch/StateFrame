@@ -25,7 +25,7 @@ def _main_cleanup_finalbody() -> list[ast.stmt]:
     return outer.finalbody
 
 
-def test_unverified_child_cleanup_hands_slot_ownership_to_host() -> None:
+def test_unverified_child_cleanup_hands_slot_ownership_to_host(monkeypatch) -> None:
     class Session:
         containment_verified = False
 
@@ -37,6 +37,9 @@ def test_unverified_child_cleanup_hands_slot_ownership_to_host() -> None:
 
     released: list[int] = []
     handed_off: list[int] = []
+    checkpoint_finishes: list[bool] = []
+    monkeypatch.setitem(sys.modules, "kernel_checkpoint", SimpleNamespace(
+        finish_background_writer=lambda: checkpoint_finishes.append(True)))
     lease = SimpleNamespace(
         close=lambda: released.append(5555),
         handoff_to_host=lambda: handed_off.append(5555),
@@ -50,6 +53,9 @@ def test_unverified_child_cleanup_hands_slot_ownership_to_host() -> None:
         "result": {"result": "SUBMITTED"},
         "status": 0,
         "previous_term": None,
+        "teardown": None,
+        "_finish_checkpoint_writer": _child._finish_checkpoint_writer,
+        "SlotHandoffDurabilityError": parallel_resources.SlotHandoffDurabilityError,
         "signal": SimpleNamespace(SIGTERM=15, signal=lambda *args: None),
         "emit": lambda *args, **kwargs: events.append((args, kwargs)),
         "_reason_log": SimpleNamespace(emit_reason=lambda *args, **kwargs: None),
@@ -62,6 +68,7 @@ def test_unverified_child_cleanup_hands_slot_ownership_to_host() -> None:
     assert handed_off == [5555], "slot ownership must transfer to the resource host"
     assert namespace["result"] == {"result": "ENGINE_ERROR", "error": "ShellCleanupFailed"}
     assert namespace["status"] == 1
+    assert checkpoint_finishes == [True]
 
 
 def test_child_exit_keeps_handed_off_slot_unavailable_until_host_proof(

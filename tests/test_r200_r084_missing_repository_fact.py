@@ -19,6 +19,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
@@ -222,10 +223,13 @@ def _assert_retry_and_checkpoint_requalification(run):
     assert '"kind":"checkpoint_verified"' in engine_log
 
 
-def _run_and_resume(python, launcher, repo, run, script, env, *, interrupt_position=2,
+def _run_and_resume(python, launcher, repo, run, script, env, *, stable_tool_head,
+                    final_cache_layout, interrupt_position=2,
                     interrupt_when=None, interrupt_after_event=None, transport_retry_at=None,
                     interrupt_deadline=180, intercept_chat=None,
-                    task="Fix the pricing code so the tests pass."):
+                    task="Fix the pricing code so the tests pass.", profile_args=()):
+    env = {**env, "STATEFRAME_STABLE_TOOL_HEAD": stable_tool_head,
+           "STATEFRAME_FINAL_CACHE_LAYOUT": final_cache_layout}
     waiting, release = threading.Event(), threading.Event()
     original = script.next_call
     endpoint_errors = []
@@ -259,8 +263,8 @@ def _run_and_resume(python, launcher, repo, run, script, env, *, interrupt_posit
         script.next_call = interrupt_scripted_call
     with _provider(script, transport_retry_at=transport_retry_at,
                    intercept_chat=intercept if intercept_chat else None) as (endpoint, bodies):
-        process = subprocess.Popen(_run_args(python, launcher, repo, run, endpoint,
-                                             task=task, model=script.model), env=env,
+        command = _run_args(python, launcher, repo, run, endpoint, task=task, model=script.model)
+        process = subprocess.Popen([*command, *profile_args], env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + scaled(interrupt_deadline)
@@ -351,29 +355,30 @@ def test_r084_missing_repository_fact_off_request_bytes_match_pinned_099(tmp_pat
     assert_tree_imports(released, base / "src", Path(base.anchor))
     assert_tree_imports(tip_python, chain_tip / "src", Path(chain_tip.anchor))
     assert_tree_imports(candidate, _CURRENT / "src", Path(_CURRENT.anchor))
+
+    def run_historical(python, checkout, script, switch=None):
+        env = _environment(tmp_path, switch)
+        reference = base if checkout == _CURRENT else checkout
+        profile_args = historical_profile_args(checkout, reference, env)
+        return _run_and_resume(python, launcher, repo, run, script, env, transport_retry_at=9,
+                               profile_args=profile_args, stable_tool_head="on", final_cache_layout="on")
+
     release_script = StallingScript(stalled_document)
-    expected = _run_and_resume(
-        released, launcher, repo, run, release_script, _environment(tmp_path),
-        transport_retry_at=9)
+    expected = run_historical(released, base, release_script)
     assert release_script.stall_replies == 8
     _assert_retry_and_checkpoint_requalification(run)
     assert len(expected) >= 10, "parity fixture must sustain a repeated no-progress stall"
     assert expected[8] == expected[9], "transport retry must resend identical provider bytes"
     run.rename(tmp_path / "released-run")
     tip_script = StallingScript(stalled_document)
-    expected_tip = _run_and_resume(
-        tip_python, launcher, repo, run, tip_script, _environment(tmp_path),
-        transport_retry_at=9)
+    expected_tip = run_historical(tip_python, chain_tip, tip_script)
     assert tip_script.stall_replies == 8
     _assert_retry_and_checkpoint_requalification(run)
     assert expected_tip[8] == expected_tip[9]
     run.rename(tmp_path / "chain-tip-run")
     for switch in (None, "false"):
         candidate_script = StallingScript(stalled_document)
-        actual = _run_and_resume(
-            candidate, launcher, repo, run, candidate_script, _environment(tmp_path, switch),
-            transport_retry_at=9,
-        )
+        actual = run_historical(candidate, _CURRENT, candidate_script, switch)
         assert candidate_script.stall_replies == 8
         _assert_retry_and_checkpoint_requalification(run)
         assert actual == expected
@@ -430,6 +435,8 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
                    PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
         if switch is not None:
             env[_SWITCH] = switch
+        reference = base if checkout == _CURRENT else checkout
+        profile_args = historical_profile_args(checkout, reference, env)
         with CapacityEndpoint((CAPACITY_ERROR,)) as endpoint:
             result = subprocess.run(
                 [python, str(launcher), "run", "--repo", str(repo), "--task",
@@ -439,7 +446,7 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
                  "--runner-kind", "pytest", "--test-python", sys.executable,
                  "--target", "app.py", "--edit", "app.py", "--shell", "off",
                  "--no-project-hooks", "--no-instructions", "--timeout", "180",
-                 "--quiet", "--json"],
+                 "--quiet", "--json", *profile_args],
                 cwd=_CURRENT, env=env, capture_output=True, text=True, timeout=scaled(300),
             )
             bodies = tuple(endpoint.requests)
@@ -982,6 +989,7 @@ def test_r084_missing_repository_fact_on_path_is_bounded_and_idempotent(tmp_path
     run = tmp_path / "run"
     bodies = _run_and_resume(
         python, launcher, repo, run, script, _environment(tmp_path, "on"),
+        stable_tool_head="on", final_cache_layout="on",
         interrupt_position=script.stall_position,
         interrupt_when=lambda body: _MARKER.decode() in json.dumps(body, ensure_ascii=False),
         interrupt_after_event="requested_evidence_probe_trigger",

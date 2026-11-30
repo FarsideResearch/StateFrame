@@ -197,7 +197,6 @@ class FrozenRequestCounter:
     @classmethod
     def capture(cls, body: Mapping[str, object], meter: object,
                 tokens: int, method: str, request_id: str) -> FrozenRequestCounter:
-        from kernel_frame_optional_allocation import identity
         return cls(method, tokens, _serialized_chars(body),
                    _calibrated_ratio(meter), _body_identity(body),
                    meter.tokenizer_identity(body), request_id,
@@ -359,6 +358,7 @@ def _capture_carrier_roles(
     messages: Sequence[object],
     *,
     state_index: int,
+    task_index: int,
     suffix: Sequence[Mapping[str, object]],
     suffix_start: int,
     exchange_start: int,
@@ -378,7 +378,7 @@ def _capture_carrier_roles(
             if message.get("role") == "tool":
                 roles[index] = "newest_tool_result"
             continue
-        if state_index < index < suffix_start:
+        if task_index < index < suffix_start and index != state_index:
             if message.get("role") == "user":
                 roles[index] = "prepared_source"
             continue
@@ -532,11 +532,18 @@ def capture_candidate(
     final_layout = bool(physical_messages and physical_messages[-1].get("name") == FINAL_LAYOUT_NAME)
     location_map = semantic_index_map(physical_messages) if final_layout else None
     messages = semantic_messages(physical_messages) if final_layout else physical_messages
-    state_index = next(
-        i
-        for i, msg in enumerate(messages)
-        if str(msg.get("content") or "").startswith(STATE_HEADER + "\n")
-    )
+    certificate = getattr(capture, "_working_set_certificate", None)
+    if certificate is not None and certificate.snapshot.hero_source_evidence:
+        from kernel_stable_wire_ownership import request_frame_index
+
+        state_index = request_frame_index(messages, capture=capture)
+        task_index = next(i for i, message in enumerate(messages) if message.get("role") != "system")
+    else:
+        state_index = next(
+            i for i, msg in enumerate(messages)
+            if str(msg.get("content") or "").startswith(STATE_HEADER + "\n")
+        )
+        task_index = state_index - 1
     _payload, state = _state_payload(semantic_messages(messages)[state_index])
     frame = state["framefit5"]
     ledger_authority = allocation_ledger_authority(runtime, frame)
@@ -583,6 +590,7 @@ def capture_candidate(
     carrier_roles = _capture_carrier_roles(
         messages,
         state_index=state_index,
+        task_index=task_index,
         suffix=suffix,
         suffix_start=suffix_start,
         exchange_start=exchange_start,
@@ -592,7 +600,9 @@ def capture_candidate(
         source_plan, receipt, sources, carrier_roles, location_map,
     )
     carriers, facts = [], []
-    for index in range(state_index + 1, len(messages)):
+    for index in range(task_index + 1, len(messages)):
+        if index == state_index:
+            continue
         msg = messages[index]
         carrier_rows = locations.get(index, [])
         handles = [row["handle"] for row in carrier_rows]
@@ -646,7 +656,14 @@ def capture_candidate(
                 if row.get("status") == "DEFERRED"
             },
         }
-    return FrameRequestAllocation.create(
+    from dataclasses import asdict
+    from kernel_working_set_exact import frozen_byte_ceilings
+
+    ceilings = frozen_byte_ceilings(capture)
+    ceiling_inputs = (asdict(ceilings) if ceilings is not None and
+                      any(value is not None for value in
+                          (ceilings.transport, ceilings.provider_retry, ceilings.caller)) else None)
+    allocation = FrameRequestAllocation.create(
         identity={
             "request_lineage": old.identity["request_lineage"]
             if old
@@ -658,7 +675,7 @@ def capture_candidate(
             "product_revision": str(
                 binding.get("product_revision") or binding.get("artifact")
             ),
-            "task_digest": identity(messages[state_index - 1]),
+            "task_digest": identity(messages[task_index]),
             "journal_semantic_cutoff": identity(ledger_authority),
             "ledger_digest": identity(ledger_authority),
             "newest_exchange_digest": identity(exchange),
@@ -670,7 +687,7 @@ def capture_candidate(
             "measurement_identity": measurement_identity,
             "template_identity": identity(
                 {
-                    "systems": messages[: state_index - 1],
+                    "systems": messages[: task_index],
                     "body_parameters": {
                         k: v for k, v in body.items() if k not in {"messages", "tools"}
                     },
@@ -678,6 +695,7 @@ def capture_candidate(
             ),
             "tool_schema_digest": tools_digest,
             "host_byte_ceiling": HARD_MAX_REQUEST_BYTES,
+            **({"working_set_byte_ceilings": ceiling_inputs} if ceiling_inputs is not None else {}),
             "system_messages_digest": identity(
                 [dict(msg) for msg in messages if msg.get("role") == "system"]
             ),
@@ -685,7 +703,8 @@ def capture_candidate(
         },
         source_obligations=obligations,
         source_layout={
-            "task_message": copy.deepcopy(messages[state_index - 1]),
+            "task_message": copy.deepcopy(messages[task_index]),
+            **({"state_index": state_index} if state_index != task_index + 1 else {}),
             "current_user_facts": facts,
             "newest_user_suffix": suffix,
             "newest_user_suffix_start": suffix_start,
@@ -704,6 +723,12 @@ def capture_candidate(
             "body_digest": identity(body),
         },
     )
+    from kernel_length_cutoff import settle_empty_turn_recovery
+    settle_empty_turn_recovery(
+        getattr(capture, "journal", None), messages,
+        fitted_request_id=getattr(capture, "request_id", None),
+    )
+    return allocation
 
 
 class FrameFit5ImpossibleMinimum(RuntimeError):
@@ -800,6 +825,7 @@ def finalize_frame_candidate(
     _layout_reserve_floor: int = 0,
 ) -> dict[str, object]:
     """Apply initial replay authority atomically; unknown IDs use the plain fit."""
+    body = normalize_framefit5_candidate_body(body, capture=capture)
     from kernel_cache_layout_candidate import replay_stable_wire_decision, replay_stable_wire_reserves
     from kernel_stable_wire import mode as stable_wire_mode
 
@@ -832,6 +858,70 @@ def finalize_frame_candidate(
             runtime, capture, body, **kwargs, _initial_authority=False)
 
 
+def normalize_framefit5_candidate_body(
+        body: Mapping[str, object], *, capture: object = None, runtime: object = None,
+) -> Mapping[str, object]:
+    """Move late host facts using the request's structured frame ownership."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or any(
+            not isinstance(message, Mapping) for message in messages):
+        return body
+    from kernel_stateframe_framefit5 import (
+        FrameFit5Error, _is_volatile_tail_message, finalize_frame_only_wire_order,
+    )
+    from kernel_host_authorship import ledger_of, row_kinds, structural_class
+
+    ledger = ledger_of(capture) or ledger_of(runtime)
+    kinds = row_kinds(ledger, messages, capture=capture)
+    frame_indexes = [index for index, message in enumerate(messages)
+                     if kinds[index] == "state"
+                     or message.get("_stateframe_host_state") is True]
+    if not frame_indexes:
+        frame_indexes = [index for index in range(len(messages))
+                         if structural_class(messages, index, capture=capture) == "frame"]
+    if len(frame_indexes) != 1:
+        return body
+    tails = [index for index, message in enumerate(messages)
+             if isinstance(message, Mapping) and _is_volatile_tail_message(message)]
+    if len(tails) != 1 or tails[0] == len(messages) - 1:
+        return body
+    action_messages = [message for message in messages
+                       if message.get("role") in {"assistant", "tool"}]
+    tail_index = tails[0]
+    trailing = messages[tail_index + 1:]
+    if any(message.get("role") != "user" for message in trailing):
+        return body
+    if not action_messages:
+        normalized = [
+            *[copy.deepcopy(dict(message)) for message in messages[:tail_index]],
+            *[copy.deepcopy(dict(message)) for message in trailing],
+            copy.deepcopy(dict(messages[tail_index])),
+        ]
+    else:
+        from kernel_stateframe_f4 import latest_complete_tool_exchange
+
+        exchange = latest_complete_tool_exchange(messages)
+        if not exchange or action_messages != list(exchange):
+            return body
+        exchange_start = next(
+            index for index, message in enumerate(messages)
+            if message is exchange[0]
+        )
+        exchange_end = exchange_start + len(exchange)
+        if any(message.get("role") != "user" for message in messages[exchange_end:]):
+            return body
+        try:
+            normalized = finalize_frame_only_wire_order(messages)
+        except FrameFit5Error:
+            # Leave malformed candidates for the existing product validator to reject.
+            return body
+    if normalized == messages:
+        return body
+    candidate = dict(body)
+    candidate["messages"] = normalized
+    return candidate
+
+
 def _finalize_frame_candidate(
     runtime: object,
     capture: object,
@@ -856,6 +946,7 @@ def _finalize_frame_candidate(
         _wire_bytes,
     )
     from kernel_request_diet import RequestTokenMeter
+    from kernel_request_measurement import prompt_estimate_over_limit
     from kernel_request_source_window import (
         verify_final_source_delivery,
         source_delivery_satisfied,
@@ -957,6 +1048,20 @@ def _finalize_frame_candidate(
         and active.capacity.get("measurement_identity") != "tokenize"
         else HARD_MAX_REQUEST_BYTES
     )
+    from dataclasses import replace
+    from kernel_working_set_exact import collect_byte_ceilings, recovery_enabled
+
+    ceilings = None
+    if recovery_enabled():
+        ceilings = collect_byte_ceilings(capture, calibrated=estimated_byte_limit)
+        if byte_ceiling is not None:
+            if type(byte_ceiling) is not int or byte_ceiling < 0:
+                raise FrameRequestAllocationError("final byte ceiling must be a nonnegative integer")
+            caller = ceilings.caller
+            ceilings = replace(ceilings, caller=byte_ceiling if caller is None
+                               else min(caller, byte_ceiling))
+        capture._working_set_byte_ceilings = ceilings
+        estimated_byte_limit = ceilings.release_cap
     capacity_retry_limits = getattr(capture, "_capacity_retry_limits", None)
     if capacity_retry_limits is not None:
         estimated_byte_limit = min(
@@ -1002,12 +1107,15 @@ def _finalize_frame_candidate(
             limit = _lean_request_limits(candidate, FREE_STAGE, exact_tokenizer=True)[0]
         else:
             limit = estimated_byte_limit
-        if byte_ceiling is not None:
-            if type(byte_ceiling) is not int or byte_ceiling < 0:
-                raise FrameRequestAllocationError("final byte ceiling must be a nonnegative integer")
-            limit = min(limit, byte_ceiling)
-        if capacity_retry_limits is not None:
-            limit = min(limit, capacity_retry_limits.max_request_bytes)
+        if ceilings is not None:
+            limit = ceilings.exact_cap(limit)
+        else:
+            if byte_ceiling is not None:
+                if type(byte_ceiling) is not int or byte_ceiling < 0:
+                    raise FrameRequestAllocationError("final byte ceiling must be a nonnegative integer")
+                limit = min(limit, byte_ceiling)
+            if capacity_retry_limits is not None:
+                limit = min(limit, capacity_retry_limits.max_request_bytes)
         return min(limit, layout_byte_ceiling) if layout_byte_ceiling is not None else limit
 
     layout_token_reserve = 0
@@ -1035,7 +1143,143 @@ def _finalize_frame_candidate(
 
     from kernel_stateframe_f4 import latest_complete_tool_exchange
     semantic = getattr(capture, "_framefit5_semantic_messages", body["messages"])
-    from kernel_stateframe_framefit5 import _task_and_latest_turn
+    from kernel_stateframe_framefit5 import (
+        _is_volatile_tail_message, _task_and_latest_turn,
+    )
+    from kernel_length_cutoff import (
+        WORKING_NOTE_HEADER, _has_working_note_header, is_working_note,
+        working_note_with_tail_bytes,
+    )
+    def is_framefit_working_note(message: Mapping[str, object]) -> bool:
+        return is_working_note(message) or _has_working_note_header(message)
+
+    working_note_template = next(
+        (copy.deepcopy(dict(message)) for message in reversed(semantic)
+         if isinstance(message, Mapping) and is_framefit_working_note(message)),
+        None,
+    )
+    working_note_semantic_index = next(
+        (index for index, message in enumerate(semantic)
+         if isinstance(message, Mapping) and is_framefit_working_note(message)),
+        None,
+    )
+    working_note_tail_bytes = 0
+    if (working_note_template is not None
+            and isinstance(working_note_template.get("content"), str)
+            and str(working_note_template["content"]).startswith(WORKING_NOTE_HEADER)):
+        working_note_tail_bytes = len(
+            str(working_note_template["content"])[len(WORKING_NOTE_HEADER):].encode("utf-8")
+        )
+
+    def set_working_note_tail_in(
+        messages: object, tail_bytes: int, *, semantic_messages: bool = False,
+    ) -> None:
+        if not isinstance(messages, list):
+            return
+        positions = [index for index, message in enumerate(messages)
+                     if isinstance(message, Mapping) and is_framefit_working_note(message)]
+        if tail_bytes <= 0:
+            for index in reversed(positions):
+                messages.pop(index)
+            return
+        if working_note_template is None:
+            return
+        note = working_note_with_tail_bytes(working_note_template, tail_bytes)
+        if note is None:
+            for index in reversed(positions):
+                messages.pop(index)
+            return
+        if positions:
+            messages[positions[0]] = note
+            for index in reversed(positions[1:]):
+                messages.pop(index)
+            if not semantic_messages:
+                tail_index = next(
+                    (index for index, message in enumerate(messages)
+                     if _is_volatile_tail_message(message)),
+                    None,
+                )
+                if tail_index is not None and positions[0] > tail_index:
+                    messages.pop(positions[0])
+                    exchange = latest_complete_tool_exchange(messages) or ()
+                    insert_at = None
+                    if exchange:
+                        insert_at = next(
+                            (index for index in range(len(messages) - len(exchange) + 1)
+                             if messages[index:index + len(exchange)] == list(exchange)),
+                            None,
+                        )
+                    if insert_at is None:
+                        insert_at = next(
+                            (index for index, message in enumerate(messages)
+                             if _is_volatile_tail_message(message)),
+                            len(messages),
+                        )
+                    messages.insert(insert_at, note)
+            return
+        if semantic_messages and working_note_semantic_index is not None:
+            messages.insert(min(working_note_semantic_index, len(messages)), note)
+            return
+        suffix = getattr(capture, "_framefit5_newest_user_suffix", ())
+        insert_at = next(
+            (index for index, message in enumerate(messages)
+             if any(message == suffix_message for suffix_message in suffix)),
+            None,
+        )
+        if insert_at is None:
+            exchange = latest_complete_tool_exchange(messages) or ()
+            if exchange:
+                insert_at = next(
+                    (index for index in range(len(messages) - len(exchange) + 1)
+                     if messages[index:index + len(exchange)] == list(exchange)),
+                    None,
+                )
+            if insert_at is None:
+                insert_at = next(
+                    (index for index, message in enumerate(messages)
+                     if _is_volatile_tail_message(message)),
+                    len(messages),
+                )
+        messages.insert(insert_at, note)
+
+    def set_working_note_tail(value: Mapping[str, object], tail_bytes: int) -> None:
+        messages = value.get("messages")
+        set_working_note_tail_in(messages, tail_bytes)
+        if messages is not semantic:
+            set_working_note_tail_in(semantic, tail_bytes, semantic_messages=True)
+
+    def fit_working_note(value: Mapping[str, object]) -> bool:
+        """Spend available frame capacity on notes only after product content."""
+        if working_note_template is None or working_note_tail_bytes <= 0:
+            return False
+
+        def fits() -> bool:
+            wire_size = len(_wire_bytes(value))
+            method = frozen_method()
+            if wire_size > request_byte_limit(method):
+                return False
+            tokens = fitted_request_tokens(value, wire_bytes=wire_size)
+            if tokens > token_limit:
+                return False
+            return frame_tokens(value, wire_bytes=wire_size) <= runtime.frame_ceiling
+
+        set_working_note_tail(value, working_note_tail_bytes)
+        if fits():
+            return True
+        set_working_note_tail(value, 0)
+        if not fits():
+            return False
+        low, high = 0, working_note_tail_bytes
+        while low < high:
+            middle = (low + high + 1) // 2
+            set_working_note_tail(value, middle)
+            if fits():
+                low = middle
+            else:
+                high = middle - 1
+        set_working_note_tail(value, low)
+        return low > 0
+
     protected = [
         getattr(capture, "_framefit5_task_message", None) or _task_and_latest_turn(semantic)[0],
         *getattr(capture, "_framefit5_newest_user_suffix", ()),
@@ -1063,6 +1307,7 @@ def _finalize_frame_candidate(
         from kernel_stateframe_capacity import fit_protected_frame
         from kernel_execution_reply_budget import fit_execution_replies, project_execution_delivery
 
+        fit_working_note(candidate)
         fit_execution_replies(
             candidate, max_request_bytes=request_byte_limit(frozen_method()),
             measure_bytes=lambda: _wire_bytes(candidate),
@@ -1124,6 +1369,7 @@ def _finalize_frame_candidate(
         # byte ceiling is needed before source qualification.
         for _ in range(2):
             compact_history(allow_read_body_eviction=False)
+            fit_working_note(candidate)
             limit = request_byte_limit(frozen_method())
             _graceful_trim_optional_messages(
                 candidate,
@@ -1134,7 +1380,9 @@ def _finalize_frame_candidate(
                 max_request_tokens=(max(1, token_limit - _TOKEN_FIT_RESERVE)
                                     if use_meter_for_frame else token_limit),
                 measure_request_tokens=effective_tokens,
+                final_frame_fit=True,
             )
+            fit_working_note(candidate)
             # Head/site overhead and read-result truth share this same protected
             # envelope. First compact losslessly, then spend optional source
             # overhead, then allow an owed read body to retire under pressure.
@@ -1145,6 +1393,7 @@ def _finalize_frame_candidate(
                 exact_tokenizer=verified_envelope(frozen_method()),
             )
             compact_history(allow_read_body_eviction=True)
+            fit_working_note(candidate)
             current_limit = request_byte_limit(frozen_method())
             if current_limit == limit:
                 break
@@ -1292,6 +1541,13 @@ def _finalize_frame_candidate(
     )
     from kernel_stateframe_capacity import within_protected_capacity
 
+    def estimated_minimum_fits(size, tokens, method, frame_count):
+        estimate_limit = min(token_limit, runtime.frame_ceiling) if use_meter_for_frame else token_limit
+        return (prompt_estimate_over_limit(tokens, estimate_limit, method)
+                and size <= request_byte_limit(method)
+                and (use_meter_for_frame or frame_count <= runtime.frame_ceiling)
+                and within_protected_capacity(candidate, protected))
+
     prepared_source_candidates: dict[
         int, tuple[Mapping[str, object], int | None, tuple[int, str] | None]
     ] = {}
@@ -1322,6 +1578,7 @@ def _finalize_frame_candidate(
         return limit
 
     def source_candidate_nonfit(trial: Mapping[str, object]) -> bool:
+        fit_working_note(trial)
         if (type(meter) is not RequestTokenMeter
                 or "measure" in getattr(meter, "__dict__", {})
                 or "_measure_with_wire_bytes" in getattr(meter, "__dict__", {})):
@@ -1342,6 +1599,7 @@ def _finalize_frame_candidate(
         return False
 
     def source_windows_fit(trial: Mapping[str, object]) -> bool:
+        fit_working_note(trial)
         prepared = prepared_source_candidates.pop(id(trial), None)
         if prepared is not None and prepared[0] is trial:
             if prepared[1] is None:
@@ -1580,6 +1838,8 @@ def _finalize_frame_candidate(
             # of recent pages that the actual remaining capacity permits.
             if base_fits:
                 break
+            if estimated_minimum_fits(request_bytes, tokens, method, frame_token_count):
+                break
             # Only the terminal minimum path may relax the legacy protected
             # byte estimate. A frozen "tokenize" label can survive a later
             # tokenizer outage, so require fresh exact proof for this body.
@@ -1738,12 +1998,24 @@ def _finalize_frame_candidate(
     else:
         request_bytes = len(candidate_wire)
     if tokens > token_limit or request_bytes > byte_limit:
-        raise FrameFit5ImpossibleMinimum({
-            "request_bytes": request_bytes, "prompt_tokens": tokens,
-            "measure_method": method, "max_request_bytes": byte_limit,
-            "max_prompt_tokens": token_limit,
-            "layout_token_reserve": layout_token_reserve,
-        })
+        # The terminal estimate is advisory. Keep the proven minimum and bind
+        # it below with the same source and typed-frame state used for any fit.
+        if estimated_minimum_fits(
+                request_bytes, tokens, method,
+                frame_tokens(candidate, wire_bytes=request_bytes)):
+            emit = getattr(getattr(capture, "journal", None), "emit", None)
+            if callable(emit):
+                emit("estimated_prompt_minimum_sent",
+                     producer="kernel_final_wire_allocation", request_id=capture.request_id,
+                     prompt_tokens=tokens, max_prompt_tokens=token_limit,
+                     request_bytes=request_bytes, max_request_bytes=byte_limit, dispatch=False)
+        else:
+            raise FrameFit5ImpossibleMinimum({
+                "request_bytes": request_bytes, "prompt_tokens": tokens,
+                "measure_method": method, "max_request_bytes": byte_limit,
+                "max_prompt_tokens": token_limit,
+                "layout_token_reserve": layout_token_reserve,
+            })
     # Bind the fitted body while retaining the method and ratio captured before
     # trimming. Later tokenizer availability cannot change this allocation.
     carry_final_request_tokens(candidate, capture, tokens)

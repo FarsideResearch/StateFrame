@@ -1,0 +1,131 @@
+from datetime import datetime, timedelta, timezone
+from dataclasses import FrozenInstanceError, replace
+import unittest
+
+from quota_core import (
+    InMemoryQuotaStore,
+    InvalidAccount,
+    InvalidAmount,
+    InvalidClockValue,
+    QuotaExceeded,
+    QuotaLedger,
+    QuotaPolicy,
+)
+from quota_core.reporting import format_summary, snapshot_record
+
+
+class MutableClock:
+    def __init__(self, value):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = MutableClock(datetime(2025, 3, 2, 12, tzinfo=timezone.utc))
+        self.store = InMemoryQuotaStore()
+        self.ledger = QuotaLedger(
+            QuotaPolicy(limit=10, window_seconds=60),
+            store=self.store,
+            clock=self.clock,
+        )
+
+    def test_empty_snapshot_does_not_create_an_account(self):
+        result = self.ledger.snapshot("learner-a")
+        self.assertEqual((result.used, result.remaining), (0, 10))
+        self.assertEqual(self.store.account_count(), 0)
+
+    def test_record_usage_returns_updated_snapshot(self):
+        result = self.ledger.record_usage("learner-a", 4)
+        self.assertEqual((result.used, result.remaining), (4, 6))
+        self.assertEqual(self.ledger.snapshot("learner-a"), result)
+
+    def test_exact_limit_is_allowed(self):
+        result = self.ledger.record_usage("learner-a", 10)
+        self.assertTrue(result.exhausted)
+        self.assertEqual(result.remaining, 0)
+
+    def test_over_limit_charge_is_rejected_without_partial_usage(self):
+        self.ledger.record_usage("learner-a", 8)
+        with self.assertRaises(QuotaExceeded) as caught:
+            self.ledger.record_usage("learner-a", 3)
+        self.assertEqual(caught.exception.remaining, 2)
+        self.assertEqual(self.ledger.snapshot("learner-a").used, 8)
+
+    def test_windows_roll_forward_without_carrying_usage(self):
+        self.ledger.record_usage("learner-a", 8)
+        self.clock.value += timedelta(seconds=60)
+        result = self.ledger.snapshot("learner-a")
+        self.assertEqual(result.used, 0)
+        self.assertEqual(result.remaining, 10)
+
+    def test_accounts_have_independent_totals(self):
+        self.ledger.record_usage("learner-a", 7)
+        self.ledger.record_usage("learner-b", 2)
+        self.assertEqual(self.ledger.snapshot("learner-a").used, 7)
+        self.assertEqual(self.ledger.snapshot("learner-b").used, 2)
+
+    def test_zero_limit_never_accepts_a_positive_charge(self):
+        zero = QuotaLedger(QuotaPolicy(limit=0, window_seconds=60), clock=self.clock)
+        with self.assertRaises(QuotaExceeded):
+            zero.record_usage("learner-a", 1)
+
+    def test_invalid_account_and_amount_are_rejected(self):
+        for account in ("", "   ", None):
+            with self.subTest(account=account), self.assertRaises(InvalidAccount):
+                self.ledger.snapshot(account)
+        for amount in (0, -1, True, 1.5):
+            with self.subTest(amount=amount), self.assertRaises(InvalidAmount):
+                self.ledger.record_usage("learner-a", amount)
+
+    def test_reporting_is_json_compatible_and_compact(self):
+        snap = self.ledger.record_usage("learner-a", 3)
+        record = snapshot_record(snap)
+        self.assertEqual(record["remaining"], 7)
+        self.assertEqual(record["used"], 3)
+        self.assertIn("3/10 used", format_summary(snap))
+
+    def test_naive_clock_is_rejected_without_writing_usage(self):
+        bad_clock = QuotaLedger(
+            QuotaPolicy(limit=10, window_seconds=60),
+            store=self.store,
+            clock=lambda: datetime(2025, 1, 1),
+        )
+        with self.assertRaises(InvalidClockValue):
+            bad_clock.record_usage("learner-a", 1)
+        self.assertEqual(self.store.read("learner-a").windows, {})
+
+    def test_invalid_store_contract_is_rejected_at_construction(self):
+        with self.assertRaises(TypeError):
+            QuotaLedger(
+                QuotaPolicy(limit=10, window_seconds=60),
+                store=object(),
+                clock=self.clock,
+            )
+
+    def test_account_identifiers_are_preserved_exactly(self):
+        self.ledger.record_usage(" account ", 2)
+        self.ledger.record_usage("account", 3)
+        self.assertEqual(self.ledger.snapshot(" account ").used, 2)
+        self.assertEqual(self.ledger.snapshot("account").used, 3)
+
+    def test_snapshot_is_immutable_and_rejects_inconsistent_window_keys(self):
+        snapshot = self.ledger.snapshot("learner-a")
+        with self.assertRaises(FrozenInstanceError):
+            snapshot.used = 2
+        with self.assertRaises(ValueError):
+            replace(snapshot, window_key="not-the-start")
+        with self.assertRaises(ValueError):
+            replace(snapshot, window_end=snapshot.window_start)
+
+    def test_snapshot_never_reports_negative_remaining_if_usage_exceeds_limit(self):
+        snapshot = self.ledger.snapshot("learner-a")
+        over_limit = replace(snapshot, used=snapshot.limit + 1)
+        self.assertEqual(over_limit.remaining, 0)
+        self.assertTrue(over_limit.exhausted)
+
+
+if __name__ == "__main__":
+    unittest.main()

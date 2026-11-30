@@ -1,6 +1,8 @@
 """Opaque output spends only the space left by the authoritative frame."""
 import copy
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -11,7 +13,8 @@ from test_agent_tools import host as host
 
 
 @pytest.mark.parametrize("name", ["shell", "job_output", "job_wait", "sample_tool"])
-def test_near_budget_frame_and_flood_preserve_authority_and_tape(host, name):
+def test_near_budget_frame_and_flood_preserve_authority_and_tape(host, name, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     from types import SimpleNamespace
     from kernel_tool_tape import tape_for_run
     hub, process, _ = host
@@ -70,6 +73,50 @@ def test_near_budget_frame_and_flood_preserve_authority_and_tape(host, name):
     assert fit_execution_replies(body, max_request_bytes=500000, measure_bytes=lambda: _wire_bytes(body),
         max_request_tokens=token_limit, measure_tokens=lambda: meter.measure(body)[0]) == ()
     assert body == before
+
+
+@pytest.mark.host_sandbox
+def test_default_allocator_fits_real_execution_reply_and_keeps_tape(tmp_path):
+    from enginecheck import Scenario, run
+    from kernel_tool_tape import ToolTape
+
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    example = examples / "discount_bug"
+    files = {path.relative_to(example).as_posix(): path.read_bytes()
+             for path in example.rglob("*.py")}
+    flood_line = '雪\\"\n'
+    files["flood.py"] = f'print("HEAD " + {flood_line!r} * 12000 + " TAIL")\n'.encode()
+    script = json.loads((examples / "discount_bug.script.json").read_bytes())
+    shell = {"tool": "shell", "required": True, "arguments": {"command": "python3 flood.py"}}
+    budget = 14_000
+    trace = run(Scenario(
+        files=files, task="Fix the pricing code so the tests pass.",
+        steps=[shell, *script["steps"]], switches={"STATEFRAME_PROMPT_BUDGET": str(budget)},
+        cli_args=("--no-run-env",),
+    ), tmp_path)
+    assert trace.exit_code == 0, trace.output
+    assert "STATEFRAME_WORKING_SET_ALLOCATOR" not in trace.switches
+    request = trace.request_json[1]
+    assert any((row.get("content") or "").startswith("[StateFrame]\n")
+               for row in request["messages"])
+    [reply] = [row for row in request["messages"] if row["role"] == "tool"]
+    call_id = reply["tool_call_id"]
+    [call] = [call for row in request["messages"] for call in row.get("tool_calls", ())
+              if call["id"] == call_id]
+    assert call["function"]["name"] == "shell"
+    record = ToolTape(trace.run_dir).lookup(call_id)
+    assert record is not None and record.completed and record.exit_code == 0
+    assert record.observation and len(reply["content"]) < len(record.observation)
+    assert "[execution output delivery:" not in record.observation
+    assert "[execution output delivery:" in reply["content"]
+    assert "observation bytes omitted" in reply["content"]
+    assert all(text in reply["content"] for text in ("exit 0", "HEAD ", " TAIL"))
+    assert hashlib.sha256(record.observation.encode()).hexdigest() in reply["content"]
+    digest = hashlib.sha256(trace.requests[1]).hexdigest()
+    [capacity] = [row for row in trace.events if row["kind"] == "working_set_capacity"
+                  and row["body_sha256"] == digest]
+    assert capacity["measurement_method"] == "tokenize"
+    assert capacity["prompt_tokens"] <= capacity["prompt_limit"] == budget
 
 
 def test_multi_call_budget_and_non_execution_results_are_preserved():

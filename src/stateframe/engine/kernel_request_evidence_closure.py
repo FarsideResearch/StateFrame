@@ -16,7 +16,7 @@ import stat
 import unicodedata
 from functools import lru_cache
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable
@@ -805,6 +805,17 @@ def _safe_path(root: Path, raw: str, *, root_resolved: Path | None = None) -> st
         return None
 
 
+def read_product_source_text(path: Path) -> str:
+    """Read the UTF-8 wire source without normalizing its line endings in HERO."""
+    import os
+    from kernel_endpoint_size import HERO_OUTPUT_ENV
+    from kernel_read_receipts import source_first_enabled
+
+    if HERO_OUTPUT_ENV in os.environ and source_first_enabled():
+        return path.read_bytes().decode("utf-8")
+    return path.read_text(encoding="utf-8")
+
+
 def _read_source(root: Path, relative: str, *, root_resolved: Path | None = None) -> tuple[str, str | None]:
     safe = _safe_path(root, relative, root_resolved=root_resolved)
     if safe is None:
@@ -813,7 +824,7 @@ def _read_source(root: Path, relative: str, *, root_resolved: Path | None = None
     try:
         if not path.is_file():
             return "ABSENT", None
-        return "PRESENT", path.read_text(encoding="utf-8")
+        return "PRESENT", read_product_source_text(path)
     except (OSError, UnicodeError):
         return "UNAVAILABLE", None
 
@@ -1310,6 +1321,37 @@ class SourceClosure:
 CLOSURE_SCAN_LIMIT = "closure_scan_limit"
 
 
+def _compact_units(units: Sequence[SpanNeed], max_units: int) -> list[SpanNeed]:
+    """Cover repeated evidence with exact spans, joining the smallest gaps first."""
+    groups: dict[tuple[str, str, str, int, str], list[SpanNeed]] = {}
+    for unit in units:
+        key = (unit.path, unit.role, unit.reason, unit.priority, unit.token)
+        spans = groups.setdefault(key, [])
+        if spans and unit.start_line <= spans[-1].end_line + 1:
+            spans[-1] = replace(spans[-1], end_line=max(unit.end_line, spans[-1].end_line))
+        else:
+            spans.append(unit)
+    excess = sum(map(len, groups.values())) - max_units
+    if excess > 0:
+        gaps = sorted(right.start_line - left.end_line - 1
+                      for spans in groups.values()
+                      for left, right in zip(spans, spans[1:]))
+        if gaps:
+            # Use the same gap allowance for every file. Equal gaps carry
+            # equal costs regardless of path order.
+            gap = gaps[min(len(gaps), excess) - 1]
+            for key, spans in groups.items():
+                merged = [spans[0]]
+                for unit in spans[1:]:
+                    if unit.start_line <= merged[-1].end_line + gap + 1:
+                        merged[-1] = replace(merged[-1], end_line=unit.end_line)
+                    else:
+                        merged.append(unit)
+                groups[key] = merged
+    return sorted((unit for spans in groups.values() for unit in spans),
+                  key=lambda unit: (unit.priority, unit.path, unit.start_line, unit.end_line, unit.role))
+
+
 def omission_blocks_delivery(row: object, selected_paths: set[str] | frozenset[str]) -> bool:
     """Whether a closure omission row is an undelivered source debt.
 
@@ -1332,7 +1374,9 @@ def build_source_closure(root: Path, paths: Sequence[str], ticket: TicketIdentit
                          *, target_path: str = "", max_files: int = 12,
                          max_units: int = 96,
                          parent_sources: Mapping[str, str] | None = None,
-                         watch: SourceClosureWatch | None = None) -> SourceClosure:
+                         join_revisions: tuple[tuple[str, str], ...] = (),
+                         watch: SourceClosureWatch | None = None,
+                         compact_units: bool = False) -> SourceClosure:
     identity = ticket if isinstance(ticket, TicketIdentity) else TicketIdentity("task:anonymous", ticket)
     root_resolved = root.resolve()
     safe_path_cache: dict[str, str | None] = {}
@@ -1450,6 +1494,17 @@ def build_source_closure(root: Path, paths: Sequence[str], ticket: TicketIdentit
 
     priorities = {path: source_priority(path) for path in ordered}
     ordered.sort(key=priorities.__getitem__)
+    if join_revisions:
+        # Join current, authorized reads to the original query. An older
+        # receipt may neither introduce a path nor select a new revision.
+        joined = set()
+        allowed = set(ordered)
+        for path, revision in join_revisions:
+            if path in allowed:
+                state, source = read_source(path)
+                if state == "PRESENT" and source is not None and source_revision(source) == revision:
+                    joined.add(path)
+        ordered.sort(key=lambda path: (path != target_path, path not in joined))
     priority_by_path = {path: priority[0] for path, priority in priorities.items()}
     lexical: list[dict[str, object]] = []
     units: list[SpanNeed] = []
@@ -1534,6 +1589,8 @@ def build_source_closure(root: Path, paths: Sequence[str], ticket: TicketIdentit
         if unit.key() not in seen:
             seen.add(unit.key())
             deduped.append(unit)
+    if compact_units and len(deduped) > max_units:
+        deduped = _compact_units(deduped, max_units)
     if len(deduped) > max_units:
         for unit in deduped[max_units:]:
             omissions.append({"path": unit.path, "range": f"{unit.start_line}-{unit.end_line}",

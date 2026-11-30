@@ -145,6 +145,7 @@ def test_explicitly_disabled_e28_switches_preserve_every_base_request(tmp_path, 
     import sys
     from pathlib import Path
 
+    from _hero_profile import historical_profile_args
     from _stateframe_home import isolated_stateframe_home
     from tools.pinned_tree import pinned_tree
 
@@ -172,8 +173,9 @@ from test_request_determinism import EXAMPLES, _run_scripted_example
 with pytest.MonkeyPatch.context() as patch:
     patch.setenv("SF_LAB_DETFIX3", "on")
     patch.setattr(runner.test_interpreter, "choose", lambda *a, **kw: (sys.executable, "parity"))
+    options = {"profile": Path(sys.argv[2])} if len(sys.argv) > 2 else {}
     hashes, _, _ = _run_scripted_example(patch, "discount_bug", EXAMPLES["discount_bug"],
-                                          Path(sys.argv[1]))
+                                          Path(sys.argv[1]), **options)
 print(json.dumps(hashes))
 """
     hashes = []
@@ -182,10 +184,12 @@ print(json.dumps(hashes))
         env["STATEFRAME_HOME"] = isolated_stateframe_home()
         env["PYTHONPATH"] = os.pathsep.join(str(tree / subdir)
                                             for subdir in ("tests", "src", "src/stateframe/engine"))
+        args = [sys.executable, "-c", driver, str(tmp_path / label)]
         if label == "candidate":
             env.update(dict.fromkeys(e28_switches, "off"))
-        result = subprocess.run([sys.executable, "-c", driver, str(tmp_path / label)],
-                                cwd=tree, env=env, capture_output=True, text=True, timeout=600)
+            _, profile = historical_profile_args(tree, base, env)
+            args.append(profile)
+        result = subprocess.run(args, cwd=tree, env=env, capture_output=True, text=True, timeout=600)
         assert result.returncode == 0, result.stderr[-4000:]
         hashes.append(json.loads(result.stdout.splitlines()[-1]))
     assert hashes[0] and hashes[0] == hashes[1]

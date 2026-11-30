@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _journal import journal_bytes
+
 import kernel_working_set_state as ws
 import kernel_working_set_stop as stop
 from kernel_continuation_journal import ContinuationJournal
@@ -21,7 +23,10 @@ from stateframe import outcomes, resume, runner
 from test_working_set_state import capture
 
 ROOT = Path(__file__).resolve().parents[1]
-FLOOR_REASONS = {stop.ReasonCode.MANDATORY_ENVELOPE_OVER_CAP, stop.ReasonCode.FLOOR_INFEASIBLE}
+FLOOR_REASONS = {stop.ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP,
+                 stop.ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP,
+                 stop.ReasonCode.MANDATORY_ENVELOPE_OVER_CAP,
+                 stop.ReasonCode.FLOOR_INFEASIBLE, stop.ReasonCode.NO_PROGRESS}
 NON_FLOOR_REASONS = tuple(reason for reason in stop.ReasonCode if reason not in FLOOR_REASONS)
 
 
@@ -94,7 +99,10 @@ def test_order_and_failed_durable_emit(tmp_path, monkeypatch, reason):
     monkeypatch.setattr(journal, "emit", emit)
     def record_problem(runtime, problem):
         assert runtime.working_set_state.suspension is not None
-        assert problem["reason_code"] == "WORKING_SET_ALLOCATION_BLOCKED"
+        expected = ("WORKING_SET_ALLOCATION_BLOCKED" if reason is None else
+                    "PREPARATION_CONTRACT_FAILURE" if reason is stop.ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED
+                    else reason.value)
+        assert problem["reason_code"] == expected
         order.append("problem")
     monkeypatch.setattr(stop, "record_problem", record_problem)
     try:
@@ -161,27 +169,38 @@ def test_injected_worker_finish_and_engine_end(tmp_path, reason):
             else:
                 from kernel_working_set_live import _blocked
                 from kernel_working_set_prepare import Blocked, Measurement, Trial
+                from kernel_working_set_stop import MandatoryEnvelopeProof
                 snapshot = SimpleNamespace(request_id="unsent-request", due_ordinal=1,
                                            snapshot_digest="a" * 64)
                 trials = ()
                 if reason == stop.ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED:
                     trials = (Trial("c" * 64, "d" * 64, 80,
                         Measurement(101, 50, "tokenize"), ("prompt_tokens",)),)
-                _blocked(rt, snapshot, Blocked(reason, 0, 0, 100, (), trials=trials))
+                proof = (MandatoryEnvelopeProof(b"xx", 1, (("fixed", 2),))
+                         if reason == stop.ReasonCode.FLOOR_INFEASIBLE else None)
+                _blocked(rt, snapshot, Blocked(reason, 2 if proof else 0,
+                    2 if proof else 0, 1 if proof else 100, (("fixed", 2),) if proof else (),
+                    trials=trials, proof=proof))
         document = caught.value.suspension.document()
-        assert document["reason_code"] == (reason or suspension().reason_code).value
+        expected_reason = (stop.ReasonCode.PREPARATION_CONTRACT_FAILURE
+                           if reason == stop.ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED else reason)
+        assert document["reason_code"] == (expected_reason or suspension().reason_code).value
         saved = ws.state_for(rt).checkpoint()
         assert ws.WorkingSetState.from_checkpoint(json.loads(json.dumps(saved))).checkpoint() == saved
-        rows = [json.loads(line) for line in journal.path.read_bytes().splitlines()]
+        rows = [json.loads(line) for line in journal_bytes(journal.path).splitlines()]
         assert ws.reconstruct(rows).checkpoint() == saved
         blocked, = [row for row in rows if row["kind"] == "working_set_blocked"]
         assert blocked["suspension"] == document
-        if reason is not None:
+        if reason is not None and reason != stop.ReasonCode.FLOOR_INFEASIBLE:
             assert document["proof"] is None
             assert document["minimum_policy_candidate_ref"] is None
             assert "mandatory_envelope_blob_ref" not in blocked
             assert document["violated_limits"] == (
                 ["prompt_tokens"] if reason == stop.ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED else [])
+        if reason == stop.ReasonCode.FLOOR_INFEASIBLE:
+            assert document["proof"]["verified"] is True
+            assert document["violated_limits"] == ["serialized_bytes"]
+            assert document["reason_code"] == stop.ReasonCode.NO_PROGRESS.value
         restored = ws.WorkingSetState.from_checkpoint(saved)
         ws.retry_unsent_boundary(restored)
         assert restored.suspension is None
@@ -267,3 +286,11 @@ def test_injection_off_and_resume_unsent_boundary(tmp_path, monkeypatch):
     assert fresh.logical_ordinal == state.logical_ordinal
     assert fresh.active_obligations() == state.active_obligations()
     assert fresh.suspension is None
+
+
+def test_unproven_no_progress_is_never_a_valid_suspension():
+    value = replace(suspension(), reason_code=stop.ReasonCode.NO_PROGRESS)
+    rejected = replace(value, proof=None, minimum_policy_candidate_ref=None)
+    with pytest.raises(ValueError, match="mandatory-envelope"):
+        rejected.validate()
+    assert stop.Suspension.from_document(value.document()).proof.document() == value.proof.document()

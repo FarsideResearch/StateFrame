@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -7,12 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from _hero_profile import worker_profile
 from engine_run import run_monitored
 from stateframe import chat, profiles, runner
 from stateframe.endpoint import Endpoint as StateFrameEndpoint
 from tools.immediate_baseline import baseline_checkout  # noqa: F401 (pytest fixture)
 
-from ._support import Endpoint, environment, read_requests, run_case, scaled
+from ._support import ROOT, Endpoint, environment, read_requests, run_case, scaled
 from .test_resume_completion import _interrupted_run
 
 
@@ -102,38 +104,56 @@ def test_nested_markdown_create_submits_on_first_done(tmp_path, delivery_mode):
     assert case.summary["candidate_files_written"] == [path]
 
 
-def test_done_submit_off_requests_match_base(tmp_path, baseline_checkout):
-    profile = _profile(tmp_path, STATEFRAME_DONE_IS_SUBMIT="off")
+def test_done_submit_off_requests_match_base(tmp_path, baseline_checkout):  # noqa: F811 (pytest fixture)
     script = _script(tmp_path / "create_done.json", [_create(), _done()])
     baseline_src = baseline_checkout / "src"
     baseline_env = {"PYTHONPATH": os.pathsep.join(map(str, (
         baseline_src, baseline_src / "stateframe" / "engine")))}
-    hashes = []
-    for name, env in (("base", baseline_env), ("current", {})):
+    bodies = []
+    for name, tree, env in (("base", baseline_checkout, baseline_env), ("current", ROOT, {})):
         work = tmp_path / name
         work.mkdir()
+        profile = worker_profile(tree, reference=baseline_checkout)
+        profile["switches"]["STATEFRAME_DONE_IS_SUBMIT"] = "off"
+        profile_path = work / "profile.json"
+        profile_path.write_text(json.dumps(profile))
         case = run_case(work, str(script), repo=_repo(work / "repo"), task=PARITY_TASK,
-                        flags=("--shell", "off", "--profile", profile, "--max-turns", "3"),
+                        flags=("--shell", "off", "--profile", str(profile_path), "--max-turns", "3"),
                         default_test_cmd=False,
                         env_overrides=env)
         spec = json.loads((case.run_dir / "spec.json").read_text())
         assert spec["environment"]["STATEFRAME_DONE_IS_SUBMIT"] == "off"
+        assert len(case.requests) == 3, (name, case.summary)
         assert "created answer.json" in json.dumps(case.requests[1]["messages"])
-        hashes.append(_sent_hashes(case.run_dir))
+        wire = tuple(path.read_bytes() for path in sorted((case.run_dir / "wire").glob("*.request.json")))
+        assert len(wire) == 3
+        assert tuple(hashlib.sha256(body).hexdigest() for body in wire) == _sent_hashes(case.run_dir)
+        bodies.append(wire)
 
-    assert len(hashes[0]) == 3
-    assert hashes[0] == hashes[1]
+    assert bodies[0] == bodies[1]
 
 
-def test_done_refuses_after_tool_deletes_created_file(tmp_path):
+@pytest.mark.parametrize("coverage, refusal", [
+    (None, "NEEDS_WORK PUBLIC_CHANGE_OUTSTANDING: No files changed. Change a file, verify, then call done again."),
+    ("off", "done refused: no product file has been changed yet; no check has passed"),
+], ids=("shipped", "coverage-off"))
+def test_done_refuses_after_tool_deletes_created_file(tmp_path, coverage, refusal):
     delete = {"tool": "file_delete", "arguments": {"path": "answer.json"}}
     script = _script(tmp_path / "create_delete.json", [_create(), delete, _done()])
     case = run_case(tmp_path, str(script), repo=_repo(tmp_path / "repo"),
                     task="Create answer.json and remove it again.",
-                    flags=("--shell", "off", "--max-turns", "4"), default_test_cmd=False)
+                    flags=("--shell", "off", "--max-turns", "4"), default_test_cmd=False,
+                    env_overrides={"STATEFRAME_GREEN_PARTIAL_DONE": coverage} if coverage else None)
 
     case.assert_reply("file_delete applied. answer.json")
-    case.assert_reply("done refused: no product file has been changed yet; no check has passed")
+    assert len(case.requests) == 4, case.summary
+    assert any(message["role"] == "tool" and refusal in message["content"]
+               for message in case.requests[-1]["messages"])
+    assert case.summary["engine_result"] == "RESPONSE_BUDGET_EXHAUSTED"
+    assert "submission" not in case.summary["engine_terminal"]
+    assert case.summary["check_outcome"] == "not_run"
+    assert case.summary["candidate_files_written"] == []
+    assert not (case.run_dir / "workspace" / "answer.json").exists()
 
 
 def test_done_refuses_after_failing_host_check_writes_file(tmp_path):
@@ -149,6 +169,71 @@ def test_done_refuses_after_failing_host_check_writes_file(tmp_path):
     case.assert_reply("check exit 1")
     case.assert_reply("check wrote check-output.json")
     case.assert_reply("done refused: no product file has been changed yet; no check has passed")
+
+
+def test_host_check_output_survives_a_genuine_repair(tmp_path):
+    from _journal import measurement_events
+
+    repo = _repo(tmp_path / "repo")
+    (repo / "verify.sh").write_text("printf 'completed\\n' > check-output.txt\n"
+                                    "grep -qx 'value = 2' app.py\n")
+    script = _script(tmp_path / "repair.json", [
+        _done(),
+        {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": "value = 1",
+                                               "new_str": "value = 2"}},
+        {"tool": "run_tests", "arguments": {"target": "app.py"}},
+        _done(),
+    ])
+    case = run_case(tmp_path, str(script), repo=repo, task="Update app.py to set value to 2.",
+                    flags=("--target", "app.py", "--check-cmd", "sh verify.sh", "--max-turns", "4"),
+                    default_test_cmd=False)
+
+    assert case.process.returncode == 0, case.process.stdout + case.process.stderr
+    assert case.summary["engine_result"] == "SUBMITTED"
+    assert case.summary["check_outcome"] == "pass"
+    assert (case.run_dir / "workspace" / "check-output.txt").read_text() == "completed\n"
+    assert (case.run_dir / "workspace" / "app.py").read_text() == "value = 2\n"
+    assert {"app.py", "check-output.txt"} <= set(case.summary["candidate_files_written"])
+    rows = measurement_events(case.run_dir)
+    rebuilds = [row for row in rows if row["kind"] == "turn_contract_rebuilt"]
+    assert [(row["phase"], row["rebuild_attempt"]) for row in rebuilds] == [("prepare", 1)]
+    assert case.summary["provider_sends"] == 4
+    assert [row["outcome"] for row in rows if row["kind"] == "public_change_assessed"] == [
+        "NEEDS_WORK", "COVERED",
+    ]
+
+
+def test_pytest_written_output_cannot_acknowledge_an_unmade_repair(tmp_path):
+    from _journal import measurement_events
+
+    repo = _repo(tmp_path / "repo")
+    (repo / "tests").mkdir()
+    (repo / "tests/test_app.py").write_text(
+        "from pathlib import Path\nfrom app import value\n\n"
+        "def test_value():\n"
+        "    Path('check-output.txt').write_text('test ran\\n')\n"
+        "    assert value == 2\n")
+    script = _script(tmp_path / "pytest-repair.json", [
+        _done(), _done(),
+        {"tool": "str_replace", "arguments": {
+            "path": "app.py", "old_str": "value = 1", "new_str": "value = 2"}},
+        _done(),
+    ])
+    # Exercise file-operation coverage independently of the visible verdict gate.
+    profile = _profile(tmp_path, STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE="off")
+    case = run_case(tmp_path, str(script), repo=repo, task="Update app.py to set value to 2.",
+                    flags=("--target", "app.py", "--check", "tests/test_app.py",
+                           "--profile", profile, "--max-turns", "4"), default_test_cmd=False)
+
+    assert case.process.returncode == 0, case.process.stdout + case.process.stderr
+    assert case.summary["engine_result"] == "SUBMITTED"
+    assert case.summary["check_outcome"] == "pass"
+    assert {"app.py", "check-output.txt"} <= set(case.summary["candidate_files_written"])
+    assert (case.run_dir / "workspace" / "check-output.txt").read_text() == "test ran\n"
+    rows = measurement_events(case.run_dir)
+    assert [row["outcome"] for row in rows if row["kind"] == "public_change_assessed"] == [
+        "NEEDS_WORK", "NEEDS_WORK", "COVERED",
+    ]
 
 
 def test_resume_replays_applied_file_create_before_done(tmp_path):

@@ -44,6 +44,20 @@ class ContextCapacityError(ValueError):
     transport_class = "capacity"
 
 
+def _journal_refusal(capture: object, *, reason: str, prompt_tokens: int | None,
+                     max_tokens: int | None, n_ctx: int | None, margin: int | None,
+                     output_key: str | None = None) -> None:
+    journal = getattr(capture, "journal", None)
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        emit("context_capacity_refused", producer="kernel_context_capacity",
+             request_id=getattr(capture, "request_id", None),
+             step=getattr(capture, "step", None), reason=reason,
+             prompt_tokens=prompt_tokens, max_tokens=max_tokens, n_ctx=n_ctx,
+             margin=margin, output_key=output_key,
+             outcome="HARNESS_CONTRACT", failure_origin="harness", dispatch=False)
+
+
 def _positive_int(value: object) -> int | None:
     if isinstance(value, bool):
         return None
@@ -148,6 +162,10 @@ def enforce_context_capacity(capture: object, body: dict[str, object], *,
     live_slot = None
     if ENDPOINT_SIZE.configured:
         if not isinstance(endpoint, str):
+            _journal_refusal(
+                capture, reason="context_setting_requires_endpoint", prompt_tokens=None,
+                max_tokens=None, n_ctx=ENDPOINT_SIZE.context_tokens, margin=None,
+            )
             emit_refusal("context_capacity", what="request refused: context setting without endpoint",
                          why="STATEFRAME_CONTEXT_TOKENS requires a serving endpoint",
                          limit=ENDPOINT_SIZE.context_tokens, level="ERROR",
@@ -158,6 +176,10 @@ def enforce_context_capacity(capture: object, body: dict[str, object], *,
                 "Set a serving endpoint or unset the context setting.")
         live_slot = probe_n_ctx(endpoint, key)
         if live_slot is None or live_slot != ENDPOINT_SIZE.context_tokens:
+            _journal_refusal(
+                capture, reason="context_setting_slot_mismatch", prompt_tokens=None,
+                max_tokens=None, n_ctx=live_slot, margin=None,
+            )
             emit_refusal("context_capacity", what="request refused: context setting mismatch",
                          why="STATEFRAME_CONTEXT_TOKENS requires a matching live server slot",
                          limit=ENDPOINT_SIZE.context_tokens, measured=live_slot,
@@ -200,6 +222,12 @@ def enforce_context_capacity(capture: object, body: dict[str, object], *,
         if journal is not None:
             journal.emit("context_capacity_shrunk", **fields)
         return
+    _journal_refusal(
+        capture, reason="output_floor_does_not_fit", prompt_tokens=estimate,
+        max_tokens=max_output, n_ctx=n_ctx,
+        margin=max(0, math.ceil(estimate * ESTIMATE_MARGIN) - estimate),
+        output_key=output_key,
+    )
     if journal is not None:
         journal.emit("harness_contract_error", producer="kernel_context_capacity",
                      problems=[f"prompt estimate {estimate} leaves {allowed} < "

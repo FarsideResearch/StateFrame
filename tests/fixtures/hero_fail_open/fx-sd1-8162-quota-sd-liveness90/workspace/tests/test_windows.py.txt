@@ -1,0 +1,77 @@
+from datetime import datetime, timedelta, timezone
+import unittest
+
+from quota_core.errors import InvalidPolicy
+from quota_core.windows import EPOCH, fixed_window, format_utc, parse_utc
+
+
+class FixedWindowTests(unittest.TestCase):
+    def test_epoch_aligned_window_includes_start_and_excludes_end(self):
+        bounds = fixed_window(EPOCH + timedelta(seconds=19), 10)
+        self.assertEqual(bounds.start, EPOCH + timedelta(seconds=10))
+        self.assertEqual(bounds.end, EPOCH + timedelta(seconds=20))
+        self.assertTrue(bounds.contains(bounds.start))
+        self.assertFalse(bounds.contains(bounds.end))
+
+    def test_exact_boundary_starts_the_next_window(self):
+        instant = EPOCH + timedelta(seconds=20)
+        bounds = fixed_window(instant, 10)
+        self.assertEqual(bounds.start, instant)
+        self.assertEqual(bounds.key, format_utc(instant))
+
+    def test_offset_timestamp_is_normalized_to_utc(self):
+        local = datetime(
+            2025, 1, 1, 6, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))
+        )
+        bounds = fixed_window(local, 60)
+        self.assertEqual(
+            bounds.start, datetime(2025, 1, 1, 0, 30, tzinfo=timezone.utc)
+        )
+
+    def test_negative_epoch_uses_floor_division(self):
+        bounds = fixed_window(EPOCH - timedelta(microseconds=1), 10)
+        self.assertEqual(bounds.start, EPOCH - timedelta(seconds=10))
+        self.assertEqual(bounds.end, EPOCH)
+
+    def test_microsecond_before_boundary_stays_in_previous_window(self):
+        bounds = fixed_window(EPOCH + timedelta(seconds=10, microseconds=-1), 10)
+        self.assertEqual(bounds.start, EPOCH)
+
+    def test_naive_timestamp_is_rejected(self):
+        with self.assertRaises(ValueError):
+            fixed_window(datetime(2025, 1, 1), 60)
+
+    def test_invalid_window_lengths_are_rejected(self):
+        for length in (0, -1, True, 2.5):
+            with self.subTest(length=length), self.assertRaises(InvalidPolicy):
+                fixed_window(EPOCH, length)
+
+    def test_canonical_utc_parser_requires_fixed_microsecond_format(self):
+        value = "2025-07-08T09:10:11.123456Z"
+        self.assertEqual(format_utc(parse_utc(value)), value)
+        for malformed in (
+            "2025-07-08T09:10:11Z",
+            "2025-07-08T09:10:11.123456+00:00",
+            "not-a-time",
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                parse_utc(malformed)
+
+    def test_window_bounds_normalize_offsets_and_reject_empty_intervals(self):
+        start = datetime(2025, 7, 1, 2, tzinfo=timezone(timedelta(hours=2)))
+        end = start + timedelta(seconds=60)
+        from quota_core.windows import WindowBounds
+
+        bounds = WindowBounds(start, end)
+        self.assertEqual(bounds.start.tzinfo, timezone.utc)
+        with self.assertRaises(ValueError):
+            WindowBounds(start, start)
+
+    def test_contains_rejects_naive_instants(self):
+        bounds = fixed_window(EPOCH, 60)
+        with self.assertRaises(ValueError):
+            bounds.contains(datetime(1970, 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

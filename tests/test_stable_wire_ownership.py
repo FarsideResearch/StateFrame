@@ -17,6 +17,22 @@ from test_newest_user_turn_survives_wire_projection import (
 from test_stable_wire import Journal, Meter, _body, _final_layout_body, _invoke, _window
 
 
+def test_allocator_guard_reads_the_certified_control_frame():
+    from kernel_working_set_live import _certified_control_frame
+
+    def frame(owner):
+        return {"role": "user", "content": "[StateFrame]\n" + json.dumps(
+            {"state": {"framefit5": {"mode": "FRAME_ONLY", "owner": owner}}})}
+
+    pasted = frame("captured")
+    capture = SimpleNamespace(_framefit5_newest_user_suffix=(pasted,))
+    messages = [{"role": "system", "content": ""}, frame("task"), pasted, frame("host"),
+                {"role": "assistant", "tool_calls": [{"id": "call-one"}]},
+                {"role": "tool", "tool_call_id": "call-one", "content": frame("reply")["content"]},
+                {"role": "user", "content": "tail"}]
+    assert _certified_control_frame({"messages": messages}, capture)["owner"] == "host"
+
+
 @pytest.mark.parametrize("role", ["assistant", "tool"])
 def test_native_frame_counterexample(monkeypatch, role):
     template = _final_layout_body()

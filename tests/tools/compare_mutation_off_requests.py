@@ -17,6 +17,10 @@ import sys
 
 from stateframe.request_records import list_request_records, read_request_record
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from _hero_profile import historical_profile_args  # noqa: E402
+
 EXAMPLES = {
     "discount_bug": ("Fix the pricing code so the tests pass.",
                      "python -m pytest -q tests"),
@@ -56,7 +60,8 @@ def write_launcher(path: Path) -> None:
 
 def capture(tree: Path, python: str, launcher: Path, example: str, repo: Path,
             run_dir: Path, *, stable_tool_head: str, final_cache_layout: str | None,
-            resume: bool = False) -> tuple[bytes, list[list[str]], dict]:
+            resume: bool = False, profile_reference: Path | None = None,
+            ) -> tuple[bytes, list[list[str]], dict]:
     """Return (joined request bytes, tool-name order per request, spec.json)."""
     task, test_cmd = EXAMPLES[example]
     if repo.exists():
@@ -64,6 +69,8 @@ def capture(tree: Path, python: str, launcher: Path, example: str, repo: Path,
     shutil.copytree(tree / "examples" / example, repo)
     environment = source_env(tree, stable_tool_head=stable_tool_head,
                              final_cache_layout=final_cache_layout)
+    profile_args = (historical_profile_args(tree, profile_reference, environment)
+                    if profile_reference is not None else [])
     endpoint = subprocess.Popen([python, "-m", "stateframe.scripted_endpoint",
         "--script", str(tree / "examples" / f"{example}.script.json"), "--port", "0"],
         cwd=tree, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -77,7 +84,7 @@ def capture(tree: Path, python: str, launcher: Path, example: str, repo: Path,
                    "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
                    "--test-python", python, "--test-cmd", test_cmd,
                    "--max-turns", "1" if resume else "32",
-                   "--no-run-env", "--quiet"]
+                   "--no-run-env", "--quiet", *profile_args]
         result = subprocess.run(command, cwd=tree, env=environment, capture_output=True,
                                 text=True, timeout=600, check=False)
         initial_raw = []
@@ -139,7 +146,7 @@ def main() -> int:
         for label, tree in (("baseline", args.baseline), ("candidate", args.candidate)):
             raw, names, _spec = capture(tree.resolve(), args.python, launcher, example,
                 case_dir / "repo", case_dir / "run", stable_tool_head=args.stable_tool_head,
-                final_cache_layout="on", resume=resume)
+                final_cache_layout="on", resume=resume, profile_reference=args.baseline.resolve())
             (case_dir / f"{label}.requests.bin").write_bytes(raw)
             (case_dir / "run").rename(case_dir / f"{label}-run")
             captures.append(raw)

@@ -853,26 +853,37 @@ def output_token_limits(initial: int = 4000) -> tuple[int, int]:
     """Allow explicit reasoning headroom without changing legacy request limits."""
     first = os.environ.get('REACT_INITIAL_OUTPUT_TOKENS')
     ceiling = os.environ.get('REACT_MAX_OUTPUT_TOKENS')
-    from kernel_endpoint_size import ENDPOINT_SIZE
-    chosen_ceiling = min(16000, ENDPOINT_SIZE.output_tokens) if ENDPOINT_SIZE.configured else 16000
+    if __package__:
+        from .kernel_endpoint_size import ENDPOINT_SIZE, HERO_OUTPUT_ENV, LEGACY_ENDPOINT_SIZE
+    else:
+        from kernel_endpoint_size import ENDPOINT_SIZE, HERO_OUTPUT_ENV, LEGACY_ENDPOINT_SIZE
+    if HERO_OUTPUT_ENV in os.environ:
+        if __package__:
+            from .kernel_read_receipts import source_first_enabled
+        else:
+            from kernel_read_receipts import source_first_enabled
+
+        if source_first_enabled():
+            return ENDPOINT_SIZE.output_tokens, ENDPOINT_SIZE.output_tokens
+    chosen_ceiling = (min(16000, LEGACY_ENDPOINT_SIZE.output_tokens)
+                      if LEGACY_ENDPOINT_SIZE.configured else 16000)
     if first is None and ceiling is None:
-        return (min(initial, chosen_ceiling) if ENDPOINT_SIZE.configured else initial), chosen_ceiling
+        return (min(initial, chosen_ceiling) if LEGACY_ENDPOINT_SIZE.configured else initial), chosen_ceiling
     try:
         initial = int(first) if first is not None else initial
         maximum = int(ceiling) if ceiling is not None else chosen_ceiling
     except ValueError as error:
         raise ValueError('output token limits must be positive integers') from error
-    if initial <= 0 or (maximum < initial and (ceiling is not None or not ENDPOINT_SIZE.configured)):
+    if initial <= 0 or (maximum < initial and (ceiling is not None or not LEGACY_ENDPOINT_SIZE.configured)):
         raise ValueError('output token limits require 0 < initial <= maximum')
-    if ENDPOINT_SIZE.configured:
+    if LEGACY_ENDPOINT_SIZE.configured:
         # Existing release profiles pin 24k. A smaller chosen slot must still
         # work when the operator changes only STATEFRAME_CONTEXT_TOKENS.
-        maximum = min(maximum, ENDPOINT_SIZE.output_tokens)
+        maximum = min(maximum, LEGACY_ENDPOINT_SIZE.output_tokens)
         initial = min(initial, maximum)
     return initial, maximum
 
 
-DEFAULT_PER_REQUEST_TIMEOUT_S = 600.0
 TIMEOUT_RETRY_FROZEN_ENV = "STATEFRAME_TIMEOUT_RETRY_FROZEN"
 TTFT_RETRY_BUDGET_ENV = "STATEFRAME_TTFT_RETRY_BUDGET"
 TTFT_RETRY_BUDGET_SECONDS_ENV = "STATEFRAME_TTFT_RETRY_BUDGET_S"
@@ -942,11 +953,9 @@ def _legacy_request_timeouts() -> tuple[float, float]:
 def per_request_timeout_seconds() -> float | None:
     """Return the independent call cap, preserving the no-knob legacy path."""
     raw = os.environ.get("STATEFRAME_PER_REQUEST_TIMEOUT_S")
-    run_timeout = os.environ.get("REACT_REQUEST_TIMEOUT_S")
-    if raw is None and run_timeout is None:
-        return None
     if raw is None:
-        return DEFAULT_PER_REQUEST_TIMEOUT_S
+        return (_legacy_request_timeouts()[0]
+                if "REACT_REQUEST_TIMEOUT_S" in os.environ else None)
     try:
         seconds = float(raw)
     except ValueError as error:
@@ -2741,6 +2750,7 @@ def _transport_metadata(exc: BaseException) -> tuple[str, int | None, str | None
 
 
 LLAMA_FORMAT_FAILURE_REASON = "llama_cpp_model_format_failure"
+TOOL_CALL_TRUNCATED_BY_LIMIT_REASON = "tool_call_truncated_by_limit"
 _LLAMA_FORMAT_FAILURE_MARKERS = (
     "the model produced output that does not match the expected peg-native format",
     "failed to parse a tool call",
@@ -2756,6 +2766,32 @@ _LLAMA_FORMAT_FAILURE_MARKERS = (
     "failed to parse template",
     "template parse failed",
 )
+_TOOL_CALL_TRUNCATION_MARKERS = (
+    "failed to parse tool call arguments",
+    "failed to parse tool call argument",
+    "failed to parse a tool call",
+    "failed to parse tool call",
+    "tool call parse failed",
+    "missing closing quote",
+    "unterminated string",
+    "unexpected end of json input",
+    "unexpected end",
+    "unexpected eof",
+)
+
+
+class ProviderToolCallTruncatedByLimitError(ProviderMalformedResponseError):
+    """Provider rejected an output-limit-cut tool-call argument before returning JSON."""
+
+    tool_call_truncated_by_limit = True
+
+    def __init__(self, *, http_status: int, matched_marker: str,
+                 max_tokens: int, request_id: str | None) -> None:
+        self.http_status = http_status
+        self.matched_marker = matched_marker
+        self.max_tokens = max_tokens
+        self.request_id = request_id
+        super().__init__("provider tool-call arguments were truncated at the output limit")
 
 
 def _llama_format_failure_reason(http_status: int | None,
@@ -2769,6 +2805,31 @@ def _llama_format_failure_reason(http_status: int | None,
             else None)
 
 
+def _tool_call_truncation_marker(
+        http_status: int | None, server_error_body: str | None,
+        request_body: Mapping[str, object]) -> tuple[str, int] | None:
+    """Identify JSON argument cutoffs only when this send had an output cap."""
+    if http_status != 500 or not isinstance(server_error_body, str):
+        return None
+    max_tokens = request_body.get("max_tokens")
+    if type(max_tokens) is not int or max_tokens <= 0:
+        # Some OpenAI-compatible providers use the newer spelling.
+        max_tokens = request_body.get("max_completion_tokens")
+    if type(max_tokens) is not int or max_tokens <= 0:
+        return None
+    normalized = " ".join(server_error_body.casefold().split())
+    marker = next((item for item in _TOOL_CALL_TRUNCATION_MARKERS
+                   if item in normalized), None)
+    if marker is None:
+        return None
+    has_argument_context = any(term in normalized for term in (
+        "tool call", "tool-call", "tool_call", "argument", "json argument",
+    ))
+    if not has_argument_context:
+        return None
+    return marker, max_tokens
+
+
 def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
                          http_status: int | None, relay_error: str | None,
                          error_type: str, transport_class: str | None = None,
@@ -2776,7 +2837,8 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
     """Retry bounded transient transport failures, never provider format outcomes."""
     # 10-08: a port had added `if transport_class == "capacity": return False`, which stopped retrying a fast 503
     # (capacity) blip - a regression vs min2 caught by test_503_is_capacity_and_retried. Capacity blips retry as before.
-    if matched_reason == LLAMA_FORMAT_FAILURE_REASON:
+    if matched_reason in {
+            LLAMA_FORMAT_FAILURE_REASON, TOOL_CALL_TRUNCATED_BY_LIMIT_REASON}:
         return False
     if error_type == "ProviderLivenessTimeout":
         return True
@@ -3441,6 +3503,38 @@ class RequestCapture:
         self.provider_errors.append(record)
         raise error
 
+    def _raise_tool_call_truncated_by_limit(
+            self, raw_response: object, *, http_status: int, matched_marker: str,
+            max_tokens: int, request_id: str | None = None, step: int | None = None,
+            transport_attempt_id: str | None = None) -> None:
+        """Journal a capped JSON argument cutoff and return control to live recovery."""
+        raw_bytes = raw_response if isinstance(raw_response, bytes) else str(raw_response).encode()
+        actual_request_id = request_id or self.request_id
+        error = ProviderToolCallTruncatedByLimitError(
+            http_status=http_status,
+            matched_marker=matched_marker,
+            max_tokens=max_tokens,
+            request_id=actual_request_id,
+        )
+        setattr(error, "journaled", True)
+        record = self.journal.emit(
+            "tool_call_truncated_by_limit",
+            producer="kernel_measurement",
+            request_id=actual_request_id,
+            transport_attempt_id=transport_attempt_id,
+            step=self.step if step is None else step,
+            http_status=http_status,
+            matched_marker=matched_marker,
+            max_tokens=max_tokens,
+            response_bytes=len(raw_bytes),
+            response_digest="sha256:" + hashlib.sha256(raw_bytes).hexdigest(),
+            outcome=error.outcome,
+            failure_origin=error.failure_origin,
+            dispatch=True,
+        )
+        self.provider_errors.append(record)
+        raise error
+
     def _durable_response_received(self) -> bool:
         """Consult the journal's response index before a retry can resubmit a request."""
         if self.response_event_id is not None:
@@ -3518,6 +3612,50 @@ class RequestCapture:
             "serialized request failed wire string hygiene")
         error.stop_code = "wire_string_hygiene_violation"
         raise error
+
+    def _reseal_output_reserve_retry(self, body: dict[str, object], endpoint: str, key: str,
+                                     deadline: float | None, limits: object):
+        """Requalify a reduced-output body while retaining its already-fitted prompt."""
+        if __package__:
+            from .kernel_final_wire_allocation import build_qualified_request
+            from .kernel_request_seal import RequestSealError, log_seal_violation
+        else:
+            from kernel_final_wire_allocation import build_qualified_request
+            from kernel_request_seal import RequestSealError, log_seal_violation
+
+        previous = getattr(self, "qualified_request", None)
+        runtime = getattr(self, "completion_owner_runtime", None)
+        if previous is None or runtime is None:
+            log_seal_violation("output reserve retry requires a sealed primary request")
+            raise RequestSealError("output reserve retry requires a sealed primary request")
+        replacement = copy.copy(self)
+        replacement.qualified_request = None
+        replacement.frame_request_allocation = None
+        replacement._frame_request_allocation_candidate = None
+        replacement._frame_candidate_counter = None
+        replacement._frame_candidate_inputs = None
+        replacement._frame_candidate_measurement = None
+        replacement._capacity_retry_limits = limits
+        replacement._hero_output_reserve_retry_prompt_limit = limits.max_prompt_tokens
+        active = getattr(runtime, "_active_capture", None)
+        runtime._active_capture = replacement
+        try:
+            record = build_qualified_request(
+                replacement, runtime, body,
+                endpoint=endpoint, key=key, deadline=deadline,
+            )
+        finally:
+            runtime._active_capture = active
+        measured = record.measurement.prompt_tokens
+        output_key = ("max_completion_tokens" if "max_completion_tokens" in body
+                      and "max_tokens" not in body else "max_tokens")
+        if (type(measured) is not int or measured > limits.max_prompt_tokens
+                or record.body.get(output_key) != limits.max_output_tokens):
+            log_seal_violation("output reserve retry changed its measured prompt or output")
+            raise RequestSealError("output reserve retry changed its measured prompt or output")
+        self.__dict__.update(replacement.__dict__)
+        self._capacity_retry_input_body = copy.deepcopy(record.body)
+        return record.body, record.wire, limits
 
     def _send_transport_with_retries(
             self, body: dict[str, object], wire: bytes, endpoint: str, key: str,
@@ -4268,6 +4406,8 @@ class RequestCapture:
                     )
             started = time.perf_counter_ns()
             self._assert_wire_string_hygiene(wire)
+            if boundary_state is not None:
+                boundary_state.phase = "post_submission_guard"
             guard_physical_send(self, getattr(self, "_wire_truth_runtime", None), body, wire,
                                 dialect=provider_dialect)
             if os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}:
@@ -4300,6 +4440,8 @@ class RequestCapture:
                     run_deadline = attempt_started + queue_cap
                 else:
                     run_deadline = None  # no engine cap; the attempt deadline still bounds the send
+                if boundary_state is not None:
+                    boundary_state.phase = "provider_transport"
                 raw_response = _request_bytes_for_capture(
                     self, wire, endpoint, key, deadline=attempt_deadline,
                     socket_timeout=attempt_timeout,
@@ -4321,8 +4463,13 @@ class RequestCapture:
                 )
                 server_error_body = _server_error_from(exc, key)
                 transport_class = _classify_transport(http_status, server_error_body, error_type)
-                matched_reason = _llama_format_failure_reason(
-                    http_status, server_error_body)
+                tool_call_truncation = _tool_call_truncation_marker(
+                    http_status, server_error_body, body)
+                matched_reason = (
+                    TOOL_CALL_TRUNCATED_BY_LIMIT_REASON
+                    if tool_call_truncation is not None else
+                    _llama_format_failure_reason(http_status, server_error_body)
+                )
                 # A 429 that names the context window is a size problem: waiting cannot cure it,
                 # so it takes the one-time refit instead of the rate-limit retry.
                 capacity_reason = capacity_400_reason(
@@ -4337,7 +4484,12 @@ class RequestCapture:
                 rate_limited = rejected_429 and capacity_reason is None
                 model_format_failure = (
                     not rate_limited and matched_reason == LLAMA_FORMAT_FAILURE_REASON)
-                if model_format_failure:
+                tool_call_truncated_by_limit = (
+                    matched_reason == TOOL_CALL_TRUNCATED_BY_LIMIT_REASON
+                )
+                if tool_call_truncated_by_limit:
+                    transport_class = TOOL_CALL_TRUNCATED_BY_LIMIT_REASON
+                elif model_format_failure:
                     transport_class = "model_format"
                 liveness_lost = (
                     not rate_limited and is_provider_liveness_timeout_error(exc))
@@ -4357,7 +4509,8 @@ class RequestCapture:
                     usage_state = "not_incurred"
                 transient = (
                     (rate_limited and not quota_exhausted and not response_bytes_received)
-                    or (not model_format_failure and transport_class != "contract"
+                    or (not (model_format_failure or tool_call_truncated_by_limit)
+                        and transport_class != "contract"
                         and _transport_retryable(
                             exc, elapsed_ns=elapsed_ns, http_status=http_status,
                             relay_error=relay_error, error_type=error_type,
@@ -4371,14 +4524,15 @@ class RequestCapture:
                     and error_type != "SendStallTimeout"
                     and relay_error not in {"downstream_disconnect", "upstream_timeout"}
                     and is_provider_request_timeout_error(exc))
-                if request_timed_out and not model_format_failure:
+                if request_timed_out and not (model_format_failure or tool_call_truncated_by_limit):
                     transient = True
                 provider_http_error = (
-                    not model_format_failure and transport_class == "contract"
+                    not (model_format_failure or tool_call_truncated_by_limit)
+                    and transport_class == "contract"
                     and capacity_reason is None and http_status in {400, 401, 403, 404}
                     and relay_error not in {"upstream_timeout", "relay_ttft_timeout"})
                 terminal_outcome = (
-                    None if model_format_failure else
+                    None if (model_format_failure or tool_call_truncated_by_limit) else
                     HARNESS_CONTRACT if transport_class == "contract" else HARNESS_TRANSPORT)
                 if liveness_lost:
                     transport_reason = "liveness_timeout"
@@ -4481,11 +4635,95 @@ class RequestCapture:
                     None if retry_deadline is None
                     else retry_deadline - time.monotonic()
                 )
+                output_reserve_retry_body: dict[str, object] | None = None
+                output_reserve_retry_wire: bytes | None = None
+                output_reserve_retry_limits = None
+                output_reserve_retry_refit_error: str | None = None
+                output_reserve_context: int | None = None
+                output_reserve_prompt: int | None = None
+                output_reserve_margin: int | None = None
+                output_reserve_before_output: int | None = None
+                reduced_reserve = getattr(self, "_hero_output_reserve_reduced", None)
+                if (capacity_reason is not None and isinstance(reduced_reserve, Mapping)
+                        and not getattr(self, "_hero_output_reserve_retry_used", False)
+                        and not capacity_retry_used
+                        and (transport_attempt_limit is None
+                             or attempt + 1 < transport_attempt_limit)
+                        and not response_already_received
+                        and (remaining_after is None or remaining_after > 0)):
+                    if __package__:
+                        from .kernel_capacity_retry import RetryLimits, reported_context_limit
+                    else:
+                        from kernel_capacity_retry import RetryLimits, reported_context_limit
+
+                    request_measurement = getattr(self, "_request_measurement", None)
+                    marker_prompt = reduced_reserve.get("prompt_tokens")
+                    measured_prompt = getattr(request_measurement, "prompt_tokens", None)
+                    prompt_tokens = (measured_prompt
+                                     if type(measured_prompt) is int
+                                     and getattr(request_measurement, "method", None) == "tokenize"
+                                     else marker_prompt)
+                    window_tokens = reduced_reserve.get("window_tokens")
+                    margin_tokens = reduced_reserve.get("margin_tokens")
+                    reported_limit = reported_context_limit(server_error_body)
+                    if type(window_tokens) is int and type(prompt_tokens) is int \
+                            and type(margin_tokens) is int:
+                        output_reserve_context = (min(window_tokens, reported_limit)
+                                                  if reported_limit is not None else window_tokens)
+                        output_reserve_prompt = prompt_tokens
+                        output_reserve_margin = margin_tokens
+                        output_key = ("max_completion_tokens" if "max_completion_tokens" in body
+                                      and "max_tokens" not in body else "max_tokens")
+                        current_output = body.get(output_key)
+                        if type(current_output) is not int:
+                            current_output = getattr(request_measurement, "output_tokens", None)
+                        if type(current_output) is int:
+                            output_reserve_before_output = current_output
+                            reduced_output = (output_reserve_context - prompt_tokens - margin_tokens)
+                            reduced_prompt_limit = reduced_reserve.get("reduced_prompt_limit")
+                            if (type(reduced_prompt_limit) is int
+                                    and prompt_tokens <= reduced_prompt_limit
+                                    and 0 < reduced_output < current_output):
+                                output_reserve_retry_limits = RetryLimits(
+                                    max_request_bytes=len(wire),
+                                    max_prompt_tokens=prompt_tokens,
+                                    provider_limit_tokens=None,
+                                    max_output_tokens=reduced_output,
+                                )
+                                retry_body = copy.deepcopy(body)
+                                retry_body[output_key] = reduced_output
+                                try:
+                                    (output_reserve_retry_body, output_reserve_retry_wire,
+                                     output_reserve_retry_limits) = self._reseal_output_reserve_retry(
+                                        retry_body, endpoint, key, deadline,
+                                        output_reserve_retry_limits,
+                                    )
+                                except Exception as refit_error:
+                                    from kernel_working_set_stop import WorkingSetSuspended
+                                    if isinstance(refit_error, WorkingSetSuspended):
+                                        raise
+                                    from kernel_completion_owner import RequestActionContractError
+                                    from kernel_wire_truth_facts import WireTruthFactUnavailable
+                                    if isinstance(refit_error, (RequestActionContractError,
+                                                               WireTruthFactUnavailable)):
+                                        raise
+                                    output_reserve_retry_refit_error = type(refit_error).__name__
+                                    self.journal.emit(
+                                        "output_reserve_retry_refit_failed",
+                                        event_schema="stateframe-output-reserve-retry-refit-failed/1",
+                                        producer="kernel_measurement", fact_owner="HOST",
+                                        request_id=self.request_id, step=self.step,
+                                        error_type=output_reserve_retry_refit_error,
+                                        prompt_tokens=prompt_tokens,
+                                        reduced_output_tokens=reduced_output,
+                                        dispatch=False,
+                                    )
                 capacity_retry_body: dict[str, object] | None = None
                 capacity_retry_wire: bytes | None = None
                 capacity_retry_limits = None
                 capacity_retry_refit_error: str | None = None
-                if (capacity_reason is not None and not capacity_retry_used
+                if (output_reserve_retry_wire is None
+                        and capacity_reason is not None and not capacity_retry_used
                         and (transport_attempt_limit is None
                              or attempt + 1 < transport_attempt_limit)
                         and not response_already_received
@@ -4513,13 +4751,20 @@ class RequestCapture:
                                 capacity_retry_limits,
                             )
                         except Exception as refit_error:
-                            from kernel_working_set_stop import WorkingSetSuspended
+                            if __package__:
+                                from .kernel_working_set_stop import WorkingSetSuspended
+                            else:
+                                from kernel_working_set_stop import WorkingSetSuspended
                             if isinstance(refit_error, WorkingSetSuspended):
                                 # The durable BLOCKED boundary belongs to the
                                 # worker's resumable suspension handler.
                                 raise
-                            from kernel_completion_owner import RequestActionContractError
-                            from kernel_wire_truth_facts import WireTruthFactUnavailable
+                            if __package__:
+                                from .kernel_completion_owner import RequestActionContractError
+                                from .kernel_wire_truth_facts import WireTruthFactUnavailable
+                            else:
+                                from kernel_completion_owner import RequestActionContractError
+                                from kernel_wire_truth_facts import WireTruthFactUnavailable
                             if isinstance(refit_error, (RequestActionContractError,
                                                        WireTruthFactUnavailable)):
                                 raise
@@ -4546,12 +4791,19 @@ class RequestCapture:
                     capacity_retry_wire is not None
                     and (deadline is None or time.monotonic() < deadline)
                 )
-                if capacity_retry_scheduled:
+                output_reserve_retry_scheduled = bool(
+                    output_reserve_retry_wire is not None
+                    and (deadline is None or time.monotonic() < deadline)
+                )
+                if capacity_retry_scheduled or output_reserve_retry_scheduled:
                     delay = 0.0
-                retry_scheduled = capacity_retry_scheduled or bool(
-                    transient and has_attempt
-                    and not response_already_received
-                    and (remaining_after is None or remaining_after > delay)
+                retry_scheduled = (
+                    False if tool_call_truncated_by_limit else
+                    capacity_retry_scheduled or output_reserve_retry_scheduled or bool(
+                        transient and has_attempt
+                        and not response_already_received
+                        and (remaining_after is None or remaining_after > delay)
+                    )
                 )
                 if request_timed_out and retry_scheduled:
                     timeout_retry_used = True
@@ -4580,6 +4832,8 @@ class RequestCapture:
                 elif ttft_retry:
                     retry_blocked_reason = (
                         ttft_retry_deadline_reason or "ttft_retry_budget_exhausted")
+                elif tool_call_truncated_by_limit:
+                    retry_blocked_reason = "tool_call_truncated_by_limit"
                 elif model_format_failure:
                     retry_blocked_reason = "model_format_outcome"
                 elif rate_limited and quota_exhausted:
@@ -4635,11 +4889,13 @@ class RequestCapture:
                     server_error_body=server_error_body,
                     request_bytes=len(wire),
                     outcome=terminal_outcome if not retry_scheduled else None,
-                    retryable=transient or capacity_retry_scheduled,
+                    retryable=(transient or capacity_retry_scheduled
+                               or output_reserve_retry_scheduled),
                     retry_scheduled=retry_scheduled,
                     retry_blocked_reason=retry_blocked_reason,
                     transport_attempt=attempt + 1, retry_index=attempt,
-                    retry_budget=("capacity" if capacity_retry_scheduled else
+                    retry_budget=("output_reserve" if output_reserve_retry_scheduled else
+                                  "capacity" if capacity_retry_scheduled else
                                   "ttft" if ttft_retry else
                                   "rate_limit" if rate_limited else "ordinary_transport"),
                     ordinary_attempt_count=ordinary_attempt_count,
@@ -4675,6 +4931,35 @@ class RequestCapture:
                         observe_response(failed_runtime, self, response_id=error["event_id"],
                                          disposition="failed")
                 if retry_scheduled:
+                    if output_reserve_retry_scheduled:
+                        assert output_reserve_retry_body is not None
+                        assert output_reserve_retry_wire is not None
+                        assert output_reserve_retry_limits is not None
+                        after_measurement = getattr(self, "_request_measurement", None)
+                        after_prompt = getattr(after_measurement, "prompt_tokens", None)
+                        after_output = getattr(after_measurement, "output_tokens", None)
+                        self.journal.emit(
+                            "output_reserve_retry",
+                            event_schema="stateframe-output-reserve-retry/1",
+                            producer="kernel_measurement", fact_owner="HOST",
+                            request_id=self.request_id, step=self.step,
+                            transport_attempt=attempt + 1,
+                            next_transport_attempt=attempt + 2,
+                            reason=capacity_reason, http_status=http_status,
+                            window_tokens=output_reserve_context,
+                            prompt_tokens=output_reserve_prompt,
+                            margin_tokens=output_reserve_margin,
+                            before_output_tokens=output_reserve_before_output,
+                            after_output_tokens=after_output,
+                            before_bytes=len(wire), after_bytes=len(output_reserve_retry_wire),
+                            before_prompt_tokens=output_reserve_prompt,
+                            after_prompt_tokens=after_prompt,
+                            target_max_output_tokens=output_reserve_retry_limits.max_output_tokens,
+                            retry_scheduled=True, dispatch=False,
+                        )
+                        self._hero_output_reserve_retry_used = True
+                        self._capacity_retry_count += 1
+                        capacity_retry_used = True
                     if capacity_retry_scheduled:
                         assert capacity_retry_wire is not None
                         assert capacity_retry_body is not None
@@ -4735,7 +5020,8 @@ class RequestCapture:
                         retry_delay_seconds=delay,
                         request_bytes=len(wire),
                         payload_hash="sha256:" + hashlib.sha256(wire).hexdigest(),
-                        retry_budget=("capacity" if capacity_retry_scheduled else
+                        retry_budget=("output_reserve" if output_reserve_retry_scheduled else
+                                      "capacity" if capacity_retry_scheduled else
                                       "ttft" if ttft_retry else
                                       "rate_limit" if rate_limited else "ordinary_transport"),
                         ordinary_attempt_count=ordinary_attempt_count,
@@ -4749,13 +5035,25 @@ class RequestCapture:
                         retry_scheduled=True,
                         dispatch=False,
                     )
-                    if capacity_retry_scheduled:
+                    if capacity_retry_scheduled or output_reserve_retry_scheduled:
                         _wait_for_transport_retry(delay)
                     elif rate_limited or (http_status == 503 and retry_after_s is not None):
                         _wait_interruptibly(self, delay)
                     else:
                         time.sleep(delay)
-                    if capacity_retry_scheduled:
+                    if output_reserve_retry_scheduled:
+                        assert output_reserve_retry_body is not None
+                        assert output_reserve_retry_wire is not None
+                        body, wire = output_reserve_retry_body, output_reserve_retry_wire
+                        certificate = build_run_certificate(
+                            run_id=str(getattr(self.journal, "run_id", UNKNOWN)),
+                            body=body, wire=wire,
+                            manifest=getattr(self.journal, "manifest", None),
+                            backend_identity=backend_identity,
+                            profile=reasoning_profile(
+                                manifest=getattr(self.journal, "manifest", None)),
+                        )
+                    elif capacity_retry_scheduled:
                         body, wire = capacity_retry_body, capacity_retry_wire
                         certificate = build_run_certificate(
                             run_id=str(getattr(self.journal, "run_id", UNKNOWN)),
@@ -4767,6 +5065,16 @@ class RequestCapture:
                         )
                     attempt += 1
                     continue
+                if tool_call_truncated_by_limit:
+                    assert tool_call_truncation is not None
+                    matched_marker, max_tokens = tool_call_truncation
+                    self._raise_tool_call_truncated_by_limit(
+                        server_error_body or b"",
+                        http_status=http_status or 500,
+                        matched_marker=matched_marker,
+                        max_tokens=max_tokens,
+                        transport_attempt_id=sent["event_id"],
+                    )
                 if model_format_failure:
                     self._raise_malformed_provider_response(
                         server_error_body or b"",
@@ -4775,7 +5083,10 @@ class RequestCapture:
                 capacity_detail = None
                 if capacity_reason is not None and (
                         capacity_retry_refit_error is not None or capacity_retry_used):
-                    from kernel_capacity_retry import reported_context_limit
+                    if __package__:
+                        from .kernel_capacity_retry import reported_context_limit
+                    else:
+                        from kernel_capacity_retry import reported_context_limit
                     limit = reported_context_limit(server_error_body)
                     capacity_detail = (
                         "the provider rejected the request as too long for its context window"
@@ -4806,6 +5117,8 @@ class RequestCapture:
                     attempt_reasons=attempt_reasons,
                     capacity_detail=capacity_detail,
                     retry_after_s=retry_after_s) from exc
+            if boundary_state is not None:
+                boundary_state.phase = "provider_response_decode"
             try:
                 response = json.loads(raw_response)
             except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
@@ -4830,6 +5143,12 @@ class RequestCapture:
                     "provider response must contain a non-empty choices object list",
                     transport_attempt_id=sent["event_id"],
                 )
+            if getattr(runtime, "_visible_refresh_pending_cues", ()) and not is_auxiliary(self):
+                if __package__:
+                    from .kernel_visible_refresh import note_cue_delivery
+                else:
+                    from kernel_visible_refresh import note_cue_delivery
+                note_cue_delivery(runtime, final_wire_body.get("messages", ()))
             return response, sent, started
 
         raise AssertionError("transport retry loop completed without a result")
@@ -4924,12 +5243,66 @@ class RequestCapture:
             )
         if (getattr(self, "_transport_submission_started", False)
                 and getattr(self, "response_event_id", None) is None):
-            raise BoundaryRecoveryStop(
+            error = BoundaryRecoveryStop(
                 "frozen transport retry requires an unsubmitted capture entrypoint")
+            if __package__:
+                from .kernel_boundary_recovery import journal_boundary_failure
+            else:
+                from kernel_boundary_recovery import journal_boundary_failure
+            journal_boundary_failure(
+                self.journal, error, request_id=self.request_id, step=self.step,
+                phase="frozen_timeout_retry_entry", submitted=True,
+                response_received=False,
+            )
+            raise error
         return self.send(
             body, endpoint, key, deadline=deadline,
             side_call_contract=side_call_contract, required=required,
             preview=preview, journal_timeouts=True, _frozen_retry_only=True,
+        )
+
+    def send_boundary_recovery(
+            self, body: dict[str, object], endpoint: str, key: str, *,
+            deadline: float | None = None,
+            side_call_contract: object = None, required: bool = False,
+            preview: bool = False) -> dict:
+        """Dispatch a refitted boundary frame from its own unsubmitted capture."""
+        if __package__:
+            from .kernel_boundary_recovery import BoundaryRecoveryStop, journal_boundary_failure
+        else:
+            from kernel_boundary_recovery import BoundaryRecoveryStop, journal_boundary_failure
+
+        context = getattr(self, "_boundary_recovery_refit", None)
+        failed_request_id = (
+            context.get("failed_request_id") if isinstance(context, Mapping) else None)
+        attempt_id = context.get("attempt_id") if isinstance(context, Mapping) else None
+        unsubmitted = (
+            isinstance(failed_request_id, str)
+            and isinstance(attempt_id, str)
+            and attempt_id == self.request_id
+            and self.request_id != failed_request_id
+            and not getattr(self, "_transport_submission_started", False)
+            and self._send_generation == 0
+            and self.transport_attempt_id is None
+            and self.response_event_id is None
+        )
+        if not unsubmitted:
+            error = BoundaryRecoveryStop(
+                "fresh-frame recovery requires a new unsubmitted capture entrypoint")
+            journal_boundary_failure(
+                self.journal, error, request_id=self.request_id, step=self.step,
+                phase="fresh_frame_recovery_entry",
+                submitted=bool(getattr(self, "_transport_submission_started", False)),
+                response_received=self._durable_response_received(),
+            )
+            raise error
+        # This is a new logical submission. Keep normal per-request timeout and
+        # transport behavior; frozen-byte retries remain reserved for an
+        # unsubmitted entrypoint's original captured request.
+        return self.send(
+            body, endpoint, key, deadline=deadline,
+            side_call_contract=side_call_contract, required=required,
+            preview=preview,
         )
 
     def _emit_host_span_profile(self, body: Mapping[str, object], wire: bytes) -> None:
@@ -5140,10 +5513,37 @@ class RequestCapture:
                     journal_timeouts=journal_timeouts, _boundary_state=state,
                     _frozen_retry_only=_frozen_retry_only,
                 )
+            state.phase = "provider_response_contract"
             from kernel_request_kind import validate_auxiliary_response
             validate_auxiliary_response(self, result)
             return result
+        except HarnessTransportError:
+            # Transport has settled its own retry policy. A terminal refusal on
+            # a resend can arrive during response processing of the first reply.
+            # It must keep its typed outcome instead of reserving a fresh frame.
+            raise
         except Exception as error:
+            boundary_failure = bool(
+                getattr(error, "boundary_recovery_stop", False)
+                or (state.submitted and state.phase in {
+                    "post_submission_guard", "provider_response_processing",
+                    "provider_response_contract",
+                })
+                or _request_boundary_contract_error(error)
+                or (state.submitted
+                    and (getattr(error, "harness_contract", False)
+                         or getattr(error, "outcome", None) == HARNESS_CONTRACT))
+            )
+            if boundary_failure:
+                if __package__:
+                    from .kernel_boundary_recovery import journal_boundary_failure
+                else:
+                    from kernel_boundary_recovery import journal_boundary_failure
+                journal_boundary_failure(
+                    self.journal, error, request_id=self.request_id, step=self.step,
+                    phase=state.phase, submitted=state.submitted,
+                    response_received=self._durable_response_received(),
+                )
             return self._handle_boundary_contract_error(error, state, recovery_on)
         finally:
             if (getattr(self, "_compact_remaining_site_carriers", ())
@@ -5157,11 +5557,22 @@ class RequestCapture:
             self, error: Exception, state: _BoundaryRecoveryContext,
             recovery_on: bool) -> dict:
         """Keep the shared send seam fail-closed after typed boundary failures."""
-        from kernel_boundary_recovery import BoundaryRecoveryStop
+        if __package__:
+            from .kernel_boundary_recovery import BoundaryRecoveryMenuConflict, BoundaryRecoveryStop
+        else:
+            from kernel_boundary_recovery import BoundaryRecoveryMenuConflict, BoundaryRecoveryStop
         from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+        if __package__:
+            from .kernel_request_reprepare import SourceRevisionReplanRefused
+        else:
+            from kernel_request_reprepare import SourceRevisionReplanRefused
 
         if isinstance(error, FrameAllocationReplanNeeded):
             return self._recover_source_revision_replan(error, state)
+        if (isinstance(error, SourceRevisionReplanRefused)
+                and error.stop_code == "source_revision_replan_exhausted"
+                and self._can_send_guaranteed_floor(state)):
+            return self._send_guaranteed_floor(state, state.authoritative_body)
 
         # Re-entry is the receipt guard itself, not a new final-wire failure.
         # Preserve its exact typed refusal so the request-receipt contract remains
@@ -5174,13 +5585,19 @@ class RequestCapture:
         # replacement was successfully adopted and then failed strict validation.
         if (state.wire_truth_rebuild_attempted
                 and not getattr(self, "_wire_truth_rebuild_used", False)):
+            configuration_error = isinstance(error, BoundaryRecoveryMenuConflict)
             stop = BoundaryRecoveryStop(
-                "owner replacement preparation failed before adoption")
+                "owner replacement preparation failed before adoption",
+                configuration_error=configuration_error,
+                recovery_attempted=True,
+            )
             for name, value in (
                 ("boundary_recovery_stop", True),
                 ("boundary_recovery_stop_code", stop.stop_code),
                 ("boundary_recovery_stop_detail", str(stop)),
                 ("boundary_recovery_stop_error", stop),
+                ("boundary_configuration_error", configuration_error),
+                ("boundary_recovery_attempted", True),
                 ("harness_contract", True),
                 ("failure_origin", "harness"),
                 ("outcome", HARNESS_CONTRACT),
@@ -5224,11 +5641,17 @@ class RequestCapture:
 
         runtime = state.runtime
         inputs = getattr(self, "_source_replan_inputs", None)
+        if getattr(self, "_source_replan_attempted", False):
+            if self._can_send_guaranteed_floor(state):
+                return self._send_guaranteed_floor(state, state.authoritative_body)
+            raise SourceRevisionReplanRefused(
+                "source_revision_replan_exhausted") from error
         if (runtime is None or state.side_call_contract is not None
                 or not isinstance(inputs, Mapping)
                 or state.submitted or getattr(self, "_transport_submission_started", False)
                 or self.transport_attempt_id is not None or self.response_event_id is not None):
             raise SourceRevisionReplanRefused("source_revision_replan_unavailable") from error
+        self._source_replan_attempted = True
         original_id = self.request_id
         pending_error = error
         pending_revision_set = prepared_source_revision_set(runtime, self)
@@ -5257,7 +5680,7 @@ class RequestCapture:
                 error_detail=sanitized_error_message(pending_error), dispatch=False,
             )
             try:
-                # Every fresh prepare starts with the same caller-owned request inputs.
+                # Each retry starts from the same caller-owned request inputs.
                 messages = copy.deepcopy(inputs["messages"])
                 uncapped = (messages if inputs["messages"] is inputs["uncapped"]
                             else copy.deepcopy(inputs["uncapped"]))
@@ -5297,7 +5720,10 @@ class RequestCapture:
                     replacement, runtime, deadline=state.deadline,
                     source_replan=True, publish_event=False,
                 )
+                self._source_replan_attempted = True
             except FrameAllocationReplanNeeded as preparation_error:
+                if self._can_send_guaranteed_floor(state):
+                    return self._send_guaranteed_floor(state, state.authoritative_body)
                 pending_error = preparation_error
                 pending_revision_set = getattr(
                     preparation_error, "_source_revision_set", None,
@@ -5340,16 +5766,52 @@ class RequestCapture:
                     _boundary_state=state, _recovery_prepared=True,
                 )
             except FrameAllocationReplanNeeded as repeated:
+                if self._can_send_guaranteed_floor(state):
+                    return self._send_guaranteed_floor(state, body)
                 pending_error = repeated
                 pending_revision_set = prepared_source_revision_set(runtime, self)
 
+    def _can_send_guaranteed_floor(self, state: _BoundaryRecoveryContext) -> bool:
+        if __package__:
+            from .kernel_read_receipts import enabled
+        else:
+            from kernel_read_receipts import enabled
+
+        return bool(
+            enabled() and getattr(self, "_qualified_adapter", None) is not None
+            and self.qualified_request is None and state.runtime is not None
+            and state.side_call_contract is None and not state.submitted
+            and not getattr(self, "_transport_submission_started", False)
+            and self.transport_attempt_id is None and self.response_event_id is None
+            and not getattr(self, "_guaranteed_floor_requested", False))
+
+    def _send_guaranteed_floor(self, state: _BoundaryRecoveryContext, body: dict) -> dict:
+        self._guaranteed_floor_requested = True
+        self._frame_request_allocation_candidate = None
+        self.journal.emit("guaranteed_floor_recovery", request_id=self.request_id, step=self.step,
+                          cause="source_revision_replan", dispatch=False)
+        return self._send_once(
+            body, state.endpoint, state.key, deadline=state.deadline,
+            side_call_contract=None, required=state.required, preview=False,
+            transport_attempt_limit=state.transport_attempt_limit,
+            journal_timeouts=state.journal_timeouts, _boundary_state=state,
+            _recovery_prepared=True,
+        )
+
     def _recover_boundary_contract(
             self, error: BaseException, state: _BoundaryRecoveryContext) -> dict:
-        from kernel_boundary_recovery import (
-            BoundaryRecoveryStop, digest_bytes, error_fields, reserve,
-            safe_error_class, safe_error_detail, safe_failure_codes,
-            safe_proof_failure_kinds,
-        )
+        if __package__:
+            from .kernel_boundary_recovery import (
+                BoundaryRecoveryMenuConflict, BoundaryRecoveryStop, digest_bytes, error_fields, reserve,
+                safe_error_class, safe_error_detail, safe_failure_codes,
+                safe_proof_failure_kinds,
+            )
+        else:
+            from kernel_boundary_recovery import (
+                BoundaryRecoveryMenuConflict, BoundaryRecoveryStop, digest_bytes, error_fields, reserve,
+                safe_error_class, safe_error_detail, safe_failure_codes,
+                safe_proof_failure_kinds,
+            )
 
         attempted_body = (
             state.repair_body or state.transport_body or state.authoritative_body
@@ -5479,8 +5941,14 @@ class RequestCapture:
             body_digest = state.body_digest or attempted_digest
             if _request_boundary_contract_error(recovery_error) or not state.submitted:
                 finish("failed", body_digest, type(recovery_error).__name__, error=recovery_error)
+                configuration_error = isinstance(
+                    recovery_error, BoundaryRecoveryMenuConflict,
+                )
                 stop = BoundaryRecoveryStop(
-                    "rebuilt request failed strict boundary validation")
+                    "rebuilt request failed strict boundary validation",
+                    configuration_error=configuration_error,
+                    recovery_attempted=state.recovery_attempted,
+                )
                 stop.__cause__ = recovery_error
                 # Keep the original typed repair failure (and its producer cause)
                 # as the outward exception while directing the worker through its
@@ -5490,6 +5958,9 @@ class RequestCapture:
                     ("boundary_recovery_stop_code", stop.stop_code),
                     ("boundary_recovery_stop_detail", str(stop)),
                     ("boundary_recovery_stop_error", stop),
+                    ("boundary_recovery_failure_error", recovery_error),
+                    ("boundary_configuration_error", configuration_error),
+                    ("boundary_recovery_attempted", state.recovery_attempted),
                     ("harness_contract", True),
                     ("failure_origin", "harness"),
                     ("outcome", HARNESS_CONTRACT),
@@ -6503,6 +6974,20 @@ class RequestCapture:
             body = enforce_provider_body(body, profile=final_profile,
                                          dialect=provider_capabilities.dialect,
                                          side_call=side_call_contract is not None)
+            if self.qualified_request is None:
+                # Unsealed and auxiliary sends get the same exact-prompt output
+                # fit before their immutable provider bytes are serialized.
+                if __package__:
+                    from .kernel_request_budget import _request_token_meter
+                    from .kernel_request_seal import fit_output_to_context
+                else:
+                    from kernel_request_budget import _request_token_meter
+                    from kernel_request_seal import fit_output_to_context
+                final_meter = _request_token_meter(
+                    wire_truth_runtime, self, tokenizer_endpoint=endpoint,
+                )
+                final_prompt_tokens, _ = final_meter.measure(body)
+                fit_output_to_context(self, body, prompt_tokens=final_prompt_tokens)
             wire = _serialize_final_request_body(body, wire_truth_runtime, self.request_id)
             self._emit_host_authorship_manifest(body, wire)
             if _boundary_state is not None:
@@ -7083,6 +7568,7 @@ class RequestCapture:
                 try:
                     final_budget_receipt = reconcile_frozen_budget(
                         self, wire_truth_runtime, body, frozen_inputs=frozen_inputs,
+                        allow_output_fit=False,
                     )
                     if wire_truth_revalidation_baseline is not None:
                         prior_digest, prior_signature, _ = wire_truth_revalidation_baseline
@@ -7346,6 +7832,7 @@ class RequestCapture:
                     try:
                         final_budget_receipt = reconcile_frozen_budget(
                             self, wire_truth_runtime, body, frozen_inputs=frozen_inputs,
+                            allow_output_fit=False,
                         )
                         if (wire_truth_revalidation_baseline is not None
                                 and wire_truth_revalidation_baseline[0] == current_digest):
@@ -7461,10 +7948,35 @@ class RequestCapture:
                 model_brief_ticket_sha256=self.ticket_identity.get("model_brief_ticket_sha256"),
                 wire_bytes=wire,
             )
+            task_page_path = None
+            if (ticket_receipt["delivered"] is not True
+                    and ticket_receipt["retrieval_matches"] and ticket_receipt["model_brief_matches"]
+                    and getattr(getattr(getattr(self, "_working_set_certificate", None),
+                                        "snapshot", None), "task_page", None) is not None):
+                if __package__:
+                    from .kernel_working_set_paging import verified_task_page_path
+                else:
+                    from kernel_working_set_paging import verified_task_page_path
+                task_page_path = verified_task_page_path(self, body, wire, identity.text)
+                if task_page_path is not None:
+                    ticket_receipt.update(status="PAGED", task_page_handle=task_page_path,
+                                          task_page_verified=True)
+            page_path = None
+            if (ticket_receipt["delivered"] is not True
+                    and getattr(self, "_guaranteed_floor_used", False)):
+                if __package__:
+                    from .kernel_guaranteed_floor import verified_task_page_path
+                else:
+                    from kernel_guaranteed_floor import verified_task_page_path
+
+                page_path = verified_task_page_path(self, body, wire, identity.text)
+                if page_path is not None:
+                    ticket_receipt.update(status="DEFERRED", task_page_path=page_path)
             self.journal.emit("ticket_final_wire_receipt", producer="kernel_measurement",
                               request_id=self.request_id, step=self.step,
                               **_journal_safe_fields(ticket_receipt), dispatch=False)
-            if ticket_receipt["delivered"] is not True:
+            if (ticket_receipt["delivered"] is not True
+                    and task_page_path is None and page_path is None):
                 raise RuntimeError("authorized ticket was not delivered to the final model wire")
         content = "\n".join(str(message.get("content") or "")
                             for message in body.get("messages", []))
@@ -7521,6 +8033,24 @@ class RequestCapture:
                     from kernel_request_seal import RequestSealError, log_seal_violation
                     log_seal_violation("transport bytes differ from the qualified request")
                     raise RequestSealError("transport bytes differ from the qualified request")
+            if __package__:
+                from .kernel_request_seal import assert_context_fit, context_window_and_margin
+            else:
+                from kernel_request_seal import assert_context_fit, context_window_and_margin
+            final_measurement = getattr(self, "_request_measurement", None)
+            prompt_tokens = getattr(final_measurement, "prompt_tokens", None)
+            if type(prompt_tokens) is not int:
+                prompt_tokens = getattr(final_measurement, "rejection_bound", None)
+            if type(prompt_tokens) is not int:
+                prompt_tokens = _prompt_token_estimate(body)
+            output_key = next((name for name in ("max_completion_tokens", "max_tokens", "n_predict")
+                               if name in body), None)
+            output_tokens = body.get(output_key) if output_key is not None else None
+            if type(output_tokens) is not int:
+                output_tokens = getattr(final_measurement, "output_tokens", None)
+            if type(output_tokens) is int:
+                n_ctx, margin = context_window_and_margin(self)
+                assert_context_fit(prompt_tokens, output_tokens, n_ctx, margin, capture=self)
             _assert_framefit5_provider_boundary(
                 self, wire, framefit5_assembler_messages,
             )
@@ -7562,6 +8092,8 @@ class RequestCapture:
                     response, sent, started = provider_call()
         finally:
             self._emit_host_span_profile(body, wire)
+        if _boundary_state is not None:
+            _boundary_state.phase = "provider_response_processing"
         delivered_sources = visibility_receipt.get("delivered_sources", ())
         if (wire_truth_runtime is not None
                 and isinstance(delivered_sources, Sequence)

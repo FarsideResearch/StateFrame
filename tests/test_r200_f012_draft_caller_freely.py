@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from _timeouts import scaled
 from acceptance._support import assert_tree_imports, tree_python
@@ -313,7 +314,9 @@ def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, t
         server.RequestHandlerClass = _capture_handler(script, requests)
         trace = tmp_path / f"{label}-modules.json"
         environment = _env(switch)
-        process = subprocess.Popen(_launch(python, launcher, wrapper, run, trace, endpoint, repo),
+        command = _launch(python, launcher, wrapper, run, trace, endpoint, repo)
+        command.extend(historical_profile_args(checkout, baseline, environment))
+        process = subprocess.Popen(command,
                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             assert at_third_send.wait(scaled(600)), (run / "engine.log").read_text()

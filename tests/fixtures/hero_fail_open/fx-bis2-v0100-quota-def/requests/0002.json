@@ -1,0 +1,1285 @@
+{
+ "request": 2,
+ "turn": 9,
+ "request_id": "08c527793df1e5c6a8ad",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: reservations and settlement for quota windows\n\nThe current package records direct usage. Extend it so a caller can reserve\ncapacity before work starts, settle that reservation after work finishes, and\nrefund a committed reservation when a later correction is needed. A quota is\nscoped to one account and one fixed UTC window. Preserve existing\n`record_usage` and `snapshot` behavior.\n\n## Required behavior\n\n1. A reservation has an opaque stable `reservation_id`, `account_id`,\n   `window_key`, positive integer `amount`, aware UTC `created_at` and\n   `expires_at`, and a status of `reserved`, `committed`, `released`, or\n   `expired`. It permanently belongs to the window in which it was created.\n2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`.\n   `request_id` is a non-empty idempotency key scoped to the account. An exact\n   retry with the same account, amount, and current window returns the same\n   reservation with its original expiry; a retry does not extend its TTL.\n   Reusing that key with a different amount or window raises\n   `IdempotencyConflict` and creates no reservation or receipt. The expiry\n   cleanup required by clause 10 may still be committed.\n3. Add `reservation_ttl_seconds=300` to the keyword-only\n   `QuotaLedger(policy, *, store=None, clock=utc_now,\n   reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive\n   integer when supplied; the constructor value is used when it is omitted. A\n   reservation expires at the earlier of `created_at + ttl_seconds` and its\n   window end. It expires exactly when `now >= expires_at`.\n4. Available capacity is `limit - committed_usage - active reserved_amount`.\n   Direct charges from `record_usage` count as committed usage. A reservation\n   is accepted only if its full amount fits; partial reservations are not\n   allowed. A rejected reservation creates no reservation or receipt. The\n   expiry cleanup required by clause 10 may still be committed.\n5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A\n   successful commit changes the reservation from `reserved` to `committed`\n   and moves its full amount from reserved capacity to committed usage in one\n   atomic account update. Available capacity is unchanged by settlement. An\n   expired, released, missing, or wrong-account reservation cannot be\n   committed.\n6. Repeating a commit with the same idempotency key and same reservation\n   returns the exact same `CommitReceipt`, including its original committed\n   timestamp. Reusing that key with different input raises\n   `IdempotencyConflict`. A second commit using a different key for an already\n   committed reservation raises `ReservationConflict`. A failed commit creates\n   no commit receipt; expiry cleanup may still be committed.\n7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation\n   becomes `released`, freeing its full reserved amount. Releasing an already\n   released reservation is idempotent. A committed reservation cannot be\n   released. Releasing an expired reservation returns its `expired` status and\n   does not change usage.\n8. Add `QuotaLedger.refund(account_id, reservation_id, amount,\n   idempotency_key)`. Refunds apply only to committed reservations and are\n   positive integers no greater than the not-yet-refunded amount. A refund\n   subtracts from committed usage in the reservation's original window; it\n   never grants capacity in a later window. A refund cannot make usage\n   negative. An amount greater than the unrefunded remainder raises\n   `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be\n   committed.\n9. A repeated refund using the same key and identical reservation and amount\n   returns the original `RefundReceipt`. A key reused with different input\n   raises `IdempotencyConflict`. Different keys may make separate partial\n   refunds, but their total cannot exceed the reservation amount.\n10. Each valid capacity- or reservation-state operation (`record_usage`,\n    `snapshot`, `reserve`, `commit`, `release`, `refund`, and\n    `get_reservation`) samples its injected clock once. Before returning, it\n    atomically marks every reservation in the affected account with\n    `now >= expires_at` as `expired`. This expiry cleanup is its own atomic\n    storage transaction and remains committed if the requested operation then\n    fails. Operation data such as a new reservation and its request receipt\n    still publishes together or not at all. A snapshot reports `committed`,\n    `reserved`, and `remaining`; `used` remains a compatibility alias for\n    committed usage. Expiring a reservation frees capacity only in its\n    original window. Add `QuotaLedger.get_reservation(account_id,\n    reservation_id)` to read the current status; it does not change usage.\n11. Keep account state transitions atomic using\n    `QuotaStore.transact(account_id, update)`. The committed usage, reservation\n    state, idempotency result, and refund total involved in one operation must\n    publish together or not at all. Concurrent reservations for one account\n    and window may not collectively exceed its limit.\n12. A store may persist a transaction and then lose its response. Retrying a\n    commit or refund with the same idempotency key must return the persisted\n    receipt without applying the amount again. Tests can inject a store wrapper\n    that delegates a transaction and then raises once to model a lost\n    acknowledgement; sleeps are not needed.\n13. Keep direct `record_usage` charges non-refundable because they do not\n    return a reservation identifier. They must still contend against\n    unexpired reservations in the current window, so direct charges cannot\n    consume already-reserved capacity.\n14. All time comparisons use aware datetimes normalized to UTC. Naive clock\n    values, booleans masquerading as integer amounts, limits, or TTLs, empty\n    or whitespace-only identifiers, and unknown statuses are rejected with\n    documented domain errors. The four allowed statuses are exactly those in\n    clause 1.\n15. Reservation IDs and operation receipts are scoped so the same textual\n    request or idempotency key used by different accounts cannot collide.\n    Reserve, commit, and refund idempotency keys are scoped separately by\n    account and operation. `snapshot(account_id, window_key=None)` reports the\n    current window by default; a supplied existing window key reports that\n    historical window. An unknown historical window raises `UnknownWindow`.\n16. Public interfaces required by callers and checkers are\n    `QuotaLedger.reserve`, `commit`, `release`, `refund`, `snapshot`, and\n    `get_reservation`; `QuotaPolicy`, `QuotaSnapshot`, `Reservation`,\n    `CommitReceipt`, `RefundReceipt`, `QuotaStore.transact`, and exceptions\n    `IdempotencyConflict`, `ReservationConflict`, `ReservationExpired`,\n    `UnknownReservation`, `UnknownWindow`, `RefundLimitExceeded`, and the\n    existing `InvalidAccount`, `InvalidAmount`, `InvalidPolicy`, and\n    `InvalidClockValue` errors, plus `InvalidReservation`.\n    Missing or wrong-account reservation IDs raise `UnknownReservation`;\n    committing an expired reservation raises `ReservationExpired`; trying to\n    release a committed reservation or refund a reservation that is not\n    committed raises `ReservationConflict`; a charge or reservation that\n    exceeds capacity raises the existing `QuotaExceeded`. An empty or\n    whitespace-only account ID raises `InvalidAccount`; an invalid amount or\n    per-call TTL raises `InvalidAmount`; an invalid constructor TTL raises\n    `InvalidPolicy`; an empty request/idempotency/reservation ID or an unknown\n    status raises `InvalidReservation`. A reservation exposes\n    `reservation_id`, `request_id`, `account_id`, `window_key`, `amount`,\n    `created_at`, `expires_at`, `status`, and `refunded_amount`. A commit\n    receipt exposes `reservation_id`, `account_id`, `amount`, and\n    `committed_at`. A refund receipt exposes `reservation_id`, `account_id`,\n    `amount`, and `refunded_at`. Receipt and reservation values are immutable.\n\nThe test clock is injected through the existing `clock` argument. A concurrency\ntest can use a `threading.Barrier` in an injected clock or store wrapper so both\ncalls reach the same transaction boundary without sleeping. A lost-response\ntest can use the injected-store behavior described in clause 12.\n\n## Clarifications\n\n- Clause 7: `release` returns the `Reservation` in its resulting status.\n- Clauses 1 and 14: callers obtain reservations from the ledger. How a\n  `Reservation` is constructed, and its constructor signature, are not specified.\n- Clause 15: the key of the account's current window always counts as existing,\n  including for an account without stored usage.\n\nentry_point: {\"function\": \"\", \"path\": \"quota_core/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=17 truncated=false\n- quota_core/ type=directory size=unknown\n- README.md type=file size=4237\n- tests/ type=directory size=unknown\n- quota_core/__init__.py type=file size=776\n- quota_core/clock.py type=file size=911\n- quota_core/errors.py type=file size=1113\n- quota_core/ledger.py type=file size=3883\n- quota_core/models.py type=file size=3997\n- quota_core/policy.py type=file size=874\n- quota_core/reporting.py type=file size=1691\n- quota_core/store.py type=file size=2765\n- quota_core/windows.py type=file size=3980\n- tests/test_ledger.py type=file size=5174\n- tests/test_policy.py type=file size=1510\n- tests/test_reporting.py type=file size=3038\n- tests/test_store.py type=file size=4795\n- tests/test_windows.py type=file size=3133\nRepository signatures (bounded, task-ranked):\n## Repository Map (13 files, text-scan fallback)\n\nquota_core/clock.py:\n  class InvalidClockValue(QuotaError, ValueError):\n  def utc_now() -> datetime:\n  def read_utc(clock: Clock) -> datetime:\n\nquota_core/errors.py:\n  class QuotaError(Exception):\n  class InvalidAccount(QuotaError, ValueError):\n  class InvalidAmount(QuotaError, ValueError):\n  class InvalidPolicy(QuotaError, ValueError):\n  class QuotaExceeded(QuotaError):\n  def __init__(self, account_id: str, requested: int, remaining: int) -> None:\n  class StorageContractError(QuotaError, TypeError):\n\nquota_core/ledger.py:\n  class QuotaLedger:\n  def __init__(\n  def record_usage(self, account_id: str, amount: int) -> QuotaSnapshot:\n  def apply(state: AccountState) -> tuple[AccountState, QuotaSnapshot]:\n  def snapshot(self, account_id: str) -> QuotaSnapshot:\n  def history(self, account_id: str) -> tuple[QuotaSnapshot, ...]:\n  def _current_window(self) -> WindowBounds:\n  def _snapshot(\n  def _validate_account(account_id: str) -> None:\n  def _validate_amount(amount: int) -> None:\n\nquota_core/models.py:\n  class WindowUsage:\n  def __post_init__(self) -> None:\n  class AccountState:\n  def __post_init__(self) -> None:\n  def usage_for(self, window_key: str) -> int:\n  def with_usage(self, window_key: str, used: int) -> AccountState:\n  def ordered_windows(self) -> tuple[WindowUsage, ...]:\n  class QuotaSnapshot:\n  def __post_init__(self) -> None:\n  def remaining(self) -> int:\n  def exhausted(self) -> bool:\n\nquota_core/policy.py:\n  class QuotaPolicy:\n  def __post_init__(self) -> None:\n\nquota_core/reporting.py:\n  def snapshot_record(snapshot: QuotaSnapshot) -> dict[str, object]:\n  def format_summary(snapshot: QuotaSnapshot) -> str:\n  def history_records(snapshots: Iterable[QuotaSnapshot]) -> list[dict[str, object]]:\n  def format_history(snapshots: Iterable[QuotaSnapshot]) -> str:\n\nquota_core/store.py:\n  class QuotaStore(Protocol):\n  def transact(self, account_id: str, update: Update[T]) -> T:\n  def read(self, account_id: str) -> AccountState:\n  class InMemoryQuotaStore:\n  def __init__(self) -> None:\n  def _lock_for(self, account_id: str) -> RLock:\n  def transact(self, account_id: str, update: Update[T]) -> T:\n  def read(self, account_id: str) -> AccountState:\n  def account_count(self) -> int:\n  def _validate_account(account_id: str) -> None:\n[repo map trimmed: 6 lower-ranked entries omitted]\nPublic checks live at: tests/test_ledger.py, tests/test_policy.py, tests/test_reporting.py, tests/test_store.py, tests/test_windows.py\nRun from the repository root exactly: pytest tests/test_ledger.py (agent tool selector: run_tests(target='tests/test_ledger.py')) ; pytest tests/test_policy.py (agent tool selector: run_tests(target='tests/test_policy.py')) ; pytest tests/test_reporting.py (agent tool selector: run_tests(target='tests/test_reporting.py')) ; pytest tests/test_store.py (agent tool selector: run_tests(target='tests/test_store.py')) ; pytest tests/test_windows.py (agent tool selector: run_tests(target='tests/test_windows.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:5027b3edfdd92d9be04c3fd2af1cd9d3edecf15394da42d0bb6344121242e58f\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":35,\"start_line\":35,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 35-35 ---\n- `QuotaLedger.record_usage(account_id, amount)`\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:9cbac675f47bb0b492d81cf4234b027bdb61fbab5c51986c9f02a171d35ff123\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":36,\"start_line\":36,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 36-36 ---\n- `QuotaLedger.snapshot(account_id)`\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:d132334f6dc95313cda837306d8e024654fdcfcbba4a0a45304e11fb34c22d54\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":78,\"start_line\":78,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 78-78 ---\ncurrent = ledger.record_usage(\"workspace-7\", 12)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:07310dfcdf647032325a451edc51f2979ff2a07df0bb64cddff96349b075de90\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":22,\"start_line\":22,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 22-22 ---\n  use separate locks. State values are immutable snapshots.\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:2371252b29da2951e8df6ad3131fd564de872905b863c0e9134687dd749298c7\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":33,\"start_line\":33,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 33-33 ---\n- `QuotaPolicy(limit, window_seconds)`\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:94e0e5d9517f663e83e1268e21f5aafba4d2f4185f51c15785d0af12e9aea43d\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":34,\"start_line\":34,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 34-34 ---\n- `QuotaLedger(policy, *, store=None, clock=utc_now)`\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:992a46340056344436f59c29172cc471c1b8e7f781db4b0a6848f6be3566f3d9\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":38,\"start_line\":38,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 38-38 ---\n- `fixed_window(instant, window_seconds)`\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:4ec9ba41937b7e6a69ab44e30e03f67b74fb04ce3ae4aed06cef13a91ca71e99\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":71,\"start_line\":71,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 71-71 ---\nfrom datetime import datetime, timezone\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:f64cfad0f1aa6859780937dec901ef91c3bb7ed813cfce9a483525c1b59970b4\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":73,\"start_line\":73,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 73-73 ---\nfrom quota_core import QuotaLedger, QuotaPolicy\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:d991a950074156e9af4bc073829b43e2266d41ead9708593f031afb23a00d45b\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":74,\"start_line\":74,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 74-74 ---\nfrom quota_core.reporting import history_records\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:02367322af443ec52fab8447127b2df1e5e4408013a2c0bb63da9ea81b1bf770\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":76,\"start_line\":76,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 76-76 ---\nclock = lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:0c182b96329c9bc1050bb0d397239e11798d2cf321602720b616ff59ffff1571\",\"omitted_lines\":89,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":79,\"start_line\":79,\"trailing_newline\":true}],\"revision\":\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":90}\n[Source window content]\n--- source lines 79-79 ---\nrows = history_records(ledger.history(\"workspace-7\"))\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: quota_core/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:52087d194a5500141582af34633db9b2a23ffe623aa0be4d6948280d504f9f16\",\"omitted_lines\":77,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"quota_core/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":78}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: quota_core/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:aaeecd6128748b036ca6e447a51207f99f23f5db5cc3cb867936ead9c40face8\",\"omitted_lines\":77,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"quota_core/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":11,\"start_line\":11,\"trailing_newline\":true}],\"revision\":\"sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":78}\n[Source window content]\n--- source lines 11-11 ---\nT = TypeVar(\"T\")\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=quota_core/__init__.py revision=sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e lines=1-8/17 requested=lines:1-8 effective=lines:1-8@0:50 clip=max_lines chars=399 bytes=399 truncated=true decoded_with_replacement=false\n9 more lines; page with cursor=read1:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e:9:0\n\"\"\"Small, standard-library quota accounting package.\"\"\"\n\nfrom .clock import Clock, InvalidClockValue, utc_now\nfrom .errors import InvalidAccount, InvalidAmount, InvalidPolicy, QuotaError, QuotaExceeded, StorageContractError\nfrom .ledger import QuotaLedger\nfrom .models import AccountState, QuotaSnapshot, WindowUsage\nfrom .policy import QuotaPolicy\nfrom .store import InMemoryQuotaStore, QuotaStore\n"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=6c12a8600cbdcea896e05187eb746ac3d65f4d8890047329d609ceccd42ee863\nRetrieve current bytes with: read(end_line=99, expected_revision=\"sha256:6c12a8600cbdcea896e05187eb746ac3d65f4d8890047329d609ceccd42ee863\", max_chars=4395, path=\"quota_core/ledger.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\nRetrieve current bytes with: read(end_line=90, expected_revision=\"sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\", max_chars=4749, path=\"README.md\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009\nRetrieve current bytes with: read(end_line=36, expected_revision=\"sha256:de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009\", max_chars=1625, path=\"quota_core/errors.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=0a595d947d0ee91e8aaf3d5e2b2d036b227f7ee2f916ee51933a3a9544ec7e3c\nRetrieve current bytes with: read(end_line=102, expected_revision=\"sha256:0a595d947d0ee91e8aaf3d5e2b2d036b227f7ee2f916ee51933a3a9544ec7e3c\", max_chars=4509, path=\"quota_core/models.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: quota_core/__init__.py lines 1-8 revision sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e; README.md lines 35-35 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 36-36 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 78-78 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 22-22 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 33-33 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 34-34 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 38-38 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 71-71 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 73-73 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 74-74 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 76-76 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; README.md lines 79-79 revision sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6; quota_core/store.py lines 5-5 revision sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5; quota_core/store.py lines 11-11 revision sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- README.md:22-22 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:33-33 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:34-34 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:35-35 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:36-36 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:38-38 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:71-71 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:73-73 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:74-74 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:76-76 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:78-78 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- README.md:79-79 revision=sha256:99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6\n- quota_core/__init__.py:1-8 revision=sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e\n- quota_core/store.py:5-5 revision=sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\n- quota_core/store.py:11-11 revision=sha256:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- quota_core/__init__.py\n- quota_core/errors.py\n- quota_core/ledger.py\n- quota_core/models.py\n- quota_core/reporting.py\n- quota_core/store.py\n- quota_core/windows.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 15 selected source windows; about 1023 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[MODULE HEAD | quota_core/__init__.py lines 1-17, host outline with line numbers]\n  1         `\"\"\"Small, standard-library quota accounting package.\"\"\"`\n  3         `from .clock import Clock, InvalidClockValue, utc_now`\n  4         `from .errors import InvalidAccount, InvalidAmount, InvalidPolicy, QuotaError, QuotaExceeded, Stor...`\n  5         `from .ledger import QuotaLedger`\n  6         `from .models import AccountState, QuotaSnapshot, WindowUsage`\n  7         `from .policy import QuotaPolicy`\n  8         `from .store import InMemoryQuotaStore, QuotaStore`\n  9         `from .windows import WindowBounds, fixed_window`\n  11-17     `__all__ = [`"
+  },
+  {
+   "role": "user",
+   "content": "[INITIALIZATION / CONSTRUCTION FACT]\nlanguage=python status=UNCOVERED source=quota_core/__init__.py source_revision=sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e dependency_revision=sha256:f5eae33abc537163f9dad7ee7e7f8c54c1c533f4ccba72b727fb72c3a2aea769\nadapter=imports and module statements execute during import line=11 reason=outline-backed source fact"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"ec5ba6a4c19d\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"history_digest\":{\"call_ids\":[\"native_ecc39563cfaea88c4a5e_0\",\"native_ecc39563cfaea88c4a5e_1\",\"native_ecc39563cfaea88c4a5e_2\",\"native_ecc39563cfaea88c4a5e_3\",\"native_ecc39563cfaea88c4a5e_4\",\"native_ecc39563cfaea88c4a5e_5\",\"native_ecc39563cfaea88c4a5e_6\",\"native_ecc39563cfaea88c4a5e_7\",\"native_ecc39563cfaea88c4a5e_8\"],\"kind\":\"action_history_digest\",\"kind_counts\":{\"assistant_note\":1,\"unclassified_tool_action\":9},\"latest_receipt_line\":\"Not delivered: lines 1-104 of quota_core/windows.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a:1:0.\",\"row_count\":10,\"rows_sha256\":\"370a899f504d1be5d23379e3f9ab0488fb133a310f0e88922b4377d19736ee40\",\"source_text\":\"not_carried\",\"tool_counts\":{\"read\":9}},\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":0,\"heads\":[],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"mode\":\"FRAME_ONLY\",\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"site_context_reason\":\"latest_file_action_has_no_exact_current_site\",\"site_context_status\":\"UNVERIFIABLE\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[{\"body_delivery\":\"not_shown\",\"current_revision\":\"sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e\",\"delivery_notice\":\"[not shown] quota_core/__init__.py @rev sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e: re-read to see it\",\"journal_workspace_revisions\":[\"0\"],\"path\":\"quota_core/__init__.py\",\"read_revision\":null,\"receipt_count\":1,\"receipts\":[{\"receipt_id\":\"6efc068ab698ad86574a\",\"workspace_revision\":\"0\"}],\"revision_scope\":\"unavailable\",\"status\":\"UNVERIFIABLE\",\"unchanged_since_read\":false}],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"8b8a51de353338b0e084610cf0f0b7021b9d9c9e59ffff2db761d792d2bc6561\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":0},\"hypotheses\":[{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5\"},\"claim\":\"I'll start by reading all the source files to understand the current structure, \",\"event_id\":\"sha256:d366afa233a812e90705922e76593d852776e403372786767ae90da58ce13a40\",\"frame_step\":1,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:d366afa233a812e90705922e76593d852776e403372786767ae90da58ce13a40\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":1,\"step_status\":\"attributed\"}],\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"observed\",\"recorded_events\":1,\"status\":\"recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"step\":9}}"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "native_ecc39563cfaea88c4a5e_8",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\":\"quota_core/windows.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "native_ecc39563cfaea88c4a5e_8",
+   "content": "Not delivered: lines 1-104 of quota_core/windows.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a:1:0."
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:08c527793df1e5c6a8ad:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[Unified stop authority]\nsnapshot=unified:1046822b5d91df421c641ee3\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/test_ledger.py,MISSING_SELECTOR:tests/test_policy.py,MISSING_SELECTOR:tests/test_reporting.py,MISSING_SELECTOR:tests/test_store.py,MISSING_SELECTOR:tests/test_windows.py\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:37872f05df59c5ef3b717c87047bfe048a26c40d869777983e22bf634429702c]\nquery: record_usage\nquery: snapshot\nquery: account_id\nquery: amount\nsites=40   executable_sites=38   comments=0   docstrings=2   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:12   `  account identifier and positive integer amount. It records the full amount or`   module level: `account identifier and positive integer amount. It records the full amou` (line 12, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:14   `- `QuotaLedger.snapshot(account_id)` reports the current window and does not`   module level: `- `QuotaLedger.snapshot(account_id)` reports the current window and does` (line 14, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:14   `- `QuotaLedger.snapshot(account_id)` reports the current window and does not`   module level: `- `QuotaLedger.snapshot(account_id)` reports the current window and does` (line 14, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:16   `- `QuotaLedger.history(account_id)` returns only recorded windows, ordered`   module level: `- `QuotaLedger.history(account_id)` returns only recorded windows, order` (line 16, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:36   `- `QuotaLedger.snapshot(account_id)``   module level: `- `QuotaLedger.snapshot(account_id)`` (line 36, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:36   `- `QuotaLedger.snapshot(account_id)``   module level: `- `QuotaLedger.snapshot(account_id)`` (line 36, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:37   `- `QuotaStore.transact(account_id, update)` and `QuotaStore.read(account_id)``   module level: `- `QuotaStore.transact(account_id, update)` and `QuotaStore.read(account` (line 37, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:39   `- `QuotaLedger.history(account_id)` and `history_records(snapshots)``   module level: `- `QuotaLedger.history(account_id)` and `history_records(snapshots)`` (line 39, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:48   `The ledger does not create a zero-use row when a caller asks for a snapshot, so`   module level: `The ledger does not create a zero-use row when a caller asks for a snaps` (line 48, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:78   `current = ledger.record_usage(\"workspace-7\", 12)`   module level: `current = ledger.record_usage(\"workspace-7\", 12)` (line 78, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:82   ``current.remaining` is the available amount after the charge. A`   module level: ``current.remaining` is the available amount after the charge. A` (line 82, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- quota_core/errors.py:15   `    \"\"\"A quota amount is not a positive integer.\"\"\"`   inside `InvalidAmount` (lines 14-15)   role=docstring   language=python   revision=de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009   [query amount]\n- quota_core/errors.py:25   `    def __init__(self, account_id: str, requested: int, remaining: int) -> None:`   inside `QuotaExceeded.__init__` (lines 25-32)   role=executable   language=python   revision=de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009   [query account_id]   owner=quota_core/errors.py::QuotaExceeded::__init__\n- quota_core/errors.py:26   `        self.account_id = account_id`   inside `QuotaExceeded.__init__` (lines 25-32)   role=executable   language=python   revision=de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009   [query account_id]   owner=quota_core/errors.py::QuotaExceeded::__init__\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[NATIVE BATCH RECEIPTS]\nEvery queued call has an explicit host receipt.\ncall 0 read: APPLIED\ncall 1 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-31 of quota_core/clock.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:fe14940575ffeb6a63d37ebbf69db1b0afb230ff910f015e7bf80fb9aacb648d:1:0.)\ncall 2 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-36 of quota_core/errors.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:de3176f62e275435fadcac713ffac8e2d154f5bf134abe33cc407507da72a009:1:0.)\ncall 3 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-99 of quota_core/ledger.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:6c12a8600cbdcea896e05187eb746ac3d65f4d8890047329d609ceccd42ee863:1:0.)\ncall 4 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-102 of quota_core/models.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:0a595d947d0ee91e8aaf3d5e2b2d036b227f7ee2f916ee51933a3a9544ec7e3c:1:0.)\ncall 5 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-27 of quota_core/policy.py did not fit in this request's source budget. Nothing from this range was shown. Resume with cursor=read1:3678a76c19958c3c2676d72c764644b7857acfb2b13ba312dcfe8dd0f67f38d6:1:0.)\ncall 6 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-51 of quota_core/reporting.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:ee3fa2f95a5965f5bdf0fbec170c94bb5d38c9c2edbd1fd80d04fb2be017951e:1:0.)\ncall 7 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-78 of quota_core/store.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:6e74ec34d9563177faf63fd255cb419cb7e4ced07a0702545a174f29e63c7ef5:1:0.)\ncall 8 read: REJECTED(reason=RESULT_REFUSED_ADMISSION: Not delivered: lines 1-104 of quota_core/windows.py the request is already at its size limit. Nothing from this range was shown. Resume with cursor=read1:655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a:1:0.)\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[WIRE_READ_CONTRACT] {\"read_contract\":{\"clip_reason\":\"max_lines\",\"effective_range\":{\"byte_end\":399,\"byte_start\":0,\"end_column\":50,\"end_line\":8,\"start_column\":0,\"start_line\":1},\"next_cursor\":\"read1:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e:9:0\",\"requested_range\":{\"end_line\":8,\"end_line_explicit\":false,\"kind\":\"lines\",\"start_line\":1}},\"receipt_id\":\"6efc068ab698ad86574a\",\"schema\":\"read-contract-wire/1\"}\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence_count\":1,\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"quota_core/__init__.py\",\"quota_core/clock.py\",\"quota_core/errors.py\",\"quota_core/ledger.py\",\"quota_core/models.py\",\"quota_core/policy.py\",\"quota_core/reporting.py\",\"quota_core/store.py\",\"quota_core/windows.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":null},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":30,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"value\":\"[EVIDENCEPIN]\\ncheck_status=NO_CHECK; freshness=UNKNOWN\\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\\ncheck_output=NO CHECK OUTPUT RECORDED\\nprior_refusal= REFUSED_ADMISSION    \\nrejected_arguments={\\\"path\\\":\\\"quota_core/windows.py\\\"}\\nrequirements:\\n- R1 verbatim=# Feature request: reservations and settlement for quota windows reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 verbatim=The current package records direct usage. reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 verbatim=Extend it so a caller can reserve capacity before work starts, settle that reservation after work finishes, and refund a committed reservation when a later correction is needed. reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 verbatim=A quota is scoped to one account and one fixed UTC window. reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 verbatim=Preserve existing `record_usage` and `snapshot` behavior. reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 verbatim=## Required behavior reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 verbatim=1. A reservation has an opaque stable `reservation_id`, `account_id`, `window_key`, positive integer `amount`, aware UTC `created_at` and `expires_at`, and a status of `reserved`, `committed`, `released`, or `expired`. It permanently belongs to the window in which it was created. reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 verbatim=2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`. `request_id` is a non-empty idempotency key scoped to the account. An exact retry with the same account, amount, and current window returns the same reservation with its original expiry; a retry does not extend its TTL. Reusing that key with a different amount or window raises `IdempotencyConflict` and creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 verbatim=3. Add `reservation_ttl_seconds=300` to the keyword-only `QuotaLedger(policy, *, store=None, clock=utc_now, reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive integer when supplied; the constructor value is used when it is omitted. A reservation expires at the earlier of `created_at + ttl_seconds` and its window end. It expires exactly when `now >= expires_at`. reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 verbatim=4. Available capacity is `limit - committed_usage - active reserved_amount`. Direct charges from `record_usage` count as committed usage. A reservation is accepted only if its full amount fits; partial reservations are not allowed. A rejected reservation creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 verbatim=5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A successful commit changes the reservation from `reserved` to `committed` and moves its full amount from reserved capacity to committed usage in one atomic account update. Available capacity is unchanged by settlement. An expired, released, missing, or wrong-account reservation cannot be committed. reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 verbatim=6. Repeating a commit with the same idempotency key and same reservation returns the exact same `CommitReceipt`, including its original committed timestamp. Reusing that key with different input raises `IdempotencyConflict`. A second commit using a different key for an already committed reservation raises `ReservationConflict`. A failed commit creates no commit receipt; expiry cleanup may still be committed. reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 verbatim=7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation becomes `released`, freeing its full reserved amount. Releasing an already released reservation is idempotent. A committed reservation cannot be released. Releasing an expired reservation returns its `expired` status and does not change usage. reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 verbatim=8. Add `QuotaLedger.refund(account_id, reservation_id, amount, idempotency_key)`. Refunds apply only to committed reservations and are positive integers no greater than the not-yet-refunded amount. A refund subtracts from committed usage in the reservation's original window; it never grants capacity in a later window. A refund cannot make usage negative. An amount greater than the unrefunded remainder raises `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be committed. reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 verbatim=The test clock is injected through the existing `clock` argument. reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R15,R16,R17,R18,R19,R20,R21,R22,R24,R25,R26,R27,R28,R29; requirements_retrieval_handle=task-b9b7e382d826; retrieval_action=none\\n[/EVIDENCEPIN]\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence_count\":2,\"selectors\":[\"tests/test_ledger.py\",\"tests/test_policy.py\",\"tests/test_reporting.py\",\"tests/test_store.py\",\"tests/test_windows.py\"],\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":1611,\"index\":25,\"start\":1167},{\"end\":8814,\"index\":28,\"start\":1613},{\"end\":11139,\"index\":29,\"start\":8816},{\"end\":11714,\"index\":30,\"start\":11141},{\"end\":12141,\"index\":31,\"start\":11716}],\"original_prefix_count\":32,\"prefix_length\":1165},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Declare the requested change complete and verified.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string",
+       "description": "Entire desired file content."
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "description": "Read sanitized source history or changes in this run. No source-read credit.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "regex or literal to search"
+      },
+      "path": {
+       "type": "string",
+       "description": "optional file or dir to scope"
+      },
+      "file_glob": {
+       "type": "string",
+       "description": "optional file-name/path glob"
+      },
+      "glob": {
+       "type": "string",
+       "description": "alias for file_glob"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "continuation from a prior page"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ],
+       "description": "regex by default; literal or path when explicit"
+      },
+      "page_size": {
+       "type": "integer",
+       "description": "bounded rows per page"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "optional repository directory scope"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4,
+       "description": "tree depth; 1 lists direct children"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "maximum returned entries"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "workspace-relative file or directory path"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only."
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range."
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0,
+       "description": "0-based starting column for a long-line read; do not combine with cursor"
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120,
+       "description": "Lines per cursor/open page; default 120, range 1-1000. For an inclusive end_line range, omit this field."
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000,
+       "description": "Character budget per page; default 12000, range 512-64000. A clip returns a revision-bound next cursor."
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "Maximum directory rows per page; default 60, maximum 240."
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range start; default 1."
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines."
+      },
+      "symbol": {
+       "type": "string",
+       "description": "qualified symbol name to read; do not combine with line coordinates or cursor"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Declared product file path; the single EditAuthority lists eligible paths."
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ],
+       "description": "Exact text replacement; insertion and move need a host-issued anchor."
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "description": "opaque host-issued source-unit handle"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 35,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": null,
+  "next_site_revision": null,
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

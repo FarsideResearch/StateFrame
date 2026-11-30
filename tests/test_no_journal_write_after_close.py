@@ -64,7 +64,7 @@ def test_scripted_run_journals_terminal_fact_before_close(tmp_path):
     violations = tmp_path / "violations.log"
     case = run_case(
         tmp_path, "one_shell.script.json", substitutions={"COMMAND": "echo ok"},
-        default_test_cmd=False,
+        task="Inspect the shell output without changing any files.", default_test_cmd=False,
         env_overrides={
             "JOURNAL_VIOLATION_LOG": str(violations),
             "PYTHONPATH": os.pathsep.join((

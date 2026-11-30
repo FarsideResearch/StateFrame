@@ -1,0 +1,1258 @@
+{
+ "request": 1,
+ "turn": 0,
+ "request_id": "e08e76b0eb4224368596",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: deterministic offline-first reconciliation\n\nFieldrelay currently uploads whole notes using one client timestamp and has no remote delete marker. Extend it so multiple offline devices can edit the same note without losing independent field edits. The feature must define exactly how per-field conflicts, permanent deletes, skewed clocks, partial uploads, and retries behave. Keep local reads and writes available while the remote is unreachable. The numbered clauses are the complete externally visible contract.\n\n## Public interfaces\n\nKeep the existing Note, LocalStore, RemoteStore, SyncClient, SyncReport, Outbox, and codec names. Add or extend these public values in fieldrelay.models:\n\n- FieldStamp(actor_id, sequence, edited_at_ms)\n- Tombstone(note_id, actor_id, sequence, deleted_at_ms, operation_id)\n- PendingUpload(operation_id, note_id, kind, local_version, note, tombstone)\n- RemoteChange(revision, note_id, note, tombstone)\n- UploadReceipt(operation_id, note_id, status, revision)\n- SyncHooks(after_remote_commit=None)\n\nNote gains a field_stamps mapping keyed by field name, defaulting to an empty mapping for source compatibility. Each value is a FieldStamp. PendingUpload.kind is upsert or delete. Exactly one of note and tombstone is populated. UploadReceipt.status is applied, ignored, or duplicate. A receipt also exposes accepted as true only for status applied, for compatibility with the existing direct upload API.\n\nRemoteChange also has exactly one of note and tombstone populated. All note, owner, actor, operation, and field identifiers are non-empty strings. Note timestamps, local versions, field sequences, field timestamps, delete timestamps, and remote revisions are non-negative integers; booleans do not count as integers.\n\nExtend LocalStore with create, edit, delete, get, maybe_get, list_notes, pending_count, pending_snapshot(limit), acknowledge(upload), and apply_remote(change). LocalStore accepts clock, actor_id, and outbox keyword arguments; actor_id defaults to local. delete returns Tombstone; pending_snapshot returns an ordered tuple of PendingUpload ordered by queued time then note ID; acknowledge returns a boolean; apply_remote returns whether local state changed. When apply_remote receives the baseline RemoteRecord form with missing field stamps, it assigns legacy stamps using the note timestamp. Extend RemoteStore with an injectable clock, upload_batch(items, client_id, field_policies=None), list_since(revision, limit=100), get(note_id), is_deleted(note_id), and count(). upload_batch accepts at most 100 PendingUpload values and returns an ordered tuple of UploadReceipt. Extend SyncClient's constructor with field_policies and hooks keyword arguments. A hook is called as after_remote_commit(upload, receipt) after server commit and before the matching local acknowledgment, outside the LocalStore lock. Hook exceptions propagate unchanged.\n\nFieldPolicy, exported from fieldrelay.models, accepts latest_edit, prefer_local, or prefer_remote. RemotePage.records is a tuple of RemoteChange values. RemoteStore.get returns the existing RemoteRecord shape for an active note, with its current note and revision, and raises NoteNotFoundError for a deleted or unknown ID. RemoteStore.upload(note, *, client_id) remains available as a one-note compatibility operation and returns an UploadReceipt with the existing accepted boolean and revision fields. LocalStore.apply_remote accepts RemoteChange values and continues to accept the existing RemoteRecord values used by the baseline suite. SyncProtocolError is added to fieldrelay.errors and derives from FieldrelayError.\n\nConflict policy values are latest_edit, prefer_local, and prefer_remote. The default policy for an unspecified field is latest_edit. These names, model fields, constructor arguments, and method names are part of the checker interface. All public behavior below must work through these interfaces; no private attribute access is required.\n\n## Numbered requirements\n\n1. Preserve the existing package's standard-library-only dependency set and keep all baseline tests passing. Local create, edit, get, list, and delete remain usable without contacting RemoteStore.\n2. A Note field value is a JSON scalar: string, integer, finite float, boolean, or null. Field names are non-empty strings. Nested objects, arrays, NaN, and infinities are rejected. Invalid values passed to LocalStore raise ValidationError; invalid Note constructor values raise ValueError; invalid wire payloads raise DecodeError.\n3. Each field stamp contains a non-empty actor_id, a non-negative integer sequence, and a non-negative integer edited_at_ms; booleans do not count as integers for these fields. Local create stamps every initial field. Local edit changes only the named fields' values and stamps; unchanged field stamps remain unchanged. A stamp key not present in Note.fields is invalid. Sequence starts at one and increases for each mutation of one note; all fields changed by one mutation share that mutation's sequence.\n4. Every local create, edit, save, or delete produces a stable operation_id and monotonically increasing local_version. Re-reading or retrying an unchanged outbox item returns the same operation_id. A later mutation of that note has a new operation_id and does not reuse the previous snapshot. save(note) creates the note if it is absent; otherwise it is a local patch over the keys in note.fields. Omitted keys remain unchanged, null values remain present, and the input owner_id must match an existing note. Each supplied key receives the current local stamp.\n5. Outbox entries are coalesced by note ID to the latest local snapshot, while an upload already captured by SyncClient remains an immutable snapshot. Acknowledging an upload removes the current pending item only when both its operation_id and local_version still match that snapshot. list_notes is ordered by note_id; pending_snapshot is ordered by queued time then note_id.\n6. Conflict policies are configured by field name. If only one side has a field, retain that value. If both sides have the same value, retain it and the stamp with the greater (effective timestamp, actor ID, sequence) tuple. If values differ, prefer_local selects the incoming upload value, prefer_remote selects the current remote value, and latest_edit selects the value with the greater tuple. If all three tuple components tie, retain the remote value. The stamp stored beside the selected value is that side's stamp, with an incoming timestamp clamped as in clause 9.\n7. The terms incoming/local and current remote in clause 6 are relative to the serialized upload currently being applied. prefer_local and prefer_remote are intentionally defined from that perspective, so their outcomes depend on upload order. A differing field value is a conflict; equal values are not.\n8. Field merges apply independently to every field in the union of the two records. A later edit to one field must not replace a newer value in a different field just because it arrived in the same note upload. A field whose value is null remains present; field removal is not part of this API.\n9. RemoteStore uses its injected clock as server time. Before comparing an incoming field stamp, clamp edited_at_ms to the inclusive interval from max(0, server_now_ms - 300000) through server_now_ms + 300000. Store and return the clamped timestamp. Use the same rule for a delete timestamp. Note.updated_at_ms is legacy metadata and is not used for conflict selection after field stamps are present.\n10. A record deletion creates a permanent local tombstone with actor, sequence, client delete time, and operation ID. The remote tombstone stores the clamped delete time from clause 9. Local get and list hide tombstoned notes, and LocalStore.count returns the number of live notes only. Deleting an unknown local ID raises NoteNotFoundError. Repeating a delete of the same already-deleted local ID returns its existing tombstone and does not enqueue a new operation.\n11. A remote tombstone permanently reserves its note ID. It wins over every edit, regardless of field timestamps or upload order. Once deleted, an ID cannot be recreated or restored; LocalStore.create raises DeletedNoteError and an upsert to RemoteStore is acknowledged as ignored. Use a new ID for a new note.\n12. Pulling a remote tombstone removes any local live copy and supersedes a pending local upsert for that ID. Replaying that tombstone is idempotent. Uploading a delete that already exists remotely returns a receipt without creating another revision.\n13. Every newly processed non-duplicate upload_batch upsert or tombstone receives one increasing server revision and creates one RemoteChange, even when a field policy retains all current remote values. Replaying the same operation_id with the same payload returns duplicate and the original revision without adding a change. Reusing an operation_id with a different payload raises ValidationError. An upsert for a tombstoned ID is ignored without a new revision. A delete of an already-tombstoned ID is ignored without a new revision. Ignored receipts contain the current tombstone revision; duplicate receipts contain the original operation's revision. The one-note compatibility upload is governed by clause 25.\n14. Remote changes are ordered by strictly increasing revision. list_since returns changes with revision greater than its argument, in order, up to limit; its next_revision is the last returned revision or the input revision when empty. A client advances its cursor only after processing the corresponding change. Retaining a newer pending local snapshot while consuming a remote change counts as processing it. Reapplying a change is safe.\n15. upload_batch processes items in input order and returns exactly one receipt for every input item in that order. A receipt must identify the same operation and note. A malformed, missing, extra, or reordered receipt list raises SyncProtocolError and does not acknowledge any item from that call. RemoteStore.list_since accepts a non-negative revision and limits from 1 through 500.\n16. With no concurrent local mutation during the call, if a remote store commits a prefix of a batch and then raises TransportError before returning receipts, SyncClient leaves all captured snapshots pending. Retrying sends the same operation IDs; already committed operations are duplicates and must not create duplicate changes. Successfully retried items are eventually acknowledged. The failed call does not continue to pull changes.\n17. The after_remote_commit hook runs once per returned receipt, in input order, after remote commit and before local acknowledgment of that item. If it raises, propagate the same exception and do not acknowledge that upload. If a newer operation has replaced it, the newer operation remains pending. Any retry is safe under clause 13. Earlier items already acknowledged remain acknowledged; later items remain pending.\n18. If local edits happen while an upload is paused in the hook, acknowledgment of the captured snapshot must not remove the newer operation. The newer values remain visible locally and pending for a later sync. A deterministic test can use threading.Barrier inside the hook; no sleep is permitted.\n19. SyncClient serializes sync_once calls on one instance. A concurrent second call raises TransportError without changing local or remote state. Separate clients may synchronize through the same RemoteStore concurrently. A new SyncClient starts with remote_cursor zero.\n20. Each sync_once captures up to batch_size pending items in outbox order, uploads them, then consumes remote changes in revision order until no more are available. Every successful call returns the existing uploaded_ids, downloaded_ids, pending_count, and remote_cursor fields. uploaded_ids contains note IDs whose receipt has status applied, in outbox order; ignored and duplicate receipts are not included. downloaded_ids contains IDs whose local state changed while processing remote changes, including tombstones. Both ID tuples preserve first-seen order without duplicates. pending_count reflects the outbox after the call.\n21. The JSON codec writes wire version 2 with a stamp for every field. For a directly constructed Note with no stamp for a field, encoding supplies a legacy stamp with actor_id legacy, sequence zero, and edited_at_ms equal to Note.updated_at_ms. It continues to decode version 1 notes by assigning the same legacy stamps. Re-encoding a decoded version 1 note writes version 2.\n22. The server serializes uploads for a note, while uploads for different note IDs may proceed independently. A barrier-enabled RemoteStore test double can force two clients to reach the same conflict concurrently; the final state must match one of the serial orders and may not contain a torn note. It can also block one note ID while verifying another ID can complete without waiting for it.\n23. An exception after remote commit but before local acknowledgment is a deterministic crash case using after_remote_commit. A fresh SyncClient retrying the pending item must leave exactly one remote change for that operation and converge local state with the remote result.\n24. RemoteStore.get raises NoteNotFoundError for a tombstoned note; is_deleted returns true for it. count returns live records only. An outbox-only delete does not count as complete until its receipt is known.\n25. Unknown policy names, invalid stamps, invalid operation kinds, incomplete field stamps in upload_batch, and invalid batch sizes raise ValidationError before changing local or remote state. The complete upload batch and policy mapping are validated before any item is processed. RemoteStore direct upload fills missing field stamps from client_id, sequence zero, and note.updated_at_ms and uses latest_edit policy. If a direct upload contributes no winning field, its accepted property is false and no revision is created. RemoteStore.is_deleted returns false for unknown IDs; LocalStore.count reports live notes only.\n26. FixedClock and injected LocalStore, RemoteStore, and SyncHooks are sufficient to test skew, partial commit, post-commit crash, and concurrent local edits deterministically. No behavior depends on sleeping or network access.\n\n## Clarifications\n\n- Clause 9: the default clock when none is injected is not specified.\n- Clause 13: payload equality compares the note's owner_id, field values and field stamps,\n  or the tombstone's ID and delete stamp. Legacy metadata such as\n  `updated_at_ms` and `local_version` is not part of it.\n- Clause 3: whether an invalid stamp is rejected when the stamp object is built is\n  not specified. It is rejected with `ValidationError` when an upload uses it\n  (clause 25) and with `DecodeError` when it is decoded from the wire.\n\nentry_point: {\"function\": \"\", \"path\": \"fieldrelay/client.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=17 truncated=false\n- fieldrelay/ type=directory size=unknown\n- README.md type=file size=1326\n- tests/ type=directory size=unknown\n- fieldrelay/__init__.py type=file size=477\n- fieldrelay/client.py type=file size=3873\n- fieldrelay/clock.py type=file size=953\n- fieldrelay/codec.py type=file size=4335\n- fieldrelay/errors.py type=file size=750\n- fieldrelay/local_store.py type=file size=5283\n- fieldrelay/models.py type=file size=2305\n- fieldrelay/outbox.py type=file size=1886\n- fieldrelay/remote_store.py type=file size=3290\n- tests/__init__.py type=file size=29\n- tests/test_codec.py type=file size=4005\n- tests/test_store.py type=file size=6802\n- tests/test_sync.py type=file size=4355\n- tests/visible/ type=directory size=unknown\nRepository signatures (bounded, task-ranked):\n## Repository Map (12 files, text-scan fallback)\n\nfieldrelay/client.py:\n  class SyncClient:\n  def __init__(\n  def sync_once(self) -> SyncReport:\n  def sync_all(self) -> tuple[SyncReport, ...]:\n  def remote_cursor(self) -> int:\n  def _upload_pending(self) -> list[str]:\n  def _download_remote(self) -> list[str]:\n\nfieldrelay/clock.py:\n  class Clock(Protocol):\n  def now_ms(self) -> int:\n  class SystemClock:\n  def now_ms(self) -> int:\n  class FixedClock:\n  def __init__(self, initial_ms: int) -> None:\n  def now_ms(self) -> int:\n  def set(self, value_ms: int) -> None:\n  def advance(self, delta_ms: int) -> None:\n\nfieldrelay/codec.py:\n  def encode_note(note: Note) -> str:\n  def decode_note(payload: str) -> Note:\n  def encode_record(record: RemoteRecord) -> str:\n  def decode_record(payload: str) -> RemoteRecord:\n  def _load_object(payload: str) -> dict[str, object]:\n  def _required_string(data: dict[str, object], key: str) -> str:\n  def _required_int(data: dict[str, object], key: str) -> int:\n  def _as_field(value: object) -> FieldValue:\n\nfieldrelay/errors.py:\n  class FieldrelayError(Exception):\n  class ValidationError(FieldrelayError):\n  class NoteNotFoundError(FieldrelayError):\n  class ConflictError(FieldrelayError):\n  class TransportError(FieldrelayError):\n  class DecodeError(FieldrelayError):\n  class DeletedNoteError(FieldrelayError):\n\nfieldrelay/local_store.py:\n  class LocalStore:\n  def __init__(self, outbox: Outbox | None = None, clock: Clock | None = None) -> None:\n  def create(self, note_id: str, owner_id: str, fields: Mapping[str, FieldValue]) -> Note:\n  def save(self, note: Note) -> Note:\n  def edit(self, note_id: str, changes: Mapping[str, FieldValue]) -> Note:\n  def delete(self, note_id: str) -> Note:\n  def get(self, note_id: str) -> Note:\n  def maybe_get(self, note_id: str) -> Note | None:\n  def list_notes(self, owner_id: str | None = None) -> tuple[Note, ...]:\n  def pending_notes(self, limit: int = 100) -> tuple[No\n\nfieldrelay/models.py:\n  def freeze_fields(fields: Mapping[str, FieldValue]) -> FieldMap:\n  class Note:\n  def __post_init__(self) -> None:\n  class PendingUpload:\n  class RemoteRecord:\n  class SyncReport:\n  class UploadReceipt:\n  class RemotePage:\n[repo map trimmed: 6 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_sync_feature_shape.py\nRun from the repository root exactly: pytest tests/visible/test_sync_feature_shape.py (agent tool selector: run_tests(target='tests/visible/test_sync_feature_shape.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:1fad5d2bae06d382976ae63924efda596859c25efeab785cdf5d2c9a9aa28af3\",\"omitted_lines\":32,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":33,\"start_line\":33,\"trailing_newline\":true}],\"revision\":\"sha256:7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":33}\n[Source window content]\n--- source lines 33-33 ---\n`SyncClient.sync_once()` and can retry after a transport error.\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:496f1175581d600416d4cd1a2e10bb62d5cde4f8ae65b424d4476016dbbbe586\",\"omitted_lines\":18,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":12,\"start_line\":12,\"trailing_newline\":true}],\"revision\":\"sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":19}\n[Source window content]\n--- source lines 12-12 ---\n    \"LocalStore\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:a97e49fc57dca0a7f4b5daf60837e0d3e2e8713f89f3eef2ddce175bf142ac51\",\"omitted_lines\":18,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":16,\"start_line\":16,\"trailing_newline\":true}],\"revision\":\"sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":19}\n[Source window content]\n--- source lines 16-16 ---\n    \"SyncClient\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/client.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:3b883562220dedf78d93b16e8a632a0707d8b8eaa0d91019bf684716120d1ecf\",\"omitted_lines\":101,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/client.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":102}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import Lock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/codec.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:f9f97f62fbff13dbda86aedde643ee3ef77a2d64d0befa91a1a1019b59cbb0e6\",\"omitted_lines\":111,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/codec.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":112}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/codec.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:40b472e0ba90e3b05ce54552cb99848eb7ef02638829e707d86a5378b9414be5\",\"omitted_lines\":111,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/codec.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":112}\n[Source window content]\n--- source lines 5-5 ---\nimport json\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/models.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:8517c7cd5c3d172eaeca840ba71a6a7bf006750e259a74c290eb6c8ac422e702\",\"omitted_lines\":79,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/models.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":80}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/outbox.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:57fce00489b63b66867b7d8a1ca9aa86e3f4bbc28e8b124dad8c9c61bd191d6b\",\"omitted_lines\":57,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/outbox.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":58}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: fieldrelay/outbox.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:e0b3f061a2219a69259839cb1525827d438d63b1599b1cc06bb5e46b773014cf\",\"omitted_lines\":57,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"fieldrelay/outbox.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":58}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=a55c7ac5b06b1a32fefaff202a9df797b05e42354d70e5298d2c2341bc9f3134\nRetrieve current bytes with: read(end_line=129, expected_revision=\"sha256:a55c7ac5b06b1a32fefaff202a9df797b05e42354d70e5298d2c2341bc9f3134\", max_chars=5795, path=\"fieldrelay/local_store.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36\nRetrieve current bytes with: read(end_line=80, expected_revision=\"sha256:85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36\", max_chars=2817, path=\"fieldrelay/models.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=fcdd7b6bd3e6715523daf478d63369d39089b05ac132ed61198908f8437234b3\nRetrieve current bytes with: read(end_line=78, expected_revision=\"sha256:fcdd7b6bd3e6715523daf478d63369d39089b05ac132ed61198908f8437234b3\", max_chars=3802, path=\"fieldrelay/remote_store.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=9647aa9679a75e6e75caa440256a61a1917cada1697404b455643356478c7ae5\nRetrieve current bytes with: read(end_line=33, expected_revision=\"sha256:7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029\", max_chars=1252, path=\"README.md\", start_line=12)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\nRetrieve current bytes with: read(end_line=19, expected_revision=\"sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\", max_chars=989, path=\"fieldrelay/__init__.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=b89801fad6f5124309378d1b5f83676b2c282b31d2c665a2b38da731a9a67e90\nRetrieve current bytes with: read(end_line=65, expected_revision=\"sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\", max_chars=2928, path=\"fieldrelay/codec.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\nRetrieve current bytes with: read(end_line=58, expected_revision=\"sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\", max_chars=2398, path=\"fieldrelay/outbox.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=1dc817d89fbdb1f86419c1bf514ab67ad4571fe0aedf638ac5ef8883bb8993e3\nRetrieve current bytes with: read(end_line=33, expected_revision=\"sha256:34a459f15832abbe72a3350750486ca86816da3624a0a62680a946d06a690f74\", max_chars=1114, path=\"fieldrelay/clock.py\", start_line=9)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: README.md lines 33-33 revision sha256:7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029; fieldrelay/__init__.py lines 12-12 revision sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef; fieldrelay/__init__.py lines 16-16 revision sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef; fieldrelay/client.py lines 5-5 revision sha256:9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4; fieldrelay/codec.py lines 3-3 revision sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd; fieldrelay/codec.py lines 5-5 revision sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd; fieldrelay/models.py lines 3-3 revision sha256:85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36; fieldrelay/outbox.py lines 3-3 revision sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02; fieldrelay/outbox.py lines 5-5 revision sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- README.md:33-33 revision=sha256:7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029\n- fieldrelay/__init__.py:12-12 revision=sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\n- fieldrelay/__init__.py:16-16 revision=sha256:f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef\n- fieldrelay/client.py:5-5 revision=sha256:9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4\n- fieldrelay/codec.py:3-3 revision=sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\n- fieldrelay/codec.py:5-5 revision=sha256:c6c7f1d08d4e92f8bc3bda0de6cb19304505df15cd199f3c6f29ee1fef88f7bd\n- fieldrelay/models.py:3-3 revision=sha256:85c7ba93ff6813b76afa9963d2b250cd052edbfc9a083907c638ad932b57fa36\n- fieldrelay/outbox.py:3-3 revision=sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\n- fieldrelay/outbox.py:5-5 revision=sha256:56996ba52fd12deba35470057d989e660000a895bc63155c9ebc3f327a741e02\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- fieldrelay/__init__.py\n- fieldrelay/client.py\n- fieldrelay/clock.py\n- fieldrelay/codec.py\n- fieldrelay/local_store.py\n- fieldrelay/models.py\n- fieldrelay/outbox.py\n- fieldrelay/remote_store.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 9 selected source windows; about 272 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[MODULE HEAD | fieldrelay/client.py lines 1-12, host outline with line numbers]\n  1         `\"\"\"Push-pull coordinator for local and remote note stores.\"\"\"`\n  5         `from threading import Lock`\n  7         `from fieldrelay.errors import TransportError, ValidationError`\n  8         `from fieldrelay.local_store import LocalStore`\n  9         `from fieldrelay.models import SyncReport`\n  10        `from fieldrelay.remote_store import RemoteStore`\n  13        first definition: `class SyncClient:`"
+  },
+  {
+   "role": "user",
+   "content": "[INITIALIZATION / CONSTRUCTION FACT]\nlanguage=python status=UNCOVERED source=fieldrelay/client.py source_revision=sha256:9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4 dependency_revision=sha256:3f955c919d0b447d1a8a6c7bdc2663e10fd4f220c46208aa779322566b48acae\nadapter=imports and module statements execute during import line=8 reason=outline-backed source fact"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"9bcd4863d26e\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":0,\"heads\":[],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"mode\":\"FRAME_ONLY\",\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"ce7ce199796d5d56929f824006b5ba257d9bbd2b4d0141e0ef80a0e6f5244023\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":0},\"hypotheses\":{\"items\":[],\"omitted_count\":0,\"schema\":\"stateframe-hypotheses/1\",\"status\":\"NONE_RECORDED\"},\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"not_observed\",\"recorded_events\":0,\"status\":\"none_recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"step\":0}}"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[EVIDENCEPIN]\ncheck_status=NO_CHECK; freshness=UNKNOWN\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\ncheck_output=NO CHECK OUTPUT RECORDED\nprior_refusal=NO PRIOR REFUSAL RECORDED\nrejected_arguments={}\nrequirements:\n- R1 verbatim=# Feature request: deterministic offline-first reconciliation reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 verbatim=Fieldrelay currently uploads whole notes using one client timestamp and has no remote delete marker. reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 verbatim=Extend it so multiple offline devices can edit the same note without losing independent field edits. reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 verbatim=The feature must define exactly how per-field conflicts, permanent deletes, skewed clocks, partial uploads, and retries behave. reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 verbatim=Keep local reads and writes available while the remote is unreachable. reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 verbatim=The numbered clauses are the complete externally visible contract. reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=## Public interfaces reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=Keep the existing Note, LocalStore, RemoteStore, SyncClient, SyncReport, Outbox, and codec names. reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=Add or extend these public values in fieldrelay.models: reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=- FieldStamp(actor_id, sequence, edited_at_ms) reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=- Tombstone(note_id, actor_id, sequence, deleted_at_ms, operation_id) reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=- PendingUpload(operation_id, note_id, kind, local_version, note, tombstone) reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=- RemoteChange(revision, note_id, note, tombstone) reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=- UploadReceipt(operation_id, note_id, status, revision) reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 verbatim=- SyncHooks(after_remote_commit=None) reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 verbatim=Note gains a field_stamps mapping keyed by field name, defaulting to an empty mapping for source compatibility. reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 verbatim=Each value is a FieldStamp. reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 verbatim=PendingUpload.kind is upsert or delete. reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 verbatim=Exactly one of note and tombstone is populated. reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 verbatim=UploadReceipt.status is applied, ignored, or duplicate. reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 verbatim=A receipt also exposes accepted as true only for status applied, for compatibility with the existing direct upload API. reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 verbatim=RemoteChange also has exactly one of note and tombstone populated. reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 verbatim=All note, owner, actor, operation, and field identifiers are non-empty strings. reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 verbatim=Note timestamps, local versions, field sequences, field timestamps, delete timestamps, and remote revisions are non-negative integers; booleans do not count as integers. reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 verbatim=Extend LocalStore with create, edit, delete, get, maybe_get, list_notes, pending_count, pending_snapshot(limit), acknowledge(upload), and apply_remote(change). reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R26 verbatim=LocalStore accepts clock, actor_id, and outbox keyword arguments; actor_id defaults to local. reference=\"[\\\"S26\\\"]\" source=[\"S26\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R27 verbatim=delete returns Tombstone; pending_snapshot returns an ordered tuple of PendingUpload ordered by queued time then note ID; acknowledge returns a boolean; apply_remote returns whether local state changed. reference=\"[\\\"S27\\\"]\" source=[\"S27\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R42,R43,R44,R45,R46,R47,R48,R49,R50,R51,R52,R53,R54,R55,R56,R57,R58,R59,R60,R61,R62,R63,R64,R65,R66,R67,R68,R69,R70,R71,R72,R73,R74; requirements_retrieval_handle=task-8df3e63e7287; retrieval_action=none\n[/EVIDENCEPIN]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:c14ff877ff296b7e989dc1a6d1ece3d9e9e40a61b1fb7a4b50a7e44c111cdfbc\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:e08e76b0eb4224368596:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[Unified stop authority]\nsnapshot=unified:81fa3d9a8b398a76b05a0eba\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/visible/test_sync_feature_shape.py\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:cfb4ec22bab3146acf4f22349e0ef8f2b91e02447ac8a7e661aa144399945367]\nquery: offlinefirst   (normalized from the ticket literal \"offline-first\")\nquery: perfield   (normalized from the ticket literal \"per-field\")\nquery: LocalStore\nquery: RemoteStore\nquery: SyncClient\nquery: SyncReport\nquery: fieldrelay.models\nsites=31   executable_sites=30   comments=0   docstrings=1   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- fieldrelay/client.py:8   `from fieldrelay.local_store import LocalStore`   module level: `from fieldrelay.local_store import LocalStore` (line 8, no enclosing function)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query LocalStore]\n- fieldrelay/client.py:9   `from fieldrelay.models import SyncReport`   module level: `from fieldrelay.models import SyncReport` (line 9, no enclosing function)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncReport]\n- fieldrelay/client.py:9   `from fieldrelay.models import SyncReport`   module level: `from fieldrelay.models import SyncReport` (line 9, no enclosing function)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query fieldrelay.models]\n- fieldrelay/client.py:10   `from fieldrelay.remote_store import RemoteStore`   module level: `from fieldrelay.remote_store import RemoteStore` (line 10, no enclosing function)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query RemoteStore]\n- fieldrelay/client.py:13   `class SyncClient:`   inside `SyncClient` (lines 13-102)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncClient]\n- fieldrelay/client.py:18   `        local: LocalStore,`   inside `SyncClient.__init__` (lines 16-33)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query LocalStore]\n- fieldrelay/client.py:19   `        remote: RemoteStore,`   inside `SyncClient.__init__` (lines 16-33)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query RemoteStore]\n- fieldrelay/client.py:35   `    def sync_once(self) -> SyncReport:`   inside `SyncClient.sync_once` (lines 35-49)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncReport]\n- fieldrelay/client.py:42   `            return SyncReport(`   inside `SyncClient.sync_once` (lines 35-49)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncReport]\n- fieldrelay/client.py:51   `    def sync_all(self) -> tuple[SyncReport, ...]:`   inside `SyncClient.sync_all` (lines 51-61)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncReport]\n- fieldrelay/client.py:53   `        reports: list[SyncReport] = []`   inside `SyncClient.sync_all` (lines 51-61)   role=executable   language=python   revision=9bcd4863d26ecae90a3a290391d5c593f41fb75df7ce31392226c2201c368af4   [query SyncReport]\n- README.md:11   `specifies an extension for per-field conflicts, permanent tombstones, clock`   module level: `specifies an extension for per-field conflicts, permanent tombstones, cl` (line 11, no enclosing function)   role=executable   language=unknown   revision=7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029   [query perfield]\n- README.md:24   `- `fieldrelay.models` defines immutable note, upload, and report values.`   module level: `- `fieldrelay.models` defines immutable note, upload, and report values.` (line 24, no enclosing function)   role=executable   language=unknown   revision=7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029   [query fieldrelay.models]\n- README.md:33   ``SyncClient.sync_once()` and can retry after a transport error.`   module level: ``SyncClient.sync_once()` and can retry after a transport error.` (line 33, no enclosing function)   role=executable   language=unknown   revision=7c13e331a975983d10d0d54a87bf068bee54c7cd0a5a6b30aec025bf13c57029   [query SyncClient]\n- fieldrelay/__init__.py:1   `\"\"\"Offline-first note synchronization primitives.\"\"\"`   module level: `\"\"\"Offline-first note synchronization primitives.\"\"\"` (line 1, no enclosing function)   role=docstring   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query offlinefirst]\n- fieldrelay/__init__.py:4   `from fieldrelay.client import SyncClient`   module level: `from fieldrelay.client import SyncClient` (line 4, no enclosing function)   role=executable   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query SyncClient]\n- fieldrelay/__init__.py:5   `from fieldrelay.local_store import LocalStore`   module level: `from fieldrelay.local_store import LocalStore` (line 5, no enclosing function)   role=executable   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query LocalStore]\n- fieldrelay/__init__.py:6   `from fieldrelay.models import Note, SyncReport`   module level: `from fieldrelay.models import Note, SyncReport` (line 6, no enclosing function)   role=executable   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query SyncReport]\n- fieldrelay/__init__.py:6   `from fieldrelay.models import Note, SyncReport`   module level: `from fieldrelay.models import Note, SyncReport` (line 6, no enclosing function)   role=executable   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query fieldrelay.models]\n- fieldrelay/__init__.py:8   `from fieldrelay.remote_store import RemoteStore`   module level: `from fieldrelay.remote_store import RemoteStore` (line 8, no enclosing function)   role=executable   language=python   revision=f8c5a7369d93386bfaae792648a73a3473ad1049183becc66e4ca75c055d55ef   [query RemoteStore]\n- ... 11 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence_count\":1,\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"fieldrelay/__init__.py\",\"fieldrelay/client.py\",\"fieldrelay/clock.py\",\"fieldrelay/codec.py\",\"fieldrelay/errors.py\",\"fieldrelay/local_store.py\",\"fieldrelay/models.py\",\"fieldrelay/outbox.py\",\"fieldrelay/remote_store.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:c14ff877ff296b7e989dc1a6d1ece3d9e9e40a61b1fb7a4b50a7e44c111cdfbc\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:c14ff877ff296b7e989dc1a6d1ece3d9e9e40a61b1fb7a4b50a7e44c111cdfbc\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":null},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":27,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"value\":\"[EVIDENCEPIN]\\ncheck_status=NO_CHECK; freshness=UNKNOWN\\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\\ncheck_output=NO CHECK OUTPUT RECORDED\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\nrejected_arguments={}\\nrequirements:\\n- R1 verbatim=# Feature request: deterministic offline-first reconciliation reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 verbatim=Fieldrelay currently uploads whole notes using one client timestamp and has no remote delete marker. reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 verbatim=Extend it so multiple offline devices can edit the same note without losing independent field edits. reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 verbatim=The feature must define exactly how per-field conflicts, permanent deletes, skewed clocks, partial uploads, and retries behave. reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 verbatim=Keep local reads and writes available while the remote is unreachable. reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 verbatim=The numbered clauses are the complete externally visible contract. reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 verbatim=## Public interfaces reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 verbatim=Keep the existing Note, LocalStore, RemoteStore, SyncClient, SyncReport, Outbox, and codec names. reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 verbatim=Add or extend these public values in fieldrelay.models: reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 verbatim=- FieldStamp(actor_id, sequence, edited_at_ms) reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 verbatim=- Tombstone(note_id, actor_id, sequence, deleted_at_ms, operation_id) reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 verbatim=- PendingUpload(operation_id, note_id, kind, local_version, note, tombstone) reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 verbatim=- RemoteChange(revision, note_id, note, tombstone) reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 verbatim=- UploadReceipt(operation_id, note_id, status, revision) reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R15 verbatim=- SyncHooks(after_remote_commit=None) reference=\\\"[\\\\\\\"S15\\\\\\\"]\\\" source=[\\\"S15\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R16 verbatim=Note gains a field_stamps mapping keyed by field name, defaulting to an empty mapping for source compatibility. reference=\\\"[\\\\\\\"S16\\\\\\\"]\\\" source=[\\\"S16\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R17 verbatim=Each value is a FieldStamp. reference=\\\"[\\\\\\\"S17\\\\\\\"]\\\" source=[\\\"S17\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R18 verbatim=PendingUpload.kind is upsert or delete. reference=\\\"[\\\\\\\"S18\\\\\\\"]\\\" source=[\\\"S18\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R19 verbatim=Exactly one of note and tombstone is populated. reference=\\\"[\\\\\\\"S19\\\\\\\"]\\\" source=[\\\"S19\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R20 verbatim=UploadReceipt.status is applied, ignored, or duplicate. reference=\\\"[\\\\\\\"S20\\\\\\\"]\\\" source=[\\\"S20\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R21 verbatim=A receipt also exposes accepted as true only for status applied, for compatibility with the existing direct upload API. reference=\\\"[\\\\\\\"S21\\\\\\\"]\\\" source=[\\\"S21\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R22 verbatim=RemoteChange also has exactly one of note and tombstone populated. reference=\\\"[\\\\\\\"S22\\\\\\\"]\\\" source=[\\\"S22\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 verbatim=All note, owner, actor, operation, and field identifiers are non-empty strings. reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R24 verbatim=Note timestamps, local versions, field sequences, field timestamps, delete timestamps, and remote revisions are non-negative integers; booleans do not count as integers. reference=\\\"[\\\\\\\"S24\\\\\\\"]\\\" source=[\\\"S24\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R25 verbatim=Extend LocalStore with create, edit, delete, get, maybe_get, list_notes, pending_count, pending_snapshot(limit), acknowledge(upload), and apply_remote(change). reference=\\\"[\\\\\\\"S25\\\\\\\"]\\\" source=[\\\"S25\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R26 verbatim=LocalStore accepts clock, actor_id, and outbox keyword arguments; actor_id defaults to local. reference=\\\"[\\\\\\\"S26\\\\\\\"]\\\" source=[\\\"S26\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R27 verbatim=delete returns Tombstone; pending_snapshot returns an ordered tuple of PendingUpload ordered by queued time then note ID; acknowledge returns a boolean; apply_remote returns whether local state changed. reference=\\\"[\\\\\\\"S27\\\\\\\"]\\\" source=[\\\"S27\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R42,R43,R44,R45,R46,R47,R48,R49,R50,R51,R52,R53,R54,R55,R56,R57,R58,R59,R60,R61,R62,R63,R64,R65,R66,R67,R68,R69,R70,R71,R72,R73,R74; requirements_retrieval_handle=task-8df3e63e7287; retrieval_action=none\\n[/EVIDENCEPIN]\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence_count\":2,\"selectors\":[\"tests/visible/test_sync_feature_shape.py\"],\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":7065,\"index\":23,\"start\":6756},{\"end\":13730,\"index\":26,\"start\":7067},{\"end\":14305,\"index\":27,\"start\":13732}],\"original_prefix_count\":28,\"prefix_length\":6754},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Declare the requested change complete and verified.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string",
+       "description": "Entire desired file content."
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "description": "Read sanitized source history or changes in this run. No source-read credit.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "regex or literal to search"
+      },
+      "path": {
+       "type": "string",
+       "description": "optional file or dir to scope"
+      },
+      "file_glob": {
+       "type": "string",
+       "description": "optional file-name/path glob"
+      },
+      "glob": {
+       "type": "string",
+       "description": "alias for file_glob"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "continuation from a prior page"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ],
+       "description": "regex by default; literal or path when explicit"
+      },
+      "page_size": {
+       "type": "integer",
+       "description": "bounded rows per page"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "optional repository directory scope"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4,
+       "description": "tree depth; 1 lists direct children"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "maximum returned entries"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "workspace-relative file or directory path"
+      },
+      "cursor": {
+       "type": "string",
+       "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only."
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range."
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0,
+       "description": "0-based starting column for a long-line read; do not combine with cursor"
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120,
+       "description": "Lines per cursor/open page; default 120, range 1-1000. For an inclusive end_line range, omit this field."
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000,
+       "description": "Character budget per page; default 12000, range 512-64000. A clip returns a revision-bound next cursor."
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240,
+       "description": "Maximum directory rows per page; default 60, maximum 240."
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range start; default 1."
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines."
+      },
+      "symbol": {
+       "type": "string",
+       "description": "qualified symbol name to read; do not combine with line coordinates or cursor"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Declared product file path; the single EditAuthority lists eligible paths."
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ],
+       "description": "Exact text replacement; insertion and move need a host-issued anchor."
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "description": "opaque host-issued source-unit handle"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string",
+       "description": "one line: what you expect this action to show or achieve, and how it serves your current plan"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 29,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": null,
+  "next_site_revision": null,
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

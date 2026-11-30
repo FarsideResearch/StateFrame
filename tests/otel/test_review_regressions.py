@@ -13,6 +13,7 @@ import sqlite3
 from urllib.parse import urlsplit
 import time
 
+from _timeouts import scaled
 import pytest
 
 from stateframe.otel import authority, cli, companion
@@ -49,14 +50,17 @@ def historical(private_root, monkeypatch):
         ))
         return records, Coverage(True, ())
 
-    monkeypatch.setattr(companion, "Reader", lambda *_: SimpleNamespace(poll=poll, close=lambda: None))
+    monkeypatch.setattr(companion, "Reader", lambda *_, **__: SimpleNamespace(poll=poll, close=lambda: None))
     spans = []
 
     def projector(_key, _run_ref, trace, **_):
-        batch = SimpleNamespace(spans=tuple(replace(span, trace_id=trace) for span in spans))
+        recorded = tuple(replace(span, trace_id=trace) for span in spans)
+        batch = SimpleNamespace(spans=tuple(span for span in recorded
+                                            if not span.name.startswith("stateframe.phase.")))
         return SimpleNamespace(
             consume=lambda occurrence: (batch,) if occurrence.family is Family.JOURNAL else (),
             seal=lambda *_: (), coverage=Coverage(True, ()),
+            finish_phases=lambda: [span for span in recorded if span.name.startswith("stateframe.phase.")],
         )
     monkeypatch.setattr(companion, "Projector", projector)
     with OTLPReceiver() as receiver:
@@ -132,6 +136,36 @@ def test_partial_delivery_leaves_only_ambiguous_batch_and_drains_later_work(hist
     assert received == Counter(span.span_id.hex() for span in spans)
     with sqlite3.connect(root / DB_FILENAME) as db:
         assert dict(db.execute("SELECT state, count(*) FROM spans GROUP BY state")) == {"acked": 2, "partial": 2}
+
+
+@pytest.mark.parametrize("phase_only", [True, False])
+def test_opt_out_ignores_only_phase_quarantine(historical, monkeypatch, phase_only, capsys):
+    from tests.otlp_receiver import ResponseStep
+
+    root, _, spans, receiver, export = historical
+    monkeypatch.setattr("stateframe.otel.store._BATCH_ITEMS", 2)
+    monkeypatch.setenv("OTEL_STATEFRAME_PHASE_SPANS", "true")
+    receiver._responses = ((ResponseStep("accept"),) if phase_only else ()) + (ResponseStep("partial_success"),)
+    spans.append(_span(span_id=b"1" * 8))
+    if phase_only:
+        spans.append(_span(span_id=b"2" * 8))
+    spans.extend(_span(span_id=bytes([number]) * 8, name="stateframe.phase.request_wait")
+                 for number in (3, 4))
+    assert export() == 1
+    assert "accepted only part of a batch" in capsys.readouterr().err
+    requests = len(receiver.requests)
+    spans.append(_span(span_id=b"5" * 8))
+    monkeypatch.setenv("OTEL_STATEFRAME_PHASE_SPANS", "false")
+    assert export() == (0 if phase_only else 1)
+    assert len(receiver.requests) == requests + 1
+    assert (b"5" * 8).hex().encode() in receiver.requests[-1].raw_body
+    with sqlite3.connect(root / DB_FILENAME) as db:
+        assert dict(db.execute("SELECT state, count(*) FROM spans GROUP BY state")) == {
+            "acked": 3 if phase_only else 2, "partial": 2,
+        }
+    monkeypatch.setenv("OTEL_STATEFRAME_PHASE_SPANS", "true")
+    assert export() == 1
+    assert len(receiver.requests) == requests + 1
 
 
 def test_timeout_change_preserves_earlier_acknowledgements_and_queue(historical):
@@ -241,7 +275,8 @@ def test_only_a_matching_otlp_response_acknowledges(protocol, status, media, bod
             result = send(synthetic_batch(), settings, time.monotonic_ns() + 3_000_000_000)
         finally:
             server.shutdown()
-            thread.join()
+            thread.join(timeout=scaled(30.0))
+            assert not thread.is_alive(), "collector server thread did not stop within its join budget after shutdown"
     assert (result.kind.value == "accepted") is accepted
 
 

@@ -100,7 +100,9 @@ def _source_requalification_wire(tree, work):
 
 
 def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", resume=None,
-              first_only=False, capacity_limit=None):
+              first_only=False, capacity_limit=None, reference=None):
+    from _hero_profile import historical_profile_args
+
     repo, run = work / "repo", work / "run"
     if not repo.exists():
         shutil.copytree(ROOT / "examples/discount_bug", repo)
@@ -161,6 +163,8 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
     command = [*cli, "run", "--repo", str(repo), "--task", report, "--endpoint", endpoint,
                "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                "--quiet"]
+    if reference is not None:
+        command.extend(historical_profile_args(tree, reference, env))
     if resume == "checkpoint":
         command.append("--keep-checkpoints")
     if first_only:
@@ -223,9 +227,10 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
 @pytest.mark.parametrize(("view", "resume"), [("ordinary", "replay"), ("operational", "checkpoint")])
 def test_r001_bug_told_out_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory, view, resume):
     base = pinned_tree(BASE, tmp_path_factory)
-    expected = _exercise(base, tmp_path, view=view, resume=resume)
-    assert _exercise(ROOT, tmp_path, view=view, resume=resume) == expected
-    assert _exercise(ROOT, tmp_path, switch="false", view=view, resume=resume) == expected
+    comparison = {"view": view, "resume": resume, "reference": base}
+    expected = _exercise(base, tmp_path, **comparison)
+    assert _exercise(ROOT, tmp_path, **comparison) == expected
+    assert _exercise(ROOT, tmp_path, switch="false", **comparison) == expected
 
 
 def test_r001_bug_told_out_off_requalification_bytes_match_pinned_099(
@@ -238,7 +243,7 @@ def test_r001_bug_told_out_off_requalification_bytes_match_pinned_099(
         "Coverage: lines 1-1, columns 0-0; current bytes are delivered for this range.")
     assert "x = 1\n" in requalified_body["messages"][0]["content"]
 
-    settings = {"capacity_limit": 32768, "first_only": True}
+    settings = {"capacity_limit": 32768, "first_only": True, "reference": base}
     expected = _exercise(base, tmp_path / "pinned-capacity", **settings)
     assert len(expected) == 2 and expected[0] != expected[1]
     assert _exercise(ROOT, tmp_path / "current-capacity", **settings) == expected

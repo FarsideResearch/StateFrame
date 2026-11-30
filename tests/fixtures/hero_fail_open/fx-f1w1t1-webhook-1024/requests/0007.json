@@ -1,0 +1,1276 @@
+{
+ "request": 7,
+ "turn": 14,
+ "request_id": "fed622b50e470c11483c",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Repair demonstrated failures; do not edit merely to satisfy uncertainty. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: reliable endpoint delivery\n\nThe service currently makes one request per accepted event and treats every\nnon-2xx response as final. Extend its public behavior to support retries,\nidempotent submissions, strict ordering within each endpoint, and dead-letter\ninspection. Keep the standard-library-only and in-memory test setup usable.\n\n## Public interfaces\n\nExtend `DeliveryService.enqueue(endpoint_id, event_type, payload,\nidempotency_key=None)`. A successful call returns a `Delivery`. Add\n`IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a\ndifferent event. `Delivery` exposes `idempotency_key`, `next_attempt_at`,\n`lease_until`, and `dead_letter_reason` fields. `idempotency_key` is `None`\nwhen no key was supplied; `next_attempt_at` is non-`None` only in\n`retry_wait`; `lease_until` is non-`None` only in `in_flight`; and\n`dead_letter_reason` is non-`None` only in `dead_letter`. `DeliveryState`\ncontains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and\n`dead_letter`.\n\nExtend `DeliveryWorker(registry, store, transport, clock=time.time,\nmax_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)`\nand keep\n`run_one(endpoint_id, worker_id=\"worker-1\", now=None)`. `now`, when supplied,\nis the instant used to decide eligibility and to stamp that request attempt;\notherwise the injected clock is read once and that value is used. Add\n`InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached\n`Delivery` values ordered by endpoint id and acceptance sequence.\n\nExport `IdempotencyConflict` and `InjectedCrash` from `webhook`. The store's\n`inject_crash(boundary, commit_number=1)` is the deterministic crash seam.\n`boundary` is `before_commit` or `after_commit`; `commit_number` counts\nsuccessive store transactions that reach a commit boundary after arming,\nstarting at 1. Each atomic insert, claim, or outcome update is one transaction.\nThe injection is one-shot. The selected transaction raises `InjectedCrash`.\nA pre-commit crash persists none of that transaction's\nchanges. A post-commit crash persists all of them before raising. The same\nstore object represents durable storage across worker reconstruction. Tests\nmay inject a clock or a barrier-controlled store or transport; no behavior\ndepends on sleeping or network access.\n\n## Requirements\n\n1. A call to `enqueue` without an idempotency key creates a new delivery every\n   time. A supplied key must be a string containing at least one non-whitespace\n   character. The key is compared exactly as supplied, including case and\n   surrounding whitespace.\n2. Idempotency keys are unique within one endpoint. Repeating the same key\n   with the same event type and JSON payload returns the original delivery,\n   with its original id, sequence, acceptance time, and state. Event type and\n   string contents are compared exactly; JSON object key order is ignored,\n   array order is significant, and JSON value types are distinct (`1` differs\n   from `1.0`). Reusing that key with a different event type or payload raises\n   `IdempotencyConflict` and changes no stored record.\n3. Event type must be a nonblank string and payload must be a finite JSON\n   object. Idempotency is checked only after endpoint existence, endpoint\n   enabled state, event type, and JSON payload validity have been validated. A\n   repeat must not allocate another endpoint sequence or create another\n   delivery.\n4. The existing endpoint-local sequence remains monotonic in acceptance\n   order. A delivery is eligible only when every lower-sequence delivery for\n   that endpoint is either `delivered` or `dead_letter`. A `pending`,\n   `retry_wait`, or `in_flight` delivery blocks all later deliveries for that\n   endpoint, even if a later item would otherwise be due.\n5. Endpoints are independent. A blocked delivery for one endpoint does not\n   prevent a worker from processing the head delivery of another endpoint.\n6. Any 2xx response changes the delivery to `delivered`. A non-2xx response\n   or transport exception is a failed attempt. Durably recorded attempt\n   numbers start at 1 and increase by exactly one. If a request reaches the\n   transport but the process crashes before its outcome commits, that\n   uncommitted request is absent from attempt history and may be sent again\n   with the same delivery id and next uncommitted attempt number. Every\n   request includes that id in `X-Delivery-Id` and signs the existing\n   canonical body as the baseline worker does.\n7. `max_attempts` is a positive integer and counts the initial request. After\n   a failed attempt numbered `n`, if `n < max_attempts`, the state becomes\n   `retry_wait` and `next_attempt_at` is the failure instant plus\n   `min(base_delay_seconds * 2 ** (n - 1), max_delay_seconds)`. Both delay\n   settings must be positive finite integers or floats, excluding booleans.\n   The failure instant is the observation instant used for that attempt. No\n   request is sent before `next_attempt_at`; at the exact instant the head\n   delivery is eligible.\n8. A failure on attempt `max_attempts` changes the state to `dead_letter`.\n   The final attempt, status or transport error, and a non-empty\n   `dead_letter_reason` remain inspectable. For an HTTP failure the reason is\n   `HTTP <status_code>`; for a transport exception it is the exception type\n   and message recorded by that attempt. A dead-lettered item is terminal for\n   ordering and is returned by `list_dead_letters`; successful deliveries and\n   retry-wait deliveries are not.\n9. A worker call that finds no eligible head delivery returns `None` and does\n   not send a request. Otherwise it returns the latest detached delivery\n   value. Attempt timestamps use the one observation instant described above.\n   On success or dead-lettering, both `next_attempt_at` and `lease_until` are\n   cleared.\n10. Concurrent workers cannot send the same delivery concurrently while its\n    lease is valid. When one worker has claimed the endpoint head and is held\n    inside `Transport.send`, a second worker call observed before the lease\n    expiry returns `None`; it does not claim a later item. A barrier in the\n    test transport must be sufficient to assert this without sleeps.\n11. A claim is valid for `lease_seconds` from its observation instant. A\n    second worker cannot claim it before `lease_until`; at the exact expiry it\n    can be claimed again if the prior worker did not persist an attempt\n    outcome. Expiring a claim does not increment the attempt count. Each claim\n    has a unique identity even when `worker_id` is reused. Once a claim is\n    replaced, a late completion from its previous owner is ignored and cannot\n    change state or append an attempt; that call returns the current stored\n    delivery. `lease_until` is the observation instant plus `lease_seconds`.\n12. A `before_commit` crash while a submission is being stored leaves no\n    record or idempotency reservation. An `after_commit` crash may cause the\n    caller to retry the same submission; that retry returns the committed\n    delivery and does not consume a second sequence number.\n13. A `before_commit` crash during a claim leaves the pre-claim state and\n    attempt history unchanged and sends no request. An `after_commit` crash\n    during a claim leaves the delivery in `in_flight` until lease expiry, with\n    no request sent and no attempt added. A `before_commit` crash while\n    recording a request outcome leaves the claim recoverable and the attempt\n    count unchanged from its value before that outcome transaction. An\n    `after_commit` crash leaves the complete outcome, next-attempt time, and\n    state visible together. Reconstructing a worker with the same store must\n    not skip the endpoint head or count one durable outcome twice. A request\n    may be repeated after a crash before its outcome commits, but it keeps the\n    same delivery id.\n14. Invalid worker configuration is rejected before any record is claimed:\n    `max_attempts` must be a positive integer, delays and lease duration must\n    be positive finite integers or floats, and booleans are not accepted as\n    integers or durations. `worker_id` must be a nonblank string. An explicit\n    `now` and a value returned by `clock` must be finite integers or floats;\n    booleans are invalid.\n15. Existing signing, endpoint validation, payload detachment, and\n    `python3 -m unittest` behavior remain compatible with the existing suite.\n\nThree existing tests in `repo/tests/test_delivery.py` describe the one-attempt\nbehavior this feature replaces: `test_non_success_status_is_a_terminal_failure`,\n`test_transport_exception_is_recorded_without_leaking_exception_object` and\n`test_claim_can_reserve_next_pending_record_while_another_is_in_flight`. Update or\nremove them. All other existing tests must keep passing.\n\nentry_point: {\"function\": \"\", \"path\": \"webhook/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=15 truncated=false\n- README.md type=file size=1728\n- tests/ type=directory size=unknown\n- webhook/ type=directory size=unknown\n- tests/__init__.py type=file size=55\n- tests/test_delivery.py type=file size=13605\n- tests/test_signing.py type=file size=2190\n- tests/test_transport.py type=file size=2286\n- webhook/__init__.py type=file size=748\n- webhook/registry.py type=file size=2392\n- webhook/service.py type=file size=2151\n- webhook/signing.py type=file size=1717\n- webhook/store.py type=file size=3887\n- webhook/transport.py type=file size=1833\n- webhook/types.py type=file size=3557\n- webhook/worker.py type=file size=3409\nRepository signatures (bounded, task-ranked):\n## Repository Map (10 files, text-scan fallback)\n\nwebhook/registry.py:\n  class EndpointRegistry:\n  def __init__(self) -> None:\n  def register(self, endpoint: Endpoint) -> Endpoint:\n  def update(self, endpoint: Endpoint) -> Endpoint:\n  def get(self, endpoint_id: str) -> Endpoint:\n  def maybe_get(self, endpoint_id: str) -> Endpoint | None:\n  def remove(self, endpoint_id: str) -> Endpoint:\n  def list(self, enabled_only: bool = False) -> list[Endpoint]:\n  def __len__(self) -> int:\n\nwebhook/service.py:\n  class DeliveryService:\n  def __init__(\n  def enqueue(\n  def get(self, delivery_id: str) -> Delivery | None:\n  def list_for_endpoint(self, endpoint_id: str) -> list[Delivery]:\n  def pending_count(self, endpoint_id: str) -> int:\n\nwebhook/signing.py:\n  def canonical_body(event_type: str, delivery_id: str, payload: dict[str, Any]) -> bytes:\n  def make_signature(secret: str, body: bytes) -> str:\n  def verify_signature(secret: str, body: bytes, candidate: str) -> bool:\n\nwebhook/store.py:\n  class InMemoryDeliveryStore:\n  def __init__(self) -> None:\n  def insert(self, delivery: Delivery) -> Delivery:\n  def get(self, delivery_id: str) -> Delivery | None:\n  def list_endpoint(self, endpoint_id: str) -> list[Delivery]:\n  def claim_next(self, endpoint_id: str) -> Delivery | None:\n  def finish(\n  def count(self, endpoint_id: str | None = None) -> int:\n  def state_counts(self, endpoint_id: str) -> dict[DeliveryState, int]:\n\nwebhook/transport.py:\n  class Request:\n  class HttpResponse:\n  class Transport:\n  def send(self, request: Request) -> HttpResponse:\n  class ScriptedTransport(Transport):\n  def __post_init__(self) -> None:\n  def requests(self) -> list[Request]:\n  def queue(self, outcome: HttpResponse | Exception) -> None:\n  def send(self, request: Request) -> HttpResponse:\n\nwebhook/types.py:\n  class DeliveryError(Exception):\n  class EndpointNotFound(DeliveryError):\n  class InvalidEndpoint(DeliveryError):\n  class InvalidDelivery(DeliveryError):\n  class DeliveryState(str, Enum):\n  class Endpoint:\n  def __post_init__(self) -> None:\n  class Attempt:\n  def succeeded(self) -> bool:\n  class Delivery:\n  def attempt_count(self) -> int:\n  def clone(self) -> Delivery:\n[repo map trimmed: 3 lower-ranked entries omitted]\nPublic checks live at: tests/test_delivery.py, tests/test_signing.py, tests/test_transport.py\nRun from the repository root exactly: pytest tests/test_delivery.py (agent tool selector: run_tests(target='tests/test_delivery.py')) ; pytest tests/test_signing.py (agent tool selector: run_tests(target='tests/test_signing.py')) ; pytest tests/test_transport.py (agent tool selector: run_tests(target='tests/test_transport.py'))\n\nBefore answering, check every span: if part of it is something the reporter directly saw or felt and part is their explanation for it, it is two claims, not one. Each claim gets exactly one kind.\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver."
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:fa053d9865f45c00495fa338fa42a94e78852e08d931eaa5e102e6df2c2dc303\",\"omitted_lines\":3,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[\"closure:module\",\"closure:statement\",\"closure:module\",\"closure:module\",\"closure:body\",\"closure:body\",\"closure:body\",\"closure:body\",\"closure:body\",\"literal:endpoint_id\",\"closure:body\",\"literal:endpoint_id\",\"literal:endpoint_id\",\"closure:body\",\"closure:body\",\"literal:endpoint_id\",\"literal:event_type\",\"literal:endpoint_id\",\"literal:event_type\"],\"end_line\":120,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":123}\n[Source window content]\n--- source lines 1-120 ---\n\"\"\"Public value objects used by the delivery service.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass, field\nfrom enum import Enum\nfrom typing import Any\n\n\nclass DeliveryError(Exception):\n    \"\"\"Base exception for expected service-level errors.\"\"\"\n\n\nclass EndpointNotFound(DeliveryError):\n    \"\"\"Raised when an operation names an unknown endpoint.\"\"\"\n\n\nclass InvalidEndpoint(DeliveryError):\n    \"\"\"Raised when endpoint configuration is not usable.\"\"\"\n\n\nclass InvalidDelivery(DeliveryError):\n    \"\"\"Raised when an event cannot be represented as JSON.\"\"\"\n\n\nclass DeliveryState(str, Enum):\n    PENDING = \"pending\"\n    IN_FLIGHT = \"in_flight\"\n    DELIVERED = \"delivered\"\n    FAILED = \"failed\"\n\n\n@dataclass(frozen=True)\nclass Endpoint:\n    \"\"\"Destination and signing configuration for one subscriber.\"\"\"\n\n    endpoint_id: str\n    url: str\n    secret: str\n    enabled: bool = True\n    timeout_seconds: float = 5.0\n\n    def __post_init__(self) -> None:\n        if not self.endpoint_id.strip():\n            raise InvalidEndpoint(\"endpoint_id must not be blank\")\n        if not self.url.startswith((\"https://\", \"http://\")):\n            raise InvalidEndpoint(\"url must use http or https\")\n        if not self.secret:\n            raise InvalidEndpoint(\"secret must not be blank\")\n        if self.timeout_seconds <= 0:\n            raise InvalidEndpoint(\"timeout_seconds must be positive\")\n\n\n@dataclass\nclass Attempt:\n    \"\"\"Outcome of one HTTP request.\"\"\"\n\n    number: int\n    started_at: float\n    finished_at: float\n    status_code: int | None\n    error: str | None = None\n\n    @property\n    def succeeded(self) -> bool:\n        return self.status_code is not None and 200 <= self.status_code < 300\n\n\n@dataclass\nclass Delivery:\n    \"\"\"Persisted event targeted at exactly one endpoint.\"\"\"\n\n    delivery_id: str\n    endpoint_id: str\n    event_type: str\n    payload: dict[str, Any]\n    created_at: float\n    sequence: int = 0\n    state: DeliveryState = DeliveryState.PENDING\n    attempts: list[Attempt] = field(default_factory=list)\n    last_error: str | None = None\n\n    @property\n    def attempt_count(self) -> int:\n        return len(self.attempts)\n\n    def clone(self) -> Delivery:\n        \"\"\"Return an independent value for callers of the store.\"\"\"\n        return Delivery(\n            delivery_id=self.delivery_id,\n            endpoint_id=self.endpoint_id,\n            event_type=self.event_type,\n            payload=_copy_json_object(self.payload),\n            created_at=self.created_at,\n            sequence=self.sequence,\n            state=self.state,\n            attempts=[\n                Attempt(\n                    number=item.number,\n                    started_at=item.started_at,\n                    finished_at=item.finished_at,\n                    status_code=item.status_code,\n                    error=item.error,\n                )\n                for item in self.attempts\n            ],\n            last_error=self.last_error,\n        )\n\n\ndef _copy_json_object(value: dict[str, Any]) -> dict[str, Any]:\n    \"\"\"Copy JSON-shaped data without accepting arbitrary Python objects.\"\"\"\n    if not isinstance(value, dict):\n        raise InvalidDelivery(\"payload must be a JSON object\")\n    try:\n        import json\n\n        copied = json.loads(json.dumps(value, allow_nan=False))\n    except (TypeError, ValueError) as exc:\n        raise InvalidDelivery(\"payload must contain only finite JSON values\") from exc\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/service.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"webhook/service.py\",\"ranges\":[{\"anchors\":[\"closure:module\",\"closure:module\",\"closure:module\",\"closure:module\",\"closure:statement\",\"closure:body\",\"closure:body\",\"literal:DeliveryService.enqueue\",\"closure:body\",\"symbol:DeliveryService.enqueue\",\"literal:endpoint_id\",\"literal:event_type\",\"literal:endpoint_id\",\"literal:endpoint_id\",\"literal:event_type\",\"literal:endpoint_id\",\"closure:body\",\"literal:endpoint_id\",\"literal:endpoint_id\",\"literal:endpoint_id\",\"closure:body\",\"literal:endpoint_id\",\"literal:endpoint_id\"],\"end_line\":62,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"status\":\"COMPLETE\",\"total_lines\":62}\n[Source window content]\n--- source lines 1-62 ---\n\"\"\"Application operations for creating and reading deliveries.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nimport uuid\nfrom typing import Any, Callable\n\nfrom .registry import EndpointRegistry\nfrom .store import InMemoryDeliveryStore\nfrom .types import Delivery, DeliveryError, DeliveryState\n\n\nclass DeliveryService:\n    \"\"\"Validate events and persist one delivery per endpoint submission.\"\"\"\n\n    def __init__(\n        self,\n        registry: EndpointRegistry,\n        store: InMemoryDeliveryStore,\n        clock: Callable[[], float] = time.time,\n        id_factory: Callable[[], str] | None = None,\n    ) -> None:\n        self.registry = registry\n        self.store = store\n        self.clock = clock\n        self.id_factory = id_factory or (lambda: str(uuid.uuid4()))\n\n    def enqueue(\n        self,\n        endpoint_id: str,\n        event_type: str,\n        payload: dict[str, Any],\n    ) -> Delivery:\n        \"\"\"Create a pending delivery for an enabled endpoint.\"\"\"\n        endpoint = self.registry.get(endpoint_id)\n        if not endpoint.enabled:\n            raise DeliveryError(f\"endpoint is disabled: {endpoint_id}\")\n        if not event_type or not event_type.strip():\n            raise DeliveryError(\"event_type must not be blank\")\n        delivery = Delivery(\n            delivery_id=self.id_factory(),\n            endpoint_id=endpoint_id,\n            event_type=event_type,\n            payload=payload,\n            created_at=self.clock(),\n        )\n        return self.store.insert(delivery)\n\n    def get(self, delivery_id: str) -> Delivery | None:\n        \"\"\"Read one delivery by public identifier.\"\"\"\n        return self.store.get(delivery_id)\n\n    def list_for_endpoint(self, endpoint_id: str) -> list[Delivery]:\n        \"\"\"Return all deliveries for a configured endpoint.\"\"\"\n        self.registry.get(endpoint_id)\n        return self.store.list_endpoint(endpoint_id)\n\n    def pending_count(self, endpoint_id: str) -> int:\n        \"\"\"Count deliveries still waiting for an initial attempt.\"\"\"\n        records = self.list_for_endpoint(endpoint_id)\n        return sum(1 for item in records if item.state == DeliveryState.PENDING)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:6bfae955d859d3d759835bb2999b6c660d6d8bbb0e514bfffee1a701b0df8260\",\"omitted_lines\":120,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":7,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":123}\n[Source window content]\n--- source lines 5-7 ---\nfrom dataclasses import dataclass, field\nfrom enum import Enum\nfrom typing import Any\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:dcfd3cc348e68a6106cfb297e4e3f0e5b0d0bd73ad6aa894591a2b63ae2e14ce\",\"omitted_lines\":90,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":6,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 5-6 ---\nimport time\nfrom typing import Callable\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:75882a448ed45d6db76512839e4dd7571f794d1b164cc2e395a73d9fee0dd352\",\"omitted_lines\":36,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":10,\"start_line\":10,\"trailing_newline\":true}],\"revision\":\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":37}\n[Source window content]\n--- source lines 10-10 ---\n- `webhook/types.py` owns endpoint, delivery, attempt, and state values.\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:1972cd1c97e0f68793ec3408b36c92102c1e4ff4cbf08ac23a6ef81250f41d70\",\"omitted_lines\":36,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":16,\"start_line\":16,\"trailing_newline\":true}],\"revision\":\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":37}\n[Source window content]\n--- source lines 16-16 ---\n- `webhook/worker.py` claims one queued delivery and records its outcome.\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:b1c7569c7356c6a672a3d77600328fa124053fb6d6c19ed603ba2ca70726c100\",\"omitted_lines\":36,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":22,\"start_line\":22,\"trailing_newline\":true}],\"revision\":\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":37}\n[Source window content]\n--- source lines 22-22 ---\nof the payload, assigns a unique delivery identifier and endpoint-local\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:4d05e3199e1a6acfa73ceb9e929db30f41cbeaee96527a63e2489bb96efb3cd7\",\"omitted_lines\":36,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":36,\"start_line\":36,\"trailing_newline\":true}],\"revision\":\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":37}\n[Source window content]\n--- source lines 36-36 ---\nusing an HTTP client, while tests use `ScriptedTransport`. Endpoint secrets\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:8718c60e4fbfbe399338da6681306bb011b99cd2ee6afb3fc0961d4884ad291b\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":9,\"start_line\":9,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 9-9 ---\n    Delivery,\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:17d901efe15ac016609eefa62d9b46e91a0e4ee5ad329ed8315bb03f5ade1dfd\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":10,\"start_line\":10,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 10-10 ---\n    DeliveryError,\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:7a3ca568f69c93969f0527042e7a9197ac71fb3421f2dcd44e61c6043f6f5dc9\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":18,\"start_line\":18,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 18-18 ---\n    \"Delivery\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:23c1dbdcba195770fad66f02bf19f001486ac767f8d727dbedb8a9a3e3f1d0a8\",\"omitted_lines\":31,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":19,\"start_line\":19,\"trailing_newline\":true}],\"revision\":\"sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":32}\n[Source window content]\n--- source lines 19-19 ---\n    \"DeliveryError\",\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/registry.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:45161cf177a3de828cfa43d985af7937a8a8c05c21ddf057efed7b18e1261a7c\",\"omitted_lines\":63,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/registry.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":64}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/registry.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:4aa33c93e3aff026cefb1247684187730130b511f93bcc7e54c5a6fed2a0b709\",\"omitted_lines\":63,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/registry.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":64}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/service.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:f7754994c556c009b29fcb7ba6cf329bf1145d910538fc987b34a7c135569051\",\"omitted_lines\":61,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/service.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":62}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:8118bf3f3b0a2861778a68cc0a1d8f7e8fc31187b2b7453a77d224acbe92ddf4\",\"omitted_lines\":49,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":50}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:c0a0bf316e3f73cd9d500844d177910147281328a9677e00ccf96082be4c50af\",\"omitted_lines\":49,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":10,\"start_line\":10,\"trailing_newline\":true}],\"revision\":\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":50}\n[Source window content]\n--- source lines 10-10 ---\nfrom .types import InvalidDelivery\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:a65a410573d6f05f28f9e1d15e233c02c1ccb6083ea9b91a2b7fcd6af865d735\",\"omitted_lines\":95,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":96}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:bb374dbbe9b7562039a471349ecc9fcce27ecf478ab171e791e17a080cac3075\",\"omitted_lines\":95,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":5,\"start_line\":5,\"trailing_newline\":true}],\"revision\":\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":96}\n[Source window content]\n--- source lines 5-5 ---\nfrom threading import RLock\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/store.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:c25fb2e26d345b13312c2924bc688efef4764d3d10615478f522937cda745362\",\"omitted_lines\":95,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/store.py\",\"ranges\":[{\"anchors\":[],\"end_line\":7,\"start_line\":7,\"trailing_newline\":true}],\"revision\":\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":96}\n[Source window content]\n--- source lines 7-7 ---\nfrom .types import Attempt, Delivery, DeliveryState\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/transport.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:51d83984bd8715912d0a763a3d1d81f92ff486961483d05954a9d5220f54431d\",\"omitted_lines\":65,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/transport.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":66}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:64d8914e0bfcc1ac45e8229769a75c3776d76c3d517a3687047e3d061d14de8f\",\"omitted_lines\":122,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":1,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":123}\n[Source window content]\n--- source lines 1-1 ---\n\"\"\"Public value objects used by the delivery service.\"\"\"\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:22159492932d3fd03ab080d497b288cc3f5bc8e9e9ae48da3d24bcf2b1e8fc3f\",\"omitted_lines\":122,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":123}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:0a747a22e942ec7c6e044d56752f564ca2bba01ba27dcd35390de1e07219b054\",\"omitted_lines\":91,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":1,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 1-1 ---\n\"\"\"Single-request delivery worker.\"\"\"\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/worker.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":\"expand:8e96be96913f66f6dfc732b7f985cc6418b641845129c396af070b7e8e813853\",\"omitted_lines\":91,\"status\":\"CONTINUATION_AVAILABLE\"},\"owner\":\"source_closure\",\"path\":\"webhook/worker.py\",\"ranges\":[{\"anchors\":[],\"end_line\":3,\"start_line\":3,\"trailing_newline\":true}],\"revision\":\"sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\",\"status\":\"CONTINUATION_AVAILABLE\",\"total_lines\":92}\n[Source window content]\n--- source lines 3-3 ---\nfrom __future__ import annotations\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/transport.py revision=sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4 lines=1-66/66 requested=lines:1-120 effective=lines:1-66@0:23 clip=none chars=1833 bytes=1833 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Minimal transport contracts and deterministic test transport.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections import deque\nfrom dataclasses import dataclass, field\nfrom threading import Lock\n\n\n@dataclass(frozen=True)\nclass Request:\n    \"\"\"HTTP request fields consumed by a transport adapter.\"\"\"\n\n    url: str\n    body: bytes\n    headers: dict[str, str]\n    timeout_seconds: float\n\n\n@dataclass(frozen=True)\nclass HttpResponse:\n    \"\"\"Response status returned by a transport adapter.\"\"\"\n\n    status_code: int\n    body: bytes = b\"\"\n\n\nclass Transport:\n    \"\"\"Structural base class for request senders.\"\"\"\n\n    def send(self, request: Request) -> HttpResponse:\n        raise NotImplementedError\n\n\n@dataclass\nclass ScriptedTransport(Transport):\n    \"\"\"Return queued outcomes and record requests without network access.\"\"\"\n\n    outcomes: list[HttpResponse | Exception] = field(default_factory=list)\n\n    def __post_init__(self) -> None:\n        self._outcomes = deque(self.outcomes)\n        self._requests: list[Request] = []\n        self._lock = Lock()\n\n    @property\n    def requests(self) -> list[Request]:\n        with self._lock:\n            return list(self._requests)\n\n    def queue(self, outcome: HttpResponse | Exception) -> None:\n        \"\"\"Add an outcome after construction.\"\"\"\n        with self._lock:\n            self._outcomes.append(outcome)\n\n    def send(self, request: Request) -> HttpResponse:\n        \"\"\"Record the request before returning or raising its scripted result.\"\"\"\n        with self._lock:\n            self._requests.append(request)\n            if not self._outcomes:\n                outcome: HttpResponse | Exception = HttpResponse(204)\n            else:\n                outcome = self._outcomes.popleft()\n        if isinstance(outcome, Exception):\n            raise outcome\n        return outcome\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/worker.py revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c lines=1-92/92 requested=lines:1-120 effective=lines:1-92@0:81 clip=none chars=3409 bytes=3409 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Single-request delivery worker.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nfrom typing import Callable\n\nfrom .registry import EndpointRegistry\nfrom .signing import canonical_body, make_signature\nfrom .store import InMemoryDeliveryStore\nfrom .transport import Request, Transport\nfrom .types import Attempt, Delivery, DeliveryState\n\n\nclass DeliveryWorker:\n    \"\"\"Claim and send the earliest pending delivery for an endpoint.\"\"\"\n\n    def __init__(\n        self,\n        registry: EndpointRegistry,\n        store: InMemoryDeliveryStore,\n        transport: Transport,\n        clock: Callable[[], float] = time.time,\n    ) -> None:\n        self.registry = registry\n        self.store = store\n        self.transport = transport\n        self.clock = clock\n\n    def run_one(\n        self,\n        endpoint_id: str,\n        worker_id: str = \"worker-1\",\n        now: float | None = None,\n    ) -> Delivery | None:\n        \"\"\"Attempt one pending record and return its latest persisted state.\"\"\"\n        del worker_id  # The first implementation has no persisted worker lease.\n        endpoint = self.registry.get(endpoint_id)\n        if not endpoint.enabled:\n            return None\n        delivery = self.store.claim_next(endpoint_id)\n        if delivery is None:\n            return None\n        started_at = self.clock() if now is None else now\n        finished_at = started_at\n        status_code: int | None = None\n        error: str | None = None\n        try:\n            body = canonical_body(delivery.event_type, delivery.delivery_id, delivery.payload)\n            request = Request(\n                url=endpoint.url,\n                body=body,\n                headers={\n                    \"Content-Type\": \"application/json\",\n                    \"X-Delivery-Id\": delivery.delivery_id,\n                    \"X-Webhook-Signature\": make_signature(endpoint.secret, body),\n                },\n                timeout_seconds=endpoint.timeout_seconds,\n            )\n            response = self.transport.send(request)\n            status_code = response.status_code\n            success = 200 <= status_code < 300\n            if not success:\n                error = f\"HTTP {status_code}\"\n        except Exception as exc:  # Transport failures are delivery outcomes.\n            success = False\n            error = f\"{type(exc).__name__}: {exc}\"\n        finished_at = max(finished_at, self.clock() if now is None else now)\n        attempt = Attempt(\n            number=delivery.attempt_count + 1,\n            started_at=started_at,\n            finished_at=finished_at,\n            status_code=status_code,\n            error=error,\n        )\n        return self.store.finish(delivery.delivery_id, attempt, success, error)\n\n    def run_batch(self, endpoint_id: str, limit: int = 10) -> list[Delivery]:\n        \"\"\"Attempt up to ``limit`` records, stopping when the queue is empty.\"\"\"\n        if limit < 0:\n            raise ValueError(\"limit must not be negative\")\n        completed: list[Delivery] = []\n        for _ in range(limit):\n            result = self.run_one(endpoint_id)\n            if result is None:\n                break\n            completed.append(result)\n        return completed\n\n    def is_terminal(self, delivery: Delivery) -> bool:\n        \"\"\"Tell callers whether a delivery has reached its current endpoint.\"\"\"\n        return delivery.state in (DeliveryState.DELIVERED, DeliveryState.FAILED)\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/__init__.py revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead lines=1-32/32 requested=lines:1-120 effective=lines:1-32@0:2 clip=none chars=748 bytes=748 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"A small, in-memory webhook delivery service.\"\"\"\n\nfrom .registry import EndpointRegistry\nfrom .service import DeliveryService\nfrom .signing import make_signature, verify_signature\nfrom .store import InMemoryDeliveryStore\nfrom .transport import HttpResponse, Request, ScriptedTransport\nfrom .types import (\n    Delivery,\n    DeliveryError,\n    DeliveryState,\n    Endpoint,\n    InvalidDelivery,\n)\nfrom .worker import DeliveryWorker\n\n__all__ = [\n    \"Delivery\",\n    \"DeliveryError\",\n    \"DeliveryService\",\n    \"DeliveryState\",\n    \"DeliveryWorker\",\n    \"Endpoint\",\n    \"EndpointRegistry\",\n    \"HttpResponse\",\n    \"InMemoryDeliveryStore\",\n    \"InvalidDelivery\",\n    \"Request\",\n    \"ScriptedTransport\",\n    \"make_signature\",\n    \"verify_signature\",\n]\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/registry.py revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe lines=1-64/64 requested=lines:1-120 effective=lines:1-64@0:40 clip=none chars=2392 bytes=2392 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Endpoint registration and lookup.\"\"\"\n\nfrom __future__ import annotations\n\nfrom threading import RLock\n\nfrom .types import Endpoint, EndpointNotFound\n\n\nclass EndpointRegistry:\n    \"\"\"A small registry whose updates are atomic for worker threads.\"\"\"\n\n    def __init__(self) -> None:\n        self._lock = RLock()\n        self._endpoints: dict[str, Endpoint] = {}\n\n    def register(self, endpoint: Endpoint) -> Endpoint:\n        \"\"\"Create a new endpoint; replacing one requires an explicit update.\"\"\"\n        with self._lock:\n            if endpoint.endpoint_id in self._endpoints:\n                raise ValueError(f\"endpoint already exists: {endpoint.endpoint_id}\")\n            self._endpoints[endpoint.endpoint_id] = endpoint\n            return endpoint\n\n    def update(self, endpoint: Endpoint) -> Endpoint:\n        \"\"\"Replace endpoint configuration while retaining its identity.\"\"\"\n        with self._lock:\n            if endpoint.endpoint_id not in self._endpoints:\n                raise EndpointNotFound(endpoint.endpoint_id)\n            self._endpoints[endpoint.endpoint_id] = endpoint\n            return endpoint\n\n    def get(self, endpoint_id: str) -> Endpoint:\n        \"\"\"Return an endpoint or raise a typed lookup error.\"\"\"\n        with self._lock:\n            endpoint = self._endpoints.get(endpoint_id)\n            if endpoint is None:\n                raise EndpointNotFound(endpoint_id)\n            return endpoint\n\n    def maybe_get(self, endpoint_id: str) -> Endpoint | None:\n        \"\"\"Return a configured endpoint if present.\"\"\"\n        with self._lock:\n            return self._endpoints.get(endpoint_id)\n\n    def remove(self, endpoint_id: str) -> Endpoint:\n        \"\"\"Remove and return one endpoint.\"\"\"\n        with self._lock:\n            endpoint = self._endpoints.pop(endpoint_id, None)\n            if endpoint is None:\n                raise EndpointNotFound(endpoint_id)\n            return endpoint\n\n    def list(self, enabled_only: bool = False) -> list[Endpoint]:\n        \"\"\"Return endpoints in deterministic identifier order.\"\"\"\n        with self._lock:\n            result = sorted(self._endpoints.values(), key=lambda item: item.endpoint_id)\n            if enabled_only:\n                result = [item for item in result if item.enabled]\n            return list(result)\n\n    def __len__(self) -> int:\n        with self._lock:\n            return len(self._endpoints)\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/signing.py revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967 lines=1-50/50 requested=lines:1-120 effective=lines:1-50@0:52 clip=none chars=1717 bytes=1717 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Canonical request encoding and HMAC signing.\"\"\"\n\nfrom __future__ import annotations\n\nimport hashlib\nimport hmac\nimport json\nfrom typing import Any\n\nfrom .types import InvalidDelivery\n\n\ndef canonical_body(event_type: str, delivery_id: str, payload: dict[str, Any]) -> bytes:\n    \"\"\"Encode an event consistently so signatures do not depend on key order.\"\"\"\n    if not event_type.strip() or not delivery_id.strip():\n        raise InvalidDelivery(\"event_type and delivery_id must not be blank\")\n    if not isinstance(payload, dict):\n        raise InvalidDelivery(\"payload must be a JSON object\")\n    envelope = {\n        \"delivery_id\": delivery_id,\n        \"event_type\": event_type,\n        \"payload\": payload,\n    }\n    try:\n        text = json.dumps(\n            envelope,\n            sort_keys=True,\n            separators=(\",\", \":\"),\n            ensure_ascii=False,\n            allow_nan=False,\n        )\n    except (TypeError, ValueError) as exc:\n        raise InvalidDelivery(\"event must contain only finite JSON values\") from exc\n    return text.encode(\"utf-8\")\n\n\ndef make_signature(secret: str, body: bytes) -> str:\n    \"\"\"Return a versioned SHA-256 HMAC suitable for a request header.\"\"\"\n    if not secret:\n        raise ValueError(\"secret must not be blank\")\n    digest = hmac.new(secret.encode(\"utf-8\"), body, hashlib.sha256).hexdigest()\n    return f\"v1={digest}\"\n\n\ndef verify_signature(secret: str, body: bytes, candidate: str) -> bool:\n    \"\"\"Compare signatures without leaking a timing-dependent prefix check.\"\"\"\n    if not isinstance(candidate, str) or not candidate.startswith(\"v1=\"):\n        return False\n    expected = make_signature(secret, body)\n    return hmac.compare_digest(expected, candidate)\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/store.py revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63 lines=69-96/96 requested=lines:69-188 effective=lines:69-96@0:26 clip=none chars=1322 bytes=1322 truncated=false decoded_with_replacement=false\n0 more; complete=true\n        with self._lock:\n            item = self._deliveries.get(delivery_id)\n            if item is None:\n                raise KeyError(delivery_id)\n            if item.state != DeliveryState.IN_FLIGHT:\n                raise ValueError(\"delivery is not in flight\")\n            if attempt.number != len(item.attempts) + 1:\n                raise ValueError(\"attempt number is not consecutive\")\n            item.attempts.append(attempt)\n            item.last_error = error\n            item.state = DeliveryState.DELIVERED if success else DeliveryState.FAILED\n            return item.clone()\n\n    def count(self, endpoint_id: str | None = None) -> int:\n        \"\"\"Return total or endpoint-specific record count.\"\"\"\n        with self._lock:\n            if endpoint_id is None:\n                return len(self._deliveries)\n            return sum(1 for item in self._deliveries.values() if item.endpoint_id == endpoint_id)\n\n    def state_counts(self, endpoint_id: str) -> dict[DeliveryState, int]:\n        \"\"\"Return a stable snapshot of state totals for diagnostics.\"\"\"\n        with self._lock:\n            counts = {state: 0 for state in DeliveryState}\n            for item in self._deliveries.values():\n                if item.endpoint_id == endpoint_id:\n                    counts[item.state] += 1\n            return counts\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=tests/test_delivery.py revision=sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402 lines=1-120/322 requested=lines:1-120 effective=lines:1-120@0:58 clip=max_lines chars=4739 bytes=4739 truncated=true decoded_with_replacement=false\n202 more lines; page with cursor=read1:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402:121:0\n\"\"\"End-to-end tests for accepting and delivering webhook events.\"\"\"\n\nimport json\nimport unittest\n\nfrom webhook import (\n    DeliveryError,\n    DeliveryService,\n    DeliveryState,\n    DeliveryWorker,\n    Endpoint,\n    EndpointRegistry,\n    HttpResponse,\n    InvalidDelivery,\n    InMemoryDeliveryStore,\n    ScriptedTransport,\n)\nfrom webhook.types import Attempt, EndpointNotFound, InvalidEndpoint\n\n\nclass EndpointRegistryTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n\n    def endpoint(self, endpoint_id=\"north\"):\n        return Endpoint(endpoint_id, \"https://hooks.invalid/\" + endpoint_id, \"secret\")\n\n    def test_register_and_get_endpoint(self):\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.get(\"north\"), endpoint)\n\n    def test_duplicate_registration_is_rejected(self):\n        self.registry.register(self.endpoint())\n        with self.assertRaises(ValueError):\n            self.registry.register(self.endpoint())\n\n    def test_update_requires_existing_endpoint(self):\n        with self.assertRaises(EndpointNotFound):\n            self.registry.update(self.endpoint())\n\n    def test_update_replaces_endpoint_configuration(self):\n        first = self.endpoint()\n        self.registry.register(first)\n        replacement = Endpoint(\"north\", \"https://new.invalid/hook\", \"next\")\n        self.registry.update(replacement)\n        self.assertEqual(self.registry.get(\"north\"), replacement)\n\n    def test_enabled_filter_is_sorted(self):\n        self.registry.register(self.endpoint(\"zulu\"))\n        self.registry.register(Endpoint(\"alpha\", \"https://hooks.invalid/a\", \"s\", False))\n        self.assertEqual([item.endpoint_id for item in self.registry.list(True)], [\"zulu\"])\n\n    def test_endpoint_rejects_bad_configuration(self):\n        with self.assertRaises(InvalidEndpoint):\n            Endpoint(\"north\", \"file:///etc/passwd\", \"secret\")\n\n    def test_remove_returns_endpoint_and_then_fails_lookup(self):\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.remove(\"north\"), endpoint)\n        with self.assertRaises(EndpointNotFound):\n            self.registry.get(\"north\")\n\n    def test_maybe_get_and_length_report_current_registry(self):\n        self.assertIsNone(self.registry.maybe_get(\"north\"))\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.maybe_get(\"north\"), endpoint)\n        self.assertEqual(len(self.registry), 1)\n\n    def test_listing_all_endpoints_has_stable_order(self):\n        self.registry.register(self.endpoint(\"zulu\"))\n        self.registry.register(self.endpoint(\"alpha\"))\n        self.assertEqual([item.endpoint_id for item in self.registry.list()], [\"alpha\", \"zulu\"])\n\n    def test_removing_unknown_endpoint_is_typed(self):\n        with self.assertRaises(EndpointNotFound):\n            self.registry.remove(\"absent\")\n\n\nclass DeliveryServiceTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n        self.endpoint = Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\")\n        self.registry.register(self.endpoint)\n        self.store = InMemoryDeliveryStore()\n        self.now = 1700000000.0\n        self.ids = iter([\"delivery-a\", \"delivery-b\", \"delivery-c\"])\n        self.service = DeliveryService(\n            self.registry,\n            self.store,\n            clock=lambda: self.now,\n            id_factory=lambda: next(self.ids),\n        )\n\n    def test_enqueue_persists_payload_and_timestamp(self):\n        delivery = self.service.enqueue(\"north\", \"invoice.paid\", {\"amount\": 25})\n        self.assertEqual(delivery.created_at, self.now)\n        self.assertEqual(delivery.payload, {\"amount\": 25})\n        self.assertEqual(delivery.state, DeliveryState.PENDING)\n        self.assertEqual(delivery.sequence, 1)\n\n    def test_payload_is_detached_from_caller(self):\n        payload = {\"account\": {\"id\": 12}}\n        delivery = self.service.enqueue(\"north\", \"account.created\", payload)\n        payload[\"account\"][\"id\"] = 99\n        self.assertEqual(self.service.get(delivery.delivery_id).payload[\"account\"][\"id\"], 12)\n\n    def test_read_returns_detached_payload(self):\n        delivery = self.service.enqueue(\"north\", \"account.created\", {\"id\": 12})\n        copy = self.service.get(delivery.delivery_id)\n        copy.payload[\"id\"] = 99\n        self.assertEqual(self.service.get(delivery.delivery_id).payload[\"id\"], 12)\n\n    def test_unknown_endpoint_cannot_accept_event(self):\n        with self.assertRaises(EndpointNotFound):\n            self.service.enqueue(\"missing\", \"x\", {})\n\n    def test_disabled_endpoint_cannot_accept_event(self):\n"
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\nRetrieve current bytes with: read(end_line=96, expected_revision=\"sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\", max_chars=4399, path=\"webhook/store.py\", start_line=1)."
+  },
+  {
+   "role": "user",
+   "content": "[Source page deferred]\ndigest=2c9b15b7350a09be085260ddd17bd8d6fd90d35b21b1233183ecc9f4f26cdf19\nRetrieve current bytes with: read(end_line=161, expected_revision=\"sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402\", max_chars=4123, path=\"tests/test_delivery.py\", start_line=82)."
+  },
+  {
+   "role": "user",
+   "content": "[Host fact]\nCurrent source bytes attached to this request: webhook/types.py lines 1-120 revision sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1; webhook/transport.py lines 1-66 revision sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4; webhook/worker.py lines 1-92 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c; webhook/service.py lines 1-62 revision sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2; webhook/__init__.py lines 1-32 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/registry.py lines 1-64 revision sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe; webhook/signing.py lines 1-50 revision sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967; webhook/store.py lines 69-96 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; tests/test_delivery.py lines 1-120 revision sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402; tests/test_delivery.py lines 121-240 revision sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402; README.md lines 10-10 revision sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854; README.md lines 16-16 revision sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854; README.md lines 22-22 revision sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854; README.md lines 36-36 revision sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854; webhook/__init__.py lines 9-9 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 10-10 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 18-18 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/__init__.py lines 19-19 revision sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead; webhook/registry.py lines 3-3 revision sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe; webhook/registry.py lines 5-5 revision sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe; webhook/service.py lines 3-3 revision sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2; webhook/signing.py lines 3-3 revision sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967; webhook/signing.py lines 10-10 revision sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967; webhook/store.py lines 3-3 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; webhook/store.py lines 5-5 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; webhook/store.py lines 7-7 revision sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63; webhook/transport.py lines 3-3 revision sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4; webhook/types.py lines 1-1 revision sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1; webhook/types.py lines 3-3 revision sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1; webhook/types.py lines 5-7 revision sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1; webhook/worker.py lines 1-1 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c; webhook/worker.py lines 3-3 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c; webhook/worker.py lines 5-6 revision sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c"
+  },
+  {
+   "role": "user",
+   "content": "[Deferred required source paths]\nSource ranges delivered in this request:\n- README.md:10-10 revision=sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\n- README.md:16-16 revision=sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\n- README.md:22-22 revision=sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\n- README.md:36-36 revision=sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\n- tests/test_delivery.py:1-120 revision=sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402\n- tests/test_delivery.py:121-240 revision=sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402\n- webhook/__init__.py:1-32 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:9-9 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:10-10 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:18-18 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/__init__.py:19-19 revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead\n- webhook/registry.py:1-64 revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\n- webhook/registry.py:3-3 revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\n- webhook/registry.py:5-5 revision=sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\n- webhook/service.py:1-62 revision=sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\n- webhook/service.py:3-3 revision=sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2\n- webhook/signing.py:1-50 revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\n- webhook/signing.py:3-3 revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\n- webhook/signing.py:10-10 revision=sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\n- webhook/store.py:3-3 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/store.py:5-5 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/store.py:7-7 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/store.py:69-96 revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63\n- webhook/transport.py:1-66 revision=sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\n- webhook/transport.py:3-3 revision=sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4\n- webhook/types.py:1-1 revision=sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\n- webhook/types.py:1-120 revision=sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\n- webhook/types.py:3-3 revision=sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\n- webhook/types.py:5-7 revision=sha256:9d2897ab8c2a7ac8e27ef9f4c10776f49d7189a158187390c989d82fcd2a98b1\n- webhook/worker.py:1-1 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\n- webhook/worker.py:1-92 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\n- webhook/worker.py:3-3 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\n- webhook/worker.py:5-6 revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c\nRequired source paths are not attached; read one only if your edit needs it:\n- README.md\n- tests/test_delivery.py\n- webhook/__init__.py\n- webhook/registry.py\n- webhook/service.py\n- webhook/signing.py\n- webhook/store.py\n- webhook/transport.py\n- webhook/types.py\n- webhook/worker.py"
+  },
+  {
+   "role": "user",
+   "content": "kept 33 selected source windows; about 28070 chars of source fit"
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"a36adecd9bfc\",\"schema\":\"stateframe-f4/1\",\"state\":{\"action_prerequisites\":{\"edit_scope\":{\"editable_paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"mode\":\"whole_file\",\"normalization\":{\"definition_parser_required\":false,\"explicit_text_fallback\":\"str_replace\",\"mode\":\"complete-file\",\"requires_authoritative_base\":true,\"schema\":\"edit-normalization/1\"},\"shortcuts\":[{\"label\":\"edit replaces the complete file at the selected path\",\"mode\":\"whole_file\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"tool\":\"edit\"}],\"tool_matrix\":{\"edit\":{\"operation\":\"replace_entry_function_or_top_level\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"whole_file_paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"]},\"str_replace\":{\"operation\":\"replace_exact_text\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"]},\"typed_plan\":{\"composition\":\"exact old-text match against current source\",\"operations\":[\"replace\"]}}},\"run_tests\":\"Use the explicit public check paths listed in completion_contract.\",\"str_replace\":\"Use a unique exact old_str from the current source.\",\"typed_edit_contract\":{\"legacy_old_str\":\"exactly-one-match compatibility path\",\"operations\":[\"replace\"]}},\"action_prerequisites_omitted\":0,\"advisories\":[],\"blockers\":[],\"facts\":{},\"facts_omitted\":1,\"frame_continuity\":{\"carried_fields\":[\"action_prerequisites\",\"completion_contract\",\"facts\",\"history_findings\",\"hypotheses\",\"hypothesis_state\",\"model_claims\",\"negative_work\",\"objective\",\"obligations\",\"read_memory\",\"required_public_checks\",\"source_access\",\"world\"],\"omitted_counts\":{\"objective\":1,\"read_memory\":14},\"schema\":\"stateframe-frame-continuity/1\",\"source\":\"live_runtime_frame\"},\"framefit5\":{\"action_ledger\":{\"applied_edits\":[],\"edits\":[],\"history_digest\":{\"call_ids\":[\"native_00ac3857904b6c3ca00c_0\",\"native_257e1bfa8f3871ad671b_0\",\"native_5d738e696e8854796200_0\",\"native_5d738e696e8854796200_1\",\"native_5d738e696e8854796200_2\",\"native_5d738e696e8854796200_3\",\"native_5d738e696e8854796200_4\",\"native_5d738e696e8854796200_5\",\"native_5d738e696e8854796200_6\",\"native_5d738e696e8854796200_7\",\"native_5d738e696e8854796200_8\",\"native_7e42d15978eec8a0075e_0\",\"native_a17cdccc2364e5ba461b_0\",\"native_b5454f1d00e3062c4c26_0\"],\"kind\":\"action_history_digest\",\"kind_counts\":{\"assistant_note\":3,\"read\":9,\"unclassified_tool_action\":5},\"row_count\":17,\"rows_sha256\":\"05a6ce6282de455138e84c1aae9fb2d9d32920c22df77a198d062de2068f0f01\",\"source_text\":\"not_carried\",\"tool_counts\":{\"read\":14}},\"last_test\":null,\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[]},\"applied_edits\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":167,\"deduplicated_count\":0,\"heads\":[],\"omitted_count\":9,\"omitted_line\":\"omitted 9 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"historical_read_facts\":{\"count\":9,\"sha256\":\"085bc9818890e282739e3c9343fae0584f04876424b44f65fa74c985c41cebe1\"},\"mode\":\"FRAME_ONLY\",\"open_work\":{\"next_site_available\":true,\"next_site_source\":\"last_read_or_edit_region\",\"open_edit_site_count\":1,\"open_requirement_ids\":\"UNKNOWN\",\"ticket_clauses\":[]},\"owner_protocol\":{\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"4efbe2e54c5b60251a36d711f747c26ad7ae73744c8066dd4beb6db9383e0d9f\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"findings\":[],\"schema\":\"stateframe-history-findings/1\"},\"history_findings_omitted\":0,\"hypotheses\":[{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\"},\"claim\":\"I'll start by reading all the source files completely to understand the current \",\"event_id\":\"sha256:408478f3254b5d264fd18cd3631ef571416bae6150e54b65e8a9b401eaa5bac6\",\"frame_step\":1,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:408478f3254b5d264fd18cd3631ef571416bae6150e54b65e8a9b401eaa5bac6\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":1,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\"},\"claim\":\"Let me read the rest of the test file to understand all existing tests.\",\"event_id\":\"sha256:050c285c89145e9c4c915a6bee8310e36ea78e45157b83d6220d00c7b67dba4c\",\"frame_step\":10,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:050c285c89145e9c4c915a6bee8310e36ea78e45157b83d6220d00c7b67dba4c\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":10,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\"},\"claim\":\"Let me read the rest of the test file to see all existing tests.\",\"event_id\":\"sha256:5198b73902730b21d85a5309f63d6374a5db65ab2ded9c5c8cbbf6321014ee75\",\"frame_step\":11,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:5198b73902730b21d85a5309f63d6374a5db65ab2ded9c5c8cbbf6321014ee75\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":11,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\"},\"claim\":\"Let me read the remaining store.py and the test file to understand the full pict\",\"event_id\":\"sha256:7c25236e8060156c6a6b6ed1b638970df6cda90f0dd3e4f83bb00c1e51f1571f\",\"frame_step\":12,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:7c25236e8060156c6a6b6ed1b638970df6cda90f0dd3e4f83bb00c1e51f1571f\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":12,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\"},\"claim\":\"This is a complex feature request. Let me first read the full test file to under\",\"event_id\":\"sha256:70996d986350024bd09b6b40094b3deaa491ecf42babd8894daeeac645ce854f\",\"frame_step\":13,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:70996d986350024bd09b6b40094b3deaa491ecf42babd8894daeeac645ce854f\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":13,\"step_status\":\"attributed\"}],\"hypotheses_omitted\":0,\"hypothesis_state\":{},\"hypothesis_state_omitted\":1,\"model_claims\":[],\"model_claims_omitted\":0,\"negative_work\":[],\"negative_work_omitted\":0,\"objective\":{\"acceptance_tests\":[],\"constraints\":[],\"failure_signature\":\"\",\"kind\":\"single_function_repair\",\"public_requirements\":\"See the task message.\",\"target\":{\"path\":\"webhook/__init__.py\"}},\"objective_omitted\":1,\"obligations\":{\"current_public_checks\":\"not_yet_verified\",\"public_requirements\":\"review_against_objective\"},\"obligations_omitted\":0,\"read_memory\":[],\"read_memory_omitted\":17,\"required_public_checks\":[\"tests/test_delivery.py\",\"tests/test_signing.py\",\"tests/test_transport.py\"],\"required_public_checks_omitted\":0,\"source_access\":{\"included\":false,\"no_read_call_required_for_this_included_source\":false,\"path\":\"webhook/__init__.py\",\"target_kind\":\"unknown\"},\"source_access_omitted\":0,\"step\":14,\"world\":{},\"world_omitted\":1}}"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "native_a17cdccc2364e5ba461b_0",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\":\"tests/test_delivery.py\",\"start_line\":121,\"end_line\":240}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "native_a17cdccc2364e5ba461b_0",
+   "content": "[read page] path=tests/test_delivery.py revision=sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402 lines=121-240/322 requested=lines:121-240 effective=lines:121-240@0:1 clip=none chars=5346 bytes=5346 truncated=false decoded_with_replacement=false\n0 more; complete=true\n        self.registry.update(Endpoint(\"north\", self.endpoint.url, \"secret\", False))\n        with self.assertRaises(DeliveryError):\n            self.service.enqueue(\"north\", \"x\", {})\n\n    def test_blank_event_type_is_rejected(self):\n        with self.assertRaises(DeliveryError):\n            self.service.enqueue(\"north\", \"  \", {})\n\n    def test_delivery_ids_must_be_unique(self):\n        self.service.id_factory = lambda: \"same-id\"\n        self.service.enqueue(\"north\", \"x\", {})\n        with self.assertRaises(ValueError):\n            self.service.enqueue(\"north\", \"x\", {})\n\n    def test_endpoint_listing_uses_acceptance_order(self):\n        first = self.service.enqueue(\"north\", \"x\", {\"n\": 1})\n        second = self.service.enqueue(\"north\", \"x\", {\"n\": 2})\n        self.assertEqual(\n            [item.delivery_id for item in self.service.list_for_endpoint(\"north\")],\n            [first.delivery_id, second.delivery_id],\n        )\n\n    def test_pending_count_ignores_other_endpoint(self):\n        self.registry.register(Endpoint(\"south\", \"https://hooks.invalid/s\", \"s\"))\n        self.service.enqueue(\"north\", \"x\", {})\n        self.service.enqueue(\"south\", \"x\", {})\n        self.assertEqual(self.service.pending_count(\"north\"), 1)\n\n    def test_non_json_payload_is_rejected_before_storage(self):\n        with self.assertRaises(InvalidDelivery):\n            self.service.enqueue(\"north\", \"x\", {\"bad\": {1, 2}})\n        self.assertEqual(self.store.count(), 0)\n\n    def test_nan_payload_is_rejected_before_storage(self):\n        with self.assertRaises(InvalidDelivery):\n            self.service.enqueue(\"north\", \"x\", {\"value\": float(\"nan\")})\n        self.assertEqual(self.store.count(), 0)\n\n    def test_empty_payload_is_a_valid_json_object(self):\n        delivery = self.service.enqueue(\"north\", \"empty\", {})\n        self.assertEqual(delivery.payload, {})\n\n    def test_list_requires_a_known_endpoint(self):\n        with self.assertRaises(EndpointNotFound):\n            self.service.list_for_endpoint(\"absent\")\n\n\nclass DeliveryWorkerTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n        self.registry.register(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\"))\n        self.store = InMemoryDeliveryStore()\n        self.clock_value = [100.0]\n        self.transport = ScriptedTransport()\n        self.service = DeliveryService(\n            self.registry, self.store, clock=lambda: self.clock_value[0], id_factory=iter_ids()\n        )\n        self.worker = DeliveryWorker(\n            self.registry, self.store, self.transport, clock=lambda: self.clock_value[0]\n        )\n\n    def enqueue(self, payload=None):\n        return self.service.enqueue(\"north\", \"thing.changed\", payload or {\"id\": 1})\n\n    def test_success_records_response_and_signature(self):\n        self.transport.queue(HttpResponse(202))\n        delivery = self.enqueue()\n        result = self.worker.run_one(\"north\")\n        self.assertEqual(result.state, DeliveryState.DELIVERED)\n        self.assertEqual(result.attempt_count, 1)\n        self.assertEqual(self.transport.requests[0].headers[\"X-Delivery-Id\"], delivery.delivery_id)\n        self.assertEqual(json.loads(self.transport.requests[0].body)[\"payload\"], {\"id\": 1})\n\n    def test_non_success_status_is_a_terminal_failure(self):\n        self.transport.queue(HttpResponse(503))\n        result = self.worker.run_one(\"north\") if self.enqueue() else None\n        self.assertEqual(result.state, DeliveryState.FAILED)\n        self.assertEqual(result.last_error, \"HTTP 503\")\n\n    def test_transport_exception_is_recorded_without_leaking_exception_object(self):\n        self.transport.queue(OSError(\"socket closed\"))\n        result = self.worker.run_one(\"north\") if self.enqueue() else None\n        self.assertEqual(result.state, DeliveryState.FAILED)\n        self.assertIn(\"OSError: socket closed\", result.last_error)\n        self.assertIsInstance(result.attempts[0].error, str)\n\n    def test_run_one_returns_none_for_empty_endpoint(self):\n        self.assertIsNone(self.worker.run_one(\"north\"))\n\n    def test_run_one_does_not_send_when_endpoint_disabled(self):\n        self.enqueue()\n        self.registry.update(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\", False))\n        self.assertIsNone(self.worker.run_one(\"north\"))\n        self.assertEqual(self.transport.requests, [])\n\n    def test_run_batch_respects_limit(self):\n        for _ in range(3):\n            self.enqueue()\n        result = self.worker.run_batch(\"north\", limit=2)\n        self.assertEqual(len(result), 2)\n        self.assertEqual(len(self.transport.requests), 2)\n\n    def test_run_batch_rejects_negative_limit(self):\n        with self.assertRaises(ValueError):\n            self.worker.run_batch(\"north\", limit=-1)\n\n    def test_attempt_timestamps_use_injected_clock(self):\n        self.enqueue()\n        self.clock_value[0] = 123.0\n        result = self.worker.run_one(\"north\")\n        self.assertEqual(result.attempts[0].started_at, 123.0)\n        self.assertEqual(result.attempts[0].finished_at, 123.0)\n\n    def test_worker_selects_endpoint_local_sequence_order(self):\n        first = self.enqueue({\"n\": 1})\n        self.enqueue({\"n\": 2})\n        self.worker.run_one(\"north\")\n        sent = json.loads(self.transport.requests[0].body)\n        self.assertEqual(sent[\"delivery_id\"], first.delivery_id)\n\n"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: UNKNOWN handle=wire-truth:fed622b50e470c11483c:check_execution_ref\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: UNKNOWN handle=wire-truth:fed622b50e470c11483c:result_scope\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:fed622b50e470c11483c:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: UNKNOWN handle=wire-truth:fed622b50e470c11483c:green_state\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:fed622b50e470c11483c:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:fed622b50e470c11483c:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:fed622b50e470c11483c:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: NONE\n\n[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:7ad04b12d84a40dea58f2c040bac57aafdb4fcf5741629d55bc1865379b0d33c]\nquery: non2xx   (normalized from the ticket literal \"non-2xx\")\nquery: standardlibraryonly   (normalized from the ticket literal \"standard-library-only\")\nquery: inmemory   (normalized from the ticket literal \"in-memory\")\nquery: DeliveryService.enqueue\nquery: endpoint_id\nquery: event_type\nsites=40   executable_sites=38   comments=0   docstrings=2   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- webhook/__init__.py:1   `\"\"\"A small, in-memory webhook delivery service.\"\"\"`   module level: `\"\"\"A small, in-memory webhook delivery service.\"\"\"` (line 1, no enclosing function)   role=docstring   language=python   revision=a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead   [query inmemory]\n- README.md:3   `This package is a standard-library-only model of a service that accepts events`   module level: `This package is a standard-library-only model of a service that accepts ` (line 3, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query standardlibraryonly]\n- README.md:5   `uses in-memory storage and a scripted transport so the behavior is repeatable`   module level: `uses in-memory storage and a scripted transport so the behavior is repea` (line 5, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query inmemory]\n- README.md:25   `records either a delivered or failed terminal state. A non-2xx response and a`   module level: `records either a delivered or failed terminal state. A non-2xx response ` (line 25, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query non2xx]\n- webhook/registry.py:20   `            if endpoint.endpoint_id in self._endpoints:`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:21   `                raise ValueError(f\"endpoint already exists: {endpoint.endpoint_id}\")`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:22   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:28   `            if endpoint.endpoint_id not in self._endpoints:`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:29   `                raise EndpointNotFound(endpoint.endpoint_id)`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:30   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:33   `    def get(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:36   `            endpoint = self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:38   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:41   `    def maybe_get(self, endpoint_id: str) -> Endpoint | None:`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:44   `            return self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:46   `    def remove(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:49   `            endpoint = self._endpoints.pop(endpoint_id, None)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:51   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:57   `            result = sorted(self._endpoints.values(), key=lambda item: item.endpoint_id)`   inside `EndpointRegistry.list` (lines 54-60)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/service.py:29   `    def enqueue(`   inside `DeliveryService.enqueue` (lines 29-48)   role=executable   language=python   revision=86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2   [query DeliveryService.enqueue]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.\n\n[NATIVE BATCH RECEIPTS]\nEvery queued call has an explicit host receipt.\ncall 0 read: APPLIED\n\n[Unified stop authority]\nsnapshot=unified:2170d11f15c74b14edf82a24\nassessment=UNKNOWN (certified=false)\ndone now: host admission is not established; completion remains unresolved\n- public.required_tests: UNKNOWN; provenance=public_test_verdict; reason=MISSING_SELECTOR:tests/test_delivery.py,MISSING_SELECTOR:tests/test_signing.py,MISSING_SELECTOR:tests/test_transport.py\n\n[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=24000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[EVIDENCEPIN]\ncheck_status=NO_CHECK; freshness=UNKNOWN\nreadiness_claim=UNKNOWN_PRODUCT_REVISION\ncheck_output=NO CHECK OUTPUT RECORDED\nprior_refusal=NO PRIOR REFUSAL RECORDED\nrejected_arguments={}\nrequirements:\n- R1 verbatim=# Feature request: reliable endpoint delivery reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 verbatim=The service currently makes one request per accepted event and treats every non-2xx response as final. reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 verbatim=Extend its public behavior to support retries, idempotent submissions, strict ordering within each endpoint, and dead-letter inspection. reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 verbatim=Keep the standard-library-only and in-memory test setup usable. reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 verbatim=## Public interfaces reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 verbatim=Extend `DeliveryService.enqueue(endpoint_id, event_type, payload, idempotency_key=None)`. reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=A successful call returns a `Delivery`. reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=Add `IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a different event. reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=`Delivery` exposes `idempotency_key`, `next_attempt_at`, `lease_until`, and `dead_letter_reason` fields. reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=`idempotency_key` is `None` when no key was supplied; `next_attempt_at` is non-`None` only in `retry_wait`; `lease_until` is non-`None` only in `in_flight`; and `dead_letter_reason` is non-`None` only in `dead_letter`. reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=`DeliveryState` contains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and `dead_letter`. reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=Extend `DeliveryWorker(registry, store, transport, clock=time.time, max_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)` and keep `run_one(endpoint_id, worker_id=\"worker-1\", now=None)`. reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=`now`, when supplied, is the instant used to decide eligibility and to stamp that request attempt; otherwise the injected clock is read once and that value is used. reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=Add `InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached `Delivery` values ordered by endpoint id and acceptance sequence. reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 verbatim=Export `IdempotencyConflict` and `InjectedCrash` from `webhook`. reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 verbatim=The store's `inject_crash(boundary, commit_number=1)` is the deterministic crash seam. reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 verbatim=`boundary` is `before_commit` or `after_commit`; `commit_number` counts successive store transactions that reach a commit boundary after arming, starting at 1. reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 verbatim=Each atomic insert, claim, or outcome update is one transaction. reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 verbatim=The injection is one-shot. reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 verbatim=The selected transaction raises `InjectedCrash`. reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 verbatim=A pre-commit crash persists none of that transaction's changes. reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 verbatim=A post-commit crash persists all of them before raising. reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 verbatim=The same store object represents durable storage across worker reconstruction. reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 verbatim=Tests may inject a clock or a barrier-controlled store or transport; no behavior depends on sleeping or network access. reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 verbatim=## Requirements reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R42 verbatim=Update or remove them. reference=\"[\\\"S42\\\"]\" source=[\"S42\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R26,R27,R28,R29,R30,R31,R32,R33,R34,R35,R36,R37,R38,R39,R40,R41,R43; requirements_retrieval_handle=task-efb5db6cd911; retrieval_action=none\n[/EVIDENCEPIN]\n\n[WIRE_READ_CONTRACT] {\"read_contract\":{\"clip_reason\":null,\"effective_range\":{\"byte_end\":10085,\"byte_start\":4739,\"end_column\":1,\"end_line\":240,\"start_column\":0,\"start_line\":121},\"next_cursor\":null,\"requested_range\":{\"end_line\":240,\"end_line_explicit\":true,\"kind\":\"lines\",\"start_line\":121}},\"receipt_id\":\"dfbc9d6376915b963c1d\",\"schema\":\"read-contract-wire/1\"}\n\n[StateFrame authority]\n{\"fields\":[{\"path\":[\"frame_hygiene\",\"host_authority\"],\"value\":\"unchanged\"},{\"path\":[\"state\",\"completion\"],\"value\":{\"evidence\":[{\"n\":2,\"source\":\"completion authority\",\"state\":\"NOT_ACCEPTED\"},{\"source\":\"completion authority\",\"state\":\"UNKNOWN\"}],\"state\":\"NOT_ACCEPTED\"}},{\"path\":[\"state\",\"completion_contract\"],\"value\":{\"automatic_success_stop\":false,\"completion_submission_status\":\"BLOCKED\",\"required_public_checks\":[\"tests/test_delivery.py\",\"tests/test_signing.py\",\"tests/test_transport.py\"],\"requirements_review\":\"Check the public objective; tests may cover only part of it.\",\"requirements_review_status\":\"REQUIRED\"}},{\"path\":[\"state\",\"completion_contract_omitted\"],\"value\":0},{\"path\":[\"state\",\"done_permission\"],\"value\":{\"evidence\":[{\"n\":2,\"source\":\"public-check authority\",\"state\":\"DENY\"}],\"state\":\"DENY\"}},{\"path\":[\"state\",\"edit_authority\"],\"value\":{\"editable_paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"mode\":\"whole_file\",\"shortcuts\":[{\"label\":\"edit replaces the complete file at the selected path\",\"mode\":\"whole_file\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"tool\":\"edit\"}],\"tool_matrix\":{\"edit\":{\"operation\":\"replace_entry_function_or_top_level\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"],\"whole_file_paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"]},\"str_replace\":{\"operation\":\"replace_exact_text\",\"paths\":[\"README.md\",\"webhook/__init__.py\",\"webhook/registry.py\",\"webhook/service.py\",\"webhook/signing.py\",\"webhook/store.py\",\"webhook/transport.py\",\"webhook/types.py\",\"webhook/worker.py\"]},\"typed_plan\":{\"composition\":\"exact old-text match against current source\",\"operations\":[\"replace\"]}}}},{\"path\":[\"state\",\"framefit5\",\"action_ledger\",\"journal_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"established_facts\"],\"value\":[]},{\"path\":[\"state\",\"framefit5\",\"last_verdict\"],\"value\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":null,\"current_revision\":\"sha256:62771e05531b97432fcf09cb7057cd4e18f09cc67a9d3f95590eb2cdf9f1793a\",\"line\":\"GATE_NEVER_RAN\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":null,\"tested_revision\":null}},{\"path\":[\"state\",\"framefit5\",\"next_site\"],\"value\":{\"action_guidance\":{\"first_matching_tool\":\"str_replace\",\"max_calls_to_edit\":2,\"preferred_tool\":\"str_replace\",\"unchanged_rereads\":0},\"content_sha256\":\"2c9b15b7350a09be085260ddd17bd8d6fd90d35b21b1233183ecc9f4f26cdf19\",\"current_bytes\":null,\"current_line\":\"        self.registry.update(Endpoint(\\\"north\\\", self.endpoint.url, \\\"secret\\\", False))\",\"line\":121,\"lines\":{\"end\":161,\"start\":82,\"total\":322},\"literal\":\"\",\"path\":\"tests/test_delivery.py\",\"read_this_request\":false,\"revision\":\"sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402\",\"schema\":\"stateframe-framefit4-open-edit-site/1\",\"source\":\"last_read_or_edit_region\"}},{\"path\":[\"state\",\"framefit5\",\"open_work\",\"ticket_clause_completion\"],\"value\":\"not_inferred\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"admitted_actions\"],\"value\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"]},{\"message\":43,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"continuation_limits\"],\"span\":[0,573]},{\"message\":43,\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"evidence_pin\"],\"span\":[575,6078]},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"menu_source\"],\"value\":\"request_action_contract\"},{\"path\":[\"state\",\"framefit5\",\"owner_protocol\",\"route\"],\"value\":\"repair\"},{\"path\":[\"state\",\"public_checks\"],\"value\":{\"evidence\":[{\"n\":5,\"revision\":\"62771e05531b\",\"source\":\"public-check authority\",\"state\":\"UNKNOWN\"},{\"n\":6,\"revision\":\"62771e05531b\",\"source\":\"public-check authority\",\"state\":\"FAILED\"}],\"revision\":\"62771e05531b\",\"selectors\":[\"tests/test_delivery.py\",\"tests/test_signing.py\",\"tests/test_transport.py\"],\"selectors_omitted\":0,\"state\":\"NOT_RUN\"}},{\"path\":[\"state\",\"submission\"],\"value\":{\"evidence\":[{\"n\":4,\"source\":\"submission authority\",\"state\":\"BLOCKED\"}],\"state\":\"BLOCKED\"}}],\"layout\":\"stateframe_final_cache_1\",\"order\":{\"frame_index\":2,\"moved\":[{\"end\":7793,\"index\":40,\"start\":1167},{\"end\":7887,\"index\":41,\"start\":7795},{\"end\":8260,\"index\":42,\"start\":7889},{\"end\":14340,\"index\":43,\"start\":8262},{\"end\":14699,\"index\":44,\"start\":14342}],\"original_prefix_count\":45,\"prefix_length\":1165},\"schema\":\"stateframe-authority-overlay/1\"}",
+   "name": "stateframe_final_cache_1"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Complete the task.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Edit a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "file_glob": {
+       "type": "string"
+      },
+      "glob": {
+       "type": "string"
+      },
+      "cursor": {
+       "type": "string"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ]
+      },
+      "page_size": {
+       "type": "integer"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "cursor": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 120
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 12000
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240
+      },
+      "why": {
+       "type": "string"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run tests.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace text in a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ]
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 48,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": "tests/test_delivery.py",
+  "next_site_revision": "sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402",
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

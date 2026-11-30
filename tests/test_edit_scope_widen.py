@@ -28,7 +28,8 @@ from kernel_scope_widen_guard import admitted, write as guarded_write
 
 from _journal import measurement_events
 from acceptance._support import FIXTURES, Endpoint, PYTHON, environment, read_requests, run_case
-from tools.immediate_baseline import baseline_checkout  # noqa: F401 (pytest fixture)
+from tools.immediate_baseline import baseline_checkout as baseline_checkout
+from tools.released_green_recall import released_green_request_with_recall
 
 PRICING = "from app.rates import rate\n\ndef total(a, p):\n    return a * rate(p)\n"
 BROKEN_RATES = "def rate(p):\n    return 1 - p / 10\n"
@@ -561,23 +562,75 @@ def test_engine_child_lookup_requests_untruncated_ps_arguments(monkeypatch):
     assert observed == [("ps", "-ww", "-eo", "pid=,ppid=,args=")]
 
 
+def _assert_released_edit_wire(expected, candidate, current_run=None, baseline_run=None):
+    from test_hook_wiring_parity import _assert_only_wire_ids_moved
+    from tools.compare_no_mcp_requests import release_request_schema_alignment
+
+    for raw in (*expected, *candidate):
+        assert json.dumps(json.loads(raw)).encode() == raw, "physical request serialization changed"
+    assert release_request_schema_alignment(expected, candidate) == expected
+    _assert_only_wire_ids_moved(expected, candidate, current_run, baseline_run)
+
+
+@pytest.mark.parametrize("mutation", ("menu", "schema", "other_message", "spacing"))
+def test_green_recall_projection_leaves_other_request_bytes_strict(mutation):
+    recall = {"type": "function", "function": {"name": "recall_generated_artifact", "description": "Recall"}}
+    tools = [{"type": "function", "function": {"name": name}} for name in ("done", "grep")]
+    frame = '{"state":{"framefit5":{"owner_protocol":{"admitted_actions":["done","grep"]}}}}'
+    raw = json.dumps({"messages": [
+        {"role": "user", "content": "Repair app.py."},
+        {"role": "user", "content": "[StateFrame]\n" + frame},
+    ], "tools": tools}).encode()
+    expected = released_green_request_with_recall(raw, recall)
+    assert released_green_request_with_recall(expected, recall) == expected
+    changes = {
+        "menu": (rb'\"recall_generated_artifact\",\"grep\"', rb'\"grep\",\"recall_generated_artifact\"'),
+        "schema": (b'"description": "Recall"', b'"description": "Changed"'),
+        "other_message": (b"Repair app.py.", b"Repair app.px."),
+        "spacing": (b'"messages": [', b'"messages":  ['),
+    }
+    old, new = changes[mutation]
+    assert expected.count(old) == 1
+    _assert_released_edit_wire([expected], [expected])
+    with pytest.raises(AssertionError):
+        _assert_released_edit_wire([expected], [expected.replace(old, new)])
+
+
 @pytest.mark.host_sandbox
-def test_switch_off_request_bytes_match_base_release(tmp_path, baseline_checkout):
-    from test_hook_wiring_parity import _assert_only_wire_ids_moved, _run_checkout, _write_launchers
+def test_switch_off_request_bytes_match_base_release(tmp_path, baseline_checkout, monkeypatch):  # noqa: F811
+    from test_hook_wiring_parity import _run_checkout, _write_launchers
     current = Path(__file__).resolve().parents[1]
     baseline = baseline_checkout
     assert (baseline / "src/stateframe/runner.py").is_file()
+    monkeypatch.setenv("STATEFRAME_EDIT_SCOPE_WIDEN", "off")
     repo = tmp_path / "repo"
     shutil.copytree(current / "examples/discount_bug", repo)
     launcher, wrapper = tmp_path / "launcher.py", tmp_path / "wrapper.py"
     _write_launchers(launcher, wrapper)
     run = tmp_path / "run"
     base_requests = _run_checkout(baseline, repo, run, launcher, wrapper,
-                                  tmp_path / "base_modules.json", stable_tool_head="off", final_cache_layout="off")[0]
+                                  tmp_path / "base_modules.json", stable_tool_head="off",
+                                  final_cache_layout="off", profile_reference=baseline)[0]
     run.rename(tmp_path / "base_run")
     # v0.4.0's final cache layout changes wire order; pin it off for cross-release parity.
     current_requests = _run_checkout(current, repo, run, launcher, wrapper,
                                      tmp_path / "current_modules.json",
-                                     stable_tool_head="off", final_cache_layout="off")[0]
-    # Only request_id and the receipt IDs derived like it moved (receipt determinism, 11-03).
-    _assert_only_wire_ids_moved(base_requests, current_requests, run)
+                                     stable_tool_head="off", final_cache_layout="off",
+                                     profile_reference=baseline)[0]
+    for run_dir, requests in ((tmp_path / "base_run", base_requests), (run, current_requests)):
+        assert len(requests) == 4
+        sends = [json.loads(line) for line in (run_dir / "sends.jsonl").read_text().splitlines()]
+        assert [(row["request_bytes"], row["request_sha256"]) for row in sends] == [
+            (len(raw), hashlib.sha256(raw).hexdigest()) for raw in requests
+        ]
+        spec = json.loads((run_dir / "spec.json").read_text())
+        assert spec["environment"]["STATEFRAME_EDIT_SCOPE_WIDEN"] == "off"
+        assert not any(row["kind"] == "scope_widen" for row in measurement_events(run_dir))
+    recall_tool, = (tool for tool in json.loads(base_requests[0])["tools"]
+                    if tool["function"]["name"] == "recall_generated_artifact")
+    # Green repair now retains the same callable recall schema already offered
+    # by the released opening request. It is independent of the edit-scope switch.
+    expected = base_requests[:2] + [
+        released_green_request_with_recall(raw, recall_tool) for raw in base_requests[2:]
+    ]
+    _assert_released_edit_wire(expected, current_requests, run, tmp_path / "base_run")

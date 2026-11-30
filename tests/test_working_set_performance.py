@@ -90,6 +90,66 @@ def oracle_value(value):
     raise TypeError(f"unsupported oracle value: {kind}")
 
 
+def without_default_metadata(item):
+    """Project old oracle shapes while retaining active paging and read-panel authority."""
+    if isinstance(item, dict):
+        if item.get("$type") in {
+            "kernel_working_set_render.AssignmentCertificate",
+            "kernel_working_set_snapshot.PreparationSnapshot",
+        }:
+            defaults = {"paging_active": False, "page_witnesses": {"$tuple": []},
+                        "source_pages": {"$tuple": []}, "task_page": None}
+            if item["$type"] == "kernel_working_set_snapshot.PreparationSnapshot":
+                defaults["byte_wall_degraded_slots"] = {"$tuple": []}
+            item = {**item, "fields": {key: value for key, value in item["fields"].items()
+                                      if key not in defaults
+                                      or type(value) is not type(defaults[key])
+                                      or value != defaults[key]}}
+        return {key: without_default_metadata(child) for key, child in item.items()
+                if not (key == "truthful_read_panels" and child is False)}
+    if isinstance(item, list):
+        return [without_default_metadata(child) for child in item]
+    return item
+
+# Fields the byte wall added after the oracle was captured, with the only value an
+# unlisted case may hold. Anything else fails the comparison.
+EXPECTED_NEW_FIELDS = {"degraded_page": None, "degraded_payload_start": None,
+                       "degrade_excerpts": {"$tuple": []}, "guaranteed_floor": False,
+                       "omission_notice": False, "recent_source_keys": {"$tuple": []},
+                       "source_first": False, "public_check_output": "", "hero_source_evidence": False,
+                       "expected_output_tokens": None, "omitted_wire_facts": False,
+                       "measured_tokens": None, "token_cap": None}
+
+
+def expected_new_fields(item):
+    """Take out the listed fields; a listed field with another value is a difference."""
+    if isinstance(item, dict):
+        if item.get("$type") == "kernel_working_set_render.RenderedCandidate":
+            from kernel_request_source_window import deferred_source_notice_paths
+
+            fields = item["fields"]
+            certificate = fields["certificate"]
+            cert_fields = certificate["fields"]
+            if "declared_deferred_paths" in cert_fields:
+                # The older oracle stores the full notice on the wire. Require
+                # the new certificate field to name exactly its ordered paths.
+                wire = bytes.fromhex(fields["wire"]["$bytes"])
+                notices = deferred_source_notice_paths(json.loads(wire)["messages"])
+                assert len(notices) <= 1
+                paths = list(notices[0]) if notices else []
+                assert cert_fields["declared_deferred_paths"] == {"$tuple": paths}
+                old_fields = {key: value for key, value in cert_fields.items()
+                              if key != "declared_deferred_paths"}
+                item = {**item, "fields": {**fields, "certificate": {**certificate, "fields": old_fields}}}
+        for key in EXPECTED_NEW_FIELDS.keys() & item.keys():
+            assert item[key] == EXPECTED_NEW_FIELDS[key], (key, item[key])
+        return {key: expected_new_fields(child) for key, child in item.items()
+                if key not in EXPECTED_NEW_FIELDS}
+    if isinstance(item, list):
+        return [expected_new_fields(child) for child in item]
+    return item
+
+
 def without_default_panels(item):
     """Drop the read-panel flag added after the captured oracle, only while it is off."""
     if isinstance(item, dict):
@@ -100,9 +160,20 @@ def without_default_panels(item):
     return item
 
 
+def empty_due_keys(item):
+    """In the pinned digests the audit field must be empty; it is then left out."""
+    if isinstance(item, dict):
+        assert item.get("degrade_due_keys", {"$tuple": []}) == {"$tuple": []}
+        return {key: empty_due_keys(child) for key, child in item.items()
+                if key != "degrade_due_keys"}
+    if isinstance(item, list):
+        return [empty_due_keys(child) for child in item]
+    return item
+
+
 def baseline_projection(value):
     """Compare fixture fields that predate derived digests and default metadata."""
-    projected = without_default_panels(oracle_value(value))
+    projected = without_default_metadata(oracle_value(value))
 
     def normalize(item):
         if isinstance(item, dict):
@@ -123,7 +194,9 @@ def baseline_projection(value):
                     if ("provider_reasoning_effort" in fields_value
                             and fields_value["provider_reasoning_effort"] is None):
                         fields_value.pop("provider_reasoning_effort")
-            return {key: normalize(child) for key, child in item.items()}
+            # degrade_due_keys is audit data the oracle predates; nothing else is masked.
+            return {key: normalize(child) for key, child in item.items()
+                    if key != "degrade_due_keys"}
         if isinstance(item, list):
             return [normalize(child) for child in item]
         return item
@@ -143,8 +216,19 @@ def admission_cases():
     return raw, protected, display
 
 
+# Cases where the byte wall intentionally differs from the frozen reference.
+IMPROVED = {  # Blocked in the reference (an estimate ended the search), prepared under the cap now.
+    1: "floor 2,360 fits cap 2,797", 6: "floor 272 fits cap 322", 11: "smaller floor fits cap 2,657",
+    16: "floor fits cap 2,599", 21: "smaller floor fits cap 1,882",
+    26: "floor 2,499 fits cap 3,999", 31: "floor 1,581 fits cap 1,631",
+}
+SMALLER_FLOOR = {15: "paging lowers the certified floor; the wire is unchanged"}
+OTHER_BLOCK_REASON = {22: "still blocked; the search, not the byte policy, is exhausted"}
+
+
 @pytest.mark.parametrize("baseline", ["7467debf1", "911db220e"])
-def test_frozen_baseline_exact_results_and_randomized_assignments(baseline, admission_cases):
+def test_frozen_baseline_exact_results_and_randomized_assignments(baseline, admission_cases, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_BYTE_WALL_DEGRADE", "off")
     # Captured once by the old isolated reference_results path, before its removal.
     # JSON is sorted/compact; gzip mtime=0 follows the recorded 98-slot fixture.
     expected = json.loads(gzip.decompress(
@@ -159,12 +243,23 @@ def test_frozen_baseline_exact_results_and_randomized_assignments(baseline, admi
     cases = [(recorded_snapshot(), ()), *random_cases()]
     for index, ((snap, assignments), reference) in enumerate(zip(cases, expected["cases"], strict=True)):
         actual = prepare_candidate(snap)
-        assert baseline_projection(actual) == baseline_projection(reference["prepared"]), (
-            baseline, index)
+        got, want = baseline_projection(actual), baseline_projection(reference["prepared"])
+        if index in IMPROVED:
+            assert want["$type"] == "kernel_working_set_prepare.Blocked", (baseline, index)
+            assert isinstance(actual, PreparedCandidate), (baseline, index, actual)
+            assert actual.total_bytes <= snap.byte_cap
+        elif index in SMALLER_FLOOR:
+            got = expected_new_fields(got)
+            assert got["fields"].pop("floor_bytes") < want["fields"].pop("floor_bytes")
+            assert got == want, (baseline, index)
+        elif index in OTHER_BLOCK_REASON:
+            assert got["$type"] == want["$type"] == "kernel_working_set_prepare.Blocked"
+        else:
+            assert expected_new_fields(got) == want, (baseline, index)
         renders = (render_assignment(snap, assignment, layout)
                    for assignment in assignments for layout in snap.layouts)
         for ordinal, (rendered, pinned) in enumerate(zip(renders, reference["renders"], strict=True)):
-            assert baseline_projection(rendered) == baseline_projection(pinned), (
+            assert expected_new_fields(baseline_projection(rendered)) == baseline_projection(pinned), (
                 baseline, index, ordinal)
             assert verify_certificate(rendered.wire, rendered.certificate)
         if isinstance(actual, PreparedCandidate):
@@ -180,7 +275,9 @@ def test_frozen_baseline_exact_results_and_randomized_assignments(baseline, admi
     # every field with lossless fingerprints and compare the same captured read
     # with its protection marker absent and present.
     def digest(value):
-        encoded = json.dumps(without_default_panels(oracle_value(value)), sort_keys=True,
+        projected = expected_new_fields(without_default_panels(
+            without_default_metadata(oracle_value(value))))
+        encoded = json.dumps(empty_due_keys(projected), sort_keys=True,
                              separators=(",", ":"), allow_nan=False).encode()
         return hashlib.sha256(encoded).hexdigest()
 
@@ -253,6 +350,17 @@ def test_oracle_value_preserves_fields_types_and_exact_bytes():
         oracle_value(object())
     with pytest.raises(AssertionError, match="string keys"):
         oracle_value({1: "not a JSON key"})
+
+
+def test_historical_projection_rejects_deferred_paths_missing_from_wire():
+    rendered = prepare_candidate(recorded_snapshot()).rendered
+    certificate = rendered.certificate
+    assert certificate.declared_deferred_paths
+    expected_new_fields(oracle_value(rendered))
+    for paths in ((), certificate.declared_deferred_paths + ("not-on-wire.py",)):
+        wrong = replace(rendered, certificate=replace(certificate, declared_deferred_paths=paths))
+        with pytest.raises(AssertionError):
+            expected_new_fields(oracle_value(wrong))
 
 
 def test_recorded_98_slot_wall_limits():

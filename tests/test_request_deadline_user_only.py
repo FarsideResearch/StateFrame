@@ -48,7 +48,7 @@ def _drive_spec(tmp_path, monkeypatch, *, remaining, deadline, environment):
     monkeypatch.setattr(runner, "_stop_group", lambda _p: None)
     (tmp_path / "spec.json").write_text(json.dumps({"environment": dict(environment)}))
     options = SimpleNamespace(timeout_s=None if math.isinf(remaining) else remaining,
-                              _deadline=deadline, python=sys.executable,
+                              _deadline=deadline, _execution_boundary=None, python=sys.executable,
                               shell_confirm=None, quiet=True)
     try:
         runner.drive(tmp_path, options)
@@ -124,3 +124,19 @@ def test_engine_send_with_user_knob_keeps_finite_deadline(tmp_path, monkeypatch)
     recorded = _engine_send(tmp_path, monkeypatch, {})
     assert isinstance(recorded["deadline"], float) and math.isfinite(recorded["deadline"])
     assert recorded["socket_timeout"] <= 5.0 + 1e-6
+
+
+def test_request_timeout_falls_back_to_react_timeout(monkeypatch):
+    monkeypatch.setenv("REACT_REQUEST_TIMEOUT_S", "1800")
+    assert kernel_measurement.per_request_timeout_seconds() == 1800
+    assert kernel_measurement.request_timeouts() == (1800, 1800)
+
+
+def test_r2hc3_ships_both_hero_timeouts(monkeypatch):
+    from stateframe import profiles
+
+    switches = profiles.load("r2hc3")
+    for name in REQUEST_KNOBS:
+        assert switches.get(name) == "5400", name
+        monkeypatch.setenv(name, switches[name])
+    assert kernel_measurement.request_timeouts() == (5400, 5400)

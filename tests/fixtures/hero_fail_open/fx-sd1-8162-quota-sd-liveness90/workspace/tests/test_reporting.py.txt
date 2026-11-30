@@ -1,0 +1,73 @@
+from datetime import datetime, timedelta, timezone
+import unittest
+
+from quota_core import QuotaLedger, QuotaPolicy
+from quota_core.reporting import format_history, history_records
+from quota_core.windows import bounds_from_key, fixed_window
+
+
+class MutableClock:
+    def __init__(self, value):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+
+class HistoryReportingTests(unittest.TestCase):
+    def test_ledger_history_is_chronological_and_skips_unrecorded_windows(self):
+        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))
+        ledger = QuotaLedger(QuotaPolicy(10, 60), clock=clock)
+        ledger.record_usage("account", 2)
+        clock.value += timedelta(seconds=60)
+        ledger.record_usage("account", 3)
+        clock.value += timedelta(seconds=120)
+        ledger.record_usage("account", 1)
+
+        history = ledger.history("account")
+        self.assertEqual([item.used for item in history], [2, 3, 1])
+        self.assertEqual([item.remaining for item in history], [8, 7, 9])
+        self.assertEqual(len({item.window_key for item in history}), 3)
+        records = history_records(history)
+        self.assertEqual([record["used"] for record in records], [2, 3, 1])
+        self.assertEqual(format_history(history).count(" used,"), 3)
+
+    def test_empty_history_has_no_rows_or_text(self):
+        ledger = QuotaLedger(
+            QuotaPolicy(10, 60),
+            clock=lambda: datetime(2025, 6, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(ledger.history("new-account"), ())
+        self.assertEqual(history_records(()), [])
+        self.assertEqual(format_history(()), "")
+
+    def test_history_serializer_rejects_out_of_order_windows(self):
+        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))
+        ledger = QuotaLedger(QuotaPolicy(10, 60), clock=clock)
+        ledger.record_usage("account", 1)
+        clock.value += timedelta(seconds=60)
+        ledger.record_usage("account", 1)
+        history = ledger.history("account")
+        with self.assertRaises(ValueError):
+            history_records(reversed(history))
+
+    def test_window_key_round_trips_and_requires_alignment(self):
+        start = datetime(2025, 6, 1, tzinfo=timezone.utc)
+        key = fixed_window(start, 60).key
+        bounds = bounds_from_key(key, 60)
+        self.assertEqual(bounds.start, fixed_window(start, 60).start)
+        with self.assertRaises(ValueError):
+            bounds_from_key("2025-06-01T00:00:01.000000Z", 60)
+
+    def test_history_record_contains_utc_boundaries_and_exhaustion(self):
+        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))
+        ledger = QuotaLedger(QuotaPolicy(2, 60), clock=clock)
+        snapshot = ledger.record_usage("account", 2)
+        record = history_records((snapshot,))[0]
+        self.assertEqual(record["window_start"], snapshot.window_key)
+        self.assertEqual(record["remaining"], 0)
+        self.assertTrue(record["exhausted"])
+
+
+if __name__ == "__main__":
+    unittest.main()

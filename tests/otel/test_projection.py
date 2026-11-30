@@ -101,6 +101,23 @@ def test_prompt_refusal_without_checks_or_provider():
     assert attrs["stateframe.check"] == "not_run"
 
 
+@pytest.mark.parametrize("source", ["summary", "engine_result"])
+def test_partial_submission_exports_unverified_outcome(source):
+    terminal_result = {"result": "PARTIAL", "outcome": "PARTIAL", "behaviour": "unverified",
+                       "certified": False, "submission": {"stored": True, "label": "partial"}}
+    if source == "summary":
+        record = _summary(runtime_outcome="partial", check_outcome="unverified", artifact="partial",
+                          engine_result="PARTIAL", engine_terminal=terminal_result,
+                          succeeded=False, exit_code=1)
+    else:
+        record = _occurrence("engine_result", {"result": terminal_result, "exit_status": 0})
+    terminal = next(span for span in _spans(_project(record)) if span.name == "stateframe.attempt.outcome")
+    attrs = _attrs(terminal)
+    assert (attrs["stateframe.runtime"], attrs["stateframe.check"], attrs["stateframe.outcome"]) == (
+        "partial", "unverified", "partial",
+    )
+
+
 @pytest.mark.parametrize(
     ("runtime", "check", "artifact", "exit_code", "expected_error"),
     [

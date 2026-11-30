@@ -1,4 +1,4 @@
-"""Default-off read capture history and dispatch audit, never prompt authority.
+"""Read capture history and dispatch audit, never prompt authority.
 
 Raw coordinates come only from the source page's top-level byte fields. Lossy
 pages retain decoded columns separately; effective_range byte offsets are not
@@ -16,8 +16,29 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 
+HERO_SOURCE_EVIDENCE_ENV = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+
+
 def enabled() -> bool:
-    return os.environ.get("STATEFRAME_WORKING_SET_ALLOCATOR", "off") == "on"
+    return os.environ.get("STATEFRAME_WORKING_SET_ALLOCATOR", "on") == "on"
+
+
+def hero_source_evidence_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if environ is None else environ
+    return source.get(HERO_SOURCE_EVIDENCE_ENV, "on").strip().lower() == "on"
+
+
+def source_first_enabled() -> bool:
+    """Use final fitting for requested source while HERO source evidence is active."""
+    if not enabled() or not hero_source_evidence_enabled():
+        return False
+    from kernel_gate_switches import deliver_requested_bytes_enabled
+    from kernel_lean import enabled as lean_enabled
+    from kernel_stateframe_f4 import source_working_set_enabled
+    from kernel_unit_policy import active
+
+    return (deliver_requested_bytes_enabled() and source_working_set_enabled()
+            and not lean_enabled() and active() is None)
 
 
 READ_STATUSES = frozenset({
@@ -59,8 +80,21 @@ def capture_failed(runtime: object, error: Exception) -> None:
     scope = getattr(runtime, "_read_attempt_scope", None)
     if scope is not None:
         scope.skip_reason = "capture_failed"
-    runtime.journal.emit("read_capture_failed", attempt_id=scope.attempt_id if scope else None,
+    journal = getattr(runtime, "journal", None)
+    failure_reason = "capture journal unavailable"
+    if journal is not None:
+        try:
+            journal.emit("read_capture_failed", attempt_id=scope.attempt_id if scope else None,
                          error_type=type(error).__name__, message=str(error).split("\n", 1)[0][:160])
+            return
+        except OSError:
+            # The capture and its diagnostic can share the same failing storage.
+            failure_reason = "could not write the capture failure to the journal"
+    if __package__:
+        from .kernel_reason_log import emit_refusal
+    else:
+        from kernel_reason_log import emit_refusal
+    emit_refusal("read_capture", what="read capture failed", why=failure_reason, journal=False)
 
 
 def reduce_read_results(events: Iterable[Mapping[str, object]]) -> tuple[dict[str, object], ...]:
@@ -304,6 +338,8 @@ def capture_read(runtime: object, *, path: str | None, metadata: Mapping[str, ob
     """The sole capture producer, called before either display/dedup branch."""
     if not enabled():
         return None
+    if getattr(runtime, "journal", None) is None:
+        raise RuntimeError("source capture requires a durable read journal")
     if metadata.get("result_class") != "OK":
         capture_skipped(runtime, reason="stale" if metadata.get("result_class") == "STALE_REVISION"
                         else "non_page", status=str(metadata.get("result_class") or "ERROR"))
@@ -338,12 +374,13 @@ def capture_read(runtime: object, *, path: str | None, metadata: Mapping[str, ob
                     "selected_response_event_id", "") or ""),
         ordinal, json.dumps(dict(arguments), sort_keys=True, separators=(",", ":")).encode(),
         index, index + 1, *line_digests_with_numbers(payload, identity.first_line))
-    ledger.add(capture)
     if __package__:
         from .kernel_working_set_state import record_capture
     else:
         from kernel_working_set_state import record_capture
     record_capture(runtime, capture)
+    # A failed journal append must leave the next retry at the same ordinal.
+    ledger.add(capture)
     if attempt is not None:
         attempt.capture = capture
     return capture
@@ -356,7 +393,7 @@ class ReadAttemptScope:
     can both observe the same selected action. Failure never advertises a capture.
     """
     def __init__(self, runtime: object, arguments: object, *, call_id: object = None,
-                 batch_index: int | None = None) -> None:
+                 batch_index: int | None = None, dispatched: bool = True) -> None:
         self.runtime = runtime
         self.call_id = call_id
         self.capture: ReadCapture | None = None
@@ -376,9 +413,10 @@ class ReadAttemptScope:
         args = dict(arguments) if isinstance(arguments, Mapping) else {}
         runtime.journal.emit(
             "read_attempt", attempt_id=self.attempt_id, path=args.get("path"),
+            original_arguments=args,
             requested_range={k: v for k, v in args.items() if k != "path"},
             request_index=_request_index(runtime), provider_call_id=call_id,
-            batch_index=batch_index)
+            batch_index=batch_index, **({"dispatched": False} if not dispatched else {}))
 
     def finish(self, status: str = "REFUSED", *, error: BaseException | None = None,
                dedup: bool = False) -> None:
@@ -469,6 +507,7 @@ def refused_calls(runtime: object, calls: object) -> None:
     for index, call in enumerate(calls):
         fn = call.get("function") if isinstance(call, Mapping) else None
         if isinstance(fn, Mapping) and fn.get("name") == "read":
-            scope = begin_read_attempt(runtime, fn.get("arguments"),
-                                       call_id=call.get("id"), batch_index=index)
+            # Replanning siblings must not close the selected read's active scope.
+            scope = ReadAttemptScope(runtime, fn.get("arguments"),
+                                     call_id=call.get("id"), batch_index=index, dispatched=False)
             scope.finish("NOT_DISPATCHED")

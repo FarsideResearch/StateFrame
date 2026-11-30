@@ -28,6 +28,10 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes", "requires:host_sandbox"),
+    ("tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity", "linux_requires:host_sandbox"),
+    ("tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction", "all"),
     ("tests/acceptance/test_no_skills_wire_compat.py::test_no_skills_wire_matches_immediate_base", "requires:parity_baseline"),
     ("tests/acceptance/test_provider_queue_wait.py::test_first_queued_send_submits_once_and_run_succeeds", "requires:host_sandbox"),
     ("tests/acceptance/test_routes_host.py::test_public_cli_routes_first_plan_send_to_second_endpoint", "requires:host_sandbox"),
@@ -118,6 +122,7 @@ EXPECTED_ENTRIES = (
     ("tests/test_history_digest_ids.py::test_ids_on_or_unset_keeps_the_legacy_digest_byte_identical", "all"),
     ("tests/test_hook_diet_parity.py::test_no_hooks_diet_breakdown_keeps_021_sections_and_allowlist", "all"),
     ("tests/test_hook_diet_parity.py::test_wired_diet_admits_typed_hook_panel", "all"),
+    ("tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_release_diet_counts_allow_only_verified_schema_effects", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_spec_key_parity_rejects_unexpected_extra_key", "requires:host_sandbox"),
@@ -132,17 +137,22 @@ EXPECTED_ENTRIES = (
     ("tests/test_mutate_parity.py::test_default_level_is_off_and_omits_spec_key", "all"),
     ("tests/test_mutate_parity.py::test_explicit_off_overrides_ambient_and_profile", "all"),
     ("tests/test_mutate_parity.py::test_opt_in_switch_accepts_only_literal_levels", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive", "requires:host_sandbox"),
     ("tests/test_no_mcp_release_comparison.py::test_nested_sandbox_refusal_is_infrastructure_not_parity", "all"),
     ("tests/test_offmode_compatibility.py::test_parity_command_compares_raw_bytes_and_exercises_resume", "all"),
     ("tests/test_parallel_shell_parity.py::test_off_mode_shell_directory_is_not_tracked_as_created_file", "all"),
     ("tests/test_parallel_worker_prep.py::test_default_off_result_parity_checks_the_published_exit_status", "all"),
     ("tests/test_parallel_worker_prep.py::test_engine_venv_installs_bypass_shared_pip_cache", "all"),
     ("tests/test_parallel_worker_prep_digest_guard.py::test_release_parity_checks_wire_before_reading_artifacts", "all"),
+    ("tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition", "all"),
     ("tests/test_parallel_worker_prep.py::test_unscoped_worker_projection_is_byte_identical_to_base", "all"),
     ("tests/test_parallel_worker_prep.py::test_wire_parity_reports_first_send_byte_and_component", "all"),
     ("tests/test_powerups_parity.py::test_feature_off_raw_request_parity", "requires:host_sandbox"),
     ("tests/test_public_test_verdict_fact_dedupe.py::test_scripted_session_parity_within_same_build", "requires:host_sandbox"),
     ("tests/test_provider_body.py::test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code", "all"),
+    ("tests/test_r200_f026_effective_value_winning.py::test_f026_parity_probe_matches_cli_route_resolution", "all"),
+    ("tests/test_r200_f026_effective_value_winning.py::test_f026_parity_result_ignores_user_home_route_config", "all"),
     ("tests/test_read_receipts_admission.py::test_off_is_byte_identical_and_emits_nothing", "all"),
     ("tests/test_shell_e2e.py::test_kill_resume_serves_byte_identical_next_request", "requires:host_sandbox"),
     ("tests/test_stable_wire_tail.py::test_relayout_keeps_windows_before_the_first_changed_one_byte_identical", "all"),
@@ -259,6 +269,10 @@ EXPECTED_OPTIONAL_DEPENDENCIES = (
 )
 
 _PLATFORM_REASONS = {
+    "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume":
+        "scripted CLI requires Linux abstract Unix sockets",
+    "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity":
+        "scripted CLI requires Linux abstract Unix sockets",
     "tests/test_exec_tracker_darwin.py::test_startup_probe_and_worker_tick_with_root_processes":
         "requires macOS process inspection",
     "tests/test_exec_launch.py::test_macos_launcher_requires_memory_supervision": "macOS only",
@@ -278,6 +292,14 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes":
+        "assert current_hashes == release_hashes",
+    "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume":
+        "assert sequences[0] == sequences[1]",
+    "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity":
+        "assert sequences[0] and sequences[0] == sequences[1]",
+    "tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction":
+        "assert record.wire == before.wire",
     "tests/test_strict_provider_mock_gate.py::test_strict_provider_six_sends_seal_provider_bytes":
         "assert len(script.requests) >= 6, output",
     "tests/acceptance/test_provider_queue_wait.py::test_first_queued_send_submits_once_and_run_succeeds":
@@ -446,6 +468,8 @@ EXPECTED_ASSERTIONS = {
         "assert 'user_hooks' not in result['allowlist']",
     "tests/test_hook_diet_parity.py::test_wired_diet_admits_typed_hook_panel":
         "assert result['sections']['user_hooks']['messages'] == 1",
+    "tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes":
+        "assert message == current_message and aligned == after",
     "tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind":
         "assert trimmed == baseline_kinds",
     "tests/test_hook_wiring_parity.py::test_release_diet_counts_allow_only_verified_schema_effects":
@@ -474,6 +498,10 @@ EXPECTED_ASSERTIONS = {
         "assert 'STATEFRAME_MUTATIONS' not in runner.profiles.load('r2hc3')",
     "tests/test_mutate_parity.py::test_opt_in_switch_accepts_only_literal_levels":
         "assert runner.resolve_opt_in_switches()['STATEFRAME_MUTATIONS'] == 'prebuilt'",
+    "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema":
+        "assert released_green_request_with_recall(old, recall) == expected",
+    "tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive":
+        "assert default[0] == disabled[0]",
     "tests/test_no_mcp_release_comparison.py::test_nested_sandbox_refusal_is_infrastructure_not_parity":
         "assert not _nested_sandbox_refusal(b'request byte mismatch')",
     "tests/test_offmode_compatibility.py::test_parity_command_compares_raw_bytes_and_exercises_resume":
@@ -486,12 +514,18 @@ EXPECTED_ASSERTIONS = {
         "assert len(installs) == 2",
     "tests/test_parallel_worker_prep_digest_guard.py::test_release_parity_checks_wire_before_reading_artifacts":
         'assert "component messages[0].content" in str(error.value)',
+    "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition":
+        'assert rejected == (changed_field is not None)',
     "tests/test_parallel_worker_prep.py::test_unscoped_worker_projection_is_byte_identical_to_base":
         'assert canonical_json(prepared["public_row"]) == canonical_json(expected)',
     "tests/test_parallel_worker_prep.py::test_wire_parity_reports_first_send_byte_and_component":
         "assert f'byte {offset}' in message",
     "tests/test_powerups_parity.py::test_feature_off_raw_request_parity":
         "assert ordinary[1] == disabled[1]",
+    "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_probe_matches_cli_route_resolution":
+        "assert probed == resolved",
+    "tests/test_r200_f026_effective_value_winning.py::test_f026_parity_result_ignores_user_home_route_config":
+        "assert b\"1.75\" not in original[0]",
     "tests/test_public_test_verdict_fact_dedupe.py::test_scripted_session_parity_within_same_build":
         "assert first_requests == second_requests",
     "tests/test_provider_body.py::test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code":
@@ -569,6 +603,8 @@ REPLAY_CASE_IDS = (
 
 
 PARAMETERIZED_ITEM_SUFFIXES = {
+    "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition":
+        ("None", "admitted_actions", "other_field", "missing_recall", "misplaced_recall"),
     "tests/test_exec_session.py::test_engine_death_stops_supervised_job": ("False", "True"),
     "tests/test_exec_session_framing.py::test_session_lifetime_pipe_wrapper_argv_contract":
         ("sandbox-exec", "bwrap"),

@@ -32,7 +32,7 @@ def _switches(monkeypatch, value):
 
 def _run(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    home.mkdir(mode=0o700)
+    home.mkdir(mode=0o700, parents=True)
     monkeypatch.setenv("STATEFRAME_HOME", str(home))
     run = tmp_path / "run"
     run.mkdir(mode=0o700)
@@ -171,7 +171,7 @@ def test_shell_effects_match_with_objects_and_turn_switches(tmp_path, monkeypatc
 @pytest.mark.parametrize("change", ["replace-content", "remove-directory"])
 def test_unretained_parent_changes_fail_closed(tmp_path, monkeypatch, change):
     _switches(monkeypatch, "on")
-    run, parent, root = _run(tmp_path, monkeypatch)
+    run, parent, root = _run(tmp_path / change, monkeypatch)
     (parent / "test_app.py").write_bytes(b"assert True\n")
     shutil.copytree(parent, root)
     bind_run_store(run, "f" * 64)
@@ -189,7 +189,7 @@ def test_unretained_parent_changes_fail_closed(tmp_path, monkeypatch, change):
 @pytest.mark.parametrize("change", ["replace-content", "remove-directory"])
 def test_retained_parent_remains_rollback_authority(tmp_path, monkeypatch, change):
     _switches(monkeypatch, "on")
-    run, parent, root = _run(tmp_path, monkeypatch)
+    run, parent, root = _run(tmp_path / change, monkeypatch)
     (parent / "test_app.py").write_bytes(b"assert True\n")
     shutil.copytree(parent, root)
     bind_run_store(run, "f" * 64)

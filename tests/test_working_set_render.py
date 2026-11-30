@@ -155,7 +155,7 @@ def test_floor_first_blocks_without_token_measurements():
     assert not calls
 
 
-def test_token_loop_bound_and_reserved_floor():
+def test_token_loop_exhausts_candidates_and_measures_the_floor():
     slots = tuple(source(str(i), "x" * 500 + "\n", first=i + 1, ordinal=i + 1, state="RESIDENT") for i in range(12))
     snap = snapshot(*slots, prompt_limit=100)
     calls = []
@@ -165,7 +165,8 @@ def test_token_loop_bound_and_reserved_floor():
     result = prepare_candidate(snap, measure=measure)
     assert isinstance(result, Blocked)
     assert result.reason is ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED
-    assert 1 <= len(calls) <= 8
+    assert len(calls) > 8
+    assert len(set(calls)) == len(calls)
     assert len(calls[-1]) == result.floor_bytes
 
 

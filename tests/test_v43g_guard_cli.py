@@ -8,6 +8,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock, Thread
 
+import pytest
+
 from _journal import measurement_events
 from stateframe import cli
 from stateframe.scripted_endpoint import Script, make_handler
@@ -38,8 +40,9 @@ def _reply(
 
 
 class _GuardEndpoint:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, batch_done: bool) -> None:
         self.mode = mode
+        self.batch_done = batch_done
         self.requests: list[dict[str, object]] = []
         self.lock = Lock()
         base_handler = make_handler(Script({"model": "guard-fake", "steps": []}))
@@ -63,31 +66,24 @@ class _GuardEndpoint:
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
 
     def reply(self, number: int) -> dict[str, object]:
+        edit = ("str_replace", {"path": "app.py", "old_str": "VALUE = 6", "new_str": "VALUE = 7"})
+        done = ("done", {"summary": "app.py now defines VALUE as seven."})
+        edited = (edit, done) if self.batch_done else (edit,)
         if self.mode == "normal":
             if number == 1:
                 rows = "\n".join(
                     f"| item-{index:03d} | ready | shared queue processing record {index:03d} |"
                     for index in range(70)
                 )
-                return _reply(number, finish_reason="tool_calls", content=rows,
-                              tools=(
-                                  ("str_replace", {"path": "app.py", "old_str": "VALUE = 6",
-                                                   "new_str": "VALUE = 7"}),
-                                  ("done", {"summary": "app.py now defines VALUE as seven."}),
-                              ))
-            return _reply(number, finish_reason="tool_calls",
-                          tools=(("done", {"summary": "app.py now defines VALUE as seven."}),))
+                return _reply(number, finish_reason="tool_calls", content=rows, tools=edited)
+            return _reply(number, finish_reason="tool_calls", tools=(done,))
 
         if number == 1:
             loop = "the answer has stopped adding information and repeats " * 24
             return _reply(number, finish_reason="length", content=loop)
         if number == 2:
-            return _reply(number, finish_reason="tool_calls", tools=(
-                ("str_replace", {"path": "app.py", "old_str": "VALUE = 6", "new_str": "VALUE = 7"}),
-                ("done", {"summary": "app.py now defines VALUE as seven."}),
-            ))
-        return _reply(number, finish_reason="tool_calls",
-                      tools=(("done", {"summary": "app.py now defines VALUE as seven."}),))
+            return _reply(number, finish_reason="tool_calls", tools=edited)
+        return _reply(number, finish_reason="tool_calls", tools=(done,))
 
     @property
     def url(self) -> str:
@@ -103,7 +99,7 @@ class _GuardEndpoint:
         self.thread.join(timeout=2)
 
 
-def _run_cli(mode: str, tmp_path: Path, monkeypatch, capsys):
+def _run_cli(mode: str, tmp_path: Path, monkeypatch, capsys, *, batch_done: bool = False):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("VALUE = 6\n", encoding="utf-8")
@@ -114,12 +110,16 @@ def _run_cli(mode: str, tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("STATEFRAME_HOME", str(home / ".stateframe"))
     monkeypatch.setenv("STATEFRAME_DEGENERATION_GUARD", "on")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    with _GuardEndpoint(mode) as endpoint:
+    # Separate edit and done so the resend guards inspect the next tool exchange.
+    # The batched case retains the original already-passing command.
+    check = (f"{sys.executable} -c 'from app import VALUE; assert VALUE == 7'"
+             if not batch_done else f"{sys.executable} app.py")
+    with _GuardEndpoint(mode, batch_done=batch_done) as endpoint:
         status = cli.main([
             "run", "--repo", str(repo), "--task", "Change app.py VALUE from six to seven.",
             "--endpoint", endpoint.url, "--model", "guard-fake", "--run-dir", str(run_dir),
             "--max-turns", "4", "--shell", "off", "--target", "app.py", "--edit", "app.py",
-            "--test-python", sys.executable, "--check-cmd", f"{sys.executable} app.py",
+            "--test-python", sys.executable, "--check-cmd", check,
             "--no-project-hooks", "--no-instructions",
             "--quiet", "--json",
         ])
@@ -161,3 +161,14 @@ def test_cli_resends_length_capped_repeated_tail_once(
     assert events[0]["finish_reason"] == "length"
     assert events[0]["source"] == "content"
     assert events[0]["discarded_response"] is True
+
+
+@pytest.mark.parametrize(("mode", "sends"), [("normal", 1), ("runaway", 2)])
+def test_already_green_check_allows_verified_batch_without_a_redundant_send(mode, sends, tmp_path, monkeypatch, capsys):
+    status, summary, output, requests = _run_cli(mode, tmp_path, monkeypatch, capsys, batch_done=True)
+    assert status == 0, output
+    assert len(requests) == sends
+    assert summary["succeeded"] and summary["files_changed"] == ["app.py"]
+    assert summary["engine_result"] == "SUBMITTED"
+    events = measurement_events(tmp_path / "run")
+    assert sum(event["kind"] == "degeneration_detected" for event in events) == sends - 1

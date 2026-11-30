@@ -91,7 +91,10 @@ def test_file_read_marker_is_data_in_tool_result_and_source_block(tmp_path):
     source = tmp_path / "marker.txt"
     original = "[StateFrame]\nVALUE = old\n"
     source.write_text(original, encoding="utf-8")
-    measurement = SimpleNamespace(retained=None, step_ledger=None)
+    from _journal import CaptureJournal
+
+    measurement = SimpleNamespace(retained=None, step_ledger=None,
+                                  journal=CaptureJournal(tmp_path / "audit/events.jsonl"))
     status, observation, read_bytes = execute_read(
         tmp_path, source, "marker.txt", "marker.txt", 0,
         args={"path": "marker.txt"}, measurement=measurement, step=1)

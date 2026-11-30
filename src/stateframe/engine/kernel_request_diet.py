@@ -947,6 +947,21 @@ def _exact_token_count_cache_enabled() -> bool:
 class RequestTokenMeter:
     """Run-level cache/calibration with bounded recovery after tokenizer outages."""
 
+    def __getattr__(self, name: str) -> object:
+        if name not in {"_tokenizer_auth_key", "_generation_endpoint"}:
+            raise AttributeError(name)
+        # A checkpoint can retain a bound meter in an in-flight allocator
+        # callback. That callback can run before the usual live meter lookup.
+        # Rebind only from the new process, never from recorded credentials.
+        from kernel_measurement import ACTIVE_REQUEST
+
+        capture = ACTIVE_REQUEST.get()
+        routed = self.__dict__.get("route_allow_remote") is not None
+        if routed and getattr(capture, "frame_route", None) is None:
+            return None
+        self.bind_tokenizer_auth(*request_tokenizer_credentials(capture))
+        return self.__dict__[name]
+
     @property
     def endpoint(self) -> str | None:
         return self._endpoint
@@ -1278,8 +1293,50 @@ class RequestTokenMeter:
             self.__dict__.pop("_count_cache", None)
             self._minimum_bytes_per_token = None
             self._calibration_samples = 0
-            self._pending_bytes.clear()
+            if "_candidate_count_key" not in self.__dict__:
+                self._pending_bytes.clear()
         self._namespace = namespace
+
+    @contextmanager
+    def stage_candidate_counts(self):
+        """Stage count authority without cloning availability or the usage observer."""
+        names = ("_namespace", "_count_cache", "_count_key_last", "_evictfix_token_pair",
+                 "_minimum_bytes_per_token", "_calibration_samples", "_candidate_count_key")
+        previous = {name: self.__dict__[name] for name in names if name in self.__dict__}
+        self._count_cache = OrderedDict(previous.get("_count_cache", ()))
+        self._candidate_count_key = None
+        try:
+            yield
+        finally:
+            for name in names:
+                self.__dict__.pop(name, None)
+            self.__dict__.update(previous)
+
+    def candidate_count(self):
+        key = self._candidate_count_key
+        return self._namespace, key, getattr(self, "_count_cache", {}).get(key)
+
+    def discard_candidate_count(self):
+        cache = getattr(self, "_count_cache", None)
+        if cache is not None:
+            cache.pop(self.__dict__.get("_candidate_count_key"), None)
+
+    def publish_candidate_count(self, body, namespace, key, count):
+        if namespace != self.tokenizer_identity(body):
+            return
+        if self._namespace is not None and self._namespace != namespace:
+            # Change count authority without dropping usage already pending
+            # from the active journal subscription.
+            self.__dict__.pop("_count_cache", None)
+            self._minimum_bytes_per_token = None
+            self._calibration_samples = 0
+        self._namespace = namespace
+        if count is not None:
+            cache = self.__dict__.setdefault("_count_cache", OrderedDict())
+            cache[key] = count
+            cache.move_to_end(key)
+            while len(cache) > _EXACT_TOKEN_COUNT_CACHE_ENTRIES:
+                cache.popitem(last=False)
 
     def bind_measurement(self, body: Mapping[str, object], *, tokens: int, method: str,
                          request_id: str, max_request_bytes: int, max_prompt_tokens: int,
@@ -1383,6 +1440,9 @@ class RequestTokenMeter:
             cache_key = (format_domain, private_identity, key)
         else:
             cache_key = key
+        staged = "_candidate_count_key" in self.__dict__
+        if staged:
+            self._candidate_count_key = cache_key
         if cache_key in cache:
             cache.move_to_end(cache_key)
             return cache[cache_key]
@@ -1417,10 +1477,18 @@ class RequestTokenMeter:
                     and self.endpoint is not None and _exact_token_count_cache_enabled()):
                 # Import only after explicit opt-in.
                 from stateframe.token_count_cache import get_or_compute
-                count = get_or_compute(
-                    cache_identity, content, lambda: self._count_tokens_uncached(content),
-                    deadline=self._deadline,
-                )
+                if staged:
+                    from stateframe.startup_cache_writes import defer
+
+                    count = self._count_tokens_uncached(content)
+                    defer("exact-token-count", lambda: get_or_compute(
+                        cache_identity, content, lambda: count,
+                    ))
+                else:
+                    count = get_or_compute(
+                        cache_identity, content, lambda: self._count_tokens_uncached(content),
+                        deadline=self._deadline,
+                    )
             else:
                 count = self._count_tokens_uncached(content)
             # A standalone first lookup may have established provider proof.
@@ -1428,7 +1496,12 @@ class RequestTokenMeter:
                 if slot is None and cache_identity is not None:
                     slot = self._persistent_count_slot(cache_identity, key)
                 if slot is not None:
-                    _write_exact_count(*slot, count)
+                    if staged:
+                        from stateframe.startup_cache_writes import defer
+
+                        defer("exact-token-count", lambda: _write_exact_count(*slot, count))
+                    else:
+                        _write_exact_count(*slot, count)
         cache[cache_key] = count
         while len(cache) > _EXACT_TOKEN_COUNT_CACHE_ENTRIES:
             cache.popitem(last=False)
@@ -1703,9 +1776,10 @@ class RequestTokenMeter:
         return math.ceil(size * tokens_per_byte + residual_tokens), "calibrated_bytes"
 
     def _measure_with_wire_bytes(
-            self, body: Mapping[str, object], wire_bytes: int | None,
+            self, body: Mapping[str, object], wire_bytes: int | None, *,
+            tokenize_limits: tuple[int, int] | None = None,
     ) -> tuple[int, str]:
-        """Internal fitting count; supplied bytes require whole-body verification."""
+        """Use a verified whole-body size and the caller's frozen limits when supplied."""
         self._select_namespace(body)
         if self._deadline is not None and time.monotonic() >= self._deadline:
             _log_tokenizer_deadline()
@@ -1716,7 +1790,8 @@ class RequestTokenMeter:
             from kernel_request_budget import (
                 ENDPOINT_VERIFIED_BYTES_PER_TOKEN, FREE_STAGE, _lean_request_limits,
             )
-            byte_limit, token_limit = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True)
+            byte_limit, token_limit = (tokenize_limits if tokenize_limits is not None else
+                                       _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True))
             size = len(plain_wire(body)) if wire_bytes is None else wire_bytes
             if size > byte_limit:
                 # A rejection bound, never an exact count or endpoint failure.
@@ -1741,7 +1816,8 @@ class RequestTokenMeter:
                     self._consecutive_failures += 1
                     self._failure_reason = _tokenizer_failure_reason(error)
                     self._last_tokenizer_error = type(error).__name__
-                    if redirect_refused(error) or reprobe: break
+                    if redirect_refused(error) or reprobe:
+                        break
                     continue
                 self._last_latency_ms = (time.monotonic() - start) * 1000.0
                 if self._deadline is not None and time.monotonic() >= self._deadline:

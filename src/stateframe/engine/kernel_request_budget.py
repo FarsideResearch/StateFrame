@@ -21,7 +21,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from kernel_measurement import profiled_function_span
-from kernel_endpoint_size import ENDPOINT_SIZE
+from kernel_endpoint_size import (
+    ENDPOINT_SIZE, LEGACY_ENDPOINT_SIZE, hero_expected_output_for_context, hero_margin_for_context,
+)
 from kernel_obligation_assess import UnavailableEvidence, _unavailable_evidence
 from kernel_reason_log import emit_reason, emit_refusal
 
@@ -42,9 +44,9 @@ DEFAULT_MAX_SCHEMA_BYTES = 24 * 1024
 ENDPOINT_CONTEXT_TOKENS = ENDPOINT_SIZE.context_tokens
 # All 11 captured 922 requests sent max_tokens=24,000. Reserve a separate
 # 4,096 tokens for reasoning and another 4,096 for template/tokenizer variance.
-ENDPOINT_OUTPUT_BUDGET_TOKENS = ENDPOINT_SIZE.output_tokens
-ENDPOINT_THINKING_BUDGET_TOKENS = ENDPOINT_SIZE.thinking_tokens
-ENDPOINT_SAFETY_HEADROOM_TOKENS = ENDPOINT_SIZE.safety_tokens
+ENDPOINT_OUTPUT_BUDGET_TOKENS = LEGACY_ENDPOINT_SIZE.output_tokens
+ENDPOINT_THINKING_BUDGET_TOKENS = LEGACY_ENDPOINT_SIZE.thinking_tokens
+ENDPOINT_SAFETY_HEADROOM_TOKENS = LEGACY_ENDPOINT_SIZE.safety_tokens
 # Fallback calibration starts at the conservative 922 minimum. Exact request
 # admission uses the llama.cpp tokenizer; this byte ratio is only the offline
 # estimate until this run has response measurements.
@@ -53,7 +55,7 @@ ENDPOINT_REQUEST_BYTES_PER_TOKEN = 2.46
 # byte envelope covers ASCII JSON plus escaped Unicode representation variance.
 ENDPOINT_VERIFIED_BYTES_PER_TOKEN = 16
 ENDPOINT_VERIFIED_MAX_REQUEST_BYTES = 16 * 1024 * 1024
-ENDPOINT_PROMPT_TOKEN_BUDGET = ENDPOINT_SIZE.prompt_budget
+ENDPOINT_PROMPT_TOKEN_BUDGET = LEGACY_ENDPOINT_SIZE.prompt_budget
 ENDPOINT_MAX_REQUEST_BYTES = int(
     ENDPOINT_PROMPT_TOKEN_BUDGET * ENDPOINT_REQUEST_BYTES_PER_TOKEN
 )
@@ -216,30 +218,54 @@ def stage_budget(stage: str) -> StageRequestBudget:
 
 def _lean_request_limits(
         body: Mapping[str, object], stage: str, *, exact_tokenizer: bool = False,
+        source_first: bool = False, context_tokens: int | None = None,
 ) -> tuple[int, int]:
     """Use serialized output allocation to reserve matching prompt room."""
     stage_limit = min(stage_budget(stage).max_request_bytes, HARD_MAX_REQUEST_BYTES)
-    output_tokens = body.get("max_tokens")
+    output_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
+    expected = ENDPOINT_SIZE.expected_output_tokens
+    if source_first and expected is not None:
+        context = context_tokens or ENDPOINT_SIZE.context_tokens
+        reserve = hero_margin_for_context(context)
+        if not ENDPOINT_SIZE.budget_explicit:
+            reserve += hero_expected_output_for_context(expected, context)
+        prompt_tokens = max(0, min(ENDPOINT_SIZE.prompt_budget, context - reserve))
+        byte_limit = (min(ENDPOINT_VERIFIED_MAX_REQUEST_BYTES,
+                          prompt_tokens * ENDPOINT_VERIFIED_BYTES_PER_TOKEN) if exact_tokenizer else
+                      int(prompt_tokens * ENDPOINT_REQUEST_BYTES_PER_TOKEN))
+        if HARD_MAX_REQUEST_BYTES < ENDPOINT_MAX_REQUEST_BYTES:
+            byte_limit = min(byte_limit, HARD_MAX_REQUEST_BYTES)
+        return byte_limit, prompt_tokens
+    if not source_first and expected is not None:
+        from kernel_unit_policy import active
+
+        if active() is not None and HARD_MAX_REQUEST_BYTES == ENDPOINT_MAX_REQUEST_BYTES:
+            stage_limit = int(LEGACY_ENDPOINT_SIZE.prompt_budget * ENDPOINT_REQUEST_BYTES_PER_TOKEN)
+    if source_first and (type(output_tokens) is not int or output_tokens <= 0):
+        output_tokens = ENDPOINT_OUTPUT_BUDGET_TOKENS
     if type(output_tokens) is not int or output_tokens <= 0:
         prompt_tokens = ENDPOINT_PROMPT_TOKEN_BUDGET
     else:
         prompt_tokens = max(
             0,
-            ENDPOINT_CONTEXT_TOKENS
+            (ENDPOINT_CONTEXT_TOKENS if context_tokens is None else context_tokens)
             - output_tokens
             - ENDPOINT_THINKING_BUDGET_TOKENS
             - ENDPOINT_SAFETY_HEADROOM_TOKENS,
         )
-        if ENDPOINT_SIZE.configured:
+        if ENDPOINT_SIZE.configured and (not source_first or ENDPOINT_SIZE.budget_explicit):
             prompt_tokens = min(prompt_tokens, ENDPOINT_PROMPT_TOKEN_BUDGET)
     if exact_tokenizer:
         # JSON's default ensure_ascii encoding can multiply Unicode source bytes.
         # Exact token admission below is authoritative; keep a finite wire bound
         # that cannot reject a prompt solely because of serialized escaping.
-        return min(
+        limit = min(
             ENDPOINT_VERIFIED_MAX_REQUEST_BYTES,
             prompt_tokens * ENDPOINT_VERIFIED_BYTES_PER_TOKEN,
-        ), prompt_tokens
+        )
+        if source_first and HARD_MAX_REQUEST_BYTES < ENDPOINT_MAX_REQUEST_BYTES:
+            limit = min(limit, HARD_MAX_REQUEST_BYTES)
+        return limit, prompt_tokens
     if type(output_tokens) is not int or output_tokens <= 0:
         return stage_limit, prompt_tokens
     output_reserve_delta = ENDPOINT_OUTPUT_BUDGET_TOKENS - output_tokens
@@ -247,6 +273,10 @@ def _lean_request_limits(
         output_reserve_delta * ENDPOINT_REQUEST_BYTES_PER_TOKEN
     )
     endpoint_prompt_bytes = int(prompt_tokens * ENDPOINT_REQUEST_BYTES_PER_TOKEN)
+    if source_first:
+        if HARD_MAX_REQUEST_BYTES < ENDPOINT_MAX_REQUEST_BYTES:
+            endpoint_prompt_bytes = min(endpoint_prompt_bytes, HARD_MAX_REQUEST_BYTES)
+        return endpoint_prompt_bytes, prompt_tokens
     return max(0, min(stage_adjusted_limit, endpoint_prompt_bytes)), prompt_tokens
 
 
@@ -1302,6 +1332,7 @@ def _graceful_trim_optional_messages(
         max_request_tokens: int | None = None,
         measure_request_tokens: Callable[[], int] | None = None,
         token_meter: RequestTokenMeter | None = None,
+        final_frame_fit: bool = False,
 ) -> tuple[str, ...]:
     """Trim only optional request material when REQDIET cannot return a body.
 
@@ -1309,7 +1340,8 @@ def _graceful_trim_optional_messages(
     optional messages are exhausted, older tool results are bounded explicitly.
     """
     from kernel_read_receipts import enabled as working_set_enabled
-    if working_set_enabled():
+    working_set = working_set_enabled()
+    if working_set and not final_frame_fit:
         # Preparation owns both source membership and envelope variants. In
         # particular, heads must reach freeze_preparation before any fitter
         # can remove their only source carrier. OFF retains the legacy path.
@@ -1334,7 +1366,7 @@ def _graceful_trim_optional_messages(
         )
 
     from kernel_execution_reply_budget import fit_execution_replies
-    fitted_execution = fit_execution_replies(
+    fitted_execution = () if working_set else fit_execution_replies(
         body, max_request_bytes=max_request_bytes,
         measure_bytes=lambda: _wire_bytes(body),
         max_request_tokens=max_request_tokens, measure_tokens=measure_request_tokens,
@@ -1342,7 +1374,18 @@ def _graceful_trim_optional_messages(
 
     def is_protected(index: int, message: object) -> bool:
         if not isinstance(message, Mapping):
-            return False
+            return working_set
+        if working_set:
+            # Final layout may reclaim explicitly optional host annotations. The
+            # allocator retains exclusive ownership of source and exchange rows.
+            if (index < 2 or message.get("role") != "user"
+                    or message.get("_request_budget_section") != "optional"):
+                return True
+            # Inspect content markers independently of both the explicit section
+            # and the generic fallback that classifies every user row as state.
+            content_section = section_name({"content": message.get("content")}, index)
+            if content_section in {"file_excerpts", "file_reads", "task", "continuation_limits"}:
+                return True
         from kernel_stateframe_framefit5 import _is_volatile_tail_message
         if _is_volatile_tail_message(message):
             return True
@@ -1354,8 +1397,8 @@ def _graceful_trim_optional_messages(
             return True
         content = str(message.get("content", ""))
         window_path = source_window_path(content)
-        if window_path is not None and required_paths is not None:
-            return window_path in required_paths
+        if window_path is not None and (working_set or required_paths is not None):
+            return working_set or window_path in required_paths
         if any(value and (content == value or value in content)
                for value in protected_contents):
             return True
@@ -1441,6 +1484,8 @@ def _graceful_trim_optional_messages(
     )
     if removed_heads:
         dropped.append(f"headcarry_fit:omitted={removed_heads}")
+    if working_set:
+        return tuple(dropped)
     if over_budget():
         from kernel_frame_optional_allocation import singleton_alias_candidate
         from kernel_stateframe_framefit5 import _state_payload, _serialize_state_message
@@ -1966,6 +2011,19 @@ def _project_or_assemble_request_messages(
         from kernel_stateframe_framefit5 import assemble_framefit5_request
 
         audit: dict[str, object] = {}
+        owner_contract = (getattr(capture, "request_action_contract", None)
+                          or getattr(capture, "_framefit5_owner_presentation_contract", None))
+        if owner_contract is None:
+            from kernel_completion_owner import request_action_contract
+            previous = request_action_contract(runtime)
+            previous_id = previous.get("request_id") if isinstance(previous, Mapping) else None
+            current_id = getattr(capture, "request_id", None)
+            if (isinstance(previous_id, str) and previous_id and isinstance(current_id, str)
+                    and current_id and previous_id != current_id):
+                # This owner is already active, but the new request's menu and
+                # limits have not been frozen. Render its current typed evidence
+                # during budgeting so late restoration sees the physical pin.
+                owner_contract = {}
         assembled = assemble_framefit5_request(
             messages,
             getattr(capture, "_framefit5_semantic_messages", messages),
@@ -1974,8 +2032,7 @@ def _project_or_assemble_request_messages(
             allocation_plan=allocation_plan,
             task_message=getattr(capture, "_framefit5_task_message", None),
             runtime=runtime,
-            owner_contract=(getattr(capture, "request_action_contract", None)
-                            or getattr(capture, "_framefit5_owner_presentation_contract", None)),
+            owner_contract=owner_contract,
             owner_source_messages=messages,
             projection_audit=audit,
             host_text_messages=messages,

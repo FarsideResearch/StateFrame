@@ -147,7 +147,7 @@ def test_plan_aggregation_never_absorbs_due_or_previously_delivered_pages():
     assert "[Source page deferred]" in rendered.wire.decode()
 
 
-def test_blocked_preserves_policy_floor_diagnostics(tmp_path, monkeypatch):
+def test_legacy_byte_policy_block_cannot_claim_no_progress(tmp_path, monkeypatch):
     from kernel_working_set_live import _blocked
     from kernel_working_set_stop import ReasonCode, Suspension, WorkingSetSuspended
     from test_read_receipts_admission import runtime
@@ -159,8 +159,11 @@ def test_blocked_preserves_policy_floor_diagnostics(tmp_path, monkeypatch):
     with pytest.raises(WorkingSetSuspended) as raised:
         _blocked(rt, snapshot(), result)
     document = raised.value.suspension.document()
-    for key in ("floor_bytes", "cap", "detail"):
+    assert document["reason_code"] == ReasonCode.PREPARATION_CONTRACT_FAILURE.value
+    assert document["reason_code"] != ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED.value
+    for key in ("floor_bytes", "cap"):
         assert document[key] == getattr(result, key)
+    assert result.detail in document["detail"]
     assert document["section_breakdown"] == dict(result.section_breakdown)
     assert Suspension.from_document(json.loads(json.dumps(document))).document() == document
     event, = [e for e in rt.journal.events if e["kind"] == "working_set_blocked"]
@@ -210,9 +213,9 @@ def admission_case(lines, *, cap=100_000):
     return rt, raw, request, page
 
 
-@pytest.mark.parametrize("window_lines", [0, 45, 95],
-                         ids=["no-plan", "feasible-plan", "over-cap-plan"])
-def test_120_line_admission_uses_at_most_eight_floors_and_memoizes(monkeypatch, window_lines):
+@pytest.mark.parametrize(("window_lines", "protected"), [(0, False), (45, False), (95, False), (95, True)],
+                         ids=["no-plan", "feasible-plan", "over-cap-plan", "over-cap-protected"])
+def test_120_line_admission_uses_at_most_eight_floors_and_memoizes(monkeypatch, window_lines, protected):
     import kernel_working_set_live as live
     import kernel_read_admission as admission
     rt, raw, request, page = admission_case([f"{i:03} " + "x" * 100 + "\n" for i in range(120)], cap=8000)
@@ -225,7 +228,8 @@ def test_120_line_admission_uses_at_most_eight_floors_and_memoizes(monkeypatch, 
         prefix = "[Current source: source.py]\n"
         slot = replace(slot, key="plan", state="CLOSURE", plan_only=True,
                        page=prefix + window.content, payload_start=len(prefix.encode()))
-        state.snapshot = replace(state.snapshot, sources=(slot,))
+        state.snapshot = replace(state.snapshot, sources=(slot,),
+                                 protected_paths=("source.py",) if protected else ())
         state.floor_bytes = len(original(state.snapshot).wire)
         state.allowance = state.snapshot.byte_cap - state.floor_bytes
     calls = []
@@ -235,9 +239,9 @@ def test_120_line_admission_uses_at_most_eight_floors_and_memoizes(monkeypatch, 
     monkeypatch.setattr(live, "read_admission_floor", floor)
     result = admission.admit(rt, raw=raw, display="source.py", start=0, request=request,
                              source=page, visible_messages=None)
-    # Promotion makes the whole existing plan range mandatory. The 95-line
-    # range alone exceeds 8 KB, so even a one-line fresh page must be refused.
-    if window_lines == 95:
+    # A protected edit path still owes the whole window. An optional plan
+    # overlapping a fresh page can use its own certified revision-bound route.
+    if protected:
         assert result.result_class == admission.REFUSED_ADMISSION
         assert not result.content
     else:
@@ -322,3 +326,42 @@ def test_binary_admission_preserves_exact_carrier_sharing_dips(shared_count, dis
         result = admission.admit(rt, raw=raw, display=display, start=0, request=request,
                                  source=page, visible_messages=None)
         assert (len(result.content.splitlines()) if result.result_class == "OK" else 0) == expected
+
+
+@pytest.mark.parametrize("cursor_permitted", [True, False])
+def test_carried_long_line_replans_instead_of_repeat_refusal(cursor_permitted):
+    from kernel_completion_owner import _registry_schemas
+    from kernel_read_admission import CARRY_ATTR, REFUSED_ADMISSION, admit
+    from kernel_source_delivery import deliver_source, normalize_read_request
+
+    rt, raw, request, page = admission_case(["λ" * 5000 + "\n"], cap=3_000)
+    state = rt._read_admission_state
+    schema = dict(_registry_schemas())["read"]
+    offered = ("path", "cursor") if cursor_permitted else ("path",)
+    schema = {**schema, "properties": {key: schema["properties"][key] for key in offered},
+              "additionalProperties": False}
+    body = json.loads(state.snapshot.fixed_body)
+    body["tools"] = [{"type": "function", "function": {"name": "read", "parameters": schema}}]
+    state.snapshot = replace(state.snapshot, fixed_body=json.dumps(body).encode(),
+                             recovery_schema=json.dumps(schema).encode())
+    from kernel_working_set_live import read_admission_floor
+    state.floor_bytes = len(read_admission_floor(state.snapshot).wire)
+    state.allowance = state.snapshot.byte_cap - state.floor_bytes
+    first = admit(rt, raw=raw, display="source.py", start=0, request=request, source=page,
+                  visible_messages=None)
+    assert first.result_class == REFUSED_ADMISSION
+
+    state.request_index = rt._frame_budget_request_count = 2
+    state.closed = False
+    retry = normalize_read_request({"path": "source.py", "cursor": first.metadata["next_cursor"],
+                                    "max_chars": 64_000})
+    next_page = deliver_source(raw, "source.py", 0, args=retry)
+    second = admit(rt, raw=raw, display="source.py", start=0, request=retry, source=next_page,
+                   visible_messages=None)
+    if not cursor_permitted:
+        assert second.result_class == REFUSED_ADMISSION
+        assert state.pages == []
+        return
+    assert second.result_class == "OK"
+    assert not hasattr(rt, CARRY_ATTR)
+    assert len(state.pages) == 1

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import copy
 import hashlib
 import json
@@ -121,14 +121,58 @@ def learn_context_limit(journal: object, endpoint: str, model: str, key: str,
     journal._capacity_context_limits[scope] = limit
 
 
+def _hero_retry_reservation(total: int) -> int | None:
+    from kernel_endpoint_size import (
+        ENDPOINT_SIZE, hero_expected_output_for_context, hero_margin_for_context,
+    )
+    from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+    expected = ENDPOINT_SIZE.expected_output_tokens
+    if expected is None or not source_first_enabled() or not hero_source_evidence_enabled():
+        return None
+    return hero_expected_output_for_context(expected, total) + hero_margin_for_context(total)
+
+
+def _retry_output_reservation(total: int, output_tokens: int) -> tuple[int, int]:
+    hero_reserved = _hero_retry_reservation(total)
+    if hero_reserved is not None:
+        return output_tokens, hero_reserved
+    output = min(output_tokens, MAX_RETRY_OUTPUT_TOKENS, max(1, total // 4))
+    return output, output
+
+
+def _limits_for_provider_wire(limits: RetryLimits) -> RetryLimits:
+    """Fit both serialized budgets within the total window confirmed by a rejection."""
+    if limits.provider_limit_tokens is None or limits.max_output_tokens is None:
+        return limits
+    total = limits.provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR
+    available = total - limits.max_prompt_tokens
+    if available < 1:
+        raise ValueError("provider context limit has no output room")
+    if limits.max_output_tokens <= available:
+        return limits
+    return replace(limits, max_output_tokens=available)
+
+
+def _output_field(body: dict[str, object]) -> str:
+    return "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+
+
 def learned_request_limits(provider_limit: int, output_tokens: int) -> RetryLimits:
     """Pre-fit prompt and completion under the learned total context ceiling."""
-    from kernel_request_budget import HARD_MAX_REQUEST_BYTES
+    from kernel_read_receipts import source_first_enabled
+    from kernel_request_budget import (
+        ENDPOINT_VERIFIED_BYTES_PER_TOKEN, ENDPOINT_VERIFIED_MAX_REQUEST_BYTES,
+        HARD_MAX_REQUEST_BYTES,
+    )
     total = provider_limit * RETRY_NUMERATOR // RETRY_DENOMINATOR
-    output = min(output_tokens, MAX_RETRY_OUTPUT_TOKENS, max(1, total // 4))
-    if output < 1 or output >= total:
+    output, reserve = _retry_output_reservation(total, output_tokens)
+    if output < 1 or reserve >= total:
         raise ValueError("learned provider context limit has no prompt room")
-    return RetryLimits(HARD_MAX_REQUEST_BYTES, total - output, provider_limit, output)
+    prompt = total - reserve
+    byte_limit = (min(ENDPOINT_VERIFIED_MAX_REQUEST_BYTES, prompt * ENDPOINT_VERIFIED_BYTES_PER_TOKEN)
+                  if source_first_enabled() else HARD_MAX_REQUEST_BYTES)
+    return RetryLimits(byte_limit, prompt, provider_limit, output)
 
 
 def apply_learned_limit(capture: object, body: dict[str, object],
@@ -138,16 +182,20 @@ def apply_learned_limit(capture: object, body: dict[str, object],
     if not isinstance(model, str):
         return
     known = learned_context_limit(capture.journal, endpoint, model, key)
-    output = body.get("max_tokens")
+    field = _output_field(body)
+    output = body.get(field)
     if known is None or type(output) is not int or output < 1:
         return
-    limits = learned_request_limits(known, output)
-    body["max_tokens"] = limits.max_output_tokens
+    limits = _limits_for_provider_wire(learned_request_limits(known, output))
+    body[field] = limits.max_output_tokens
     capture._capacity_retry_limits = limits
 
 
 def compact_tool_prose(body: dict[str, object]) -> None:
     """Keep every callable schema while removing prose before a bounded refit."""
+    from kernel_read_receipts import hero_source_evidence_enabled
+
+    legacy_descriptions = not hero_source_evidence_enabled()
     essential_descriptions = {
         "done": "Complete the task.",
         "edit": "Edit a file.",
@@ -186,7 +234,10 @@ def compact_tool_prose(body: dict[str, object]) -> None:
         strip_schema_prose(function.get("parameters"))
         description = function.get("description")
         if isinstance(description, str):
-            function["description"] = essential_descriptions.get(function.get("name"), "")
+            if legacy_descriptions or function.get("name") in essential_descriptions:
+                function["description"] = essential_descriptions.get(function.get("name"), "")
+            elif description:
+                function.pop("description")
 
 
 def retry_limits(request_bytes: int, prompt_tokens: int,
@@ -206,11 +257,10 @@ def retry_limits(request_bytes: int, prompt_tokens: int,
     if provider_limit_tokens is not None:
         total_limit = provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR
         if type(output_tokens) is int and output_tokens > 0:
-            output_limit = min(output_tokens, MAX_RETRY_OUTPUT_TOKENS,
-                               max(1, total_limit // 4))
-            if output_limit >= total_limit:
+            output_limit, reserve = _retry_output_reservation(total_limit, output_tokens)
+            if reserve >= total_limit:
                 raise ValueError("provider context limit has no prompt room")
-            token_limit = min(token_limit, total_limit - output_limit)
+            token_limit = min(token_limit, total_limit - reserve)
         else:
             token_limit = min(token_limit, max(1, total_limit))
     return RetryLimits(min(byte_limit, request_bytes - 1),
@@ -223,6 +273,7 @@ def reseal_capacity_retry(capture: object, original_body: dict[str, object],
                           limits: RetryLimits) -> tuple[dict[str, object], bytes, RetryLimits]:
     """Fit a fresh detached candidate and publish it only after full qualification."""
     from kernel_final_wire_allocation import build_qualified_request
+    from kernel_guaranteed_floor import FloorRequired
     from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
     from kernel_request_seal import RequestSealError, log_seal_violation
 
@@ -240,6 +291,12 @@ def reseal_capacity_retry(capture: object, original_body: dict[str, object],
         replacement._frame_candidate_inputs = None
         replacement._frame_candidate_measurement = None
         replacement._request_measurement = None
+        # The saved caller body already contains its precomposed host panels.
+        # Keep the receipt so retry qualification does not append them again.
+        # An exact-token expansion certifies only the prior wire. The retry
+        # keeps explicit ceilings but must establish its own measurement.
+        if getattr(replacement, "_working_set_recovery_exact", False):
+            replacement._working_set_recovery_exact = False
         replacement._capacity_retry_limits = ceiling
         replacement._capacity_retry_compact_tool_prose = compact
         active = getattr(runtime, "_active_capture", None)
@@ -253,19 +310,26 @@ def reseal_capacity_retry(capture: object, original_body: dict[str, object],
             runtime._active_capture = active
         return replacement, record
 
+    limits = _limits_for_provider_wire(limits)
+    output_field = _output_field(original_body)
     candidate_body = copy.deepcopy(original_body)
     if limits.max_output_tokens is not None:
-        candidate_body["max_tokens"] = limits.max_output_tokens
-    # Capacity recovery needs the schema-preserving compact surface in the
-    # protected-minimum case. Author it before the first full qualification so
-    # a rejected prose-heavy candidate does not pay for a second FrameFit5 fit.
-    compact_tool_prose(candidate_body)
+        candidate_body[output_field] = limits.max_output_tokens
+    # A source-first allocation weighs tool prose against the captured source.
+    # Legacy and unallocated requests compact prose before the first bounded fit.
+    certificate = getattr(capture, "_working_set_certificate", None)
+    compact_first = not getattr(getattr(certificate, "snapshot", None), "source_first", False)
+    if compact_first:
+        compact_tool_prose(candidate_body)
     try:
-        replacement, record = build(candidate_body, limits, compact=True)
-    except FrameFit5ImpossibleMinimum:
-        # The compact protected minimum can still exceed the provider ceiling.
-        # Lower the completion reserve only when it changes the candidate,
-        # then pass the result through the same fitter and seal.
+        replacement, record = build(candidate_body, limits, compact=compact_first)
+    except (FrameFit5ImpossibleMinimum, FloorRequired) as error:
+        from kernel_endpoint_size import ENDPOINT_SIZE
+
+        if _hero_retry_reservation(ENDPOINT_SIZE.context_tokens) is not None:
+            raise
+        # Give the minimal request more of the learned context when its initial
+        # output reserve leaves too little prompt room.
         previous_output = previous.measurement.output_tokens
         if previous_output < 2:
             raise
@@ -274,34 +338,43 @@ def reseal_capacity_retry(capture: object, original_body: dict[str, object],
                            limits.max_output_tokens or MAX_RETRY_OUTPUT_TOKENS)
         if limits.provider_limit_tokens is not None:
             output_limit = min(output_limit, max(1, limits.provider_limit_tokens // 4))
+        if isinstance(error, FloorRequired) and limits.max_output_tokens is not None:
+            output_limit = min(output_limit, max(1, limits.max_output_tokens // 4))
         if len(str(output_limit)) >= len(str(previous_output)):
             output_limit = min(output_limit, 10 ** (len(str(previous_output)) - 1) - 1)
         if output_limit < 1:
             raise
         fallback_body = copy.deepcopy(original_body)
-        fallback_body["max_tokens"] = output_limit
-        compact_tool_prose(fallback_body)
+        fallback_body[output_field] = output_limit
+        if compact_first:
+            compact_tool_prose(fallback_body)
         total_limit = (limits.provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR
                        if limits.provider_limit_tokens is not None else None)
         fallback_prompt_limit = limits.max_prompt_tokens
         if total_limit is not None:
-            fallback_prompt_limit = min(fallback_prompt_limit, total_limit - output_limit)
+            fallback_prompt_limit = min(
+                previous.measurement.prompt_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR,
+                total_limit - output_limit,
+            )
         fallback_limits = RetryLimits(
             limits.max_request_bytes, fallback_prompt_limit,
             limits.provider_limit_tokens, output_limit,
         )
         if fallback_body == candidate_body and fallback_limits == limits:
             raise
-        replacement, record = build(fallback_body, fallback_limits, compact=True)
+        replacement, record = build(fallback_body, fallback_limits, compact=compact_first)
         candidate_body = fallback_body
         limits = fallback_limits
+    total_limit = (limits.provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR
+                   if limits.provider_limit_tokens is not None else None)
+    reserved = record.measurement.output_tokens
+    if total_limit is not None:
+        reserved = max(reserved, _hero_retry_reservation(total_limit) or 0)
     if (len(record.wire) >= len(previous.wire)
             or len(record.wire) > limits.max_request_bytes
             or record.measurement.prompt_tokens is None
             or record.measurement.prompt_tokens > limits.max_prompt_tokens
-            or (limits.provider_limit_tokens is not None
-                and record.measurement.prompt_tokens + record.measurement.output_tokens
-                > limits.provider_limit_tokens * RETRY_NUMERATOR // RETRY_DENOMINATOR)):
+            or (total_limit is not None and record.measurement.prompt_tokens + reserved > total_limit)):
         log_seal_violation("capacity retry did not produce a smaller qualified request")
         raise RequestSealError("capacity retry did not produce a smaller qualified request")
     capture.__dict__.update(replacement.__dict__)

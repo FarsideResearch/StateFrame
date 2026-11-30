@@ -135,6 +135,21 @@ def test_cache_layout_and_checkpoint_capture_document_shipped_defaults():
                    and "on" in sentence.lower() for sentence in documented[name])
 
 
+def test_hero_visible_acceptance_features_are_on_in_shipped_profile():
+    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text(encoding="utf-8"))
+    documented = _documented()
+    for name in (
+        "STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE",
+        "STATEFRAME_GREEN_PARTIAL_DONE",
+        "STATEFRAME_SIBLING_CUE",
+        "STATEFRAME_VISIBLE_REFRESH",
+    ):
+        assert profile["switches"][name] == "on", name
+        assert any("default" in sentence.lower() and "r2hc3" in sentence.lower()
+                   and re.search(r"\bon\b", sentence.lower())
+                   for sentence in documented[name]), name
+
+
 def test_continuation_refusal_fixture_is_not_a_documented_switch():
     assert "STATEFRAME_REQUIRE_PINNED" not in _documented()
 

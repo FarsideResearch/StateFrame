@@ -6,6 +6,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +17,8 @@ import urllib.request
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE_COMMIT = "014bb2aded"
+BASE_COMMIT = "014bb2aded3f592c1490205d51a8854597700727"
+PREVIOUS_RELEASE = "626a0150d3556d3422a5cde8006490e95862bcb6"
 PROFILE_PATH = Path("src/stateframe/profiles/r2hc3.json")
 TASK = "Change VALUE from one to two in pkg/value.py and keep the module importable."
 PROMPT_BUDGET = 25000
@@ -58,7 +60,8 @@ def _cli_steps() -> list[dict[str, object]]:
     ]
 
 
-def _run_inputs(path: Path, tree: Path, switch: str, port: int):
+def _run_inputs(path: Path, tree: Path, switch: str, port: int, *,
+                profile_tree: Path | None = None, pageable: bool = False):
     # Use the scripted audit's fixture, profile overlay, and CLI arguments in
     # both transports so the runner derives the same public row and runtime.
     repo = path / "repo"
@@ -66,7 +69,10 @@ def _run_inputs(path: Path, tree: Path, switch: str, port: int):
         source = repo / relative
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(content, encoding="utf-8")
-    profile = json.loads((tree / PROFILE_PATH).read_text(encoding="utf-8"))
+    profile_source = profile_tree if profile_tree is not None else tree
+    profile = json.loads((profile_source / PROFILE_PATH).read_text(encoding="utf-8"))
+    if pageable:
+        profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     profile["switches"][SWITCH] = switch
     profile_path = path / "profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -103,14 +109,16 @@ def _wire_requests(run: Path) -> list[bytes]:
     return [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
 
 
-def _run_cli(path: Path, tree: Path, switch: str):
+def _run_cli(path: Path, tree: Path, switch: str, *, profile_tree: Path | None = None,
+             pageable: bool = False):
     from engine_run import run_monitored
     from stateframe.scripted_endpoint import serve
 
     script = _script()
     server = serve(script)
     try:
-        run, args = _run_inputs(path, tree, switch, server.server_port)
+        run, args = _run_inputs(path, tree, switch, server.server_port,
+                                profile_tree=profile_tree, pageable=pageable)
         result = run_monitored(
             [sys.executable, "-m", "stateframe", *args],
             env=_run_environment(path, tree), capture_output=True, text=True, expected_seconds=240,
@@ -118,6 +126,7 @@ def _run_cli(path: Path, tree: Path, switch: str):
         assert result.returncode == 0, result.stdout + result.stderr
         script.assert_consumed()
         requests = _wire_requests(run)
+        assert len(requests) == len(_cli_steps())
         assert [json.loads(body) for body in requests] == script.requests
         return requests, json.loads((run / "spec.json").read_text()), script.tokenize_calls
     finally:
@@ -141,13 +150,103 @@ def _deferred_panels(requests: list[bytes]) -> list[str]:
 
 
 def _assert_switch_on(requests: list[bytes]) -> None:
-    panels = _deferred_panels(requests)
-    assert any(
-        f"\n{PARTIAL_PANEL}\n- pkg/value.py" in panel
-        and "\n- pkg/value.py:1-" in panel
-        and PANEL not in panel
-        for panel in panels
-    )
+    source = _cli_files()["pkg/value.py"]
+    revision = hashlib.sha256(source.encode()).hexdigest()
+    # The fourth scripted response asks the host to read the entire file. The
+    # next actual provider request must receive a revision-bound, partial reply.
+    read_messages = json.loads(requests[4])["messages"]
+    call, = [call for row in read_messages for call in row.get("tool_calls", ())
+             if call["function"]["name"] == "read"
+             and json.loads(call["function"]["arguments"]).get("path") == "pkg/value.py"]
+    reply, = [row["content"] for row in read_messages if row.get("tool_call_id") == call["id"]]
+    header, marker, tail = reply.partition("\nVALUE = 1\n")
+    assert marker and revision in header
+    payload = marker[1:] + tail
+    assert 0 < len(payload) < len(source) and source.startswith(payload)
+
+    versions = {hashlib.sha256(text.encode()).hexdigest(): text
+                for text in (source, source.replace("VALUE = 1", "VALUE = 2", 1))}
+    proved_partial = False
+    for request in requests:
+        messages = json.loads(request)["messages"]
+        for panel in _deferred_panels([request]):
+            if f"\n{PARTIAL_PANEL}\n- pkg/value.py" not in panel:
+                continue
+            assert PANEL not in panel
+            ranges = re.findall(r"^- pkg/value\.py:(\d+)-(\d+) revision=sha256:([0-9a-f]{64})$",
+                                panel, re.MULTILINE)
+            assert ranges
+            for start, end, digest in ranges:
+                lines = versions[digest].splitlines(keepends=True)
+                low, high = int(start), int(end)
+                assert 1 <= low <= high < len(lines)
+                expected = "".join(lines[low - 1:high])
+                assert any(expected in str(row.get("content") or "") for row in messages)
+            proved_partial = True
+    assert proved_partial
+
+
+def _assert_current_off_delivery(historical, current, run):
+    from _journal import measurement_events
+
+    assert current[:4] == historical[:4]
+    assert len(historical) == len(current) == 7
+    old_bodies, new_bodies = ([json.loads(wire) for wire in wires] for wires in (historical, current))
+
+    def text(row):
+        return row.get("content") or ""
+
+    for index in range(4, 7):
+        old, new = old_bodies[index], new_bodies[index]
+        assert {k: v for k, v in new.items() if k != "messages"} == {
+            k: v for k, v in old.items() if k != "messages"}
+        if index == 4:
+            # The preceding request's menu is excluded from the source quote.
+            # Concrete overlap and the complete native read still reach the wire.
+            prefixes = ("[Current source: pkg/value.py]", "[Host fact]\nCurrent source bytes",
+                        "kept 3 selected source windows;")
+            prior_read, = [row for row in old["messages"] if row["role"] == "tool"]
+            current_read, = [row for row in new["messages"] if row["role"] == "tool"]
+            assert current_read == prior_read
+            source = _cli_files()["pkg/value.py"]
+            header, _continuation, delivered = text(current_read).split("\n", 2)
+            assert hashlib.sha256(source.encode()).hexdigest() in header
+            assert source.startswith(delivered) and 0 < len(delivered) < len(source)
+            windows = [text(row) for row in new["messages"]
+                       if text(row).startswith("[Current source: pkg/value.py]")]
+            old_windows = [row for row in old["messages"] if text(row).startswith("[Current source: pkg/value.py]")]
+            assert len(windows) == len(old_windows) > 0
+            for window in windows:
+                meta = json.loads(window.splitlines()[2])
+                assert meta["revision"] == "sha256:" + hashlib.sha256(source.encode()).hexdigest()
+                for extent in meta["ranges"]:
+                    lines = source.splitlines(keepends=True)
+                    expected = "".join(lines[extent["start_line"] - 1:extent["end_line"]])
+                    assert expected and expected in window
+        else:
+            # Fresh request authority supersedes the prior frozen repair menu
+            # after the edit and passing host check. The final tool surface is identical.
+            prefixes = ("[MODULE HEAD |", "[INITIALIZATION / CONSTRUCTION FACT]",
+                        "[StateFrame]\n", "[WIRE VOLATILE TAIL]")
+
+            def state(body):
+                frame, = [text(row) for row in body["messages"] if text(row).startswith("[StateFrame]\n")]
+                return json.loads(frame.split("\n", 1)[1])
+
+            prior, actual = state(old), state(new)
+            assert prior["state"]["submit_option"]["state"] == "NOT_READY"
+            assert actual["state"]["submit_option"] == {"state": "OPEN", "open": [], "uncertified": True}
+            assert actual["frame_hygiene"]["terminal_submit"] is True
+            assert "done" in {tool["function"]["name"] for tool in new["tools"]}
+        assert [row for row in old["messages"] if not text(row).startswith(prefixes)] == [
+            row for row in new["messages"] if not text(row).startswith(prefixes)]
+
+    events = list(measurement_events(run))
+    submissions = [i for i, row in enumerate(events) if row["kind"] == "request_submitted"]
+    assert len(submissions) == 7
+    assert any(row["kind"] == "check_receipt" and row.get("status") == "PASS"
+               and row.get("selector") == "tests/test_value.py"
+               for row in events[submissions[4]:submissions[5]])
 
 
 @pytest.mark.host_sandbox
@@ -157,17 +256,26 @@ def test_profile_switch_changes_provider_request_and_off_matches_untouched_base(
 
     base = pinned_tree(BASE_COMMIT, tmp_path_factory)
     base_requests, base_spec, base_tokenize = _run_cli(tmp_path / "base", base, "off")
-    off_requests, off_spec, off_tokenize = _run_cli(tmp_path / "off", ROOT, "off")
-    on_requests, on_spec, on_tokenize = _run_cli(tmp_path / "on", ROOT, "on")
+    off_requests, off_spec, off_tokenize = _run_cli(
+        tmp_path / "off", ROOT, "off", profile_tree=base, pageable=True)
+    on_requests, on_spec, on_tokenize = _run_cli(
+        tmp_path / "on", ROOT, "on", profile_tree=base, pageable=True)
+    previous = pinned_tree(PREVIOUS_RELEASE, tmp_path_factory)
+    previous_requests, previous_spec, _ = _run_cli(
+        tmp_path / "previous", previous, "off", profile_tree=base)
+    assert previous_spec["public_row"] == base_spec["public_row"]
+    assert previous_requests == base_requests
 
     assert base_spec["public_row"] == off_spec["public_row"] == on_spec["public_row"]
     assert off_spec["environment"][SWITCH] == "off"
     assert on_spec["environment"][SWITCH] == "on"
-    assert off_requests == base_requests
+    _assert_current_off_delivery(base_requests, off_requests, tmp_path / "off" / "run")
     assert any(PANEL in panel for panel in _deferred_panels(off_requests))
     assert all(PARTIAL_PANEL not in panel for panel in _deferred_panels(off_requests))
     _assert_switch_on(on_requests)
-    assert len(on_requests) == len(off_requests)
+    # Within the current release the opt-in changes only the accurate panel
+    # label, down to the physical bytes sent across all seven requests.
+    assert [wire.replace(PARTIAL_PANEL.encode(), PANEL.encode()) for wire in on_requests] == off_requests
 
     base_metrics = _request_metrics(base_requests)
     off_metrics = _request_metrics(off_requests)
@@ -188,14 +296,34 @@ def test_profile_switch_changes_provider_request_and_off_matches_untouched_base(
         print("TRUTHFUL_READ_PANEL_METRICS " + json.dumps(metrics, sort_keys=True), file=sys.stderr)
 
 
-def test_cli_request_builder_labels_partially_delivered_source(tmp_path):
-    run, args = _run_inputs(tmp_path, ROOT, "on", 8080)
+@pytest.mark.parametrize("pageable", [True, False], ids=["pageable", "shipped-whole-source"])
+def test_cli_request_builder_labels_partially_delivered_source(tmp_path, pageable):
+    run, args = _run_inputs(tmp_path, ROOT, "on", 8080, pageable=pageable)
     # The child installs process-wide state. Isolate that state while keeping
     # runner and child together inside the socket-free test process.
     result = subprocess.run(
         [sys.executable, "-B", __file__, *args], env=_run_environment(tmp_path, ROOT),
         capture_output=True, text=True, check=False,
     )
+    if not pageable:
+        from _journal import measurement_blob
+
+        assert result.returncode != 0 and not _wire_requests(run)
+        terminal = json.loads((run / "engine-result.json").read_bytes())["result"]
+        assert terminal["result"] == "BLOCKED"
+        suspension = terminal["suspension"]
+        assert suspension["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+        proof = suspension["proof"]
+        wire = json.loads(measurement_blob(run, suspension["minimum_policy_candidate_ref"])).encode()
+        assert proof["verified"] and proof["mandatory_only"]
+        assert len(wire) == proof["mandatory_bytes"] == suspension["floor_bytes"]
+        assert hashlib.sha256(wire).hexdigest() == proof["body_sha256"]
+        assert proof["measured_tokens"] > proof["token_cap"] == PROMPT_BUDGET
+        contents = [row.get("content") or "" for row in json.loads(wire)["messages"]]
+        for path, original in _cli_files().items():
+            assert any(text.startswith(f"[Current source: {path}]") and original in text
+                       for text in contents)
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     spec = json.loads((run / "spec.json").read_text())
     assert spec["environment"][SWITCH] == "on"

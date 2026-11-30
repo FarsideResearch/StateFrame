@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,13 +54,17 @@ def _requests(run: Path) -> list[bytes]:
     return [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
 
 
-def _execute(repo: Path, run: Path, script: Script, *extra: str, json_mode: bool = False):
+def _execute(repo: Path, run: Path, script: Script, *extra: str, json_mode: bool = False,
+             profile_reference: Path | None = None):
     server = serve(script)
     try:
         args = _run_args(repo, run, f"http://127.0.0.1:{server.server_port}/v1", *extra)
+        env = _environment({"STATEFRAME_HOME": str(run.parent / f"{run.name}-home")})
+        if profile_reference is not None:
+            args.extend(historical_profile_args(ROOT, profile_reference, env))
         if json_mode:
             args.append("--json")
-        result = _cli(args, env=_environment({"STATEFRAME_HOME": str(run.parent / f"{run.name}-home")}))
+        result = _cli(args, env=env)
         script.assert_consumed()
         return result
     finally:
@@ -121,26 +126,35 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
     with tarfile.open(fileobj=archive.stdout, mode="r|") as bundle:
         bundle.extractall(base)
     assert archive.wait() == 0
+
+    matched = tmp_path / "disabled-matched"
+    current = _execute(repo, matched, _script(), profile_reference=base)
+    assert current.returncode in (0, 1), current.stderr
+    results["disabled-matched"] = _requests(matched)
+
     base_script = _script()
     server = serve(base_script)
     try:
         baseline_run = tmp_path / "pinned"
-        result = _cli(_run_args(repo, baseline_run, f"http://127.0.0.1:{server.server_port}/v1"),
-                      env=_environment({"STATEFRAME_HOME": str(tmp_path / "pinned-home")}, source=base),
-                      source=base)
+        env = _environment({"STATEFRAME_HOME": str(tmp_path / "pinned-home")}, source=base)
+        args = _run_args(repo, baseline_run, f"http://127.0.0.1:{server.server_port}/v1")
+        args.extend(historical_profile_args(base, base, env))
+        result = _cli(args, env=env, source=base)
         assert result.returncode in (0, 1), result.stderr
         results["base"] = _requests(baseline_run)
         base_script.assert_consumed()
     finally:
         server.shutdown()
         server.server_close()
-    default_spec = json.loads((tmp_path / "disabled" / "spec.json").read_text(encoding="utf-8"))
-    assert default_spec["tool_settings"]["shell"] == "standard"
-    assert default_spec["tool_settings"]["shell_network"] == "loopback"
-    assert default_spec["tool_settings"]["host_authorization"] is None
-    assert "yolo" not in default_spec
-    assert all(results[name] for name in ("yolo", "explicit", "disabled", "base"))
-    assert results["yolo"] == results["explicit"] and results["disabled"] == results["base"]
+    for name in ("disabled", "disabled-matched", "pinned"):
+        default_spec = json.loads((tmp_path / name / "spec.json").read_text(encoding="utf-8"))
+        assert default_spec["tool_settings"]["shell"] == "standard"
+        assert default_spec["tool_settings"]["shell_network"] == "loopback"
+        assert default_spec["tool_settings"]["host_authorization"] is None
+        assert "yolo" not in default_spec
+    assert all(results.values())
+    assert results["yolo"] == results["explicit"]
+    assert results["disabled-matched"] == results["base"]
 
 
 def test_yolo_full_network_wire_parity_changes_head_context_and_tail(tmp_path):

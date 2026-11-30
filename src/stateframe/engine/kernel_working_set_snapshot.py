@@ -5,18 +5,26 @@ runtime, workspace, environment, journal, clock or residency index.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Literal
-from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+from typing import TYPE_CHECKING, Literal
 
 if __package__:
+    from .kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
     from .kernel_read_receipts import ReceiptIdentity, DecodedSpan, line_digests_with_numbers
 else:
+    from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
     from kernel_read_receipts import ReceiptIdentity, DecodedSpan, line_digests_with_numbers
+
+if TYPE_CHECKING:
+    if __package__:
+        from .kernel_working_set_paging import PageWitness, SourcePage, TaskPage
+    else:
+        from kernel_working_set_paging import PageWitness, SourcePage, TaskPage
 
 
 def digest(data: bytes) -> str:
@@ -25,8 +33,9 @@ def digest(data: bytes) -> str:
 
 class SnapshotConstructionError(ValueError):
     """Typed incomplete-authority diagnostic, never a live suspension."""
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, detail: str = "") -> None:
         self.reason = reason
+        self.detail = detail
         super().__init__(reason)
 
 
@@ -48,6 +57,10 @@ class SourceSlot:
     # Each carrier contains exactly one captured interval; never merge pages.
     capture_ids: tuple[str, ...] = ()
     payload_start: int | None = None
+    # Anchor-independent model-window rendering used only when another source
+    # in the same request is degraded; excluded from ordinary repr digests.
+    degraded_page: str | None = field(default=None, repr=False)
+    degraded_payload_start: int | None = field(default=None, repr=False)
     previous_mode: str | None = None
     # An identical closure interval can supply its existing user-role grammar
     # when the captured native tool result is no longer in the newest exchange.
@@ -89,6 +102,17 @@ class SourceSlot:
             if (type(self.payload_start) is not int or self.payload_start < 0
                     or raw[self.payload_start:self.payload_start + len(payload)] != payload):
                 raise ValueError("source payload interval differs")
+        if self.degraded_page is None:
+            if self.degraded_payload_start is not None:
+                raise ValueError("degraded payload offset lacks a carrier")
+        else:
+            if not isinstance(self.degraded_page, str):
+                raise ValueError("degraded carrier must be text")
+            raw, payload = self.degraded_page.encode(), self.payload.encode()
+            if (type(self.degraded_payload_start) is not int or self.degraded_payload_start < 0
+                    or raw[self.degraded_payload_start:
+                        self.degraded_payload_start + len(payload)] != payload):
+                raise ValueError("degraded source payload interval differs")
         if self.standalone_page is None:
             if self.standalone_payload_start is not None:
                 raise ValueError("standalone payload lacks a carrier")
@@ -137,6 +161,25 @@ class PreparationSnapshot:
     # default out of repr/digests so the llama.cpp default path stays identical.
     provider_reasoning_effort: str | None = field(default=None, repr=False)
     truthful_read_panels: bool = field(default=False, repr=False)
+    page_witnesses: tuple[PageWitness, ...] = field(default=(), repr=False)
+    paging_active: bool = field(default=False, repr=False)
+    source_pages: tuple[SourcePage, ...] = field(default=(), repr=False)
+    task_page: TaskPage | None = field(default=None, repr=False)
+    # Fresh captures may use an exact prefix page only under the explicit byte-wall switch.
+    byte_wall_degraded_slots: tuple[str, ...] = field(default=(), repr=False)
+    # Sources that may page under pressure, including capture debt and
+    # closure windows. Keep the historical field name for snapshot digests.
+    degrade_due_keys: tuple[str, ...] = field(default=(), repr=False)
+    # Selected prefix lengths in Unicode code points, bound by the certificate.
+    degrade_excerpts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
+    guaranteed_floor: bool = field(default=False, repr=False)
+    omission_notice: bool = field(default=False, repr=False)
+    recent_source_keys: tuple[str, ...] = field(default=(), repr=False)
+    source_first: bool = field(default=False, repr=False)
+    public_check_output: str = field(default="", repr=False)
+    hero_source_evidence: bool = field(default=False, repr=False)
+    expected_output_tokens: int | None = field(default=None, repr=False)
+    omitted_wire_facts: bool = field(default=False, repr=False)
 
     @property
     def slots(self) -> tuple[SourceSlot, ...]:
@@ -146,8 +189,33 @@ class PreparationSnapshot:
     def logical_ordinal(self) -> int:
         return self.due_ordinal
 
+    def __getstate__(self):
+        state = vars(self).copy()
+        if not self.degrade_excerpts:
+            state.pop("degrade_excerpts", None)
+        if not self.degrade_due_keys:
+            state.pop("degrade_due_keys", None)
+        if not self.guaranteed_floor:
+            state.pop("guaranteed_floor", None)
+        if not self.omission_notice:
+            state.pop("omission_notice", None)
+        if not self.recent_source_keys:
+            state.pop("recent_source_keys", None)
+        if not self.source_first:
+            state.pop("source_first", None)
+        if not self.public_check_output:
+            state.pop("public_check_output", None)
+        if not self.hero_source_evidence:
+            state.pop("hero_source_evidence", None)
+        if self.expected_output_tokens is None:
+            state.pop("expected_output_tokens", None)
+        if not self.omitted_wire_facts:
+            state.pop("omitted_wire_facts", None)
+        return state
+
     def __post_init__(self) -> None:
-        for name in ("sources", "protected_paths", "deferred_paths", "layouts"):
+        for name in ("sources", "protected_paths", "deferred_paths", "layouts",
+                     "degrade_due_keys"):
             value = getattr(self, name)
             if not isinstance(value, (list, tuple)):
                 raise ValueError("snapshot sequence must be finite")
@@ -193,8 +261,23 @@ class PreparationSnapshot:
                 or self.reasoning_mode not in {"on", "off", "passthrough"}
                 or not isinstance(self.recovery_schema, bytes)
                 or type(self.recovery_allowed) is not bool
-                or type(self.recovery_owner_allowed) is not bool):
+                or type(self.recovery_owner_allowed) is not bool
+                or type(self.guaranteed_floor) is not bool):
             raise ValueError("invalid preparation snapshot")
+        if (len(set(self.degrade_due_keys)) != len(self.degrade_due_keys)
+                or not set(self.degrade_due_keys) <= {
+                    slot.key for slot in self.sources
+                    if slot.state in {"DUE", "RESIDENT", "DEGRADED", "CLOSURE", "PLAN"}}):
+            raise ValueError("degradation must name unique pageable slots")
+        excerpts = tuple(tuple(row) for row in self.degrade_excerpts)
+        if excerpts:
+            lengths = {slot.key: len(slot.payload) for slot in self.sources
+                       if slot.key in self.degrade_due_keys}
+            if (any(len(row) != 2 or row[0] not in lengths or type(row[1]) is not int
+                    or not 0 < row[1] < lengths[row[0]] for row in excerpts)
+                    or len(dict(excerpts)) != len(excerpts)):
+                raise ValueError("degraded excerpts must be strict captured prefixes")
+        object.__setattr__(self, "degrade_excerpts", excerpts)
         indexes = self.truth_message_indexes
         if indexes is None:
             # Direct snapshot callers have no captured suffix ownership. Only
@@ -204,7 +287,8 @@ class PreparationSnapshot:
                 or any(type(i) is not int or not 0 <= i < len(body["messages"]) for i in indexes)):
             raise ValueError("invalid delivery-truth ownership")
         object.__setattr__(self, "truth_message_indexes", tuple(indexes))
-        for name in ("frame_limit", "context_limit", "output_tokens", "insertion_index"):
+        for name in ("frame_limit", "context_limit", "output_tokens", "insertion_index",
+                     "expected_output_tokens"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError("invalid snapshot optional limit")
@@ -220,6 +304,33 @@ class PreparationSnapshot:
                 for row in self.current_revisions)
                 or len(dict(self.current_revisions)) != len(self.current_revisions)):
             raise ValueError("invalid current revision bindings")
+        if (type(self.paging_active) is not bool
+                or not isinstance(self.page_witnesses, tuple)
+                or not isinstance(self.source_pages, tuple)
+                or not isinstance(self.byte_wall_degraded_slots, tuple)
+                or len(set(self.byte_wall_degraded_slots)) != len(self.byte_wall_degraded_slots)
+                or not all(isinstance(key, str) and key for key in self.byte_wall_degraded_slots)
+                or (not self.paging_active and
+                    (self.page_witnesses or self.source_pages or self.task_page is not None
+                     or self.byte_wall_degraded_slots))):
+            raise ValueError("invalid frozen paging authority")
+        if self.paging_active:
+            if __package__:
+                from .kernel_working_set_paging import PageWitness, SourcePage, TaskPage
+            else:
+                from kernel_working_set_paging import PageWitness, SourcePage, TaskPage
+            if (any(type(page) is not SourcePage for page in self.source_pages)
+                    or any(type(witness) is not PageWitness for witness in self.page_witnesses)
+                    or self.page_witnesses != tuple(page.witness for page in self.source_pages)
+                    or len({w.parent_slot_id for w in self.page_witnesses}) != len(self.page_witnesses)
+                    or not {w.parent_slot_id for w in self.page_witnesses} <=
+                    {slot.key for slot in self.sources}
+                    or not set(self.byte_wall_degraded_slots) <=
+                    {w.parent_slot_id for w in self.page_witnesses}
+                    or any((slot := next(s for s in self.sources if s.key == key)).state != "DUE"
+                           or slot.recovery_pin for key in self.byte_wall_degraded_slots)
+                    or (self.task_page is not None and type(self.task_page) is not TaskPage)):
+                raise ValueError("invalid page witness inventory")
 
     @property
     def snapshot_digest(self) -> str:
@@ -228,6 +339,26 @@ class PreparationSnapshot:
             extra += f"protected_ranges={self.protected_ranges!r}"
         if self.truthful_read_panels:
             extra += "truthful_read_panels=True"
+        if self.paging_active:
+            if __package__:
+                from .kernel_working_set_render import snapshot_digest
+            else:
+                from kernel_working_set_render import snapshot_digest
+            extra += snapshot_digest(self)
+        if self.degrade_excerpts:
+            extra += f"degrade_excerpts={self.degrade_excerpts!r}"
+        if self.guaranteed_floor:
+            extra += "guaranteed_floor=True"
+        if self.public_check_output:
+            extra += f"public_check_output={self.public_check_output!r}"
+        if self.expected_output_tokens is not None:
+            extra += f"expected_output_tokens={self.expected_output_tokens}"
+        if self.omitted_wire_facts:
+            extra += "omitted_wire_facts=True"
+        if self.degrade_due_keys:
+            extra += "degraded_pages=" + repr(tuple(
+                (slot.key, slot.degraded_page, slot.degraded_payload_start)
+                for slot in self.sources if slot.degraded_page is not None))
         return digest((repr(self) + extra).encode())
 
     @property
@@ -256,6 +387,8 @@ def _canonical_truth_indexes(messages):
 def _merge_source(sources, proposed):
     """Keep read lifecycle authority while retaining identical closure grammar."""
     for index, slot in enumerate(sources):
+        if slot.capture_ids and proposed.kind == "task_source":
+            continue
         if (slot.identity.path == proposed.identity.path
                 and slot.identity.revision == proposed.identity.revision
                 and slot.identity.first_line == proposed.identity.first_line
@@ -266,8 +399,41 @@ def _merge_source(sources, proposed):
             if slot.capture_ids:
                 sources[index] = replace(slot, standalone_page=proposed.page,
                                          standalone_payload_start=proposed.payload_start)
+            elif proposed.kind == "task_source":
+                sources[index] = proposed
             return
     sources.append(proposed)
+
+
+def _replaceable_read_panel(message, sources, fresh_revisions):
+    """Match an owned standalone read panel to an exact captured subrange."""
+    if __package__:
+        from .kernel_read_exec import _visible_read_page
+    else:
+        from kernel_read_exec import _visible_read_page
+
+    content = message.get("content")
+    page = _visible_read_page(content)
+    if page is None:
+        return False
+    if page["path"] in fresh_revisions and fresh_revisions[page["path"]] != page["revision"]:
+        return True
+    start, end = page["start_line"], page["end_line"]
+    if page["start_column"] != 0:
+        return False
+    payload = content.split("\n", 2)[2].splitlines(keepends=True)
+    if len(payload) < end - start + 1:
+        return False
+    payload = payload[:end - start + 1]
+    if page["end_column"] is not None:
+        payload[-1] = payload[-1][:page["end_column"]]
+    return any(
+        slot.identity.path == page["path"] and slot.identity.revision == page["revision"]
+        and slot.identity.first_line <= start <= end <= slot.identity.last_line
+        and slot.payload.splitlines(keepends=True)[
+            start - slot.identity.first_line:end - slot.identity.first_line + 1] == payload
+        for slot in sources if (slot.capture_ids or slot.kind == "task_source")
+        and slot.identity.lossy_span is None)
 
 
 def _check_output_paths(output: str, runtime: object, editable: set[str]) -> set[str]:
@@ -343,10 +509,38 @@ def _freeze_grep_digests(exchange, owner) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(bindings))
 
 
+
+def _split_task_scaffolding(messages, task_index, frame_index, runtime):
+    """Move host-added orientation out of the task's protected goal row."""
+    row = getattr(runtime.owner, "task_row", None)
+    goal = row.get("msg") if isinstance(row, Mapping) else None
+    content = messages[task_index].get("content")
+    if not isinstance(goal, str) or not goal or not isinstance(content, str):
+        return False
+    goal_text = "Task: " + goal
+    if not content.startswith(goal_text + "\n"):
+        return False
+    if __package__:
+        from .kernel_stateframe_framefit5 import _state_payload, _serialize_state_message
+    else:
+        from kernel_stateframe_framefit5 import _state_payload, _serialize_state_message
+
+    if frame_index is not None:
+        payload, state = _state_payload(messages[frame_index])
+        identity = state["framefit5"].get("task")
+        if isinstance(identity, dict):
+            identity["sha256"] = digest(goal_text.encode())
+            messages[frame_index] = {
+                **messages[frame_index], "content": _serialize_state_message(payload)}
+    messages[task_index] = {**messages[task_index], "content": goal_text}
+    messages.insert(task_index + 1, {"role": "user", "content": content[len(goal_text):].lstrip("\n")})
+    return True
+
+
 def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                        prompt_limit: int = 33_344, frame_limit: int | None = None,
                        layouts=("plain",), dialect="llama.cpp",
-                       reasoning_mode="on") -> PreparationSnapshot:
+                       reasoning_mode="on", source_first=False, read_reservation=False) -> PreparationSnapshot:
     """Detach authoritative captures and canonical closure windows once.
 
     Existing source parsers identify host-owned windows. User/tool prose is
@@ -357,6 +551,10 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
     provider_effort = (normalized_reasoning_effort()
                        if dialect == "openai-strict" else None)
     from kernel_measurement import _read_journal_blob
+    if __package__:
+        from .kernel_read_receipts import hero_source_evidence_enabled
+    else:
+        from kernel_read_receipts import hero_source_evidence_enabled
     from kernel_read_reuse_visibility import editable_read_paths
     from kernel_request_source_window import (parse_model_source_window, parse_window,
                                               _model_window_segments, _window_segments)
@@ -410,8 +608,22 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
         raise SnapshotConstructionError("SOURCE_SNAPSHOT_UNSTABLE")
     fixed = []
     truth_indexes = []
-    owned_truth = {i for i in _canonical_truth_indexes(messages)
-                   if i < (suffix_start if suffix else boundary)}
+    owned_truth = {i for i in _canonical_truth_indexes(messages) if i < suffix_start}
+    if not owned_truth:
+        if __package__:
+            from .kernel_stable_wire_ownership import request_frame_index
+        else:
+            from kernel_stable_wire_ownership import request_frame_index
+        try:
+            owned_truth.add(request_frame_index(messages,
+                capture=getattr(runtime, "_active_capture", None), exchange_start=boundary))
+        except ValueError:
+            pass
+    read_contract = getattr(getattr(runtime, "_active_capture", None),
+                            "read_contract_wire_capsule", None)
+    if isinstance(read_contract, str):
+        owned_truth.update(i for i in range(suffix_start)
+                           if messages[i] == {"role": "user", "content": read_contract})
     # Tail ownership is positional, after the newest exchange. A suffix can
     # quote the same marker and must not hide or acquire the real tail owner.
     if (messages and len(messages) - 1 >= boundary
@@ -419,44 +631,116 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
             and str(messages[-1].get("content", "")).startswith("[WIRE VOLATILE TAIL]")):
         owned_truth.add(len(messages) - 1)
     revisions = {}
+    fresh_revisions = (
+        {slot.identity.path: slot.identity.revision for slot in sources if slot.state == "DUE"}
+        if source_first else {}
+    )
     # Typed current revision observations survive even when their source body
     # was not selected into the legacy source panel.
     owner_actions = None
     pending_site_paths = set()
+    reserved_site_ranges = set()
+    due_read_revisions = {slot.identity.path: slot.identity.revision for slot in sources
+                          if slot.state == "DUE" and slot.capture_ids}
+    recent_paths = set()
+    edited_paths = set()
+    turn = getattr(getattr(runtime, "_active_capture", None), "step", None)
     for index in sorted(owned_truth):
         message = messages[index]
         content = str(message.get("content", ""))
         if not content.startswith("[StateFrame]\n"):
             continue
         frame = json.loads(content.split("\n", 1)[1]).get("state", {}).get("framefit5", {})
+        edited_paths.update(row["file"] for row in frame.get("applied_edits", ())
+                            if isinstance(row, dict) and isinstance(row.get("file"), str))
+        if type(turn) is int:
+            recent_paths.update(row["file"] for row in frame.get("applied_edits", ())
+                if isinstance(row, dict) and isinstance(row.get("file"), str)
+                and type(row.get("turn")) is int and turn - 3 <= row["turn"] < turn)
         for fact in frame.get("read_facts", ()):
             if isinstance(fact, dict) and isinstance(fact.get("current_revision"), str):
                 revisions[fact.get("path")] = fact["current_revision"]
         sites = list(frame.get("open_sites", ()))
         if isinstance(frame.get("next_site"), dict):
             sites.append(frame["next_site"])
-        pending_site_paths.update(site["path"] for site in sites
-            if isinstance(site, dict) and isinstance(site.get("path"), str))
+        for site in sites:
+            if not isinstance(site, dict) or not isinstance(path := site.get("path"), str):
+                continue
+            bounds = site.get("lines")
+            # A last-read hint locates a source window. It does not reserve
+            # the rest of that file against the next read. Explicit edit
+            # inventory, queued edits and failing checks still protect paths.
+            # The actual send must honor the same range as the admission
+            # quote once a matching read was committed at this revision.
+            captured_site = path in due_read_revisions and due_read_revisions[path] == site.get("revision")
+            if ((read_reservation or captured_site) and site.get("source") == "last_read_or_edit_region"
+                    and isinstance(bounds, dict) and type(low := bounds.get("start")) is int
+                    and type(high := bounds.get("end")) is int and 1 <= low <= high):
+                reserved_site_ranges.add((path, low, high))
+            else:
+                pending_site_paths.add(path)
         actions = frame.get("owner_protocol", {}).get("admitted_actions")
         if isinstance(actions, list):
             owner_actions = tuple(actions)
     plan = getattr(runtime, "_request_source_closure", None)
+    for path, revision in fresh_revisions.items():
+        if path not in edited_paths:
+            revisions[path] = revision
     deferred = set(plan.get("deferred_paths", ())) if isinstance(plan, dict) else set()
+    check_output = ""
+    whole_revisions = {}
+    hero_source_evidence = source_first and hero_source_evidence_enabled()
+    if hero_source_evidence:
+        if __package__:
+            from .kernel_visible_refresh import public_check_evidence, public_check_output
+            from .kernel_working_set_windows import whole_task_windows
+        else:
+            from kernel_visible_refresh import public_check_evidence, public_check_output
+            from kernel_working_set_windows import whole_task_windows
+
+        test_paths, check = public_check_evidence(runtime)
+        check_output = public_check_output(runtime, check)
+        for slot in whole_task_windows(runtime, test_paths, edited_paths, sources):
+            whole_revisions[slot.identity.path] = slot.identity.revision
+            _merge_source(sources, slot)
+        revisions.update(whole_revisions)
     from kernel_request_diet import truthful_read_panels_enabled
     from kernel_request_source_window import (
         DEFERRED_SOURCE_NOTICE_HEADER, DEFERRED_SOURCE_RANGES_LABEL, _DEFERRED_SOURCE_PATHS_LABEL,
     )
 
     insertion = None
+    ownership = None
+    reserved_pages = {slot.page for slot in sources if slot.capture_ids} if read_reservation else set()
+    if source_first or read_reservation:
+        if __package__:
+            from .kernel_stable_wire_ownership import request_frame_index, request_ownership
+        else:
+            from kernel_stable_wire_ownership import request_frame_index, request_ownership
+        active = getattr(runtime, "_active_capture", None)
+        try:
+            frame_index = request_frame_index(messages, capture=active, exchange_start=boundary)
+            ownership = request_ownership(messages, frame_index, capture=active, exchange_start=boundary)
+        except ValueError:
+            pass
     for index, message in enumerate(messages):
         content = message.get("content")
         if suffix_start <= index < boundary and suffix:
             fixed.append(message)
             continue  # opaque user ownership outranks every host/source grammar
+        if ownership is not None and ownership.host_owned(index) and message.get("role") == "user":
+            if (reserved_pages and set(message) == {"role", "content"}
+                    and isinstance(content, str) and content in reserved_pages):
+                continue  # The corresponding frozen slot owns this entire reserved carrier.
+            if source_first and _replaceable_read_panel(message, sources, fresh_revisions | whole_revisions):
+                continue
         metadata = ((parse_model_source_window(content) or parse_window(content))
                     if message.get("role") == "user" and index < boundary else None)
         if isinstance(metadata, dict) and metadata.get("ranges"):
             path, revision = metadata["path"], metadata["revision"]
+            observed = whole_revisions.get(path, fresh_revisions.get(path, revision))
+            if observed != revision:
+                continue
             if path in revisions and revisions[path] != revision:
                 raise ValueError("source window differs from current revision observation")
             revisions[path] = revision
@@ -479,12 +763,15 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                 key = "closure:" + digest((path + revision + str(first) + str(last) + payload).encode())
                 from kernel_working_set_windows import render_frozen_span
                 page, payload_start = render_frozen_span(metadata, descriptor, payload)
+                degraded_page, degraded_payload_start = render_frozen_span(
+                    metadata, descriptor, payload, stable_handle=True)
                 digests, numbers = line_digests_with_numbers(payload, first)
                 ordinal = max((s.admission_ordinal for s in sources), default=0) + 1
                 _merge_source(sources, SourceSlot(key, (key,), identity, payload, page, digests, numbers,
                     json.dumps({"path": path, "start_line": first, "end_line": last}).encode(),
                     ordinal, 0, "CLOSURE", kind="tests" if path.startswith("tests/") else "context",
-                    payload_start=payload_start))
+                    payload_start=payload_start, degraded_page=degraded_page,
+                    degraded_payload_start=degraded_payload_start))
             continue
         if index < boundary and message.get("role") == "user" and isinstance(content, str):
             if content.startswith(DEFERRED_SOURCE_NOTICE_HEADER):
@@ -495,6 +782,7 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                         break
                 continue
             if content.startswith(("[Host fact]\n", "[Source page deferred]\n",
+                                   "[Source read degraded for request size]\n",
                                    "[Source coverage]\n")) or content.startswith("kept "):
                 continue
         if index == boundary:
@@ -507,7 +795,14 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
     if insertion is None:
         insertion = next((i + 1 for i in truth_indexes
             if str(fixed[i].get("content", "")).startswith("[StateFrame]\n")), len(fixed))
-    from kernel_working_set_windows import frozen_plan_windows, frozen_embedded_windows
+    if __package__:
+        from .kernel_working_set_windows import (
+            frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
+        )
+    else:
+        from kernel_working_set_windows import (
+            frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
+        )
     # Include capture duplicates as presentation proposals. _merge_source keeps
     # the retained obligation's mode/domain; a closure cannot promote it.
     proposed, plan_revisions = frozen_plan_windows(runtime,
@@ -521,6 +816,15 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
             [messages[i] for i in sorted(owned_truth)], tuple(sources), revisions)
         sources.extend(embedded)
         revisions.update(embedded_revisions)
+    if hero_source_evidence and any(slot.kind == "task_source" for slot in sources):
+        # System and task remain the preface. Whole-file evidence precedes the
+        # frame, other host panels and the native exchange.
+        task_index = next((i for i, row in enumerate(fixed) if row.get("role") == "user"), None)
+        if task_index is not None:
+            frame_index = insertion - 1 if insertion - 1 in truth_indexes else None
+            insertion = task_index + 1
+            if _split_task_scaffolding(fixed, task_index, frame_index, runtime):
+                truth_indexes = [index + (index >= insertion) for index in truth_indexes]
     frozen["messages"] = fixed
     # Protection follows the pending edit surface, rather than every file the
     # workspace-wide edit authority would permit modifying.
@@ -555,11 +859,26 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                 output = str(check.get("stdout", "")) + "\n" + str(check.get("stderr", ""))
                 protected.update(_check_output_paths(output, runtime, editable))
                 break
+    recent = set()
+    if state is not None:
+        recent = {entry.obligation_id for entry in state.active_obligations()
+                  if state.next_due_ordinal - 3 <= entry.due_ordinal}
+    recent.update(slot.key for slot in sources if slot.identity.path in recent_paths)
+    if source_first:
+        refreshed = refreshed_read_windows(runtime, captures.values(), edited_paths, sources, revisions)
+        sources.extend(refreshed)
+        recent.update(slot.key for slot in refreshed)
+        recent.update(slot.key for slot in sources if slot.kind == "task_source")
+        for slot in sources:
+            if slot.capture_ids:
+                revisions.setdefault(slot.identity.path, slot.identity.revision)
     return PreparationSnapshot(json.dumps(frozen).encode(), tuple(sources), request_id,
         state.next_due_ordinal if state is not None else 1, byte_cap,
         tuple(sorted(protected)), tuple(sorted(revisions.items())), tuple(sorted(deferred)),
         prompt_limit, frame_limit, layouts=tuple(layouts), insertion_index=insertion,
         dialect=dialect, reasoning_mode=reasoning_mode,
+        protected_ranges=tuple(sorted((path, low, high) for path, low, high in reserved_site_ranges
+                                      if _safe_framefit_path(path) == path and (not editable or path in editable))),
         truth_message_indexes=tuple(truth_indexes),
         grep_result_digests=_freeze_grep_digests(exchange, getattr(runtime, "owner", None)),
         recovery_allowed=any(isinstance(t, dict) and isinstance(t.get("function"), dict)
@@ -569,4 +888,6 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
             for t in frozen.get("tools", ()) if isinstance(t, dict)
             and isinstance(t.get("function"), dict) and t["function"].get("name") == "read"), b""),
         provider_reasoning_effort=provider_effort,
-        truthful_read_panels=truthful_read_panels_enabled())
+        truthful_read_panels=truthful_read_panels_enabled(),
+        recent_source_keys=tuple(sorted(recent)), source_first=source_first,
+        public_check_output=check_output, hero_source_evidence=hero_source_evidence)

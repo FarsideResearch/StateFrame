@@ -408,7 +408,7 @@ def test_server_faults_keep_the_current_retry_schedule(
     assert retries[0].get("retry_delay_seconds") == POLICY.transport_delay(1), retries[0]
 
 
-@pytest.mark.parametrize("status", [408])
+@pytest.mark.parametrize("status", [408, 422])
 def test_other_contract_statuses_keep_the_harness_error_text(tmp_path: Path, status: int) -> None:
     exit_code, summary, events, output, requests = _run_cli(tmp_path, (status, None))
     assert exit_code == 2 and len(requests) == 1, output
@@ -419,6 +419,7 @@ def test_other_contract_statuses_keep_the_harness_error_text(tmp_path: Path, sta
     assert f"HTTP {status}" in terminal["error_message"]
     assert "provider returned" not in terminal["error_message"]
     assert not [row for row in events if row.get("kind") == "provider_error"]
+    assert not [row for row in events if row.get("kind") == "turn_contract_rebuilt"]
 
 
 @pytest.mark.parametrize(("body", "detail"), [
@@ -456,6 +457,7 @@ def test_relay_timeout_labels_keep_their_transport_error_class(
     transport = [row for row in events if row.get("kind") == "transport_error"][-1]
     assert transport["relay_error"] == relay_error
     assert not [row for row in events if row.get("kind") == "provider_error"]
+    assert not [row for row in events if row.get("kind") == "turn_contract_rebuilt"]
 
 
 def test_genuine_request_seal_violation_remains_harness_contract() -> None:

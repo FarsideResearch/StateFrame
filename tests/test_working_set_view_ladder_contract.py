@@ -45,8 +45,9 @@ def test_non_on_values_preserve_ladder_switch_and_order(monkeypatch, allocator, 
 
     result = apply_view_ladder_contract(
         b"request", ladder_enabled=ladder_enabled, pre_trim=pre_trim, apply_views=apply_views)
-    assert result == (b"request/trimmed/views" if ladder_enabled else b"request")
-    assert calls == (["pre_trim", "apply_views"] if ladder_enabled else [])
+    apply_legacy_ladder = ladder_enabled and allocator is not None
+    assert result == (b"request/trimmed/views" if apply_legacy_ladder else b"request")
+    assert calls == (["pre_trim", "apply_views"] if apply_legacy_ladder else [])
 
 
 @pytest.mark.parametrize("enabled", [False, True])

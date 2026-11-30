@@ -1,0 +1,40 @@
+from dataclasses import FrozenInstanceError
+import unittest
+
+from quota_core import InvalidPolicy, QuotaPolicy
+
+
+class QuotaPolicyTests(unittest.TestCase):
+    def test_zero_limit_and_positive_window_are_valid(self):
+        policy = QuotaPolicy(limit=0, window_seconds=1)
+        self.assertEqual(policy.limit, 0)
+        self.assertEqual(policy.window_seconds, 1)
+
+    def test_negative_limit_is_rejected(self):
+        with self.assertRaises(InvalidPolicy):
+            QuotaPolicy(limit=-1, window_seconds=60)
+
+    def test_boolean_and_fractional_limits_are_rejected(self):
+        for limit in (True, False, 1.5, "3"):
+            with self.subTest(limit=limit), self.assertRaises(InvalidPolicy):
+                QuotaPolicy(limit=limit, window_seconds=60)
+
+    def test_zero_negative_or_non_integer_window_is_rejected(self):
+        for seconds in (0, -60, True, 3.5, "60"):
+            with self.subTest(seconds=seconds), self.assertRaises(InvalidPolicy):
+                QuotaPolicy(limit=3, window_seconds=seconds)
+
+    def test_policy_is_immutable(self):
+        policy = QuotaPolicy(limit=3, window_seconds=60)
+        with self.assertRaises(FrozenInstanceError):
+            policy.limit = 4
+
+    def test_large_integer_limits_keep_exact_integer_values(self):
+        limit = 10**40 + 7
+        policy = QuotaPolicy(limit=limit, window_seconds=60)
+        self.assertEqual(policy.limit, limit)
+        self.assertEqual(policy.limit - 3, 10**40 + 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

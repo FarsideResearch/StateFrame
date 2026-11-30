@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.10.10 (2026-11-29)
+
+- Fresh pages from the same read batch take priority over optional copies of older source when the engine fits the next provider request.
+- A read that resumes at a revision-bound cursor keeps the measured prefix that fits the next request, even when the tool menu has been shortened.
+- Workers wait for the unit policy to finish loading before reading their file and tool permissions. A concurrent import could previously stop a run before its first request.
+- Unbounded runs now count completed native tool calls toward the existing no-progress limit. Repeated completion refusals on an unchanged workspace can end the run as `STALLED`.
+- A symbol lookup can finish without an edit. When an architecture observation uses a read whose lines already appear in a source window, the journal can verify delivery against the submitted request.
+- Reducing the reserved reply size now reprices outstanding reads before the request is sealed. A recent test failure and its native tool reply stay available if the final request can carry both.
+
+- A final request refit preserves the read handle for a paged task. Automatic checks that exceed their attempt budget leave the last observed test verdict intact.
+- When a mutation writer resumes after a crash, its committed edits reach the active workcopy at the recorded dispatch. The writer runs once, including when a checkpoint resumes from before the edit.
+- On providers that report context size through slot records, a warm start reuses the smallest verified slot size. Conflicting capacity evidence triggers a fresh probe.
+- Optional CSV report denominators now use the same provider window and expected output reserve as the source request. A failed preview leaves the ordinary read available.
+- After a check passes, a repair request can still wait for a background job or call an authorized inspection tool. An evidence pin preserves check failure details when an additional requirement row exceeds its byte budget. The pin lists omitted requirement IDs and how to retrieve them.
+- A file written by a declared check no longer counts as the requested repair. The check output stays in the workspace, and an actual source edit can still satisfy submission.
+- Task preparation reports an undecodable Python check by path for both named checks and automatic discovery. Python source with a valid coding declaration keeps its declared encoding.
+- When a request is tight on space, the allocator tries shorter tool descriptions before trimming the latest tool reply. Once a normal request uses the shorter menu, later requests keep it. A provider capacity retry can still shorten its menu for that request alone.
+- In small contexts, the legacy allocator now measures a shorter tool menu before refusing the minimum request. The tool arguments, latest failure evidence and continuation limits survive this retry.
+- A child worker can submit an edit after earlier reads move into compact history. The parent rechecks the recorded history against its own read receipts before accepting the edit.
+- The last capacity check now prices a revision-bound read route for optional source windows that span multiple pages. It could previously stop a run even when the requested page and that route both fit.
+- With HERO source evidence disabled, an admitted request keeps its existing per-page retrieval routes. Deferring optional context no longer changes expansion handles when the requested read was delivered in full.
+- A narrow file read can now fit even when the broader source window overlaps it and would take the request over budget. Pending edits and source bytes owed to the model keep their protections.
+- When the allocator adds an enclosing Python branch header, it checks the final request again. If the annotation fails that check, the previously verified request can still proceed.
+
+- An inspection task can finish with an unchanged workspace after reading named inputs. A repair explicitly requested only if needed can finish unchanged when the task calls for verification and every declared public check passed on the current revision. Required file changes still need an edit.
+- Fixed a second-turn failure that could stop a run before replay. Each new request now prepares its continuation limits using its own budget.
+- A provider capacity refusal after a retry and a degenerate response now stops with the recorded transport error. It previously consumed another turn and could report a misleading response-budget failure.
+- When a provider reports its context window in a capacity rejection, retries and later requests to the same route cap the serialized output budget to fit that window with the prompt.
+
+- The default profile checks visible acceptance criteria and required file operations before submission. It refreshes visible failures and can quote a related public file after two rounds without an edit. Source reads use the working set and deliver the requested bytes.
+- The default profile reserves 36,000 tokens for expected output when sizing the initial prompt. It requests up to 48,000 output tokens when the route can accommodate them. See [Known limitations](KNOWN_LIMITATIONS.md) for long-run recovery limits.
+- A delegated worker checks submission coverage against its assigned files. A pytest command that executes zero tests can no longer satisfy a required test run. Explicit collection still reports the test inventory.
+- Final layout fitting can drop an optional annotation to keep a request inside its token budget while preserving source carriers. Recovery validates the final prompt and output together, and its dispatch receipt records the byte ceiling that actually admitted the request.
+- Added opt-in `STATEFRAME_CONFIG_PROVENANCE`, which shows the effective numeric route settings and the layer each one comes from, for a task-declared sandbox probe.
+- Added opt-in `STATEFRAME_PROPOSITION_FOOTNOTES`, which carries clause-local Markdown footnotes and their source ranges across report revisions.
+- Added opt-in `STATEFRAME_PHASE_SPANS`, OpenTelemetry phase timing spans for frame assembly, provider wait, tool execution, review checks and subprocesses.
+- Added opt-in `STATEFRAME_BYTE_WALL_DEGRADE` and `STATEFRAME_A9_BYTE_WALL_RECOVERY` for requests over the byte cap. Byte-limit stops now name the exact block reason.
+- Added opt-in `STATEFRAME_PLAN_OBSERVATION_VALUE`, an evidence-value estimate for explicitly marked architecture-planning tasks. Its journal events resume safely after a crash.
+- The chart caption audit (`STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL`) runs only with an explicit chart-audit `--hooks` bundle.
+
 ## 0.10.9 (2026-11-27)
 
 - Added opt-in `STATEFRAME_EFFECT_CONSUMER_MEMORY` for Python refactors: it recalls a verified callback registration and its consumer, rejecting ambiguous package exports and keeping current consumer facts across producer signature changes.

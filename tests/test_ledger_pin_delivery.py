@@ -141,7 +141,7 @@ def test_allocator_on_refresh_converts_delivered_pin_without_prior_receipt(monke
 
 def test_allocator_off_refresh_leaves_frame_byte_identical(monkeypatch) -> None:
     """Allocator OFF keeps the pre-FU-070 wire: the same delivered pin is not rewritten."""
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     source = "alpha\nbeta\ngamma\n"
     site = _site("pkg/reader.py", source)
     message = _state_message(_frame_with(_pinned_row(site, source, 1, 3)))

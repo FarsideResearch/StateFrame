@@ -45,8 +45,26 @@ raise SystemExit(cli.main(sys.argv[1:]))
 """
 
 
+def test_historical_profile_preserves_the_release_settings_and_current_default(tmp_path):
+    from _hero_profile import worker_profile
+
+    archive, current = tmp_path / "archive", tmp_path / "current"
+    for tree, value in ((archive, "off"), (current, "on")):
+        path = tree / "src/stateframe/profiles/r2hc3.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"schema": "stateframe-product-profile/1",
+                                    "switches": {"STATEFRAME_HARNESS_CARD": value}}))
+    assert worker_profile(archive, reference=archive)["switches"] == {"STATEFRAME_HARNESS_CARD": "off"}
+    assert worker_profile(current, reference=archive)["switches"] == {
+        "STATEFRAME_HARNESS_CARD": "off", "STATEFRAME_HERO_SOURCE_EVIDENCE": "off",
+    }
+    assert worker_profile(current)["switches"] == {"STATEFRAME_HARNESS_CARD": "on"}
+
+
 def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
-              route_escalation=False, forced_route_requalification=False):
+              route_escalation=False, forced_route_requalification=False, profile_tree=None):
+    from _hero_profile import worker_profile
+
     work.mkdir()
     repo = work / "repo"
     shutil.copytree(ROOT / "examples/discount_bug", repo)
@@ -65,12 +83,11 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     run = work / "run"
     waiting, release = threading.Event(), threading.Event()
     raw_requests = []
-    route_profile = None
+    profile = worker_profile(tree, reference=profile_tree)
     if route_escalation:
-        profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
         profile["switches"]["STATEFRAME_ROUTING_SCHEMA"] = "2"
-        route_profile = work / "routing-schema-2.json"
-        route_profile.write_text(json.dumps(profile))
+    profile_path = work / "profile.json"
+    profile_path.write_text(json.dumps(profile))
 
     class ScriptedRun(Script):
         def next_call(self, offered):
@@ -141,6 +158,7 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("STATEFRAME_")}
+    environment.pop("LLAMA_CPP_TOKENIZE_URL", None)
     environment.update(
         PYTHONPATH=str(tree / "src"), STATEFRAME_HOME=isolated_stateframe_home(),
         STATEFRAME_PROVIDER="llama.cpp",
@@ -154,12 +172,12 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
         "run", "--repo", str(repo), "--task", brief, "--endpoint", endpoint,
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", "16", "--shell", "off", "--quiet", "--keep-checkpoints",
+        "--profile", str(profile_path),
     ]
     if not entry:
         run_args += ["--edit-scope", "widen"]
     if route_escalation:
-        run_args += ["--route", "plan.model=reader", "--route", "edit.model=editor",
-                     "--profile", str(route_profile)]
+        run_args += ["--route", "plan.model=reader", "--route", "edit.model=editor"]
     process = None
     try:
         if resume is None:
@@ -206,10 +224,21 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     sent_hashes = {record["request_sha256"] for record in sends}
     assert {hashlib.sha256(raw).hexdigest() for raw in raw_requests} <= sent_hashes
     assert len(raw_requests) == len(script.steps) + (resume is not None)
-    task = next(row["content"] for row in json.loads(raw_requests[0])["messages"]
-                if (row.get("content") or "").startswith("Task: " + brief))
-    assert ("\nentry_point: " in task) == entry
-    assert ("\nBegin." in task) != entry
+    messages = json.loads(raw_requests[0])["messages"]
+    goal = "Task: " + brief
+    task, = [row["content"] for row in messages if row["role"] == "user"
+             and (row.get("content") or "").startswith(goal)]
+    if task == goal:
+        # Source-first frames protect the goal separately from host orientation.
+        orientations = [row["content"] for row in messages if row["role"] == "user"
+                        and row["content"].startswith(("entry_point: ",
+                                                       "FILE LIST (declared source files):"))]
+        orientation, = orientations
+    else:
+        assert task.startswith(goal + "\n")
+        orientation = task[len(goal):].lstrip("\n")
+    assert orientation.startswith('entry_point: {"function": "", "path": "shop/pricing.py"}.') == entry
+    assert ("Begin." in orientation.splitlines()) != entry
     return raw_requests
 
 
@@ -217,6 +246,10 @@ def _assert_forced_route_annotation(requests):
     forced = json.loads(requests[1])
     assert forced["model"] == "editor"
     messages = forced["messages"]
+    work, = [tool["function"] for tool in forced["tools"] if tool["function"]["name"] == "work"]
+    assert "claim_implemented" in json.dumps(work["parameters"])
+    assert any(row["role"] == "system" and "The `work` tool is intent-only" in row["content"]
+               for row in messages)
     assert any(BRIEF in (row.get("content") or "") for row in messages)
     assert any("A previous step proposed these changes against revision" in
                (row.get("content") or "") for row in messages)
@@ -257,7 +290,8 @@ def test_r018_brief_verbatim_annotated_off_request_bytes_match_pinned_099(
         actual = _requests(ROOT, tmp_path / (switch or "unset"), switch,
                            brief=brief, entry=entry, resume=resume,
                            route_escalation=route_escalation,
-                           forced_route_requalification=forced_route_requalification)
+                           forced_route_requalification=forced_route_requalification,
+                           profile_tree=baseline)
         assert actual == expected
 
 
@@ -371,7 +405,8 @@ def test_r018_brief_verbatim_annotated_routed_edit_requalification_matches_pinne
 ):
     baseline = pinned_tree(BASE, tmp_path_factory)
     expected = _requests(baseline, tmp_path / "base-routed", None, route_escalation=True)
-    actual = _requests(ROOT, tmp_path / "off-routed", "off", route_escalation=True)
+    actual = _requests(ROOT, tmp_path / "off-routed", "off", route_escalation=True,
+                       profile_tree=baseline)
     assert json.loads(expected[0])["model"] == "reader"
     assert json.loads(expected[1])["model"] == "editor"
     assert any("A previous step proposed these changes against revision" in

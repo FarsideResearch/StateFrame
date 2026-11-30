@@ -1,4 +1,5 @@
 """The allocator default and opt-out retain the pre-layout wire contracts."""
+import os
 from pathlib import Path
 
 from test_working_set_off_parity_base import _cached_provider_hashes, _provider_hashes
@@ -22,12 +23,32 @@ def test_shipped_profile_defaults_on_and_shell_can_opt_out(monkeypatch):
 
 def test_default_wire_equals_explicit_on_and_opt_out_restores_release_bytes(tmp_path_factory):
     root = Path(__file__).resolve().parents[1]
-    default = tuple(_provider_hashes(root, tmp_path_factory.mktemp("default-wire"), "default"))
-    explicit_on = tuple(_provider_hashes(root, tmp_path_factory.mktemp("on-wire"), "on"))
-    explicit_off = _cached_provider_hashes(root, tmp_path_factory)
-    release_off = _cached_provider_hashes(pinned_tree(OFF_BASE, tmp_path_factory), tmp_path_factory)
+    base = pinned_tree(OFF_BASE, tmp_path_factory)
+    profile = base / "src/stateframe/profiles/r2hc3.json"
+    default = tuple(_provider_hashes(root, tmp_path_factory.mktemp("default-wire"), "default",
+                                     hero_source_evidence="off", profile=profile))
+    explicit_on = tuple(_provider_hashes(root, tmp_path_factory.mktemp("on-wire"), "on",
+                                         hero_source_evidence="off", profile=profile))
+    explicit_off = _cached_provider_hashes(root, tmp_path_factory, profile)
+    release_off = _cached_provider_hashes(base, tmp_path_factory, profile)
     assert default == explicit_on
     assert explicit_off == release_off
     assert default != explicit_off, "fixture must distinguish allocator ON from OFF bytes"
     assert explicit_on != release_off, (
         "allocator-on mutant must differ from the feature-absent release")
+
+
+def test_profile_free_source_first_and_each_off_switch(monkeypatch):
+    from kernel_read_receipts import source_first_enabled
+
+    with monkeypatch.context() as patch:
+        for name in tuple(os.environ):
+            patch.delenv(name)
+        assert source_first_enabled()
+        for name in (SWITCH, "STATEFRAME_DELIVER_REQUESTED_BYTES", "STATEFRAME_SOURCE_WORKING_SET"):
+            with patch.context() as off:
+                off.setenv(name, "off")
+                assert not source_first_enabled(), name
+        with patch.context() as hero_off:
+            hero_off.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+            assert not source_first_enabled(), "HERO source evidence disabled"

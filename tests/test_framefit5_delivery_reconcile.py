@@ -196,33 +196,32 @@ def test_allocator_on_without_certificate_reconciles_stale_claim(monkeypatch):
 
 
 def test_allocator_on_with_certificate_does_not_rewrite_state_message(monkeypatch):
-    # Certified path: verify_messages is the proof of record, so the StateFrame message must
-    # pass through byte-identical even though its claim would otherwise be reconciled.
     import kernel_frame_allocation_validation
-    import kernel_working_set_proof
+    from kernel_working_set_proof import CertificateError
+    from kernel_working_set_render import render_assignment
+    from kernel_working_set_snapshot import PreparationSnapshot
 
     monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
-    certificate = object()
-    verified: list[tuple[object, object]] = []
-    monkeypatch.setattr(
-        kernel_working_set_proof,
-        "verify_messages",
-        lambda msgs, cert: verified.append((msgs, cert)),
-    )
     monkeypatch.setattr(
         kernel_frame_allocation_validation, "require_active_allocation", lambda *a, **k: None
     )
     monkeypatch.setattr(
         kernel_frame_allocation_validation, "validate_allocation_authority", lambda *a, **k: None
     )
+    body = {"messages": _messages(_frame("not_shown"), _read_page())}
+    snapshot = PreparationSnapshot(json.dumps(body).encode(), (), "read-delivery", 1,
+                                   100_000, insertion_index=3)
+    candidate = render_assignment(snapshot, {})
+    messages = json.loads(candidate.wire)["messages"]
     runtime = _runtime()
-    runtime._active_capture = SimpleNamespace(_working_set_certificate=certificate)
-    messages = _messages(_frame("not_shown"), _read_page())
+    runtime._active_capture = SimpleNamespace(_working_set_certificate=candidate.certificate)
     state_before = messages[2]["content"]
     validate_product_request(messages, runtime, frame_selection=object())
-    assert len(verified) == 1
-    assert verified[0][1] is certificate
     assert messages[2]["content"] == state_before
+    # A changed tool reply must fail the same certificate on the final boundary.
+    next(message for message in messages if message["role"] == "tool")["content"] = "ok"
+    with pytest.raises(CertificateError, match="source carriers differ from certified wire"):
+        validate_product_request(messages, runtime, frame_selection=object())
 
 
 def test_final_boundary_binds_optional_inputs_to_the_fitted_frame(tmp_path):

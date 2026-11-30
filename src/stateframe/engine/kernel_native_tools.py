@@ -516,8 +516,26 @@ class NativeToolBatch:
             refusal_reason: str | None = None,
             unclosed_call_index: int | None = None,
     ) -> None:
+        self._pending_tool_result_messages.extend(self._unexecuted_tool_results(
+            calls, reason=reason, refused_call_index=refused_call_index,
+            refusal_reason=refusal_reason, unclosed_call_index=unclosed_call_index))
+
+    def pending_replan_replies(self, reason: str) -> dict[str, str]:
+        """Price the actual unexecuted receipts before changing the queue."""
+        return {row["tool_call_id"]: row["content"] for row in
+                self._unexecuted_tool_results(self.pending, reason=reason) if row["role"] == "tool"}
+
+    @staticmethod
+    def _unexecuted_tool_results(
+            calls: list[dict],
+            *,
+            reason: str,
+            refused_call_index: int | None = None,
+            refusal_reason: str | None = None,
+            unclosed_call_index: int | None = None,
+    ) -> list[dict]:
         if not calls:
-            return
+            return []
         assistant_calls = []
         tool_results = []
         safe_reason = " ".join(str(reason or "unspecified").split())[:240] or "unspecified"
@@ -558,10 +576,10 @@ class NativeToolBatch:
                 receipt={"code": "tool_not_executed"},
             ))
         if assistant_calls:
-            self._pending_tool_result_messages.append({
+            return [{
                 "role": "assistant", "content": None, "tool_calls": assistant_calls,
-            })
-            self._pending_tool_result_messages.extend(tool_results)
+            }, *tool_results]
+        return []
 
     def append_unexecuted_tool_results(self, messages: list[dict]) -> int:
         """Close queued calls beside their assistant turn exactly once."""
@@ -846,6 +864,10 @@ class NativeToolBatch:
 
     def model_receipt_message(self) -> dict | None:
         receipts = self.take_model_receipts()
+        from kernel_read_receipts import source_first_enabled
+        if source_first_enabled():
+            receipts = [row for row in receipts if row.get("status") != "APPLIED"
+                        or row.get("reason") or row.get("detail")]
         if not receipts:
             return None
         return {"role": "user", "content": self.render_model_receipts(receipts)}

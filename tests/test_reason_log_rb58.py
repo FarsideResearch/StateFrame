@@ -100,12 +100,9 @@ def test_tokenizer_fallback_reported_once_per_child(request, stream, monkeypatch
     assert "endpoint_down" in lines[0]
 
 
-def test_capability_probe_failure_logged_as_fallback(stream, monkeypatch):
-    def no_python(*args, **kwargs):
-        raise OSError("fixture interpreter missing")
-
-    monkeypatch.setattr(runner.subprocess, "run", no_python)
-    options = types.SimpleNamespace(python="/nonexistent/python", _deadline=None, timeout_s=5)
+def test_capability_probe_failure_logged_as_fallback(stream, tmp_path):
+    options = runner.RunOptions(repo=tmp_path, task="Inspect the repository.", endpoint=None,
+                                python=str(tmp_path / "missing-interpreter"), timeout_s=5)
     receipt = runner._probe_capabilities(options)
     assert receipt["yaml"]["enabled"] is None
     assert "[stateframe] WARN runner: capability probe unavailable" in stream.getvalue()

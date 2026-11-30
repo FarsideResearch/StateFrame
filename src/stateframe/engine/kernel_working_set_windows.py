@@ -1,4 +1,4 @@
-"""Closure/plan proposals from already frozen source maps, without disk reads."""
+"""Freeze source windows for the detached working-set allocator."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -74,16 +74,17 @@ def frozen_enclosing_guards(snapshot, plan, cached):
             kind, headers = arm
             guards.append(EnclosingGuard(slot.key, path, revision, first, last, kind, headers))
     return tuple(guards)
+from pathlib import Path
 
 
-def render_frozen_span(metadata, descriptor, payload):
+def render_frozen_span(metadata, descriptor, payload, *, stable_handle=False):
     """Rebuild the existing window grammar for one independently selected span.
 
     Splitting a multi-range window changes its continuation count and handle.
     Neither the old aggregate metadata nor its old expansion handle is valid
     for the new selected range. No workspace bytes are needed to derive them.
     """
-    from kernel_request_source_window import MODEL_WINDOW_SCHEMA
+    from kernel_request_source_window import MODEL_WINDOW_SCHEMA, range_expansion_handle
 
     row = {"start_line": descriptor["start_line"], "end_line": descriptor["end_line"],
            "anchors": list(descriptor.get("anchors", ())),
@@ -93,9 +94,13 @@ def render_frozen_span(metadata, descriptor, payload):
     if type(total) is not int or not 0 < count <= total:
         raise ValueError("frozen window exceeds declared source length")
     status = "COMPLETE" if count == total else "CONTINUATION_AVAILABLE"
-    handle = ("expand:" + hashlib.sha256(json.dumps({"path": path, "revision": revision,
-        "ranges": [row]}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        if count < total else None)
+    if count < total:
+        handle = (range_expansion_handle(path, revision, [row]) if stable_handle else
+            "expand:" + hashlib.sha256(json.dumps({"path": path, "revision": revision,
+                "ranges": [row]}, ensure_ascii=False, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest())
+    else:
+        handle = None
     selected = {"schema": MODEL_WINDOW_SCHEMA, "owner": metadata.get("owner") or "source_closure",
         "path": path, "revision": revision, "sha256": revision.removeprefix("sha256:"),
         "total_lines": total, "ranges": [row], "status": status, "absence": "NONE",
@@ -105,6 +110,61 @@ def render_frozen_span(metadata, descriptor, payload):
         f"\n[Source window content]\n--- source lines {row['start_line']}-{row['end_line']} ---\n")
     page = prefix + payload + ("" if payload.endswith("\n") else "\n") + "[End source window]"
     return page, len(prefix.encode())
+
+
+def whole_task_windows(runtime, test_paths, edited_paths, existing):
+    """Freeze the complete declared product and visible tests at their current revision."""
+    from kernel_edit_affordance import _widened_paths
+    from kernel_live_projection import is_harness_path
+    from kernel_request_budget import ENDPOINT_VERIFIED_MAX_REQUEST_BYTES
+    from kernel_reason_log import emit_refusal
+    from kernel_read_receipts import ReceiptIdentity, line_digests_with_numbers
+    from kernel_request_source_window import _safe_framefit_path
+    from kernel_stateframe_action_ledger import _read_open_site_file_bytes
+    from kernel_working_set_snapshot import SnapshotConstructionError, SourceSlot
+
+    row = getattr(runtime.owner, "task_row", None)
+    if not isinstance(row, Mapping):
+        return
+    declared = row.get("files") or ()
+    if isinstance(declared, (list, tuple)):
+        declared = [entry.get("path") if isinstance(entry, Mapping) else entry for entry in declared]
+    product_paths = (*declared, *row.get("required_large_source_paths", ()),
+                     *_widened_paths(row), *edited_paths)
+    paths = {path for value in product_paths
+             if (path := _safe_framefit_path(value)) is not None and not is_harness_path(Path(path))}
+    ordinal = max((slot.admission_ordinal for slot in existing), default=0)
+    tests = set(test_paths)
+    for path in (*test_paths, *sorted(paths - tests)):
+        # Deleted product files no longer have a current revision.
+        file = Path(runtime.owner.root) / path
+        if not file.exists():
+            continue
+        maximum = ENDPOINT_VERIFIED_MAX_REQUEST_BYTES
+        size = file.stat().st_size
+        if size > maximum:
+            detail = f"{path} needs {size} source bytes, at most {maximum} wire bytes available"
+            emit_refusal("working_set_live", what="required HERO file exceeds the wire limit",
+                         why=detail, measured=size, limit=maximum, journal=False)
+            raise SnapshotConstructionError("PREPARATION_CONTRACT_FAILURE", detail=detail)
+        raw = _read_open_site_file_bytes(runtime.owner.root, path, max_bytes=maximum)
+        payload = raw.decode("utf-8")
+        digests, numbers = line_digests_with_numbers(payload, 1)
+        last = max(1, len(payload.splitlines()))
+        revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+        metadata = {"path": path, "revision": revision, "total_lines": last}
+        if raw:
+            page, start = render_frozen_span(metadata, {"start_line": 1, "end_line": last}, payload)
+        else:
+            page = f"[Current source: {path}] (empty file)\n"
+            start = len(page.encode())
+        identity = ReceiptIdentity(path, revision, 1, last, 0, len(raw),
+                                   revision.removeprefix("sha256:"), None)
+        ordinal += 1
+        key = "whole:" + path
+        yield SourceSlot(key, (key,), identity, payload, page, digests, numbers,
+                         json.dumps({"path": path}).encode(), ordinal, 0, "OPTIONAL",
+                         kind="task_source", payload_start=start)
 
 
 def _unit_active() -> bool:
@@ -139,10 +199,9 @@ def page_spans(lines, first, last, path, revision):
 def _plan_spans(lines, first, last, path, revision, anchors):
     """Split a plan unit into read-page-sized spans, each with its own recovery route.
 
-    A whole-file plan unit longer than one read page has no single recovery route, so
-    it can never be DEFERRED and stays mandatory FULL. Splitting it into page-sized
-    spans gives each span a route; subframe paging then retires them. Units that fit
-    one page are returned unchanged, with their anchors.
+    Subframes split oversized units so each span has an independent route. Outside
+    subframes, an oversized unit can still retire through a scoped cursor offer;
+    units that fit one page stay unchanged, with their anchors.
     """
     if not _unit_active():
         return ((first, last, anchors),)
@@ -210,6 +269,9 @@ def frozen_plan_windows(runtime, existing, current_revisions):
                 revision=revision, total_lines=len(lines)), owner="source_closure")
             if not isinstance(page, str):
                 raise SnapshotConstructionError("SOURCE_SNAPSHOT_UNSTABLE")
+            degraded_page, degraded_payload_start = render_frozen_span(
+                {"path": path, "revision": revision, "total_lines": len(lines),
+                 "owner": "source_closure"}, descriptor, payload, stable_handle=True)
             payload_start = page.index(f"--- source lines {first}-{last} ---\n")
             payload_start += len(f"--- source lines {first}-{last} ---\n")
             checksum = hashlib.sha256(payload.encode()).hexdigest()
@@ -223,7 +285,8 @@ def frozen_plan_windows(runtime, existing, current_revisions):
             proposed.append(SourceSlot(key, (key,), identity, payload, page, *evidence,
                 json.dumps({"path": path, "start_line": first, "end_line": last}).encode(),
                 ordinal, 0, state, kind="tests" if path.startswith("tests/") else "context",
-                payload_start=len(page[:payload_start].encode()), plan_only=True))
+                payload_start=len(page[:payload_start].encode()), degraded_page=degraded_page,
+                degraded_payload_start=degraded_payload_start, plan_only=True))
     return tuple(proposed), revisions
 
 
@@ -283,11 +346,75 @@ def frozen_embedded_windows(runtime, messages, existing, current_revisions):
                 hashlib.sha256(payload.encode()).hexdigest(),
                 DecodedSpan(0, len(lines[last - 1]), "model-source-window/1"))
             key = "embedded:" + hashlib.sha256(repr(identity).encode()).hexdigest()
-            page, start = render_frozen_span({"path": path, "revision": revision,
-                "total_lines": len(lines)}, {"start_line": first, "end_line": last}, payload)
+            metadata = {"path": path, "revision": revision, "total_lines": len(lines)}
+            descriptor = {"start_line": first, "end_line": last}
+            page, start = render_frozen_span(metadata, descriptor, payload)
+            degraded_page, degraded_start = render_frozen_span(
+                metadata, descriptor, payload, stable_handle=True)
             ordinal += 1
             proposed.append(SourceSlot(key, (key,), identity, payload, page,
                 *line_digests_with_numbers(payload, first),
                 json.dumps({"path": path, "start_line": first, "end_line": last}).encode(),
-                ordinal, 0, "CLOSURE", payload_start=start))
+                ordinal, 0, "CLOSURE", payload_start=start,
+                degraded_page=degraded_page, degraded_payload_start=degraded_start))
     return tuple(proposed), revisions
+
+
+def refreshed_read_windows(runtime, captures, edited_paths, existing, revisions):
+    """Reproject previously requested ranges from the current edited file."""
+    from dataclasses import replace
+    from kernel_source_delivery import deliver_source, normalize_read_request
+    from kernel_stateframe_action_ledger import _read_open_site_file_bytes
+    from kernel_working_set_facts import _whole_lines
+    from kernel_working_set_live import read_admission_slot
+    from kernel_working_set_recovery import _cursor_position
+
+    requests = {}
+    for capture in captures:
+        path = capture.identity.path
+        if path not in edited_paths:
+            continue
+        args = json.loads(capture.recovery_arguments)
+        args.pop("expected_revision", None)
+        cursor = args.pop("cursor", None)
+        if cursor is not None:
+            position = _cursor_position(cursor, capture.identity.revision)
+            if position is None:
+                continue
+            args.pop("max_lines", None)
+            args.update(start_line=position[0], column=position[1], end_line=capture.identity.last_line)
+        args["path"] = path
+        requests.setdefault(path, {})[json.dumps(args, sort_keys=True)] = (capture, args)
+
+    proposed = []
+    ordinal = max((slot.admission_ordinal for slot in existing), default=0)
+    root = runtime.owner.root
+    for path, scopes in requests.items():
+        try:
+            raw = _read_open_site_file_bytes(root, path)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if revisions.get(path, revision) != revision:
+            continue
+        revisions[path] = revision
+        for capture, args in scopes.values():
+            if capture.identity.revision == revision:
+                continue
+            request = normalize_read_request(args, prefer_full_range=True)
+            source = deliver_source(raw, path, 0, args=request)
+            if source.result_class != "OK" or not source.content:
+                continue
+            ordinal += 1
+            slot = read_admission_slot(source, path=path, arguments=args, ordinal=ordinal)
+            if any(other.identity == slot.identity for other in (*existing, *proposed)):
+                continue
+            slot = replace(slot, state="OPTIONAL")
+            if _whole_lines(slot):
+                first, last = slot.identity.first_line, slot.identity.last_line
+                page, start = render_frozen_span(
+                    {"path": path, "revision": revision, "total_lines": source.metadata["total_lines"]},
+                    {"start_line": first, "end_line": last}, source.content)
+                slot = replace(slot, standalone_page=page, standalone_payload_start=start)
+            proposed.append(slot)
+    return proposed

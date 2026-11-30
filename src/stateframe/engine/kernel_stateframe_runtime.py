@@ -3235,13 +3235,494 @@ class ViableAlternatives:
 
     def for_evidence(self, paths: Sequence[str]) -> dict[str, object] | None:
         return self._for_path(paths, "evidence_path")
+_PLAN_OBSERVATION_HEADER = "Architecture planning: "
+_PLAN_OBSERVATION_TARGETS = "Observation targets: "
+_PLAN_OBSERVATION_FILE_BYTES = 1024 * 1024
+_PLAN_OBSERVATION_REQUEST_BYTES = 16 * 1024
+
+
+def _prior_plan_history_unreadable() -> bool:
+    emit_reason("degrade", "plan_advisory_history_unreadable", "stateframe_runtime",
+                "Prior advisory history could not be verified", "skipping optional resampling",
+                journal=False)
+    return True
+
+
+def _prior_attempt_blocks_plan_advisory(output: Path) -> bool:
+    """Keep full replay aligned with the latest advisory outcome across prior attempts."""
+    attempts = Path(output).parent.parent / "attempts"
+    if attempts.is_symlink():
+        return _prior_plan_history_unreadable()
+    try:
+        previous = sorted(
+            (entry for entry in attempts.iterdir()
+             if entry.name.isdecimal() and not entry.is_symlink() and entry.is_dir()),
+            key=lambda entry: int(entry.name), reverse=True)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return _prior_plan_history_unreadable()
+
+    for attempt in previous:
+        wire = attempt / "wire"
+        if wire.is_symlink():
+            return _prior_plan_history_unreadable()
+        try:
+            requests = sorted(
+                (path for path in wire.iterdir()
+                 if path.name.endswith(".request.json") and path.name.partition(".")[0].isdecimal()),
+                key=lambda path: int(path.name.partition(".")[0]), reverse=True)
+            for request_path in requests:
+                if request_path.is_symlink() or not request_path.is_file():
+                    continue
+                if request_path.stat().st_size > _PLAN_OBSERVATION_REQUEST_BYTES:
+                    continue
+                try:
+                    body = json.loads(request_path.read_bytes())
+                except (OSError, UnicodeError, ValueError):
+                    return _prior_plan_history_unreadable()
+                messages = body.get("messages") if isinstance(body, Mapping) else None
+                first = messages[0] if isinstance(messages, list) and messages else None
+                content = first.get("content") if isinstance(first, Mapping) else None
+                if not (isinstance(content, str)
+                        and content.startswith("Estimate the value of evidence")):
+                    continue
+                stem = wire / request_path.name.partition(".")[0]
+                error_path = stem.with_suffix(".error.txt")
+                response_path = stem.with_suffix(".response.json")
+                return (error_path.is_file() and not error_path.is_symlink()
+                        and not response_path.exists())
+        except FileNotFoundError:
+            if not wire.exists():
+                continue
+            return _prior_plan_history_unreadable()
+        except OSError:
+            return _prior_plan_history_unreadable()
+    return False
+
+
+@dataclasses.dataclass(frozen=True)
+class _PlanRead:
+    path: str
+    revision: str
+    first: int
+    last: int
+    call_id: str
+
+    def arguments(self) -> dict[str, object]:
+        from kernel_menu_composer import PLAN_OBSERVATION_READ_CHARS
+
+        return {"path": self.path, "line": self.first, "end_line": self.last,
+                "max_chars": PLAN_OBSERVATION_READ_CHARS}
+
+
+@dataclasses.dataclass
+class _PlanObservation:
+    fork: str
+    targets: tuple[str, ...]
+    brief: str = ""
+    attempted: bool = False
+    read: _PlanRead | None = None
+    result_hash: str | None = None
+    delivered: bool = False
+    committed: bool = False
+
+    @property
+    def offering(self) -> bool:
+        return self.result_hash is not None and not self.delivered and not self.committed
+
+    @classmethod
+    def from_task(cls, task: object) -> _PlanObservation | None:
+        if not isinstance(task, str):
+            return None
+        first, _, rest = task.partition("\n")
+        fork = first.removeprefix(_PLAN_OBSERVATION_HEADER).strip()
+        if not first.startswith(_PLAN_OBSERVATION_HEADER) or not 0 < len(fork) <= 160:
+            return None
+        target_line = rest.partition("\n")[0]
+        targets = ()
+        if target_line.startswith(_PLAN_OBSERVATION_TARGETS):
+            targets = tuple(target.strip() for target in
+                            target_line[len(_PLAN_OBSERVATION_TARGETS):].split(","))
+            if not 1 <= len(targets) <= 4 or any(not target for target in targets):
+                return None
+            rest = rest.partition("\n")[2]
+        return cls(fork, targets, rest[:2048])
+
+    def _source(self, runtime: StateFrameRuntime, path: str) -> tuple[str, str] | None:
+        import stat
+        from kernel_mutate_inputs import _open_at, _parts
+        from kernel_request_source_window import _safe_framefit_path
+
+        if (_safe_framefit_path(path) != path or not path.isprintable()
+                or any(part.startswith(".") for part in path.split("/"))):
+            return None
+        try:
+            parts = _parts(path)
+            root = Path(runtime.owner.root).resolve(strict=True)
+            policy = getattr(runtime.owner, "information_policy", None)
+            if policy is not None and not policy.check_path(root, path):
+                return None
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = _open_at(root_fd, parts)
+            finally:
+                os.close(root_fd)
+            with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return None
+                raw = handle.read(_PLAN_OBSERVATION_FILE_BYTES + 1)
+            if len(raw) > _PLAN_OBSERVATION_FILE_BYTES or b"\0" in raw:
+                return None
+            return "sha256:" + hashlib.sha256(raw).hexdigest(), raw.decode("utf-8")
+        except (OSError, UnicodeError, ValueError):
+            emit_reason("degrade", "plan_source_unavailable", "stateframe_runtime",
+                        "Plan source could not be read", "discarding the optional observation",
+                        level="DEBUG", journal=False)
+            return None
+
+    def propose(self, runtime: StateFrameRuntime, capture: RequestCapture,
+                body: Mapping[str, object], endpoint: str, key: str, *,
+                deadline: float | None) -> dict[str, object] | None:
+        import ipaddress
+        from urllib.parse import urlsplit
+        from kernel_completion_owner import (
+            RequestActionContractError, _action_dispatch_admissible, dispatch_tool_call,
+        )
+        from kernel_menu_composer import PLAN_OBSERVATION_READ_CHARS, rank_plan_observations
+        from kernel_provider_dialect import LLAMA_CPP, RUN_CAPABILITY_CACHE, capabilities_for
+        from kernel_request_kind import bind_auxiliary
+        from kernel_step_contract import action_schema_enabled, enabled as contract_enabled
+
+        hostname = urlsplit(endpoint).hostname
+        try:
+            loopback = hostname == "localhost" or (
+                hostname is not None and ipaddress.ip_address(hostname).is_loopback)
+        except ValueError:
+            loopback = False
+        if (action_schema_enabled() or contract_enabled() or _frame_routes.ROUTES_ACTIVE
+                or getattr(runtime, "_unit_policy", None) is not None or not loopback):
+            return None
+        self.attempted = True
+        tools = body.get("tools", ())
+        if not any(tool.get("function", {}).get("name") == "read" for tool in tools):
+            return None
+        sources = {}
+        for path in dict.fromkeys(self.targets or (runtime._target_relative(),)):
+            if path and (source := self._source(runtime, path)) is not None:
+                sources[path] = source
+        if not sources:
+            return None
+
+        def read_choice(path: str, first: int, last: int) -> _PlanRead:
+            revision, _ = sources[path]
+            call_id = "plan_read_" + digest([self.fork, path, revision, first, last])[7:27]
+            return _PlanRead(path, revision, first, last, call_id)
+
+        def feasible(path: str, first: int, last: int) -> bool:
+            if path not in sources or self._source(runtime, path) != sources[path]:
+                return False
+            lines = sources[path][1].splitlines(keepends=True)
+            from kernel_source_delivery import read_page_header_reserve
+
+            max_chars = PLAN_OBSERVATION_READ_CHARS
+            header_reserve = min(max_chars - 1, read_page_header_reserve(path, sources[path][0]))
+            body_budget = max(1, max_chars - header_reserve)
+            if last > len(lines) or sum(map(len, lines[first - 1:last])) > body_budget:
+                return False
+            arguments = read_choice(path, first, last).arguments()
+            if not _action_dispatch_admissible(runtime, "read", arguments):
+                return False
+            try:
+                dispatch_tool_call(tools, "read", arguments)
+            except RequestActionContractError:
+                return False
+            return True
+
+        prompt = {
+            "opportunity": self.fork,
+            "task_context": self.brief,
+            "available_files": {path: len(source.splitlines())
+                                for path, (_, source) in sources.items()},
+        }
+        # Reuse the tool-free planning call contract and provider transport so that
+        # replay sees the same advisory exchange before reconstructing the local read.
+        adviser = _private_host_authorship(RequestCapture(
+            capture.journal, capture.step, capture.snapshot_id,
+            endpoint_profile=capture.endpoint_profile,
+            identity_content={"task_id": str(capture.journal.task_id),
+                              "purpose": "plan_observation"},
+        ))
+        bind_auxiliary(adviser, "self_plan")
+        request = {
+            "model": body["model"], "temperature": 0, "max_tokens": 1024,
+            "messages": [
+                {"role": "system", "content":
+                 "Estimate the value of evidence before making this architecture decision. "
+                 "Return JSON only with fork, decisions (2 to 4 distinct options), prior_losses "
+                 "(one nonnegative integer per decision), and observations (up to 4 read options). "
+                 "Each read has path, first, last (inclusive, at most 32 lines), cost (integer in "
+                 "the same units as loss), and outcomes. Each outcome has result (a distinct "
+                 "description), probability (positive integer per thousand), decision (zero-based "
+                 "least-loss option, prefer the prior winner on ties), and losses (one integer per "
+                 "option). Probabilities for each read sum to 1000. Its expected losses must agree "
+                 "with the prior for each decision within rounding. Use only available files. "
+                 "Return an empty observations list if a read cannot change the decision."},
+                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+            ],
+        }
+        if type(body.get("id_slot")) is int:
+            request["id_slot"] = body["id_slot"]
+        if type(body.get("cache_prompt")) is bool:
+            request["cache_prompt"] = body["cache_prompt"]
+        try:
+            dialect = capabilities_for(endpoint, key, cache=RUN_CAPABILITY_CACHE).dialect
+            if dialect == LLAMA_CPP:
+                request["chat_template_kwargs"] = {"enable_thinking": False}
+                request["reasoning_effort"] = "none"
+            response = adviser.send(request, endpoint, key, deadline=deadline)
+            message = response.get("message", {})
+            content = message.get("content") if isinstance(message, Mapping) else None
+            choice = (rank_plan_observations(content, feasible)
+                      if response.get("finish_reason") != "length" else None)
+        except Exception as error:  # An optional estimate cannot stop ordinary planning.
+            capture.journal.emit("plan_observation_proposal", status="unavailable",
+                                 error_type=type(error).__name__, dispatch=False)
+            return None
+        capture.journal.emit(
+            "plan_observation_proposal", status="valid" if choice else "invalid",
+            **({"fork": choice.fork, "proceed": choice.proceed,
+                "estimated_value_milli": choice.net_value} if choice else {}),
+            advisory_request_id=adviser.request_id, dispatch=False)
+        if choice is None:
+            return None
+        if choice.path is None:
+            capture.journal.emit("plan_observation_selected", action="proceed", dispatch=False)
+            return None
+        self.read = read_choice(choice.path, choice.first, choice.last)
+        return {"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
+                "tool_calls": [{"id": self.read.call_id, "type": "function",
+                                "function": {"name": "read",
+                                             "arguments": json.dumps(self.read.arguments())}}]}}
+
+    def current_result(self, runtime: StateFrameRuntime,
+                       messages: Sequence[Mapping[str, object]], *, certificate=None) -> str | None:
+        from kernel_read_exec import _visible_read_page
+        from kernel_stateframe_f4 import latest_complete_tool_exchange
+
+        read = self.read
+        if read is None or self.committed:
+            return None
+        exchange = latest_complete_tool_exchange(messages)
+        if not exchange or len(exchange) != 2 or exchange[1].get("tool_call_id") != read.call_id:
+            return None
+        try:
+            call = exchange[0]["tool_calls"][0]["function"]
+            if call.get("name") != "read" or json.loads(call["arguments"]) != read.arguments():
+                return None
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            emit_reason("degrade", "plan_read_exchange_invalid", "stateframe_runtime",
+                        "Read exchange could not be verified", "discarding the optional observation",
+                        level="DEBUG", journal=False)
+            return None
+        content = exchange[1].get("content")
+        page = _visible_read_page(content)
+        source = self._source(runtime, read.path)
+        if source is None or source[0] != read.revision:
+            return None
+        expected = "".join(source[1].splitlines(keepends=True)[read.first - 1:read.last])
+        if page is None:
+            # A sealed allocator request may carry this native read in another row.
+            # Only a full captured witness on this submission can attest its bytes.
+            from kernel_working_set_proof import full_capture_witnesses
+            from kernel_working_set_render import SHARED_READ_NOTICE
+
+            if certificate is None or content != SHARED_READ_NOTICE:
+                return None
+            payload_hash = hashlib.sha256(expected.encode()).hexdigest()
+            for witness in full_capture_witnesses(certificate):
+                identity = witness.receipt_identity
+                if ((identity.path, identity.revision, identity.first_line, identity.last_line,
+                     identity.payload_sha256) ==
+                        (read.path, read.revision, read.first, read.last, payload_hash)):
+                    return "sha256:" + payload_hash
+            return None
+        if (page["path"] != read.path or page["revision"] != read.revision
+                or (page["start_line"], page["end_line"], page["start_column"])
+                != (read.first, read.last, 0)):
+            return None
+        from kernel_request_source_window import _READ_PAGE_HEADER
+
+        header, _, rest = content.partition("\n")
+        payload = rest.partition("\n")[2][:int(_READ_PAGE_HEADER.fullmatch(header).group("chars"))]
+        if payload != expected:
+            return None
+        return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+
+    def bind_dispatch(self, runtime: StateFrameRuntime, kind: str,
+                      arguments: Mapping[str, object]) -> None:
+        read = self.read
+        actual_id = getattr(runtime, "current_tool_call_id", None)
+        inflight = getattr(getattr(runtime, "native_batch", None), "inflight", None)
+        proposed_id = (inflight.get("provider_call_id") if isinstance(inflight, Mapping)
+                       and inflight.get("id") == actual_id else actual_id)
+        if read is None or proposed_id != read.call_id:
+            return
+        source = self._source(runtime, read.path)
+        if (kind != "read" or not isinstance(actual_id, str) or arguments != read.arguments()
+                or source is None or source[0] != read.revision):
+            # The ordinary dispatcher still owns the action and its receipt.
+            # A raced target cannot become evidence for the original decision.
+            self.read = None
+            return
+        self.read = dataclasses.replace(read, call_id=actual_id)
+        runtime.journal.emit("plan_observation_selected", action="read",
+                             proposal_call_id=proposed_id, **dataclasses.asdict(self.read),
+                             dispatch=False)
+
+    def panel(self) -> str:
+        read = self.read
+        return (f"Use the actual read result {read.call_id} for the architecture decision "
+                f"({read.path}:{read.first}-{read.last}, {read.revision}).")
+
+    def commit(self, runtime: StateFrameRuntime, *, action: str, identity: str | None) -> None:
+        if self.committed or not self.attempted:
+            return
+        self.committed = True
+        runtime.journal.emit(
+            "plan_observation_commitment", action=action, identity=identity,
+            observation_call_id=self.read.call_id if self.read is not None else None,
+            result_delivered=self.delivered, dispatch=False)
+
+
+class _PlanObservationTrialJournal:
+    """Keep speculative budget checks out of the run's durable evidence."""
+
+    def __init__(self, journal, path: Path):
+        self._journal = journal
+        self.path = path
+
+    def __getattr__(self, name):
+        return getattr(self._journal, name)
+
+    def emit(self, kind, **fields):
+        return {"kind": kind, "event_id": f"plan-trial:{kind}", **fields}
+
+
+def _plan_observation_fits(capture, runtime, baseline, annotated, panel, endpoint, key, deadline):
+    """Prove both assemblies choose identical evidence before spending any budget on the panel."""
+    from tempfile import TemporaryDirectory
+    from kernel_final_wire_allocation import build_qualified_request
+    from kernel_measurement import _read_journal_blob, _write_journal_blob
+    from kernel_request_candidate import detached_context
+    from kernel_stateframe_framefit5 import plan_observation_wire_panel
+
+    if getattr(runtime, "_hook_wiring", None) is not None:
+        return False
+
+    def fit(body, journal):
+        candidate, context = detached_context(capture, runtime)
+        candidate.journal = context.journal = journal
+        candidate._qualified_adapter = None
+        candidate._qualified_request_gate = None
+        context._working_set_problems = []
+        ledger = copy.deepcopy(_host_authorship.ledger_of(candidate))
+        _host_authorship.bind(candidate, ledger)
+        _host_authorship.bind(context, ledger)
+        runtime_token = ACTIVE_RUNTIME.set(context)
+        request_token = ACTIVE_REQUEST.set(candidate)
+        try:
+            return build_qualified_request(candidate, context, body, endpoint=endpoint,
+                                           key=key, deadline=deadline).body
+        finally:
+            ACTIVE_REQUEST.reset(request_token)
+            ACTIVE_RUNTIME.reset(runtime_token)
+
+    try:
+        with TemporaryDirectory(prefix="stateframe-plan-fit-") as directory:
+            path = Path(directory) / "events.jsonl"
+            journal = _PlanObservationTrialJournal(capture.journal, path)
+            # Allocation needs the actual capture blobs for its proof. Copy only
+            # the active inputs so an infeasible trial cannot persist suspension
+            # blobs in the real journal directory.
+            state = getattr(runtime, "working_set_state", None)
+            ledger = getattr(runtime, "read_capture_ledger", None)
+            if state is not None and ledger is not None:
+                active = {obligation.capture_ids[-1] for obligation in state.active_obligations()}
+                refs = {ref for page in ledger.all() if page.capture_id in active
+                        for ref in (page.payload_blob_ref, page.original_page_blob_ref)}
+                for ref in sorted(refs):
+                    encoded = _read_journal_blob(capture.journal.path, ref)
+                    _write_journal_blob(path, ref, encoded, encoded, None)
+            unannotated = fit(baseline, journal)
+            annotated_fit = fit(annotated, journal)
+        if annotated_fit["messages"][-1].get("name") != unannotated["messages"][-1].get("name"):
+            return False
+        count, plain = plan_observation_wire_panel(annotated_fit, panel)
+        return count == 1 and plain == plan_observation_wire_panel(unannotated, panel)[1]
+    except Exception:  # A speculative proof never substitutes for normal qualification.
+        emit_reason("degrade", "plan_fit_unavailable", "stateframe_runtime",
+                    "Optional plan could not be qualified", "keeping the ordinary request",
+                    level="DEBUG", journal=False)
+        return False
+
+
+class _PlanObservationCapture(RequestCapture):
+    def send(self, body, endpoint, key, **kwargs):
+        runtime = getattr(self, "completion_owner_runtime", None)
+        opportunity = getattr(runtime, "_plan_observation", None)
+        if (opportunity is not None and getattr(self, "request_kind", None) == "framefit5_primary"
+                and not kwargs.get("preview") and kwargs.get("side_call_contract") is None):
+            if not opportunity.attempted:
+                choice = opportunity.propose(
+                    runtime, self, body, endpoint, key, deadline=kwargs.get("deadline"))
+                if choice is not None:
+                    return choice
+            if opportunity.offering and opportunity.current_result(runtime, body["messages"]):
+                from kernel_stateframe_framefit5 import plan_observation_tail
+
+                panel = opportunity.panel()
+                annotated = {**body, "messages": plan_observation_tail(body["messages"], panel, add=True)}
+                if annotated != body and _plan_observation_fits(
+                        self, runtime, body, annotated, panel, endpoint, key, kwargs.get("deadline")):
+                    body = annotated
+        return super().send(body, endpoint, key, **kwargs)
+
+    def _send_transport_with_retries(self, body, wire, endpoint, key, **kwargs):
+        result = super()._send_transport_with_retries(body, wire, endpoint, key, **kwargs)
+        runtime = getattr(self, "completion_owner_runtime", None)
+        opportunity = getattr(runtime, "_plan_observation", None)
+        if opportunity is not None and opportunity.offering and not opportunity.delivered:
+            _, sent, _ = result
+            record = getattr(self, "qualified_request", None)
+            certificate = getattr(self, "_working_set_certificate", None)
+            if record is not None and sent.get("payload_hash") == "sha256:" + record.body_digest:
+                submitted = record.body
+                if certificate is not None and certificate.body_sha256 != record.body_digest:
+                    certificate = None
+            else:
+                submitted = {"messages": ()}
+            if (opportunity.result_hash is not None
+                    and opportunity.current_result(runtime, submitted["messages"], certificate=certificate)
+                    == opportunity.result_hash):
+                from kernel_stateframe_framefit5 import plan_observation_wire_panel
+
+                opportunity.delivered = True
+                self.journal.emit(
+                    "plan_observation_delivered", request_id=self.request_id,
+                    submission_event_id=sent["event_id"], result_hash=opportunity.result_hash,
+                    panel_on_wire=plan_observation_wire_panel(submitted, opportunity.panel())[0] == 1,
+                    **dataclasses.asdict(opportunity.read), dispatch=False)
+        return result
 
 
 def _prepare_request_capture(runtime: object) -> RequestCapture:
     """Keep normal and early-stop request identities on the same authority."""
     origin = getattr(runtime, "_source_replan_origin_request_id", None)
     journal = runtime.journal
-    capture = RequestCapture(
+    capture_class = (_PlanObservationCapture if getattr(runtime, "_plan_observation", None)
+                     else RequestCapture)
+    capture = capture_class(
         journal, getattr(runtime.owner, "current_step", 0), runtime.snapshot_id,
         endpoint_profile=runtime.endpoint_profile,
         identity_content=({
@@ -3328,6 +3809,18 @@ def _read_requested_source(
 class StateFrameRuntime:
     _unit_policy = None
 
+    def _append_sibling_cue(self, messages, tools, *, before_exchange=False):
+        from kernel_gate_switches import sibling_cue_enabled
+
+        if not sibling_cue_enabled(self):
+            return messages, False
+        from kernel_sibling_cue import append_cue
+
+        return append_cue(
+            self, messages, tools, token_counter=token_estimate,
+            ceiling=self.frame_ceiling, enabled_value=True, before_exchange=before_exchange,
+        )
+
     def __setattr__(self, name: str, value: object) -> None:
         """Keep heuristic stop outcomes advisory while hard budgets remain authoritative."""
         if name == "system_outcome" and value is not None:
@@ -3370,8 +3863,18 @@ class StateFrameRuntime:
         self.owner = owner
         # Research-only guide authoring cues are inert unless the explicit
         # default-OFF task-pack cell is selected.
-        from kernel_guide_task_pack import settings as guide_task_pack_settings
-        self.stateframe_guide_task_pack_settings = guide_task_pack_settings()
+        self.stateframe_guide_task_pack_settings = None
+        guide_pack_mode = os.environ.get("STATEFRAME_GUIDE_TASK_PACK", "").strip().lower()
+        if guide_pack_mode not in {"", "off"}:
+            from kernel_guide_task_pack import settings as guide_task_pack_settings
+
+            self.stateframe_guide_task_pack_settings = guide_task_pack_settings(guide_pack_mode)
+        if os.environ.get("STATEFRAME_PLAN_OBSERVATION_VALUE", "off").strip().lower() == "on":
+            row = getattr(owner, "task_row", {})
+            if isinstance(row, Mapping):
+                opportunity = _PlanObservation.from_task(row.get("msg"))
+                if opportunity is not None and not _prior_attempt_blocks_plan_advisory(output):
+                    self._plan_observation = opportunity
         self.stateframe_micrograph_mode = os.environ.get("STATEFRAME_MICROGRAPH", "off").strip().lower()
         self.micrograph_wire = None
         if self.stateframe_micrograph_mode != "off":
@@ -4323,6 +4826,7 @@ class StateFrameRuntime:
             "kernel_context.py", "kernel_wave3.py", "kernel_action_identity.py",
             "kernel_retry_gate.py", "kernel_bolt.py", "kernel_effect_boundary.py",
             "kernel_measurement.py", "kernel_stateframe_runtime.py", "kernel_completion_disposition.py",
+            "kernel_length_cutoff.py",
             "kernel_idealpath.py",
             "kernel_catalog.py", "kernel_catalog_assume.py", "kernel_liveness.py", "kernel_unknowns_ledger.py",
             "kernel_reprospec.py", "kernel_testwriter.py", "kernel_causal_localizer.py",
@@ -5374,21 +5878,27 @@ class StateFrameRuntime:
         else:
             self.journal = AuditJournal(output, getattr(owner, "task_id"), manifest)
         configure()  # level + problems file from the spec environment; never raises
+        from kernel_release_switch_registry import enforce_stateframe_switch_registry
+        try:
+            prompt_cache_degradation = os.environ.get("SF_PROMPT_CACHE_PIN_DEGRADED_REASON")
+            if resume is None and isinstance(prompt_cache_degradation, str) and prompt_cache_degradation:
+                self.journal.emit(
+                    "provider_feature_degraded",
+                    producer="kernel_provider_dialect",
+                    feature="prompt-cache pinned slot",
+                    reason=prompt_cache_degradation,
+                    dispatch=False,
+                )
+            self.stateframe_switch_registry = enforce_stateframe_switch_registry(
+                os.environ, journal=self.journal)
+        except BaseException:
+            # A refused constructor never reaches the runtime's terminal path.
+            if use_continuation:
+                self.journal.close()
+            raise
         bind_journal(self.journal)
-        prompt_cache_degradation = os.environ.get("SF_PROMPT_CACHE_PIN_DEGRADED_REASON")
-        if resume is None and isinstance(prompt_cache_degradation, str) and prompt_cache_degradation:
-            self.journal.emit(
-                "provider_feature_degraded",
-                producer="kernel_provider_dialect",
-                feature="prompt-cache pinned slot",
-                reason=prompt_cache_degradation,
-                dispatch=False,
-            )
         from kernel_history_spool import bind_histories
         bind_histories(owner, self.journal)
-        from kernel_release_switch_registry import enforce_stateframe_switch_registry
-        self.stateframe_switch_registry = enforce_stateframe_switch_registry(
-            os.environ, journal=self.journal)
         from kernel_preedit_coverage_runtime import initialize as initialize_preedit_coverage
         initialize_preedit_coverage(self, resumed=resume is not None)
         from kernel_owner_first import startup_organ_wiring
@@ -6315,6 +6825,8 @@ class StateFrameRuntime:
         # A resumed attempt opens its own publication port and workspace fence.
         state.pop("_live_decision_panels", None)
         state.pop("_coverage_workspace_projection", None)
+        state.pop("_partial_done_coverage", None)
+        state.pop("_visible_submission_sources", None)
         return state
 
     def __setstate__(self, state):
@@ -6433,11 +6945,17 @@ class StateFrameRuntime:
 
     def _note_applied_mutation(self, changed_paths: object = (), outcome: object = None) -> int:
         """Advance workspace view and binding epochs after a product write."""
+        # An environment-only shell effect changes check currency but leaves the candidate intact.
+        if changed_paths and getattr(self, "_partial_done_notice", None) is not None:
+            self._partial_done_notice = None
         result = self.note_mutation(changed_paths, outcome)
         from kernel_post_edit_refresh import stage_post_edit_windows
         from kernel_read_reuse_visibility import clear_candidates
         paths = (changed_paths,) if isinstance(changed_paths, str) else changed_paths
         if isinstance(paths, (list, tuple, set, frozenset)):
+            writes = getattr(getattr(self, "_partial_done_coverage", None), "check_writes", None)
+            if writes is not None:
+                writes.applied(path for path in paths if isinstance(path, str))
             for path in paths:
                 stage_post_edit_windows(self, path)
                 clear_candidates(self, path=path)
@@ -9498,8 +10016,10 @@ class StateFrameRuntime:
                                   } if replay_green is not None else {}),
                                   **certificate_fields,
                                   **fact_fields,
-                                  **(_journal_safe_fields({**continuation.lineage(), "request_id": self.current_request_id}
-                                     if continuation is not None else {})))
+                                  **(_journal_safe_fields({
+                                      **continuation.lineage(),
+                                      "request_id": getattr(self, "current_request_id", None),
+                                  }) if continuation is not None else {}))
         # A test may write outside the declared product edit.  The completed
         # subprocess is an unsafe boundary, so the next binding must reconcile
         # even when its lstat metadata happens to look unchanged.
@@ -9888,6 +10408,11 @@ class StateFrameRuntime:
                     previous_receipt_ids=previous_receipt_ids,
                 )
                 raise TypeError("auto verification runner returned a non-mapping")
+            if result.get("dispatch") is False:
+                # A refused launch has no exit status and cannot supersede a check receipt.
+                self.journal.emit("auto_verify_skipped", reason="check_not_dispatched",
+                                  edit_receipt_id=edit_receipt.get("receipt_id"), dispatch=False)
+                return
             canonical_check_receipts = handoff_automatic_result(
                 self, selectors=selectors, result=result,
                 previous_receipt_ids=previous_receipt_ids,
@@ -11632,10 +12157,64 @@ class StateFrameRuntime:
         challenge budget first replays a durable terminal submission (absorbing)."""
         from kernel_done_is_submit_authority import (
             accepted_decision as sealed_done_decision,
+            done_sealed,
             enabled as done_submit_enabled,
             pending_decision as pending_done_decision,
             record_ownerless_gate_skipped,
         )
+        from kernel_gate_switches import visible_refresh_enabled
+
+        if visible_refresh_enabled() and not (
+                done_sealed(self) is not None
+                or bool(getattr(self, "completion_accepted", False))
+                or bool(getattr(self, "v2_accepted_done", False))):
+            from kernel_visible_refresh import before_done
+
+            visible_result = before_done(self)
+            if visible_result.status in {"FAIL", "UNAVAILABLE"}:
+                from kernel_verdict import CompletionDecision as VisibleRefreshDecision
+
+                reason_code = ("VISIBLE_TEST_FAILED" if visible_result.status == "FAIL"
+                               else "VISIBLE_REFRESH_UNAVAILABLE")
+                detail = visible_result.cue or (
+                    "The visible checks could not be refreshed on the current candidate. "
+                    "Run the task's visible checks before submitting it."
+                )
+                failure = visible_result.failure
+                repair_action: Mapping[str, object] = {
+                    "tool": "run_tests",
+                    "arguments": {"target": " ".join(visible_result.selectors)},
+                    "reason": detail,
+                }
+                if failure is not None and failure.owner is not None:
+                    repair_action = {
+                        "tool": "edit",
+                        "arguments": {"path": failure.owner.path},
+                        "reason": detail,
+                    }
+                decision = VisibleRefreshDecision(
+                    NEEDS_WORK,
+                    self._completion_basis(evidence={"visible_refresh": visible_result.to_dict()}),
+                    accepted=False,
+                    reason_codes=(reason_code,),
+                    detail=detail,
+                    repair_action=repair_action,
+                    artifact_preserved=True,
+                )
+                self._last_completion_decision = decision
+                self.journal.emit(
+                    "visible_refresh_done_refused",
+                    status=visible_result.status,
+                    reason_code=reason_code,
+                    candidate=visible_result.candidate,
+                    test_id=failure.test_id if failure is not None else None,
+                    owner=(f"{failure.owner.path}:{failure.owner.line}"
+                           if failure is not None and failure.owner is not None else None),
+                    dispatch=False,
+                )
+                self._record_completion_diagnosis(decision)
+                self._tokens_row6_observe_done(decision)
+                return decision
         sealed = sealed_done_decision(self)
         if sealed is not None:
             record_ownerless_gate_skipped(self, "sealed")
@@ -11666,6 +12245,11 @@ class StateFrameRuntime:
                 )
                 self._last_completion_decision = decision
                 return decision
+            if getattr(self, "_partial_done_coverage", None) is not None:
+                decision = pending_done_decision(self, source=source)
+                if not decision.accepted:
+                    self._last_completion_decision = decision
+                    return decision
             advisory = self._advisory_done_submit_decision(
                 reason_codes=kwargs.get("reason_codes", ()),
                 detail=kwargs.get("detail", ""),
@@ -11674,6 +12258,17 @@ class StateFrameRuntime:
             if advisory is not None:
                 return advisory
             return pending_done_decision(self, source=source)
+        if getattr(self, "_visible_cases", None) is not None:
+            from kernel_done_acceptance import visible_refusal
+            from kernel_verdict import CompletionDecision
+
+            detail = visible_refusal(self)
+            if detail:
+                self._last_completion_decision = CompletionDecision(
+                    NEEDS_WORK, self._completion_basis(), accepted=False,
+                    reason_codes=("VISIBLE_CASE_UNVERIFIED" if detail.startswith("unverified")
+                                  else "VISIBLE_ACCEPTANCE_CASE",), detail=detail, artifact_preserved=True)
+                return self._last_completion_decision
         self._adversary_pressure(trigger="completion")
         self._v39_uncertified_submit_ids = ()
         self._done_readiness_uncertified_candidate = False
@@ -13095,6 +13690,16 @@ class StateFrameRuntime:
             # retain the first recoverable surface so a later refusal can route
             # back to an admitted action instead of becoming a dead end.
             from kernel_completion_owner import register_tools
+            from kernel_tool_schema_diet import sidecar_off_enabled
+
+            # Completion alignment can restore read from this registry.
+            # Keep its configured sidecars without changing other tool owners.
+            if (getattr(self, "viable_alternatives", None) is not None
+                    or (getattr(self, "decision_continuity", None) is not None
+                        and not sidecar_off_enabled())):
+                tools = [self._decision_continuity_tool_surface([tool])[0]
+                         if tool.get("function", {}).get("name") == "read" else tool
+                         for tool in tools]
             tools = register_tools(self, tools)
         if getattr(self, "figure_it_out_enabled", False):
             from kernel_figure_it_out import tool_surface as figure_it_out_tool_surface
@@ -15382,6 +15987,9 @@ class StateFrameRuntime:
 
     @_host_phase("pre_dispatch")
     def start_action(self, kind: str, arguments: dict, *, charge_dispatch: bool = True) -> str | None:
+        opportunity = getattr(self, "_plan_observation", None)
+        if opportunity is not None:
+            opportunity.bind_dispatch(self, kind, arguments)
         if kind in {"edit", "str_replace", "file_create", "file_delete", "file_move", "shell", "replace_module", "write", "replace", *PROTOCOL_EDIT_TOOL_NAMES}:
             # Do this before any pre-dispatch binding read.  Protocol edits publish
             # product bytes too, so they advance the epoch like legacy edits.
@@ -16159,6 +16767,12 @@ class StateFrameRuntime:
                 self._run_host_repair_checks(receipt)
                 self._schedule_frozen_authored_checks(receipt)
             self._schedule_auto_verify(receipt)
+            from kernel_gate_switches import visible_refresh_enabled
+
+            if visible_refresh_enabled():
+                from kernel_visible_refresh import after_product_edit
+
+                after_product_edit(self, receipt)
             if (self._unit_policy is None
                     and getattr(self, "stateframe_behavior_witness_mode", "off") == "on"):
                 from kernel_behavior_witness import rerun_failed_witnesses
@@ -16846,6 +17460,13 @@ class StateFrameRuntime:
         }
         action_kind = str(action or "").split(None, 1)[0]
         if receipt.get("kind") == "read" and action_kind == "read":
+            if os.environ.get("STATEFRAME_PROPOSITION_FOOTNOTES", "off").strip().lower() == "on":
+                from kernel_post_edit_refresh import seed_report_footnotes
+
+                # The read executor attaches delivery proof after completing the receipt.
+                delivered = receipts[-1] if receipts else receipt
+                if delivered.get("receipt_id") == receipt.get("receipt_id"):
+                    seed_report_footnotes(self, delivered)
             from kernel_source_delivery import READ_CONTRACT_FIELDS
             committed_observation.update({
                 field: copy.deepcopy(receipt.get(field))
@@ -23020,6 +23641,7 @@ class StateFrameRuntime:
             from kernel_restate_requirement import prepare as prepare_restate_requirement
             prepared = prepare_restate_requirement(
                 self, prepared, selected_tools, capture, token_counter=token_estimate)
+            prepared, _sibling_cue_rendered = self._append_sibling_cue(prepared, selected_tools)
 
         final_body, final_dropped = finalize_wire_body(
             {"messages": prepared}, lean=True,
@@ -23625,6 +24247,9 @@ class StateFrameRuntime:
         continuation_outcome = self._prepare_continuation_boundary(uncapped)
         if continuation_outcome is not None:
             return continuation_outcome
+        opportunity = getattr(self, "_plan_observation", None)
+        if provider_request and opportunity is not None and not opportunity.delivered:
+            opportunity.result_hash = opportunity.current_result(self, uncapped)
         frame_result = self._frame()
         from kernel_obligation_assess import UnavailableEvidence
         if isinstance(frame_result, UnavailableEvidence):
@@ -25483,7 +26108,7 @@ class StateFrameRuntime:
             from kernel_frame_hygiene import project_messages
             prepared = normalize_stateframe_messages(prepared)
             presentation_contract = request_action_presentation_contract(
-                self, tools, messages=prepared)
+                self, tools, messages=prepared, request_id=capture.request_id)
             owned_evidence_pin = _owner_block_value(self, "evidence_pin")
             prepared = project_messages(
                 prepared,
@@ -25554,7 +26179,7 @@ class StateFrameRuntime:
             if presentation_contract is None:
                 from kernel_completion_owner import request_action_presentation_contract
                 presentation_contract = request_action_presentation_contract(
-                    self, tools, messages=prepared)
+                    self, tools, messages=prepared, request_id=capture.request_id)
             # The presentation contract is a read-only view used to preserve
             # the owner terminal text.  Its pending-submit view intentionally
             # exposes only ``done``; using that view as the lean tool list
@@ -25656,7 +26281,7 @@ class StateFrameRuntime:
             # remains the authority and will reject any remaining drift.
             try:
                 final_presentation_contract = request_action_presentation_contract(
-                    self, tools, messages=prepared)
+                    self, tools, messages=prepared, request_id=capture.request_id)
             except Exception as error:  # noqa: BLE001 - route failure holds the request
                 from kernel_harden8 import record_failure
                 record_failure(
@@ -25824,6 +26449,10 @@ class StateFrameRuntime:
                     "completion_owner_stall_rule" if isinstance(stall_episode, Mapping)
                     else "align_tools_to_completion_route"
                 )
+            if getattr(self, "stateframe_framefit_mode", "off") != "on":
+                prepared, _sibling_cue_rendered = self._append_sibling_cue(prepared, tools)
+                if _sibling_cue_rendered:
+                    estimate = token_estimate({"messages": prepared, "tools": tools})
             capture.completion_owner_runtime = self
             try:
                 request_action_contract = establish_request_action_contract(
@@ -25925,13 +26554,8 @@ class StateFrameRuntime:
                         sources=source_contents or None,
                     )
                     capture.request_source_final_delivery = final_source_delivery
-                    # The earlier receipt may predate a deferral that window
-                    # fitting discovered late; only a page or read route the
-                    # admitted request really dropped is a loss. Anything else
-                    # is journaled as a typed harden8 advisory, not a crash.
-                    # CARRY-NOTE: under working-set ON the receipt comes from the certified
-                    # allocator closure (capture._request_source_closure_override). Its
-                    # deferred_paths carry matching wire notices; see kernel_working_set_live.
+                    # Keep the regression verdict for final allocation so a lost
+                    # carrier can be restored or disclosed on the certified wire.
                     reconcile_owner_source_delivery(
                         self, capture, previous_source_delivery, final_source_delivery,
                         tools=tools,
@@ -26072,6 +26696,12 @@ class StateFrameRuntime:
                 placement=callsite_census_delivery.placement,
                 dispatch=False,
             )
+        if (provider_request
+                and getattr(self, "stateframe_completion_owner_mode", "off") != "on"
+                and getattr(self, "stateframe_framefit_mode", "off") != "on"):
+            prepared, _sibling_cue_rendered = self._append_sibling_cue(prepared, tools)
+            if _sibling_cue_rendered:
+                estimate = token_estimate({"messages": prepared, "tools": tools})
         framefit_on = (
             provider_request and f4_on
             and getattr(self, "stateframe_framefit_mode", "off") == "on"
@@ -26192,6 +26822,7 @@ class StateFrameRuntime:
                     owner_contract=request_action_contract,
                     owner_source_messages=owner_protocol_source,
                     owner_presentation=getattr(capture, "owner_presentation", None),
+                    tools=tools,
                     host_text_messages=(prepared if selected_draft_inputs else []),
                     frame_request_allocation=capture.frame_request_allocation,
                 )
@@ -26242,6 +26873,11 @@ class StateFrameRuntime:
                     estimate = token_estimate(fitted_body)
                     # Capacity is pending, not certified by the draft receipt.
                     overflow = None
+                prepared, _sibling_cue_rendered = self._append_sibling_cue(
+                    prepared, tools, before_exchange=True,
+                )
+                if _sibling_cue_rendered:
+                    estimate = token_estimate({"messages": prepared, "tools": tools})
                 capture.framefit5_product_validation = validate_product_request(
                     prepared, self, tools=tools,
                     frame_request_allocation=capture.frame_request_allocation,
@@ -27016,6 +27652,12 @@ class StateFrameRuntime:
                     message=f"{type(error).__name__}: {(str(error).splitlines() or ['<no message>'])[0][:240]}",
                     dispatch=False,
                 )
+        opportunity = getattr(self, "_plan_observation", None)
+        if opportunity is not None:
+            from kernel_done_acceptance import done_accepted
+
+            if done_accepted(self):
+                opportunity.commit(self, action="done", identity=self.current_request_id)
         self._run_terminal_fact_hooks(terminal_result)
         self.journal.emit("attempt_terminated", result=dict(terminal_result),
                           wire_truth_blocks=getattr(self.journal, "wire_truth_blocks", 0),

@@ -10,7 +10,8 @@ from dataclasses import replace
 
 import pytest
 
-from _journal import measurement_events
+from _journal import measurement_blob, measurement_events
+from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 from test_capacity_400_acceptance import CapacityEndpoint
 from kernel_context_floor import context_floor
@@ -94,13 +95,43 @@ def test_zero_line_reservation_cannot_invent_source_revision(tmp_path, source):
     assert plan["units"] == []
 
 
+def _assert_compact_deferred_wire(events, wire, prepared_tools, monkeypatch):
+    from kernel_cache_layout_view import semantic_messages
+    from kernel_capacity_retry import compact_tool_prose
+    from kernel_request_diet import TEMPLATE_OVERHEAD_TOKENS
+    from kernel_request_measurement import prompt_projection
+
+    body = json.loads(wire)
+    assert prepared_tools != body["tools"]
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+    compact_tool_prose({"tools": prepared_tools})
+    assert prepared_tools == body["tools"]
+    ready = next(row for row in events if row["kind"] == "request_budget_final_wire"
+                 and row.get("status") == "READY")
+    counted = len(prompt_projection(body)) // 4 + TEMPLATE_OVERHEAD_TOKENS
+    assert counted == ready["measured_prompt_tokens"] <= ready["max_prompt_tokens"]
+    assert len(wire) == ready["request_bytes"] <= ready["max_request_bytes"]
+
+    messages = semantic_messages(body["messages"])
+    frame = next(row["content"] for row in messages if row["content"].startswith("[StateFrame]\n"))
+    owner = json.loads(frame.split("\n", 1)[1])["state"]["framefit5"]["owner_protocol"]
+    assert set(owner["admitted_actions"]) == {tool["function"]["name"] for tool in body["tools"]}
+    assert "check_status=FAIL; freshness=FRESH" in owner["evidence_pin"]
+    assert "assert 6 == 7" in owner["evidence_pin"]
+    assert "model_decisions_remaining=1;" in owner["continuation_limits"]
+    proof = next(row["source_delivery"] for row in events if row["kind"] == "request_source_final_wire")
+    assert proof["paths"]["app.py"]["status"] == "DEFERRED"
+    assert proof["paths"]["app.py"]["proof_status"] == "VERIFIED"
+    assert proof["deferred_notice_verified"] is True
+
+
 @pytest.mark.parametrize("context", [16_384, 8_192])
 @pytest.mark.parametrize("large_source,token_chars", [
     (False, 4), (True, 4), (False, 16),
 ], ids=["minimum", "deferred", "fits"])
 @pytest.mark.parametrize("allocator", ["off", "on"], ids=["legacy", "allocator"])
 def test_small_context_public_run(tmp_path: Path, context: int, large_source: bool,
-                                  token_chars: int, allocator: str) -> None:
+                                  token_chars: int, allocator: str, monkeypatch) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     source = "VALUE = 6\n"
@@ -117,7 +148,8 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("STATEFRAME_", "REACT_"))}
     environment.update(PYTHONPATH=str(ROOT / "src"), PYTHONDONTWRITEBYTECODE="1",
-                       STATEFRAME_HOME=str(tmp_path / "home"),
+                       STATEFRAME_HOME=isolated_stateframe_home(),
+                       STATEFRAME_HERO_SOURCE_EVIDENCE="off",
                        STATEFRAME_CONTEXT_TOKENS=str(context),
                        STATEFRAME_WORKING_SET_ALLOCATOR=allocator)
     with CapacityEndpoint(()) as endpoint:
@@ -163,7 +195,14 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
         assert result.returncode == 0, summary
         assert summary["engine_result"] == "SUBMITTED", summary
         assert summary["runtime_outcome"] == "completed", summary
-        if token_chars == 4:
+        assert len(requests) == 1
+        prepared = next(row for row in events if row["kind"] == "request_prepared")
+        prepared_tools = json.loads(measurement_blob(run, prepared["tools"]["$blob"]))
+        if large_source:
+            _assert_compact_deferred_wire(events, requests[0], prepared_tools, monkeypatch)
+        else:
+            assert json.loads(requests[0])["tools"] == prepared_tools
+        if token_chars == 4 and not large_source:
             assert any(row["kind"] == "frame_layout_reserve_released" for row in events), events[-10:]
             assert any(row["kind"] == "final_cache_layout_failed_open" for row in events), events[-10:]
     elif allocator == "off":
@@ -193,8 +232,21 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
         assert summary["engine_result"] == "SUBMITTED", summary
         assert summary["runtime_outcome"] == "completed", summary
         if token_chars == 4 and context == 16_384:
-            assert any(row["kind"] == "frame_layout_reserve_released" for row in events), events[-10:]
-            assert any(row["kind"] == "final_cache_layout_failed_open" for row in events), events[-10:]
+            # Exact token admission can fit before the frame reserve needs release.
+            prepared = [row for row in events if row["kind"] == "working_set_prepared"]
+            assert any(row.get("proof_passed") is True
+                       and row.get("measurement_method") == "tokenize"
+                       and row.get("total", 0) <= row.get("cap", -1)
+                       for row in prepared), events[-10:]
+    elif summary["engine_terminal"].get("reason_code") == "SYSTEM_TOOL_SURFACE_OVER_CAP":
+        assert result.returncode == 1, summary
+        assert summary["runtime_outcome"] == "suspended", summary
+        proof = summary["engine_terminal"]["suspension"]["proof"]
+        assert proof["verified"] is True
+        if proof["measurement_method"] == "serialized_bytes":
+            assert proof["mandatory_bytes"] > proof["byte_cap"]
+        else:
+            assert proof["measured_tokens"] > proof["token_cap"]
     else:
         # An ON allocator may serve the same case, or prove its source-qualified
         # minimum cannot fit this slot. Either result is a typed, pre-dispatch stop.

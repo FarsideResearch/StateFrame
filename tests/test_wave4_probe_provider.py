@@ -199,6 +199,35 @@ def test_provider_commitment_refuses_redirects(store):
     assert provider.calls == Counter({"/v1/provider_epoch": 1})
 
 
+@pytest.mark.parametrize("committed_context", [None, 32768, 131072])
+def test_provider_epoch_preserves_only_proven_context_on_reuse(store, committed_context):
+    class ContextProvider(Provider):
+        def commitment(self, selected):
+            commitment = super().commitment(selected)
+            if committed_context is not None:
+                caps = dialect.ProviderCapabilities(
+                    "llama.cpp", True, frozenset({1, 3}), "proven by /props", 200, 200,
+                    context_tokens=committed_context,
+                )
+                commitment["facts"]["capabilities"] = _facts_digest(caps.to_record())
+            return commitment
+
+    provider = ContextProvider()
+    provider.slots[1]["n_ctx"] = 32768
+    with provider.listen() as endpoint:
+        _, cold, cold_epoch = preflight(endpoint)
+        assert cold.context_tokens == 32768
+        provider.calls.clear()
+        _, warm, warm_epoch = preflight(endpoint)
+        assert warm.context_tokens == 32768
+        if committed_context == 131072:
+            assert cold_epoch.invalidated and warm_epoch.invalidated
+            assert provider.calls["/props"] == provider.calls["/slots"] == 1
+        else:
+            assert not cold_epoch.invalidated and not warm_epoch.invalidated
+            assert provider.calls == Counter({"/v1/provider_epoch": 1})
+
+
 def _subprocess_preflight(base, model, fixed_slot):
     from stateframe.runner import _idle_slot
 

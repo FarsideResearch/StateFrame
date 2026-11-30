@@ -673,9 +673,9 @@ def stop_unbounded_no_progress(runtime: object, watch: UnboundedProgressWatch, *
     batch = getattr(runtime, "native_batch", None)
     batch_origin = (getattr(batch, "origin", None)
                     if getattr(batch, "index", 0) >= 1 else None)
-    batch_complete = (isinstance(batch_origin, str)
-                      and getattr(batch, "index", 0) == getattr(batch, "size", -1)
-                      and not getattr(batch, "pending", ())
+    # A discarded suffix was never selected, so index can stay below the
+    # proposed size even after the last selected call closes.
+    batch_complete = (isinstance(batch_origin, str) and not getattr(batch, "pending", ())
                       and getattr(batch, "inflight", None) is None)
     if not watch.observe(binding, receipts, boundary=boundary,
                          charge_idle=True, batch_origin=batch_origin,

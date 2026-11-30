@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 from threading import Barrier, Event
 
 import pytest
+from _hero_profile import historical_profile_args
 from _timeouts import scaled
 from engine_run import run_monitored, start_monitored
 from _journal import measurement_events, measurement_journal_paths
@@ -69,7 +71,7 @@ CLI_CAPTURE = dedent("""\
     from stateframe.cli import main
     raise SystemExit(main(sys.argv[1:]))
 """)
-QUALIFICATION_LAUNCH = dedent("""\
+QUALIFICATION_SETUP = dedent("""\
     import secrets
     import sys
     from types import SimpleNamespace
@@ -80,7 +82,22 @@ QUALIFICATION_LAUNCH = dedent("""\
     runner.secrets = SimpleNamespace(
         token_hex=lambda size: "0123456789abcdef" * 2 if size == 16 else secrets.token_hex(size),
     )
-    raise SystemExit(main(sys.argv[1:]))
+""")
+QUALIFICATION_LAUNCH = QUALIFICATION_SETUP + "raise SystemExit(main(sys.argv[1:]))\n"
+ALLOCATION_CAPTURE = dedent("""\
+    import sys
+
+    def capture_allocation(frame, event, record):
+        if event == "call" and frame.f_code.co_name == "main" and frame.f_code.co_filename.endswith("/_child.py"):
+            sys.modules["threading"].setprofile(capture_allocation)
+        elif (event == "return" and record is not None
+                and frame.f_code.co_name == "build_qualified_request"
+                and frame.f_globals.get("__name__") == "kernel_final_wire_allocation"):
+            import json
+            with open({path!r}, "a", encoding="utf-8") as output:
+                print(json.dumps([record.request_id, record.allocation.to_document()]), file=output)
+
+    sys.setprofile(capture_allocation)
 """)
 IMPORT_GUARD = """
 import sys
@@ -118,7 +135,7 @@ def scripted_startup(tmp_path, startup_script):
     (repo / "sample.py").write_text("def sample():\n    return 42\n", encoding="utf-8")
     with serve(startup_script) as server:
         def start(source, name, mode, *, launcher=("-m", "stateframe"), turns=1, action="run",
-                  home=None, extra_env=None, task="Inspect sample.py."):
+                  home=None, extra_env=None, task="Inspect sample.py.", profile_reference=None):
             run = tmp_path / name
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("STATEFRAME_", "REACT_", "SF_LAB_"))}
@@ -128,6 +145,8 @@ def scripted_startup(tmp_path, startup_script):
             env.update(extra_env or {})
             if mode is not None:
                 env["STATEFRAME_SEND1_WAVE4"] = mode
+            profile_args = (historical_profile_args(source, profile_reference, env)
+                            if profile_reference is not None else [])
             endpoint = f"http://127.0.0.1:{server.server_port}/v1"
             if action in {"run", "launch"}:
                 command = [
@@ -136,7 +155,7 @@ def scripted_startup(tmp_path, startup_script):
                     "--endpoint", endpoint, "--model", "scripted",
                     "--test-python", str(Path(sys.executable).resolve()),
                     "--check-cmd", "true", "--max-turns", str(turns),
-                    "--keep-checkpoints", "--quiet",
+                    "--keep-checkpoints", "--quiet", *profile_args,
                 ]
             elif action == "resume":
                 command = [
@@ -169,10 +188,9 @@ def test_disabled_cli_startup_module_set_matches_release(release_tree, scripted_
         child = tmp_path / f"{name}-child.txt"
         launcher = CLI_CAPTURE.format(parent_path=str(parent),
                                       child_code=MODULE_CAPTURE.format(child_path=str(child)))
-        scripted_startup(source, name, mode, launcher=("-c", launcher))
+        scripted_startup(source, name, mode, launcher=("-c", launcher),
+                         profile_reference=release_tree)
         result = {"CLI": parent.read_text().splitlines(), "engine": child.read_text().splitlines()}
-        parent.unlink()
-        child.unlink()
         return result
 
     release = modules(release_tree, "release")
@@ -185,7 +203,46 @@ def test_disabled_cli_startup_module_set_matches_release(release_tree, scripted_
     assert current == release, differences
 
 
-def qualification_records(run):
+def _allocation_digest_at_prefit_limit(document, journal_digest, *, initial, frozen,
+                                       require_prefit_limit):
+    from kernel_frame_request_allocation import (
+        canonical_allocation_bytes, frame_request_allocation_digest,
+    )
+
+    payload = dict(document)
+    digest = payload.pop("digest")
+    assert frame_request_allocation_digest(canonical_allocation_bytes(payload)) == digest == journal_digest
+    capacity = payload["capacity"]
+    assert capacity["byte_ceiling"] == frozen
+    assert initial <= frozen
+    if require_prefit_limit:
+        assert frozen == initial
+    payload["capacity"] = {**capacity, "byte_ceiling": initial}
+    return frame_request_allocation_digest(canonical_allocation_bytes(payload))
+
+
+def test_allocation_byte_ceiling_alignment_requires_verified_input():
+    from kernel_frame_request_allocation import (
+        canonical_allocation_bytes, frame_request_allocation_digest,
+    )
+
+    def document(limit):
+        payload = {"capacity": {"byte_ceiling": limit}, "source": "receipt"}
+        return {**payload, "digest": frame_request_allocation_digest(canonical_allocation_bytes(payload))}
+
+    old, current = document(200), document(100)
+    assert _allocation_digest_at_prefit_limit(
+        old, old["digest"], initial=100, frozen=200, require_prefit_limit=False) == current["digest"]
+    with pytest.raises(AssertionError):
+        _allocation_digest_at_prefit_limit(
+            {**old, "source": "stale"}, old["digest"], initial=100, frozen=200,
+            require_prefit_limit=False)
+    with pytest.raises(AssertionError):
+        _allocation_digest_at_prefit_limit(
+            old, old["digest"], initial=100, frozen=200, require_prefit_limit=True)
+
+
+def qualification_records(run, allocations_path, *, require_prefit_limit):
     assert len(measurement_journal_paths(run)) == 1
     selected_kinds = {
         "qualified_request_sealed", "framefit5_provider_boundary_checked", "working_set_prepared",
@@ -195,6 +252,21 @@ def qualification_records(run):
     # Verdict-fact deduplication changes journal positions and position-derived IDs.
     envelope = {"event_id", "sequence", "previous_hash", "record_hash", "timestamp_ns"}
     events = list(measurement_events(run))
+    allocations = dict(map(json.loads, allocations_path.read_text().splitlines()))
+    initial_limits = {}
+    frozen_proofs = {}
+    for row in events:
+        if row["kind"] != "request_budget_final_wire" or row["status"] != "READY":
+            continue
+        if row.get("phase") == "frozen_transport_revalidation":
+            frozen_proofs[(row["request_id"], row["body_sha256"])] = row
+        elif row.get("phase") is None:
+            initial_limits.setdefault(row["request_id"], row["max_request_bytes"])
+    wire_sizes = {}
+    for path in (run / "wire").glob("*.request.json"):
+        body = path.read_bytes()
+        wire_sizes["sha256:" + hashlib.sha256(body).hexdigest()] = len(body)
+
     event_counts = {}
     event_positions = {}
     for event in events:
@@ -207,6 +279,16 @@ def qualification_records(run):
         if row["kind"] not in selected_kinds:
             continue
         record = {key: value for key, value in row.items() if key not in envelope}
+        if record["kind"] == "qualified_request_sealed":
+            request_id = record["request_id"]
+            body_digest = record["body_sha256"]
+            proof = frozen_proofs[(request_id, body_digest)]
+            assert wire_sizes[body_digest] == proof["request_bytes"] <= proof["max_request_bytes"]
+            record["allocation_digest"] = _allocation_digest_at_prefit_limit(
+                allocations[request_id], record["allocation_digest"],
+                initial=initial_limits[request_id], frozen=proof["max_request_bytes"],
+                require_prefit_limit=require_prefit_limit,
+            )
         if record["kind"] == "working_set_prepared":
             record.pop("assignment_digest", None)  # hashes read-capture IDs derived from journal positions
         if "receipt" in record:
@@ -226,15 +308,25 @@ def qualification_records(run):
 
 @pytest.mark.host_sandbox
 def test_disabled_qualification_and_receipts_match_release(release_tree, scripted_startup, tmp_path):
-    launcher = ("-c", QUALIFICATION_LAUNCH)
-    run = scripted_startup(release_tree, "qualification", "off", launcher=launcher, turns=2,
-                           task="Inspect the sample.")
-    release = qualification_records(run)
+    def capture(source, label, *, current, stable_tool_head, final_cache_layout):
+        allocations = tmp_path / f"{label}-allocations.jsonl"
+        launcher = QUALIFICATION_SETUP + CLI_CAPTURE.format(
+            parent_path=str(tmp_path / f"{label}-modules.txt"),
+            child_code=ALLOCATION_CAPTURE.format(path=str(allocations)),
+        )
+        run = scripted_startup(source, "qualification", "off", launcher=("-c", launcher), turns=2,
+                               task="Inspect the sample.", profile_reference=release_tree,
+                               extra_env={"STATEFRAME_STABLE_TOOL_HEAD": stable_tool_head,
+                                          "STATEFRAME_FINAL_CACHE_LAYOUT": final_cache_layout})
+        return run, qualification_records(run, allocations, require_prefit_limit=current)
+
+    run, release = capture(release_tree, "release", current=False,
+                           stable_tool_head="on", final_cache_layout="on")
     release_run = tmp_path / "release"
     run.rename(release_run)
-    current_run = scripted_startup(ROOT, "qualification", "off", launcher=launcher, turns=2,
-                                   task="Inspect the sample.")
-    assert qualification_records(current_run) == release
+    current_run, current = capture(ROOT, "current", current=True,
+                                   stable_tool_head="on", final_cache_layout="on")
+    assert current == release
     release_wire = sorted((release_run / "wire").glob("*.request.json"))
     current_wire = sorted((current_run / "wire").glob("*.request.json"))
     assert [path.name for path in release_wire] == [path.name for path in current_wire]
@@ -455,6 +547,7 @@ def test_wave4_checkpoint_saves_and_resumes_from_serialized_state(
     process = scripted_startup(
         ROOT, "wave4-checkpoint", "on", action="launch", turns=0,
         extra_env={"STATEFRAME_CHECKPOINT": "on"},
+        task="Inspect sample.py and report its value.",
     )
     try:
         assert in_flight.wait(120), "the scripted third request did not become in flight"
@@ -488,7 +581,7 @@ def test_wave4_checkpoint_saves_and_resumes_from_serialized_state(
 
     def finish_resumed_run(offered):
         if len(startup_script.requests) >= 4:
-            return {"tool": "done", "arguments": {"summary": "Checkpoint resume verified."}}
+            return {"tool": "done", "arguments": {"summary": "sample() returns 42."}}
         return resume_next_call(offered)
 
     monkeypatch.setattr(startup_script, "next_call", finish_resumed_run)

@@ -8,21 +8,29 @@ No live runtime, tokenizer service or journal is accessed by this adapter.
 """
 from __future__ import annotations
 
+
 import hashlib
 import json
 import math
+import os
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 from functools import lru_cache
 
 if __package__:
+    from .kernel_stateframe_message_layout import TASK_MESSAGE_REFERENCE, is_working_note
     from . import kernel_working_set_allocator as core
-    from .kernel_working_set_cache import _ACTIVE, alias, base_of, family, frozen, transaction, trial_render
+    from .kernel_working_set_cache import (
+        MAX_RENDER_BYTES, MAX_RENDERS, _ACTIVE, alias, base_of, family, frozen,
+        transaction, trial_render,
+    )
     from .kernel_working_set_proof import CertificateError, verify_certificate
-    from .kernel_working_set_recovery import RecoveryRouteUnavailable
     from .kernel_working_set_render import (
         RenderedCandidate,
+        _degradation_arguments,
         materialize,
         preview_assignment,
         propose_slots,
@@ -31,12 +39,16 @@ if __package__:
     from .kernel_working_set_snapshot import PreparationSnapshot
     from .kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
 else:
+    from kernel_stateframe_message_layout import TASK_MESSAGE_REFERENCE, is_working_note
     import kernel_working_set_allocator as core
-    from kernel_working_set_cache import _ACTIVE, alias, base_of, family, frozen, transaction, trial_render
+    from kernel_working_set_cache import (
+        MAX_RENDER_BYTES, MAX_RENDERS, _ACTIVE, alias, base_of, family, frozen,
+        transaction, trial_render,
+    )
     from kernel_working_set_proof import CertificateError, verify_certificate
-    from kernel_working_set_recovery import RecoveryRouteUnavailable
     from kernel_working_set_render import (
         RenderedCandidate,
+        _degradation_arguments,
         materialize,
         preview_assignment,
         propose_slots,
@@ -45,7 +57,36 @@ else:
     from kernel_working_set_snapshot import PreparationSnapshot
     from kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
 
+if TYPE_CHECKING:
+    if __package__:
+        from .kernel_working_set_exact import ByteCeilings
+    else:
+        from kernel_working_set_exact import ByteCeilings
+
 MAX_MEASUREMENTS = 8
+BYTE_WALL_DEGRADE_ENV = "STATEFRAME_BYTE_WALL_DEGRADE"
+
+
+def prepare_reclaimed_candidate(snapshot: PreparationSnapshot,
+                                measure: Measure | None) -> PreparedCandidate | Blocked | None:
+    """Retry a byte-wall block after removing only certified duplicate envelope data."""
+    setting = os.environ.get(BYTE_WALL_DEGRADE_ENV, "off").strip().lower()
+    if setting not in {"on", "off"}:
+        raise ValueError(f"{BYTE_WALL_DEGRADE_ENV} must be on or off")
+    if setting != "on":
+        return None
+
+    slots = tuple(propose_slots(snapshot))
+    richest = {slot.key: slot.richest_first[0][0] for slot in slots}
+    candidate = _best_render(snapshot, richest)
+    if __package__:
+        from .kernel_working_set_reclaim import project_duplicate_envelope
+    else:
+        from kernel_working_set_reclaim import project_duplicate_envelope
+    projected = project_duplicate_envelope(candidate)
+    if projected is None:
+        return None
+    return prepare_candidate(projected.certificate.snapshot, measure=measure)
 
 
 @dataclass(frozen=True)
@@ -119,7 +160,15 @@ class Blocked:
 Measure = Callable[[bytes], Measurement | tuple[int, int, str]]
 
 
-def _compact_history(frame: dict[str, object], *, minimum: bool) -> None:
+def _is_recovery_route_unavailable(error: ValueError) -> bool:
+    if __package__:
+        from .kernel_working_set_recovery import RecoveryRouteUnavailable
+    else:
+        from kernel_working_set_recovery import RecoveryRouteUnavailable
+    return isinstance(error, RecoveryRouteUnavailable)
+
+
+def _compact_history(frame: dict[str, object], *, minimum: bool, tight: bool = False) -> None:
     """Project historical detail without changing a durable coverage proof.
 
     Existing journal-backed digests are immutable: extending one would require
@@ -142,6 +191,8 @@ def _compact_history(frame: dict[str, object], *, minimum: bool) -> None:
             for row in rows[:len(rows) - keep]:
                 _fold(folded, row, kind=str(row.get("kind", field)))
             ledger[field] = rows[len(rows) - keep:]
+        if tight and frame.get("read_facts") and isinstance((summary := folded.get("history_digest")), dict):
+            summary.pop("latest_receipt_line", None)
         if journal_backed and folded:
             ledger.setdefault("unclassified_actions", []).append(folded["history_digest"])
 
@@ -160,7 +211,7 @@ def _compact_history(frame: dict[str, object], *, minimum: bool) -> None:
         summarize(fact, "receipts", "historical_receipts", 1)
         summarize(fact, "journal_workspace_revisions", "historical_workspace_revisions", 1)
     if minimum:
-        summarize(frame, "read_facts", "historical_read_facts", 1)
+        summarize(frame, "read_facts", "historical_read_facts", 0 if tight else 1)
         # Current applied edits are still operational context. Only duplicate
         # older rows per path are historical, as in the protected-frame fitter.
         from kernel_capacity_memo import applied_edit_reductions
@@ -183,7 +234,7 @@ def _compact_history(frame: dict[str, object], *, minimum: bool) -> None:
 
 # Tool calls whose replies are opaque process observations. Their delivery may
 # be shortened because the tool tape retains the whole observation. Native
-# grep pages have a separate continuation contract. Source carriers stay verbatim.
+# grep pages have a separate continuation contract. The renderer owns read pages.
 EXECUTION_TOOLS = frozenset({"shell", "job_wait", "job_output"})
 # Descending per-row byte allowances, priced as envelope variants. Replies and
 # narrative rows at or under the legacy 512-byte threshold are never bounded.
@@ -326,109 +377,231 @@ def _bound_exchange(body: dict[str, object], boundary: int, allowance: int,
 
 
 @lru_cache(maxsize=8)
-def _envelope_bodies(fixed_body: bytes, boundary: int, recovery: bool,
-                     recovery_schema: bytes, truth_indexes: tuple[int, ...],
-                     grep_result_digests: tuple[tuple[str, str], ...]) -> tuple[bytes, ...]:
-    """Freeze rich, compact-site, compact-history and minimum representations.
+def _envelope_body_groups(fixed_body: bytes, boundary: int, recovery: bool,
+                           recovery_schema: bytes, truth_indexes: tuple[int, ...],
+                           grep_result_digests: tuple[tuple[str, str], ...],
+                           provenance_enabled: bool, pressure: bool = False,
+                           hero_source_evidence: bool = False) -> tuple[tuple[bytes, ...], ...]:
+    """Freeze chain envelope groups plus HERO pressure reductions.
 
-    This cache only memoizes immutable JSON transformations. It never calls a
-    legacy fitter, reads workspace state, or publishes coverage. The opaque
-    user suffix is outside the host envelope; oversized execution replies and
-    narrative rows get bounded variants (see _bound_exchange) so the floor can
-    use the most compact exchange and FLOOR_INFEASIBLE fires only when even
-    that cannot fit. Every variant is priced by render_assignment, not JSON size.
+    Chain groups retain paired fallback ordering for provenance and bounded
+    exchanges. HERO's tight history and source-evidence reductions join those
+    same immutable groups so every candidate is still priced as a complete wire.
     """
-    from kernel_completion_owner import validate_json_schema
-    from kernel_frame_optional_allocation import singleton_alias_candidate
-    from kernel_open_site_capacity import location_inventory_candidate
+    if __package__:
+        from .kernel_completion_owner import validate_json_schema
+        from .kernel_frame_optional_allocation import singleton_alias_candidate
+        from .kernel_host_facts import CONFIG_PROVENANCE
+        from .kernel_open_site_capacity import location_inventory_candidate
+    else:
+        from kernel_completion_owner import validate_json_schema
+        from kernel_frame_optional_allocation import singleton_alias_candidate
+        from kernel_host_facts import CONFIG_PROVENANCE
+        from kernel_open_site_capacity import location_inventory_candidate
 
-    variants = [fixed_body]
+    groups = [(fixed_body,)]
+    seen = {fixed_body}
+
+    def add_group(*bodies: bytes) -> None:
+        group = tuple(body for body in dict.fromkeys(bodies) if body not in seen)
+        if group:
+            groups.append(group)
+            seen.update(group)
+
     fixed = json.loads(fixed_body)
+    task = next((row.get("content") for row in fixed["messages"][:boundary]
+                 if row.get("role") == "user"), None)
     grep_schema = None
+    frame_indexes = []
+    advisory_indexes = set()
     for index in truth_indexes:
+        if index >= boundary:
+            continue
         row = fixed["messages"][index]
         content = row.get("content")
-        if row.get("role") == "user" and isinstance(content, str) and content.startswith("[StateFrame]\n"):
-            payload = json.loads(content.split("\n", 1)[1])
-            owner = payload.get("state", {}).get("framefit5", {}).get("owner_protocol", {})
-            actions = owner.get("admitted_actions")
-            if isinstance(actions, list) and "grep" in actions:
-                grep_schema = next((f["parameters"] for tool in fixed.get("tools", ())
-                    if isinstance(tool, dict) and isinstance((f := tool.get("function")), dict)
-                    and f.get("name") == "grep"
-                    and isinstance(f.get("parameters"), dict)), None)
-    # Site compression can grow a tiny frame through recovery-route overhead.
-    # Price both forms at each history rung instead of assuming additivity or
-    # that a compact-looking local representation makes the whole body smaller.
-    for history in (None, False, True):
-        for compact_sites in (False, True):
-            body = json.loads(fixed_body)
-            for row in body["messages"][:boundary]:
-                text = row.get("content")
-                if (row.get("role") != "user" or not isinstance(text, str)
-                        or not text.startswith("[StateFrame]\n")):
-                    continue
-                payload = json.loads(text.split("\n", 1)[1])
-                state = payload.get("state", payload)
-                frame = state.get("framefit5")
-                if not isinstance(frame, dict):
-                    continue
-                if compact_sites:
-                    compact = singleton_alias_candidate(frame)
-                    if compact is None:
-                        compact = location_inventory_candidate(frame)
-                        if compact is not None and any(
-                                site.get("range_delivery") == "not_carried" and (
-                                    not recovery or validate_json_schema(json.loads(recovery_schema),
-                                        site["retrieval_route"]["arguments"]))
-                                for site in compact["open_sites"]):
-                            compact = None
-                    if compact is not None:
-                        frame = state["framefit5"] = compact
-                if history is not None:
-                    _compact_history(frame, minimum=history)
-                row["content"] = "[StateFrame]\n" + json.dumps(
-                    payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            value = json.dumps(body).encode()
-            if value not in variants:
-                variants.append(value)
-    # Execution replies and narrative rows are bounded only when they are
-    # oversized, so ordinary snapshots keep exactly the frame variants above.
-    # Preference follows the legacy order: bound the exchange before pricing
-    # the frame's compaction, on both the richest and the smallest frame.
-    frame_variants = tuple(variants)
+        if row.get("role") != "user" or not isinstance(content, str):
+            continue
+        _header, _separator, encoded = content.partition("\n")
+        if not encoded:
+            continue
+        payload = json.loads(encoded)
+        frame = payload.get("state", payload).get("framefit5")
+        if not isinstance(frame, dict):
+            continue
+        frame_indexes.append(index)
+        site = frame.get("next_site")
+        if (provenance_enabled and CONFIG_PROVENANCE in frame
+                and (not isinstance(site, Mapping) or frame.get("open_sites") != [site])):
+            advisory_indexes.add(index)
+        actions = frame.get("owner_protocol", {}).get("admitted_actions")
+        if isinstance(actions, list) and "grep" in actions:
+            grep_schema = next((field["parameters"] for tool in fixed.get("tools", ())
+                if isinstance(tool, dict) and isinstance((field := tool.get("function")), dict)
+                and field.get("name") == "grep"
+                and isinstance(field.get("parameters"), dict)), None)
+
+    read_schema = json.loads(recovery_schema) if recovery else None
+
+    def envelope(history: str | bool | None, *, compact_sites: bool,
+                 omit_advisory: bool) -> bytes:
+        body = json.loads(fixed_body)
+        for index in frame_indexes:
+            row = body["messages"][index]
+            header, separator, encoded = row["content"].partition("\n")
+            payload = json.loads(encoded)
+            state = payload.get("state", payload)
+            frame = state["framefit5"]
+            if omit_advisory and index in advisory_indexes:
+                frame.pop(CONFIG_PROVENANCE)
+            if compact_sites:
+                compact = singleton_alias_candidate(frame)
+                if compact is None:
+                    compact = location_inventory_candidate(frame)
+                    if compact is not None and any(
+                            site.get("range_delivery") == "not_carried" and (
+                                not recovery or validate_json_schema(
+                                    read_schema, site["retrieval_route"]["arguments"]))
+                            for site in compact["open_sites"]):
+                        compact = None
+                if compact is not None:
+                    frame = state["framefit5"] = compact
+            if history is False or history == "recent":
+                _compact_history(frame, minimum=False)
+            elif history is True or history in {"minimum", "tight"}:
+                _compact_history(frame, minimum=True, tight=history == "tight")
+            if pressure and history in {True, "minimum", "tight"}:
+                memory = state.get("read_memory")
+                if isinstance(memory, list) and memory:
+                    state["read_memory_omitted"] = state.get("read_memory_omitted", 0) + len(memory)
+                    state["read_memory"] = []
+                objective = state.get("objective")
+                if isinstance(objective, dict) and isinstance(task, str):
+                    requirements = objective.get("public_requirements")
+                    if isinstance(requirements, str) and requirements:
+                        task_text = task.removeprefix("Task: ")
+                        if task.startswith(requirements) or task_text.startswith(requirements):
+                            objective["public_requirements"] = TASK_MESSAGE_REFERENCE
+            if pressure and history == "tight":
+                # Authority stays in the capability contract, action ledger and
+                # current frontier; these older continuity rows are advisory.
+                fields = ("negative_work", "model_claims")
+                if hero_source_evidence:
+                    fields += ("hypotheses",)
+                for field in fields:
+                    rows = state.get(field)
+                    if isinstance(rows, list) and rows:
+                        omitted = field + "_omitted"
+                        state[omitted] = state.get(omitted, 0) + len(rows)
+                        state[field] = []
+                for field in ("world", "facts", "hypothesis_state"):
+                    if state.get(field):
+                        state[field] = {}
+                        state[field + "_omitted"] = 1
+                prerequisites = state.get("action_prerequisites")
+                scope = prerequisites.get("edit_scope") if isinstance(prerequisites, dict) else None
+                eligibility = scope.get("whole_file_eligibility") if isinstance(scope, dict) else None
+                files = eligibility.get("files") if isinstance(eligibility, dict) else None
+                if isinstance(eligibility, dict) and eligibility.get("eligible") is False:
+                    if isinstance(files, dict) and files:
+                        eligibility["file_sizes_omitted"] = len(files)
+                        eligibility.pop("files")
+            row["content"] = header + separator + json.dumps(
+                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return json.dumps(body).encode()
+
+    # Price every history and site representation together. Chain's groups
+    # preserve rich/provenance fallback order; pressure adds HERO's tight rung.
+    rich_fallback = ()
+    histories: tuple[str | bool | None, ...] = (None, False, True, "tight") if pressure else (None, False, True)
+    for history in histories:
+        add_group(envelope(history, compact_sites=False, omit_advisory=False))
+        compact = envelope(history, compact_sites=True, omit_advisory=bool(advisory_indexes))
+        if advisory_indexes:
+            fallback = (envelope(history, compact_sites=False, omit_advisory=True), compact)
+            add_group(*fallback)
+            if history is None:
+                rich_fallback = (fallback,)
+        else:
+            add_group(compact)
+
+    smallest = min(groups, key=lambda group: min(map(len, group)))
     grep_digests = dict(grep_result_digests)
     for allowance in EXCHANGE_ALLOWANCES:
-        for base in (frame_variants[0], min(frame_variants, key=len)):
-            body = json.loads(base)
-            if not _bound_exchange(body, boundary, allowance, grep_schema, grep_digests):
-                continue
-            value = json.dumps(body).encode()
-            if value not in variants:
-                variants.append(value)
-    return tuple(variants)
+        for group in ((fixed_body,), *rich_fallback, smallest):
+            bounded = []
+            for base in group:
+                body = json.loads(base)
+                if _bound_exchange(body, boundary, allowance, grep_schema, grep_digests):
+                    bounded.append(json.dumps(body).encode())
+            add_group(*bounded)
+    return tuple(groups)
+
+
+def _envelope_bodies(fixed_body: bytes, boundary: int, recovery: bool,
+                     recovery_schema: bytes, truth_indexes: tuple[int, ...],
+                     grep_result_digests: tuple[tuple[str, str], ...],
+                     pressure: bool = False, hero_source_evidence: bool = False) -> tuple[bytes, ...]:
+    if __package__:
+        from .kernel_host_facts import config_provenance_enabled
+    else:
+        from kernel_host_facts import config_provenance_enabled
+
+    return tuple(body for group in _envelope_body_groups(
+        fixed_body, boundary, recovery, recovery_schema, truth_indexes, grep_result_digests,
+        config_provenance_enabled(), pressure, hero_source_evidence) for body in group)
+
+
+@frozen
+def _envelope_variant_groups(
+        snapshot: PreparationSnapshot) -> tuple[tuple[PreparationSnapshot, ...], ...]:
+
+    if __package__:
+        from .kernel_host_facts import config_provenance_enabled
+        from .kernel_working_set_render import _insertion_index
+    else:
+        from kernel_host_facts import config_provenance_enabled
+        from kernel_working_set_render import _insertion_index
+    recovery_schema = snapshot.recovery_schema
+    if recovery_schema:
+        schema = json.loads(recovery_schema)
+        if not isinstance(schema, dict):
+            if __package__:
+                from .kernel_working_set_recovery import RecoveryRouteUnavailable
+            else:
+                from kernel_working_set_recovery import RecoveryRouteUnavailable
+            raise RecoveryRouteUnavailable("frozen read schema is malformed")
+        recovery_schema = json.dumps(schema, sort_keys=True).encode()
+    elif snapshot.recovery_allowed and snapshot.recovery_owner_allowed:
+        if __package__:
+            from .kernel_working_set_recovery import _schema
+        else:
+            from kernel_working_set_recovery import _schema
+        recovery_schema = json.dumps(_schema(snapshot), sort_keys=True).encode()
+    else:
+        recovery_schema = b"{}"
+    messages = json.loads(snapshot.fixed_body)["messages"]
+    boundary = _insertion_index(snapshot, messages)
+    pressure = snapshot.hero_source_evidence and (
+        bool(snapshot.degrade_due_keys) or len(snapshot.fixed_body) > snapshot.byte_cap
+        or snapshot.omission_notice)
+    groups = _envelope_body_groups(
+        snapshot.fixed_body, boundary, snapshot.recovery_allowed and snapshot.recovery_owner_allowed,
+        recovery_schema, snapshot.truth_message_indexes,
+        snapshot.grep_result_digests, config_provenance_enabled(), pressure,
+        snapshot.hero_source_evidence)
+    variants = tuple(tuple(replace(snapshot, fixed_body=body) for body in group) for group in groups)
+    base = base_of(snapshot)
+    if base is not None:
+        # Identity-only siblings share every envelope's trial bytes.
+        for derived, origin in zip(variants, _envelope_variant_groups(base), strict=True):
+            for derived_variant, origin_variant in zip(derived, origin, strict=True):
+                alias(derived_variant, origin_variant)
+    return variants
 
 
 @frozen
 def _envelope_variants(snapshot: PreparationSnapshot) -> tuple[PreparationSnapshot, ...]:
-    if __package__:
-        from .kernel_working_set_recovery import _schema
-        from .kernel_working_set_render import _insertion_index
-    else:
-        from kernel_working_set_recovery import _schema
-        from kernel_working_set_render import _insertion_index
-    messages = json.loads(snapshot.fixed_body)["messages"]
-    boundary = _insertion_index(snapshot, messages)
-    variants = tuple(replace(snapshot, fixed_body=body) for body in _envelope_bodies(
-        snapshot.fixed_body, boundary, snapshot.recovery_allowed and snapshot.recovery_owner_allowed,
-        json.dumps(_schema(snapshot), sort_keys=True).encode(), snapshot.truth_message_indexes,
-        snapshot.grep_result_digests))
-    base = base_of(snapshot)
-    if base is not None:
-        # Identity-only siblings share every envelope's trial bytes.
-        for derived, origin in zip(variants, _envelope_variants(base), strict=True):
-            alias(derived, origin)
-    return variants
+    return tuple(variant for group in _envelope_variant_groups(snapshot) for variant in group)
 
 
 def _layout_candidates(snapshot: PreparationSnapshot, modes: Mapping[str, core.Mode]
@@ -437,9 +610,9 @@ def _layout_candidates(snapshot: PreparationSnapshot, modes: Mapping[str, core.M
     for layout in snapshot.layouts:
         try:
             candidates.append(trial_render(snapshot, modes, layout, preview_assignment))
-        except RecoveryRouteUnavailable:
-            raise
         except ValueError as error:
+            if _is_recovery_route_unavailable(error):
+                raise
             errors.append(error)
     if not candidates:
         raise ValueError("no applicable complete-candidate layout") from (errors[0] if errors else None)
@@ -447,18 +620,188 @@ def _layout_candidates(snapshot: PreparationSnapshot, modes: Mapping[str, core.M
 
 
 def _best_render(snapshot: PreparationSnapshot, modes: Mapping[str, core.Mode]) -> RenderedCandidate:
+    cache = _ACTIVE.get()
+    assignment = tuple(sorted((key, mode.name) for key, mode in modes.items()))
+    cache_key = (_best_render, id(snapshot), assignment)
+    if cache is not None and cache_key in cache.renders:
+        cache.renders.move_to_end(cache_key)
+        return cache.renders[cache_key]
     candidates = (candidate for variant in _envelope_variants(snapshot)
                   for candidate in _layout_candidates(variant, modes))
-    return min(candidates, key=lambda candidate: len(candidate.wire))
+    result = min(candidates, key=lambda candidate: len(candidate.wire))
+    if cache is not None:
+        cache.references[id(snapshot)] = snapshot
+        cache.renders[cache_key] = result
+        cache.render_bytes += len(result.wire)
+        while len(cache.renders) > MAX_RENDERS or cache.render_bytes > MAX_RENDER_BYTES:
+            _, removed = cache.renders.popitem(last=False)
+            cache.render_bytes -= len(removed.wire)
+    return result
+
+
+def enable_overcap_degradation(snapshot: PreparationSnapshot, *, measured_pressure: bool = False,
+                               extend_existing: bool = False
+                               ) -> PreparationSnapshot:
+    """Open source paging when the richest assignment exceeds an admitted limit.
+
+    Byte pressure is priced against the richest complete request. Exact token
+    pressure can also open paging after a measured candidate proves it needs
+    less source content. Fitting requests keep the same source mode domain.
+    """
+    if __package__:
+        from .kernel_working_set_render import _fixed_tool_carrier, _unit_active, domain
+    else:
+        from kernel_working_set_render import _fixed_tool_carrier, _unit_active, domain
+
+    messages = json.loads(snapshot.fixed_body)["messages"]
+    unit_active = _unit_active()
+    pageable = tuple(
+        slot for slot in snapshot.sources
+        if slot.state == "DUE"
+        or (slot.state in {"RESIDENT", "DEGRADED"}
+            and _fixed_tool_carrier(messages, slot.page) is not None)
+        or (slot.state in {"CLOSURE", "PLAN"} and not unit_active
+            and domain(snapshot, slot) == (core.FULL,))
+    )
+    if (snapshot.degrade_due_keys and not extend_existing) or not pageable:
+        return snapshot
+    # The fixed envelope may already consume most of the cap, so payload-size
+    # thresholds miss small pages that still push the complete request over.
+    # Price the exact richest wire before deciding whether to open degradation.
+    slots = tuple(propose_slots(snapshot))
+    richest = {slot.key: slot.richest_first[0][0] for slot in slots}
+    # The richer envelope is the comparison point even if stripping tool
+    # descriptions would buy back enough bytes to fit all the source.
+    if not measured_pressure and len(_best_render(snapshot, richest).wire) <= snapshot.byte_cap:
+        return snapshot
+    keys = list(snapshot.degrade_due_keys)
+    for source in pageable:
+        if source.key in keys:
+            continue
+        try:
+            _degradation_arguments(snapshot, source)
+        except (ValueError, TypeError, KeyError):
+            continue
+        keys.append(source.key)
+    return (replace(snapshot, degrade_due_keys=tuple(keys))
+            if len(keys) != len(snapshot.degrade_due_keys) else snapshot)
+
+
+@transaction
+def richest_release_candidate(snapshot: PreparationSnapshot) -> RenderedCandidate:
+    """Render the original envelope with the richest legal source assignment."""
+    modes = {slot.key: slot.richest_first[0][0] for slot in propose_slots(snapshot)}
+    candidate = materialize(min(_layout_candidates(snapshot, modes),
+                                key=lambda value: len(value.wire)))
+    verify_certificate(candidate.wire, candidate.certificate)
+    return candidate
+
+
+@transaction
+def render_fixed_assignment(snapshot: PreparationSnapshot, *,
+                            assignment: tuple[tuple[str, str], ...],
+                            layout: str) -> RenderedCandidate:
+    modes_by_slot = {slot.key: {mode.name: mode for mode, _ in slot.allowed}
+                     for slot in propose_slots(snapshot)}
+    modes = {key: modes_by_slot[key][name] for key, name in assignment}
+    if len(modes) != len(assignment):
+        raise ValueError("duplicate source mode in fixed assignment")
+    candidate = render_assignment(snapshot, modes, layout)
+    verify_certificate(candidate.wire, candidate.certificate)
+    return candidate
 
 
 def _preferred_render(snapshot: PreparationSnapshot, modes: Mapping[str, core.Mode],
                       cap: int) -> RenderedCandidate | None:
-    for variant in _envelope_variants(snapshot):
-        candidate = min(_layout_candidates(variant, modes), key=lambda value: len(value.wire))
-        if len(candidate.wire) <= cap:
-            return candidate
+    for group in _envelope_variant_groups(snapshot):
+        candidates = (min(_layout_candidates(variant, modes), key=lambda value: len(value.wire))
+                      for variant in group)
+        # A pair uses the same history and source assignment. Prefer the
+        # largest fitting request, with the full inventory first on a tie.
+        fitting = max((candidate for candidate in candidates if len(candidate.wire) <= cap),
+                      key=lambda candidate: len(candidate.wire), default=None)
+        if fitting is not None:
+            return fitting
     return None
+
+
+def grow_degraded_pages(snapshot, candidate, cap, *,
+                        qualify: Callable[[RenderedCandidate], RenderedCandidate | None] | None = None):
+    """Spend spare wire capacity on lexicographically largest captured prefixes.
+
+    Compare complete wire sizes across envelopes. At whole-line boundaries
+    the cursor column is zero. A route inside the next line adds a column,
+    and both that column and the escaped source grow monotonically there.
+    Searching those families separately avoids a cost dip at a line break.
+    The optional qualifier binds each accepted proposal to its measured limits.
+    """
+    selected = materialize(candidate)
+    modes = {key: {"FULL": core.FULL, "DEGRADED": core.DEGRADED,
+                   "DEFERRED": core.DEFERRED}[mode]
+             for key, mode in selected.certificate.assignment}
+    excerpts = {}
+    shown_pages = {slot.page for slot in snapshot.sources if modes[slot.key] == core.FULL}
+    ordered = sorted(snapshot.sources, key=lambda s: (s.state != "DUE", s.admission_ordinal, s.key))
+    pages = []
+
+    def price(slot, count):
+        trial = replace(snapshot, degrade_excerpts=tuple({**excerpts, slot.key: count}.items()))
+        try:
+            _degradation_arguments(trial, slot)
+        except ValueError as error:
+            if _is_recovery_route_unavailable(error):
+                return None
+            raise
+        rendered = _best_render(trial, modes)
+        if len(rendered.wire) > cap:
+            return None
+        return qualify(materialize(rendered)) if qualify is not None else rendered
+
+    # Reserve source progress for every distinct page before growing the
+    # first one. A prefix in an earlier batch result cannot pay for a sibling.
+    for slot in ordered:
+        if modes[slot.key] != core.DEGRADED or len(slot.payload) < 2 or slot.page in shown_pages:
+            continue
+        shown_pages.add(slot.page)
+        pages.append(slot)
+        if (trial := price(slot, 1)) is not None:
+            selected = trial
+            excerpts[slot.key] = 1
+
+    for slot in pages:
+        best, trial = largest_source_prefix(
+            slot.payload, lambda count: price(slot, count), floor=excerpts.get(slot.key, 0))
+        if trial is not None:
+            selected = trial
+        if best:
+            excerpts[slot.key] = best
+    return selected
+
+
+def largest_source_prefix(payload, price, *, floor=0):
+    """Search line boundaries and then columns, whose wire costs grow separately."""
+    ends = [0]
+    for line in payload.splitlines(keepends=True):
+        ends.append(ends[-1] + len(line))
+    best, candidate = floor, None
+    low, high = 1, len(ends) - 2
+    while low <= high:
+        middle = (low + high) // 2
+        if (trial := price(ends[middle])) is not None:
+            if ends[middle] >= best:
+                best, candidate = ends[middle], trial
+            low = middle + 1
+        else:
+            high = middle - 1
+    next_end = ends[bisect_right(ends, best)]
+    low, high = best + 1, next_end - 1
+    while low <= high:
+        middle = (low + high) // 2
+        if (trial := price(middle)) is not None:
+            best, candidate, low = middle, trial, middle + 1
+        else:
+            high = middle - 1
+    return best, candidate
 
 
 def _minimum_completion(snapshot: PreparationSnapshot, slots: tuple[core.Slot, ...]
@@ -538,49 +881,151 @@ def _mandatory_lower_bound(snapshot: PreparationSnapshot, slots: tuple[core.Slot
 
     The coupled policy minimum is not a Cartesian impossibility proof. Omit
     mutable frames, tails and all optional carriers from this independent bound.
-    Stable system/task rows, the native exchange and canonical F-only source
-    rows survive both supported layouts byte for byte after normalization.
+    Stable system/task rows and canonical F-only source payloads survive
+    both supported layouts. Omit native exchange shells and derived source
+    facts so even a bounded variant cannot be mistaken for mandatory bytes.
     """
+    if slots and all(tuple(mode for mode, _ in slot.allowed) == (core.FULL,)
+                     for slot in slots):
+        # No slot has an authorized smaller mode. The smallest complete FULL
+        # rendering across supported layouts is therefore a lower bound on
+        # every legal request for this snapshot. Price the supported compact
+        # tool surface too, so this proof cannot preempt that retry.
+        full = {slot.key: core.FULL for slot in slots}
+        candidates = [_best_render(snapshot, full)]
+        compact = compact_menu_snapshot(snapshot)
+        if compact is not snapshot:
+            candidates.append(_best_render(compact, full))
+        return min(candidates, key=lambda candidate: len(candidate.wire)).wire
     if __package__:
-        from .kernel_working_set_render import _fixed_tool_carrier, _normalize
+        from .kernel_working_set_render import _fixed_tool_carrier, _fixed_tool_carriers, _insertion_index
+        from .kernel_working_set_render import _normalize
     else:
-        from kernel_working_set_render import _fixed_tool_carrier, _normalize
+        from kernel_working_set_render import _fixed_tool_carrier, _fixed_tool_carriers, _insertion_index
+        from kernel_working_set_render import _normalize
+
+    if __package__:
+        from .kernel_capacity_retry import compact_tool_prose
+    else:
+        from kernel_capacity_retry import compact_tool_prose
+
     body = json.loads(snapshot.fixed_body)
-    messages = [row for row in body["messages"] if row.get("role") in {
-        "system", "developer", "assistant", "tool"}
-        or (row.get("role") == "user" and str(row.get("content", "")).startswith("Task:"))]
+    # Tool prose is a wire representation choice. Only the shorter surface
+    # can contribute to a mandatory-byte bound, regardless of the cap.
+    compact = {"tools": json.loads(snapshot.fixed_body).get("tools")}
+    compact_tool_prose(compact)
+    if len(json.dumps(compact["tools"])) < len(json.dumps(body.get("tools"))):
+        body["tools"] = compact["tools"]
+    rows = body["messages"]
+    boundary = _insertion_index(snapshot, rows)
     mandatory = {slot.key for slot in slots if tuple(mode for mode, _ in slot.allowed) == (core.FULL,)}
-    pages = {row.get("content") for row in messages if row.get("role") == "tool"
-             and isinstance(row.get("content"), str)}
-    for source in sorted(snapshot.sources, key=lambda s: (s.admission_ordinal, s.key)):
-        if (source.key not in mandatory or source.page in pages
-                or _fixed_tool_carrier(messages, source.page) is not None):
-            continue
-        if source.page.startswith(("[read page]", "[Current source:", "[Working source:")):
-            messages.append({"role": "user", "content": source.page})
-            pages.add(source.page)
+    reducible = {index for slot in snapshot.sources if slot.key not in mandatory
+                 for index in _fixed_tool_carriers(rows, slot.page)}
+    call_names = {call.get("id"): call.get("function", {}).get("name")
+                  for row in rows if row.get("role") == "assistant"
+                  for call in row.get("tool_calls") or ()}
+    messages = []
+    for index, row in enumerate(rows):
+        role = row.get("role")
+        text = row.get("content")
+        if role in {"system", "developer"}:
+            messages.append(row)
+        elif (role == "user" and index not in snapshot.truth_message_indexes
+              and (index >= boundary or isinstance(text, str) and text.startswith(_HOST_USER_PREFIXES))):
+            messages.append(row)
+        elif (role == "tool" and index not in reducible
+              and call_names.get(row.get("tool_call_id")) not in (*EXECUTION_TOOLS, "grep")):
+            messages.append(row)
+    def can_share_closure_payload(source):
+        if not snapshot.degrade_due_keys or source.state not in {"CLOSURE", "PLAN"}:
+            return False
+        identity = source.identity
+        # A closure span can reuse a FULL carrier at the same revision. Its
+        # payload then has no independent mandatory cost, even if the larger
+        # carrier itself is optional in another assignment.
+        return any(other.key != source.key and other.identity.path == identity.path
+                   and other.identity.revision == identity.revision
+                   and other.identity.first_line <= identity.first_line
+                   and other.identity.last_line >= identity.last_line
+                   for other in snapshot.sources)
+
+    payloads = dict.fromkeys(slot.payload for slot in snapshot.sources if slot.key in mandatory
+                             and _fixed_tool_carrier(rows, slot.page) is None
+                             and not can_share_closure_payload(slot))
+    messages.extend({"role": "user", "content": payload} for payload in payloads)
     body["messages"] = messages
     return json.dumps(_normalize(body, snapshot)).encode()
 
 
-def allocator_mandatory_bytes(snapshot: PreparationSnapshot, slots: tuple[core.Slot, ...],
-                              floor: RenderedCandidate) -> bytes:
-    """The allocator's mandatory wire: the single proof input for FLOOR_INFEASIBLE.
+def mandatory_bytes(snapshot: PreparationSnapshot) -> bytes:
+    """Return the single allocator bound used for mandatory-envelope proofs."""
+    slots = tuple(propose_slots(snapshot))
+    _minimum, floor = _minimum_completion(snapshot, slots)
+    return allocator_mandatory_bytes(snapshot, slots, floor)
 
-    Admission (turn-one check) and preparation both price the request through this
-    one function, so a byte cap is never judged against a second formula.
-    """
+
+def allocator_mandatory_bytes(snapshot: PreparationSnapshot,
+                              slots: tuple[core.Slot, ...],
+                              floor: RenderedCandidate) -> bytes:
+    """Bind impossibility proof bytes to the most compact frozen envelope."""
     if all(len(slot.allowed) == 1 for slot in slots):
-        return floor.wire
+        compact = compact_menu_snapshot(snapshot)
+        if compact is snapshot:
+            return floor.wire
+        modes = {slot.key: slot.allowed[0][0] for slot in slots}
+        return min((floor.wire, _best_render(compact, modes).wire), key=len)
     compact = min(_envelope_variants(snapshot), key=lambda variant: len(variant.fixed_body))
     return _mandatory_lower_bound(compact, slots)
 
 
-def mandatory_bytes(snapshot: PreparationSnapshot) -> bytes:
-    """Public entry: mandatory wire for a frozen snapshot (slots and floor derived here)."""
-    slots = tuple(propose_slots(snapshot))
-    _, floor = _minimum_completion(snapshot, slots)
-    return allocator_mandatory_bytes(snapshot, slots, floor)
+def _extreme_completion(snapshot, slots):
+    """Price both extremes when coupled costs defeat the local minimum."""
+    assignments = (
+        {slot.key: slot.richest_first[choice][0] for slot in slots}
+        for choice in (0, -1)
+    )
+    return min(((modes, _best_render(snapshot, modes)) for modes in assignments),
+               key=lambda value: len(value[1].wire))
+
+
+def _single_choice_completion(snapshot, slots):
+    """Price every assignment when at most one source has a choice of modes."""
+    fixed = {slot.key: slot.allowed[0][0] for slot in slots if len(slot.allowed) == 1}
+    choices = [slot for slot in slots if len(slot.allowed) > 1]
+    if len(choices) > 1:
+        return None
+    assignments = (fixed,) if not choices else (
+        {**fixed, choices[0].key: mode} for mode, _ in choices[0].allowed)
+    modes, candidate = min(((modes, _best_render(snapshot, modes)) for modes in assignments),
+                           key=lambda item: len(item[1].wire))
+    return modes, materialize(candidate)
+
+
+def _completion_floor(snapshot, slots):
+    minimum, floor = _minimum_completion(snapshot, slots)
+    exact = _single_choice_completion(snapshot, slots)
+    if exact is not None and len(exact[1].wire) < len(floor.wire):
+        return exact[0], exact[1], True
+    return minimum, floor, exact is not None
+
+
+def _completion_floor_with_parent(snapshot, slots, parent_snapshot):
+    minimum, floor, exact = _completion_floor(snapshot, slots)
+    if snapshot is parent_snapshot:
+        return minimum, floor, exact
+
+    # Degradation can make every due slot cheaper in isolation while its
+    # combined notices make the complete wire larger. Keep the parent's
+    # already-certified minimum as an incumbent when it remains legal in the
+    # expanded domains; coordinate descent is not a global minimum proof.
+    parent_slots = tuple(propose_slots(parent_snapshot))
+    parent_minimum, parent_floor = _minimum_completion(parent_snapshot, parent_slots)
+    domains = {slot.key: {mode for mode, _cost in slot.allowed} for slot in slots}
+    if (set(parent_minimum) == set(domains)
+            and all(parent_minimum[key] in modes for key, modes in domains.items())
+            and len(parent_floor.wire) < len(floor.wire)):
+        return parent_minimum, parent_floor, False
+    return minimum, floor, exact
 
 
 def _choose_slot(snapshot: PreparationSnapshot, slot: core.Slot,
@@ -645,12 +1090,18 @@ def _offline_measure(snapshot: PreparationSnapshot, wire: bytes) -> Measurement:
 
 def _violations(snapshot: PreparationSnapshot, candidate: RenderedCandidate,
                 measured: Measurement) -> tuple[str, ...]:
+    if __package__:
+        from .kernel_request_measurement import prompt_capacity_failed
+    else:
+        from kernel_request_measurement import prompt_capacity_failed
+
     failed = []
     if len(candidate.wire) > snapshot.byte_cap:
         failed.append("serialized_bytes")
     if measured.method == "verified_byte_bound":
         failed.append("token_count_unavailable")
-    if measured.prompt_tokens > snapshot.prompt_limit:
+    elif (prompt_capacity_failed(measured.prompt_tokens, snapshot.prompt_limit, measured.method)
+          or (snapshot.source_first and measured.prompt_tokens > snapshot.prompt_limit)):
         failed.append("prompt_tokens")
     if snapshot.frame_limit is not None and measured.frame_tokens > snapshot.frame_limit:
         failed.append("frame_tokens")
@@ -658,7 +1109,8 @@ def _violations(snapshot: PreparationSnapshot, candidate: RenderedCandidate,
     output_tokens = body.get("max_completion_tokens", body.get("max_tokens", 0))
     if type(output_tokens) is not int or output_tokens < 0:
         failed.append("output_allocation")
-    elif (snapshot.context_limit is not None
+    elif (snapshot.context_limit is not None and snapshot.expected_output_tokens is None
+          and measured.method not in {"calibrated_bytes", "verified_byte_bound"}
           and measured.prompt_tokens + output_tokens + snapshot.output_reserve
               + snapshot.safety_reserve > snapshot.context_limit):
         failed.append("context_tokens")
@@ -667,14 +1119,160 @@ def _violations(snapshot: PreparationSnapshot, candidate: RenderedCandidate,
     return tuple(failed)
 
 
+def recovery_exact_cap(rendered: RenderedCandidate, ceilings: ByteCeilings) -> int:
+    if __package__:
+        from .kernel_request_budget import FREE_STAGE, _lean_request_limits
+    else:
+        from kernel_request_budget import FREE_STAGE, _lean_request_limits
+
+    body = json.loads(rendered.wire)
+    exact_envelope, _ = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True)
+    cap = ceilings.exact_cap(exact_envelope)
+    if "calibrated" not in ceilings.binding_sources(ceilings.release_cap):
+        cap = min(cap, ceilings.release_cap)
+    return cap
+
+
+def qualify_recovery_candidate(rendered: RenderedCandidate, *, ceilings: ByteCeilings,
+                               measure: Measure, require_exact: bool,
+                               floor_bytes: int) -> PreparedCandidate | None:
+    if __package__:
+        from .kernel_request_budget import FREE_STAGE, _lean_request_limits
+        from .kernel_stateframe_capacity import within_protected_capacity
+    else:
+        from kernel_request_budget import FREE_STAGE, _lean_request_limits
+        from kernel_stateframe_capacity import within_protected_capacity
+
+    certificate = rendered.certificate
+    snapshot = certificate.snapshot
+    body = json.loads(rendered.wire)
+    exact_cap = recovery_exact_cap(rendered, ceilings)
+    if len(rendered.wire) > max(exact_cap, 0 if require_exact else ceilings.release_cap):
+        return None
+    verify_certificate(rendered.wire, certificate)
+    # A changing identity invalidates its count, including any cache effects.
+    # The existing measurement budget bounds work on this proposal only.
+    for _ in range(MAX_MEASUREMENTS):
+        raw = measure(rendered.wire)
+        measured = raw if isinstance(raw, Measurement) else Measurement(*raw)
+        if measured.method != "tokenizer_identity_changed":
+            break
+    else:
+        return None
+    exact = measured.method == "tokenize" and bool(measured.tokenizer_identity)
+    if (not measured.contract_valid
+            or (not exact and (require_exact or measured.method != "calibrated_bytes"))):
+        return None
+    cap = exact_cap if exact else ceilings.release_cap
+    _, prompt = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=exact)
+    rebound = replace(snapshot, byte_cap=cap, tokenizer_identity=measured.tokenizer_identity)
+    limits = replace(rebound, prompt_limit=min(snapshot.prompt_limit, prompt))
+    if (_violations(limits, rendered, measured)
+            or not within_protected_capacity(body, exact_tokenizer=exact)):
+        return None
+    candidate = render_fixed_assignment(rebound, assignment=certificate.assignment,
+                                        layout=certificate.layout)
+    if (candidate.wire != rendered.wire
+            or candidate.certificate.body_sha256 != certificate.body_sha256):
+        return None
+    trial = Trial(candidate.certificate.assignment_digest, certificate.body_sha256,
+                  len(candidate.wire), measured, ())
+    selected = dict(certificate.assignment)
+    fits_rich = all(selected[slot.key] == slot.richest_first[0][0].name
+                    for slot in propose_slots(rebound))
+    return PreparedCandidate(candidate, measured, floor_bytes, cap, (trial,), fits_rich)
+
+def _matches_verified_floor(candidate, floor: RenderedCandidate) -> bool:
+    """Reuse the already verified floor when search selects the same candidate."""
+    if candidate is floor:
+        return True
+    if getattr(candidate, "wire", None) != floor.wire:
+        return False
+    certificate = floor.certificate
+    candidate_snapshot = getattr(candidate, "snapshot", None)
+    assignment = getattr(candidate, "assignment", None)
+    if candidate_snapshot is not certificate.snapshot or not isinstance(assignment, tuple):
+        return False
+    if any(not isinstance(pair, tuple) or len(pair) != 2
+           or not isinstance(pair[0], str) or not isinstance(pair[1], core.Mode)
+           for pair in assignment):
+        return False
+    selected = tuple(sorted((key, mode.name) for key, mode in assignment))
+    return (selected == certificate.assignment
+            and getattr(candidate, "layout", "plain") == certificate.layout)
+
+
+def without_working_notes(snapshot: PreparationSnapshot) -> PreparationSnapshot:
+    body = json.loads(snapshot.fixed_body)
+    messages = body["messages"]
+    keep = [index for index, message in enumerate(messages) if not is_working_note(message)]
+    if len(keep) == len(messages):
+        return snapshot
+    body["messages"] = [messages[index] for index in keep]
+    return replace(snapshot, fixed_body=json.dumps(body).encode(),
+                   insertion_index=(None if snapshot.insertion_index is None else
+                                    sum(index < snapshot.insertion_index for index in keep)),
+                   truth_message_indexes=tuple(new for new, old in enumerate(keep)
+                                               if old in snapshot.truth_message_indexes))
+
+
 @transaction
 def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None = None
                       ) -> PreparedCandidate | Blocked:
-    """Prepare and prove a complete candidate, with at most eight measurements.
+    """Keep admitted reads on the next wire when compact tool descriptions suffice."""
+    result = _prepare_candidate(snapshot, measure=measure)
+    if isinstance(result, Blocked) or not result.fits_without_degrade:
+        stripped = without_working_notes(snapshot)
+        if stripped is not snapshot:
+            return prepare_candidate(stripped, measure=measure)
+    fresh = {slot.key for slot in snapshot.sources if slot.state == "DUE" and slot.capture_ids}
 
-    The last available measurement is reserved for the smallest policy body,
-    even if the heuristic search cap has already excluded it. Tokenizer identity
-    may change once; rebuilding shares this same budget and never dispatches.
+    def full_captures(candidate: PreparedCandidate) -> set[str]:
+        return {key for key, mode in candidate.rendered.certificate.assignment
+                if key in fresh and mode == "FULL"}
+
+    if isinstance(result, PreparedCandidate):
+        if full_captures(result) == fresh:
+            return result
+    elif (result.reason not in {ReasonCode.FLOOR_INFEASIBLE, ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED,
+                                ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED}
+            and result.detail != "no certified layout found above the mandatory lower bound"):
+        return result
+    compact = compact_menu_snapshot(snapshot)
+    if compact is snapshot:
+        return result
+    # Reprice against the same full schemas. A compact menu must preserve all
+    # previously carried fresh reads and restore at least one more.
+    retried = _prepare_candidate(compact, measure=measure)
+    if isinstance(result, PreparedCandidate):
+        if not isinstance(retried, PreparedCandidate):
+            return result
+        if not full_captures(retried) > full_captures(result):
+            return result
+    return replace(retried, trials=result.trials + retried.trials)
+
+
+def compact_menu_snapshot(snapshot: PreparationSnapshot) -> PreparationSnapshot:
+    if __package__:
+        from .kernel_capacity_retry import compact_tool_prose
+    else:
+        from kernel_capacity_retry import compact_tool_prose
+
+    body = json.loads(snapshot.fixed_body)
+    original = json.dumps(body.get("tools"))
+    compact_tool_prose(body)
+    if len(json.dumps(body.get("tools"))) >= len(original):
+        return snapshot
+    return replace(snapshot, fixed_body=json.dumps(body).encode())
+
+
+def _prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None
+                       ) -> PreparedCandidate | Blocked:
+    """Prepare candidates until one fits or the frozen search makes no progress.
+
+    Every rejected measurement lowers the cap. The smallest complete body is
+    measured when no new assignment remains. Tokenizer identity may change
+    once; rebuilding never dispatches.
     """
     trials: list[Trial] = []
     floor: RenderedCandidate | None = None
@@ -688,45 +1286,68 @@ def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None 
             value.certificate.assignment_digest if value is not None else "")
 
     try:
+        base_snapshot = snapshot
+        snapshot = enable_overcap_degradation(snapshot)
         slots = tuple(propose_slots(snapshot))
-        minimum, floor = _minimum_completion(snapshot, slots)
+        minimum, floor, exact_minimum = _completion_floor_with_parent(
+            snapshot, slots, base_snapshot)
         verify_certificate(floor.wire, floor.certificate)
-        result = _floor_check(slots, minimum, floor, snapshot.byte_cap)
-        if isinstance(result, core.Blocked):
-            # Only a unique-domain floor over ALL envelope variants or an
-            # independent immutable lower bound can certify impossibility.
-            # Shared metadata can hide an unsearched subset even after
-            # coordinate/group minimization.
-            # The bound is taken over the most compact priced envelope: a
-            # bounded execution reply or narrative row is a legal delivery,
-            # so an unbounded flood never certifies impossibility by itself.
-            mandatory = allocator_mandatory_bytes(snapshot, slots, floor)
-            if len(mandatory) <= snapshot.byte_cap:
+        if len(floor.wire) > snapshot.byte_cap:
+            alternative, candidate = _extreme_completion(snapshot, slots)
+            if len(candidate.wire) < len(floor.wire):
+                minimum, floor = alternative, materialize(candidate)
+                verify_certificate(floor.wire, floor.certificate)
+            result = _floor_check(slots, minimum, floor, snapshot.byte_cap)
+            if isinstance(result, core.Blocked):
+                # Do not report an impossible request from one coordinate
+                # descent alone. Use the shared allocator proof over the most
+                # compact legal envelope, then the HERO exact one-slot floor.
+                mandatory = allocator_mandatory_bytes(snapshot, slots, floor)
+                if len(mandatory) > snapshot.byte_cap:
+                    proof = MandatoryEnvelopeProof(mandatory, snapshot.byte_cap,
+                                                   (("fixed", len(mandatory)),))
+                    proof.validate()
+                    return blocked(ReasonCode.FLOOR_INFEASIBLE, proof=proof)
+                if measure is None:
+                    recovered = prepare_reclaimed_candidate(snapshot, measure)
+                    if recovered is not None:
+                        return recovered
+                if exact_minimum:
+                    proof = MandatoryEnvelopeProof(floor.wire, snapshot.byte_cap,
+                                                   (("fixed", len(floor.wire)),))
+                    proof.validate()
+                    return blocked(ReasonCode.FLOOR_INFEASIBLE, proof=proof)
                 return blocked(ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED,
                                detail="policy minimum exceeds cap without an impossibility proof")
-            proof = MandatoryEnvelopeProof(mandatory, snapshot.byte_cap,
-                                           (("fixed", len(mandatory)),))
-            proof.validate()
-            return blocked(ReasonCode.FLOOR_INFEASIBLE, proof=proof)
         byte_cap = snapshot.byte_cap
         rejected: set[str] = set()
         floor_measured = False
         identity = snapshot.tokenizer_identity
         identity_restarts = 0
         rich = {slot.key: slot.richest_first[0][0] for slot in slots}
-        rich_candidate = _best_render(snapshot, rich)
+        rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
 
-        for attempt in range(MAX_MEASUREMENTS):
-            candidate = (floor if attempt == MAX_MEASUREMENTS - 1 else
-                         _solve_bytes(snapshot, slots, minimum, floor, byte_cap))
+        while True:
+            candidate = _solve_bytes(snapshot, slots, minimum, floor, byte_cap)
+            if candidate is not None and snapshot.degrade_due_keys:
+                candidate = grow_degraded_pages(snapshot, candidate, byte_cap)
             digest = hashlib.sha256(candidate.wire).hexdigest() if candidate is not None else ""
-            if candidate is None or digest in rejected:
+            floor_digest = hashlib.sha256(floor.wire).hexdigest()
+            if candidate is None:
                 if floor_measured:
                     break
                 candidate = floor
-                digest = hashlib.sha256(candidate.wire).hexdigest()
-            candidate = materialize(candidate)
-            verify_certificate(candidate.wire, candidate.certificate)
+                digest = floor_digest
+            elif digest in rejected:
+                if floor_measured:
+                    break
+                candidate = floor
+                digest = floor_digest
+            if _matches_verified_floor(candidate, floor):
+                candidate = floor
+            else:
+                candidate = materialize(candidate)
+                verify_certificate(candidate.wire, candidate.certificate)
             raw = measure(candidate.wire) if measure is not None else _offline_measure(snapshot, candidate.wire)
             measured = raw if isinstance(raw, Measurement) else Measurement(*raw)
             failed = _violations(snapshot, candidate, measured)
@@ -741,20 +1362,33 @@ def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None 
                     return blocked(ReasonCode.PREPARATION_CONTRACT_FAILURE, candidate,
                                    detail="tokenizer authority changed twice")
                 identity = measured.tokenizer_identity
+                previous_snapshot = snapshot
                 snapshot = alias(replace(snapshot, tokenizer_identity=identity), snapshot)
+                if base_snapshot is previous_snapshot:
+                    base_snapshot = snapshot
+                else:
+                    base_snapshot = alias(replace(base_snapshot, tokenizer_identity=identity),
+                                          base_snapshot)
                 # Measurement authority is part of the frozen transaction.
                 # Rebuild certificates even though the provider bytes do not
                 # change when only the tokenizer identity changes.
-                minimum, floor = _minimum_completion(snapshot, slots)
+                minimum, floor, _exact_minimum = _completion_floor_with_parent(
+                    snapshot, slots, base_snapshot)
                 verify_certificate(floor.wire, floor.certificate)
-                rich_candidate = _best_render(snapshot, rich)
+                rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
                 rejected.clear()
                 floor_measured = False
                 byte_cap = snapshot.byte_cap
                 continue
             identity = measured.tokenizer_identity or identity
             if identity and not snapshot.tokenizer_identity:
+                previous_snapshot = snapshot
                 snapshot = alias(replace(snapshot, tokenizer_identity=identity), snapshot)
+                if base_snapshot is previous_snapshot:
+                    base_snapshot = snapshot
+                else:
+                    base_snapshot = alias(replace(base_snapshot, tokenizer_identity=identity),
+                                          base_snapshot)
                 by_name = {mode.name: mode for slot in slots for mode, _cost in slot.allowed}
                 selected = {key: by_name[name] for key, name in candidate.certificate.assignment}
                 rebound = render_assignment(replace(candidate.certificate.snapshot,
@@ -765,20 +1399,22 @@ def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None 
                 candidate = rebound
                 verify_certificate(candidate.wire, candidate.certificate)
                 trials[-1] = replace(trials[-1], assignment_digest=candidate.certificate.assignment_digest)
-                minimum, floor = _minimum_completion(snapshot, slots)
-                rich_candidate = _best_render(snapshot, rich)
+                minimum, floor, _exact_minimum = _completion_floor_with_parent(
+                    snapshot, slots, base_snapshot)
+                rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
             floor_measured |= candidate.wire == floor.wire
             if not failed:
                 return PreparedCandidate(candidate, measured, len(floor.wire), snapshot.byte_cap,
                                          tuple(trials), candidate.certificate.assignment
-                                         == rich_candidate.certificate.assignment)
+                                         == rich_assignment)
             rejected.add(digest)
             ratios = [1.0]
             if measured.prompt_tokens > snapshot.prompt_limit:
                 ratios.append(snapshot.prompt_limit / measured.prompt_tokens)
             if snapshot.frame_limit is not None and measured.frame_tokens > snapshot.frame_limit:
                 ratios.append(snapshot.frame_limit / measured.frame_tokens)
-            if snapshot.context_limit is not None and measured.prompt_tokens:
+            if (snapshot.context_limit is not None and snapshot.expected_output_tokens is None
+                    and measured.prompt_tokens):
                 body = json.loads(candidate.wire)
                 output_tokens = body.get("max_completion_tokens", body.get("max_tokens", 0))
                 if type(output_tokens) is int:
@@ -786,13 +1422,32 @@ def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None 
                                     - snapshot.output_reserve - snapshot.safety_reserve)
                     if measured.prompt_tokens > available:
                         ratios.append(available / measured.prompt_tokens)
-            byte_cap = min(byte_cap - 1, len(candidate.wire) - 1,
-                           math.floor(len(candidate.wire) * min(ratios)))
+            projected_cap = math.floor(len(candidate.wire) * min(ratios))
+            if candidate.certificate.snapshot.degrade_excerpts and len(ratios) > 1:
+                # The ratio also scales mandatory bytes, which cannot shrink.
+                # Retain at least half the room above the floor for the next
+                # page trial before falling back to the notice-only floor.
+                projected_cap = max(projected_cap, (len(floor.wire) + len(candidate.wire)) // 2)
+            byte_cap = min(byte_cap - 1, len(candidate.wire) - 1, projected_cap)
+            if (measured.method == "tokenize"
+                    and set(failed) & {"prompt_tokens", "context_tokens", "frame_tokens"}
+                    and not snapshot.degrade_due_keys):
+                replanned = enable_overcap_degradation(snapshot, measured_pressure=True)
+                if replanned is not snapshot:
+                    snapshot = replanned
+                    slots = tuple(propose_slots(snapshot))
+                    minimum, floor, _exact_minimum = _completion_floor_with_parent(
+                        snapshot, slots, base_snapshot)
+                    verify_certificate(floor.wire, floor.certificate)
+                    rich = {slot.key: slot.richest_first[0][0] for slot in slots}
+                    rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
+                    rejected.clear()
+                    floor_measured = False
         return blocked(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED,
-                       detail="no candidate admitted within the shared measurement budget")
-    except RecoveryRouteUnavailable:
-        return blocked(ReasonCode.RECOVERY_ROUTE_UNAVAILABLE)
+                       detail="all distinct complete candidates were measured without a fitting assignment")
     except (CertificateError, ValueError, TypeError, KeyError) as error:
+        if isinstance(error, ValueError) and _is_recovery_route_unavailable(error):
+            return blocked(ReasonCode.RECOVERY_ROUTE_UNAVAILABLE)
         # Diagnostics contain only an error type; a malformed provider body or
         # capture can contain secrets and must never be copied into the journal.
         return blocked(ReasonCode.PREPARATION_CONTRACT_FAILURE, detail=type(error).__name__)

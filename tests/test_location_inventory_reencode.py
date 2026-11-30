@@ -10,12 +10,12 @@ rejects its own encoding with FrameFit5Error at the final receipt comparison.
 from __future__ import annotations
 
 import copy
-import types
 from pathlib import Path
 
 import kernel_open_site_capacity as capacity
 import kernel_stateframe_framefit5 as framefit5
 import kernel_working_set_facts as facts
+from kernel_working_set_snapshot import PreparationSnapshot
 
 
 def _workspace(root: Path) -> None:
@@ -39,7 +39,7 @@ def _encoded_frame(root: Path) -> dict[str, object]:
     return encoded
 
 
-def _apply_delivery_truth_pass(frame: dict[str, object]) -> dict[str, object]:
+def _apply_delivery_truth_pass(frame: dict[str, object], *, omission_notice: bool = False) -> dict[str, object]:
     """Run the real delivery-truth pass over open_sites only; next_site stays intact.
 
     Nothing from the current request is shown here, so every row is treated as a
@@ -47,7 +47,8 @@ def _apply_delivery_truth_pass(frame: dict[str, object]) -> dict[str, object]:
     """
     result = copy.deepcopy(frame)
     next_site = result.pop("next_site")
-    snapshot = types.SimpleNamespace(current_revisions=(), sources=(), truth_message_indexes=())
+    snapshot = PreparationSnapshot(b'{"messages":[]}', (), "site-truth", 1, 8_000,
+                                   omission_notice=omission_notice)
     facts._update_frame(result, snapshot, [])
     result["next_site"] = next_site
     return result
@@ -79,3 +80,13 @@ def test_truth_pass_still_checks_unencoded_sites(tmp_path: Path) -> None:
     stored = _apply_delivery_truth_pass(frame)
     assert all(row.get("read_this_request") is False and row.get("current_bytes") is None
                for row in stored["open_sites"])
+
+
+def test_omission_truth_retires_unshown_source_reference(tmp_path: Path) -> None:
+    _workspace(tmp_path)
+    site = framefit5._render_next_site(tmp_path, "app/api.py", 13, source="remaining_sites_inventory")
+    site["source_ref"] = {"path": site["path"], "lines": site["lines"], "content_sha256": site["content_sha256"]}
+    result = _apply_delivery_truth_pass({"open_sites": [site], "next_site": site}, omission_notice=True)
+    row, = result["open_sites"]
+    assert row["read_this_request"] is False and row["current_bytes"] is None
+    assert "source_ref" not in row

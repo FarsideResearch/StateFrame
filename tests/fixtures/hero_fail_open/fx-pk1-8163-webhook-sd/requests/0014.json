@@ -1,0 +1,1196 @@
+{
+ "request": 14,
+ "turn": 37,
+ "request_id": "8017e834fa69c7d596d9",
+ "messages": [
+  {
+   "role": "system",
+   "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Make the code changes the task requires. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes."
+  },
+  {
+   "role": "user",
+   "content": "Task: # Feature request: reliable endpoint delivery\n\nThe service currently makes one request per accepted event and treats every\nnon-2xx response as final. Extend its public behavior to support retries,\nidempotent submissions, strict ordering within each endpoint, and dead-letter\ninspection. Keep the standard-library-only and in-memory test setup usable.\n\n## Public interfaces\n\nExtend `DeliveryService.enqueue(endpoint_id, event_type, payload,\nidempotency_key=None)`. A successful call returns a `Delivery`. Add\n`IdempotencyConflict` as a `DeliveryError` subclass for reuse of a key with a\ndifferent event. `Delivery` exposes `idempotency_key`, `next_attempt_at`,\n`lease_until`, and `dead_letter_reason` fields. `idempotency_key` is `None`\nwhen no key was supplied; `next_attempt_at` is non-`None` only in\n`retry_wait`; `lease_until` is non-`None` only in `in_flight`; and\n`dead_letter_reason` is non-`None` only in `dead_letter`. `DeliveryState`\ncontains exactly `pending`, `in_flight`, `retry_wait`, `delivered`, and\n`dead_letter`.\n\nExtend `DeliveryWorker(registry, store, transport, clock=time.time,\nmax_attempts=5, base_delay_seconds=1, max_delay_seconds=60, lease_seconds=30)`\nand keep\n`run_one(endpoint_id, worker_id=\"worker-1\", now=None)`. `now`, when supplied,\nis the instant used to decide eligibility and to stamp that request attempt;\notherwise the injected clock is read once and that value is used. Add\n`InMemoryDeliveryStore.list_dead_letters(endpoint_id=None)` returning detached\n`Delivery` values ordered by endpoint id and acceptance sequence.\n\nExport `IdempotencyConflict` and `InjectedCrash` from `webhook`. The store's\n`inject_crash(boundary, commit_number=1)` is the deterministic crash seam.\n`boundary` is `before_commit` or `after_commit`; `commit_number` counts\nsuccessive store transactions that reach a commit boundary after arming,\nstarting at 1. Each atomic insert, claim, or outcome update is one transaction.\nThe injection is one-shot. The selected transaction raises `InjectedCrash`.\nA pre-commit crash persists none of that transaction's\nchanges. A post-commit crash persists all of them before raising. The same\nstore object represents durable storage across worker reconstruction. Tests\nmay inject a clock or a barrier-controlled store or transport; no behavior\ndepends on sleeping or network access.\n\n## Requirements\n\n1. A call to `enqueue` without an idempotency key creates a new delivery every\n   time. A supplied key must be a string containing at least one non-whitespace\n   character. The key is compared exactly as supplied, including case and\n   surrounding whitespace.\n2. Idempotency keys are unique within one endpoint. Repeating the same key\n   with the same event type and JSON payload returns the original delivery,\n   with its original id, sequence, acceptance time, and state. Event type and\n   string contents are compared exactly; JSON object key order is ignored,\n   array order is significant, and JSON value types are distinct (`1` differs\n   from `1.0`). Reusing that key with a different event type or payload raises\n   `IdempotencyConflict` and changes no stored record.\n3. Event type must be a nonblank string and payload must be a finite JSON\n   object. Idempotency is checked only after endpoint existence, endpoint\n   enabled state, event type, and JSON payload validity have been validated. A\n   repeat must not allocate another endpoint sequence or create another\n   delivery.\n4. The existing endpoint-local sequence remains monotonic in acceptance\n   order. A delivery is eligible only when every lower-sequence delivery for\n   that endpoint is either `delivered` or `dead_letter`. A `pending`,\n   `retry_wait`, or `in_flight` delivery blocks all later deliveries for that\n   endpoint, even if a later item would otherwise be due.\n5. Endpoints are independent. A blocked delivery for one endpoint does not\n   prevent a worker from processing the head delivery of another endpoint.\n6. Any 2xx response changes the delivery to `delivered`. A non-2xx response\n   or transport exception is a failed attempt. Durably recorded attempt\n   numbers start at 1 and increase by exactly one. If a request reaches the\n   transport but the process crashes before its outcome commits, that\n   uncommitted request is absent from attempt history and may be sent again\n   with the same delivery id and next uncommitted attempt number. Every\n   request includes that id in `X-Delivery-Id` and signs the existing\n   canonical body as the baseline worker does.\n7. `max_attempts` is a positive integer and counts the initial request. After\n   a failed attempt numbered `n`, if `n < max_attempts`, the state becomes\n   `retry_wait` and `next_attempt_at` is the failure instant plus\n   `min(base_delay_seconds * 2 ** (n - 1), max_delay_seconds)`. Both delay\n   settings must be positive finite integers or floats, excluding booleans.\n   The failure instant is the observation instant used for that attempt. No\n   request is sent before `next_attempt_at`; at the exact instant the head\n   delivery is eligible.\n8. A failure on attempt `max_attempts` changes the state to `dead_letter`.\n   The final attempt, status or transport error, and a non-empty\n   `dead_letter_reason` remain inspectable. For an HTTP failure the reason is\n   `HTTP <status_code>`; for a transport exception it is the exception type\n   and message recorded by that attempt. A dead-lettered item is terminal for\n   ordering and is returned by `list_dead_letters`; successful deliveries and\n   retry-wait deliveries are not.\n9. A worker call that finds no eligible head delivery returns `None` and does\n   not send a request. Otherwise it returns the latest detached delivery\n   value. Attempt timestamps use the one observation instant described above.\n   On success or dead-lettering, both `next_attempt_at` and `lease_until` are\n   cleared.\n10. Concurrent workers cannot send the same delivery concurrently while its\n    lease is valid. When one worker has claimed the endpoint head and is held\n    inside `Transport.send`, a second worker call observed before the lease\n    expiry returns `None`; it does not claim a later item. A barrier in the\n    test transport must be sufficient to assert this without sleeps.\n11. A claim is valid for `lease_seconds` from its observation instant. A\n    second worker cannot claim it before `lease_until`; at the exact expiry it\n    can be claimed again if the prior worker did not persist an attempt\n    outcome. Expiring a claim does not increment the attempt count. Each claim\n    has a unique identity even when `worker_id` is reused. Once a claim is\n    replaced, a late completion from its previous owner is ignored and cannot\n    change state or append an attempt; that call returns the current stored\n    delivery. `lease_until` is the observation instant plus `lease_seconds`.\n12. A `before_commit` crash while a submission is being stored leaves no\n    record or idempotency reservation. An `after_commit` crash may cause the\n    caller to retry the same submission; that retry returns the committed\n    delivery and does not consume a second sequence number.\n13. A `before_commit` crash during a claim leaves the pre-claim state and\n    attempt history unchanged and sends no request. An `after_commit` crash\n    during a claim leaves the delivery in `in_flight` until lease expiry, with\n    no request sent and no attempt added. A `before_commit` crash while\n    recording a request outcome leaves the claim recoverable and the attempt\n    count unchanged from its value before that outcome transaction. An\n    `after_commit` crash leaves the complete outcome, next-attempt time, and\n    state visible together. Reconstructing a worker with the same store must\n    not skip the endpoint head or count one durable outcome twice. A request\n    may be repeated after a crash before its outcome commits, but it keeps the\n    same delivery id.\n14. Invalid worker configuration is rejected before any record is claimed:\n    `max_attempts` must be a positive integer, delays and lease duration must\n    be positive finite integers or floats, and booleans are not accepted as\n    integers or durations. `worker_id` must be a nonblank string. An explicit\n    `now` and a value returned by `clock` must be finite integers or floats;\n    booleans are invalid.\n15. Existing signing, endpoint validation, payload detachment, and\n    `python3 -m unittest` behavior remain compatible with the existing suite.\n\nThree existing tests in `repo/tests/test_delivery.py` describe the one-attempt\nbehavior this feature replaces: `test_non_success_status_is_a_terminal_failure`,\n`test_transport_exception_is_recorded_without_leaking_exception_object` and\n`test_claim_can_reserve_next_pending_record_while_another_is_in_flight`. Update or\nremove them. All other existing tests must keep passing."
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/store.py revision=sha256:3c668d1a3f203a7cf16873b95529dc030bbb183321fe49b449a7cbfefd969f63 lines=1-96/96 requested=lines:1-96 effective=lines:1-96@0:26 clip=none chars=3887 bytes=3887 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Thread-safe in-memory persistence for deliveries.\"\"\"\n\nfrom __future__ import annotations\n\nfrom threading import RLock\n\nfrom .types import Attempt, Delivery, DeliveryState\n\n\nclass InMemoryDeliveryStore:\n    \"\"\"Store deliveries and allocate an endpoint-local sequence number.\"\"\"\n\n    def __init__(self) -> None:\n        self._lock = RLock()\n        self._deliveries: dict[str, Delivery] = {}\n        self._next_sequence: dict[str, int] = {}\n\n    def insert(self, delivery: Delivery) -> Delivery:\n        \"\"\"Insert a new record, assigning a monotonic endpoint sequence.\"\"\"\n        with self._lock:\n            if delivery.delivery_id in self._deliveries:\n                raise ValueError(f\"duplicate delivery id: {delivery.delivery_id}\")\n            sequence = self._next_sequence.get(delivery.endpoint_id, 1)\n            stored = delivery.clone()\n            stored.sequence = sequence\n            self._deliveries[stored.delivery_id] = stored\n            self._next_sequence[stored.endpoint_id] = sequence + 1\n            return stored.clone()\n\n    def get(self, delivery_id: str) -> Delivery | None:\n        \"\"\"Read a detached copy of one delivery.\"\"\"\n        with self._lock:\n            delivery = self._deliveries.get(delivery_id)\n            return delivery.clone() if delivery is not None else None\n\n    def list_endpoint(self, endpoint_id: str) -> list[Delivery]:\n        \"\"\"List all records in the order in which they were accepted.\"\"\"\n        with self._lock:\n            records = [\n                delivery\n                for delivery in self._deliveries.values()\n                if delivery.endpoint_id == endpoint_id\n            ]\n            records.sort(key=lambda item: item.sequence)\n            return [item.clone() for item in records]\n\n    def claim_next(self, endpoint_id: str) -> Delivery | None:\n        \"\"\"Mark the earliest pending item in flight for a worker.\"\"\"\n        with self._lock:\n            candidates = [\n                item\n                for item in self._deliveries.values()\n                if item.endpoint_id == endpoint_id and item.state == DeliveryState.PENDING\n            ]\n            if not candidates:\n                return None\n            item = min(candidates, key=lambda value: value.sequence)\n            item.state = DeliveryState.IN_FLIGHT\n            return item.clone()\n\n    def finish(\n        self,\n        delivery_id: str,\n        attempt: Attempt,\n        success: bool,\n        error: str | None = None,\n    ) -> Delivery:\n        \"\"\"Record the request outcome and move it to a terminal state.\"\"\"\n        with self._lock:\n            item = self._deliveries.get(delivery_id)\n            if item is None:\n                raise KeyError(delivery_id)\n            if item.state != DeliveryState.IN_FLIGHT:\n                raise ValueError(\"delivery is not in flight\")\n            if attempt.number != len(item.attempts) + 1:\n                raise ValueError(\"attempt number is not consecutive\")\n            item.attempts.append(attempt)\n            item.last_error = error\n            item.state = DeliveryState.DELIVERED if success else DeliveryState.FAILED\n            return item.clone()\n\n    def count(self, endpoint_id: str | None = None) -> int:\n        \"\"\"Return total or endpoint-specific record count.\"\"\"\n        with self._lock:\n            if endpoint_id is None:\n                return len(self._deliveries)\n            return sum(1 for item in self._deliveries.values() if item.endpoint_id == endpoint_id)\n\n    def state_counts(self, endpoint_id: str) -> dict[DeliveryState, int]:\n        \"\"\"Return a stable snapshot of state totals for diagnostics.\"\"\"\n        with self._lock:\n            counts = {state: 0 for state in DeliveryState}\n            for item in self._deliveries.values():\n                if item.endpoint_id == endpoint_id:\n                    counts[item.state] += 1\n            return counts\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/service.py revision=sha256:86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2 lines=1-62/62 requested=lines:1-62 effective=lines:1-62@0:81 clip=none chars=2151 bytes=2151 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Application operations for creating and reading deliveries.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nimport uuid\nfrom typing import Any, Callable\n\nfrom .registry import EndpointRegistry\nfrom .store import InMemoryDeliveryStore\nfrom .types import Delivery, DeliveryError, DeliveryState\n\n\nclass DeliveryService:\n    \"\"\"Validate events and persist one delivery per endpoint submission.\"\"\"\n\n    def __init__(\n        self,\n        registry: EndpointRegistry,\n        store: InMemoryDeliveryStore,\n        clock: Callable[[], float] = time.time,\n        id_factory: Callable[[], str] | None = None,\n    ) -> None:\n        self.registry = registry\n        self.store = store\n        self.clock = clock\n        self.id_factory = id_factory or (lambda: str(uuid.uuid4()))\n\n    def enqueue(\n        self,\n        endpoint_id: str,\n        event_type: str,\n        payload: dict[str, Any],\n    ) -> Delivery:\n        \"\"\"Create a pending delivery for an enabled endpoint.\"\"\"\n        endpoint = self.registry.get(endpoint_id)\n        if not endpoint.enabled:\n            raise DeliveryError(f\"endpoint is disabled: {endpoint_id}\")\n        if not event_type or not event_type.strip():\n            raise DeliveryError(\"event_type must not be blank\")\n        delivery = Delivery(\n            delivery_id=self.id_factory(),\n            endpoint_id=endpoint_id,\n            event_type=event_type,\n            payload=payload,\n            created_at=self.clock(),\n        )\n        return self.store.insert(delivery)\n\n    def get(self, delivery_id: str) -> Delivery | None:\n        \"\"\"Read one delivery by public identifier.\"\"\"\n        return self.store.get(delivery_id)\n\n    def list_for_endpoint(self, endpoint_id: str) -> list[Delivery]:\n        \"\"\"Return all deliveries for a configured endpoint.\"\"\"\n        self.registry.get(endpoint_id)\n        return self.store.list_endpoint(endpoint_id)\n\n    def pending_count(self, endpoint_id: str) -> int:\n        \"\"\"Count deliveries still waiting for an initial attempt.\"\"\"\n        records = self.list_for_endpoint(endpoint_id)\n        return sum(1 for item in records if item.state == DeliveryState.PENDING)\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/worker.py revision=sha256:5594940d2fc7be719c2ed18b1c77b19591eaee27977346853fcfa223eda95b3c lines=1-92/92 requested=lines:1-92 effective=lines:1-92@0:81 clip=none chars=3409 bytes=3409 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Single-request delivery worker.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nfrom typing import Callable\n\nfrom .registry import EndpointRegistry\nfrom .signing import canonical_body, make_signature\nfrom .store import InMemoryDeliveryStore\nfrom .transport import Request, Transport\nfrom .types import Attempt, Delivery, DeliveryState\n\n\nclass DeliveryWorker:\n    \"\"\"Claim and send the earliest pending delivery for an endpoint.\"\"\"\n\n    def __init__(\n        self,\n        registry: EndpointRegistry,\n        store: InMemoryDeliveryStore,\n        transport: Transport,\n        clock: Callable[[], float] = time.time,\n    ) -> None:\n        self.registry = registry\n        self.store = store\n        self.transport = transport\n        self.clock = clock\n\n    def run_one(\n        self,\n        endpoint_id: str,\n        worker_id: str = \"worker-1\",\n        now: float | None = None,\n    ) -> Delivery | None:\n        \"\"\"Attempt one pending record and return its latest persisted state.\"\"\"\n        del worker_id  # The first implementation has no persisted worker lease.\n        endpoint = self.registry.get(endpoint_id)\n        if not endpoint.enabled:\n            return None\n        delivery = self.store.claim_next(endpoint_id)\n        if delivery is None:\n            return None\n        started_at = self.clock() if now is None else now\n        finished_at = started_at\n        status_code: int | None = None\n        error: str | None = None\n        try:\n            body = canonical_body(delivery.event_type, delivery.delivery_id, delivery.payload)\n            request = Request(\n                url=endpoint.url,\n                body=body,\n                headers={\n                    \"Content-Type\": \"application/json\",\n                    \"X-Delivery-Id\": delivery.delivery_id,\n                    \"X-Webhook-Signature\": make_signature(endpoint.secret, body),\n                },\n                timeout_seconds=endpoint.timeout_seconds,\n            )\n            response = self.transport.send(request)\n            status_code = response.status_code\n            success = 200 <= status_code < 300\n            if not success:\n                error = f\"HTTP {status_code}\"\n        except Exception as exc:  # Transport failures are delivery outcomes.\n            success = False\n            error = f\"{type(exc).__name__}: {exc}\"\n        finished_at = max(finished_at, self.clock() if now is None else now)\n        attempt = Attempt(\n            number=delivery.attempt_count + 1,\n            started_at=started_at,\n            finished_at=finished_at,\n            status_code=status_code,\n            error=error,\n        )\n        return self.store.finish(delivery.delivery_id, attempt, success, error)\n\n    def run_batch(self, endpoint_id: str, limit: int = 10) -> list[Delivery]:\n        \"\"\"Attempt up to ``limit`` records, stopping when the queue is empty.\"\"\"\n        if limit < 0:\n            raise ValueError(\"limit must not be negative\")\n        completed: list[Delivery] = []\n        for _ in range(limit):\n            result = self.run_one(endpoint_id)\n            if result is None:\n                break\n            completed.append(result)\n        return completed\n\n    def is_terminal(self, delivery: Delivery) -> bool:\n        \"\"\"Tell callers whether a delivery has reached its current endpoint.\"\"\"\n        return delivery.state in (DeliveryState.DELIVERED, DeliveryState.FAILED)\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/__init__.py revision=sha256:a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead lines=1-32/32 requested=lines:1-32 effective=lines:1-32@0:2 clip=none chars=748 bytes=748 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"A small, in-memory webhook delivery service.\"\"\"\n\nfrom .registry import EndpointRegistry\nfrom .service import DeliveryService\nfrom .signing import make_signature, verify_signature\nfrom .store import InMemoryDeliveryStore\nfrom .transport import HttpResponse, Request, ScriptedTransport\nfrom .types import (\n    Delivery,\n    DeliveryError,\n    DeliveryState,\n    Endpoint,\n    InvalidDelivery,\n)\nfrom .worker import DeliveryWorker\n\n__all__ = [\n    \"Delivery\",\n    \"DeliveryError\",\n    \"DeliveryService\",\n    \"DeliveryState\",\n    \"DeliveryWorker\",\n    \"Endpoint\",\n    \"EndpointRegistry\",\n    \"HttpResponse\",\n    \"InMemoryDeliveryStore\",\n    \"InvalidDelivery\",\n    \"Request\",\n    \"ScriptedTransport\",\n    \"make_signature\",\n    \"verify_signature\",\n]\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=webhook/transport.py revision=sha256:712e082e03dd0b3651d88f62bffbddf462b8a631b1ff3b1349c502bea49172a4 lines=1-66/66 requested=lines:1-66 effective=lines:1-66@0:23 clip=none chars=1833 bytes=1833 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Minimal transport contracts and deterministic test transport.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections import deque\nfrom dataclasses import dataclass, field\nfrom threading import Lock\n\n\n@dataclass(frozen=True)\nclass Request:\n    \"\"\"HTTP request fields consumed by a transport adapter.\"\"\"\n\n    url: str\n    body: bytes\n    headers: dict[str, str]\n    timeout_seconds: float\n\n\n@dataclass(frozen=True)\nclass HttpResponse:\n    \"\"\"Response status returned by a transport adapter.\"\"\"\n\n    status_code: int\n    body: bytes = b\"\"\n\n\nclass Transport:\n    \"\"\"Structural base class for request senders.\"\"\"\n\n    def send(self, request: Request) -> HttpResponse:\n        raise NotImplementedError\n\n\n@dataclass\nclass ScriptedTransport(Transport):\n    \"\"\"Return queued outcomes and record requests without network access.\"\"\"\n\n    outcomes: list[HttpResponse | Exception] = field(default_factory=list)\n\n    def __post_init__(self) -> None:\n        self._outcomes = deque(self.outcomes)\n        self._requests: list[Request] = []\n        self._lock = Lock()\n\n    @property\n    def requests(self) -> list[Request]:\n        with self._lock:\n            return list(self._requests)\n\n    def queue(self, outcome: HttpResponse | Exception) -> None:\n        \"\"\"Add an outcome after construction.\"\"\"\n        with self._lock:\n            self._outcomes.append(outcome)\n\n    def send(self, request: Request) -> HttpResponse:\n        \"\"\"Record the request before returning or raising its scripted result.\"\"\"\n        with self._lock:\n            self._requests.append(request)\n            if not self._outcomes:\n                outcome: HttpResponse | Exception = HttpResponse(204)\n            else:\n                outcome = self._outcomes.popleft()\n        if isinstance(outcome, Exception):\n            raise outcome\n        return outcome\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=tests/visible/test_feature_shape.py revision=sha256:7711c5c31babbd6284fea95317bf66eec1a5d10f3fd655faaa4d65b82514b89a lines=1-55/55 requested=lines:1-55 effective=lines:1-55@0:20 clip=none chars=2153 bytes=2153 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"Small public-contract probes; these are expected to fail on the baseline.\"\"\"\n\nimport inspect\nimport unittest\n\nfrom webhook import (\n    DeliveryService,\n    DeliveryState,\n    DeliveryWorker,\n    Endpoint,\n    EndpointRegistry,\n    HttpResponse,\n    InMemoryDeliveryStore,\n    ScriptedTransport,\n)\n\n\nclass FeatureShapeTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n        self.registry.register(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\"))\n        self.store = InMemoryDeliveryStore()\n        self.service = DeliveryService(\n            self.registry,\n            self.store,\n            clock=lambda: 100.0,\n            id_factory=iter((\"first\", \"second\", \"third\")).__next__,\n        )\n\n    def test_replayed_key_returns_one_delivery(self):\n        self.assertIn(\"idempotency_key\", inspect.signature(self.service.enqueue).parameters)\n        first = self.service.enqueue(\"north\", \"account.changed\", {\"id\": 4}, idempotency_key=\"key-4\")\n        repeated = self.service.enqueue(\"north\", \"account.changed\", {\"id\": 4}, idempotency_key=\"key-4\")\n        self.assertEqual(repeated.delivery_id, first.delivery_id)\n        self.assertEqual(self.store.count(\"north\"), 1)\n\n    def test_retry_wait_blocks_later_delivery(self):\n        self.service.enqueue(\"north\", \"one\", {\"id\": 1})\n        later = self.service.enqueue(\"north\", \"two\", {\"id\": 2})\n        transport = ScriptedTransport([HttpResponse(503), HttpResponse(204)])\n        worker = DeliveryWorker(self.registry, self.store, transport, clock=lambda: 100.0)\n        first_result = worker.run_one(\"north\", now=100.0)\n        self.assertEqual(first_result.state.value, \"retry_wait\")\n        self.assertIsNone(worker.run_one(\"north\", now=100.5))\n        self.assertEqual(len(transport.requests), 1)\n        self.assertEqual(self.service.get(later.delivery_id).state.value, \"pending\")\n\n    def test_failed_delivery_has_distinct_dead_letter_state(self):\n        states = {state.value for state in DeliveryState}\n        self.assertIn(\"dead_letter\", states)\n        self.assertIn(\"retry_wait\", states)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "role": "user",
+   "content": "[read page] path=tests/test_delivery.py revision=sha256:7f5641f1ce62752baebf11d4c66aabdcdeb67dbfb4b659d1223d6b8ba828a402 lines=1-322/322 requested=lines:1-322 effective=lines:1-322@0:20 clip=none chars=13605 bytes=13605 truncated=false decoded_with_replacement=false\n0 more; complete=true\n\"\"\"End-to-end tests for accepting and delivering webhook events.\"\"\"\n\nimport json\nimport unittest\n\nfrom webhook import (\n    DeliveryError,\n    DeliveryService,\n    DeliveryState,\n    DeliveryWorker,\n    Endpoint,\n    EndpointRegistry,\n    HttpResponse,\n    InvalidDelivery,\n    InMemoryDeliveryStore,\n    ScriptedTransport,\n)\nfrom webhook.types import Attempt, EndpointNotFound, InvalidEndpoint\n\n\nclass EndpointRegistryTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n\n    def endpoint(self, endpoint_id=\"north\"):\n        return Endpoint(endpoint_id, \"https://hooks.invalid/\" + endpoint_id, \"secret\")\n\n    def test_register_and_get_endpoint(self):\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.get(\"north\"), endpoint)\n\n    def test_duplicate_registration_is_rejected(self):\n        self.registry.register(self.endpoint())\n        with self.assertRaises(ValueError):\n            self.registry.register(self.endpoint())\n\n    def test_update_requires_existing_endpoint(self):\n        with self.assertRaises(EndpointNotFound):\n            self.registry.update(self.endpoint())\n\n    def test_update_replaces_endpoint_configuration(self):\n        first = self.endpoint()\n        self.registry.register(first)\n        replacement = Endpoint(\"north\", \"https://new.invalid/hook\", \"next\")\n        self.registry.update(replacement)\n        self.assertEqual(self.registry.get(\"north\"), replacement)\n\n    def test_enabled_filter_is_sorted(self):\n        self.registry.register(self.endpoint(\"zulu\"))\n        self.registry.register(Endpoint(\"alpha\", \"https://hooks.invalid/a\", \"s\", False))\n        self.assertEqual([item.endpoint_id for item in self.registry.list(True)], [\"zulu\"])\n\n    def test_endpoint_rejects_bad_configuration(self):\n        with self.assertRaises(InvalidEndpoint):\n            Endpoint(\"north\", \"file:///etc/passwd\", \"secret\")\n\n    def test_remove_returns_endpoint_and_then_fails_lookup(self):\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.remove(\"north\"), endpoint)\n        with self.assertRaises(EndpointNotFound):\n            self.registry.get(\"north\")\n\n    def test_maybe_get_and_length_report_current_registry(self):\n        self.assertIsNone(self.registry.maybe_get(\"north\"))\n        endpoint = self.endpoint()\n        self.registry.register(endpoint)\n        self.assertEqual(self.registry.maybe_get(\"north\"), endpoint)\n        self.assertEqual(len(self.registry), 1)\n\n    def test_listing_all_endpoints_has_stable_order(self):\n        self.registry.register(self.endpoint(\"zulu\"))\n        self.registry.register(self.endpoint(\"alpha\"))\n        self.assertEqual([item.endpoint_id for item in self.registry.list()], [\"alpha\", \"zulu\"])\n\n    def test_removing_unknown_endpoint_is_typed(self):\n        with self.assertRaises(EndpointNotFound):\n            self.registry.remove(\"absent\")\n\n\nclass DeliveryServiceTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n        self.endpoint = Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\")\n        self.registry.register(self.endpoint)\n        self.store = InMemoryDeliveryStore()\n        self.now = 1700000000.0\n        self.ids = iter([\"delivery-a\", \"delivery-b\", \"delivery-c\"])\n        self.service = DeliveryService(\n            self.registry,\n            self.store,\n            clock=lambda: self.now,\n            id_factory=lambda: next(self.ids),\n        )\n\n    def test_enqueue_persists_payload_and_timestamp(self):\n        delivery = self.service.enqueue(\"north\", \"invoice.paid\", {\"amount\": 25})\n        self.assertEqual(delivery.created_at, self.now)\n        self.assertEqual(delivery.payload, {\"amount\": 25})\n        self.assertEqual(delivery.state, DeliveryState.PENDING)\n        self.assertEqual(delivery.sequence, 1)\n\n    def test_payload_is_detached_from_caller(self):\n        payload = {\"account\": {\"id\": 12}}\n        delivery = self.service.enqueue(\"north\", \"account.created\", payload)\n        payload[\"account\"][\"id\"] = 99\n        self.assertEqual(self.service.get(delivery.delivery_id).payload[\"account\"][\"id\"], 12)\n\n    def test_read_returns_detached_payload(self):\n        delivery = self.service.enqueue(\"north\", \"account.created\", {\"id\": 12})\n        copy = self.service.get(delivery.delivery_id)\n        copy.payload[\"id\"] = 99\n        self.assertEqual(self.service.get(delivery.delivery_id).payload[\"id\"], 12)\n\n    def test_unknown_endpoint_cannot_accept_event(self):\n        with self.assertRaises(EndpointNotFound):\n            self.service.enqueue(\"missing\", \"x\", {})\n\n    def test_disabled_endpoint_cannot_accept_event(self):\n        self.registry.update(Endpoint(\"north\", self.endpoint.url, \"secret\", False))\n        with self.assertRaises(DeliveryError):\n            self.service.enqueue(\"north\", \"x\", {})\n\n    def test_blank_event_type_is_rejected(self):\n        with self.assertRaises(DeliveryError):\n            self.service.enqueue(\"north\", \"  \", {})\n\n    def test_delivery_ids_must_be_unique(self):\n        self.service.id_factory = lambda: \"same-id\"\n        self.service.enqueue(\"north\", \"x\", {})\n        with self.assertRaises(ValueError):\n            self.service.enqueue(\"north\", \"x\", {})\n\n    def test_endpoint_listing_uses_acceptance_order(self):\n        first = self.service.enqueue(\"north\", \"x\", {\"n\": 1})\n        second = self.service.enqueue(\"north\", \"x\", {\"n\": 2})\n        self.assertEqual(\n            [item.delivery_id for item in self.service.list_for_endpoint(\"north\")],\n            [first.delivery_id, second.delivery_id],\n        )\n\n    def test_pending_count_ignores_other_endpoint(self):\n        self.registry.register(Endpoint(\"south\", \"https://hooks.invalid/s\", \"s\"))\n        self.service.enqueue(\"north\", \"x\", {})\n        self.service.enqueue(\"south\", \"x\", {})\n        self.assertEqual(self.service.pending_count(\"north\"), 1)\n\n    def test_non_json_payload_is_rejected_before_storage(self):\n        with self.assertRaises(InvalidDelivery):\n            self.service.enqueue(\"north\", \"x\", {\"bad\": {1, 2}})\n        self.assertEqual(self.store.count(), 0)\n\n    def test_nan_payload_is_rejected_before_storage(self):\n        with self.assertRaises(InvalidDelivery):\n            self.service.enqueue(\"north\", \"x\", {\"value\": float(\"nan\")})\n        self.assertEqual(self.store.count(), 0)\n\n    def test_empty_payload_is_a_valid_json_object(self):\n        delivery = self.service.enqueue(\"north\", \"empty\", {})\n        self.assertEqual(delivery.payload, {})\n\n    def test_list_requires_a_known_endpoint(self):\n        with self.assertRaises(EndpointNotFound):\n            self.service.list_for_endpoint(\"absent\")\n\n\nclass DeliveryWorkerTests(unittest.TestCase):\n    def setUp(self):\n        self.registry = EndpointRegistry()\n        self.registry.register(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\"))\n        self.store = InMemoryDeliveryStore()\n        self.clock_value = [100.0]\n        self.transport = ScriptedTransport()\n        self.service = DeliveryService(\n            self.registry, self.store, clock=lambda: self.clock_value[0], id_factory=iter_ids()\n        )\n        self.worker = DeliveryWorker(\n            self.registry, self.store, self.transport, clock=lambda: self.clock_value[0]\n        )\n\n    def enqueue(self, payload=None):\n        return self.service.enqueue(\"north\", \"thing.changed\", payload or {\"id\": 1})\n\n    def test_success_records_response_and_signature(self):\n        self.transport.queue(HttpResponse(202))\n        delivery = self.enqueue()\n        result = self.worker.run_one(\"north\")\n        self.assertEqual(result.state, DeliveryState.DELIVERED)\n        self.assertEqual(result.attempt_count, 1)\n        self.assertEqual(self.transport.requests[0].headers[\"X-Delivery-Id\"], delivery.delivery_id)\n        self.assertEqual(json.loads(self.transport.requests[0].body)[\"payload\"], {\"id\": 1})\n\n    def test_non_success_status_is_a_terminal_failure(self):\n        self.transport.queue(HttpResponse(503))\n        result = self.worker.run_one(\"north\") if self.enqueue() else None\n        self.assertEqual(result.state, DeliveryState.FAILED)\n        self.assertEqual(result.last_error, \"HTTP 503\")\n\n    def test_transport_exception_is_recorded_without_leaking_exception_object(self):\n        self.transport.queue(OSError(\"socket closed\"))\n        result = self.worker.run_one(\"north\") if self.enqueue() else None\n        self.assertEqual(result.state, DeliveryState.FAILED)\n        self.assertIn(\"OSError: socket closed\", result.last_error)\n        self.assertIsInstance(result.attempts[0].error, str)\n\n    def test_run_one_returns_none_for_empty_endpoint(self):\n        self.assertIsNone(self.worker.run_one(\"north\"))\n\n    def test_run_one_does_not_send_when_endpoint_disabled(self):\n        self.enqueue()\n        self.registry.update(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\", False))\n        self.assertIsNone(self.worker.run_one(\"north\"))\n        self.assertEqual(self.transport.requests, [])\n\n    def test_run_batch_respects_limit(self):\n        for _ in range(3):\n            self.enqueue()\n        result = self.worker.run_batch(\"north\", limit=2)\n        self.assertEqual(len(result), 2)\n        self.assertEqual(len(self.transport.requests), 2)\n\n    def test_run_batch_rejects_negative_limit(self):\n        with self.assertRaises(ValueError):\n            self.worker.run_batch(\"north\", limit=-1)\n\n    def test_attempt_timestamps_use_injected_clock(self):\n        self.enqueue()\n        self.clock_value[0] = 123.0\n        result = self.worker.run_one(\"north\")\n        self.assertEqual(result.attempts[0].started_at, 123.0)\n        self.assertEqual(result.attempts[0].finished_at, 123.0)\n\n    def test_worker_selects_endpoint_local_sequence_order(self):\n        first = self.enqueue({\"n\": 1})\n        self.enqueue({\"n\": 2})\n        self.worker.run_one(\"north\")\n        sent = json.loads(self.transport.requests[0].body)\n        self.assertEqual(sent[\"delivery_id\"], first.delivery_id)\n\n    def test_attempt_number_is_validated_by_store(self):\n        delivery = self.enqueue()\n        claimed = self.store.claim_next(\"north\")\n        attempt = Attempt(2, 0, 0, 200)\n        with self.assertRaises(ValueError):\n            self.store.finish(delivery.delivery_id, attempt, True)\n        self.assertEqual(claimed.state, DeliveryState.IN_FLIGHT)\n\n    def test_each_endpoint_has_an_independent_sequence(self):\n        self.registry.register(Endpoint(\"south\", \"https://hooks.invalid/south\", \"s\"))\n        north = self.enqueue()\n        south = self.service.enqueue(\"south\", \"thing.changed\", {\"id\": 2})\n        next_north = self.enqueue()\n        self.assertEqual((north.sequence, south.sequence, next_north.sequence), (1, 1, 2))\n\n    def test_claim_can_reserve_next_pending_record_while_another_is_in_flight(self):\n        first = self.enqueue({\"n\": 1})\n        second = self.enqueue({\"n\": 2})\n        first_claim = self.store.claim_next(\"north\")\n        second_claim = self.store.claim_next(\"north\")\n        self.assertEqual(first_claim.delivery_id, first.delivery_id)\n        self.assertEqual(second_claim.delivery_id, second.delivery_id)\n        self.assertEqual(self.store.get(second.delivery_id).state, DeliveryState.IN_FLIGHT)\n\n    def test_unknown_delivery_reads_as_none(self):\n        self.assertIsNone(self.store.get(\"missing\"))\n\n    def test_store_returns_copy_from_insert(self):\n        created = self.enqueue()\n        created.payload[\"changed\"] = True\n        self.assertNotIn(\"changed\", self.store.get(created.delivery_id).payload)\n\n    def test_finish_requires_in_flight_state(self):\n        delivery = self.enqueue()\n        attempt = Attempt(1, 0, 1, 204)\n        with self.assertRaises(ValueError):\n            self.store.finish(delivery.delivery_id, attempt, True)\n\n    def test_finish_rejects_unknown_delivery(self):\n        attempt = Attempt(1, 0, 1, 204)\n        with self.assertRaises(KeyError):\n            self.store.finish(\"absent\", attempt, True)\n\n    def test_state_counts_cover_all_endpoint_records(self):\n        first = self.enqueue()\n        self.enqueue()\n        self.worker.run_one(\"north\")\n        counts = self.store.state_counts(\"north\")\n        self.assertEqual(counts[DeliveryState.DELIVERED], 1)\n        self.assertEqual(counts[DeliveryState.PENDING], 1)\n        self.assertEqual(self.store.count(), 2)\n\n    def test_successful_attempt_has_no_error_and_http_status(self):\n        self.transport.queue(HttpResponse(204))\n        self.enqueue()\n        result = self.worker.run_one(\"north\")\n        self.assertEqual(result.attempts[0].status_code, 204)\n        self.assertIsNone(result.attempts[0].error)\n\n    def test_request_contains_json_headers_and_endpoint_timeout(self):\n        self.registry.update(Endpoint(\"north\", \"https://hooks.invalid/north\", \"secret\", True, 8.5))\n        self.enqueue()\n        self.worker.run_one(\"north\")\n        request = self.transport.requests[0]\n        self.assertEqual(request.headers[\"Content-Type\"], \"application/json\")\n        self.assertEqual(request.timeout_seconds, 8.5)\n        self.assertEqual(request.url, \"https://hooks.invalid/north\")\n\n    def test_batch_stops_when_no_more_pending_items(self):\n        self.enqueue()\n        results = self.worker.run_batch(\"north\", limit=10)\n        self.assertEqual(len(results), 1)\n        self.assertEqual(len(self.transport.requests), 1)\n\n\ndef iter_ids():\n    values = iter(range(1, 1000))\n    return lambda: f\"delivery-{next(values)}\"\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: tests/__init__.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"tests/__init__.py\",\"ranges\":[{\"anchors\":[],\"end_line\":1,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:9b540ac0d1fe055e5593adf6ae0774cd9dfaa6da5a6de74ad9c51754b562b779\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9b540ac0d1fe055e5593adf6ae0774cd9dfaa6da5a6de74ad9c51754b562b779\",\"status\":\"COMPLETE\",\"total_lines\":1}\n[Source window content]\n--- source lines 1-1 ---\n\"\"\"Baseline unittest suite for the webhook package.\"\"\"\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: tests/test_signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"tests/test_signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":58,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:a936968fe8d3045a6ec5069c64ef54993c7cffa8fbd43faec729c1e0ae42f8f7\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"a936968fe8d3045a6ec5069c64ef54993c7cffa8fbd43faec729c1e0ae42f8f7\",\"status\":\"COMPLETE\",\"total_lines\":58}\n[Source window content]\n--- source lines 1-58 ---\n\"\"\"Contract tests for deterministic encoding and request authentication.\"\"\"\n\nimport unittest\n\nfrom webhook.signing import canonical_body, make_signature, verify_signature\nfrom webhook.types import InvalidDelivery\n\n\nclass CanonicalBodyTests(unittest.TestCase):\n    def test_key_order_does_not_change_encoded_body(self):\n        first = canonical_body(\"account.updated\", \"d-1\", {\"b\": 2, \"a\": 1})\n        second = canonical_body(\"account.updated\", \"d-1\", {\"a\": 1, \"b\": 2})\n        self.assertEqual(first, second)\n\n    def test_nested_keys_are_sorted(self):\n        body = canonical_body(\"x\", \"d\", {\"nested\": {\"z\": 1, \"a\": 2}})\n        self.assertLess(body.index(b'\"a\"'), body.index(b'\"z\"'))\n\n    def test_non_ascii_is_encoded_as_utf8(self):\n        body = canonical_body(\"x\", \"d\", {\"label\": \"café\"})\n        self.assertIn(\"café\".encode(\"utf-8\"), body)\n\n    def test_nan_is_rejected(self):\n        with self.assertRaises(InvalidDelivery):\n            canonical_body(\"x\", \"d\", {\"value\": float(\"nan\")})\n\n    def test_non_object_payload_is_rejected(self):\n        with self.assertRaises(InvalidDelivery):\n            canonical_body(\"x\", \"d\", [])\n\n    def test_blank_identifiers_are_rejected(self):\n        with self.assertRaises(InvalidDelivery):\n            canonical_body(\" \", \"d\", {})\n\n\nclass SignatureTests(unittest.TestCase):\n    def test_signature_has_version_prefix(self):\n        self.assertTrue(make_signature(\"secret\", b\"body\").startswith(\"v1=\"))\n\n    def test_signature_verifies_for_same_secret_and_body(self):\n        body = b\"same bytes\"\n        signature = make_signature(\"key\", body)\n        self.assertTrue(verify_signature(\"key\", body, signature))\n\n    def test_signature_rejects_changed_body(self):\n        signature = make_signature(\"key\", b\"before\")\n        self.assertFalse(verify_signature(\"key\", b\"after\", signature))\n\n    def test_signature_rejects_changed_secret(self):\n        signature = make_signature(\"key\", b\"body\")\n        self.assertFalse(verify_signature(\"other\", b\"body\", signature))\n\n    def test_unknown_signature_version_is_rejected(self):\n        self.assertFalse(verify_signature(\"key\", b\"body\", \"v2=abc\"))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: tests/test_transport.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"tests/test_transport.py\",\"ranges\":[{\"anchors\":[],\"end_line\":62,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:1cc649e082780a8345bb852712c7f61659a8da94e09a0dd42939566095362a7c\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"1cc649e082780a8345bb852712c7f61659a8da94e09a0dd42939566095362a7c\",\"status\":\"COMPLETE\",\"total_lines\":62}\n[Source window content]\n--- source lines 1-62 ---\n\"\"\"Deterministic tests for the transport abstraction.\"\"\"\n\nimport unittest\n\nfrom webhook.transport import HttpResponse, Request, ScriptedTransport\n\n\ndef request(number):\n    return Request(\n        url=f\"https://hooks.invalid/{number}\",\n        body=str(number).encode(\"ascii\"),\n        headers={\"X-Test\": str(number)},\n        timeout_seconds=2.0,\n    )\n\n\nclass ScriptedTransportTests(unittest.TestCase):\n    def test_queued_responses_are_returned_in_order(self):\n        transport = ScriptedTransport([HttpResponse(201), HttpResponse(202)])\n        self.assertEqual(transport.send(request(1)).status_code, 201)\n        self.assertEqual(transport.send(request(2)).status_code, 202)\n\n    def test_empty_script_defaults_to_no_content(self):\n        transport = ScriptedTransport()\n        self.assertEqual(transport.send(request(1)), HttpResponse(204))\n\n    def test_queue_adds_outcome_after_construction(self):\n        transport = ScriptedTransport()\n        transport.queue(HttpResponse(207))\n        self.assertEqual(transport.send(request(1)).status_code, 207)\n\n    def test_transport_records_request_when_outcome_raises(self):\n        transport = ScriptedTransport([TimeoutError(\"deadline\")])\n        with self.assertRaisesRegex(TimeoutError, \"deadline\"):\n            transport.send(request(1))\n        self.assertEqual(len(transport.requests), 1)\n\n    def test_requests_property_is_a_detached_list(self):\n        transport = ScriptedTransport()\n        transport.send(request(1))\n        recorded = transport.requests\n        recorded.clear()\n        self.assertEqual(len(transport.requests), 1)\n\n    def test_recorded_request_preserves_body_and_headers(self):\n        transport = ScriptedTransport()\n        sent = request(5)\n        transport.send(sent)\n        recorded = transport.requests[0]\n        self.assertEqual(recorded.body, b\"5\")\n        self.assertEqual(recorded.headers, {\"X-Test\": \"5\"})\n        self.assertEqual(recorded.timeout_seconds, 2.0)\n\n    def test_response_is_a_plain_immutable_value(self):\n        response = HttpResponse(418, b\"teapot\")\n        self.assertEqual((response.status_code, response.body), (418, b\"teapot\"))\n        with self.assertRaises(AttributeError):\n            response.status_code = 204\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: tests/visible/__init__.py] (empty file)\n"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: README.md]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"README.md\",\"ranges\":[{\"anchors\":[],\"end_line\":37,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854\",\"status\":\"COMPLETE\",\"total_lines\":37}\n[Source window content]\n--- source lines 1-37 ---\n# Webhook delivery service\n\nThis package is a standard-library-only model of a service that accepts events\nand sends one signed HTTP request to each registered endpoint. It intentionally\nuses in-memory storage and a scripted transport so the behavior is repeatable\nwithout a network connection.\n\n## Layout\n\n- `webhook/types.py` owns endpoint, delivery, attempt, and state values.\n- `webhook/registry.py` validates lookup and registration operations.\n- `webhook/store.py` owns accepted records and endpoint-local sequence numbers.\n- `webhook/service.py` validates and accepts event submissions.\n- `webhook/signing.py` serializes the signed envelope and verifies HMAC values.\n- `webhook/transport.py` defines a narrow request transport contract.\n- `webhook/worker.py` claims one queued delivery and records its outcome.\n- `tests/` exercises the public behavior using `unittest`.\n\n## Current delivery contract\n\nAn enabled endpoint can accept a JSON object event. The service stores a copy\nof the payload, assigns a unique delivery identifier and endpoint-local\nsequence, and records the acceptance time. A worker chooses the oldest pending\nrecord for an endpoint, signs the canonical JSON envelope, sends it once, and\nrecords either a delivered or failed terminal state. A non-2xx response and a\ntransport exception both count as a failed attempt. The current worker has no\nretry schedule or lease recovery mechanism.\n\nTo run the existing tests from this directory, use:\n\n```sh\npython3 -m unittest\n```\n\nThe transport is an interface: a production adapter would implement `send`\nusing an HTTP client, while tests use `ScriptedTransport`. Endpoint secrets\nare only read when a request is built; request bodies never include secrets.\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/registry.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"webhook/registry.py\",\"ranges\":[{\"anchors\":[],\"end_line\":64,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe\",\"status\":\"COMPLETE\",\"total_lines\":64}\n[Source window content]\n--- source lines 1-64 ---\n\"\"\"Endpoint registration and lookup.\"\"\"\n\nfrom __future__ import annotations\n\nfrom threading import RLock\n\nfrom .types import Endpoint, EndpointNotFound\n\n\nclass EndpointRegistry:\n    \"\"\"A small registry whose updates are atomic for worker threads.\"\"\"\n\n    def __init__(self) -> None:\n        self._lock = RLock()\n        self._endpoints: dict[str, Endpoint] = {}\n\n    def register(self, endpoint: Endpoint) -> Endpoint:\n        \"\"\"Create a new endpoint; replacing one requires an explicit update.\"\"\"\n        with self._lock:\n            if endpoint.endpoint_id in self._endpoints:\n                raise ValueError(f\"endpoint already exists: {endpoint.endpoint_id}\")\n            self._endpoints[endpoint.endpoint_id] = endpoint\n            return endpoint\n\n    def update(self, endpoint: Endpoint) -> Endpoint:\n        \"\"\"Replace endpoint configuration while retaining its identity.\"\"\"\n        with self._lock:\n            if endpoint.endpoint_id not in self._endpoints:\n                raise EndpointNotFound(endpoint.endpoint_id)\n            self._endpoints[endpoint.endpoint_id] = endpoint\n            return endpoint\n\n    def get(self, endpoint_id: str) -> Endpoint:\n        \"\"\"Return an endpoint or raise a typed lookup error.\"\"\"\n        with self._lock:\n            endpoint = self._endpoints.get(endpoint_id)\n            if endpoint is None:\n                raise EndpointNotFound(endpoint_id)\n            return endpoint\n\n    def maybe_get(self, endpoint_id: str) -> Endpoint | None:\n        \"\"\"Return a configured endpoint if present.\"\"\"\n        with self._lock:\n            return self._endpoints.get(endpoint_id)\n\n    def remove(self, endpoint_id: str) -> Endpoint:\n        \"\"\"Remove and return one endpoint.\"\"\"\n        with self._lock:\n            endpoint = self._endpoints.pop(endpoint_id, None)\n            if endpoint is None:\n                raise EndpointNotFound(endpoint_id)\n            return endpoint\n\n    def list(self, enabled_only: bool = False) -> list[Endpoint]:\n        \"\"\"Return endpoints in deterministic identifier order.\"\"\"\n        with self._lock:\n            result = sorted(self._endpoints.values(), key=lambda item: item.endpoint_id)\n            if enabled_only:\n                result = [item for item in result if item.enabled]\n            return list(result)\n\n    def __len__(self) -> int:\n        with self._lock:\n            return len(self._endpoints)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/signing.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"webhook/signing.py\",\"ranges\":[{\"anchors\":[],\"end_line\":50,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"343a2ad723aab6e6ab5a3a54c9d696f3607bbdb44feeb7e0a870f1bfd449a967\",\"status\":\"COMPLETE\",\"total_lines\":50}\n[Source window content]\n--- source lines 1-50 ---\n\"\"\"Canonical request encoding and HMAC signing.\"\"\"\n\nfrom __future__ import annotations\n\nimport hashlib\nimport hmac\nimport json\nfrom typing import Any\n\nfrom .types import InvalidDelivery\n\n\ndef canonical_body(event_type: str, delivery_id: str, payload: dict[str, Any]) -> bytes:\n    \"\"\"Encode an event consistently so signatures do not depend on key order.\"\"\"\n    if not event_type.strip() or not delivery_id.strip():\n        raise InvalidDelivery(\"event_type and delivery_id must not be blank\")\n    if not isinstance(payload, dict):\n        raise InvalidDelivery(\"payload must be a JSON object\")\n    envelope = {\n        \"delivery_id\": delivery_id,\n        \"event_type\": event_type,\n        \"payload\": payload,\n    }\n    try:\n        text = json.dumps(\n            envelope,\n            sort_keys=True,\n            separators=(\",\", \":\"),\n            ensure_ascii=False,\n            allow_nan=False,\n        )\n    except (TypeError, ValueError) as exc:\n        raise InvalidDelivery(\"event must contain only finite JSON values\") from exc\n    return text.encode(\"utf-8\")\n\n\ndef make_signature(secret: str, body: bytes) -> str:\n    \"\"\"Return a versioned SHA-256 HMAC suitable for a request header.\"\"\"\n    if not secret:\n        raise ValueError(\"secret must not be blank\")\n    digest = hmac.new(secret.encode(\"utf-8\"), body, hashlib.sha256).hexdigest()\n    return f\"v1={digest}\"\n\n\ndef verify_signature(secret: str, body: bytes, candidate: str) -> bool:\n    \"\"\"Compare signatures without leaking a timing-dependent prefix check.\"\"\"\n    if not isinstance(candidate, str) or not candidate.startswith(\"v1=\"):\n        return False\n    expected = make_signature(secret, body)\n    return hmac.compare_digest(expected, candidate)\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Current source: webhook/types.py]\n[Model source window]\n{\"absence\":\"NONE\",\"continuation\":{\"expansion_handle\":null,\"omitted_lines\":0,\"status\":\"COMPLETE\"},\"owner\":\"source_closure\",\"path\":\"webhook/types.py\",\"ranges\":[{\"anchors\":[],\"end_line\":166,\"start_line\":1,\"trailing_newline\":true}],\"revision\":\"sha256:9bff21ada662b078ca62b9a5125387718e08d1c4f73857e4e44bd8927fbcc3c0\",\"schema\":\"stateframe-request-source-window/1-projection/1\",\"sha256\":\"9bff21ada662b078ca62b9a5125387718e08d1c4f73857e4e44bd8927fbcc3c0\",\"status\":\"COMPLETE\",\"total_lines\":166}\n[Source window content]\n--- source lines 1-166 ---\n\"\"\"Public value objects used by the delivery service.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass, field\nfrom enum import Enum\nfrom typing import Any\n\n\nclass DeliveryError(Exception):\n    \"\"\"Base exception for expected service-level errors.\"\"\"\n\n\nclass EndpointNotFound(DeliveryError):\n    \"\"\"Raised when an operation names an unknown endpoint.\"\"\"\n\n\nclass InvalidEndpoint(DeliveryError):\n    \"\"\"Raised when endpoint configuration is not usable.\"\"\"\n\n\nclass InvalidDelivery(DeliveryError):\n    \"\"\"Raised when an event cannot be represented as JSON.\"\"\"\n\n\nclass IdempotencyConflict(DeliveryError):\n    \"\"\"Raised when an idempotency key conflicts with a different event.\"\"\"\n\n\nclass InjectedCrash(Exception):\n    \"\"\"Raised at an injected crash boundary.\"\"\"\n\n\nclass DeliveryState(str, Enum):\n    PENDING = \"pending\"\n    IN_FLIGHT = \"in_flight\"\n    RETRY_WAIT = \"retry_wait\"\n    DELIVERED = \"delivered\"\n    DEAD_LETTER = \"dead_letter\"\n    FAILED = \"failed\"\n\n\nclass DeliveryError(Exception):\n    \"\"\"Base exception for expected service-level errors.\"\"\"\n\n\nclass EndpointNotFound(DeliveryError):\n    \"\"\"Raised when an operation names an unknown endpoint.\"\"\"\n\n\nclass InvalidEndpoint(DeliveryError):\n    \"\"\"Raised when endpoint configuration is not usable.\"\"\"\n\n\nclass InvalidDelivery(DeliveryError):\n    \"\"\"Raised when an event cannot be represented as JSON.\"\"\"\n\n\nclass IdempotencyConflict(DeliveryError):\n    \"\"\"Raised when an idempotency key conflicts with a different event.\"\"\"\n\n\nclass InjectedCrash(Exception):\n    \"\"\"Raised at an injected crash boundary.\"\"\"\n\n\n@dataclass(frozen=True)\nclass Endpoint:\n    \"\"\"Destination and signing configuration for one subscriber.\"\"\"\n\n    endpoint_id: str\n    url: str\n    secret: str\n    enabled: bool = True\n    timeout_seconds: float = 5.0\n\n    def __post_init__(self) -> None:\n        if not self.endpoint_id.strip():\n            raise InvalidEndpoint(\"endpoint_id must not be blank\")\n        if not self.url.startswith((\"https://\", \"http://\")):\n            raise InvalidEndpoint(\"url must use http or https\")\n        if not self.secret:\n            raise InvalidEndpoint(\"secret must not be blank\")\n        if self.timeout_seconds <= 0:\n            raise InvalidEndpoint(\"timeout_seconds must be positive\")\n\n\n@dataclass\nclass Attempt:\n    \"\"\"Outcome of one HTTP request.\"\"\"\n\n    number: int\n    started_at: float\n    finished_at: float\n    status_code: int | None\n    error: str | None = None\n\n    @property\n    def succeeded(self) -> bool:\n        return self.status_code is not None and 200 <= self.status_code < 300\n\n    def clone(self) -> Attempt:\n        \"\"\"Return an independent copy.\"\"\"\n        return Attempt(\n            number=self.number,\n            started_at=self.started_at,\n            finished_at=self.finished_at,\n            status_code=self.status_code,\n            error=self.error,\n        )\n\n\n@dataclass\nclass Delivery:\n    \"\"\"Persisted event targeted at exactly one endpoint.\"\"\"\n\n    delivery_id: str\n    endpoint_id: str\n    event_type: str\n    payload: dict[str, Any]\n    created_at: float\n    sequence: int = 0\n    state: DeliveryState = DeliveryState.PENDING\n    attempts: list[Attempt] = field(default_factory=list)\n    last_error: str | None = None\n    idempotency_key: str | None = None\n    next_attempt_at: float | None = None\n    lease_until: float | None = None\n    dead_letter_reason: str | None = None\n\n    @property\n    def attempt_count(self) -> int:\n        return len(self.attempts)\n\n    def clone(self) -> Delivery:\n        \"\"\"Return an independent value for callers of the store.\"\"\"\n        return Delivery(\n            delivery_id=self.delivery_id,\n            endpoint_id=self.endpoint_id,\n            event_type=self.event_type,\n            payload=_copy_json_object(self.payload),\n            created_at=self.created_at,\n            sequence=self.sequence,\n            state=self.state,\n            attempts=[item.clone() for item in self.attempts],\n            last_error=self.last_error,\n            idempotency_key=self.idempotency_key,\n            next_attempt_at=self.next_attempt_at,\n            lease_until=self.lease_until,\n            dead_letter_reason=self.dead_letter_reason,\n        )\n\n\ndef _copy_json_object(value: dict[str, Any]) -> dict[str, Any]:\n    \"\"\"Copy JSON-shaped data without accepting arbitrary Python objects.\"\"\"\n    if not isinstance(value, dict):\n        raise InvalidDelivery(\"payload must be a JSON object\")\n    try:\n        import json\n\n        copied = json.loads(json.dumps(value, allow_nan=False))\n    except (TypeError, ValueError) as exc:\n        raise InvalidDelivery(\"payload must contain only finite JSON values\") from exc\n    if not isinstance(copied, dict):\n        raise InvalidDelivery(\"payload must be a JSON object\")\n    return copied\n[End source window]"
+  },
+  {
+   "role": "user",
+   "content": "[Public check output] exit=1\n.F\n=================================== FAILURES ===================================\n___________ FeatureShapeTests.test_replayed_key_returns_one_delivery ___________\n\nself = <tests.visible.test_feature_shape.FeatureShapeTests testMethod=test_replayed_key_returns_one_delivery>\n\n    def test_replayed_key_returns_one_delivery(self):\n>       self.assertIn(\"idempotency_key\", inspect.signature(self.service.enqueue).parameters)\nE       AssertionError: 'idempotency_key' not found in mappingproxy(OrderedDict({'endpoint_id': <Parameter \"endpoint_id: 'str'\">, 'event_type': <Parameter \"event_type: 'str'\">, 'payload': <Parameter \"payload: 'dict[str, Any]'\">}))\n\ntests/visible/test_feature_shape.py:31: AssertionError\n=========================== short test summary info ============================\nFAILED tests/visible/test_feature_shape.py::FeatureShapeTests::test_replayed_key_returns_one_delivery\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed, 1 passed\n"
+  },
+  {
+   "role": "user",
+   "content": "Some request context was omitted for space. Re-read omitted source as needed."
+  },
+  {
+   "role": "user",
+   "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"host_authority\":\"unchanged\",\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"a36adecd9bfc\",\"schema\":\"stateframe-f4/1\",\"state\":{\"framefit5\":{\"action_ledger\":{\"edits\":[],\"reads\":[],\"unclassified_actions\":[]},\"applied_edits\":[{\"action_kind\":\"edit\",\"edit_receipt\":\"be60f6cf055547a3909c\",\"file\":\"webhook/types.py\",\"request_id\":\"5d738e696e8854796200\",\"result_class\":\"APPLIED\",\"turn\":0,\"workspace_revision\":0},{\"action_kind\":\"edit\",\"edit_receipt\":\"af6f060f06adbca03d52\",\"file\":\"webhook/types.py\",\"request_id\":\"792e4dc53cf8693cee93\",\"result_class\":\"APPLIED\",\"turn\":1,\"workspace_revision\":1},{\"action_kind\":\"edit\",\"edit_receipt\":\"193224bb56cb3c2cc1c0\",\"file\":\"webhook/types.py\",\"request_id\":\"a4a71fd5f6a2ff0fd617\",\"result_class\":\"APPLIED\",\"turn\":36,\"workspace_revision\":2}],\"last_verdict\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":\"check-receipt:4c00e4124e0e8cd00577528c\",\"current_revision\":\"sha256:39fcd315a808c97384a103dcb1a1e5646688aa19ad0cca4b6e08241c1d691e74\",\"line\":\"LAST FAIL at rev sha256:39fcd315a808c97384a103dcb1a1e5646688aa19ad0cca4b6e08241c1d691e74\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":\"FAIL\",\"tested_revision\":\"sha256:39fcd315a808c97384a103dcb1a1e5646688aa19ad0cca4b6e08241c1d691e74\"},\"mode\":\"FRAME_ONLY\",\"next_site\":null,\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"open_edit_site_count\":0},\"owner_protocol\":{\"admitted_actions\":[\"done\",\"edit\",\"file_create\",\"file_delete\",\"file_move\",\"git\",\"grep\",\"list_files\",\"probe\",\"read\",\"read_check_receipt\",\"recall\",\"recall_evidence\",\"recall_generated_artifact\",\"references\",\"run_tests\",\"shell\",\"str_replace\",\"where_defined\",\"who_calls\",\"authored_check\",\"decide\",\"insert_before\",\"predict\",\"work\"],\"continuation_limits\":\"[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\",\"evidence_pin\":\"[EVIDENCEPIN]\\ncheck_status=FAIL; freshness=FRESH\\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:9aa35fe74aa0a17bb0b8 status=FAIL outcome=BEHA [... bounded excerpt]\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\ncheck_output_receipt=check-receipt:d499411825ebca5b8fc84ba7; stdout_omitted_bytes=1008; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\\nrejected_arguments={}\\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:57b0cd525e8f8e83236f status=FAIL outcome=BEHA [... bounded excerpt]\\nrequirements:\\n- R1 reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R15 reference=\\\"[\\\\\\\"S15\\\\\\\"]\\\" source=[\\\"S15\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R16 reference=\\\"[\\\\\\\"S16\\\\\\\"]\\\" source=[\\\"S16\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R17 reference=\\\"[\\\\\\\"S17\\\\\\\"]\\\" source=[\\\"S17\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R18 reference=\\\"[\\\\\\\"S18\\\\\\\"]\\\" source=[\\\"S18\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R19 reference=\\\"[\\\\\\\"S19\\\\\\\"]\\\" source=[\\\"S19\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R20 reference=\\\"[\\\\\\\"S20\\\\\\\"]\\\" source=[\\\"S20\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R21 reference=\\\"[\\\\\\\"S21\\\\\\\"]\\\" source=[\\\"S21\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R22 reference=\\\"[\\\\\\\"S22\\\\\\\"]\\\" source=[\\\"S22\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R24 reference=\\\"[\\\\\\\"S24\\\\\\\"]\\\" source=[\\\"S24\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R25 reference=\\\"[\\\\\\\"S25\\\\\\\"]\\\" source=[\\\"S25\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R26 verbatim=1. A call to `enqueue` without an idempotency key creates a new delivery every time. A supplied key must be a string containing at least one non-whitespace character. The key is compared exactly as supplied, including case and surrounding whitespace. reference=\\\"[\\\\\\\"S26\\\\\\\"]\\\" source=[\\\"S26\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R27 verbatim=2. Idempotency keys are unique within one endpoint. Repeating the same key with the same event type and JSON payload returns the original delivery, with its original id, sequence, acceptance time, and state. Event type and string contents are compared exactly; JSON object key order is ignored, array order is significant, and JSON value types are distinct (`1` differs from `1.0`). Reusing that key with a different event type or payload raises `IdempotencyConflict` and changes no stored record. reference=\\\"[\\\\\\\"S27\\\\\\\"]\\\" source=[\\\"S27\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R28 verbatim=3. Event type must be a nonblank string and payload must be a finite JSON object. Idempotency is checked only after endpoint existence, endpoint enabled state, event type, and JSON payload validity have been validated. A repeat must not allocate another endpoint sequence or create another delivery. reference=\\\"[\\\\\\\"S28\\\\\\\"]\\\" source=[\\\"S28\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R29 verbatim=4. The existing endpoint-local sequence remains monotonic in acceptance order. A delivery is eligible only when every lower-sequence delivery for that endpoint is either `delivered` or `dead_letter`. A `pending`, `retry_wait`, or `in_flight` delivery blocks all later deliveries for that endpoint, even if a later item would otherwise be due. reference=\\\"[\\\\\\\"S29\\\\\\\"]\\\" source=[\\\"S29\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R30 verbatim=5. Endpoints are independent. A blocked delivery for one endpoint does not prevent a worker from processing the head delivery of another endpoint. reference=\\\"[\\\\\\\"S30\\\\\\\"]\\\" source=[\\\"S30\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R40 verbatim=15. Existing signing, endpoint validation, payload detachment, and `python3 -m unittest` behavior remain compatible with the existing suite. reference=\\\"[\\\\\\\"S40\\\\\\\"]\\\" source=[\\\"S40\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R41 reference=\\\"[\\\\\\\"S41\\\\\\\"]\\\" source=[\\\"S41\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R31,R32,R33,R34,R35,R36,R37,R38,R39,R42,R43; requirements_retrieval_handle=task-efb5db6cd911; retrieval_action=none\\n[/EVIDENCEPIN]\",\"menu_source\":\"request_action_contract\",\"route\":\"repair\",\"schema\":\"stateframe-framefit5-owner/1\"},\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"6ee8c919fc9904a036490390fb80051fb860e275b1537f4519a64b615a246804\",\"source\":\"original_task_message\",\"ticket_sha256\":null}}}}"
+  },
+  {
+   "role": "user",
+   "content": "[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:a392d8b4d22f7ae9b966084ea87f3fdb8ab85a2f1c3eaddf9118089153ff7343]\nquery: non2xx   (normalized from the ticket literal \"non-2xx\")\nquery: standardlibraryonly   (normalized from the ticket literal \"standard-library-only\")\nquery: inmemory   (normalized from the ticket literal \"in-memory\")\nquery: DeliveryService.enqueue\nquery: endpoint_id\nquery: event_type\nsites=40   executable_sites=38   comments=0   docstrings=2   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- webhook/__init__.py:1   `\"\"\"A small, in-memory webhook delivery service.\"\"\"`   module level: `\"\"\"A small, in-memory webhook delivery service.\"\"\"` (line 1, no enclosing function)   role=docstring   language=python   revision=a36adecd9bfc740613c1c087512ead3f24f5eaed4bc9464834f18a66eb0e4ead   [query inmemory]\n- README.md:3   `This package is a standard-library-only model of a service that accepts events`   module level: `This package is a standard-library-only model of a service that accepts ` (line 3, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query standardlibraryonly]\n- README.md:5   `uses in-memory storage and a scripted transport so the behavior is repeatable`   module level: `uses in-memory storage and a scripted transport so the behavior is repea` (line 5, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query inmemory]\n- README.md:25   `records either a delivered or failed terminal state. A non-2xx response and a`   module level: `records either a delivered or failed terminal state. A non-2xx response ` (line 25, no enclosing function)   role=executable   language=unknown   revision=f9fbab07aa32a11a6dbc42d91c3a24461baa4e3b107b621a21208520180b4854   [query non2xx]\n- webhook/registry.py:20   `            if endpoint.endpoint_id in self._endpoints:`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:21   `                raise ValueError(f\"endpoint already exists: {endpoint.endpoint_id}\")`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:22   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.register` (lines 17-23)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:28   `            if endpoint.endpoint_id not in self._endpoints:`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:29   `                raise EndpointNotFound(endpoint.endpoint_id)`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:30   `            self._endpoints[endpoint.endpoint_id] = endpoint`   inside `EndpointRegistry.update` (lines 25-31)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:33   `    def get(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:36   `            endpoint = self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:38   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.get` (lines 33-39)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:41   `    def maybe_get(self, endpoint_id: str) -> Endpoint | None:`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:44   `            return self._endpoints.get(endpoint_id)`   inside `EndpointRegistry.maybe_get` (lines 41-44)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:46   `    def remove(self, endpoint_id: str) -> Endpoint:`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:49   `            endpoint = self._endpoints.pop(endpoint_id, None)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:51   `                raise EndpointNotFound(endpoint_id)`   inside `EndpointRegistry.remove` (lines 46-52)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/registry.py:57   `            result = sorted(self._endpoints.values(), key=lambda item: item.endpoint_id)`   inside `EndpointRegistry.list` (lines 54-60)   role=executable   language=python   revision=f7e2fd900296de602f685d61dc30771ffa89152f02f4235d284e7c31aaf67cbe   [query endpoint_id]\n- webhook/service.py:29   `    def enqueue(`   inside `DeliveryService.enqueue` (lines 29-48)   role=executable   language=python   revision=86977815d4f07b48eafe0353e640a869c13e27c98d24f5e4cf215d36f413e8e2   [query DeliveryService.enqueue]\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts."
+  },
+  {
+   "role": "user",
+   "content": "[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, never a claim. CRITICAL rows block done.\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -"
+  },
+  {
+   "role": "user",
+   "content": "[Unified stop authority]\nsnapshot=unified:631b94cdc27ccb61bf02f847\nassessment=VIOLATED (certified=false)\ndone now: challenged once, repair first\n- public.required_tests: VIOLATED; provenance=public_test_verdict; reason=NONZERO_EXIT:tests/visible/test_feature_shape.py"
+  },
+  {
+   "role": "user",
+   "content": "[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\n\n[EVIDENCEPIN]\ncheck_status=FAIL; freshness=FRESH\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:9aa35fe74aa0a17bb0b8 status=FAIL outcome=BEHA [... bounded excerpt]\nprior_refusal=NO PRIOR REFUSAL RECORDED\ncheck_output_receipt=check-receipt:d499411825ebca5b8fc84ba7; stdout_omitted_bytes=1008; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\nrejected_arguments={}\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:57b0cd525e8f8e83236f status=FAIL outcome=BEHA [... bounded excerpt]\nrequirements:\n- R1 reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R15 reference=\"[\\\"S15\\\"]\" source=[\"S15\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R16 reference=\"[\\\"S16\\\"]\" source=[\"S16\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R17 reference=\"[\\\"S17\\\"]\" source=[\"S17\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R18 reference=\"[\\\"S18\\\"]\" source=[\"S18\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R19 reference=\"[\\\"S19\\\"]\" source=[\"S19\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R20 reference=\"[\\\"S20\\\"]\" source=[\"S20\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R21 reference=\"[\\\"S21\\\"]\" source=[\"S21\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R22 reference=\"[\\\"S22\\\"]\" source=[\"S22\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R26 verbatim=1. A call to `enqueue` without an idempotency key creates a new delivery every time. A supplied key must be a string containing at least one non-whitespace character. The key is compared exactly as supplied, including case and surrounding whitespace. reference=\"[\\\"S26\\\"]\" source=[\"S26\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R27 verbatim=2. Idempotency keys are unique within one endpoint. Repeating the same key with the same event type and JSON payload returns the original delivery, with its original id, sequence, acceptance time, and state. Event type and string contents are compared exactly; JSON object key order is ignored, array order is significant, and JSON value types are distinct (`1` differs from `1.0`). Reusing that key with a different event type or payload raises `IdempotencyConflict` and changes no stored record. reference=\"[\\\"S27\\\"]\" source=[\"S27\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R28 verbatim=3. Event type must be a nonblank string and payload must be a finite JSON object. Idempotency is checked only after endpoint existence, endpoint enabled state, event type, and JSON payload validity have been validated. A repeat must not allocate another endpoint sequence or create another delivery. reference=\"[\\\"S28\\\"]\" source=[\"S28\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R29 verbatim=4. The existing endpoint-local sequence remains monotonic in acceptance order. A delivery is eligible only when every lower-sequence delivery for that endpoint is either `delivered` or `dead_letter`. A `pending`, `retry_wait`, or `in_flight` delivery blocks all later deliveries for that endpoint, even if a later item would otherwise be due. reference=\"[\\\"S29\\\"]\" source=[\"S29\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R30 verbatim=5. Endpoints are independent. A blocked delivery for one endpoint does not prevent a worker from processing the head delivery of another endpoint. reference=\"[\\\"S30\\\"]\" source=[\"S30\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R40 verbatim=15. Existing signing, endpoint validation, payload detachment, and `python3 -m unittest` behavior remain compatible with the existing suite. reference=\"[\\\"S40\\\"]\" source=[\"S40\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R41 reference=\"[\\\"S41\\\"]\" source=[\"S41\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R31,R32,R33,R34,R35,R36,R37,R38,R39,R42,R43; requirements_retrieval_handle=task-efb5db6cd911; retrieval_action=none\n[/EVIDENCEPIN]"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE_READ_CONTRACT] {\"read_contract\":{\"clip_reason\":null,\"effective_range\":{\"byte_end\":3409,\"byte_start\":0,\"end_column\":81,\"end_line\":92,\"start_column\":0,\"start_line\":1},\"next_cursor\":null,\"requested_range\":{\"end_line\":92,\"end_line_explicit\":false,\"kind\":\"lines\",\"start_line\":1}},\"receipt_id\":\"8cb86911b66aa5becd5e\",\"schema\":\"read-contract-wire/1\"}"
+  },
+  {
+   "role": "user",
+   "content": "[WIRE VOLATILE TAIL]\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] candidate_revision: sha256:39fcd315a808c97384a103dcb1a1e5646688aa19ad0cca4b6e08241c1d691e74\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] check_execution_ref: fe2c108413f41d9c6378\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] result_scope: RED; scope=tests/visible/test_feature_shape.py\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] open_requirement_ids: UNKNOWN handle=wire-truth:8017e834fa69c7d596d9:open_requirement_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] green_state: NOT_GREEN\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] turns_left: UNKNOWN handle=wire-truth:8017e834fa69c7d596d9:turns_left\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] unsettled_effect_ids: UNKNOWN handle=wire-truth:8017e834fa69c7d596d9:unsettled_effect_ids\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] last_refused_action_reason: UNKNOWN handle=wire-truth:8017e834fa69c7d596d9:last_refused_action_reason\n\n[WIRE_TRUTH_FACT stateframe-wire-truth-facts/1] applied_edit_status: APPLIED"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "done",
+    "description": "Complete the task.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "summary": {
+       "type": "string"
+      },
+      "no_change_paths": {
+       "type": "array",
+       "maxItems": 128,
+       "items": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+         },
+         "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+         }
+        },
+        "required": [
+         "path",
+         "reason"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "claim": {
+       "type": "object"
+      },
+      "evidence_refs": {
+       "type": "array"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit",
+    "description": "Edit a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "function_source",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_create",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "content",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_delete",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "file_move",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "source": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "destination",
+      "source"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "git",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "show",
+        "blame"
+       ]
+      },
+      "against": {
+       "type": "string",
+       "enum": [
+        "baseline",
+        "HEAD"
+       ]
+      },
+      "path": {
+       "type": "string"
+      },
+      "rev": {
+       "type": "string"
+      },
+      "max_count": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "action"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "file_glob": {
+       "type": "string"
+      },
+      "glob": {
+       "type": "string"
+      },
+      "cursor": {
+       "type": "string"
+      },
+      "mode": {
+       "type": "string",
+       "enum": [
+        "regex",
+        "literal",
+        "path"
+       ]
+      },
+      "page_size": {
+       "type": "integer"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_files",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "probe",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "mode": {
+       "type": "string",
+       "enum": [
+        "behavior_witness",
+        "clause_discriminator_propose",
+        "clause_review_assess",
+        "clause_review_propose",
+        "dependency_fact",
+        "legacy",
+        "python"
+       ]
+      },
+      "obligation": {
+       "type": "string"
+      },
+      "code": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "clause_id": {
+       "type": "string"
+      },
+      "clause_ref": {
+       "type": "string"
+      },
+      "source_unit_handle": {
+       "type": "string",
+       "minLength": 1
+      },
+      "source_revision": {
+       "type": "string"
+      },
+      "check_identity": {
+       "type": "string"
+      },
+      "oracle_identity": {
+       "type": "string"
+      },
+      "entrypoint": {
+       "type": "string"
+      },
+      "input": {
+       "type": "object"
+      },
+      "expected": {
+       "type": [
+        "object",
+        "string"
+       ]
+      },
+      "expected_relation": {
+       "type": "object"
+      },
+      "rationale": {
+       "type": "string"
+      },
+      "episode_id": {
+       "type": "string"
+      },
+      "schema": {
+       "type": "string"
+      },
+      "clause_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "clauses": {
+       "type": "array"
+      },
+      "packet": {
+       "type": "object"
+      },
+      "assessment": {
+       "type": "object"
+      },
+      "assembled_result": {
+       "type": "object"
+      },
+      "receipt_ids": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "max_cases": {
+       "type": "integer"
+      },
+      "max_rounds": {
+       "type": "integer"
+      },
+      "token_contract": {
+       "type": "object"
+      },
+      "token_count": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "args": {
+       "type": "array"
+      },
+      "kwargs": {
+       "type": "object"
+      },
+      "projection": {
+       "type": "string",
+       "enum": [
+        "body"
+       ]
+      },
+      "package": {
+       "type": "string"
+      },
+      "module": {
+       "type": "string"
+      },
+      "target": {
+       "type": "string"
+      },
+      "call": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": false,
+     "oneOf": [
+      {
+       "required": [
+        "code"
+       ],
+       "not": {
+        "required": [
+         "obligation"
+        ]
+       }
+      },
+      {
+       "required": [
+        "obligation",
+        "code"
+       ],
+       "not": {
+        "required": [
+         "mode"
+        ]
+       }
+      },
+      {
+       "required": [
+        "clause_id",
+        "entrypoint",
+        "input",
+        "expected",
+        "rationale"
+       ],
+       "not": {
+        "required": [
+         "code"
+        ]
+       }
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_discriminator_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "clause_ref",
+        "entrypoint",
+        "input",
+        "expected_relation"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_propose"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "packet"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "clause_review_assess"
+        }
+       },
+       "required": [
+        "mode",
+        "episode_id",
+        "assessment"
+       ]
+      },
+      {
+       "properties": {
+        "mode": {
+         "const": "dependency_fact"
+        }
+       },
+       "required": [
+        "mode",
+        "package",
+        "target"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "cursor": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "max_lines": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 1000
+      },
+      "max_chars": {
+       "type": "integer",
+       "minimum": 512,
+       "maximum": 64000,
+       "default": 64000
+      },
+      "page_size": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 240
+      },
+      "why": {
+       "type": "string"
+      },
+      "start_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "end_line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_check_receipt",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "handle": {
+       "type": "string"
+      },
+      "stream": {
+       "type": "string",
+       "enum": [
+        "combined",
+        "stdout",
+        "stderr",
+        "assertion_context"
+       ]
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 12000
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "handle"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "id"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_evidence",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "line": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "column": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "recall_generated_artifact",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "reference": {
+       "type": "string"
+      },
+      "field": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 8000
+      }
+     },
+     "required": [
+      "reference"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "references",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run tests.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "target": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout_seconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      },
+      "background": {
+       "type": "boolean"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace text in a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "operation": {
+       "type": "string",
+       "enum": [
+        "replace"
+       ]
+      }
+     },
+     "required": [
+      "new_str",
+      "old_str",
+      "path"
+     ],
+     "additionalProperties": true
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "where_defined",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "who_calls",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "symbol": {
+       "type": "string"
+      },
+      "transitive": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "symbol"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "authored_check",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "check_id",
+      "clause",
+      "path",
+      "requirement_id",
+      "requirement_quote",
+      "selector",
+      "source",
+      "write_authority"
+     ],
+     "properties": {
+      "check_id": {
+       "type": "string"
+      },
+      "requirement_id": {
+       "type": "string"
+      },
+      "clause": {
+       "type": "string"
+      },
+      "requirement_quote": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "selector": {
+       "type": "string"
+      },
+      "language": {
+       "type": "string"
+      },
+      "source": {
+       "type": "string"
+      },
+      "environment": {
+       "type": "object"
+      },
+      "observation_marker": {
+       "type": "string"
+      },
+      "write_authority": {
+       "type": "object"
+      },
+      "source_unit_handle": {
+       "type": "string"
+      },
+      "authorized_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "protected_paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "public_text": {
+       "type": "string"
+      },
+      "parent_revision": {
+       "type": "string"
+      },
+      "candidate_revision": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "decide",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "approach": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "decisive_factor": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "disqualifier": {
+       "type": "string",
+       "maxLength": 180
+      },
+      "why": {
+       "type": "string",
+       "maxLength": 220
+      }
+     },
+     "required": [
+      "approach",
+      "decisive_factor",
+      "disqualifier"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "insert_before",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "target_ref": {
+       "type": "object"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "check_refs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "why": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "target_ref",
+      "new_str"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "predict",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "question": {
+       "type": "string"
+      },
+      "why": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      },
+      "function_source": {
+       "type": "string"
+      },
+      "symbol": {
+       "type": "string"
+      },
+      "selectors": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "work",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ops": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "op": {
+            "const": "claim_implemented"
+           },
+           "id": {
+            "type": "string",
+            "maxLength": 64
+           },
+           "evidence_refs": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+             "type": "string",
+             "maxLength": 180
+            }
+           }
+          },
+          "required": [
+           "op",
+           "id",
+           "evidence_refs"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     },
+     "required": [
+      "ops"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ],
+ "presentation": {
+  "checked_before_provider": true,
+  "presentation_arm": "frame",
+  "message_count": 26,
+  "automatic_frame_present": true,
+  "automatic_working_source_present": false,
+  "framefit5_schema": "stateframe-framefit5/1",
+  "framefit5_mode": "FRAME_ONLY",
+  "tool_schema_count": 25,
+  "next_site_path": null,
+  "next_site_revision": null,
+  "tools_separate_from_messages": true,
+  "composed_before_allocation": true
+ }
+}

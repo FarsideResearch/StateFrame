@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,9 +83,51 @@ def _durable_runtime(tmp_path, monkeypatch):
     return runtime
 
 
-def test_unchanged_verdict_and_binding_emit_one_normalized_row(tmp_path, monkeypatch):
+@contextmanager
+def _closing_durable_runtime(path, monkeypatch):
+    runtime = _durable_runtime(path, monkeypatch)
+    journal = runtime.journal
+    try:
+        yield runtime
+    finally:
+        journal.close()
+
+
+@pytest.fixture
+def durable_runtime(tmp_path, monkeypatch):
+    with ExitStack() as journals:
+        def create(path=tmp_path):
+            return journals.enter_context(_closing_durable_runtime(path, monkeypatch))
+
+        yield create
+
+
+def test_durable_runtime_scope_closes_journal_and_restores_parser_listener(tmp_path, monkeypatch):
+    from repo_intel_core.ts_dispatch import (
+        bind_outline_capability_listener,
+        report_outline_parser_capability,
+        reset_outline_capability_listener,
+    )
+
+    observed = []
+    token = bind_outline_capability_listener(lambda *report: observed.append(report))
+    outline = {"language": "python", "parser": "ast", "capability": "complete",
+               "completeness": "full"}
+    try:
+        with _closing_durable_runtime(tmp_path, monkeypatch) as runtime:
+            report_outline_parser_capability(outline)
+            assert [row["kind"] for row in runtime.journal.records()].count(
+                "outline_parser_capability") == 1
+        report_outline_parser_capability(outline)
+    finally:
+        reset_outline_capability_listener(token)
+    assert runtime.journal._fd is None
+    assert observed == [("python", "ast", "complete", "full")]
+
+
+def test_unchanged_verdict_and_binding_emit_one_normalized_row(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
 
     verdicts = [runtime.public_test_verdict() for _ in range(9)]
 
@@ -194,9 +237,9 @@ os.kill(os.getpid(), signal.SIGKILL)
     assert any(row.get("kind") == "turn_timing" for row in rows)
 
 
-def test_suppressed_fact_without_pending_rows_does_not_fsync(tmp_path, monkeypatch):
+def test_suppressed_fact_without_pending_rows_does_not_fsync(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     assert runtime.public_test_verdict().state == "SATISFIED"
     calls = []
     real_fsync = os.fsync
@@ -206,23 +249,24 @@ def test_suppressed_fact_without_pending_rows_does_not_fsync(tmp_path, monkeypat
     assert calls == []
 
 
-def test_failed_suppressed_fact_flush_poisons_without_changing_verdict(tmp_path, monkeypatch):
+def test_failed_suppressed_fact_flush_poisons_without_changing_verdict(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     assert runtime.public_test_verdict().state == "SATISFIED"
     runtime.journal.emit("turn_timing", step=1)
 
     def fail_fsync(_fd):
         raise OSError("injected pending telemetry fsync failure")
 
-    monkeypatch.setattr(os, "fsync", fail_fsync)
-    assert runtime.public_test_verdict().state == "SATISFIED"
-    assert runtime.journal._poisoned and runtime.journal._unsynced
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_fsync)
+        assert runtime.public_test_verdict().state == "SATISFIED"
+        assert runtime.journal._poisoned and runtime.journal._unsynced
 
 
-def test_marker_tracks_verdict_binding_change_back_and_strict_types(tmp_path, monkeypatch):
+def test_marker_tracks_verdict_binding_change_back_and_strict_types(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     binding = runtime.binding()
     runtime.binding = lambda **_kwargs: copy.deepcopy(binding)
     _rebind_receipts(runtime, binding)
@@ -309,9 +353,9 @@ def test_marker_uses_full_detached_verdict_and_binding_content():
     assert len(runtime.journal.events) == 4
 
 
-def test_failed_emit_does_not_advance_marker_and_retries(tmp_path, monkeypatch):
+def test_failed_emit_does_not_advance_marker_and_retries(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     emit = runtime.journal.emit
     attempts = []
 
@@ -330,13 +374,13 @@ def test_failed_emit_does_not_advance_marker_and_retries(tmp_path, monkeypatch):
     assert len(_rows(runtime)) == 1
 
 
-def test_two_runtimes_and_concurrent_calls_keep_markers_independent(tmp_path, monkeypatch):
+def test_two_runtimes_and_concurrent_calls_keep_markers_independent(tmp_path, monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
     first_dir, second_dir = tmp_path / "first", tmp_path / "second"
     first_dir.mkdir()
     second_dir.mkdir()
-    first = _durable_runtime(first_dir, monkeypatch)
-    second = _durable_runtime(second_dir, monkeypatch)
+    first = durable_runtime(first_dir)
+    second = durable_runtime(second_dir)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _index: first.public_test_verdict(), range(24)))
@@ -366,9 +410,9 @@ def test_marker_and_lock_are_excluded_from_runtime_pickle_state():
     assert getattr(restored, "_public_test_verdict_fact_marker", None) is None
 
 
-def test_resume_clears_marker_before_reconciliation(tmp_path, monkeypatch):
+def test_resume_clears_marker_before_reconciliation(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     assert runtime.public_test_verdict().state == "SATISFIED"
     assert len(_rows(runtime)) == 1
     import kernel_candidate_restart_reconcile as candidate_reconcile
@@ -423,9 +467,9 @@ def _prepare_checkpoint_runtime(runtime, monkeypatch):
 
 
 def test_checkpoint_sequence_invalidates_marker_without_forcing_fact_rows(
-        tmp_path, monkeypatch):
+        monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     _prepare_checkpoint_runtime(runtime, monkeypatch)
 
     # A checkpoint must not compute a verdict merely to emit telemetry.
@@ -467,9 +511,9 @@ def test_checkpoint_sequence_invalidates_marker_without_forcing_fact_rows(
                    for key in first_checkpoint["checkpoint"].get("runtime", {}))
 
 
-def test_failed_checkpoint_emit_preserves_verdict_marker(tmp_path, monkeypatch):
+def test_failed_checkpoint_emit_preserves_verdict_marker(monkeypatch, durable_runtime):
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     _prepare_checkpoint_runtime(runtime, monkeypatch)
     assert runtime.public_test_verdict().state == "SATISFIED"
     marker = runtime._public_test_verdict_fact_marker
@@ -490,11 +534,11 @@ def test_failed_checkpoint_emit_preserves_verdict_marker(tmp_path, monkeypatch):
 
 
 def test_checkpoint_sequence_invalidates_marker_during_concurrent_query(
-        tmp_path, monkeypatch):
+        monkeypatch, durable_runtime):
     import threading
 
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     _prepare_checkpoint_runtime(runtime, monkeypatch)
     assert runtime.public_test_verdict().state == "SATISFIED"
     assert len(_rows(runtime)) == 1
@@ -556,13 +600,13 @@ def test_checkpoint_sequence_invalidates_marker_during_concurrent_query(
 
 
 def test_fact_observer_query_does_not_deadlock_changed_verdict_emit(
-        tmp_path, monkeypatch):
+        monkeypatch, durable_runtime):
     import threading
     import kernel_stateframe_runtime as runtime_module
     from kernel_verdict import Verdict
 
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     initial = runtime.public_test_verdict()
     binding = initial.binding
     changed = Verdict("UNRESOLVED", ["receipt-ref"], ["MISSING_SELECTOR"],
@@ -628,13 +672,13 @@ def test_fact_observer_query_does_not_deadlock_changed_verdict_emit(
     assert runtime._public_test_verdict_fact_marker[2] is runtime.journal
 
 
-def test_late_older_fact_emit_cannot_overwrite_newer_marker(tmp_path, monkeypatch):
+def test_late_older_fact_emit_cannot_overwrite_newer_marker(monkeypatch, durable_runtime):
     import threading
     import kernel_stateframe_runtime as runtime_module
     from kernel_verdict import Verdict
 
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     runtime.public_test_verdict()
     binding = runtime.binding()
     older = Verdict("UNRESOLVED", ["receipt-ref"], ["MISSING_SELECTOR"], binding=binding)
@@ -682,12 +726,12 @@ def test_late_older_fact_emit_cannot_overwrite_newer_marker(tmp_path, monkeypatc
 
 
 def test_checkpoint_observer_query_thread_does_not_stall_checkpoint_emit(
-        tmp_path, monkeypatch):
+        monkeypatch, durable_runtime):
     import threading
     import kernel_stateframe_runtime as runtime_module
 
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     _prepare_checkpoint_runtime(runtime, monkeypatch)
     verdict = runtime.public_test_verdict()
     assert verdict.state == "SATISFIED"
@@ -747,11 +791,11 @@ def test_checkpoint_observer_query_thread_does_not_stall_checkpoint_emit(
 
 
 def test_raising_checkpoint_observer_does_not_block_later_verdict_fact(
-        tmp_path, monkeypatch):
+        monkeypatch, durable_runtime):
     import threading
 
     _switches(monkeypatch, "on")
-    runtime = _durable_runtime(tmp_path, monkeypatch)
+    runtime = durable_runtime()
     _prepare_checkpoint_runtime(runtime, monkeypatch)
     assert runtime.public_test_verdict().state == "SATISFIED"
 
@@ -874,14 +918,14 @@ finally:
     assert outcomes[0] == {"checkpoint_selected": True, "checkpoint_step": 1, "tail": []}
 
 
-def test_shadow_mismatch_and_bypass_kinds_remain_per_call(tmp_path, monkeypatch):
+def test_shadow_mismatch_and_bypass_kinds_remain_per_call(tmp_path, monkeypatch, durable_runtime):
     import kernel_test_artifact_policy as artifact_policy
 
     _switches(monkeypatch, "on")
     monkeypatch.setenv("STATEFRAME_PUBLIC_TEST_VERDICT_FACT", "shadow")
     shadow_dir = tmp_path / "shadow"
     shadow_dir.mkdir()
-    shadow = _durable_runtime(shadow_dir, monkeypatch)
+    shadow = durable_runtime(shadow_dir)
     normalize = artifact_policy.normalize_public_test_bindings_for_mode
 
     def report_mismatch(current, receipts, mode):
@@ -898,7 +942,7 @@ def test_shadow_mismatch_and_bypass_kinds_remain_per_call(tmp_path, monkeypatch)
     _switches(monkeypatch, "on")
     bypass_dir = tmp_path / "bypass"
     bypass_dir.mkdir()
-    bypass = _durable_runtime(bypass_dir, monkeypatch)
+    bypass = durable_runtime(bypass_dir)
     monkeypatch.setattr(
         artifact_policy, "normalize_public_test_bindings_for_mode",
         lambda current, receipts, _mode: (dict(current), tuple(receipts), (), "injected_bypass"),
@@ -912,7 +956,6 @@ def test_shadow_mismatch_and_bypass_kinds_remain_per_call(tmp_path, monkeypatch)
 def test_scripted_session_parity_within_same_build(tmp_path, monkeypatch):
     current_root = Path(__file__).resolve().parents[1]
 
-    import json
     from stateframe.scripted_endpoint import Script, serve
 
     repo = tmp_path / "repo"
@@ -1076,9 +1119,7 @@ raise SystemExit("crash injection did not fire")
         assert [row for row in resumed.records() if row.get("kind") == KIND]
         second_case = case / "resumed-runtime"
         second_case.mkdir()
-        second_patch = pytest.MonkeyPatch()
-        _switches(second_patch, "on")
-        runtime = _durable_runtime(second_case, second_patch)
+        runtime = _runtime(second_case, monkeypatch)
         runtime.journal = resumed
         runtime.test_receipts[-1]["exit_code"] = 1
         assert runtime.public_test_verdict().state == "VIOLATED"

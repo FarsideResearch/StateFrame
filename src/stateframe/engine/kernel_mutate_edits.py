@@ -464,7 +464,8 @@ class MutationEdits:
         finally:
             os.close(root_fd)
 
-    def commit(self, staged: StagedEdit, *, cleanup_ok: bool) -> EditResult:
+    def commit(self, staged: StagedEdit, *, cleanup_ok: bool,
+               execution_workspace: Path | None = None) -> EditResult:
         runtime = self.runtime
         if not cleanup_ok:
             raise EditConflict("payload cleanup is unverified")
@@ -472,6 +473,7 @@ class MutationEdits:
             root_fd = os.open(runtime.repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             parents = []
             pending: list[_BoundEdit] = []
+            execution_fd = None
             committed = False
             try:
                 if _identity(root_fd) != staged.root_identity:
@@ -493,6 +495,11 @@ class MutationEdits:
                     evidence.append({"path": file["path"], "pre_sha256": pre_blob,
                                      "post_sha256": post_blob, "pre_blob": pre_blob,
                                      "post_blob": post_blob})
+                execution_plan = []
+                if execution_workspace is not None and execution_workspace != runtime.repo:
+                    execution_fd = os.open(execution_workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    if _identity(execution_fd) != _identity(root_fd):
+                        execution_plan = self._plan_roll_forward(execution_fd, [{"files": evidence}])
                 runtime.journal.append("EFFECT_PREPARED", call=staged.call, files=evidence,
                                        root_identity=list(staged.root_identity),
                                        parent_identities=[list(file["parent_identity"]) for file in staged.files])
@@ -508,6 +515,8 @@ class MutationEdits:
                             _write_at(parent_fd, file["parts"][-1], file["post"], file["mode"])
                     if index == 0 and self.failure_point == "after_first_rename":
                         raise RuntimeError("injected crash after first rename")
+                if execution_fd is not None:
+                    self._write_roll_forward(execution_fd, execution_plan, pending)
                 for file in staged.files:
                     with _current_parent(root_fd, file["parts"], file["parent_identity"]) as parent_fd:
                         if _read_at(parent_fd, file["parts"][-1])[0] != file["post"]:
@@ -536,6 +545,8 @@ class MutationEdits:
                     os.close(receipt.parent_fd)
                 for fd in parents:
                     os.close(fd)
+                if execution_fd is not None:
+                    os.close(execution_fd)
                 os.close(root_fd)
 
     def roll_forward_committed(self, saved: frozenset[str]) -> tuple[str, ...]:
@@ -552,14 +563,27 @@ class MutationEdits:
         with _writer_lock(runtime.journal):
             rows = [row for row in runtime.journal.events()
                     if row.get("kind") == "EFFECT_COMMITTED" and row.get("call") not in saved]
-            if not rows:
-                return ()
-            root_fd = os.open(runtime.repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                plan = self._plan_roll_forward(root_fd, rows)
-                self._apply_roll_forward(root_fd, plan)
-            finally:
-                os.close(root_fd)
+            return self._materialize(rows, runtime.repo)
+
+    def materialize_committed(self, call: str, workspace: Path) -> tuple[str, ...]:
+        """Apply exactly one recorded effect to the live execution workcopy."""
+        journal = self.runtime.journal
+        with _writer_lock(journal):
+            rows = [row for row in journal.events()
+                    if row.get("kind") == "EFFECT_COMMITTED" and row.get("call") == call]
+            if len(rows) != 1:
+                raise EditConflict("the mutation does not have a unique committed effect")
+            return self._materialize(rows, workspace)
+
+    def _materialize(self, rows: list[dict], workspace: Path) -> tuple[str, ...]:
+        if not rows:
+            return ()
+        root_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            plan = self._plan_roll_forward(root_fd, rows)
+            self._apply_roll_forward(root_fd, plan)
+        finally:
+            os.close(root_fd)
         return tuple(path for path, _parts, _identity, _expected, _post in plan)
 
     def _plan_roll_forward(self, root_fd: int, rows: list[dict]) -> list[tuple]:
@@ -597,18 +621,23 @@ class MutationEdits:
         return plan
 
     @staticmethod
-    def _apply_roll_forward(root_fd: int, plan: list[tuple]) -> None:
+    def _write_roll_forward(root_fd: int, plan: list[tuple], pending: list[_BoundEdit]) -> None:
+        for _path, parts, identity, expected, post in plan:
+            with _current_parent(root_fd, parts, identity) as parent_fd:
+                current, mode = _read_at(parent_fd, parts[-1])
+                if current != expected:
+                    raise _WriteTimeConflict("roll-forward target changed before replacement")
+                if mode is not None and mode & 0o111:
+                    raise EditConflict("executable edit target is not allowed")
+                with _bound_write_context(root_fd, parts, identity, expected, pending):
+                    _write_at(parent_fd, parts[-1], post, mode or 0o644)
+
+    def _apply_roll_forward(self, root_fd: int, plan: list[tuple]) -> None:
         """Write a validated plan; a write-time failure undoes every write already made."""
         pending: list[_BoundEdit] = []
         try:
             try:
-                for _path, parts, identity, expected, post in plan:
-                    with _current_parent(root_fd, parts, identity) as parent_fd:
-                        current, mode = _read_at(parent_fd, parts[-1])
-                        if current != expected:
-                            raise _WriteTimeConflict("roll-forward target changed before replacement")
-                        with _bound_write_context(root_fd, parts, identity, expected, pending):
-                            _write_at(parent_fd, parts[-1], post, mode or 0o644)
+                self._write_roll_forward(root_fd, plan, pending)
             except (EditConflict, OSError) as error:
                 try:
                     _undo_edits(pending)

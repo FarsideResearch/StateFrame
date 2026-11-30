@@ -1,14 +1,13 @@
-"""FU-070 paging: an oversized owned file pages from ordinal 2 instead of pinning whole-file FULL.
+"""Oversized owned sources page without losing protected reads or plan recovery.
 
-Protected (owned/edit-site) paths were FULL-only in every domain, and a whole-file plan
-unit longer than one read page has no recovery route, so it could never be DEFERRED. At
-due_ordinal 2 the owned file's plan closure plus fixed bytes exceeded the byte cap
-(FLOOR_INFEASIBLE). Subframe workers now split plan units into read-page spans with routes
-and let non-DUE, non-pinned protected spans page from ordinal 2. DUE debt and recovery pins
-stay FULL, and allocator-OFF/ordinal-1 domains are unchanged.
+Subframes split plan units into independent read-page spans. Outside subframes,
+an oversized whole-file plan can defer through a revision-scoped cursor while
+currently owed and already-delivered windows stay FULL. DUE debt, recovery pins,
+allocator-OFF and ordinal-1 domains retain their existing protections.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import types
@@ -18,10 +17,9 @@ import pytest
 
 from kernel_working_set_allocator import DEFERRED, FULL
 from kernel_working_set_live import read_admission_floor
-from kernel_working_set_prepare import Blocked, PreparedCandidate, prepare_candidate
+from kernel_working_set_prepare import PreparedCandidate, prepare_candidate
 from kernel_working_set_render import _slot_modes, propose_slots
 from kernel_working_set_snapshot import PreparationSnapshot
-from kernel_working_set_stop import ReasonCode
 from kernel_working_set_windows import _plan_spans
 from test_working_set_render import source
 
@@ -145,13 +143,87 @@ def test_read_admission_can_page_overlapping_owned_window(unit_active) -> None:
     assert fresh.page in [message.get("content") for message in json.loads(floor.wire)["messages"]]
 
 
-def test_whole_file_plan_outside_subframe_still_blocks_as_before() -> None:
-    # Parity guard: outside a subframe the protected FULL-only domain is unchanged.
-    snap = _snapshot(
+@pytest.mark.parametrize("plan_only, expected", [(False, "FULL"), (True, "DEFERRED")])
+def test_fresh_read_retains_overlapping_concrete_window(plan_only, expected):
+    from kernel_working_set_proof import verify_certificate
+
+    window = replace(_span(1, 132, key="window"), plan_only=plan_only)
+    fresh = source("fresh", LINES[0], state="DUE", ordinal=3)
+    snapshot = replace(_snapshot(window), protected_paths=())
+    floor = read_admission_floor(snapshot, [(fresh, None)], require_feasible=True)
+    assert floor is not None and verify_certificate(floor.wire, floor.certificate)
+    assert dict(floor.certificate.assignment) == {"window": expected, "fresh": "FULL"}
+    messages = json.loads(floor.wire)["messages"]
+    assert any(row["content"] == fresh.page for row in messages)
+    assert any(row["content"] == window.page for row in messages) == (expected == "FULL")
+
+
+@pytest.mark.parametrize("protected_edit", [False, True])
+def test_read_quote_keeps_the_requested_page_without_pinning_the_whole_plan(protected_edit):
+    from kernel_working_set_proof import verify_certificate
+
+    standing = _span(1, 400, key="standing")
+    fresh = source("fresh", LINES[0], state="DUE", ordinal=3)
+    snap = _snapshot(standing, cap=27_000)
+    if not protected_edit:
+        snap = replace(snap, protected_paths=())
+
+    floor = read_admission_floor(snap, [(fresh, None)], require_feasible=True)
+    if protected_edit:
+        assert floor is None
+    else:
+        assert floor is not None and len(floor.wire) <= snap.byte_cap
+        assert dict(floor.certificate.assignment) == {"standing": "DEFERRED", "fresh": "FULL"}
+        assert fresh.page in [row.get("content") for row in json.loads(floor.wire)["messages"]]
+        assert verify_certificate(floor.wire, floor.certificate)
+
+
+def test_whole_file_plan_outside_subframe_pages_through_continuation() -> None:
+    from kernel_source_delivery import deliver_source
+    from kernel_working_set_proof import verify_certificate
+    from kernel_working_set_render import _recovery_arguments
+
+    raw = "".join(LINES).encode()
+    revision = "sha256:" + hashlib.sha256(raw).hexdigest()
+    plan = _span(1, 2800)
+    route = json.loads(plan.recovery_arguments)
+    route["end_line"] = 2800
+    plan = replace(plan, recovery_arguments=json.dumps(route).encode())
+    slots = (
         _delivered_window(1, 1000),
         source("w2", "".join(LINES[1000:2000]), first=1001, state="DUE", ordinal=2),
-        _span(1, 2800),
+        plan,
     )
+    slots = tuple(replace(slot, identity=replace(slot.identity, revision=revision))
+                  for slot in slots)
+    snap = _snapshot(*slots)
     result = prepare_candidate(snap)
-    assert isinstance(result, Blocked)
-    assert result.reason is ReasonCode.FLOOR_INFEASIBLE
+    assert isinstance(result, PreparedCandidate), result
+    assert result.total_bytes <= CAP
+    certificate = result.rendered.certificate
+    assert dict(certificate.assignment) == {"plan": "DEFERRED", "w1": "FULL", "w2": "FULL"}
+    assert verify_certificate(result.wire, certificate)
+
+    deferred = next(slot for slot in certificate.snapshot.slots if slot.key == "plan")
+    arguments = json.loads(_recovery_arguments(certificate.snapshot, deferred))
+    assert arguments["path"] == "a.py"
+    assert arguments["cursor"].startswith("read1:" + revision.removeprefix("sha256:") + ":")
+    assert arguments["cursor"].endswith(":2800")
+
+    page = deliver_source(raw, "a.py", 0, args=arguments)
+    offsets = [(page.metadata["byte_start"], page.metadata["byte_end"])]
+    cursor = page.metadata["next_cursor"]
+    for _ in range(8):
+        if cursor is None:
+            break
+        page = deliver_source(raw, "a.py", 0, args={
+            "path": "a.py", "cursor": cursor, "max_lines": 1000, "max_chars": 64_000,
+        })
+        offsets.append((page.metadata["byte_start"], page.metadata["byte_end"]))
+        cursor = page.metadata["next_cursor"]
+    assert cursor is None
+    next_offset = 0
+    for start, end in offsets:
+        assert start == next_offset
+        next_offset = end
+    assert next_offset == len(raw)

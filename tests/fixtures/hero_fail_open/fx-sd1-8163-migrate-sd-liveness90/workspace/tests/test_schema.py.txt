@@ -1,0 +1,80 @@
+"""Schema metadata and public value contract tests."""
+
+import unittest
+
+from migration import MemoryProfileStore, SchemaCatalog
+from migration.types import (
+    BackfillProgress,
+    MigrationPhase,
+    MigrationStatus,
+    Profile,
+    validate_name,
+    validate_profile_id,
+)
+
+
+class SchemaCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryProfileStore()
+        self.catalog = SchemaCatalog(self.store)
+
+    def test_legacy_columns_are_reported_in_order(self):
+        self.assertEqual(self.catalog.columns, ("profile_id", "display_name"))
+        self.assertEqual(self.catalog.version, 1)
+
+    def test_modern_columns_follow_schema_version(self):
+        self.catalog.set_version(2)
+        self.assertEqual(
+            self.catalog.columns,
+            ("profile_id", "first_name", "last_name"),
+        )
+        self.assertEqual(self.catalog.version, 2)
+
+    def test_backfill_phase_reports_union_columns(self):
+        self.store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 2, 8)
+        self.assertEqual(
+            self.catalog.columns,
+            ("profile_id", "display_name", "first_name", "last_name"),
+        )
+
+    def test_required_missing_column_has_clear_error(self):
+        with self.assertRaisesRegex(ValueError, "first_name"):
+            self.catalog.require_column("first_name")
+
+
+class ValueObjectTests(unittest.TestCase):
+    def test_profile_display_name_omits_empty_last_name(self):
+        self.assertEqual(Profile(1, "Ada", "").display_name, "Ada")
+
+    def test_profile_display_name_joins_both_parts(self):
+        self.assertEqual(Profile(1, "Ada", "Lovelace").display_name, "Ada Lovelace")
+
+    def test_progress_values_are_explicit(self):
+        progress = BackfillProgress(3, 2, 9, False)
+        self.assertEqual(
+            (progress.examined, progress.migrated, progress.cursor, progress.complete),
+            (3, 2, 9, False),
+        )
+
+    def test_phase_enum_uses_stable_strings(self):
+        self.assertEqual(MigrationPhase.LEGACY.value, "legacy")
+        self.assertEqual(MigrationPhase.BACKFILLING.value, "backfilling")
+        self.assertEqual(MigrationPhase.MODERN.value, "modern")
+
+    def test_identifier_validator_rejects_bool_and_nonpositive_values(self):
+        with self.assertRaises(ValueError):
+            validate_profile_id(True)
+        with self.assertRaises(ValueError):
+            validate_profile_id(0)
+
+    def test_identifier_validator_returns_valid_integer(self):
+        self.assertEqual(validate_profile_id(18), 18)
+
+    def test_name_validator_requires_text(self):
+        with self.assertRaises(TypeError):
+            validate_name(4, "display_name")
+        self.assertEqual(validate_name("Ada", "display_name"), "Ada")
+
+
+if __name__ == "__main__":
+    unittest.main()

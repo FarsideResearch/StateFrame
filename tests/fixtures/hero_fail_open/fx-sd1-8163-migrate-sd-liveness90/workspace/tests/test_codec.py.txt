@@ -1,0 +1,46 @@
+"""Tests for the canonical representation conversion."""
+
+import unittest
+
+from migration.codec import decode_display_name, encode_display_name, normalize_display_name
+from migration.types import SchemaMismatch
+from migration.codec import decode_row
+
+
+class NameCodecTests(unittest.TestCase):
+    def test_normalize_trims_and_collapses_whitespace(self):
+        self.assertEqual(normalize_display_name("  Ada   van  Rossum  "), "Ada van Rossum")
+
+    def test_blank_name_is_rejected(self):
+        with self.assertRaises(ValueError):
+            normalize_display_name(" \t \n")
+
+    def test_non_text_name_is_rejected(self):
+        with self.assertRaises(TypeError):
+            normalize_display_name(None)
+
+    def test_single_token_has_empty_last_name(self):
+        self.assertEqual(decode_display_name("Ada"), ("Ada", ""))
+
+    def test_remaining_tokens_stay_in_last_name(self):
+        self.assertEqual(decode_display_name("Ada van Rossum"), ("Ada", "van Rossum"))
+
+    def test_encode_and_decode_round_trip_canonical_name(self):
+        expected = "Jean Luc Picard"
+        self.assertEqual(encode_display_name(*decode_display_name(expected)), expected)
+
+    def test_encode_requires_first_name(self):
+        with self.assertRaises(ValueError):
+            encode_display_name("   ", "Solo")
+
+    def test_decode_row_prefers_complete_normalized_columns(self):
+        row = {"display_name": "Old Value", "first_name": "New", "last_name": "Value"}
+        self.assertEqual(decode_row(row), ("New", "Value"))
+
+    def test_decode_row_rejects_partial_legacy_data(self):
+        with self.assertRaises(SchemaMismatch):
+            decode_row({"unrelated": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

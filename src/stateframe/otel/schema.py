@@ -11,6 +11,7 @@ from .operations import (
     ARTIFACTS, CHECKS, CHECK_KINDS, DELIVERIES, EXECUTIONS, HOOK_EVENTS,
     OUTCOMES, RESUMES, RETRY_KINDS, ROLES, RUNTIMES, TOOLS,
 )
+from .phases import SPAN_NAMES as PHASE_SPAN_NAMES
 from .types import (
     AttrKey,
     Coverage,
@@ -51,7 +52,7 @@ _SPAN_NAMES = frozenset({
     "stateframe.model.request", "chat", "stateframe.action", "stateframe.mcp", "stateframe.check",
     "stateframe.checkpoint", "stateframe.hook", "stateframe.parallel", "stateframe.subframe",
     "stateframe.delivery", "stateframe.attempt.outcome", "stateframe.attempt.observation_end",
-})
+}) | PHASE_SPAN_NAMES
 _ATTR_VALUES: dict[str, frozenset[str]] = {
     "stateframe.source": _SOURCES,
     "stateframe.timing": _TIMINGS,
@@ -81,6 +82,7 @@ _INT_KEYS = frozenset({
     "stateframe.duration_ns", "stateframe.attempt", "stateframe.exit_code", "stateframe.request.ordinal",
     "stateframe.http.status_code", "stateframe.cache.tokens", "gen_ai.usage.input_tokens",
     "gen_ai.usage.output_tokens", "stateframe.incarnation", "stateframe.count",
+    "stateframe.phase.missing_count",
 })
 _FLOAT_KEYS = frozenset({"stateframe.duration_s"})
 _ATTR_KEYS = frozenset(item.value for item in AttrKey)

@@ -84,6 +84,7 @@ class ProviderCapabilities:
     slots_status: int | None = None
     probe_degradation: ProbeDegradation | None = None
     _preflight_epoch: ProviderEpoch | None = field(default=None, compare=False, repr=False)
+    context_tokens: int | None = None
 
     @property
     def continuation(self) -> bool:
@@ -97,6 +98,7 @@ class ProviderCapabilities:
             "reason": self.reason,
             "props_status": self.props_status,
             "slots_status": self.slots_status,
+            **({"context_tokens": self.context_tokens} if self.context_tokens is not None else {}),
             "probe_degradation": (
                 None if self.probe_degradation is None else {
                     "attempts": self.probe_degradation.attempts,
@@ -109,13 +111,15 @@ class ProviderCapabilities:
 
 def _verified_capability_record(record: object) -> ProviderCapabilities | None:
     """Validate the successful, default preflight results eligible for disk reuse."""
-    if not isinstance(record, dict) or record.keys() != {
+    if not isinstance(record, dict) or record.keys() - {"context_tokens"} != {
         "dialect", "slots", "slot_ids", "reason", "props_status", "slots_status", "probe_degradation",
     }:
         return None
     props_status, slots_status = record["props_status"], record["slots_status"]
     ids = record["slot_ids"]
-    if (record["probe_degradation"] is not None
+    context = record.get("context_tokens")
+    if ((context is not None and (type(context) is not int or context < 1))
+            or record["probe_degradation"] is not None
             or type(props_status) is not int or props_status not in {200, 404}
             or type(slots_status) is not int or slots_status not in {200, 404}
             or type(record["slots"]) is not bool or record["slots"] != (slots_status == 200)
@@ -135,7 +139,7 @@ def _verified_capability_record(record: object) -> ProviderCapabilities | None:
         return None
     return ProviderCapabilities(
         dialect=dialect, slots=record["slots"], slot_ids=frozenset(ids), reason=reason,
-        props_status=props_status, slots_status=slots_status,
+        props_status=props_status, slots_status=slots_status, context_tokens=context,
     )
 
 
@@ -170,6 +174,7 @@ def seed_run_capability_cache(records: object) -> None:
         reason = value.get("reason")
         props_status = value.get("props_status")
         slots_status = value.get("slots_status")
+        context = value.get("context_tokens")
         if (dialect not in {LLAMA_CPP, OPENAI_STRICT} or type(slots) is not bool
                 or not isinstance(slot_ids, list)
                 or any(type(slot_id) is not int or slot_id < 0 for slot_id in slot_ids)
@@ -180,6 +185,7 @@ def seed_run_capability_cache(records: object) -> None:
         RUN_CAPABILITY_CACHE[origin] = ProviderCapabilities(
             dialect=dialect, slots=slots, slot_ids=frozenset(slot_ids), reason=reason,
             props_status=props_status, slots_status=slots_status,
+            context_tokens=context if type(context) is int and context > 0 else None,
             probe_degradation=_probe_degradation_from_record(value.get("probe_degradation")),
         )
 
@@ -235,6 +241,21 @@ def _llama_props(payload: object) -> bool:
     model_path = payload.get("model_path", settings.get("model_path"))
     return (type(context) is int and context > 0
             or isinstance(model_path, str) and bool(model_path.strip()))
+
+
+def _llama_context(props, slots_result, *, slots_proven, cached):
+    if slots_proven:
+        sizes = [item["n_ctx"] for item in slots_result[1] if isinstance(item, Mapping)
+                 and type(item.get("n_ctx")) is int and item["n_ctx"] > 0]
+        if sizes:
+            return min(sizes)
+    if cached is not None:
+        return cached.context_tokens
+    payload = props[1] if props is not None and props[0] == 200 else None
+    if not _llama_props(payload):
+        return None
+    context = payload.get("n_ctx", payload["default_generation_settings"].get("n_ctx"))
+    return context if type(context) is int and context > 0 else None
 
 
 def _slots_proof(
@@ -377,6 +398,10 @@ def capabilities_for(
         persistent = epoch if require_slots and not override and cached_llama_proof is None else None
         if persistent is not None:
             verified = _verified_capability_record(persistent.lookup("capabilities"))
+            if verified is not None and verified.dialect == LLAMA_CPP and verified.context_tokens is None:
+                capacity = persistent.verified_slot_capacity(verified.slot_ids)
+                # A legacy proof cannot supply a context limit without its matching slot evidence.
+                verified = replace(verified, context_tokens=capacity) if capacity is not None else None
             if verified is not None and verified.slots == persistent.covers_slots:
                 verified = replace(verified, _preflight_epoch=epoch)
                 selected_cache[origin] = verified
@@ -507,6 +532,9 @@ def capabilities_for(
             )
         result = ProviderCapabilities(
             dialect=dialect,
+            context_tokens=(_llama_context(props, slots_result, slots_proven=slots,
+                                            cached=cached_llama_proof)
+                            if dialect == LLAMA_CPP else None),
             slots=slots,
             slot_ids=slot_ids,
             reason=reason,
@@ -520,9 +548,9 @@ def capabilities_for(
             complete = not slots or _slots_proof(slots_result, require_llama_shape=True)[0]
             if slots_result is not None:
                 persistent.observe_slots(slots_result[1] if slots_status == 200 else None)
-            persistent.observe(
-                "capabilities", record if (complete and slots == persistent.covers_slots
-                                           and _verified_capability_record(record)) else None,
+            persistent.observe_capabilities(
+                record if (complete and slots == persistent.covers_slots
+                           and _verified_capability_record(record)) else None,
             )
         if cached_llama_proof is not None:
             if not slots_cut_short:

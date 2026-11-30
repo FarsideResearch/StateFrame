@@ -16,12 +16,15 @@ from kernel_check_watchdog import (
 from kernel_continuation_evidence import HostEvidence, binding_versions
 from kernel_continuation_state import ContinuationError, ContinuationState, Effect
 from kernel_measurement import digest
+from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from stateframe.scripted_endpoint import Script, make_handler
-from tools.immediate_baseline import baseline_checkout  # noqa: F401 (pytest fixture)
+from tools import immediate_baseline
 from test_final_cache_layout_host import (
     ROOT, RUN_TIMEOUT_SECONDS, _parity_launchers, _scripted_environment,
 )
+
+baseline_checkout = immediate_baseline.baseline_checkout
 
 
 def _stalled_check_document():
@@ -40,7 +43,7 @@ def _stalled_check_document():
 
 def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
                   stall_seconds="3", run_dir=None, repo_dir=None, add_slow=True,
-                  profile_path=None):
+                  profile_path=None, profile_reference=None, use_profile_allocator=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
     run = run_dir or tmp_path / "run"
     repo = repo_dir or tmp_path / "repo"
@@ -57,6 +60,8 @@ def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
         **_scripted_environment(checkout),
         "STATEFRAME_CHECK_STALL_SECONDS": str(stall_seconds),
     }
+    if use_profile_allocator:
+        environment.pop("STATEFRAME_WORKING_SET_ALLOCATOR", None)
 
     try:
         command = [
@@ -65,7 +70,9 @@ def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         ]
-        if profile_path is not None:
+        if profile_reference is not None:
+            command.extend(historical_profile_args(checkout, profile_reference, environment))
+        elif profile_path is not None:
             command.extend(("--profile", str(profile_path)))
         if max_turns is not None:
             command.extend(("--max-turns", str(max_turns)))
@@ -226,6 +233,31 @@ def test_repeated_stopped_checks_end_under_the_existing_no_progress_watch(tmp_pa
     assert (run / "engine-result.json").is_file()
 
 
+@pytest.mark.host_sandbox
+def test_repeated_refused_done_stalls_on_the_shipped_unbounded_profile(tmp_path):
+    steps = [{"tool": "done", "repeat": True, "required": True,
+              "arguments": {"summary": "Finished the requested fix."}}]
+    run, _, result, _, requests, terminal, events = _run_cli_case(
+        tmp_path, steps, max_turns=None, add_slow=False, use_profile_allocator=True)
+
+    spec = json.loads((run / "spec.json").read_bytes())
+    assert spec["max_turns"] == 0
+    for name in ("STATEFRAME_WORKING_SET_ALLOCATOR", "STATEFRAME_CODE_BOOKMARKS"):
+        assert spec["environment"][name] == "on"
+        assert spec["environment_sources"][name] == "profile:r2hc3"
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert result.returncode == summary["exit_code"] == 1
+    assert summary["runtime_outcome"] == "stalled"
+    assert summary["succeeded"] is False
+    assert terminal.get("result") == "STALLED", result.stdout + result.stderr
+    assert terminal.get("done_facts", {}).get("accepted") is not True
+    stop, = [row for row in events if row.get("kind") == "unbounded_no_progress_terminal"]
+    assert stop["streak"] >= stop["threshold"]
+    assert 1 < len(requests) <= stop["threshold"] + 2
+    assert any(row.get("kind") == "provider_request_not_dispatched"
+               and row.get("reason_code") == "unbounded_no_progress" for row in events)
+
+
 def _resume_journal(tmp_path, *, closure):
     from kernel_continuation_executive import ContinuationExecutive
     from kernel_continuation_journal import ContinuationJournal
@@ -342,14 +374,15 @@ def test_no_stopped_check_keeps_request_bytes_equal_to_head(tmp_path, baseline_c
     run = tmp_path / "run"
     _base_run, base_repo, _result, _script, base_requests, _terminal, base_events = _run_cli_case(
         tmp_path / "baseline", document["steps"], checkout=baseline_checkout,
-        run_dir=run, repo_dir=base_repo, add_slow=False)
+        run_dir=run, repo_dir=base_repo, add_slow=False, profile_reference=baseline_checkout)
     base_wires = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
     run.rename(tmp_path / "baseline-run")
     base_repo.rename(tmp_path / "baseline-repo")
 
     _current_run, current_repo, _result, _script, current_requests, _terminal, current_events = (
         _run_cli_case(tmp_path / "current", document["steps"], checkout=ROOT,
-                      run_dir=run, repo_dir=current_repo, add_slow=False))
+                      run_dir=run, repo_dir=current_repo, add_slow=False,
+                      profile_reference=baseline_checkout))
     current_wires = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
 
     assert base_requests and current_requests

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
 from stateframe import runner
 from stateframe.scripted_endpoint import Script, make_handler
@@ -79,7 +80,7 @@ def provider():
 
 
 def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume=None,
-             pressure=False, preview_413=False, capacity_overflow=False):
+             pressure=False, preview_413=False, capacity_overflow=False, reference=None):
     # Read the very bytes counted by the host so subsequent sends exercise live source
     # evidence and the reconstruction of the latest native exchange.
     paths = [SPEC["path"], "input/brief.md"]
@@ -147,6 +148,7 @@ def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume
     )
     if switch is not None:
         env[SWITCH] = switch
+    profile_args = historical_profile_args(tree, reference, env) if reference is not None else []
 
     def run(*args):
         command = [sys.executable, str(launcher), *args, "--endpoint", endpoint, "--quiet"]
@@ -186,7 +188,7 @@ def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume
         "run", "--repo", str(repo), "--task", _task(),
         "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--test-cmd", EXAMPLES["brief_to_report"][1], "--no-run-env",
-        "--max-turns", str(len(paths)),
+        "--max-turns", str(len(paths)), *profile_args,
     )
     if preview_413:
         assert preview_413_hits, "the report preview did not trigger the tokenizer's HTTP 413"
@@ -227,7 +229,7 @@ def test_f023_numerator_observed_denominator_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, provider, allocator, resume,
 ):
     baseline = pinned_tree(PIN, tmp_path_factory)
-    options = {"allocator": allocator, "resume": resume}
+    options = {"allocator": allocator, "resume": resume, "reference": baseline}
     expected = _capture(provider, baseline, tmp_path, "baseline", **options)
     assert _capture(provider, ROOT, tmp_path, "unset", **options) == expected
     assert _capture(provider, ROOT, tmp_path, "off", switch="false", **options) == expected
@@ -257,6 +259,31 @@ def test_f023_preview_tokenizer_413_does_not_block_ordinary_request(
     received = _capture(provider, ROOT, tmp_path, "preview-413", switch="on", preview_413=True)
     assert provider.preview_413_hits
     assert all(framefit._REPORT_PANEL.encode() not in payload for payload in received)
+
+
+def test_report_preview_and_request_share_the_smaller_provider_window(monkeypatch):
+    import kernel_endpoint_size
+    import kernel_read_receipts
+    import kernel_request_budget
+    from kernel_working_set_live import source_request_context, with_source_request_budget
+    from kernel_working_set_snapshot import PreparationSnapshot
+
+    monkeypatch.setattr(kernel_read_receipts, "source_first_enabled", lambda: True)
+    monkeypatch.setattr(kernel_request_budget, "ENDPOINT_CONTEXT_TOKENS", 65_536)
+    monkeypatch.delenv(kernel_endpoint_size.CONTEXT_ENV, raising=False)
+    body = {"max_tokens": 48_000, "messages": []}
+    runtime = SimpleNamespace(owner=object(), _active_capture=object())
+    active, context = source_request_context(body, runtime, 24_000)
+    assert active and context == 24_000
+    snapshot = PreparationSnapshot(json.dumps(body).encode(), (), "preview", 1, 22_986,
+                                   context_limit=65_536, frame_limit=4_096)
+    monkeypatch.setattr(kernel_request_budget, "ENDPOINT_SIZE", SimpleNamespace(expected_output_tokens=36_000))
+    sized = with_source_request_budget(snapshot, byte_cap=62_000, prompt_limit=6_000, context_tokens=context)
+    assert (sized.byte_cap, sized.prompt_limit, sized.context_limit) == (62_000, 6_000, 24_000)
+    assert sized.expected_output_tokens == kernel_endpoint_size.hero_expected_output_for_context(36_000, 24_000)
+    assert sized.safety_reserve == kernel_endpoint_size.hero_margin_for_context(24_000)
+    assert sized.output_reserve == 0 and sized.frame_limit is None
+    assert source_request_context(body, SimpleNamespace(owner=None), 24_000) == (False, None)
 
 
 def test_f023_oversized_preview_413_does_not_poison_live_meter():
@@ -644,11 +671,11 @@ def test_f023_off_request_bytes_match_pinned_099_after_capacity_requalification(
         tmp_path, tmp_path_factory, provider,
 ):
     baseline = pinned_tree(PIN, tmp_path_factory)
-    expected = _capture(provider, baseline, tmp_path, "capacity-baseline", capacity_overflow=True)
+    options = {"capacity_overflow": True, "reference": baseline}
+    expected = _capture(provider, baseline, tmp_path, "capacity-baseline", **options)
     assert len(provider.capacity_rejections) == 1
-    assert _capture(provider, ROOT, tmp_path, "capacity-unset", capacity_overflow=True) == expected
-    assert _capture(provider, ROOT, tmp_path, "capacity-off", switch="false",
-                    capacity_overflow=True) == expected
+    assert _capture(provider, ROOT, tmp_path, "capacity-unset", **options) == expected
+    assert _capture(provider, ROOT, tmp_path, "capacity-off", switch="false", **options) == expected
 
 
 def test_f023_numerator_observed_denominator_on_path_is_bounded_and_idempotent(

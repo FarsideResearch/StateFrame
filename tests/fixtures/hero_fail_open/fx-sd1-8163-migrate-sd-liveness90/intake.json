@@ -1,0 +1,91 @@
+{
+  "checks": [
+    {
+      "check": 1,
+      "argv": [
+        "python",
+        "-I",
+        "-B",
+        "-c",
+        "<setup program>"
+      ],
+      "returncode": 0,
+      "stdout": "<setup report>",
+      "stderr": ""
+    },
+    {
+      "check": 2,
+      "argv": [
+        "python",
+        "-c",
+        "_execution_id = 'check-execution:39dbea612da540155a3e'",
+        "pytest",
+        "-x",
+        "-q",
+        "--no-header",
+        "-p",
+        "no:cacheprovider",
+        "--",
+        "tests/visible/test_feature_shape.py"
+      ],
+      "returncode": 1,
+      "stdout": "F\n=================================== FAILURES ===================================\n_ OnlineMigrationShapeTests.test_offline_runner_refuses_to_interrupt_online_progress _\n\nself = <tests.visible.test_feature_shape.OnlineMigrationShapeTests testMethod=test_offline_runner_refuses_to_interrupt_online_progress>\n\n    def test_offline_runner_refuses_to_interrupt_online_progress(self):\n        store = MemoryProfileStore()\n        store.insert(1, {\"display_name\": \"Ada Lovelace\"})\n        store.migration = MigrationStatus(MigrationPhase.BACKFILLING, 0, 1)\n>       with self.assertRaises(MigrationError):\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       AssertionError: MigrationError not raised\n\ntests/visible/test_feature_shape.py:33: AssertionError\n=========================== short test summary info ============================\nFAILED tests/visible/test_feature_shape.py::OnlineMigrationShapeTests::test_offline_runner_refuses_to_interrupt_online_progress\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed in 0.04s\n",
+      "stderr": ""
+    }
+  ],
+  "events": [
+    {
+      "kind": "check_receipt",
+      "sequence": 35,
+      "execution_id": "check-execution:39dbea612da540155a3e",
+      "host_execution_id": "check-execution:39dbea612da540155a3e",
+      "receipt_id": "check-receipt:2f6ebce4cc080c0351ad4c47",
+      "selector": "tests/visible/test_feature_shape.py",
+      "selector_scope": [
+        "tests/visible/test_feature_shape.py"
+      ],
+      "status": "UNKNOWN",
+      "stdout_bytes": 1066,
+      "stderr_bytes": 0,
+      "counts": {},
+      "revision": "sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74"
+    },
+    {
+      "kind": "test_subprocess_completed",
+      "sequence": 37,
+      "selectors": [
+        "tests/visible/test_feature_shape.py"
+      ],
+      "selector_scope": [
+        "tests/visible/test_feature_shape.py"
+      ],
+      "exit_code": 1,
+      "canonical_check_execution_ids": [
+        "check-execution:39dbea612da540155a3e"
+      ],
+      "canonical_check_receipt_ids": [
+        "check-receipt:2f6ebce4cc080c0351ad4c47"
+      ]
+    },
+    {
+      "kind": "check_receipt",
+      "sequence": 47,
+      "execution_id": "check-execution:39dbea612da540155a3e",
+      "host_execution_id": "check-execution:39dbea612da540155a3e",
+      "receipt_id": "check-receipt:2f6ebce4cc080c0351ad4c47",
+      "selector": "tests/visible/test_feature_shape.py",
+      "selector_scope": [
+        "tests/visible/test_feature_shape.py"
+      ],
+      "status": "FAIL",
+      "stdout_bytes": 1065,
+      "stderr_bytes": 0,
+      "counts": {},
+      "revision": "sha256:af8a31a64fb7b5b8e8f3602ab674307a1b42666566e936796d5aaa79cbf49c74"
+    },
+    {
+      "kind": "provider_boundary_contract_asserted",
+      "sequence": 181
+    }
+  ]
+}

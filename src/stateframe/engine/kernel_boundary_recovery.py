@@ -126,6 +126,7 @@ _SAFE_FAILURE_CODES = frozenset({
     "transport_body_wire_mismatch",
     "request_contract_violation",
     "request_boundary_contract_violation",
+    "boundary_recovery_failed",
     "boundary_unrecoverable",
     "wire_string_hygiene_violation",
     "retry_authority_wire_mismatch",
@@ -148,6 +149,9 @@ _SAFE_ERROR_CLASSES = frozenset({
     "BoundaryRecoveryMenuConflict",
     "BoundaryRecoveryStop",
 })
+_BEARER_SECRET = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+")
+_KEY_SECRET = re.compile(r"(?i)\b(sk-[A-Za-z0-9_-]{12,})\b")
+_URL_CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@")
 _SAFE_OBLIGATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
 
 
@@ -213,10 +217,100 @@ class BoundaryRecoveryStop(RuntimeError):
     """A request contract could not be recovered; the worker must stop normally."""
 
     boundary_recovery_stop = True
-    stop_code = "boundary_unrecoverable"
+    stop_code = "boundary_recovery_failed"
 
-    def __init__(self, detail: str = "request boundary recovery was unavailable") -> None:
+    def __init__(self, detail: str = "request boundary recovery was unavailable", *,
+                 configuration_error: bool = False,
+                 recovery_attempted: bool = False) -> None:
         super().__init__(detail)
+        self.boundary_configuration_error = bool(configuration_error)
+        self.boundary_recovery_attempted = bool(recovery_attempted)
+        if self.boundary_configuration_error and self.boundary_recovery_attempted:
+            self.stop_code = "boundary_unrecoverable"
+
+
+class BoundaryRecoveryAttemptFailed(RuntimeError):
+    """A live request failed after its single fail-open boundary recovery."""
+
+    harness_contract = True
+    outcome = "HARNESS_CONTRACT"
+    failure_origin = "harness"
+
+
+def boundary_error_fields(error: BaseException) -> dict[str, object]:
+    """Return the concrete, bounded cause behind a boundary stop."""
+    detail = " ".join(str(error).split())
+    detail = _BEARER_SECRET.sub(r"\1[redacted]", detail)
+    detail = _KEY_SECRET.sub("[redacted]", detail)
+    detail = _URL_CREDENTIALS.sub(r"\1[redacted]@", detail)
+    fields: dict[str, object] = {
+        "error_class": type(error).__name__[:80],
+        "error_detail": detail[:600] or type(error).__name__,
+        "boundary_stop_code": str(getattr(error, "boundary_recovery_stop_code", None)
+                                   or getattr(error, "stop_code", "boundary_recovery_failed"))[:120],
+        "configuration_error": bool(getattr(error, "boundary_configuration_error", False)),
+        "recovery_attempted": bool(getattr(error, "boundary_recovery_attempted", False)),
+    }
+    underlying = getattr(error, "boundary_recovery_stop_error", None)
+    if isinstance(underlying, BaseException) and underlying is not error:
+        underlying_detail = " ".join(str(underlying).split())
+        underlying_detail = _BEARER_SECRET.sub(r"\1[redacted]", underlying_detail)
+        underlying_detail = _KEY_SECRET.sub("[redacted]", underlying_detail)
+        underlying_detail = _URL_CREDENTIALS.sub(r"\1[redacted]@", underlying_detail)
+        fields.update({
+            "recovery_stop_class": type(underlying).__name__[:80],
+            "recovery_stop_detail": underlying_detail[:600] or type(underlying).__name__,
+        })
+    recovery_failure = getattr(error, "boundary_recovery_failure_error", None)
+    if isinstance(recovery_failure, BaseException) and recovery_failure is not error:
+        recovery_detail = " ".join(str(recovery_failure).split())
+        recovery_detail = _BEARER_SECRET.sub(r"\1[redacted]", recovery_detail)
+        recovery_detail = _KEY_SECRET.sub("[redacted]", recovery_detail)
+        recovery_detail = _URL_CREDENTIALS.sub(r"\1[redacted]@", recovery_detail)
+        fields.update({
+            "recovery_error_class": type(recovery_failure).__name__[:80],
+            "recovery_error_detail": recovery_detail[:600] or type(recovery_failure).__name__,
+        })
+    cause = error.__cause__
+    if isinstance(cause, BaseException) and cause is not underlying:
+        cause_detail = " ".join(str(cause).split())
+        cause_detail = _BEARER_SECRET.sub(r"\1[redacted]", cause_detail)
+        cause_detail = _KEY_SECRET.sub("[redacted]", cause_detail)
+        cause_detail = _URL_CREDENTIALS.sub(r"\1[redacted]@", cause_detail)
+        fields.update({
+            "cause_class": type(cause).__name__[:80],
+            "cause_detail": cause_detail[:600] or type(cause).__name__,
+        })
+    return fields
+
+
+def journal_boundary_failure(journal: object, error: BaseException, *,
+                             request_id: str | None, step: int | None,
+                             phase: str, submitted: bool,
+                             response_received: bool = False) -> object:
+    """Persist a typed boundary failure before control reaches recovery or terminal handling."""
+    if getattr(error, "boundary_failure_journaled", False):
+        return None
+    fields = boundary_error_fields(error)
+    failure_origin = getattr(error, "failure_origin", None)
+    if failure_origin not in {"harness", "provider"}:
+        failure_origin = "harness"
+    outcome = getattr(error, "outcome", None)
+    if not isinstance(outcome, str) or not outcome:
+        outcome = "HARNESS_CONTRACT"
+    record = journal.emit(
+        "boundary_failure", producer="kernel_boundary_recovery",
+        event_schema="stateframe-boundary-failure/1",
+        request_id=request_id, step=step, phase=str(phase)[:80],
+        submitted=bool(submitted), response_received=bool(response_received),
+        outcome=outcome[:80], failure_origin=failure_origin,
+        dispatch=False, **fields,
+    )
+    try:
+        setattr(error, "boundary_failure_journaled", True)
+    except (AttributeError, TypeError):
+        pass
+    return record
 
 
 class BoundaryRecoveryMenuConflict(RuntimeError):
@@ -225,6 +319,10 @@ class BoundaryRecoveryMenuConflict(RuntimeError):
     harness_contract = True
     outcome = "HARNESS_CONTRACT"
     failure_origin = "harness"
+    boundary_recovery_stop = True
+    boundary_configuration_error = True
+    boundary_recovery_attempted = False
+    stop_code = "boundary_recovery_failed"
 
     def __init__(self, detail: str, *, code: str) -> None:
         super().__init__(detail)
@@ -272,6 +370,172 @@ def reserve(journal: object, request_id: str) -> tuple[bool, str]:
         request_ids.add(request_id)
         state["count"] = count + 1
         return True, "reserved"
+
+
+def refresh_recovery_allocation_binding(
+        runtime: object, allocation: object,
+) -> bool:
+    """Bind a freshly captured allocation to the one frame authorized by recovery.
+
+    Normal allocation validation remains strict. Boundary recovery is the only
+    path allowed to replace a missing or stale active binding, and only when
+    the allocation belongs to the newly prepared request itself.
+    """
+    from kernel_frame_request_allocation import FrameRequestAllocation
+
+    active_capture = getattr(runtime, "_active_capture", None)
+    if not isinstance(allocation, FrameRequestAllocation):
+        return False
+    request_id = getattr(active_capture, "request_id", None)
+    if (not isinstance(request_id, str) or request_id != getattr(
+            runtime, "current_request_id", None)):
+        return False
+    context = getattr(active_capture, "_boundary_recovery_refit", None)
+    if not isinstance(context, Mapping):
+        context = getattr(runtime, "_boundary_live_recovery_frame_pending", None)
+    if not isinstance(context, Mapping):
+        return False
+    try:
+        allocation.validate()
+        identity = allocation.identity
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if not isinstance(identity, Mapping) or identity.get("request_lineage") != request_id:
+        return False
+    active_capture.frame_request_allocation = allocation
+    return True
+
+
+def boundary_recovery_refit_fields(
+        capture: object, *, expected_prompt_limit: int | None = None,
+) -> tuple[dict[str, object], str]:
+    """Read the final frozen request's prompt/output fit for recovery journaling."""
+    qualified = getattr(capture, "qualified_request", None)
+    measurement = getattr(qualified, "measurement", None)
+    body = None
+    try:
+        body = qualified.body if qualified is not None else None
+    except (AttributeError, TypeError, ValueError):
+        body = None
+    if not isinstance(body, Mapping):
+        body = {}
+    if measurement is None:
+        measurement = getattr(capture, "_request_measurement", None)
+    allocation = getattr(qualified, "allocation", None)
+    try:
+        allocation.validate()
+        allocation_identity = allocation.identity
+        allocation_request_lineage = allocation_identity.get("request_lineage")
+        allocation_binding_fresh = (
+            getattr(capture, "frame_request_allocation", None) is allocation
+            and allocation_request_lineage == getattr(capture, "request_id", None)
+        )
+    except (AttributeError, TypeError, ValueError):
+        allocation_request_lineage = None
+        allocation_binding_fresh = False
+    output = next((body.get(key) for key in (
+        "max_completion_tokens", "max_tokens", "n_predict",
+    ) if key in body), None)
+    prompt_tokens = getattr(measurement, "prompt_tokens", None)
+    prompt_limit = getattr(measurement, "max_prompt_tokens", None)
+    try:
+        from kernel_request_seal import context_window_and_margin
+
+        n_ctx, margin = context_window_and_margin(capture)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        n_ctx, margin = None, None
+    marker = getattr(capture, "_hero_output_reserve_reduced", None)
+    reduced_prompt_limit = (marker.get("reduced_prompt_limit")
+                            if isinstance(marker, Mapping) else None)
+    effective_expected_limit = expected_prompt_limit
+    if type(effective_expected_limit) is not int and type(reduced_prompt_limit) is int:
+        effective_expected_limit = reduced_prompt_limit
+    fits = (
+        type(prompt_tokens) is int and prompt_tokens >= 0
+        and type(output) is int and output > 0
+        and type(prompt_limit) is int and prompt_limit > 0
+        and prompt_tokens <= prompt_limit
+        and (type(effective_expected_limit) is not int
+             or prompt_limit == effective_expected_limit)
+        and type(n_ctx) is int and n_ctx > 0
+        and type(margin) is int and margin >= 0
+        and allocation_binding_fresh
+        and prompt_tokens + output + margin <= n_ctx
+    )
+    fields: dict[str, object] = {
+        "prompt_tokens": prompt_tokens if type(prompt_tokens) is int else None,
+        "max_tokens": output if type(output) is int else None,
+        "prompt_limit": prompt_limit if type(prompt_limit) is int else None,
+        "reduced_prompt_limit": (effective_expected_limit
+                                 if type(effective_expected_limit) is int else None),
+        "n_ctx": n_ctx if type(n_ctx) is int else None,
+        "margin": margin if type(margin) is int else None,
+        "allocation_request_lineage": (
+            allocation_request_lineage
+            if isinstance(allocation_request_lineage, str) else None),
+        "allocation_binding_fresh": allocation_binding_fresh,
+    }
+    return fields, "fit" if fits else "fit_failed"
+
+
+def journal_boundary_recovery_refit(
+        journal: object, capture: object, recovery: object,
+) -> dict[str, object]:
+    """Journal one typed record for the single fresh-frame recovery fit."""
+    if isinstance(recovery, dict) and recovery.get("refit_journaled") is True:
+        return {"outcome": recovery.get("refit_outcome")}
+    context = getattr(capture, "_boundary_recovery_refit", None)
+    expected = context.get("reduced_prompt_limit") if isinstance(context, Mapping) else None
+    fields, outcome = boundary_recovery_refit_fields(
+        capture, expected_prompt_limit=(expected if type(expected) is int else None),
+    )
+    request_id = getattr(capture, "request_id", None)
+    failed_request_id = (recovery.get("request_id")
+                         if isinstance(recovery, Mapping) else None)
+    context_attempt_id = context.get("attempt_id") if isinstance(context, Mapping) else None
+    attempt_id = context_attempt_id if isinstance(context_attempt_id, str) else request_id
+    response_event_id = getattr(capture, "response_event_id", None)
+    response_received = isinstance(response_event_id, str) and bool(response_event_id)
+    transport_attempt_id = getattr(capture, "transport_attempt_id", None)
+    submitted = bool(getattr(capture, "_transport_submission_started", False))
+    if not submitted and isinstance(request_id, str):
+        request_records = getattr(journal, "request_records", None)
+        if callable(request_records):
+            try:
+                records = request_records(request_id)
+            except (OSError, TypeError, ValueError):
+                records = ()
+            submitted_records = [row for row in records
+                                 if isinstance(row, Mapping)
+                                 and row.get("kind") == "request_submitted"]
+            submitted = bool(submitted_records)
+            if transport_attempt_id is None and submitted_records:
+                candidate = submitted_records[-1].get("event_id")
+                if isinstance(candidate, str):
+                    transport_attempt_id = candidate
+    dispatch_outcome = (
+        "response_received" if response_received else
+        "submitted_without_response" if submitted else "not_submitted"
+    )
+    event = journal.emit(
+        "boundary_recovery_refit",
+        event_schema="stateframe-boundary-recovery-refit/1",
+        producer="kernel_boundary_recovery",
+        request_id=request_id,
+        failed_request_id=failed_request_id,
+        attempt_id=attempt_id,
+        transport_attempt_id=(transport_attempt_id
+                              if isinstance(transport_attempt_id, str) else None),
+        dispatch_outcome=dispatch_outcome,
+        step=getattr(capture, "step", None),
+        outcome=outcome,
+        dispatch=False,
+        **fields,
+    )
+    if isinstance(recovery, dict):
+        recovery["refit_journaled"] = True
+        recovery["refit_outcome"] = outcome
+    return event
 
 
 def digest_bytes(value: object) -> str:

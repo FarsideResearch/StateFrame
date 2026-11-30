@@ -1,4 +1,4 @@
-"""Frozen legacy behavior for the workspace-state rollout."""
+"""Legacy observations and shipped-profile workspace-state parity."""
 
 from __future__ import annotations
 
@@ -112,6 +112,7 @@ LEGACY_READ = (
     "lines=1-13/13 requested=lines:1-120 effective=lines:1-13@0:48 clip=none "
     "chars=508 bytes=508 truncated=false decoded_with_replacement=false"
 )
+SHIPPED_READ = LEGACY_READ.replace("requested=lines:1-120", "requested=lines:1-13")
 LEGACY_REFUSAL = "REFUSED READ_ONLY_POLICY: 'touch' is not an inspection program"
 LEGACY_OLD_LINE = "    return round(price * percent / 100, 2)"
 LEGACY_NEW_LINE = "    return round(price * (100 - percent) / 100, 2)"
@@ -125,10 +126,10 @@ def _visible_text(body):
     )
 
 
-def _assert_legacy_outputs(run, summary, bodies):
+def _assert_workspace_outputs(run, summary, bodies, *, read_header):
     # Freeze workspace observations independently of host paths, clocks and
     # launch/resume turn limits. Existing OFF-byte tests pin the full envelope.
-    assert LEGACY_READ in _visible_text(bodies[1]).splitlines()
+    assert read_header in _visible_text(bodies[1]).splitlines()
     assert LEGACY_REFUSAL in _visible_text(bodies[2])
     assert LEGACY_NEW_LINE in _visible_text(bodies[3])
     assert b"check_status=PASS" in bodies[4]
@@ -157,7 +158,8 @@ def _assert_legacy_outputs(run, summary, bodies):
 @pytest.mark.host_sandbox
 def test_legacy_workspace_scripted_outputs(tmp_path, monkeypatch):
     monkeypatch.setenv(WORKSPACE_SETTING, "off")
-    _assert_legacy_outputs(*_oracle_run(tmp_path, monkeypatch))
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+    _assert_workspace_outputs(*_oracle_run(tmp_path, monkeypatch), read_header=LEGACY_READ)
 
 
 @pytest.mark.host_sandbox
@@ -181,7 +183,9 @@ def test_legacy_workspace_checkpoint_restores_scripted_trajectory(tmp_path, monk
     # a published save, and stops only the verified fixture-owned engine.
     outcome = checkpoint._run_interrupted(
         "discount_bug", repo, tmp_path / "run", checkpoint._write_launcher(tmp_path / "launch.py"),
-        checkpoint._write_profile(tmp_path / "profile.json"), tmp_path / "home",
+        checkpoint._write_profile(tmp_path / "profile.json",
+                                  switches={"STATEFRAME_HERO_SOURCE_EVIDENCE": "off"}),
+        tmp_path / "home",
     )
     assert outcome.resumed_request == outcome.pending_request
     assert LEGACY_READ in _visible_text(outcome.resumed_request).splitlines()
@@ -200,7 +204,7 @@ def test_workspace_switch_preserves_provider_and_delivery(tmp_path, monkeypatch)
                 config.setenv(WORKSPACE_SETTING, setting)
             run, summary, requests = _oracle_run(folder, config, witness=witness)
             assert (run / ".workspace-objects.json").is_file() == (setting == "on")
-            _assert_legacy_outputs(run, summary, requests)
+            _assert_workspace_outputs(run, summary, requests, read_header=SHIPPED_READ)
             export = runner.final_candidate(run)
             assert export is not None and b"(100 - percent)" in export["shop/pricing.py"]
             outcome = delivery_outcome(run)
@@ -279,6 +283,6 @@ def test_workspace_objects_checkpoint_repeats_pending_provider_bytes(tmp_path, m
     assert len(requests) == 3, f"expected the first send and two copies of the pending send, got {len(requests)}"
     compare_request_bodies([requests[1]], [requests[2]], first_send=2)
     compare_request_bodies([outcome.pending_request], [outcome.resumed_request], first_send=2)
-    assert LEGACY_READ in _visible_text(outcome.resumed_request).splitlines()
+    assert SHIPPED_READ in _visible_text(outcome.resumed_request).splitlines()
     assert outcome.checkpoint_meta["schema"] == "stateframe-engine-checkpoint/2"
     assert {path.name for path in outcome.checkpoint_dir.iterdir()} == {"checkpoint.json"}

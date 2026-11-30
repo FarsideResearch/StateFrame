@@ -261,6 +261,21 @@ def checkpoint_runtime_fields_match(runtime, saved_runtime) -> bool:
     ))
 
 
+def snapshot_runtime_field_values(runtime) -> dict[str, object]:
+    """Serialize each checkpoint-owned field with its runtime representation."""
+    values = {}
+    for key in runtime_fields(runtime):
+        if key == "working_set_state":
+            values[key] = _working_set_checkpoint(runtime)
+        elif key == "micrograph_wire":
+            values[key] = runtime.micrograph_wire.checkpoint()
+        elif key == "_stable_wire_state":
+            values[key] = _plain(getattr(runtime, key, None))
+        else:
+            values[key] = _plain(getattr(runtime, key))
+    return values
+
+
 def restore_runtime_field_values(runtime, saved_runtime: Mapping[str, object]) -> None:
     """Restore only checkpoint-owned fields, including pending notice delivery."""
     if not checkpoint_runtime_fields_match(runtime, saved_runtime):
@@ -410,7 +425,14 @@ SAFE_TAIL = frozenset({
     # route_proposal_preserved: the withheld proposal lives in memory only; after a resume the
     # target leg regenerates (the legacy behaviour). token_estimate_fallback: per-endpoint notice.
     "route_proposal_preserved", "token_estimate_fallback",
+    # Size estimates that let a request go out: audit only, no state depends on them.
+    "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
+    # Request preparation re-renders these omissions and remeasures the cap.
+    # They describe an unsent candidate; submission has its own journal record.
+    "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
+    "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
     "read_attempt", "read_result",  # audit only; never source/selection authority
+    "native_sidecar_refused",  # records an unadmitted field without changing read or decision state
     "workspace_snapshot_changed",  # notice only: the body is proven again on every read
     "read_capture_skipped", "read_capture_failed",  # audit only; delivery is unchanged
     # Edit protocol audit records: the request map is re-minted per send and the repair ledger
@@ -425,6 +447,10 @@ SAFE_TAIL = frozenset({
     "working_set_capture", "working_set_submission", "working_set_response", "working_set_blocked",
     "read_admission",  # audit only; the delivered page already carries its cursor
     "working_set_prepared",  # proved candidate; submission owns lifecycle transitions
+    "working_set_capacity",
+    # Preparation audits are rebuilt from the frozen inputs. The submission
+    # event owns any degradation that changes working-set state.
+    "working_set_degrade_receipt", "working_set_optional_evidence_dropped", "working_set_omission",
     # Preparation diagnostics only; certification/submission retain authority.
     "final_cache_layout_failed_open", "context_claim_reconciled",
     # Frame-fit preparation audits (dispatch=False); the request is re-derived on replay.
@@ -452,6 +478,12 @@ SAFE_TAIL = frozenset({
     "callsite_census_outcome", "callsite_census_prepared",
     "callsite_census_wire_outcome", "callsite_census_fired",
     "callsite_census_shadow", "callsite_census_incremental_shadow",
+    # Plan-observation audits carry no dispatch authority. The proposal and
+    # selected read are rebuilt from the replayed advisory exchange and source;
+    # delivery follows the sealed request replay, and commitment follows the
+    # replayed completion decision.
+    "plan_observation_proposal", "plan_observation_selected",
+    "plan_observation_delivered", "plan_observation_commitment",
     # STATEFRAME_PERPETUAL_SOAK=on prepare audit event (no state change).  Found by the
     # real-child soak: without it every soak resume refused (fix round, perpetual_soak).
     "perpetual_soak_prepare",
@@ -537,6 +569,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         boundary_contract_cell_bound boundary_contract_recovery_finished boundary_contract_recovery_reprepared
         boundary_contract_recovery_started boundary_field_rejected boundary_nonjson_value_tagged
         boundary_recovery_final_source_menu_checked boundary_recovery_menu_conflict boundary_recovery_terminal
+        guaranteed_floor_recovery
         bounded_locate_fired branch_failed branch_finished branch_started budget_configured budget_failure
         budget_unit_charged cache_bypass cache_layout_final_wire cache_mismatch cache_prefill_accounting
         cache_prefill_response cache_request_summary cache_reuse_alarm candidate_preserved candidate_proposed
@@ -1122,6 +1155,22 @@ DOCUMENTED_REJECT.update({
     "check_receipt_unchanged": (
         "A dedup-suppressed check re-record advances the check execution count, which a checkpoint restore does not replay."
     ),
+    "boundary_failure": "The failed capture may already have submitted; reconcile its transport evidence first.",
+    "boundary_live_recovery": "The live worker allocated recovery against a failed request; restore cannot replay that transition.",
+    "boundary_recovery_refit": "The refit binds the original attempt to a replacement capture and dispatch state.",
+    "check_replay_archive_lookup_failed": "The fallback can re-execute a fixture and change the workspace; this notice is not its result.",
+    "context_capacity_refused": "The capture refused an unsafe provider envelope and its terminal handling must be reconciled.",
+    "empty_turn_recovery": "The worker changed the next frame and its empty-turn recovery accounting.",
+    "output_reserve_retry": "The worker sealed a new retry and consumed its retry allowance after a provider refusal.",
+    "output_reserve_retry_refit_failed": "The attempted reserve reduction failed after a provider response; restore must reconcile the attempt.",
+    "public_change_assessed": "Coverage assessment updates the submission notice and can invalidate pending intent.",
+    "public_change_capture_mismatch": "The captured bytes invalidated the previous submission intent.",
+    "public_change_notice_limit_reached": "The worker arms a partial host submission using the current coverage.",
+    "tool_call_truncated_by_limit": "A provider response was cut off and the host must account for it before continuing.",
+    "turn_contract_rebuilt": "The worker consumed the pending contract rebuild and rebound the current capture.",
+    "visible_case_receipt": "The check was executed against a specific workspace and its result entered the visible-case gate.",
+    "visible_cases_pinned": "The original case set was bound to the workspace; restoring an earlier checkpoint does not re-pin it.",
+    "visible_refresh_done_refused": "The refreshed checks refused completion and set the next repair action.",
 })
 
 
@@ -1703,11 +1752,7 @@ def checkpoint(runtime, messages, worker_state):
         "binding": runtime.binding(), "worker": _plain(worker_state),
         "owner": {key: _plain(getattr(runtime.owner, key))
                   for key in OWNER_FIELDS if hasattr(runtime.owner, key)},
-        "runtime": {key: (_working_set_checkpoint(runtime) if key == "working_set_state"
-                          else runtime.micrograph_wire.checkpoint() if key == "micrograph_wire"
-                          else _plain(getattr(runtime, key, None)
-                                      if key == "_stable_wire_state" else getattr(runtime, key)))
-                    for key in runtime_fields(runtime)},
+        "runtime": snapshot_runtime_field_values(runtime),
         "ledger": _checkpoint_ledger(runtime.step_ledger),
         "actions": _plain(list(runtime.actions.actions)),
         "projection": None if projection is None else {

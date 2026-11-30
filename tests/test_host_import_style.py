@@ -114,3 +114,48 @@ def test_hook_host_imports_with_only_src_on_pythonpath(tmp_path):
         timeout=scaled(30),
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_measurement_output_budget_uses_its_own_endpoint_state(monkeypatch):
+    from dataclasses import replace
+    import importlib
+
+    monkeypatch.delenv("REACT_INITIAL_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("REACT_MAX_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("STATEFRAME_HERO_OUTPUT_TOKENS", raising=False)
+    for prefix, ceiling in (("", 7000), ("stateframe.engine.", 9500)):
+        endpoint = importlib.import_module(prefix + "kernel_endpoint_size")
+        monkeypatch.setattr(endpoint, "LEGACY_ENDPOINT_SIZE",
+                            replace(endpoint.LEGACY_ENDPOINT_SIZE, configured=True, output_tokens=ceiling))
+    for prefix, ceiling in (("", 7000), ("stateframe.engine.", 9500)):
+        measurement = importlib.import_module(prefix + "kernel_measurement")
+        assert measurement.output_token_limits(12000) == (ceiling, ceiling)
+
+
+def test_working_set_snapshot_types_belong_to_the_callers_import_mode(tmp_path):
+    import json
+
+    script = """
+import importlib
+import json
+import sys
+prefix = sys.argv[1]
+def module(name):
+    return importlib.import_module(prefix + 'kernel_working_set_' + name)
+snapshot, prepare, render, proof = map(module, ('snapshot', 'prepare', 'render', 'proof'))
+assert all(item.PreparationSnapshot is snapshot.PreparationSnapshot for item in (prepare, render, proof))
+body = {"model": "local", "messages": [{"role": "system", "content": "system"}], "max_tokens": 100}
+item = prepare.PreparationSnapshot(json.dumps(body).encode(), (), "request", 1, 100000,
+                                   truth_message_indexes=())
+print(json.dumps({"id": item.request_id, "digest": item.snapshot_digest}))
+"""
+    values = []
+    for path, prefix in ((SRC, "stateframe.engine."), (ENGINE, "")):
+        result = subprocess.run(
+            [sys.executable, "-S", "-c", script, prefix], cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(path)}, capture_output=True, text=True,
+            timeout=scaled(30),
+        )
+        assert result.returncode == 0, result.stderr
+        values.append(json.loads(result.stdout))
+    assert values[0] == values[1] and values[0]["id"] == "request"

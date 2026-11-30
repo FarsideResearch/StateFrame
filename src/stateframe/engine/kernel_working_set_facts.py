@@ -5,6 +5,8 @@ rewritten. Task text, opaque user suffixes and native tool payloads are opaque.
 """
 from __future__ import annotations
 
+from kernel_stateframe_message_layout import TASK_MESSAGE_REFERENCE
+
 import hashlib
 import json
 import re
@@ -74,7 +76,8 @@ def _update_frame(frame, snapshot, full):
     panel = frame.get("headcarry")
     if isinstance(panel, dict) and isinstance(panel.get("heads"), list):
         heads = panel["heads"]
-        panel["heads"] = [row for row in heads if backed(row, "content", "line_range")]
+        panel["heads"] = ([] if snapshot.source_first else
+                          [row for row in heads if backed(row, "content", "line_range")])
         removed = len(heads) - len(panel["heads"])
         if removed:
             panel["omitted_count"] = panel.get("omitted_count", 0) + removed
@@ -82,7 +85,7 @@ def _update_frame(frame, snapshot, full):
             from kernel_stateframe_headcarry import _seal_byte_count
             _seal_byte_count(panel)
     for row in frame.get("action_ledger", {}).get("reads", ()):
-        if "pinned_range" in row and not backed(row, "pinned_range", "lines"):
+        if "pinned_range" in row and (snapshot.source_first or not backed(row, "pinned_range", "lines")):
             row.pop("pinned_range")
     notices = {}
     for fact in frame.get("read_facts", ()):
@@ -150,10 +153,19 @@ def _update_frame(frame, snapshot, full):
         present = (revision == revisions.get(path)
                    and _covered(full, path, revision, lines.get("start"), lines.get("end")))
         site["read_this_request"] = present
+        if snapshot.omission_notice and not present:
+            site.pop("source_ref", None)
         # current_bytes is an independently embedded source carrier in the
         # legacy frame. It must not survive a deferred slot or stale revision.
         # Even for FULL it must be exact bytes of a selected captured interval.
         value = site.get("current_bytes")
+        if (snapshot.source_first and not encoded and present and isinstance(value, str)
+                and hashlib.sha256(value.encode()).hexdigest() == site.get("content_sha256")):
+            site.pop("current_bytes")
+            site["source_ref"] = {"path": path,
+                                  "lines": {"start": lines["start"], "end": lines["end"]},
+                                  "content_sha256": site["content_sha256"]}
+            continue
         if (not present or not isinstance(value, str)
                 or not any(value and value in s.payload and s.identity.path == path
                            and s.identity.revision == revision for s in full)):
@@ -201,6 +213,7 @@ def rebuild_delivery_truth(body, snapshot, full, *, message_indexes=None):
     # remapped across its generated source block.
     if message_indexes is None:
         message_indexes = snapshot.truth_message_indexes
+    task = next((row.get("content") for row in body["messages"] if row.get("role") == "user"), None)
     for index in message_indexes:
         message = body["messages"][index]
         content = message.get("content")
@@ -209,6 +222,12 @@ def rebuild_delivery_truth(body, snapshot, full, *, message_indexes=None):
         if content.startswith("[StateFrame]\n"):
             payload = json.loads(content.split("\n", 1)[1])
             state = payload.get("state", payload)
+            if snapshot.source_first:
+                objective = state.get("objective")
+                if isinstance(objective, dict) and isinstance(task, str):
+                    requirements = objective.get("public_requirements")
+                    if isinstance(requirements, str) and requirements and requirements in task:
+                        objective["public_requirements"] = TASK_MESSAGE_REFERENCE
             frame = state.get("framefit5")
             if isinstance(frame, dict):
                 _update_frame(frame, snapshot, full)

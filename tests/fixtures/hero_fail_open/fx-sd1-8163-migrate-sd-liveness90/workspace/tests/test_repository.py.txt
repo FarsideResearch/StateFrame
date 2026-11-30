@@ -1,0 +1,238 @@
+"""Repository and storage behavior before the online migration request."""
+
+import unittest
+
+from migration import MemoryProfileStore, ProfileRepository, SchemaCatalog
+from migration.types import MigrationPhase, MigrationStatus, ProfileNotFound, SchemaMismatch
+
+
+class MemoryProfileStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryProfileStore()
+
+    def test_insert_and_read_are_detached(self):
+        self.store.insert(1, {"display_name": "Ada Lovelace"})
+        row = self.store.get(1)
+        row["display_name"] = "Changed"
+        self.assertEqual(self.store.get(1)["display_name"], "Ada Lovelace")
+
+    def test_duplicate_insert_is_rejected(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        with self.assertRaises(ValueError):
+            self.store.insert(1, {"display_name": "Grace"})
+
+    def test_put_requires_existing_row(self):
+        with self.assertRaises(ProfileNotFound):
+            self.store.put(1, {})
+
+    def test_ids_are_sorted_and_bounded(self):
+        for key in (8, 2, 5, 12):
+            self.store.insert(key, {"display_name": str(key)})
+        self.assertEqual(self.store.list_ids(after_id=2, through_id=8, limit=2), [5, 8])
+
+    def test_delete_reports_presence(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        self.assertTrue(self.store.delete(1))
+        self.assertFalse(self.store.delete(1))
+
+    def test_transaction_restores_rows_after_error(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with self.store.transaction():
+                self.store.put(1, {"display_name": "Changed"})
+                raise RuntimeError("abort")
+        self.assertEqual(self.store.get(1)["display_name"], "Ada")
+
+    def test_before_commit_crash_discards_changes(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        self.store.inject_crash("before_commit")
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.put(1, {"display_name": "Changed"})
+        self.assertEqual(self.store.get(1)["display_name"], "Ada")
+
+    def test_after_commit_crash_keeps_committed_changes(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        self.store.inject_crash("after_commit")
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.put(1, {"display_name": "Changed"})
+        self.assertEqual(self.store.get(1)["display_name"], "Changed")
+
+    def test_schema_version_is_limited_to_supported_values(self):
+        with self.assertRaises(ValueError):
+            self.store.schema_version = 3
+        with self.assertRaises(ValueError):
+            self.store.schema_version = True
+
+    def test_invalid_identifiers_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store.insert(True, {})
+
+    def test_missing_optional_read_returns_none(self):
+        self.assertIsNone(self.store.get(99))
+
+    def test_require_missing_row_raises_profile_not_found(self):
+        with self.assertRaises(ProfileNotFound):
+            self.store.require(99)
+
+    def test_list_ids_handles_empty_and_empty_range(self):
+        self.assertEqual(self.store.list_ids(), [])
+        self.store.insert(2, {"display_name": "Ada"})
+        self.assertEqual(self.store.list_ids(after_id=2), [])
+        self.assertEqual(self.store.list_ids(after_id=5, through_id=4), [])
+
+    def test_list_ids_rejects_negative_cursor_and_nonpositive_limit(self):
+        with self.assertRaises(ValueError):
+            self.store.list_ids(after_id=-1)
+        with self.assertRaises(ValueError):
+            self.store.list_ids(limit=0)
+        with self.assertRaises(ValueError):
+            self.store.list_ids(limit=True)
+
+    def test_snapshot_is_detached(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        snapshot = self.store.snapshot()
+        snapshot[1]["display_name"] = "Changed"
+        self.assertEqual(self.store.get(1)["display_name"], "Ada")
+
+    def test_schema_and_checkpoint_roll_back_with_transaction(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.schema_version = 2
+                self.store.migration = MigrationStatus(MigrationPhase.MODERN, 1, 1)
+                self.store.put(1, {"first_name": "Ada", "last_name": ""})
+                raise RuntimeError("abort metadata too")
+        self.assertEqual(self.store.schema_version, 1)
+        self.assertEqual(self.store.migration.phase, MigrationPhase.LEGACY)
+        self.assertEqual(self.store.get(1), {"display_name": "Ada"})
+
+    def test_checkpoint_property_returns_detached_status(self):
+        status = MigrationStatus(MigrationPhase.BACKFILLING, 3, 9)
+        self.store.migration = status
+        self.assertEqual(self.store.migration, status)
+        self.store.clear_migration()
+        self.assertEqual(self.store.migration.phase, MigrationPhase.LEGACY)
+
+    def test_crash_can_be_armed_for_a_later_commit(self):
+        self.store.insert(1, {"display_name": "Ada"})
+        self.store.inject_crash("after_commit", commit_number=2)
+        with self.store.transaction():
+            self.store.put(1, {"display_name": "First"})
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.put(1, {"display_name": "Second"})
+        self.assertEqual(self.store.get(1)["display_name"], "Second")
+
+    def test_invalid_crash_configuration_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store.inject_crash("during_commit")
+        with self.assertRaises(ValueError):
+            self.store.inject_crash("before_commit", commit_number=0)
+        with self.assertRaises(ValueError):
+            self.store.inject_crash("before_commit", commit_number=True)
+
+
+class ProfileRepositoryTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryProfileStore()
+        self.catalog = SchemaCatalog(self.store)
+        self.repository = ProfileRepository(self.store, self.catalog)
+
+    def test_create_normalizes_and_returns_profile(self):
+        profile = self.repository.create(1, "  Ada   Lovelace ")
+        self.assertEqual(profile.display_name, "Ada Lovelace")
+        self.assertEqual(self.store.get(1), {"display_name": "Ada Lovelace"})
+
+    def test_read_returns_profile_view(self):
+        self.repository.create(1, "Grace Hopper")
+        self.assertEqual(self.repository.read(1).first_name, "Grace")
+        self.assertEqual(self.repository.read(1).last_name, "Hopper")
+
+    def test_update_replaces_name(self):
+        self.repository.create(1, "Ada Lovelace")
+        result = self.repository.update_display_name(1, "Katherine Johnson")
+        self.assertEqual(result.display_name, "Katherine Johnson")
+        self.assertEqual(self.repository.read(1), result)
+
+    def test_delete_and_count(self):
+        self.repository.create(1, "Ada")
+        self.assertEqual(self.repository.count(), 1)
+        self.assertTrue(self.repository.delete(1))
+        self.assertEqual(self.repository.count(), 0)
+
+    def test_list_profiles_is_sorted_by_identifier(self):
+        self.repository.create(9, "Grace Hopper")
+        self.repository.create(3, "Ada Lovelace")
+        self.assertEqual([item.profile_id for item in self.repository.list_profiles()], [3, 9])
+
+    def test_missing_profile_raises_typed_error(self):
+        with self.assertRaises(ProfileNotFound):
+            self.repository.read(22)
+
+    def test_modern_schema_uses_split_columns(self):
+        self.catalog.set_version(2)
+        self.repository.create(1, "Jean Luc Picard")
+        self.assertEqual(self.store.get(1), {"first_name": "Jean", "last_name": "Luc Picard"})
+
+    def test_schema_catalog_reports_current_fields(self):
+        self.assertTrue(self.catalog.has_column("display_name"))
+        self.catalog.set_version(2)
+        self.assertFalse(self.catalog.has_column("display_name"))
+
+    def test_single_token_name_has_empty_last_name(self):
+        profile = self.repository.create(1, "  Ada  ")
+        self.assertEqual(profile.first_name, "Ada")
+        self.assertEqual(profile.last_name, "")
+        self.assertEqual(profile.display_name, "Ada")
+
+    def test_invalid_name_does_not_create_row(self):
+        with self.assertRaises(ValueError):
+            self.repository.create(1, "  \t ")
+        self.assertEqual(self.store.count(), 0)
+
+    def test_non_text_name_is_rejected(self):
+        with self.assertRaises(TypeError):
+            self.repository.create(1, None)
+        self.assertEqual(self.store.count(), 0)
+
+    def test_duplicate_profile_id_is_rejected_without_replacing_row(self):
+        self.repository.create(1, "Ada Lovelace")
+        with self.assertRaises(ValueError):
+            self.repository.create(1, "Grace Hopper")
+        self.assertEqual(self.repository.read(1).display_name, "Ada Lovelace")
+
+    def test_update_missing_profile_raises(self):
+        with self.assertRaises(ProfileNotFound):
+            self.repository.update_display_name(1, "Ada")
+
+    def test_update_invalid_name_leaves_existing_profile_unchanged(self):
+        self.repository.create(1, "Ada Lovelace")
+        with self.assertRaises(ValueError):
+            self.repository.update_display_name(1, "   ")
+        self.assertEqual(self.repository.read(1).display_name, "Ada Lovelace")
+
+    def test_modern_update_stays_in_modern_shape(self):
+        self.catalog.set_version(2)
+        self.repository.create(1, "Ada Lovelace")
+        self.repository.update_display_name(1, "Grace Hopper")
+        self.assertEqual(self.store.get(1), {"first_name": "Grace", "last_name": "Hopper"})
+
+    def test_modern_read_rejects_malformed_columns(self):
+        self.catalog.set_version(2)
+        self.store.insert(1, {"first_name": 12, "last_name": "Hopper"})
+        with self.assertRaises(SchemaMismatch):
+            self.repository.read(1)
+
+    def test_list_reflects_updates_and_omits_deleted_rows(self):
+        self.repository.create(2, "Ada Lovelace")
+        self.repository.create(1, "Grace Hopper")
+        self.repository.update_display_name(2, "Katherine Johnson")
+        self.repository.delete(1)
+        profiles = self.repository.list_profiles()
+        self.assertEqual([(p.profile_id, p.display_name) for p in profiles], [(2, "Katherine Johnson")])
+
+
+if __name__ == "__main__":
+    unittest.main()

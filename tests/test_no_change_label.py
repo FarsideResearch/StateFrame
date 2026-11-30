@@ -203,7 +203,7 @@ def test_cli_no_edit_in_place_json_reports_no_change(tmp_path: Path) -> None:
                                       {"tool": "done", "arguments": {
                                           "summary": "The existing implementation is ready."}},
                                   ]}))
-    case = run_case(tmp_path, str(script), task="Add behavior to app.py.",
+    case = run_case(tmp_path, str(script), task="Read app.py, run the tests and report its contents.",
                     flags=("--in-place", "--json", "--protect-tests", "all",
                            "--test-cmd", "python -m pytest -q tests/test_app.py"),
                     default_test_cmd=False)

@@ -21,14 +21,14 @@ from _journal import measurement_events
 from _timeouts import scaled
 from _stateframe_home import isolated_stateframe_home
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
-from kernel_cache_layout_view import FINAL_LAYOUT_NAME, is_cache_layout
+from kernel_cache_layout_view import FINAL_LAYOUT_NAME, is_cache_layout, semantic_messages
 from kernel_request_source_window import verify_final_source_delivery
 from stateframe.scripted_endpoint import make_handler
 from test_checkpoint_b_resume_fidelity import (
     PauseAfterActions, _assert_checkpoint_restored, _engine_child_pid, _environment,
     _wait_for_checkpoint, _wait_for_pause, _wait_pid_gone, _write_launcher,
 )
-from test_working_set_cutover import hook as hook
+import test_working_set_cutover
 from tools.pinned_tree import pinned_tree
 
 
@@ -58,6 +58,9 @@ SOURCE = """def price(amount, mode, extra):
 """
 
 
+hook = test_working_set_cutover.hook
+
+
 def _fixture_plan(runtime, source, *ranges):
     from kernel_request_source_window import source_revision
 
@@ -70,7 +73,8 @@ def _fixture_plan(runtime, source, *ranges):
 
 
 def _guard_rows(body):
-    return [row for row in body["messages"] if MARKER in str(row.get("content", ""))]
+    return [row for row in semantic_messages(body["messages"])
+            if str(row.get("content", "")).startswith(f"[Host fact]\n{MARKER} ")]
 
 
 def _guard_data(row):
@@ -137,11 +141,14 @@ def _prefer_ordinary_final_cache(work, *, reject_projection):
 
 def _checkpoint_trace(tree, work, server, *, setting, final_layout, read_line=READ_LINE,
                       ordinary_cache=False, reject_projection=False, expect_guard=None,
-                      expected_headers=None):
+                      expected_headers=None, profile_root=None, whole_file=False):
     run = work / "run"
     home = work / "home"
     profile = work / "profile.json"
-    settings = json.loads((tree / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    settings = json.loads(((profile_root or tree) / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    if tree == ROOT and not whole_file:
+        # The guard supplies missing branch context for a partial source window.
+        settings["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     settings["switches"].update(STATEFRAME_CHECKPOINT_EVERY="1",
         STATEFRAME_FINAL_CACHE_LAYOUT=final_layout, STATEFRAME_FL_CHECKPOINT_CAPTURE="off")
     paths = [tree / path for path in ("src", "src/stateframe/engine", "tests")]
@@ -214,7 +221,12 @@ def _checkpoint_trace(tree, work, server, *, setting, final_layout, read_line=RE
         if expected_headers is not None:
             assert data["headers"] == expected_headers
     else:
-        assert b"if extra:" not in requests[1]
+        if whole_file:
+            source = (work / "repo" / PATH).read_text()
+            assert any(source in message.get("content", "")
+                       for message in json.loads(requests[1])["messages"])
+        else:
+            assert b"if extra:" not in requests[1]
         assert all(MARKER.encode() not in wire for wire in requests)
         assert not any("enclosing_guard" in row for row in events)
     if ordinary_cache:
@@ -323,7 +335,7 @@ def test_r021_delivered_python_source_off_request_bytes_match_pinned_099(
     baseline = _checkpoint_trace(base, tmp_path, provider, setting=None, final_layout=final_layout)
     for setting in (None, "false"):
         actual = _checkpoint_trace(ROOT, tmp_path, provider, setting=setting,
-                                   final_layout=final_layout)
+                                   final_layout=final_layout, profile_root=base)
         assert actual == baseline
     assert all(MARKER.encode() not in wire for wire in baseline)
 
@@ -364,7 +376,12 @@ def test_guard_off_pinned_bytes_cover_final_cache_and_plain_retry(
     layout = dict(final_layout="on", ordinary_cache=True, reject_projection=reject_projection)
     baseline = _checkpoint_trace(base, tmp_path, provider, setting=None, **layout)
     for setting in (None, "false"):
-        assert _checkpoint_trace(ROOT, tmp_path, provider, setting=setting, **layout) == baseline
+        assert _checkpoint_trace(ROOT, tmp_path, provider, setting=setting,
+                                 profile_root=base, **layout) == baseline
+
+
+def test_current_profile_delivers_whole_python_source_across_resume(tmp_path, provider):
+    _checkpoint_trace(ROOT, tmp_path, provider, setting="off", final_layout="off", whole_file=True)
 
 
 def test_guard_falls_back_when_final_product_validation_rejects_header(tmp_path, provider):
@@ -515,8 +532,8 @@ def test_r021_delivered_python_source_on_path_is_bounded_and_idempotent(
     with monkeypatch.context() as patch:
         from kernel_working_set_live import live_measure
 
-        def measure(meter):
-            real = live_measure(meter)
+        def measure(meter, *, stable_exact=False):
+            real = live_measure(meter, stable_exact=stable_exact)
 
             def reject_extra_tokens(wire):
                 value = real(wire)
@@ -579,3 +596,121 @@ def test_r021_delivered_python_source_on_path_is_bounded_and_idempotent(
         expected_headers=[{"lines": [PREFIX_LINES + 6, PREFIX_LINES + 6],
                            "source": "        if extra:"}],
     )
+
+
+@pytest.mark.parametrize("hero_switch", [
+    "STATEFRAME_A9_BYTE_WALL_RECOVERY",
+    "STATEFRAME_BYTE_WALL_DEGRADE",
+], ids=["a9-recovery", "byte-wall-degrade"])
+def test_hero_opt_ins_preserve_fitting_enclosing_guard(hook, monkeypatch, hero_switch):
+    from kernel_working_set_live import prepare_live
+
+    _, capture, runtime, envelope = hook
+    monkeypatch.setenv(SWITCH, "on")
+    monkeypatch.setenv("STATEFRAME_A9_BYTE_WALL_RECOVERY", "off")
+    monkeypatch.setenv("STATEFRAME_BYTE_WALL_DEGRADE", "off")
+    monkeypatch.setenv(hero_switch, "on")
+    capture._transport_byte_ceiling = 82_026
+    plan = _fixture_plan(runtime, SOURCE, (7, 7))
+    capture._request_source_closure_override = plan
+    final_checks = []
+
+    body, prepared = prepare_live(
+        capture, runtime, copy.deepcopy(envelope), dialect="llama.cpp", reasoning_mode="on",
+        final_check=lambda proposal, closure: final_checks.append((proposal, closure)) or True,
+    )
+
+    assert prepared.cap == 82_026
+    assert prepared.fits_without_degrade
+    assert prepared.total_bytes <= prepared.cap
+    guards = _guard_rows(body)
+    assert len(guards) == 1, (
+        f"{hero_switch} omitted the enclosing guard from a fitting "
+        f"{prepared.total_bytes}-byte request under its {prepared.cap}-byte cap"
+    )
+    assert "pricing.py lines 7-7" in guards[0]["content"]
+    assert any(candidate.wire == prepared.wire for candidate, _closure in final_checks)
+
+
+def test_guard_rejected_at_final_boundary_keeps_the_certified_control(hook, monkeypatch):
+    from kernel_working_set_live import prepare_live
+
+    _, capture, runtime, envelope = hook
+    capture._request_source_closure_override = _fixture_plan(runtime, SOURCE, (7, 7))
+    monkeypatch.setenv(SWITCH, "off")
+
+    def prepare(check):
+        return prepare_live(capture, runtime, copy.deepcopy(envelope), dialect="llama.cpp",
+                            reasoning_mode="on", final_check=check)[1]
+
+    control = prepare(lambda candidate, closure: True)
+    checked = []
+
+    def reject_annotation(candidate, closure):
+        checked.append(candidate)
+        return not _guard_rows(json.loads(candidate.wire))
+
+    monkeypatch.setenv(SWITCH, "on")
+    accepted = prepare(reject_annotation)
+    assert any(_guard_rows(json.loads(candidate.wire)) for candidate in checked)
+    assert accepted.wire == control.wire
+    assert capture._working_set_certificate.body_sha256 == hashlib.sha256(control.wire).hexdigest()
+
+
+@pytest.mark.parametrize("reject_guard", [False, True], ids=["guarded", "fail-open"])
+def test_a9_enclosing_guard_keeps_selected_exact_count(hook, monkeypatch, provider, reject_guard):
+    from kernel_request_diet import RequestTokenMeter, _tokenization_content
+    from kernel_working_set_live import prepare_live
+
+    from stateframe.scripted_endpoint import Script
+
+    _, capture, runtime, envelope = hook
+    monkeypatch.setenv("STATEFRAME_A9_BYTE_WALL_RECOVERY", "on")
+    monkeypatch.setenv("STATEFRAME_BYTE_WALL_DEGRADE", "off")
+    monkeypatch.setenv(SWITCH, "off")
+    capture._transport_byte_ceiling = 82_026
+    capture._request_source_closure_override = _fixture_plan(runtime, SOURCE, (7, 7))
+    script = Script({"tokenize": {"mode": "ok", "record_request_bytes": True}})
+    provider.RequestHandlerClass = make_handler(script)
+    meter = RequestTokenMeter(endpoint=f"http://127.0.0.1:{provider.server_port}/tokenize",
+                              route_allow_remote=False)
+    meter.bind_request(capture.request_id, capture.request_id)
+    monkeypatch.setattr("kernel_request_budget._request_token_meter", lambda *a, **kw: meter)
+
+    def verify(plan, messages, **kwargs):
+        if reject_guard and _guard_rows({"messages": messages}):
+            return {"status": "INCOMPLETE", "proof_status": "FAILED"}
+        return verify_final_source_delivery(plan, messages, **kwargs)
+
+    monkeypatch.setattr("kernel_request_source_window.verify_final_source_delivery", verify)
+
+    def prepare():
+        return prepare_live(capture, runtime, copy.deepcopy(envelope),
+                            dialect="llama.cpp", reasoning_mode="on")
+
+    _, control = prepare()
+    assert control.measurement.method == "tokenize"
+    monkeypatch.setenv(SWITCH, "on")
+    body, prepared = prepare()
+
+    assert prepared.cap == 82_026 and prepared.fits_without_degrade
+    assert prepared.measurement.method == "tokenize"
+    assert any(MARKER in json.loads(raw)["content"] for raw in script.tokenize_request_bytes)
+    if reject_guard:
+        assert prepared.wire == control.wire
+    else:
+        row, = _guard_rows(body)
+        assert _guard_data(row) == {"arm": "if", "headers": [
+            {"lines": [6, 6], "source": "        if extra:"},
+        ]}
+        assert prepared.wire != control.wire
+
+    assert any(json.loads(raw)["content"] == _tokenization_content(body)
+               for raw in script.tokenize_request_bytes)
+    before = script.tokenize_calls
+    trial = capture._working_set_measurement_trial
+    with trial.validation_scope():
+        assert meter.measure(body) == (prepared.measurement.prompt_tokens, "tokenize")
+    trial.commit()
+    assert meter.measure(body) == (prepared.measurement.prompt_tokens, "tokenize")
+    assert script.tokenize_calls == before

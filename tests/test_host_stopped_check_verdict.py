@@ -7,12 +7,35 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from _journal import CaptureJournal
 
 from kernel_check_watchdog import CheckWatchdog, CheckWatchdogConfig
 from kernel_stateframe_f4 import project_f4_state
 from kernel_verdict import SATISFIED, UNRESOLVED, VIOLATED, evaluate_required_tests
+
+
+def test_declined_automatic_check_preserves_the_preceding_verdict(tmp_path):
+    from kernel_stateframe_runtime import StateFrameRuntime
+    from kernel_visible_refresh import _run_check
+
+    stopped = {"receipt_id": "stopped", "status": "UNRESOLVED", "exit_code": None}
+    runtime = SimpleNamespace(
+        owner=SimpleNamespace(f2p_ids=("test_idle.py",), last_test_exit=None),
+        auto_verify_mode="on", _auto_verify_running=False, _unit_policy=None,
+        binding=lambda: {}, journal=CaptureJournal(tmp_path / "events.jsonl"), test_receipts=[stopped.copy()],
+        _is_product_edit=lambda _: True,
+        auto_verify_runner=lambda _: {"dispatch": False, "observation": "AUTOMATIC_CHECK_NOT_FUNDED"},
+    )
+    assert _run_check(runtime, ("test_idle.py",), "same-revision", None) == (None, "", False)
+    runtime._run_auto_verify = StateFrameRuntime._run_auto_verify.__get__(runtime)
+    assert _run_check(runtime, ("test_idle.py",), "same-revision", None) == (None, "", False)
+    assert runtime.test_receipts == [stopped]
+    assert runtime.owner.last_test_exit is None
+    assert [row["kind"] for row in runtime.journal.events] == ["auto_verify_started", "auto_verify_skipped"]
 
 
 SELECTOR = "tests/test_idle.py"

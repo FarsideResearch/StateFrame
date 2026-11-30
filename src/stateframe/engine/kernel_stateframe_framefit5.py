@@ -5,9 +5,9 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from kernel_stateframe_f4 import (
@@ -63,6 +63,10 @@ class FrameFit5ProducerError(FrameFit5Error):
 
 class _CandidateSourceChanged(FrameFit5Error):
     """Candidate bytes moved while a frame-only source window was being rendered."""
+
+
+class _SiteRequiresPaging(FrameFit5Error):
+    """This site cannot be presented as a complete inline edit window."""
 
 
 def _sha256(value: bytes) -> str:
@@ -547,6 +551,8 @@ _FrameSections = tuple[dict[str, object], tuple[dict[str, object], ...], int, in
 def _task_and_latest_turn(
         messages: Sequence[Mapping[str, object]],
 ) -> _FrameSections:
+    from kernel_stateframe_message_layout import is_working_note
+
     user_rows = [
         (index, message) for index, message in enumerate(messages)
         if message.get("role") == "user"
@@ -567,7 +573,8 @@ def _task_and_latest_turn(
     latest_start = max(task_index + 1, last_action_index + 1)
     latest_rows: list[dict[str, object]] = []
     for message in messages[latest_start:]:
-        if message.get("role") != "user" or not index_safe_message(message):
+        if (message.get("role") != "user" or not index_safe_message(message)
+                or is_working_note(message)):
             continue
         content = message.get("content")
         if message.get("_stateframe_host_state") is True or (
@@ -643,6 +650,55 @@ def _is_framefit5_source_notice(message: Mapping[str, object]) -> bool:
     ))
 
 
+_FRAMEFIT5_ENGINE_SOURCE_PREFIXES = (
+    "[current source:", "[working source:", "[observed source:",
+    "[retained source:", "[repair source:", "[paged source:",
+    "current_source ", "[source metadata]", "[source content:",
+    "[read page]", "[read ",
+)
+
+
+def _is_framefit5_engine_delivery_context(message: Mapping[str, object]) -> bool:
+    """Recognize source and check panels whose authority is carried elsewhere."""
+    if message.get("role") != "user":
+        return False
+    if (message.get("_stateframe_host_state") is True
+            or message.get("authored_check_context") is True):
+        return True
+    section = message.get("_request_budget_section", message.get("section"))
+    if isinstance(section, str) and section.strip().casefold() in {
+            "file_excerpts", "file_reads"}:
+        return True
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    first_line = content.lstrip().splitlines()[0] if content.strip() else ""
+    first_line = first_line.casefold()
+    return (first_line.startswith(_FRAMEFIT5_ENGINE_SOURCE_PREFIXES)
+            or first_line.startswith("[public check output]"))
+
+
+def _emit_prior_context_degraded(
+        runtime: object, *, dropped_message_count: int, dropped_bytes: int,
+) -> None:
+    """Journal context shedding without making the typed-state allocator fail closed."""
+    fields = {
+        "producer": "kernel_stateframe_framefit5",
+        "dropped_message_count": dropped_message_count,
+        "dropped_bytes": dropped_bytes,
+        "dispatch": False,
+    }
+    emit = getattr(getattr(runtime, "journal", None), "emit", None)
+    fallback = {"kind": "framefit_prior_context_degraded", "journaled": False, **fields}
+    if not callable(emit):
+        print("[stateframe] " + _json_text(fallback), file=sys.stderr)
+        return
+    try:
+        emit("framefit_prior_context_degraded", **fields)
+    except Exception:
+        print("[stateframe] " + _json_text(fallback), file=sys.stderr)
+
+
 _FRAMEFIT5_HOST_CONTEXT_PREFIXES = (
     "[Unified stop authority]",
     "[MODULE HEAD |",
@@ -654,6 +710,7 @@ _FRAMEFIT5_HOST_CONTEXT_PREFIXES = (
     "[WIRE_READ_CONTRACT]",
     "[NATIVE BATCH RECEIPTS]",
     "[USER HOOKS]",
+    "Convention evidence from ",
 )
 
 
@@ -692,12 +749,12 @@ def _wire_truth_facts(messages: Sequence[Mapping[str, object]]) -> list[dict[str
 
 def _prior_user_context(
         messages: Sequence[Mapping[str, object]], task_index: int,
-        last_action_index: int,
+        last_action_index: int, runtime: object = None,
 ) -> list[dict[str, object]]:
     start = task_index + 1
     stop = last_action_index + 1
-    rows: list[dict[str, object]] = []
-    total = 0
+    candidates: list[tuple[dict[str, object], int]] = []
+    unrepresentable: list[int] = []
     for index in range(start, stop):
         message = messages[index]
         if (message.get("role") != "user"
@@ -707,24 +764,43 @@ def _prior_user_context(
         # A replay may contain the previous generated envelope. Its typed
         # state has its own authority; nesting it as user prose duplicates
         # owner pins and makes historical host bytes part of the minimum.
-        if message.get("_stateframe_host_state") is True:
+        if _is_framefit5_engine_delivery_context(message):
             continue
         content_value = message.get("content")
         if not isinstance(content_value, str):
-            raise FrameFit5Error("prior user context is not plain text")
+            try:
+                size = len(_json_text(content_value).encode("utf-8"))
+            except (TypeError, ValueError, RecursionError):
+                size = len(str(content_value).encode("utf-8", errors="replace"))
+            unrepresentable.append(size)
+            continue
         raw = content_value.encode("utf-8")
-        total += len(raw)
-        if total > MAX_CONTEXT_BYTES:
-            raise FrameFit5Error("typed prior user context exceeds its byte limit")
         header = content_value.splitlines()[0] if content_value else ""
-        rows.append({
+        candidates.append(({
             "kind": "prior_user_context",
             "header": header[:240],
             "content": content_value,
             "content_sha256": _sha256(raw),
             "message_index": index,
-        })
-    return rows
+        }, len(raw)))
+
+    kept: set[int] = set()
+    total = 0
+    dropped_message_count = len(unrepresentable)
+    dropped_bytes = sum(unrepresentable)
+    for row, size in reversed(candidates):
+        if size <= MAX_CONTEXT_BYTES - total:
+            kept.add(int(row["message_index"]))
+            total += size
+        else:
+            dropped_message_count += 1
+            dropped_bytes += size
+    if dropped_message_count:
+        _emit_prior_context_degraded(
+            runtime, dropped_message_count=dropped_message_count,
+            dropped_bytes=dropped_bytes,
+        )
+    return [row for row, _size in candidates if row["message_index"] in kept]
 
 
 def _row_call_ids(rows: Sequence[Mapping[str, object]]) -> set[str]:
@@ -1466,7 +1542,11 @@ def _render_next_site(
     end = min(len(file_lines), start + MAX_SITE_LINES - 1)
     excerpt = b"".join(file_lines[start - 1:end])
     if len(excerpt) > MAX_SITE_BYTES:
-        raise FrameFit5Error("next site exceeds its byte limit")
+        # Keep the independently verifiable anchor when its neighbors need paging.
+        excerpt = file_lines[line - 1]
+        if len(excerpt) > MAX_SITE_BYTES:
+            raise _SiteRequiresPaging("next site exceeds its byte limit")
+        start = end = line
     return {
         "schema": "stateframe-framefit4-open-edit-site/1",
         "source": source,
@@ -1490,6 +1570,7 @@ def _render_next_site(
 
 def _next_sites(runtime: object, action_context: Mapping[str, object]) -> list[dict[str, object]]:
     from kernel_remaining_sites import remaining_site_inventory
+    from kernel_read_receipts import enabled as paging_enabled
 
     root = _workspace_root(runtime)
     for _attempt in range(MAX_SOURCE_REFRESH_ATTEMPTS):
@@ -1508,6 +1589,10 @@ def _next_sites(runtime: object, action_context: Mapping[str, object]) -> list[d
                 return [site]
             except _CandidateSourceChanged:
                 continue
+            except _SiteRequiresPaging:
+                if not paging_enabled():
+                    raise
+                return []
 
         rendered: list[dict[str, object]] = []
         retry = False
@@ -1535,6 +1620,10 @@ def _next_sites(runtime: object, action_context: Mapping[str, object]) -> list[d
             except _CandidateSourceChanged:
                 retry = True
                 break
+            except _SiteRequiresPaging:
+                if not paging_enabled():
+                    raise
+                continue
             rendered.append(site)
         if not retry:
             return rendered
@@ -1863,7 +1952,7 @@ def build_typed_state(
         "action_ledger": ledger,
         "established_facts": wire_facts,
         "prior_user_context": _prior_user_context(
-            messages, task_index, last_action_index),
+            messages, task_index, last_action_index, runtime),
         "open_work": open_work,
     }
     from unit_planner_v2 import unit_plan_state
@@ -1965,6 +2054,8 @@ def fit_headcarry_to_request_budget(
         raise ValueError("head-carry byte ceiling and measurement must be provided together")
     if (max_request_tokens is None) != (measure_request_tokens is None):
         raise ValueError("head-carry token ceiling and measurement must be provided together")
+    from kernel_host_facts import CONFIG_PROVENANCE, config_provenance_enabled
+    provenance_on = config_provenance_enabled()
     if (_arithmetic_units_enabled() and (max_request_bytes is not None or max_request_tokens is not None)
             and messages and isinstance(messages[-1], dict)):
         # Leave the head-carry intact if dropping the advisory makes this fit.
@@ -1973,7 +2064,7 @@ def fit_headcarry_to_request_budget(
             if ((max_request_bytes is None or measure_request_bytes() <= max_request_bytes)
                     and (max_request_tokens is None or measure_request_tokens() <= max_request_tokens)):
                 return 0
-    if _headcarry_mode() != "on":
+    if _headcarry_mode() != "on" and not provenance_on:
         return 0
     state_messages = [
         message for message in messages
@@ -1987,6 +2078,13 @@ def fit_headcarry_to_request_budget(
     state_message = state_messages[0]
     payload, state = _state_payload(state_message)
     frame = state.get("framefit5")
+    if (provenance_on and isinstance(frame, dict) and CONFIG_PROVENANCE in frame and (
+            measure_request_bytes is not None and measure_request_bytes() > max_request_bytes
+            or measure_request_tokens is not None and measure_request_tokens() > max_request_tokens)):
+        frame.pop(CONFIG_PROVENANCE)
+        state_message["content"] = _serialize_state_message(payload)
+    if _headcarry_mode() != "on":
+        return 0
     panel = frame.get("headcarry") if isinstance(frame, dict) else None
     if not isinstance(frame, dict) or not isinstance(panel, dict):
         return 0
@@ -2628,9 +2726,12 @@ def compose_frame_only(
     from kernel_skills import service as skills_service
     skills = skills_service()
     skill_messages = skills.messages() if skills is not None else []
+    from kernel_stateframe_message_layout import is_working_note
+    working_notes = [message for message in source_messages[_last_action_index + 1:]
+                     if is_working_note(message)][-1:]
     result = _wire_messages([
         *systems, *task_messages, state_block, *skill_messages, *current_sources, *source_notices,
-        *host_context_panels, *newest,
+        *host_context_panels, *working_notes, *newest,
         *(copy.deepcopy(dict(message)) for message in latest_exchange),
         {"role": "user", "content": VOLATILE_TAIL_MARKER},
     ], state_block)
@@ -2867,6 +2968,44 @@ def restore_report_chronology_read_admission(runtime: object, restore: object) -
             pass
 
 
+def _project_config_provenance(message: dict[str, object], messages: list[dict[str, object]], runtime: object,
+                               allocation: FrameRequestAllocation | None) -> None:
+    from kernel_host_facts import CONFIG_PROVENANCE, current_config_provenance
+    from kernel_read_receipts import enabled as allocator_enabled
+
+    try:
+        observation = current_config_provenance(_workspace_root(runtime))
+    except (FrameFit5Error, OSError, ValueError):
+        observation = None
+    if allocation is None and _legacy_source_path(None, allocator_enabled(), runtime):
+        # The legacy request fitter can trim required newest results before its
+        # late optional-row pass. Omit the advisory before that path starts.
+        observation = None
+    elif allocation is not None and observation != allocation.optional_heads.get(CONFIG_PROVENANCE):
+        observation = None
+    payload, state = _state_payload(message)
+    frame = state["framefit5"]
+    if (CONFIG_PROVENANCE in frame) == (observation is not None) and frame.get(CONFIG_PROVENANCE) == observation:
+        return
+    if observation is None:
+        frame.pop(CONFIG_PROVENANCE, None)
+        message["content"] = _serialize_state_message(payload)
+    else:
+        from kernel_read_receipts import enabled as working_set_enabled
+
+        # Price the observation independently of the redundant singleton site
+        # encoding. The working-set fitter can still choose this body without it.
+        site = frame.get("next_site")
+        if working_set_enabled() and isinstance(site, Mapping) and frame.get("open_sites") == [site]:
+            frame.pop("open_sites")
+        frame[CONFIG_PROVENANCE] = observation
+        original = message["content"]
+        message["content"] = _serialize_state_message(payload)
+        if len(json.dumps(messages, ensure_ascii=False, default=str).encode("utf-8")) > MAX_PRODUCT_BYTES:
+            message["content"] = original
+
+
+
 def assemble_framefit5_request(
         prepared: Sequence[Mapping[str, object]],
         source_messages: Sequence[Mapping[str, object]],
@@ -2882,6 +3021,7 @@ def assemble_framefit5_request(
         projection_audit: dict[str, object] | None = None,
         host_text_messages: Sequence[Mapping[str, object]] = (),
         frame_request_allocation: FrameRequestAllocation | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Build one complete FrameFit5 provider surface for prep and every recovery path."""
     consumer_memory_on = os.environ.get(
@@ -3038,6 +3178,14 @@ def assemble_framefit5_request(
         micrograph_fact = "micrograph: " + canonical_bytes(
             wire.projection()).decode("utf-8")
     result = finalize_frame_only_wire_order(result, micrograph_fact=micrograph_fact)
+    opportunity = getattr(runtime, "_plan_observation", None)
+    if opportunity is not None and opportunity.offering:
+        panel = opportunity.panel()
+        if (_PLAN_OBSERVATION_PREFIX + panel in str(result[-1].get("content"))
+                and (opportunity.current_result(runtime, result) != opportunity.result_hash
+                     or getattr(getattr(runtime, "_active_capture", None),
+                                "_capacity_retry_limits", None) is not None)):
+            result = plan_observation_tail(result, panel, add=False)
     if not allocator_on and frame_request_allocation is not None:
         from kernel_request_source_window import project_model_source_messages
 
@@ -3087,6 +3235,10 @@ def assemble_framefit5_request(
             result, runtime, owner_contract, frame_request_allocation, sources,
         )
     _fit_viable_pair(runtime, result, source_plan)
+    if getattr(runtime, "_proposition_footnotes", None) is not None:
+        if tools is None and isinstance(owner_contract, Mapping):
+            tools = owner_contract.get("admitted_tool_schemas")
+        _project_report_footnotes(result, runtime, tools, frame_request_allocation)
     if projection_audit is not None:
         projection_audit["projected_count"] = projected_count
     if unallocated:
@@ -3102,6 +3254,17 @@ def assemble_framefit5_request(
         _project_outcome_milestones(
             result, runtime, owner_contract, sources, frame_request_allocation,
         )
+    from kernel_host_facts import config_provenance_enabled
+    if config_provenance_enabled() and runtime is not None:
+        # Composition places the host frame after the system/task prefix. An
+        # unallocated frame that owns the task slot has no separate task row.
+        system_count = next(i for i, row in enumerate(result) if row.get("role") != "system")
+        task_row = task_message if isinstance(task_message, Mapping) else (
+            source_sections[0] if source_sections is not None else {})
+        frame_offset = 0 if unallocated and task_row.get("_stateframe_host_state") is True else 1
+        _project_config_provenance(result[system_count + frame_offset], result, runtime,
+                                   frame_request_allocation)
+
     return result
 
 
@@ -3479,6 +3642,76 @@ def _outcome_milestone_token_body(messages, tools, runtime, capture):
     return body
 
 
+def _project_report_footnotes(
+        messages: list[dict[str, object]], runtime: object, tools: object,
+        allocation: FrameRequestAllocation | None,
+) -> None:
+    from kernel_post_edit_refresh import (
+        FOOTNOTE_PROJECTION_PREFIX,
+        report_footnote_projection,
+    )
+
+    tail = messages[-1]
+    old = tail["content"]
+    pattern = re.compile(r"(?:^|\n\n)" + re.escape(FOOTNOTE_PROJECTION_PREFIX) + r"\[[^\n]*\](?=\n|$)")
+    bare, green = _split_host_greenfact(old)
+    if isinstance(bare, str):
+        base = pattern.sub("", bare)
+    else:
+        base = []
+        for part in bare:
+            text = part.get("text") if isinstance(part, Mapping) else part
+            if not isinstance(text, str):
+                base.append(part)
+                continue
+            content = pattern.sub("", text)
+            if content == text:
+                base.append(part)
+            elif content:
+                base.append({**part, "text": content} if isinstance(part, Mapping) else content)
+
+    def with_projection(fact: str | None) -> object:
+        addition = "\n\n" + fact if fact else ""
+        if isinstance(base, str):
+            return base + addition + (GREENFACT_TEXT if green else "")
+        return [*base, *([{"type": "text", "text": addition}] if addition else []),
+                *([{"type": "text", "text": GREENFACT_TEXT}] if green else [])]
+
+    if base != bare:
+        tail["content"] = with_projection(None)
+    if not isinstance(tools, (tuple, list)):
+        return  # Without the tool schemas there is no complete prompt to size.
+    fact = report_footnote_projection(runtime)
+    if fact is None:
+        return
+
+    from kernel_frame_allocation_capture import calibrated_estimate
+    from kernel_request_budget import FREE_STAGE, _lean_request_limits
+    from kernel_request_diet import TEMPLATE_OVERHEAD_TOKENS
+
+    capture = getattr(runtime, "_active_capture", None)
+    stage = getattr(capture, "request_budget_stage", None) or FREE_STAGE
+    body = {"messages": [*messages[:-1], {**tail, "content": with_projection(fact)}], "tools": tools}
+    byte_limit, token_limit = _lean_request_limits(body, stage)
+    frame_limit = getattr(runtime, "frame_ceiling", 0)
+    retry_limits = getattr(capture, "_capacity_retry_limits", None)
+    if retry_limits is not None:
+        byte_limit = min(byte_limit, retry_limits.max_request_bytes)
+        token_limit = min(token_limit, retry_limits.max_prompt_tokens)
+    if allocation is not None:
+        byte_limit = min(byte_limit, allocation.capacity["byte_ceiling"])
+        token_limit = min(token_limit, allocation.capacity["token_ceiling"])
+    # Size the complete envelope before adding an optional tail. Charge its full
+    # wire growth against the existing conservative estimate and leave room for
+    # provider fields and template overhead that are attached after assembly.
+    wire_growth = len(json.dumps(body["messages"][-1]).encode()) - len(json.dumps(tail).encode())
+    if (len(json.dumps(body).encode()) + 1024 <= min(byte_limit, MAX_PRODUCT_BYTES)
+            and calibrated_estimate({"messages": messages, "tools": tools}, None)
+            + wire_growth + TEMPLATE_OVERHEAD_TOKENS
+            <= min(frame_limit, token_limit)):
+        tail["content"] = body["messages"][-1]["content"]
+
+
 def _split_marker_string(content: str) -> object | None:
     if not content.startswith(VOLATILE_TAIL_MARKER):
         raise FrameFit5Error("volatile tail message lost its marker")
@@ -3758,18 +3991,14 @@ def _report_denominators_fit(
         FREE_STAGE, HARD_MAX_REQUEST_BYTES, _lean_request_limits, _request_token_meter,
     )
     from kernel_request_diet import request_tokenizer_credentials
-    from kernel_working_set_live import _source_plan_with_deferred_omissions
+    from kernel_working_set_exact import collect_byte_ceilings
+    from kernel_working_set_live import (
+        _source_plan_with_deferred_omissions, source_request_context, with_source_request_budget,
+    )
     from kernel_working_set_prepare import Measurement, _violations
     from kernel_working_set_render import domain, preview_assignment
     from kernel_working_set_snapshot import freeze_preparation
 
-    byte_limit, prompt_limit = _lean_request_limits(body, FREE_STAGE)
-    byte_limit = min(byte_limit, HARD_MAX_REQUEST_BYTES)
-    prompt_limit = min(prompt_limit, ENDPOINT_PROMPT_TOKEN_BUDGET)
-    limits = getattr(capture, "_capacity_retry_limits", None)
-    if limits is not None:
-        byte_limit = min(byte_limit, limits.max_request_bytes)
-        prompt_limit = min(prompt_limit, limits.max_prompt_tokens)
     body = compose_stable_guidance(capture, body)
     # Include the green fact in the price even when it has yet to be rendered.
     tail = body["messages"][-1]
@@ -3781,12 +4010,27 @@ def _report_denominators_fit(
     endpoint = endpoint or getattr(capture, "_tokenize_endpoint", None)
     if endpoint is None:
         return False
-    dialect = capabilities_for(endpoint, key or "", cache=RUN_CAPABILITY_CACHE).dialect
+    capabilities = capabilities_for(endpoint, key or "", cache=RUN_CAPABILITY_CACHE)
+    source_first, context = source_request_context(body, runtime, getattr(capabilities, "context_tokens", None))
+    options = {"source_first": source_first, "context_tokens": context}
+    offline_bytes, prompt_limit = _lean_request_limits(body, FREE_STAGE, **options)
+    ceilings = collect_byte_ceilings(capture, calibrated=offline_bytes)
+    if source_first:
+        exact_bytes, _ = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **options)
+        byte_limit = ceilings.exact_cap(exact_bytes)
+    else:
+        byte_limit = min(ceilings.release_cap, HARD_MAX_REQUEST_BYTES)
+        prompt_limit = min(prompt_limit, ENDPOINT_PROMPT_TOKEN_BUDGET)
+    limits = getattr(capture, "_capacity_retry_limits", None)
+    if limits is not None:
+        byte_limit = min(byte_limit, limits.max_request_bytes)
+        prompt_limit = min(prompt_limit, limits.max_prompt_tokens)
     scoped = copy.copy(runtime)
     scoped._request_source_closure = _source_plan_with_deferred_omissions(copy.deepcopy(source_plan))
     snapshot = freeze_preparation(
         body, scoped, request_id=capture.request_id, byte_cap=byte_limit,
-        prompt_limit=prompt_limit, frame_limit=runtime.frame_ceiling, dialect=dialect,
+        prompt_limit=prompt_limit, frame_limit=runtime.frame_ceiling, dialect=capabilities.dialect,
+        source_first=source_first,
         reasoning_mode=reasoning_profile(manifest=capture.journal.manifest).mode,
     )
     snapshot = replace(
@@ -3794,6 +4038,9 @@ def _report_denominators_fit(
         output_reserve=ENDPOINT_THINKING_BUDGET_TOKENS,
         safety_reserve=ENDPOINT_SAFETY_HEADROOM_TOKENS,
     )
+    if source_first:
+        snapshot = with_source_request_budget(snapshot, byte_cap=byte_limit,
+                                              prompt_limit=prompt_limit, context_tokens=context)
     modes = {slot.key: max(domain(snapshot, slot), key=lambda mode: mode.rank)
              for slot in snapshot.sources}
     live_meter = _request_token_meter(runtime, capture)
@@ -3810,6 +4057,8 @@ def _report_denominators_fit(
             return False
         projected = json.loads(preview.wire)
         tokens, method = meter.measure(projected)
+        if method == "calibrated_bytes" and len(preview.wire) > ceilings.release_cap:
+            return False
         if _violations(snapshot, preview, Measurement(tokens, token_estimate(projected), method)):
             return False
     return True
@@ -3895,6 +4144,41 @@ def _attach_arithmetic_units(messages, runtime, owner_presentation, source_plan,
                     replay_advisory=replay_advisory())
     if content is not None:
         tail["content"] = content
+_PLAN_OBSERVATION_PREFIX = "\n\n[Architecture observation] "
+
+
+def plan_observation_tail(messages: Sequence[dict], line: str, *, add: bool) -> list[dict]:
+    """Edit only the canonical tail, preserving all existing text and exchange bytes."""
+    result = copy.deepcopy(list(messages))
+    if not result or not _is_volatile_tail_message(result[-1]):
+        return result
+    tail = result[-1]
+    payload = _split_volatile_tail_content(tail["content"])
+    payload, greenfacts = _split_host_greenfact(payload)
+    if payload is not None and not isinstance(payload, str):
+        return result
+    block = _PLAN_OBSERVATION_PREFIX + line
+    content = tail["content"]
+    if not add:
+        tail["content"] = content.replace(block, "")
+    elif block not in content:
+        position = len(content) - (len(GREENFACT_TEXT) if greenfacts else 0)
+        tail["content"] = content[:position] + block + content[position:]
+    return result
+
+
+def plan_observation_wire_panel(body: Mapping[str, object], line: str) -> tuple[int, dict]:
+    """Erase the exact host panel for an equality check, including final cache layout."""
+    from kernel_cache_layout_view import semantic_messages
+
+    result = copy.deepcopy(dict(body))
+    messages = semantic_messages(result["messages"])
+    content = messages[-1].get("content") if messages else None
+    count = (content.count(_PLAN_OBSERVATION_PREFIX + line)
+             if messages and _is_volatile_tail_message(messages[-1])
+             and isinstance(content, str) else 0)
+    result["messages"] = plan_observation_tail(messages, line, add=False)
+    return count, result
 
 
 def _fit_migration_site_partition(messages, runtime, owner_contract, sources, allocation):
@@ -4280,21 +4564,43 @@ def attach_owner_protocol(
                     else _contract_evidence_pin_value(runtime))
     if isinstance(evidence_pin, str) and evidence_pin:
         protocol["evidence_pin"] = evidence_pin
+    expected_budget_digest = owner_contract.get("budget_wire_digest")
     continuation_limits = (owner_presentation.continuation_limits if owner_presentation is not None
-                           else _wire_continuation_limits(source_messages))
-    if not continuation_limits and isinstance(framefit5.get("subframe_scope"), Mapping):
-        # A scoped child can inherit a schema-only protocol. Recover the exact
-        # serialized host line first; its digest is what the owner contract pins.
-        from kernel_completion_owner import _contract_host_text
-        from kernel_lean_presentation import _runtime_continuation_limits
+                           else _wire_continuation_limits(
+                               source_messages,
+                               expected_digest=(expected_budget_digest
+                                                if isinstance(expected_budget_digest, str)
+                                                else None)))
+    if not continuation_limits:
+        # A schema-only protocol can inherit this typed host block from an
+        # earlier frame. Use its recorded host span, never a message-text marker.
+        from kernel_host_authorship import find_block, ledger_of
 
+        ledger = ledger_of(runtime)
         for source in (source_messages, result):
-            continuation_limits = next((line.strip() for line in
-                                        _contract_host_text(source).splitlines()
-                                        if line.startswith("[CONTINUATION LIMITS |")), None)
+            for message in source:
+                content = message.get("content") if isinstance(message, Mapping) else None
+                if not isinstance(content, str):
+                    continue
+                block = next((row for row in find_block(
+                    ledger, message, "continuation_limits") if row[2]), None)
+                if block is not None:
+                    continuation_limits = content[block[0]:block[1]].strip()
+                    break
             if continuation_limits:
                 break
-        if not continuation_limits:
+        if not continuation_limits and isinstance(expected_budget_digest, str):
+            # Row tracking is optional. When it is off, recover only the exact
+            # serialized value already pinned by the frozen owner contract.
+            for source in (source_messages, result):
+                continuation_limits = _wire_continuation_limits(
+                    source, expected_digest=expected_budget_digest)
+                if continuation_limits:
+                    break
+        if (not continuation_limits
+                and isinstance(framefit5.get("subframe_scope"), Mapping)):
+            from kernel_lean_presentation import _runtime_continuation_limits
+
             continuation_limits = _runtime_continuation_limits(runtime)
     if isinstance(continuation_limits, str) and continuation_limits:
         protocol["continuation_limits"] = continuation_limits
@@ -4965,7 +5271,19 @@ def validate_product_request(
     if len(messages) < system_count + 2:
         raise FrameFit5Error("frame-only request is missing task or StateFrame")
     task = messages[system_count]
-    state_message = messages[system_count + 1]
+    from kernel_read_receipts import enabled as allocator_enabled
+    active_capture = getattr(runtime, "_active_capture", None)
+    certificate = getattr(active_capture, "_working_set_certificate", None)
+    # A certificate, rather than user-message spelling, authorizes this layout.
+    certified = (allocator_enabled() and certificate is not None
+                 and (frame_selection is not None or frame_request_allocation is not None
+                      or optional_inputs is not None))
+    state_index = system_count + 1
+    if certified and certificate.snapshot.hero_source_evidence:
+        from kernel_stable_wire_ownership import request_frame_index
+
+        state_index = request_frame_index(messages, capture=active_capture)
+    state_message = messages[state_index]
     if (task.get("role") != "user"
             or not str(task.get("content") or "").startswith("Task:")):
         raise FrameFit5Error("frame-only request must place the original task after system")
@@ -5010,11 +5328,6 @@ def validate_product_request(
             _validated_bounded_action_receipt(action)
     from kernel_stateframe_capacity import validate_read_ranges, validate_coverage
 
-    from kernel_read_receipts import enabled as allocator_enabled
-    certificate = getattr(getattr(runtime, "_active_capture", None), "_working_set_certificate", None)
-    # Only a working-set certificate proves these bytes; the allocator switch alone does not.
-    certified = (allocator_enabled() and certificate is not None
-                 and (frame_selection is not None or frame_request_allocation is not None))
     if (not certified and isinstance(state_message, dict)
             and (isinstance(framefit5.get("headcarry"), Mapping) or not cache_layout_view)):
         # Any transform after the last delivery reconcile can add or remove a read carrier
@@ -5035,7 +5348,12 @@ def validate_product_request(
         verify_messages(messages, certificate)
     else:
         validate_read_ranges(framefit5, messages)
-    validate_coverage(framefit5, getattr(runtime, "_framefit_action_context", None))
+    missing_coverage = validate_coverage(
+        framefit5, getattr(runtime, "_framefit_action_context", None),
+    )
+    if missing_coverage:
+        _payload["state"] = state
+        state_message["content"] = _serialize_state_message(_payload)
     if not isinstance(framefit5.get("applied_edits"), list):
         raise FrameFit5Error("typed frame journal applied edits are missing")
     verdict = framefit5.get("last_verdict")
@@ -5187,7 +5505,14 @@ def validate_product_request(
                     raw_lines[bounds["start"] - 1:bounds["end"]]
                 ).decode("utf-8")}
                 full_site.pop("source_ref", None)
-                if site_ref_or_inline(full_site, messages) != site:
+                certified_reference = False
+                if certified and certificate.snapshot.source_first:
+                    from kernel_working_set_facts import _covered
+                    selected = dict(certificate.assignment)
+                    full = [slot for slot in certificate.snapshot.sources if selected[slot.key] == "FULL"]
+                    certified_reference = _covered(
+                        full, path, site["revision"], bounds["start"], bounds["end"])
+                if not certified_reference and site_ref_or_inline(full_site, messages) != site:
                     raise FrameFit5Error("typed next-site reference lacks matching source delivery")
     raw_read_facts = framefit5.get("read_facts", [])
     if (not isinstance(raw_read_facts, list)

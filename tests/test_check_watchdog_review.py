@@ -253,6 +253,7 @@ def test_waiting_for_shared_permit_can_outlast_the_old_admission_window(tmp_path
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("stall,cpu", [("1.5", "40"), ("nan", "40"), ("1.5", "-1")])
 def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path, monkeypatch, capsys, stall, cpu):
+    from _timeouts import scaled
     from stateframe import cli, scripted_endpoint
 
     repo = tmp_path / "repo"
@@ -278,6 +279,9 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
         {"tool": "run_tests", "required": True, "arguments": {"target": "tests/test_idle.py::test_idle"}},
         {"tool": "done", "required": True, "arguments": {"summary": "Read the value."}},
     ]}
+    # Once its three actions finish, this server repeats done. A stalled check
+    # cannot authorize submission, so bound the run to its actual script.
+    turns = len(document["steps"])
     script = scripted_endpoint.Script(document)
     invalid = stall == "nan" or cpu == "-1"
     server = scripted_endpoint.serve(script)
@@ -287,6 +291,7 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
                          f"http://127.0.0.1:{server.server_port}/v1",
                          "--test-cmd", "python -m pytest -q -s tests/test_idle.py",
                          "--test-python", sys.executable, "--protect-tests", "task",
+                         "--max-turns", str(turns), "--timeout", str(scaled(180)),
                          "--no-run-env", *(["--json"] if invalid else [])])
     finally:
         server.shutdown()
@@ -295,10 +300,13 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
     if invalid:
         result = json.loads(output.out)
         assert code == 2
+        assert not script.requests
         assert ("STATEFRAME_CHECK_STALL_SECONDS" if stall == "nan"
                 else "STATEFRAME_PUBLIC_CHECK_CPU_SECONDS") in result["error"]
         return
     result = json.loads((run_dir / "summary.json").read_text())
+    script.assert_consumed()
+    assert result["provider_sends"] == len(script.requests) == turns
     assert code == 1, result
     assert result["check_outcome"] == "no_progress", result
     for check in (result["tests_before"], result["tests_after"]):

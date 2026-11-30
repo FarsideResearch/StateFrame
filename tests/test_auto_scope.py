@@ -152,7 +152,13 @@ def test_files_that_cannot_be_in_the_row_are_not_read(tmp_path, monkeypatch, run
     (repo / "notes.md").write_text("notes\n")
     work = create(repo, tmp_path / "run" / "workspace", admit_snapshot=False)
     seen = []
-    read_text = Path.read_text
-    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (seen.append(self.name), read_text(self, *a, **k))[1])
+    original_open = Path.open
+
+    def observe_open(path, *args, **kwargs):
+        if path.parent == work.copy:
+            seen.append(path.name)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
     build_row(work, task="Update app.py.", target="app.py", runner_kind=runner_kind)
     assert "data.bin" not in seen and "notes.md" in seen

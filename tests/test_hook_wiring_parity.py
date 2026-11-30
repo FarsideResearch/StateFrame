@@ -3,8 +3,8 @@
 SF_TEST_BASELINE_IMMEDIATE may name an explicit checkout. Otherwise use the latest release named
 in the changelog and present in HEAD's history (excluding HEAD). Both sides explicitly
 disable the stable tool head and v0.4.0 final cache layout, which changes wire order: this
-parity is about hooks, not tool lists or cache layout. The allocator is also
-explicitly disabled on both sides to retain the legacy request contract.
+parity isolates hook wiring. Both sides use the release profile and disable the
+allocator to retain the legacy request contract.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _timeouts import scaled
 from acceptance._support import assert_tree_imports, tree_python
 
@@ -34,7 +35,8 @@ from tools.compare_no_mcp_requests import (
     planted_body_change_is_caught, request_id_handle_mismatches,
     release_request_schema_alignment, release_wire_id_drift,
     unbacked_result_hash_changes, wire_id_drift)
-from tools.immediate_baseline import baseline_checkout
+from tools.immediate_baseline import baseline_checkout as baseline_checkout
+from tools.released_green_recall import released_green_request_with_recall
 
 
 def _assert_journal_kinds_match_release(baseline_kinds, current_kinds):
@@ -237,31 +239,115 @@ def _without_size_counts(value):
     return value
 
 
+def _owner_menu(body):
+    [message] = [row for row in body["messages"]
+                 if (row.get("content") or "").startswith("[StateFrame]\n")]
+    return message, json.loads(message["content"].splitlines()[1])[
+        "state"]["framefit5"].get("owner_protocol", {}).get("admitted_actions")
+
+
+def _align_diet_owner_menu(old, new, before, after, previous_wire):
+    """Verify replacement of a stale owner menu and account for its exact size."""
+    if before == after:
+        return
+    from kernel_request_diet import _section_stats, _tokenization_content, _wire_bytes
+
+    aligned = copy.deepcopy(before)
+    message, old_menu = _owner_menu(aligned)
+    current_message, current_menu = _owner_menu(after)
+    assert previous_wire is not None and old_menu == _owner_menu(json.loads(previous_wire))[1]
+    assert current_menu == [tool["function"]["name"] for tool in after["tools"]]
+    assert old_menu != current_menu
+    assert old["action"] == new["action"] == "noop"
+    assert old["measure_method"] == new["measure_method"] == "tokenize"
+
+    def menu_fragment(names):
+        return '"admitted_actions":' + json.dumps(names, separators=(",", ":"))
+
+    before_fragment = menu_fragment(old_menu)
+    assert message["content"].count(before_fragment) == 1
+    message["content"] = message["content"].replace(
+        before_fragment, menu_fragment(current_menu), 1)
+    assert message == current_message and aligned == after
+    byte_delta = _wire_bytes(aligned) - _wire_bytes(before)
+    # The scripted endpoint reports four characters per token and the same
+    # template reserve on both runs.
+    token_delta = (len(_tokenization_content(aligned)) // 4
+                   - len(_tokenization_content(before)) // 4)
+    before_sections, after_sections = _section_stats(before), _section_stats(aligned)
+    assert byte_delta == after_sections["menus"]["bytes"] - before_sections["menus"]["bytes"]
+    for when in ("before", "after"):
+        old[f"request_bytes_{when}"] += byte_delta
+        field = f"request_tokens_{when}"
+        assert new[field] - old[field] == token_delta
+        old[field] += token_delta
+    # Framing estimates subtract separately rounded message and schema totals.
+    # A menu-only edit can shift that rounding residual by one token.
+    for section in old["sections"]:
+        name = section["section"]
+        if name in {"menus", "request_framing"}:
+            for when in ("before", "after"):
+                for unit in ("bytes", "tokens"):
+                    section[f"{when}_{unit}"] += (
+                        after_sections[name][unit] - before_sections[name][unit])
+
+
+def _expected_no_hooks_requests(released):
+    """The pricing script finishes on two consecutive checked repair requests."""
+    assert len(released) == 4
+    recall, = (tool for tool in json.loads(released[0])["tools"]
+               if tool["function"]["name"] == "recall_generated_artifact")
+    expected = []
+    for index, raw in enumerate(released):
+        message, _ = _owner_menu(json.loads(raw))
+        frame = json.loads(message["content"].split("\n", 1)[1])["state"]["framefit5"]
+        green = frame["last_verdict"].get("status") == "PASS"
+        assert green == (index >= 2) and frame["owner_protocol"]["route"] == "repair"
+        expected.append(released_green_request_with_recall(raw, recall) if green else raw)
+    return expected
+
+
 def _assert_diet_payloads_match_release(baseline_payloads, current_payloads,
-                                        baseline_requests, current_requests):
+                                        baseline_requests, current_requests, *, diet_inputs=None,
+                                        expected_requests=None):
     """request_diet_applied payloads name their request and record its sizes.
 
     Only the named IDs may move. Every request body's size change must be exactly its
     wire-ID length change (older releases suffixed IDs with ':<sequence>'). Size, token and
     char counts in the payload may move only for such a request, in the same direction and
-    by no more than that change; with no ID-length change they must be equal.
+    by no more than that change. The historical estimator input may also
+    replace the previous request's owner menu with its own offered actions.
     """
+    # Diet inputs precede final owner routing. Their prior menu comes from the
+    # actual released send. Use the reviewed final projection only for wire IDs.
+    if expected_requests is None:
+        expected_requests = baseline_requests
     aligned_requests = release_request_schema_alignment(
-        list(baseline_requests), list(current_requests))
+        list(expected_requests), list(current_requests))
     deltas, problems = id_length_deltas(aligned_requests, list(current_requests))
     assert not problems, problems
-    changed = changed_id_chars(list(baseline_requests), list(current_requests))
+    changed = changed_id_chars(list(expected_requests), list(current_requests))
     assert len(baseline_payloads) == len(current_payloads)
+    if diet_inputs is not None:
+        before_inputs, after_inputs = diet_inputs
+        assert len(before_inputs) == len(after_inputs) == len(baseline_payloads)
     for index, (old, new) in enumerate(zip(baseline_payloads, current_payloads)):
         delta = deltas[index] if index < len(deltas) else 0
         chars = changed[index] if index < len(changed) else 0
         old = copy.deepcopy(old)
+        if diet_inputs is not None:
+            before_step, before_id, before_body = before_inputs[index]
+            after_step, after_id, after_body = after_inputs[index]
+            assert (before_step, before_id) == (old["step"], old["request_id"])
+            assert (after_step, after_id) == (new["step"], new["request_id"])
+            _align_diet_owner_menu(old, new, before_body, after_body,
+                                   baseline_requests[index - 1] if index else None)
         if index < len(aligned_requests):
-            schema_bytes = len(aligned_requests[index]) - len(baseline_requests[index])
+            schema_bytes = len(aligned_requests[index]) - len(expected_requests[index])
             if schema_bytes:
                 from kernel_context import token_estimate
 
-                old_tools = json.loads(baseline_requests[index])["tools"]
+                old_tools = json.loads(expected_requests[index])["tools"]
                 new_tools = json.loads(current_requests[index])["tools"]
                 schema_tokens = token_estimate(new_tools) - token_estimate(old_tools)
                 for field in ("request_bytes_before", "request_bytes_after"):
@@ -330,6 +416,38 @@ def test_release_diet_counts_allow_only_verified_schema_effects():
                                             [baseline_request], [current_request])
 
 
+def test_diet_owner_menu_alignment_rejects_unrelated_input_changes():
+    def request(names, *, task="same task"):
+        frame = {"state": {"framefit5": {"owner_protocol": {"admitted_actions": names}}}}
+        return {"messages": [{"role": "user", "content": task},
+                             {"role": "user", "content": "[StateFrame]\n"
+                              + json.dumps(frame, separators=(",", ":"))}],
+                "tools": [{"function": {"name": "read"}}]}
+
+    previous = json.dumps(request(["edit"])).encode()
+    before = request(["edit"])
+    after = request(["read"])
+    audit = {"action": "noop", "measure_method": "tokenize",
+             "request_bytes_before": 100, "request_bytes_after": 100,
+             "request_tokens_before": 20, "request_tokens_after": 20,
+             "sections": [{"section": "menus", "before_bytes": 80, "after_bytes": 80,
+                           "before_tokens": 10, "after_tokens": 10}]}
+    _align_diet_owner_menu(copy.deepcopy(audit), audit, before, after, previous)
+    with pytest.raises(AssertionError):
+        _align_diet_owner_menu(copy.deepcopy(audit), audit, before,
+                               request(["read"], task="different task"), previous)
+    with pytest.raises(AssertionError):
+        _align_diet_owner_menu(copy.deepcopy(audit), audit, before, request(["done"]), previous)
+    # Only the previous physical release menu can explain the stale estimator
+    # input. The final owner projection may already carry the current menu.
+    with pytest.raises(AssertionError):
+        _align_diet_owner_menu(copy.deepcopy(audit), audit, before, after,
+                               json.dumps(after).encode())
+    wrong_count = {**audit, "request_tokens_after": 21}
+    with pytest.raises(AssertionError):
+        _align_diet_owner_menu(copy.deepcopy(audit), wrong_count, before, after, previous)
+
+
 def _assert_only_wire_ids_moved(baseline_requests, current_requests, current_run=None,
                                 baseline_run=None):
     """The receipt-determinism change (11-03) moved request_id and the receipt IDs that are
@@ -352,7 +470,7 @@ RUNNER_SPEC_FIELDS = {"check_cmd", "check_source", "protect_tests",
 pytestmark = pytest.mark.host_sandbox
 
 
-def _write_launchers(launcher: Path, wrapper: Path) -> None:
+def _write_launchers(launcher: Path, wrapper: Path, *, record_diet=False) -> None:
     launcher.write_text(
         "import secrets, subprocess, sys\n"
         "from stateframe import cli\n"
@@ -380,11 +498,31 @@ def _write_launchers(launcher: Path, wrapper: Path) -> None:
         "subprocess.Popen = traced_popen\n"
         "raise SystemExit(cli.main(args))\n"
     )
+    observer = """\
+import builtins
+from functools import wraps
+from pathlib import Path
+original_import = builtins.__import__
+def observe_diet_import(name, *args, **kwargs):
+    module = original_import(name, *args, **kwargs)
+    if name == 'kernel_request_diet' and hasattr(module, 'apply_diet'):
+        original_diet = module.apply_diet
+        builtins.__import__ = original_import
+        @wraps(original_diet)
+        def observe_diet(body, **options):
+            with Path(trace).with_suffix('.diet.jsonl').open('a', encoding='utf-8') as target:
+                print(json.dumps([options['step'], options['request_id'], body]), file=target)
+            return original_diet(body, **options)
+        module.apply_diet = observe_diet
+    return module
+builtins.__import__ = observe_diet_import
+""" if record_diet else ""
     wrapper.write_text(
         "import json, os, runpy, sys\n"
         "child, run, trace = sys.argv[1:]\n"
         "sys.path.insert(0, os.path.dirname(child))\n"
         "sys.argv = [child, run]\n"
+        + observer +
         "try:\n"
         "    runpy.run_path(child, run_name='__main__')\n"
         "finally:\n"
@@ -396,6 +534,7 @@ def _write_launchers(launcher: Path, wrapper: Path) -> None:
 def _run_checkout(
     checkout: Path, repo: Path, run: Path, launcher: Path, wrapper: Path, trace: Path,
     *, stable_tool_head: str | None, final_cache_layout: str | None,
+    profile_reference: Path,
     slots: list[int] | None = None,
 ):
     python = tree_python(checkout / "src",
@@ -409,6 +548,7 @@ def _run_checkout(
     server = serve(script)
     environment = dict(os.environ)
     environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
+    environment.pop("LLAMA_CPP_TOKENIZE_URL", None)
     environment.pop("PYTHONPATH", None)
     environment.pop("STATEFRAME_STABLE_TOOL_HEAD", None)
     if stable_tool_head is not None:
@@ -417,7 +557,8 @@ def _run_checkout(
     if final_cache_layout is not None:
         environment["STATEFRAME_FINAL_CACHE_LAYOUT"] = final_cache_layout
     try:
-        _assert_parity_endpoint_shape(f"http://127.0.0.1:{server.server_port}", slots)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        _assert_parity_endpoint_shape(origin, slots)
         command = [
             python,
             str(launcher),
@@ -429,7 +570,7 @@ def _run_checkout(
             "--task",
             "Fix the pricing code so the tests pass.",
             "--endpoint",
-            f"http://127.0.0.1:{server.server_port}/v1",
+            f"{origin}/v1",
             "--model",
             "scripted",
             "--run-dir",
@@ -439,6 +580,7 @@ def _run_checkout(
             "--max-turns",
             "16",
             "--quiet",
+            *historical_profile_args(checkout, profile_reference, environment),
         ]
         result = subprocess.run(
             command, env=environment, capture_output=True, text=True, timeout=scaled(240)
@@ -467,6 +609,12 @@ def _run_checkout(
             if (run / "tool-tape.jsonl").exists()
             else None
         )
+        diet_trace = trace.with_suffix(".diet.jsonl")
+        diet_inputs = ([json.loads(line) for line in diet_trace.read_text().splitlines()]
+                       if diet_trace.is_file() else [])
+        if diet_inputs:
+            assert all(event.get("tokenize_route") == origin
+                       for event in events if event["kind"] == "request_diet_applied")
         return (
             requests,
             kinds,
@@ -474,13 +622,14 @@ def _run_checkout(
             set(json.loads((run / "spec.json").read_text())),
             json.loads(trace.read_text()),
             diet_payloads,
+            diet_inputs,
         )
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_no_hooks_raw_requests_and_journal_match_release(tmp_path, baseline_checkout, must_run_witness):
+def test_no_hooks_raw_requests_and_journal_match_release(tmp_path, baseline_checkout, must_run_witness):  # noqa: F811
     assert (baseline_checkout / "src/stateframe/runner.py").is_file()
     repo = tmp_path / "repo"
     source = CURRENT / "examples/discount_bug"
@@ -489,27 +638,29 @@ def test_no_hooks_raw_requests_and_journal_match_release(tmp_path, baseline_chec
     shutil.copytree(source, repo)
     launcher = tmp_path / "launcher.py"
     wrapper = tmp_path / "child_wrapper.py"
-    _write_launchers(launcher, wrapper)
+    _write_launchers(launcher, wrapper, record_diet=True)
     run = tmp_path / "run"
     baseline = _run_checkout(
         baseline_checkout, repo, run, launcher, wrapper, tmp_path / "baseline_modules.json",
-        stable_tool_head="off", final_cache_layout="off",
+        stable_tool_head="off", final_cache_layout="off", profile_reference=baseline_checkout,
     )
     run.rename(tmp_path / "baseline_run")
     _assert_unpinned_without_degradation(tmp_path / "baseline_run")
     current = _run_checkout(
         CURRENT, repo, run, launcher, wrapper, tmp_path / "current_modules.json",
-        stable_tool_head="off", final_cache_layout="off",
+        stable_tool_head="off", final_cache_layout="off", profile_reference=baseline_checkout,
     )
     _assert_unpinned_without_degradation(run)
-    _assert_only_wire_ids_moved(baseline[0], current[0], run, tmp_path / "baseline_run")
+    expected = _expected_no_hooks_requests(baseline[0])
+    _assert_only_wire_ids_moved(expected, current[0], run, tmp_path / "baseline_run")
     _assert_journal_kinds_match_release(baseline[1], current[1])
     assert current[2] == baseline[2]
     _assert_run_spec_matches_release(baseline[3], current[3], run)
     _assert_finished_diff_matches_release(tmp_path / "baseline_run", run)
     _assert_proven_fixture_capabilities(run)
     assert current[5], "fixture did not exercise request-diet journal payloads"
-    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0])
+    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0],
+                                        diet_inputs=(baseline[6], current[6]), expected_requests=expected)
     assert "hooks" not in current[3]
     assert not {
         "kernel_hooks",
@@ -528,7 +679,7 @@ def test_no_hooks_raw_requests_and_journal_match_release(tmp_path, baseline_chec
     )
 
 
-def test_no_hooks_regular_stateframe_file_matches_release(tmp_path, baseline_checkout, must_run_witness):
+def test_no_hooks_regular_stateframe_file_matches_release(tmp_path, baseline_checkout, must_run_witness):  # noqa: F811
     repo = tmp_path / "repo"
     import shutil
 
@@ -536,22 +687,26 @@ def test_no_hooks_regular_stateframe_file_matches_release(tmp_path, baseline_che
     (repo / ".stateframe").write_text("ordinary repository data", encoding="utf-8")
     launcher = tmp_path / "launcher.py"
     wrapper = tmp_path / "child_wrapper.py"
-    _write_launchers(launcher, wrapper)
+    _write_launchers(launcher, wrapper, record_diet=True)
     run = tmp_path / "run"
     baseline = _run_checkout(baseline_checkout, repo, run, launcher, wrapper, tmp_path / "baseline.json",
-                             stable_tool_head="off", final_cache_layout="off")
+                             stable_tool_head="off", final_cache_layout="off",
+                             profile_reference=baseline_checkout)
     run.rename(tmp_path / "baseline_run")
     _assert_unpinned_without_degradation(tmp_path / "baseline_run")
     current = _run_checkout(CURRENT, repo, run, launcher, wrapper, tmp_path / "current.json",
-                            stable_tool_head="off", final_cache_layout="off")
+                            stable_tool_head="off", final_cache_layout="off",
+                            profile_reference=baseline_checkout)
     _assert_unpinned_without_degradation(run)
-    _assert_only_wire_ids_moved(baseline[0], current[0], run, tmp_path / "baseline_run")
+    expected = _expected_no_hooks_requests(baseline[0])
+    _assert_only_wire_ids_moved(expected, current[0], run, tmp_path / "baseline_run")
     _assert_journal_kinds_match_release(baseline[1], current[1])
     assert current[2] == baseline[2]
     _assert_run_spec_matches_release(baseline[3], current[3], run)
     _assert_finished_diff_matches_release(tmp_path / "baseline_run", run)
     _assert_proven_fixture_capabilities(run)
-    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0])
+    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0],
+                                        diet_inputs=(baseline[6], current[6]), expected_requests=expected)
     for compared_run in (tmp_path / "baseline_run", run):
         assert (compared_run / "workspace" / ".stateframe").read_bytes() == b"ordinary repository data"
     must_run_witness.record_parity(
@@ -563,40 +718,45 @@ def test_no_hooks_regular_stateframe_file_matches_release(tmp_path, baseline_che
 
 
 def test_no_hooks_real_shaped_llama_keeps_automatic_pin_and_release_bytes(
-    tmp_path, baseline_checkout,
+    tmp_path, baseline_checkout,  # noqa: F811
 ):
-    """An idle /slots response pins the default profile on both release and candidate."""
+    """An idle /slots response pins a slot on both release and candidate."""
     import shutil
 
     repo = tmp_path / "repo"
     shutil.copytree(CURRENT / "examples/discount_bug", repo)
     launcher = tmp_path / "launcher.py"
     wrapper = tmp_path / "child_wrapper.py"
-    _write_launchers(launcher, wrapper)
+    _write_launchers(launcher, wrapper, record_diet=True)
     run = tmp_path / "run"
     baseline = _run_checkout(
         baseline_checkout, repo, run, launcher, wrapper, tmp_path / "baseline.json",
         stable_tool_head="off", final_cache_layout="off", slots=[65536],
+        profile_reference=baseline_checkout,
     )
     _assert_automatic_idle_pin(run, baseline[0])
     run.rename(tmp_path / "baseline_run")
     current = _run_checkout(
         CURRENT, repo, run, launcher, wrapper, tmp_path / "current.json",
         stable_tool_head="off", final_cache_layout="off", slots=[65536],
+        profile_reference=baseline_checkout,
     )
     _assert_automatic_idle_pin(run, current[0])
-    _assert_only_wire_ids_moved(baseline[0], current[0], run, tmp_path / "baseline_run")
+    expected = _expected_no_hooks_requests(baseline[0])
+    _assert_only_wire_ids_moved(expected, current[0], run, tmp_path / "baseline_run")
     _assert_journal_kinds_match_release(baseline[1], current[1])
     assert "provider_feature_degraded" not in current[1]
     _assert_run_spec_matches_release(baseline[3], current[3], run)
     _assert_finished_diff_matches_release(tmp_path / "baseline_run", run)
-    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0])
+    _assert_diet_payloads_match_release(baseline[5], current[5], baseline[0], current[0],
+                                        diet_inputs=(baseline[6], current[6]), expected_requests=expected)
 
 
 def _resume_checkout(checkout: Path, repo: Path, run: Path, launcher: Path,
                      wrapper: Path, trace: Path, *,
                      stable_tool_head: str | None,
-                     final_cache_layout: str | None) -> tuple[list[bytes], list[bytes], list[str]]:
+                     final_cache_layout: str | None,
+                     profile_reference: Path) -> tuple[list[bytes], list[bytes], list[str]]:
     python = tree_python(checkout / "src",
                          run.parent / f"{run.name}-{checkout.name}-python")
     assert_tree_imports(python, checkout / "src", Path(checkout.anchor))
@@ -639,7 +799,8 @@ def _resume_checkout(checkout: Path, repo: Path, run: Path, launcher: Path,
     command = [python, str(launcher), str(wrapper), str(trace), "run",
                "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
                "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
-               "--test-python", sys.executable, "--max-turns", "16", "--quiet"]
+               "--test-python", sys.executable, "--max-turns", "16", "--quiet",
+               *historical_profile_args(checkout, profile_reference, environment)]
     process = None
     try:
         process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,
@@ -686,7 +847,7 @@ def _resume_checkout(checkout: Path, repo: Path, run: Path, launcher: Path,
         server.server_close()
 
 
-def test_no_hooks_resume_rebuilt_requests_match_release(tmp_path, baseline_checkout, must_run_witness):
+def test_no_hooks_resume_rebuilt_requests_match_release(tmp_path, baseline_checkout, must_run_witness):  # noqa: F811
     import shutil
 
     repo = tmp_path / "repo"
@@ -696,15 +857,18 @@ def test_no_hooks_resume_rebuilt_requests_match_release(tmp_path, baseline_check
     _write_launchers(launcher, wrapper)
     run = tmp_path / "run"
     baseline = _resume_checkout(baseline_checkout, repo, run, launcher, wrapper, tmp_path / "baseline.json",
-                                stable_tool_head="off", final_cache_layout="off")
+                                stable_tool_head="off", final_cache_layout="off",
+                                profile_reference=baseline_checkout)
     run.rename(tmp_path / "baseline_run")
     current = _resume_checkout(CURRENT, repo, run, launcher, wrapper, tmp_path / "current.json",
-                               stable_tool_head="off", final_cache_layout="off")
+                               stable_tool_head="off", final_cache_layout="off",
+                               profile_reference=baseline_checkout)
     # current/baseline are (original, rebuilt) request lists; resume parity inside one
-    # version stays byte-exact (asserted in _resume_checkout), across versions only IDs move.
+    # version stays byte-exact (asserted in _resume_checkout), even before the green menu.
     _assert_only_wire_ids_moved(baseline[0], current[0])
     baseline_run = tmp_path / "baseline_run"
-    _assert_only_wire_ids_moved(baseline[1], current[1], run, baseline_run)
+    expected = _expected_no_hooks_requests(baseline[1])
+    _assert_only_wire_ids_moved(expected, current[1], run, baseline_run)
     _assert_journal_kinds_match_release(
         [event["kind"] for event in measurement_events(baseline_run)],
         [event["kind"] for event in measurement_events(run)],

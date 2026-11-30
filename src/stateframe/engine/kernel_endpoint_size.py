@@ -7,11 +7,18 @@ from dataclasses import dataclass
 
 CONTEXT_ENV = "STATEFRAME_CONTEXT_TOKENS"
 PROMPT_ENV = "STATEFRAME_PROMPT_BUDGET"
+HERO_OUTPUT_ENV = "STATEFRAME_HERO_OUTPUT_TOKENS"
+HERO_EXPECTED_OUTPUT_ENV = "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"
+HERO_MIN_OUTPUT_ENV = "STATEFRAME_HERO_MIN_OUTPUT_TOKENS"
+DEFAULT_HERO_OUTPUT_TOKENS = 48_000
+DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS = 36_000
+DEFAULT_HERO_MIN_OUTPUT_TOKENS = 16_000
 DEFAULT_CONTEXT_TOKENS = 65_536
 DEFAULT_PROMPT_BUDGET = 33_344
 DEFAULT_OUTPUT_TOKENS = 24_000
 DEFAULT_THINKING_TOKENS = 4_096
 DEFAULT_SAFETY_TOKENS = 4_096
+HERO_MARGIN_TOKENS = 1_024
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,8 @@ class EndpointSize:
     safety_tokens: int
     configured: bool
     budget_explicit: bool = False
+    expected_output_tokens: int | None = None
+    minimum_output_tokens: int | None = None
 
     def run_config(self) -> dict[str, int | bool]:
         return {"context_tokens": self.context_tokens,
@@ -33,6 +42,8 @@ class EndpointSize:
         if not self.configured:
             return None
         source = ("budget set explicitly" if self.budget_explicit else
+                  f"budget derived from {self.expected_output_tokens:,} expected output tokens"
+                  if self.expected_output_tokens is not None else
                   f"budget derived from slot at {DEFAULT_PROMPT_BUDGET}/{DEFAULT_CONTEXT_TOKENS}")
         return (f"Context: slot {self.context_tokens} tokens, prompt budget "
                 f"{self.prompt_budget} tokens ({source})")
@@ -58,25 +69,68 @@ def resolve_endpoint_size(environment: Mapping[str, str] | None = None) -> Endpo
     budget_set = PROMPT_ENV in source
     context = (_positive_integer(CONTEXT_ENV, source[CONTEXT_ENV]) if context_set
                else DEFAULT_CONTEXT_TOKENS)
-    budget = (_positive_integer(PROMPT_ENV, source[PROMPT_ENV]) if budget_set
-              else context * DEFAULT_PROMPT_BUDGET // DEFAULT_CONTEXT_TOKENS)
     output = context * DEFAULT_OUTPUT_TOKENS // DEFAULT_CONTEXT_TOKENS
     thinking = context * DEFAULT_THINKING_TOKENS // DEFAULT_CONTEXT_TOKENS
     safety = context * DEFAULT_SAFETY_TOKENS // DEFAULT_CONTEXT_TOKENS
-    if context_set or budget_set:
+    hero = HERO_OUTPUT_ENV in source or HERO_EXPECTED_OUTPUT_ENV in source
+    expected = None
+    minimum_output = None
+    legacy_maximum = context - output - thinking - safety
+    maximum = legacy_maximum
+    if hero:
+        output = _positive_integer(
+            HERO_OUTPUT_ENV, source.get(HERO_OUTPUT_ENV, str(DEFAULT_HERO_OUTPUT_TOKENS)))
+        expected = _positive_integer(HERO_EXPECTED_OUTPUT_ENV, source.get(
+            HERO_EXPECTED_OUTPUT_ENV, str(DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS)))
+        expected = hero_expected_output_for_context(expected, context)
+        minimum_output = _positive_integer(HERO_MIN_OUTPUT_ENV, source.get(
+            HERO_MIN_OUTPUT_ENV, str(DEFAULT_HERO_MIN_OUTPUT_TOKENS)))
+        thinking, safety = 0, hero_margin_for_context(context)
+        maximum = context - expected - safety
+    budget = (_positive_integer(PROMPT_ENV, source[PROMPT_ENV]) if budget_set
+              else maximum if hero else context * DEFAULT_PROMPT_BUDGET // DEFAULT_CONTEXT_TOKENS)
+    # An explicit prompt ceiling can spend the historical prompt allocation.
+    # The provider can stop generation at the context boundary.
+    if hero and budget_set:
+        maximum = max(maximum, legacy_maximum)
+    if context_set or budget_set or hero:
         # The task-dependent protected minimum is measured on the assembled
         # candidate by FrameFit5; its selection ceiling is not that minimum.
         if budget < 1:
             raise ValueError(f"{CONTEXT_ENV}={context} derives a prompt budget below "
                              "the minimum 1 token. Increase it or unset it.")
-        maximum = context - output - thinking - safety
         if budget > maximum:
             raise ValueError(f"{PROMPT_ENV}={budget} exceeds the maximum {maximum} "
                              f"tokens for {CONTEXT_ENV}={context} after reserving "
-                             f"{output + thinking + safety} tokens. Set it to at most "
+                             f"{context - maximum} tokens. Set it to at most "
                              f"{maximum} or unset it.")
     return EndpointSize(context, budget, output, thinking, safety,
-                        context_set or budget_set, budget_set)
+                        context_set or budget_set, budget_set, expected, minimum_output)
+
+
+def hero_expected_output_for_context(expected: int, context: int) -> int:
+    if context < DEFAULT_CONTEXT_TOKENS:
+        return min(expected, context * DEFAULT_OUTPUT_TOKENS // DEFAULT_CONTEXT_TOKENS)
+    return expected
+
+
+def hero_margin_for_context(context: int) -> int:
+    if context < DEFAULT_CONTEXT_TOKENS:
+        return 2 * (context * DEFAULT_SAFETY_TOKENS // DEFAULT_CONTEXT_TOKENS)
+    return HERO_MARGIN_TOKENS
+
+
+def _legacy_endpoint_size(size: EndpointSize) -> EndpointSize:
+    """Keep non-HERO requests on their own capacity envelope."""
+    if size.expected_output_tokens is None:
+        return size
+    values = {CONTEXT_ENV: os.environ[CONTEXT_ENV]} if CONTEXT_ENV in os.environ else {}
+    legacy = resolve_endpoint_size(values)
+    ceiling = legacy.context_tokens - legacy.output_tokens - legacy.thinking_tokens - legacy.safety_tokens
+    if size.budget_explicit and size.prompt_budget <= ceiling:
+        return resolve_endpoint_size({**values, PROMPT_ENV: str(size.prompt_budget)})
+    return legacy
 
 
 ENDPOINT_SIZE = resolve_endpoint_size()
+LEGACY_ENDPOINT_SIZE = _legacy_endpoint_size(ENDPOINT_SIZE)

@@ -1310,14 +1310,38 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
     def masked(text: str) -> str:
         return mask_volatile(text) if isinstance(text, str) else text
 
-    def recorded_check(index: int) -> dict | None:
+    def recorded_check(index: int) -> tuple[dict | None, str | None]:
         path = None if recorded_dir is None else recorded_dir / f"{index:04d}.json.z"
-        if path is None or not path.is_file():
-            return None
+        if path is None:
+            return None, "archive_unavailable"
         try:
-            return json.loads(zlib.decompress(path.read_bytes()))
+            if not path.is_file():
+                return None, "missing"
+            record = json.loads(zlib.decompress(path.read_bytes()))
         except (OSError, ValueError, zlib.error):
-            return None
+            return None, "unreadable"
+        if not isinstance(record, dict) or record.get("check") != index:
+            return None, "invalid_record"
+        return record, None
+
+    def note_archive_lookup_failure(index: int, reason: str, *, rerun_completed: bool) -> None:
+        runtime = ACTIVE_RUNTIME.get()
+        journal = getattr(runtime, "journal", None)
+        journal_emit = getattr(journal, "emit", None)
+        if not callable(journal_emit):
+            return
+        try:
+            journal_emit(
+                "check_replay_archive_lookup_failed",
+                producer="stateframe.check_recorder",
+                event_schema="stateframe-check-replay-archive-lookup-failed/1",
+                check=index,
+                reason=reason,
+                rerun=True,
+                rerun_completed=rerun_completed,
+            )
+        except Exception:  # noqa: BLE001 - diagnostics cannot replace the check result
+            pass
 
     def check_binding(index, argv, root):
         runtime = ACTIVE_RUNTIME.get()
@@ -1341,15 +1365,19 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
         index = counter["n"] + 1
         comparing = substitution["enabled"] and replayer is not None and (
             replayer.active or replayer.pending is not None)
-        previous = recorded_check(index) if comparing else None
+        previous, lookup_failure = recorded_check(index) if comparing else (None, None)
         try:
             # Checks can write files. Replay must run the effect and compare
             # its terminal facts before it can use the recorded evidence.
             result = original(command, root, **kwargs)
         except Exception:
+            if lookup_failure is not None:
+                note_archive_lookup_failure(index, lookup_failure, rerun_completed=False)
             if previous is not None and previous.get("execution_stop") is not None:
                 divergence(index)
             raise
+        if lookup_failure is not None:
+            note_archive_lookup_failure(index, lookup_failure, rerun_completed=True)
         try:
             return record_and_match(command, root, result, previous, comparing)
         except Exception as error:  # noqa: BLE001 - disk full, unexpected result shape: pass the result through
@@ -1365,6 +1393,10 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
                   "returncode": completed.returncode,
                   "stdout": completed.stdout if isinstance(completed.stdout, str) else None,
                   "stderr": completed.stderr if isinstance(completed.stderr, str) else None}
+        runtime = ACTIVE_RUNTIME.get()
+        execution_id = getattr(runtime, "_pending_check_execution_id", None)
+        if execution_id is not None:
+            record["execution_id"] = execution_id
         stop = validate_execution_stop(getattr(result, "execution_stop", None))
         if stop is not None:
             record.update(execution_stop=stop, check_binding=check_binding(index, record["argv"], root))
@@ -1398,6 +1430,22 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
                      zlib.compress(json.dumps(record).encode("utf-8")))
         return result
 
+    def restore_recorded_checks(records: list[dict]) -> None:
+        """Carry skipped intake artifacts forward and consume their replay ordinals."""
+        for record in sorted(records, key=lambda row: row["check"]):
+            index = record["check"]
+            if index <= counter["n"]:
+                continue
+            try:
+                atomic_bytes(folder / f"{index:04d}.json.z",
+                             zlib.compress(json.dumps(record).encode("utf-8")))
+            except OSError as error:
+                emit("check_recorder_off", reason=f"{type(error).__name__}: {error}"[:200])
+                counter["on"] = False
+                return
+            counter["n"] = index
+
+    run_sandboxed.restore_recorded_checks = restore_recorded_checks
     policy.run_sandboxed = run_sandboxed
 
 
@@ -1938,7 +1986,8 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
         baseline = {"endpoint": base, "model": spec["model"],
                     "api_key_env": spec.get("api_key_env"),
                     "temperature": float(environment.get("REACT_TEMP", 1.0)),
-                    "max_tokens": int(environment.get("REACT_MAX_OUTPUT_TOKENS", 24000)),
+                    "max_tokens": int(environment.get("STATEFRAME_HERO_OUTPUT_TOKENS",
+                                                      environment.get("REACT_MAX_OUTPUT_TOKENS", 24000))),
                     "timeout_s": float(environment.get("REACT_REQUEST_TIMEOUT_S", 1800)),
                     "slot": (spec.get("prompt_cache_slot") or {}).get("slot"),
                     "context_tokens": int(environment.get("STATEFRAME_CONTEXT_TOKENS", 65536))}

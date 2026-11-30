@@ -559,14 +559,19 @@ def test_packet_is_delivered_whole_while_parent_is_probing(monkeypatch):
 
 
 @pytest.mark.host_sandbox
-def test_body_finished_during_slow_probe_gets_queue_wait(monkeypatch):
+@pytest.mark.parametrize("prior_verdict", [True, False], ids=["healthy-before-cap", "first-verdict-late"])
+def test_body_finished_during_slow_probe_gets_queue_wait(monkeypatch, prior_verdict):
     started = time.monotonic()
     deadline = started + 0.5
     child = _ScriptedQueueChild(deadline)
     waits = []
     probe_started = threading.Event()
+    healthy = []
 
     def slow_probe(*_args):
+        if prior_verdict and not healthy:
+            healthy.append(time.monotonic())
+            return 200
         probe_started.set()
         child.finish_body(time.monotonic())
         threading.Event().wait(max(0, deadline + 0.02 - time.monotonic()))
@@ -574,11 +579,20 @@ def test_body_finished_during_slow_probe_gets_queue_wait(monkeypatch):
 
     monkeypatch.setattr(kernel_bounded_http.subprocess, "Popen", lambda *_args, **_kwargs: child)
     monkeypatch.setattr(kernel_bounded_http, "_probe_liveness", slow_probe)
-    assert kernel_bounded_http.request_bytes(
-        BODY, "http://127.0.0.1:1/v1", "", deadline=deadline,
-        run_deadline=started + 2, socket_timeout=2, liveness_timeout=0.15,
-        record_queue_wait=lambda *values: waits.append(values)) == REPLY
-    assert probe_started.is_set() and waits and waits[0][0] > 0
+    def send():
+        return kernel_bounded_http.request_bytes(
+            BODY, "http://127.0.0.1:1/v1", "", deadline=deadline,
+            run_deadline=started + 2, socket_timeout=2, liveness_timeout=0.45,
+            record_queue_wait=lambda *values: waits.append(values))
+
+    if prior_verdict:
+        assert send() == REPLY
+        assert healthy[0] < deadline and waits and waits[0][0] > 0
+    else:
+        with pytest.raises(TimeoutError):
+            send()
+        assert not waits
+    assert probe_started.is_set()
     attempt, completed_at = kernel_bounded_http._body_completion_state(child.marker, 0, None)
     assert attempt == 1 and completed_at is not None and completed_at < deadline
 

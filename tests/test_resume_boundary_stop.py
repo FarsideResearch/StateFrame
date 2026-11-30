@@ -9,6 +9,7 @@ from threading import Thread
 import pytest
 
 from _journal import measurement_events
+from _stateframe_home import isolated_stateframe_home
 from stateframe.resume import assess
 from stateframe.scripted_endpoint import Script, make_handler
 from test_final_cache_layout_host import (
@@ -40,6 +41,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(child).parent / 'engine'))
 import kernel_final_wire_allocation as allocation
 import kernel_wire_truth_gate as truth
+import kernel_stateframe_runtime as runtime_module
+from kernel_boundary_recovery import BoundaryRecoveryMenuConflict
 
 build = allocation.build_qualified_request
 evaluate = truth.evaluate_wire
@@ -61,19 +64,39 @@ def evaluate_request(*args, **kwargs):
 
 allocation.build_qualified_request = build_request
 truth.evaluate_wire = evaluate_request
+prepare_request_replacement = runtime_module.StateFrameRuntime.prepare_request_replacement
+
+def fail_configured_replacement(self, capture, *args, **kwargs):
+    if {case!r} != 'turn-limit' and capture.step == 5:
+        raise BoundaryRecoveryMenuConflict(
+            'owner recovery menu excludes a required read route',
+            code='owner_menu_excludes_required_read')
+    return prepare_request_replacement(self, capture, *args, **kwargs)
+
+runtime_module.StateFrameRuntime.prepare_request_replacement = fail_configured_replacement
 runpy.run_path(child, run_name='__main__')
 ''')
-    environment = {**_scripted_environment(ROOT), "STATEFRAME_WORKING_SET_ALLOCATOR": "on"}
+    environment = {
+        **_scripted_environment(ROOT),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_WORKING_SET_ALLOCATOR": "on",
+    }
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(script))
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
 
     def cli(*args):
-        result = subprocess.run(
-            [sys.executable, str(launcher), str(wrapper), *args], env=environment,
-            capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS,
-        )
+        try:
+            result = subprocess.run(
+                [sys.executable, str(launcher), str(wrapper), *args], env=environment,
+                capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            step = args[0] if args else "StateFrame child"
+            raise AssertionError(
+                f"StateFrame {step} subprocess did not reach a terminal result before timeout"
+            ) from error
         return result, result.stdout + result.stderr + (run / "engine.log").read_text()
 
     def terminal():
@@ -99,6 +122,14 @@ runpy.run_path(child, run_name='__main__')
             return
         assert before["reason_code"] == "boundary_unrecoverable", before
         assert blocks() and sent == 5, detail
+        events = measurement_events(run)
+        assert any(row.get("kind") == "boundary_failure"
+                   and row.get("error_class") == "BoundaryRecoveryMenuConflict"
+                   for row in events), detail
+        terminal_event = next(row for row in events
+                              if row.get("kind") == "boundary_recovery_terminal")
+        assert terminal_event["configuration_error"] is True, detail
+        assert terminal_event["recovery_attempted"] is True, detail
         if case == "stop":
             refused, detail = cli("resume", str(run), "--endpoint", endpoint, "--quiet", "--max-turns", "8")
             assert refused.returncode == 2, detail
@@ -113,4 +144,5 @@ runpy.run_path(child, run_name='__main__')
     finally:
         server.shutdown()
         server.server_close()
-        thread.join()
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "scripted resume provider shutdown step was not reached"

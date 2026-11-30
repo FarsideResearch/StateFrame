@@ -140,7 +140,8 @@ def read_is_owed(fact: Mapping[str, object] | object,
 
 def result_note(measurement: object, identity: str, generation: str | None,
                 revision: object, action: object, *,
-                requested_range: object = None, effective_range: object = None) -> str | None:
+                requested_range: object = None, effective_range: object = None,
+                content_present: bool = True) -> str | None:
     """Remember bounded page identities, never source text."""
     owner = getattr(measurement, "owner", None)
     if owner is not None:
@@ -183,15 +184,17 @@ def result_note(measurement: object, identity: str, generation: str | None,
         if active and (failure_key is not None or len(previous) < 4
                        or previous[3] is None):
             seen[identity] = (*key, previous[2], failure_key, request_id)
-        if active and prior_request and (prior_request != request_id
-                                         or not has_provider_number):
+        if content_present and active and prior_request and (prior_request != request_id
+                                                            or not has_provider_number):
             assertion = (f" current failing assertion: {failure['assertion']}."
                          if failure_key is not None and len(previous) > 3
                          and previous[3] == failure_key else "")
             return (f"[read] requested bytes are unchanged since request {prior_request};"
                     f"{assertion} Current requested content is in this result.")
-        return (f"[read] unchanged since action {previous[2]} @rev {generation}; "
-                "current requested content is in this result.")
+        if content_present:
+            return (f"[read] unchanged since action {previous[2]} @rev {generation}; "
+                    "current requested content is in this result.")
+        return None
     seen[identity] = (*key, action, failure_key, request_id) if active else (*key, action)
     seen.move_to_end(identity)
     while len(seen) > _SEEN_LIMIT:

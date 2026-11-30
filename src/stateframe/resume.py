@@ -327,7 +327,7 @@ def _terminal_resume_refusal(status: object, summary: dict, *, hooks_only: bool 
         return None
     if status == "SUBFRAME_BLOCKED":
         return "this subframe run already finished blocked; start a new run for more work"
-    if status == "SUBMITTED":
+    if status in outcomes.SUBMISSION_RESULTS:
         return "this run already finished: the engine submitted its result " \
             "(see summary.json and final.diff); start a new run for more work"
     if status in outcomes.SEAL_FAILURES:

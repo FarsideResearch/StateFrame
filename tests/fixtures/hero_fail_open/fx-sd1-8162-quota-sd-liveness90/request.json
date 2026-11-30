@@ -1,0 +1,1295 @@
+{
+  "request_id": "3c8a0151fdb8a71ef86e",
+  "request_step": null,
+  "messages": [
+    {
+      "content": "StateFrame is your current working state. Requirements define success; current host receipts establish only their recorded observations. A receipt binds an action/result to a revision; edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\nObligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence action; do not invent missing meanings.\nA witness is a proposed input and expected result for a named requirement. Submit through the offered typed probe; the host runs it. Derive expectations from requirements, not observed output.\nPublic PASS, done permission, acceptance, and submission are separate. Call done to request completion; inspect any refusal. Use its available clearing action. Make the code changes the task requires. Retry done only when explicitly offered. Uncertified submission preserves open evidence gaps; it does not certify correctness.\nComplete the supplied Python task in the isolated workspace.\nThe repository root is your base directory. Use relative paths without a leading slash.\n\nUse the provided tools to inspect files, make changes, run pytest checks, and finish with done.\nYou may return up to 16 tool calls in one response. They execute in the order returned, without another model turn between them. Each tool consumes one decision. Wait for results before choosing actions that depend on unknown results. Use done only as the final call when your work is complete. There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\nCurrent Working source, when supplied, counts as reading that file before editing.\nUse str_replace for a change inside a class or function; its old_str must match exactly once.\nThe single EditAuthority in the current frame describes editable paths and shortcuts. file_create creates new files.\nrun_tests accepts a pytest path or selector, not shell commands or package installations.\nUse failing checks to identify what to change. Test the changed revision with relevant public checks.\nDo not rerun an unchanged passing check without a specific reason.\nReview requirements as well as tests. Call done when the task is satisfied and current checks pass.\nYou are a careful workspace editor. Host StateFrame facts are authoritative: never turn prose into a verdict, never claim green without a host PASS, and keep open obligations and receipts in view. Use only offered tools. State assumptions and the files/plan you need; promotions happen only after host-observed actions.\nBoot asks for assumptions, a plan, and needed files. Read only the host-requested range; edits and checks advance the host phase.\nBefore editing, identify the behavior that must change and what must remain true. Choose a small example that distinguishes the intended behavior from a plausible wrong implementation. After editing, check that example against the actual code, using available tools when useful. Passing supplied tests establishes only what those tests cover. Adapt this method to the task; no separate planning or note-writing turn is required.\nThe edit replaces the complete file only when the single EditAuthority selects whole-file mode.\n\n[StateFrame glossary] public_checks = result of the named public checks on this revision only; not permission, not completion; done_permission = whether the dispatch gate allows done on this revision; not a test verdict or seal; completion = whether the host accepted the candidate; never rewrites check history; submission = terminal submission status only; not a completion seal; blockers = open host blockers on this revision; they explain a denied gate; advisories = visible host advisories; they grant nothing. Evidence rows {source,state,n} = n identical host observations; a row shows a revision only when it differs from rev. 12-hex ids are sha256 prefixes.",
+      "role": "system"
+    },
+    {
+      "content": "Task: # Feature request: reservations and settlement for quota windows\n\nThe current package records direct usage. Extend it so a caller can reserve\ncapacity before work starts, settle that reservation after work finishes, and\nrefund a committed reservation when a later correction is needed. A quota is\nscoped to one account and one fixed UTC window. Preserve existing\n`record_usage` and `snapshot` behavior.\n\n## Required behavior\n\n1. A reservation has an opaque stable `reservation_id`, `account_id`,\n   `window_key`, positive integer `amount`, aware UTC `created_at` and\n   `expires_at`, and a status of `reserved`, `committed`, `released`, or\n   `expired`. It permanently belongs to the window in which it was created.\n2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`.\n   `request_id` is a non-empty idempotency key scoped to the account. An exact\n   retry with the same account, amount, and current window returns the same\n   reservation with its original expiry; a retry does not extend its TTL.\n   Reusing that key with a different amount or window raises\n   `IdempotencyConflict` and creates no reservation or receipt. The expiry\n   cleanup required by clause 10 may still be committed.\n3. Add `reservation_ttl_seconds=300` to the keyword-only\n   `QuotaLedger(policy, *, store=None, clock=utc_now,\n   reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive\n   integer when supplied; the constructor value is used when it is omitted. A\n   reservation expires at the earlier of `created_at + ttl_seconds` and its\n   window end. It expires exactly when `now >= expires_at`.\n4. Available capacity is `limit - committed_usage - active reserved_amount`.\n   Direct charges from `record_usage` count as committed usage. A reservation\n   is accepted only if its full amount fits; partial reservations are not\n   allowed. A rejected reservation creates no reservation or receipt. The\n   expiry cleanup required by clause 10 may still be committed.\n5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A\n   successful commit changes the reservation from `reserved` to `committed`\n   and moves its full amount from reserved capacity to committed usage in one\n   atomic account update. Available capacity is unchanged by settlement. An\n   expired, released, missing, or wrong-account reservation cannot be\n   committed.\n6. Repeating a commit with the same idempotency key and same reservation\n   returns the exact same `CommitReceipt`, including its original committed\n   timestamp. Reusing that key with different input raises\n   `IdempotencyConflict`. A second commit using a different key for an already\n   committed reservation raises `ReservationConflict`. A failed commit creates\n   no commit receipt; expiry cleanup may still be committed.\n7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation\n   becomes `released`, freeing its full reserved amount. Releasing an already\n   released reservation is idempotent. A committed reservation cannot be\n   released. Releasing an expired reservation returns its `expired` status and\n   does not change usage.\n8. Add `QuotaLedger.refund(account_id, reservation_id, amount,\n   idempotency_key)`. Refunds apply only to committed reservations and are\n   positive integers no greater than the not-yet-refunded amount. A refund\n   subtracts from committed usage in the reservation's original window; it\n   never grants capacity in a later window. A refund cannot make usage\n   negative. An amount greater than the unrefunded remainder raises\n   `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be\n   committed.\n9. A repeated refund using the same key and identical reservation and amount\n   returns the original `RefundReceipt`. A key reused with different input\n   raises `IdempotencyConflict`. Different keys may make separate partial\n   refunds, but their total cannot exceed the reservation amount.\n10. Each valid capacity- or reservation-state operation (`record_usage`,\n    `snapshot`, `reserve`, `commit`, `release`, `refund`, and\n    `get_reservation`) samples its injected clock once. Before returning, it\n    atomically marks every reservation in the affected account with\n    `now >= expires_at` as `expired`. This expiry cleanup is its own atomic\n    storage transaction and remains committed if the requested operation then\n    fails. Operation data such as a new reservation and its request receipt\n    still publishes together or not at all. A snapshot reports `committed`,\n    `reserved`, and `remaining`; `used` remains a compatibility alias for\n    committed usage. Expiring a reservation frees capacity only in its\n    original window. Add `QuotaLedger.get_reservation(account_id,\n    reservation_id)` to read the current status; it does not change usage.\n11. Keep account state transitions atomic using\n    `QuotaStore.transact(account_id, update)`. The committed usage, reservation\n    state, idempotency result, and refund total involved in one operation must\n    publish together or not at all. Concurrent reservations for one account\n    and window may not collectively exceed its limit.\n12. A store may persist a transaction and then lose its response. Retrying a\n    commit or refund with the same idempotency key must return the persisted\n    receipt without applying the amount again. Tests can inject a store wrapper\n    that delegates a transaction and then raises once to model a lost\n    acknowledgement; sleeps are not needed.\n13. Keep direct `record_usage` charges non-refundable because they do not\n    return a reservation identifier. They must still contend against\n    unexpired reservations in the current window, so direct charges cannot\n    consume already-reserved capacity.\n14. All time comparisons use aware datetimes normalized to UTC. Naive clock\n    values, booleans masquerading as integer amounts, limits, or TTLs, empty\n    or whitespace-only identifiers, and unknown statuses are rejected with\n    documented domain errors. The four allowed statuses are exactly those in\n    clause 1.\n15. Reservation IDs and operation receipts are scoped so the same textual\n    request or idempotency key used by different accounts cannot collide.\n    Reserve, commit, and refund idempotency keys are scoped separately by\n    account and operation. `snapshot(account_id, window_key=None)` reports the\n    current window by default; a supplied existing window key reports that\n    historical window. An unknown historical window raises `UnknownWindow`.\n16. Public interfaces required by callers and checkers are\n    `QuotaLedger.reserve`, `commit`, `release`, `refund`, `snapshot`, and\n    `get_reservation`; `QuotaPolicy`, `QuotaSnapshot`, `Reservation`,\n    `CommitReceipt`, `RefundReceipt`, `QuotaStore.transact`, and exceptions\n    `IdempotencyConflict`, `ReservationConflict`, `ReservationExpired`,\n    `UnknownReservation`, `UnknownWindow`, `RefundLimitExceeded`, and the\n    existing `InvalidAccount`, `InvalidAmount`, `InvalidPolicy`, and\n    `InvalidClockValue` errors, plus `InvalidReservation`.\n    Missing or wrong-account reservation IDs raise `UnknownReservation`;\n    committing an expired reservation raises `ReservationExpired`; trying to\n    release a committed reservation or refund a reservation that is not\n    committed raises `ReservationConflict`; a charge or reservation that\n    exceeds capacity raises the existing `QuotaExceeded`. An empty or\n    whitespace-only account ID raises `InvalidAccount`; an invalid amount or\n    per-call TTL raises `InvalidAmount`; an invalid constructor TTL raises\n    `InvalidPolicy`; an empty request/idempotency/reservation ID or an unknown\n    status raises `InvalidReservation`. A reservation exposes\n    `reservation_id`, `request_id`, `account_id`, `window_key`, `amount`,\n    `created_at`, `expires_at`, `status`, and `refunded_amount`. A commit\n    receipt exposes `reservation_id`, `account_id`, `amount`, and\n    `committed_at`. A refund receipt exposes `reservation_id`, `account_id`,\n    `amount`, and `refunded_at`. Receipt and reservation values are immutable.\n\nThe test clock is injected through the existing `clock` argument. A concurrency\ntest can use a `threading.Barrier` in an injected clock or store wrapper so both\ncalls reach the same transaction boundary without sleeping. A lost-response\ntest can use the injected-store behavior described in clause 12.\n\n## Clarifications\n\n- Clause 7: `release` returns the `Reservation` in its resulting status.\n- Clauses 1 and 14: callers obtain reservations from the ledger. How a\n  `Reservation` is constructed, and its constructor signature, are not specified.\n- Clause 15: the key of the account's current window always counts as existing,\n  including for an account without stored usage.\n\nentry_point: {\"function\": \"\", \"path\": \"quota_core/__init__.py\"}.\n\n[NAVBASICS intake orientation]\nschema=navbasics-intake-orientation/1\nRepository root: . (the workspace root; use repository-relative paths without a leading slash).\nTop-level tree: depth=2 limit=40 shown=18 truncated=false\n- quota_core/ type=directory size=unknown\n- README.md type=file size=4237\n- tests/ type=directory size=unknown\n- quota_core/__init__.py type=file size=776\n- quota_core/clock.py type=file size=911\n- quota_core/errors.py type=file size=1113\n- quota_core/ledger.py type=file size=3883\n- quota_core/models.py type=file size=3997\n- quota_core/policy.py type=file size=874\n- quota_core/reporting.py type=file size=1691\n- quota_core/store.py type=file size=2765\n- quota_core/windows.py type=file size=3980\n- tests/test_ledger.py type=file size=5174\n- tests/test_policy.py type=file size=1510\n- tests/test_reporting.py type=file size=3038\n- tests/test_store.py type=file size=4795\n- tests/test_windows.py type=file size=3133\n- tests/visible/ type=directory size=unknown\nRepository signatures (bounded, task-ranked):\n## Repository Map (14 files, text-scan fallback)\n\nquota_core/clock.py:\n  class InvalidClockValue(QuotaError, ValueError):\n  def utc_now() -> datetime:\n  def read_utc(clock: Clock) -> datetime:\n\nquota_core/errors.py:\n  class QuotaError(Exception):\n  class InvalidAccount(QuotaError, ValueError):\n  class InvalidAmount(QuotaError, ValueError):\n  class InvalidPolicy(QuotaError, ValueError):\n  class QuotaExceeded(QuotaError):\n  def __init__(self, account_id: str, requested: int, remaining: int) -> None:\n  class StorageContractError(QuotaError, TypeError):\n\nquota_core/ledger.py:\n  class QuotaLedger:\n  def __init__(\n  def record_usage(self, account_id: str, amount: int) -> QuotaSnapshot:\n  def apply(state: AccountState) -> tuple[AccountState, QuotaSnapshot]:\n  def snapshot(self, account_id: str) -> QuotaSnapshot:\n  def history(self, account_id: str) -> tuple[QuotaSnapshot, ...]:\n  def _current_window(self) -> WindowBounds:\n  def _snapshot(\n  def _validate_account(account_id: str) -> None:\n  def _validate_amount(amount: int) -> None:\n\nquota_core/models.py:\n  class WindowUsage:\n  def __post_init__(self) -> None:\n  class AccountState:\n  def __post_init__(self) -> None:\n  def usage_for(self, window_key: str) -> int:\n  def with_usage(self, window_key: str, used: int) -> AccountState:\n  def ordered_windows(self) -> tuple[WindowUsage, ...]:\n  class QuotaSnapshot:\n  def __post_init__(self) -> None:\n  def remaining(self) -> int:\n  def exhausted(self) -> bool:\n\nquota_core/policy.py:\n  class QuotaPolicy:\n  def __post_init__(self) -> None:\n\nquota_core/reporting.py:\n  def snapshot_record(snapshot: QuotaSnapshot) -> dict[str, object]:\n  def format_summary(snapshot: QuotaSnapshot) -> str:\n  def history_records(snapshots: Iterable[QuotaSnapshot]) -> list[dict[str, object]]:\n  def format_history(snapshots: Iterable[QuotaSnapshot]) -> str:\n\nquota_core/store.py:\n  class QuotaStore(Protocol):\n  def transact(self, account_id: str, update: Update[T]) -> T:\n  def read(self, account_id: str) -> AccountState:\n  class InMemoryQuotaStore:\n  def __init__(self) -> None:\n  def _lock_for(self, account_id: str) -> RLock:\n  def transact(self, account_id: str, update: Update[T]) -> T:\n  def read(self, account_id: str) -> AccountState:\n  def account_count(self) -> int:\n  def _validate_account(account_id: str) -> None:\n[repo map trimmed: 7 lower-ranked entries omitted]\nPublic checks live at: tests/visible/test_quota_feature.py\nRun from the repository root exactly: pytest tests/visible/test_quota_feature.py (agent tool selector: run_tests(target='tests/visible/test_quota_feature.py'))\n\nCompletion requires satisfying the public requirements and passing the declared public checks. Those checks may not cover every requirement; review the current implementation before done. Private grading is unavailable to the solver.",
+      "role": "user"
+    },
+    {
+      "content": "[StateFrame]\n{\"frame_hygiene\":{\"actionable_blockers\":[],\"host_authority\":\"unchanged\",\"open_uncertifiable\":[],\"schema\":\"stateframe-frame-hygiene/1\",\"terminal_submit\":false},\"rev\":\"ec5ba6a4c19d\",\"schema\":\"stateframe-f4/1\",\"state\":{\"advisories\":0,\"blockers\":0,\"completion\":{\"evidence_count\":2,\"state\":\"NOT_ACCEPTED\"},\"done_permission\":{\"evidence_count\":1,\"state\":\"DENY\"},\"edit_authority\":{\"editable_paths\":[\"README.md\",\"quota_core/__init__.py\",\"quota_core/clock.py\",\"quota_core/errors.py\",\"quota_core/ledger.py\",\"quota_core/models.py\",\"quota_core/policy.py\",\"quota_core/reporting.py\",\"quota_core/store.py\",\"quota_core/windows.py\"],\"mode\":\"whole_file\",\"tools\":[\"edit\",\"str_replace\",\"typed_plan\"]},\"framefit5\":{\"action_ledger\":{\"applied_edits\":[{\"action_kind\":\"edit\",\"edit_receipt\":\"c5ed51deb291fbb766e8\",\"file\":\"quota_core/errors.py\",\"request_id\":\"ecc39563cfaea88c4a5e\",\"result_class\":\"APPLIED\",\"turn\":0,\"workspace_revision\":0},{\"action_kind\":\"edit\",\"edit_receipt\":\"e251aa58a295d13572ad\",\"file\":\"quota_core/models.py\",\"request_id\":\"72d0441bc78397ccaf77\",\"result_class\":\"APPLIED\",\"turn\":1,\"workspace_revision\":1}],\"edits\":[],\"journal_verdict\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":\"check-receipt:afd04c12c4755593670a0bcf\",\"current_revision\":\"sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\",\"line\":\"LAST FAIL at rev sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":\"FAIL\",\"tested_revision\":\"sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\"},\"last_test\":{\"revision\":\"sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\",\"target\":\"tests/visible/test_quota_feature.py\",\"verdict\":\"RED\"},\"reads\":[],\"schema\":\"stateframe-framefit3-action-ledger/1\",\"superseded_test_count\":0,\"unclassified_actions\":[{\"kind\":\"assistant_note\",\"text\":\"I need to implement reservation and settlement features for the quota ledger. Let me plan the changes:\\n\\n**Plan:**\\n1. Add new exception classes to `errors.py`\\n2. Add `Reservation`, `CommitReceipt`, `RefundReceipt` dataclasses to `models.py`; extend `AccountState` with reservations; extend `QuotaSnapshot` with `committed`/`reserved`/`remaining`\\n3. Update `store.py` to validate `reservation_ttl_seconds` as positive int in `transact`\\n4. Rewrite `ledger.py` with `reserve`, `commit`, `release`, `refund`, `get_reservation`, and expiry cleanup\\n5. Update `__init__.py` exports\\n\\nLet me start implementing:\",\"text_sha256\":\"eb07269857c155fbe435818d1174cf7bf006361ec2cb489e5ceadc77a198ff93\",\"turn_index\":0},{\"arguments\":{\"new_str\":\"\\\"\\\"\\\"Domain errors raised by quota configuration and accounting operations.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\n\\nclass QuotaError(Exception):\\n    \\\"\\\"\\\"Base class for errors callers may handle as quota-domain outcomes.\\\"\\\"\\\"\\n\\n\\nclass InvalidAccount(QuotaError, ValueError):\\n    \\\"\\\"\\\"An account identifier is empty or is not a string.\\\"\\\"\\\"\\n\\n\\nclass InvalidAmount(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota amount is not a positive integer.\\\"\\\"\\\"\\n\\n\\nclass InvalidPolicy(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota policy has an invalid limit or window length.\\\"\\\"\\\"\\n\\n\\nclass InvalidReservation(QuotaError, ValueError):\\n    \\\"\\\"\\\"A reservation identifier is empty, whitespace-only, or unknown.\\\"\\\"\\\"\\n\\n\\nclass QuotaExceeded(QuotaError):\\n    \\\"\\\"\\\"A requested charge would exceed the configured window limit.\\\"\\\"\\\"\\n\\n    def __init__(self, account_id: str, requested: int, remaining: int) -> None:\\n        self.account_id = account_id\\n        self.requested = requested\\n        self.remaining = remaining\\n        super().__init__(\\n            f\\\"quota exceeded for {account_id!r}: requested {requested}, \\\"\\n            f\\\"remaining {remaining}\\\"\\n        )\\n\\n\\nclass ReservationConflict(QuotaError):\\n    \\\"\\\"\\\"An operation conflicts with the current reservation state.\\\"\\\"\\\"\\n\\n\\nclass ReservationExpired(QuotaError):\\n    \\\"\\\"\\\"A reservation has already expired.\\\"\\\"\\\"\\n\\n\\nclass UnknownReservation(QuotaError, ValueError):\\n    \\\"\\\"\\\"A reservation id is unknown or belongs to a different account.\\\"\\\"\\\"\\n\\n\\nclass UnknownWindow(QuotaError, ValueError):\\n    \\\"\\\"\\\"A historical window key does not exist for the account.\\\"\\\"\\\"\\n\\n\\nclass RefundLimitExceeded(QuotaError):\\n    \\\"\\\"\\\"A refund amount exceeds the not-yet-refunded remainder.\\\"\\\"\\\"\\n\\n\\nclass StorageContractError(QuotaError, TypeError):\\n    \\\"\\\"\\\"An injected store returned a value outside its documented contract.\\\"\\\"\\\"\\n\\n\\nclass IdempotencyConflict(QuotaError, ValueError):\\n    \\\"\\\"\\\"A duplicate request_id with conflicting parameters was detected.\\\"\\\"\\\"\",\"old_str\":\"\\\"\\\"\\\"Domain errors raised by quota configuration and accounting operations.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\n\\nclass QuotaError(Exception):\\n    \\\"\\\"\\\"Base class for errors callers may handle as quota-domain outcomes.\\\"\\\"\\\"\\n\\n\\nclass InvalidAccount(QuotaError, ValueError):\\n    \\\"\\\"\\\"An account identifier is empty or is not a string.\\\"\\\"\\\"\\n\\n\\nclass InvalidAmount(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota amount is not a positive integer.\\\"\\\"\\\"\\n\\n\\nclass InvalidPolicy(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota policy has an invalid limit or window length.\\\"\\\"\\\"\\n\\n\\nclass QuotaExceeded(QuotaError):\\n    \\\"\\\"\\\"A requested charge would exceed the configured window limit.\\\"\\\"\\\"\\n\\n    def __init__(self, account_id: str, requested: int, remaining: int) -> None:\\n        self.account_id = account_id\\n        self.requested = requested\\n        self.remaining = remaining\\n        super().__init__(\\n            f\\\"quota exceeded for {account_id!r}: requested {requested}, \\\"\\n            f\\\"remaining {remaining}\\\"\\n        )\\n\\n\\nclass StorageContractError(QuotaError, TypeError):\\n    \\\"\\\"\\\"An injected store returned a value outside its documented contract.\\\"\\\"\\\"\",\"path\":\"quota_core/errors.py\"},\"call_id\":\"native_ecc39563cfaea88c4a5e_0\",\"kind\":\"unclassified_tool_action\",\"result_chars\":837,\"result_receipt\":\"str_replace applied.\",\"result_sha256\":\"ee111ecd1522c9381ca25501aa356920e84bafcf4cbfdc67aa3df385d6b68b32\",\"tool\":\"str_replace\",\"turn_index\":0},{\"kind\":\"assistant_note\",\"text\":\"Let me implement the reservation and settlement features. I'll start by reading the current state of the files to make precise edits.\",\"text_sha256\":\"df17ca1b092aab1534b3ee9c07a24d7c0eb864c0cc8c7d9c4132b1f52de04dbc\",\"turn_index\":1},{\"argument_sha256\":\"292bc6748c0390a50131d3932e0780ca5854eef019169820d780a7ed88ccaf8c\",\"argument_size_bytes\":16291,\"call_id\":\"native_72d0441bc78397ccaf77_0\",\"kind\":\"bounded_action_receipt\",\"outcome\":\"APPLIED\",\"path\":\"quota_core/models.py\",\"result_first_line\":\"str_replace applied.\",\"result_sha256\":\"2df5fd6a7bbefd48d5f08ee1bf9f728605f8ae0bf49556ac36aac5f30d36e770\",\"result_size_bytes\":860,\"schema\":\"stateframe-bounded-action-receipt/1\",\"tool\":\"str_replace\",\"turn_index\":1},{\"arguments\":{\"target\":\"tests/visible/test_quota_feature.py\"},\"call_id\":\"native_72d0441bc78397ccaf77_0:auto_verify\",\"kind\":\"unclassified_tool_action\",\"result_chars\":1259,\"result_receipt\":\"pytest exit 1 — multi-selector oracle (1 selectors)\",\"result_sha256\":\"c103f6792c1a3b8274ebf0ffbf2070a90935e9f36c1f0db4cd2603c143d43134\",\"tool\":\"run_tests\",\"turn_index\":2}]},\"applied_edits\":[{\"action_kind\":\"edit\",\"edit_receipt\":\"c5ed51deb291fbb766e8\",\"file\":\"quota_core/errors.py\",\"request_id\":\"ecc39563cfaea88c4a5e\",\"result_class\":\"APPLIED\",\"turn\":0,\"workspace_revision\":0},{\"action_kind\":\"edit\",\"edit_receipt\":\"e251aa58a295d13572ad\",\"file\":\"quota_core/models.py\",\"request_id\":\"72d0441bc78397ccaf77\",\"result_class\":\"APPLIED\",\"turn\":1,\"workspace_revision\":1}],\"established_facts\":[],\"headcarry\":{\"byte_budget\":12288,\"byte_count\":7214,\"deduplicated_count\":0,\"heads\":[{\"content\":\"\\\"\\\"\\\"Domain errors raised by quota configuration and accounting operations.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\n\\nclass QuotaError(Exception):\\n    \\\"\\\"\\\"Base class for errors callers may handle as quota-domain outcomes.\\\"\\\"\\\"\\n\\n\\nclass InvalidAccount(QuotaError, ValueError):\\n    \\\"\\\"\\\"An account identifier is empty or is not a string.\\\"\\\"\\\"\\n\\n\\nclass InvalidAmount(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota amount is not a positive integer.\\\"\\\"\\\"\\n\\n\\nclass InvalidPolicy(QuotaError, ValueError):\\n    \\\"\\\"\\\"A quota policy has an invalid limit or window length.\\\"\\\"\\\"\\n\\n\\nclass InvalidReservation(QuotaError, ValueError):\\n    \\\"\\\"\\\"A reservation identifier is empty, whitespace-only, or unknown.\\\"\\\"\\\"\\n\\n\\nclass QuotaExceeded(QuotaError):\\n    \\\"\\\"\\\"A requested charge would exceed the configured window limit.\\\"\\\"\\\"\\n\\n    def __init__(self, account_id: str, requested: int, remaining: int) -> None:\\n        self.account_id = account_id\\n        self.requested = requested\\n        self.remaining = remaining\\n        super().__init__(\\n            f\\\"quota exceeded for {account_id!r}: requested {requested}, \\\"\\n            f\\\"remaining {remaining}\\\"\\n        )\\n\\n\\nclass ReservationConflict(QuotaError):\\n    \\\"\\\"\\\"An operation conflicts with the current reservation state.\\\"\\\"\\\"\\n\",\"content_sha256\":\"a595e1bb7e6cf3ffd371b9538dff25ffb5ecfbf1cb4693c6a66eda2207f80dc3\",\"header\":\"[MODULE HEAD | quota_core/errors.py lines 1-40 content_sha256=a595e1bb7e6cf3ffd371b9538dff25ffb5ecfbf1cb4693c6a66eda2207f80dc3 revision=sha256:996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"quota_core/errors.py\",\"reference_count\":1,\"revision\":\"sha256:996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3\",\"source_kind\":\"applied_edit\",\"source_sha256\":\"996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3\"},{\"content\":\"\\\"\\\"\\\"Immutable values shared by quota policy, storage, and reporting layers.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom dataclasses import dataclass, field\\nfrom datetime import datetime, timezone\\nfrom types import MappingProxyType\\nfrom typing import Mapping\\n\\nfrom .windows import format_utc\\n\\nALLOWED_STATUSES = frozenset({\\\"reserved\\\", \\\"committed\\\", \\\"released\\\", \\\"expired\\\"})\\n\\n\\n@dataclass(frozen=True)\\nclass WindowUsage:\\n    \\\"\\\"\\\"Committed units recorded for a single window.\\\"\\\"\\\"\\n\\n    window_key: str\\n    used: int\\n\\n    def __post_init__(self) -> None:\\n        if not self.window_key:\\n            raise ValueError(\\\"window_key cannot be empty\\\")\\n        if isinstance(self.used, bool) or not isinstance(self.used, int) or self.used < 0:\\n            raise ValueError(\\\"used must be a non-negative integer\\\")\\n\\n\\n@dataclass(frozen=True)\\nclass Reservation:\\n    \\\"\\\"\\\"Immutable record of a capacity reservation for one account and window.\\\"\\\"\\\"\\n\\n    reservation_id: str\\n    request_id: str\\n    account_id: str\\n    window_key: str\\n    amount: int\\n    created_at: datetime\\n    expires_at: datetime\\n    status: str\\n\",\"content_sha256\":\"fdb1f4a502e8f904f2c57b4bd6d3a27a72c65d4eee0c749528726f7580ceade8\",\"header\":\"[MODULE HEAD | quota_core/models.py lines 1-40 content_sha256=fdb1f4a502e8f904f2c57b4bd6d3a27a72c65d4eee0c749528726f7580ceade8 revision=sha256:64e747e2540b65661c1e08428ef14f95c932fa5d691df3bb7c22a2ccd6b1158d]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"quota_core/models.py\",\"reference_count\":1,\"revision\":\"sha256:64e747e2540b65661c1e08428ef14f95c932fa5d691df3bb7c22a2ccd6b1158d\",\"source_kind\":\"applied_edit\",\"source_sha256\":\"64e747e2540b65661c1e08428ef14f95c932fa5d691df3bb7c22a2ccd6b1158d\"},{\"content\":\"\\\"\\\"\\\"Small, standard-library quota accounting package.\\\"\\\"\\\"\\n\\nfrom .clock import Clock, InvalidClockValue, utc_now\\nfrom .errors import InvalidAccount, InvalidAmount, InvalidPolicy, QuotaError, QuotaExceeded, StorageContractError\\nfrom .ledger import QuotaLedger\\nfrom .models import AccountState, QuotaSnapshot, WindowUsage\\nfrom .policy import QuotaPolicy\\nfrom .store import InMemoryQuotaStore, QuotaStore\\nfrom .windows import WindowBounds, fixed_window\\n\\n__all__ = [\\n    \\\"AccountState\\\", \\\"Clock\\\", \\\"InMemoryQuotaStore\\\", \\\"InvalidAccount\\\",\\n    \\\"InvalidAmount\\\", \\\"InvalidClockValue\\\", \\\"InvalidPolicy\\\", \\\"QuotaError\\\", \\\"QuotaExceeded\\\",\\n    \\\"QuotaLedger\\\", \\\"QuotaPolicy\\\", \\\"QuotaSnapshot\\\", \\\"QuotaStore\\\",\\n    \\\"StorageContractError\\\", \\\"WindowBounds\\\", \\\"WindowUsage\\\", \\\"fixed_window\\\",\\n    \\\"utc_now\\\",\\n]\\n\",\"content_sha256\":\"ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e\",\"header\":\"[MODULE HEAD | quota_core/__init__.py lines 1-17 content_sha256=ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e revision=sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e]\",\"line_range\":{\"end\":17,\"start\":1},\"path\":\"quota_core/__init__.py\",\"reference_count\":2,\"revision\":\"sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e\",\"source_kind\":\"import\",\"source_sha256\":\"ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e\"},{\"content\":\"\\\"\\\"\\\"UTC fixed-duration window calculations.\\\"\\\"\\\"\\n\\nfrom __future__ import annotations\\n\\nfrom dataclasses import dataclass\\nfrom datetime import datetime, timedelta, timezone\\n\\nfrom .errors import InvalidPolicy\\n\\nUTC = timezone.utc\\nEPOCH = datetime(1970, 1, 1, tzinfo=UTC)\\nMICROSECONDS_PER_SECOND = 1_000_000\\n\\n\\n@dataclass(frozen=True)\\nclass WindowBounds:\\n    \\\"\\\"\\\"A half-open fixed window, identified by its UTC start instant.\\\"\\\"\\\"\\n\\n    start: datetime\\n    end: datetime\\n\\n    def __post_init__(self) -> None:\\n        if self.start.tzinfo is None or self.end.tzinfo is None:\\n            raise ValueError(\\\"window bounds must be timezone-aware\\\")\\n        if self.start.utcoffset() is None or self.end.utcoffset() is None:\\n            raise ValueError(\\\"window bounds must be timezone-aware\\\")\\n        if self.end <= self.start:\\n            raise ValueError(\\\"window end must be after start\\\")\\n        object.__setattr__(self, \\\"start\\\", self.start.astimezone(UTC))\\n        object.__setattr__(self, \\\"end\\\", self.end.astimezone(UTC))\\n\\n    @property\\n    def key(self) -> str:\\n        \\\"\\\"\\\"Stable, human-readable key for this window.\\\"\\\"\\\"\\n\\n        return format_utc(self.start)\\n\\n    def contains(self, instant: datetime) -> bool:\\n        \\\"\\\"\\\"Return whether an aware instant is in this half-open interval.\\\"\\\"\\\"\\n\\n\",\"content_sha256\":\"c2c664eff5f6e7e072eba68aadbb9e04036c5512e5e24da5787acd6f3087c56b\",\"header\":\"[MODULE HEAD | quota_core/windows.py lines 1-40 content_sha256=c2c664eff5f6e7e072eba68aadbb9e04036c5512e5e24da5787acd6f3087c56b revision=sha256:655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a]\",\"line_range\":{\"end\":40,\"start\":1},\"path\":\"quota_core/windows.py\",\"reference_count\":1,\"revision\":\"sha256:655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a\",\"source_kind\":\"import\",\"source_sha256\":\"655604db1545f77e7bd5f840d4cfd750c26df871163980d1d87b35974749906a\"}],\"omitted_count\":0,\"omitted_line\":\"omitted 0 heads\",\"schema\":\"stateframe-framefit5-headcarry/1\"},\"last_verdict\":{\"changed_by\":null,\"changed_since_check\":false,\"check_receipt_id\":\"check-receipt:afd04c12c4755593670a0bcf\",\"current_revision\":\"sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\",\"line\":\"LAST FAIL at rev sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\",\"schema\":\"stateframe-vacuity-truth/1\",\"status\":\"FAIL\",\"tested_revision\":\"sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8\"},\"mode\":\"FRAME_ONLY\",\"next_site\":null,\"open_sites\":[],\"open_work\":{\"next_site_available\":false,\"next_site_source\":\"unavailable\",\"open_edit_site_count\":0,\"open_requirement_ids\":\"UNKNOWN\",\"site_context_reason\":\"latest_file_action_has_no_exact_current_site\",\"site_context_status\":\"UNVERIFIABLE\",\"ticket_clause_completion\":\"not_inferred\",\"ticket_clauses\":[]},\"owner_protocol\":{\"admitted_actions\":[\"edit\",\"str_replace\",\"read\",\"run_tests\",\"grep\",\"file_delete\",\"file_move\",\"shell\",\"authored_check\",\"read_check_receipt\",\"done\",\"file_create\"],\"continuation_limits\":\"[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.\",\"evidence_pin\":\"[EVIDENCEPIN]\\ncheck_status=FAIL; freshness=FRESH\\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:8275367fa796f44d48b1 status=FAIL outcome=BEHA [... bounded excerpt]\\nprior_refusal=NO PRIOR REFUSAL RECORDED\\ncheck_output_receipt=check-receipt:afd04c12c4755593670a0bcf; stdout_omitted_bytes=964; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\\nrejected_arguments={}\\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:bd06f1351c8bcb436d46 status=FAIL outcome=BEHA [... bounded excerpt]\\nrequirements:\\n- R1 reference=\\\"[\\\\\\\"S1\\\\\\\"]\\\" source=[\\\"S1\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R2 reference=\\\"[\\\\\\\"S2\\\\\\\"]\\\" source=[\\\"S2\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R3 reference=\\\"[\\\\\\\"S3\\\\\\\"]\\\" source=[\\\"S3\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R4 reference=\\\"[\\\\\\\"S4\\\\\\\"]\\\" source=[\\\"S4\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R5 reference=\\\"[\\\\\\\"S5\\\\\\\"]\\\" source=[\\\"S5\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R6 reference=\\\"[\\\\\\\"S6\\\\\\\"]\\\" source=[\\\"S6\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R7 verbatim=1. A reservation has an opaque stable `reservation_id`, `account_id`, `window_key`, positive integer `amount`, aware UTC `created_at` and `expires_at`, and a status of `reserved`, `committed`, `released`, or `expired`. It permanently belongs to the window in which it was created. reference=\\\"[\\\\\\\"S7\\\\\\\"]\\\" source=[\\\"S7\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R8 verbatim=2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`. `request_id` is a non-empty idempotency key scoped to the account. An exact retry with the same account, amount, and current window returns the same reservation with its original expiry; a retry does not extend its TTL. Reusing that key with a different amount or window raises `IdempotencyConflict` and creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\\\"[\\\\\\\"S8\\\\\\\"]\\\" source=[\\\"S8\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R9 verbatim=3. Add `reservation_ttl_seconds=300` to the keyword-only `QuotaLedger(policy, *, store=None, clock=utc_now, reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive integer when supplied; the constructor value is used when it is omitted. A reservation expires at the earlier of `created_at + ttl_seconds` and its window end. It expires exactly when `now >= expires_at`. reference=\\\"[\\\\\\\"S9\\\\\\\"]\\\" source=[\\\"S9\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R10 verbatim=4. Available capacity is `limit - committed_usage - active reserved_amount`. Direct charges from `record_usage` count as committed usage. A reservation is accepted only if its full amount fits; partial reservations are not allowed. A rejected reservation creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\\\"[\\\\\\\"S10\\\\\\\"]\\\" source=[\\\"S10\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R11 verbatim=5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A successful commit changes the reservation from `reserved` to `committed` and moves its full amount from reserved capacity to committed usage in one atomic account update. Available capacity is unchanged by settlement. An expired, released, missing, or wrong-account reservation cannot be committed. reference=\\\"[\\\\\\\"S11\\\\\\\"]\\\" source=[\\\"S11\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R12 verbatim=6. Repeating a commit with the same idempotency key and same reservation returns the exact same `CommitReceipt`, including its original committed timestamp. Reusing that key with different input raises `IdempotencyConflict`. A second commit using a different key for an already committed reservation raises `ReservationConflict`. A failed commit creates no commit receipt; expiry cleanup may still be committed. reference=\\\"[\\\\\\\"S12\\\\\\\"]\\\" source=[\\\"S12\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R13 verbatim=7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation becomes `released`, freeing its full reserved amount. Releasing an already released reservation is idempotent. A committed reservation cannot be released. Releasing an expired reservation returns its `expired` status and does not change usage. reference=\\\"[\\\\\\\"S13\\\\\\\"]\\\" source=[\\\"S13\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R14 verbatim=8. Add `QuotaLedger.refund(account_id, reservation_id, amount, idempotency_key)`. Refunds apply only to committed reservations and are positive integers no greater than the not-yet-refunded amount. A refund subtracts from committed usage in the reservation's original window; it never grants capacity in a later window. A refund cannot make usage negative. An amount greater than the unrefunded remainder raises `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be committed. reference=\\\"[\\\\\\\"S14\\\\\\\"]\\\" source=[\\\"S14\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R23 reference=\\\"[\\\\\\\"S23\\\\\\\"]\\\" source=[\\\"S23\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R24 reference=\\\"[\\\\\\\"S24\\\\\\\"]\\\" source=[\\\"S24\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\n- R25 reference=\\\"[\\\\\\\"S25\\\\\\\"]\\\" source=[\\\"S25\\\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\\npin_truncated=true; requirements_omitted_ids=R15,R16,R17,R18,R19,R20,R21,R22,R26,R27,R28,R29; requirements_retrieval_handle=task-b9b7e382d826; retrieval_action=none\\n[/EVIDENCEPIN]\",\"menu_source\":\"request_action_contract\",\"route\":\"repair\",\"schema\":\"stateframe-framefit5-owner/1\"},\"prior_user_context\":[{\"content\":\"Edit turn 1/5: continue in quota_core/errors.py. Continue the edit.\\nIf no further edits are needed, call done.\",\"content_sha256\":\"dce6526ca7ec862d35093bb810b9af6563a12da212629bc63bce5df9f11a975c\",\"header\":\"Edit turn 1/5: continue in quota_core/errors.py. Continue the edit.\",\"kind\":\"prior_user_context\",\"message_index\":4},{\"content\":\"Edit turn 2/5: handle Reservation in quota_core/models.py. Continue the edit.\\nIf no further edits are needed, call done.\",\"content_sha256\":\"51673301acb6ecdf9acf7090840fd61f55f93856f9ee7e24694b6ff48ced6221\",\"header\":\"Edit turn 2/5: handle Reservation in quota_core/models.py. Continue the edit.\",\"kind\":\"prior_user_context\",\"message_index\":7}],\"read_facts\":[],\"schema\":\"stateframe-framefit5/1\",\"task\":{\"sha256\":\"52181552caf0477c87a2434e0b13b1beb3afa94ab76795c109ada1f6aa52d59c\",\"source\":\"original_task_message\",\"ticket_sha256\":null}},\"history_findings\":{\"count\":1,\"latest\":{\"id\":\"check:42e9d0cda89d08f5f5a6\",\"status\":\"SETTLED\",\"verdict\":\"FAILED\"}},\"hypotheses\":[{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5\"},\"claim\":\"I need to implement reservation and settlement features for the quota ledger. Le\",\"event_id\":\"sha256:a7f172b65c3f9af15978752ab6cb32de0216d94a41b3e4a457d799b6f10bb92f\",\"frame_step\":1,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:a7f172b65c3f9af15978752ab6cb32de0216d94a41b3e4a457d799b6f10bb92f\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":1,\"step_status\":\"attributed\"},{\"basis_binding\":{\"bound_at\":\"request_revision\",\"domain\":\"product_revision\",\"value\":\"sha256:d2e46307592ae2546fdaaa40a3c57487c6f4a7a29432608dbd81e597e1c01f6e\"},\"claim\":\"Let me implement the reservation and settlement features. I'll start by reading \",\"event_id\":\"sha256:f24822a1fc919676516d4650e24ba8737e1ea245e104b94ffe8b943c957fcc16\",\"frame_step\":2,\"kind\":\"hypothesis\",\"lifecycle\":\"unverified\",\"source_refs\":[{\"event_id\":\"sha256:f24822a1fc919676516d4650e24ba8737e1ea245e104b94ffe8b943c957fcc16\",\"kind\":\"kernel_trace\"}],\"status\":\"UNVERIFIED\",\"step\":2,\"step_status\":\"attributed\"}],\"hypotheses_omitted\":0,\"hypothesis_state\":{\"lifecycle\":\"observed\",\"recorded_events\":2,\"status\":\"recorded\",\"step_attribution\":\"complete\"},\"hypothesis_state_omitted\":0,\"public_checks\":{\"evidence_count\":3,\"selectors\":[\"tests/visible/test_quota_feature.py\"],\"state\":\"FAILED\"},\"step\":2,\"submission\":{\"evidence_count\":1,\"state\":\"BLOCKED\"}}}",
+      "role": "user"
+    },
+    {
+      "_request_budget_section": "stage_evidence",
+      "content": "[Deferred required source paths]\nRead each before use:\n- quota_core/store.py\n- quota_core/reporting.py\n- quota_core/models.py\n- quota_core/windows.py\n- quota_core/__init__.py\n- README.md\n- quota_core/errors.py\n- quota_core/ledger.py",
+      "role": "user"
+    },
+    {
+      "content": "[Unified stop authority]\nsnapshot=unified:ffbdda7371ba447a6c8ace5a\nassessment=VIOLATED (certified=false)\ndone now: challenged once, repair first\n- public.required_tests: VIOLATED; provenance=public_test_verdict; reason=NONZERO_EXIT:tests/visible/test_quota_feature.py",
+      "role": "user"
+    },
+    {
+      "content": "[MODULE HEAD | quota_core/__init__.py lines 1-17, host outline with line numbers]\n  1         `\"\"\"Small, standard-library quota accounting package.\"\"\"`\n  3         `from .clock import Clock, InvalidClockValue, utc_now`\n  4         `from .errors import InvalidAccount, InvalidAmount, InvalidPolicy, QuotaError, QuotaExceeded, Stor...`\n  5         `from .ledger import QuotaLedger`\n  6         `from .models import AccountState, QuotaSnapshot, WindowUsage`\n  7         `from .policy import QuotaPolicy`\n  8         `from .store import InMemoryQuotaStore, QuotaStore`\n  9         `from .windows import WindowBounds, fixed_window`\n  11-17     `__all__ = [`",
+      "role": "user"
+    },
+    {
+      "content": "[INITIALIZATION / CONSTRUCTION FACT]\nlanguage=python status=UNCOVERED source=quota_core/__init__.py source_revision=sha256:ec5ba6a4c19d6d8f021aa1dfb75f5e9b452535749dbc45155b48eb48e2caae3e dependency_revision=sha256:548b8eba5e34404e1b7f52db5c50731f6452feed22024450a7f5b21e9bc8b1dc\nadapter=imports and module statements execute during import line=11 reason=outline-backed source fact",
+      "role": "user"
+    },
+    {
+      "content": "[LITERAL SITE INVENTORY | host grep over declared product files at revision sha256:2a40bdf1920e2d130cc9886d08f5955a8aab14c66adf38bcf5f4f946c32c213d]\nquery: record_usage\nquery: snapshot\nquery: account_id\nquery: amount\nsites=40   executable_sites=37   comments=0   docstrings=3   covered_by_current_edits=0   textual_edit_coverage=0   resolved_use_definition=UNKNOWN   observed_behavior=UNKNOWN\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:11   `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empty`   module level: `- `QuotaLedger.record_usage(account_id, amount)` accepts only a non-empt` (line 11, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:12   `  account identifier and positive integer amount. It records the full amount or`   module level: `account identifier and positive integer amount. It records the full amou` (line 12, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:14   `- `QuotaLedger.snapshot(account_id)` reports the current window and does not`   module level: `- `QuotaLedger.snapshot(account_id)` reports the current window and does` (line 14, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:14   `- `QuotaLedger.snapshot(account_id)` reports the current window and does not`   module level: `- `QuotaLedger.snapshot(account_id)` reports the current window and does` (line 14, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:16   `- `QuotaLedger.history(account_id)` returns only recorded windows, ordered`   module level: `- `QuotaLedger.history(account_id)` returns only recorded windows, order` (line 16, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:35   `- `QuotaLedger.record_usage(account_id, amount)``   module level: `- `QuotaLedger.record_usage(account_id, amount)`` (line 35, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- README.md:36   `- `QuotaLedger.snapshot(account_id)``   module level: `- `QuotaLedger.snapshot(account_id)`` (line 36, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:36   `- `QuotaLedger.snapshot(account_id)``   module level: `- `QuotaLedger.snapshot(account_id)`` (line 36, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:37   `- `QuotaStore.transact(account_id, update)` and `QuotaStore.read(account_id)``   module level: `- `QuotaStore.transact(account_id, update)` and `QuotaStore.read(account` (line 37, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:39   `- `QuotaLedger.history(account_id)` and `history_records(snapshots)``   module level: `- `QuotaLedger.history(account_id)` and `history_records(snapshots)`` (line 39, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query account_id]\n- README.md:48   `The ledger does not create a zero-use row when a caller asks for a snapshot, so`   module level: `The ledger does not create a zero-use row when a caller asks for a snaps` (line 48, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query snapshot]\n- README.md:78   `current = ledger.record_usage(\"workspace-7\", 12)`   module level: `current = ledger.record_usage(\"workspace-7\", 12)` (line 78, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query record_usage]\n- README.md:82   ``current.remaining` is the available amount after the charge. A`   module level: ``current.remaining` is the available amount after the charge. A` (line 82, no enclosing function)   role=executable   language=unknown   revision=99bc535490ca725ddccdfae4b2443ba20cfbb0901082abf65104a490ad2044e6   [query amount]\n- quota_core/errors.py:15   `    \"\"\"A quota amount is not a positive integer.\"\"\"`   inside `InvalidAmount` (lines 14-15)   role=docstring   language=python   revision=996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3   [query amount]\n- quota_core/errors.py:29   `    def __init__(self, account_id: str, requested: int, remaining: int) -> None:`   inside `QuotaExceeded.__init__` (lines 29-36)   role=executable   language=python   revision=996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3   [query account_id]   owner=quota_core/errors.py::QuotaExceeded::__init__\n- quota_core/errors.py:30   `        self.account_id = account_id`   inside `QuotaExceeded.__init__` (lines 29-36)   role=executable   language=python   revision=996c679a2ac0e884aba2b3309b452371486a2d894119b630f84c8a7c95f7d1b3   [query account_id]   owner=quota_core/errors.py::QuotaExceeded::__init__\n- ... 20 more site(s) not listed\nLine numbers are host-counted at this revision. covered_by_current_edits is a textual-edit count only; it does not establish resolved use/definition or observed behavior. Lexical, delivered-span, textual-edit, resolved-use, and observed-behavior coverage are separate facts.",
+      "role": "user"
+    },
+    {
+      "content": "[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, never a claim. CRITICAL rows block done.\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -\n- advisory state.writer `reservation_id`: 0 writers in product code (quota_core/models.py:33) -> READ: read `quota_core/models.py` and decide which transition must set `reservation_id`\n- advisory state.writer `amount`: 0 writers in product code (quota_core/models.py:37) -> READ: read `quota_core/models.py` and decide which transition must set `amount`\n- advisory state.writer `created_at`: 0 writers in product code (quota_core/models.py:38) -> READ: read `quota_core/models.py` and decide which transition must set `created_at`",
+      "role": "user"
+    },
+    {
+      "content": "[COMPLETION OWNER] done withheld: your edit was admitted and the public check is green, but requirements [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29] remain open. Work actions available: edit or str_replace or read. Apply the next repair edit; a response without a new admitted edit returns the submit choice.[EVIDENCEPIN]\ncheck_status=FAIL; freshness=FRESH\nreadiness_claim=VALID_ONLY_FOR_MEASURED_REVISION\ncheck_output=CHECK_FAILURE_SUMMARY execution_id=check-execution:8275367fa796f44d48b1 status=FAIL outcome=BEHA [... bounded excerpt]\nprior_refusal=NO PRIOR REFUSAL RECORDED\ncheck_output_receipt=check-receipt:afd04c12c4755593670a0bcf; stdout_omitted_bytes=964; stderr_omitted_bytes=0; assertion_context_omitted_bytes=0\nrejected_arguments={}\nhistorical_failure=CHECK_FAILURE_SUMMARY execution_id=check-execution:bd06f1351c8bcb436d46 status=FAIL outcome=BEHA [... bounded excerpt]\nrequirements:\n- R1 reference=\"[\\\"S1\\\"]\" source=[\"S1\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R2 reference=\"[\\\"S2\\\"]\" source=[\"S2\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R3 reference=\"[\\\"S3\\\"]\" source=[\"S3\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R4 reference=\"[\\\"S4\\\"]\" source=[\"S4\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R5 reference=\"[\\\"S5\\\"]\" source=[\"S5\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R6 reference=\"[\\\"S6\\\"]\" source=[\"S6\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R7 verbatim=1. A reservation has an opaque stable `reservation_id`, `account_id`, `window_key`, positive integer `amount`, aware UTC `created_at` and `expires_at`, and a status of `reserved`, `committed`, `released`, or `expired`. It permanently belongs to the window in which it was created. reference=\"[\\\"S7\\\"]\" source=[\"S7\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R8 verbatim=2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`. `request_id` is a non-empty idempotency key scoped to the account. An exact retry with the same account, amount, and current window returns the same reservation with its original expiry; a retry does not extend its TTL. Reusing that key with a different amount or window raises `IdempotencyConflict` and creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\"[\\\"S8\\\"]\" source=[\"S8\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R9 verbatim=3. Add `reservation_ttl_seconds=300` to the keyword-only `QuotaLedger(policy, *, store=None, clock=utc_now, reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive integer when supplied; the constructor value is used when it is omitted. A reservation expires at the earlier of `created_at + ttl_seconds` and its window end. It expires exactly when `now >= expires_at`. reference=\"[\\\"S9\\\"]\" source=[\"S9\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R10 verbatim=4. Available capacity is `limit - committed_usage - active reserved_amount`. Direct charges from `record_usage` count as committed usage. A reservation is accepted only if its full amount fits; partial reservations are not allowed. A rejected reservation creates no reservation or receipt. The expiry cleanup required by clause 10 may still be committed. reference=\"[\\\"S10\\\"]\" source=[\"S10\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R11 verbatim=5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A successful commit changes the reservation from `reserved` to `committed` and moves its full amount from reserved capacity to committed usage in one atomic account update. Available capacity is unchanged by settlement. An expired, released, missing, or wrong-account reservation cannot be committed. reference=\"[\\\"S11\\\"]\" source=[\"S11\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R12 verbatim=6. Repeating a commit with the same idempotency key and same reservation returns the exact same `CommitReceipt`, including its original committed timestamp. Reusing that key with different input raises `IdempotencyConflict`. A second commit using a different key for an already committed reservation raises `ReservationConflict`. A failed commit creates no commit receipt; expiry cleanup may still be committed. reference=\"[\\\"S12\\\"]\" source=[\"S12\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R13 verbatim=7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation becomes `released`, freeing its full reserved amount. Releasing an already released reservation is idempotent. A committed reservation cannot be released. Releasing an expired reservation returns its `expired` status and does not change usage. reference=\"[\\\"S13\\\"]\" source=[\"S13\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R14 verbatim=8. Add `QuotaLedger.refund(account_id, reservation_id, amount, idempotency_key)`. Refunds apply only to committed reservations and are positive integers no greater than the not-yet-refunded amount. A refund subtracts from committed usage in the reservation's original window; it never grants capacity in a later window. A refund cannot make usage negative. An amount greater than the unrefunded remainder raises `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be committed. reference=\"[\\\"S14\\\"]\" source=[\"S14\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R23 reference=\"[\\\"S23\\\"]\" source=[\"S23\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R24 reference=\"[\\\"S24\\\"]\" source=[\"S24\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\n- R25 reference=\"[\\\"S25\\\"]\" source=[\"S25\"] status=OPEN observed=UNKNOWN missing_evidence=UNKNOWN\npin_truncated=true; requirements_omitted_ids=R15,R16,R17,R18,R19,R20,R21,R22,R26,R27,R28,R29; requirements_retrieval_handle=task-b9b7e382d826; retrieval_action=none\n[/EVIDENCEPIN]",
+      "role": "user"
+    },
+    {
+      "content": "[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=unbounded; tool_attempts_remaining=unbounded; automatic_checks_remaining=unbounded; terminal_reserves_remaining=2; funded_terminal_responses_remaining=0; output_reservation_tokens=48000; sandbox_seconds_remaining=unbounded; next_action_admission=allowed; cap_stop_reasons=model_decisions|tool_attempts|automatic_checks|terminal_reserve|output_reservation|sandbox_deadline; There is no step limit; finish when the task is done and verified. If genuinely stuck, preserve the concrete blocker.",
+      "role": "user"
+    },
+    {
+      "content": null,
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"target\":\"tests/visible/test_quota_feature.py\"}",
+            "name": "run_tests"
+          },
+          "id": "native_72d0441bc78397ccaf77_0:auto_verify",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "pytest exit 1 — multi-selector oracle (1 selectors)\n[tests/visible/test_quota_feature.py]\npytest exit 1 — TESTS FAILED — the traceback below names the assertion; your patch is wrong or incomplete.\nCHECK_FAILURE_SUMMARY execution_id=check-execution:8275367fa796f44d48b1 status=FAIL outcome=BEHAVIOR_FAIL reached_observation=True failure_phase=OBSERVATION selector=tests/visible/test_quota_feature.py selector_scope=['tests/visible/test_quota_feature.py'] execution_complete=True termination_reason=EXITED output_truncated=False capture_complete=True capture_status=COMPLETE counts={} revision=sha256:61dcee418f1394717bfefabf2516def1c29b5a590dbb22b067214a1c8ecac3f8 assertion_context='>       self.assertTrue(callable(reserve), \"QuotaLedger.reserve is required\")\\nE       AssertionError: False is not true : QuotaLedger.reserve is required\\nFAILED tests/visible/test_quota_feature.py::QuotaFeatureShapeTests::test_commit_retry_is_stable_and_refund_restores_original_window\\ntests/visible/test_quota_feature.py:27: AssertionError' runner_tail='1 failed in <duration>' stdout_bytes=964 stderr_bytes=0 assertion_context_omitted_bytes=0 stdout_omitted_bytes=964 stderr_omitted_bytes=0 wrapper_parse_error='' full_output_handle=check-receipt:afd04c12c4755593670a0bcf",
+      "role": "tool",
+      "tool_call_id": "native_72d0441bc78397ccaf77_0:auto_verify"
+    },
+    {
+      "content": "[WIRE VOLATILE TAIL]",
+      "role": "user"
+    }
+  ],
+  "tools": [
+    {
+      "function": {
+        "description": "Declare the requested change complete and verified.",
+        "name": "done",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "claim": {
+              "type": "object"
+            },
+            "evidence_refs": {
+              "type": "array"
+            },
+            "no_change_paths": {
+              "description": "For a declared source path that needs no edit, give its exact path and a concise reason.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "maxLength": 400,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Use the single EditAuthority in the current frame for editable paths; the entry shortcut names a preferred starting point, while function_source may replace a top-level definition in any editable path. Replace one complete existing file or top-level definition. For an exact text change use str_replace; for a new file use file_create.",
+        "name": "edit",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "function_source": {
+              "description": "Entire desired file content.",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "function_source",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Create a new file with the given content (parents created). Refuses to overwrite an existing file; use str_replace or edit for an existing file.",
+        "name": "file_create",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "content",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Delete one existing product file. Refuses protected tests, directories, symlinks, and paths outside the editable scope.",
+        "name": "file_delete",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Move one existing product file to a new path, creating destination directories. Refuses collisions and unauthorized paths.",
+        "name": "file_move",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "destination": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "destination",
+            "source"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Read sanitized source history or changes in this run. No source-read credit.",
+        "name": "git",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "enum": [
+                "status",
+                "diff",
+                "log",
+                "show",
+                "blame"
+              ],
+              "type": "string"
+            },
+            "against": {
+              "enum": [
+                "baseline",
+                "HEAD"
+              ],
+              "type": "string"
+            },
+            "end_line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_count": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "string"
+            },
+            "start_line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Search authorized repository text or paths. Results are pageable; the default mode preserves regex semantics.",
+        "name": "grep",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "cursor": {
+              "description": "continuation from a prior page",
+              "type": "string"
+            },
+            "file_glob": {
+              "description": "optional file-name/path glob",
+              "type": "string"
+            },
+            "glob": {
+              "description": "alias for file_glob",
+              "type": "string"
+            },
+            "mode": {
+              "description": "regex by default; literal or path when explicit",
+              "enum": [
+                "regex",
+                "literal",
+                "path"
+              ],
+              "type": "string"
+            },
+            "page_size": {
+              "description": "bounded rows per page",
+              "type": "integer"
+            },
+            "path": {
+              "description": "optional file or dir to scope",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "regex or literal to search",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "List a bounded workspace tree with repository-relative paths, entry types, and byte sizes. It is read-only; path is the optional directory scope, depth is capped at 4, and limit caps returned rows.",
+        "name": "list_files",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "depth": {
+              "description": "tree depth; 1 lists direct children",
+              "maximum": 4,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "limit": {
+              "description": "maximum returned entries",
+              "maximum": 240,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "description": "optional repository directory scope",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Host probe action: execute one bounded Python observation-only snippet. No shell commands, pytest or unittest runners, writes, network, or workspace mutation.",
+        "name": "probe",
+        "parameters": {
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "not": {
+                "required": [
+                  "obligation"
+                ]
+              },
+              "required": [
+                "code"
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "mode"
+                ]
+              },
+              "required": [
+                "obligation",
+                "code"
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "code"
+                ]
+              },
+              "required": [
+                "clause_id",
+                "entrypoint",
+                "input",
+                "expected",
+                "rationale"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_discriminator_propose"
+                }
+              },
+              "required": [
+                "mode",
+                "clause_ref",
+                "entrypoint",
+                "input",
+                "expected_relation"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_review_propose"
+                }
+              },
+              "required": [
+                "mode",
+                "episode_id",
+                "packet"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "clause_review_assess"
+                }
+              },
+              "required": [
+                "mode",
+                "episode_id",
+                "assessment"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "dependency_fact"
+                }
+              },
+              "required": [
+                "mode",
+                "package",
+                "target"
+              ]
+            }
+          ],
+          "properties": {
+            "args": {
+              "type": "array"
+            },
+            "assembled_result": {
+              "type": "object"
+            },
+            "assessment": {
+              "type": "object"
+            },
+            "call": {
+              "type": "boolean"
+            },
+            "check_identity": {
+              "type": "string"
+            },
+            "clause_id": {
+              "type": "string"
+            },
+            "clause_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "clause_ref": {
+              "type": "string"
+            },
+            "clauses": {
+              "type": "array"
+            },
+            "code": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "episode_id": {
+              "type": "string"
+            },
+            "expected": {
+              "type": [
+                "object",
+                "string"
+              ]
+            },
+            "expected_relation": {
+              "type": "object"
+            },
+            "input": {
+              "type": "object"
+            },
+            "kwargs": {
+              "type": "object"
+            },
+            "max_cases": {
+              "type": "integer"
+            },
+            "max_rounds": {
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "behavior_witness",
+                "clause_discriminator_propose",
+                "clause_review_assess",
+                "clause_review_propose",
+                "dependency_fact",
+                "legacy",
+                "python"
+              ],
+              "type": "string"
+            },
+            "module": {
+              "type": "string"
+            },
+            "obligation": {
+              "type": "string"
+            },
+            "oracle_identity": {
+              "type": "string"
+            },
+            "package": {
+              "type": "string"
+            },
+            "packet": {
+              "type": "object"
+            },
+            "projection": {
+              "enum": [
+                "body"
+              ],
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "rationale": {
+              "type": "string"
+            },
+            "receipt_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "schema": {
+              "type": "string"
+            },
+            "source_revision": {
+              "type": "string"
+            },
+            "source_unit_handle": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "token_contract": {
+              "type": "object"
+            },
+            "token_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Read source from a path and optional range. max_chars defaults to 12000 (maximum 64000) and can clip the page; the result reports the effective delivered span and a revision-bound next cursor when more source remains. The source body has no line-number gutter. Use where_defined or references to locate a symbol instead of paging by guesswork.",
+        "name": "read",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "column": {
+              "description": "0-based starting column for a long-line read; do not combine with cursor",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "cursor": {
+              "description": "Revision-bound continuation from a prior source page; resumes at its exact line and column. Use with max_lines/max_chars only.",
+              "type": "string"
+            },
+            "end_line": {
+              "description": "1-based inclusive range end. Honors the full requested range up to the 1000-line host cap; omit max_lines.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "line": {
+              "description": "1-based start_line alias; default 1. Use with end_line for an inclusive range.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_chars": {
+              "default": 64000,
+              "description": "Maximum characters per page. A clipped result includes a revision-bound cursor.",
+              "maximum": 64000,
+              "minimum": 512,
+              "type": "integer"
+            },
+            "max_lines": {
+              "default": 1000,
+              "description": "Maximum lines per page. Omit for a whole-file read or an inclusive end_line range.",
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "page_size": {
+              "description": "Maximum directory rows per page; default 60, maximum 240.",
+              "maximum": 240,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "path": {
+              "description": "workspace-relative file or directory path",
+              "type": "string"
+            },
+            "start_line": {
+              "description": "1-based inclusive range start; default 1.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "symbol": {
+              "description": "qualified symbol name to read; do not combine with line coordinates or cursor",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve lossless public check stdout, stderr, or assertion context from a revision-bound receipt handle. Pages are bounded; use next_offset.",
+        "name": "read_check_receipt",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "limit": {
+              "maximum": 12000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "stream": {
+              "enum": [
+                "combined",
+                "stdout",
+                "stderr",
+                "assertion_context"
+              ],
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve one indexed run item by its id. The item is queued into the next frame; check next_frame in the result. Use where_defined or references for repository symbol locations.",
+        "name": "recall",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve retained evidence by its host-issued reference. The result carries the stored evidence reference and provenance; it is not a fresh source read.",
+        "name": "recall_evidence",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "column": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "line": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "symbol": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Retrieve a historical generated proposal by its listed reference. It is an unverified proposal, not current source. Use offset and limit to page it, then follow next_offset when present.",
+        "name": "recall_generated_artifact",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "limit": {
+              "maximum": 8000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reference"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find a symbol's repository definition plus its bounded caller and callee references. The result includes coverage and counts.",
+        "name": "references",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run the repository's configured checks. target may be a file, file::node, or a named check.",
+        "name": "run_tests",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a bounded foreground shell command. Output is not source-read or check evidence.",
+        "name": "shell",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "background": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": "string"
+            },
+            "timeout_seconds": {
+              "maximum": 600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Exact text replacement in a path listed by the single EditAuthority. The old text must match the current file exactly once.",
+        "name": "str_replace",
+        "parameters": {
+          "additionalProperties": true,
+          "properties": {
+            "new_str": {
+              "type": "string"
+            },
+            "old_str": {
+              "type": "string"
+            },
+            "operation": {
+              "description": "Exact text replacement; insertion and move need a host-issued anchor.",
+              "enum": [
+                "replace"
+              ],
+              "type": "string"
+            },
+            "path": {
+              "description": "Declared product file path; the single EditAuthority lists eligible paths.",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "new_str",
+            "old_str",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find the repository definition for a symbol. Returns its file location and coverage status; use this before reading a large file to locate the symbol.",
+        "name": "where_defined",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Find direct callers of a symbol; set transitive=true for a bounded caller search. Partial results report their lower-bound status.",
+        "name": "who_calls",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "symbol": {
+              "type": "string"
+            },
+            "transitive": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "symbol"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Create and execute one separate host-admitted authored check against immutable parent and candidate revisions. The check must name its public requirement quote, selector, source, and scratch write authority; generic probes remain observation-only.",
+        "name": "authored_check",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "authorized_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "candidate_revision": {
+              "type": "string"
+            },
+            "check_id": {
+              "type": "string"
+            },
+            "clause": {
+              "type": "string"
+            },
+            "environment": {
+              "type": "object"
+            },
+            "language": {
+              "type": "string"
+            },
+            "observation_marker": {
+              "type": "string"
+            },
+            "parent_revision": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "protected_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "public_text": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_quote": {
+              "type": "string"
+            },
+            "selector": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "source_unit_handle": {
+              "description": "opaque host-issued source-unit handle",
+              "type": "string"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            },
+            "write_authority": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "check_id",
+            "clause",
+            "path",
+            "requirement_id",
+            "requirement_quote",
+            "selector",
+            "source",
+            "write_authority"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Before committing to an approach, name one metric/property that governs the choice and the ticket's hidden disqualifier. Advisory only; this never blocks completion.",
+        "name": "decide",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "approach": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "decisive_factor": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "disqualifier": {
+              "maxLength": 180,
+              "type": "string"
+            },
+            "why": {
+              "maxLength": 220,
+              "type": "string"
+            }
+          },
+          "required": [
+            "approach",
+            "decisive_factor",
+            "disqualifier"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Apply one bounded revision-bound insertion at a host-issued source boundary. Use the exact target_ref returned by an edit refusal; the operation never fuzzy-matches or replaces a module.",
+        "name": "insert_before",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "check_refs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "new_str": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "object"
+            },
+            "why": {
+              "description": "one line: what you expect this action to show or achieve, and how it serves your current plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "target_ref",
+            "new_str"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a candidate edit in a scratch copy and report each ticket clause.",
+        "name": "predict",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "function_source": {
+              "type": "string"
+            },
+            "new_str": {
+              "type": "string"
+            },
+            "old_str": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "selectors": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "symbol": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Submit an intent-only implementation claim for a host obligation. The host does not accept model-controlled status changes; it re-runs the bound check and keeps the typed record compact.",
+        "name": "work",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "ops": {
+              "items": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence_refs": {
+                        "items": {
+                          "maxLength": 180,
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "id": {
+                        "maxLength": 64,
+                        "type": "string"
+                      },
+                      "op": {
+                        "const": "claim_implemented"
+                      }
+                    },
+                    "required": [
+                      "op",
+                      "id",
+                      "evidence_refs"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "ops"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ],
+  "contract": {
+    "advertised_actions": [
+      "done",
+      "edit",
+      "file_create",
+      "file_delete",
+      "file_move",
+      "git",
+      "grep",
+      "list_files",
+      "probe",
+      "read",
+      "read_check_receipt",
+      "recall",
+      "recall_evidence",
+      "recall_generated_artifact",
+      "references",
+      "run_tests",
+      "shell",
+      "str_replace",
+      "where_defined",
+      "who_calls",
+      "authored_check",
+      "decide",
+      "insert_before",
+      "predict",
+      "work"
+    ],
+    "budget_wire_digest": "sha256:e939aad886c27d5c68f44002ba7c650fad6a8e941c1713321b911a788b3d3892",
+    "evidence_pin_digest": "sha256:425feab02a0531cb1b307bf323e777bf0be9c2c483bd5ef1e553c92be5839dac",
+    "evidence_pin_wire_digest": "sha256:425feab02a0531cb1b307bf323e777bf0be9c2c483bd5ef1e553c92be5839dac",
+    "owner_blocks": {
+      "evidence_pin": {
+        "digest": "sha256:425feab02a0531cb1b307bf323e777bf0be9c2c483bd5ef1e553c92be5839dac",
+        "id": "evidence:3c8a0151fdb8a71ef86e",
+        "request_id": "3c8a0151fdb8a71ef86e",
+        "schema": "stateframe-owner-block/1",
+        "type": "evidence_pin"
+      },
+      "menu": {
+        "digest": "sha256:cc10b09e638ddf34f26706a34e618ffee0d00c71bf495608873e5f70d04f96d0",
+        "id": "menu:3c8a0151fdb8a71ef86e",
+        "request_id": "3c8a0151fdb8a71ef86e",
+        "schema": "stateframe-owner-block/1",
+        "type": "menu"
+      }
+    },
+    "request_id": "3c8a0151fdb8a71ef86e",
+    "route": "repair"
+  },
+  "task_row": {
+    "msg": "# Feature request: reservations and settlement for quota windows\n\nThe current package records direct usage. Extend it so a caller can reserve\ncapacity before work starts, settle that reservation after work finishes, and\nrefund a committed reservation when a later correction is needed. A quota is\nscoped to one account and one fixed UTC window. Preserve existing\n`record_usage` and `snapshot` behavior.\n\n## Required behavior\n\n1. A reservation has an opaque stable `reservation_id`, `account_id`,\n   `window_key`, positive integer `amount`, aware UTC `created_at` and\n   `expires_at`, and a status of `reserved`, `committed`, `released`, or\n   `expired`. It permanently belongs to the window in which it was created.\n2. Add `QuotaLedger.reserve(account_id, amount, request_id, *, ttl_seconds=None)`.\n   `request_id` is a non-empty idempotency key scoped to the account. An exact\n   retry with the same account, amount, and current window returns the same\n   reservation with its original expiry; a retry does not extend its TTL.\n   Reusing that key with a different amount or window raises\n   `IdempotencyConflict` and creates no reservation or receipt. The expiry\n   cleanup required by clause 10 may still be committed.\n3. Add `reservation_ttl_seconds=300` to the keyword-only\n   `QuotaLedger(policy, *, store=None, clock=utc_now,\n   reservation_ttl_seconds=300)` constructor. `ttl_seconds` is a positive\n   integer when supplied; the constructor value is used when it is omitted. A\n   reservation expires at the earlier of `created_at + ttl_seconds` and its\n   window end. It expires exactly when `now >= expires_at`.\n4. Available capacity is `limit - committed_usage - active reserved_amount`.\n   Direct charges from `record_usage` count as committed usage. A reservation\n   is accepted only if its full amount fits; partial reservations are not\n   allowed. A rejected reservation creates no reservation or receipt. The\n   expiry cleanup required by clause 10 may still be committed.\n5. Add `QuotaLedger.commit(account_id, reservation_id, idempotency_key)`. A\n   successful commit changes the reservation from `reserved` to `committed`\n   and moves its full amount from reserved capacity to committed usage in one\n   atomic account update. Available capacity is unchanged by settlement. An\n   expired, released, missing, or wrong-account reservation cannot be\n   committed.\n6. Repeating a commit with the same idempotency key and same reservation\n   returns the exact same `CommitReceipt`, including its original committed\n   timestamp. Reusing that key with different input raises\n   `IdempotencyConflict`. A second commit using a different key for an already\n   committed reservation raises `ReservationConflict`. A failed commit creates\n   no commit receipt; expiry cleanup may still be committed.\n7. Add `QuotaLedger.release(account_id, reservation_id)`. A live reservation\n   becomes `released`, freeing its full reserved amount. Releasing an already\n   released reservation is idempotent. A committed reservation cannot be\n   released. Releasing an expired reservation returns its `expired` status and\n   does not change usage.\n8. Add `QuotaLedger.refund(account_id, reservation_id, amount,\n   idempotency_key)`. Refunds apply only to committed reservations and are\n   positive integers no greater than the not-yet-refunded amount. A refund\n   subtracts from committed usage in the reservation's original window; it\n   never grants capacity in a later window. A refund cannot make usage\n   negative. An amount greater than the unrefunded remainder raises\n   `RefundLimitExceeded` and creates no receipt; expiry cleanup may still be\n   committed.\n9. A repeated refund using the same key and identical reservation and amount\n   returns the original `RefundReceipt`. A key reused with different input\n   raises `IdempotencyConflict`. Different keys may make separate partial\n   refunds, but their total cannot exceed the reservation amount.\n10. Each valid capacity- or reservation-state operation (`record_usage`,\n    `snapshot`, `reserve`, `commit`, `release`, `refund`, and\n    `get_reservation`) samples its injected clock once. Before returning, it\n    atomically marks every reservation in the affected account with\n    `now >= expires_at` as `expired`. This expiry cleanup is its own atomic\n    storage transaction and remains committed if the requested operation then\n    fails. Operation data such as a new reservation and its request receipt\n    still publishes together or not at all. A snapshot reports `committed`,\n    `reserved`, and `remaining`; `used` remains a compatibility alias for\n    committed usage. Expiring a reservation frees capacity only in its\n    original window. Add `QuotaLedger.get_reservation(account_id,\n    reservation_id)` to read the current status; it does not change usage.\n11. Keep account state transitions atomic using\n    `QuotaStore.transact(account_id, update)`. The committed usage, reservation\n    state, idempotency result, and refund total involved in one operation must\n    publish together or not at all. Concurrent reservations for one account\n    and window may not collectively exceed its limit.\n12. A store may persist a transaction and then lose its response. Retrying a\n    commit or refund with the same idempotency key must return the persisted\n    receipt without applying the amount again. Tests can inject a store wrapper\n    that delegates a transaction and then raises once to model a lost\n    acknowledgement; sleeps are not needed.\n13. Keep direct `record_usage` charges non-refundable because they do not\n    return a reservation identifier. They must still contend against\n    unexpired reservations in the current window, so direct charges cannot\n    consume already-reserved capacity.\n14. All time comparisons use aware datetimes normalized to UTC. Naive clock\n    values, booleans masquerading as integer amounts, limits, or TTLs, empty\n    or whitespace-only identifiers, and unknown statuses are rejected with\n    documented domain errors. The four allowed statuses are exactly those in\n    clause 1.\n15. Reservation IDs and operation receipts are scoped so the same textual\n    request or idempotency key used by different accounts cannot collide.\n    Reserve, commit, and refund idempotency keys are scoped separately by\n    account and operation. `snapshot(account_id, window_key=None)` reports the\n    current window by default; a supplied existing window key reports that\n    historical window. An unknown historical window raises `UnknownWindow`.\n16. Public interfaces required by callers and checkers are\n    `QuotaLedger.reserve`, `commit`, `release`, `refund`, `snapshot`, and\n    `get_reservation`; `QuotaPolicy`, `QuotaSnapshot`, `Reservation`,\n    `CommitReceipt`, `RefundReceipt`, `QuotaStore.transact`, and exceptions\n    `IdempotencyConflict`, `ReservationConflict`, `ReservationExpired`,\n    `UnknownReservation`, `UnknownWindow`, `RefundLimitExceeded`, and the\n    existing `InvalidAccount`, `InvalidAmount`, `InvalidPolicy`, and\n    `InvalidClockValue` errors, plus `InvalidReservation`.\n    Missing or wrong-account reservation IDs raise `UnknownReservation`;\n    committing an expired reservation raises `ReservationExpired`; trying to\n    release a committed reservation or refund a reservation that is not\n    committed raises `ReservationConflict`; a charge or reservation that\n    exceeds capacity raises the existing `QuotaExceeded`. An empty or\n    whitespace-only account ID raises `InvalidAccount`; an invalid amount or\n    per-call TTL raises `InvalidAmount`; an invalid constructor TTL raises\n    `InvalidPolicy`; an empty request/idempotency/reservation ID or an unknown\n    status raises `InvalidReservation`. A reservation exposes\n    `reservation_id`, `request_id`, `account_id`, `window_key`, `amount`,\n    `created_at`, `expires_at`, `status`, and `refunded_amount`. A commit\n    receipt exposes `reservation_id`, `account_id`, `amount`, and\n    `committed_at`. A refund receipt exposes `reservation_id`, `account_id`,\n    `amount`, and `refunded_at`. Receipt and reservation values are immutable.\n\nThe test clock is injected through the existing `clock` argument. A concurrency\ntest can use a `threading.Barrier` in an injected clock or store wrapper so both\ncalls reach the same transaction boundary without sleeping. A lost-response\ntest can use the injected-store behavior described in clause 12.\n\n## Clarifications\n\n- Clause 7: `release` returns the `Reservation` in its resulting status.\n- Clauses 1 and 14: callers obtain reservations from the ledger. How a\n  `Reservation` is constructed, and its constructor signature, are not specified.\n- Clause 15: the key of the account's current window always counts as existing,\n  including for an account without stored usage.",
+    "files": [
+      "README.md",
+      "quota_core/__init__.py",
+      "quota_core/clock.py",
+      "quota_core/errors.py",
+      "quota_core/ledger.py",
+      "quota_core/models.py",
+      "quota_core/policy.py",
+      "quota_core/store.py",
+      "quota_core/windows.py",
+      "tests/test_ledger.py",
+      "tests/test_policy.py",
+      "tests/test_reporting.py",
+      "tests/test_store.py",
+      "tests/test_windows.py",
+      "tests/visible/test_quota_feature.py"
+    ],
+    "public_tests": {
+      "tests/test_ledger.py": "from datetime import datetime, timedelta, timezone\nfrom dataclasses import FrozenInstanceError, replace\nimport unittest\n\nfrom quota_core import (\n    InMemoryQuotaStore,\n    InvalidAccount,\n    InvalidAmount,\n    InvalidClockValue,\n    QuotaExceeded,\n    QuotaLedger,\n    QuotaPolicy,\n)\nfrom quota_core.reporting import format_summary, snapshot_record\n\n\nclass MutableClock:\n    def __init__(self, value):\n        self.value = value\n\n    def __call__(self):\n        return self.value\n\n\nclass LedgerTests(unittest.TestCase):\n    def setUp(self):\n        self.clock = MutableClock(datetime(2025, 3, 2, 12, tzinfo=timezone.utc))\n        self.store = InMemoryQuotaStore()\n        self.ledger = QuotaLedger(\n            QuotaPolicy(limit=10, window_seconds=60),\n            store=self.store,\n            clock=self.clock,\n        )\n\n    def test_empty_snapshot_does_not_create_an_account(self):\n        result = self.ledger.snapshot(\"learner-a\")\n        self.assertEqual((result.used, result.remaining), (0, 10))\n        self.assertEqual(self.store.account_count(), 0)\n\n    def test_record_usage_returns_updated_snapshot(self):\n        result = self.ledger.record_usage(\"learner-a\", 4)\n        self.assertEqual((result.used, result.remaining), (4, 6))\n        self.assertEqual(self.ledger.snapshot(\"learner-a\"), result)\n\n    def test_exact_limit_is_allowed(self):\n        result = self.ledger.record_usage(\"learner-a\", 10)\n        self.assertTrue(result.exhausted)\n        self.assertEqual(result.remaining, 0)\n\n    def test_over_limit_charge_is_rejected_without_partial_usage(self):\n        self.ledger.record_usage(\"learner-a\", 8)\n        with self.assertRaises(QuotaExceeded) as caught:\n            self.ledger.record_usage(\"learner-a\", 3)\n        self.assertEqual(caught.exception.remaining, 2)\n        self.assertEqual(self.ledger.snapshot(\"learner-a\").used, 8)\n\n    def test_windows_roll_forward_without_carrying_usage(self):\n        self.ledger.record_usage(\"learner-a\", 8)\n        self.clock.value += timedelta(seconds=60)\n        result = self.ledger.snapshot(\"learner-a\")\n        self.assertEqual(result.used, 0)\n        self.assertEqual(result.remaining, 10)\n\n    def test_accounts_have_independent_totals(self):\n        self.ledger.record_usage(\"learner-a\", 7)\n        self.ledger.record_usage(\"learner-b\", 2)\n        self.assertEqual(self.ledger.snapshot(\"learner-a\").used, 7)\n        self.assertEqual(self.ledger.snapshot(\"learner-b\").used, 2)\n\n    def test_zero_limit_never_accepts_a_positive_charge(self):\n        zero = QuotaLedger(QuotaPolicy(limit=0, window_seconds=60), clock=self.clock)\n        with self.assertRaises(QuotaExceeded):\n            zero.record_usage(\"learner-a\", 1)\n\n    def test_invalid_account_and_amount_are_rejected(self):\n        for account in (\"\", \"   \", None):\n            with self.subTest(account=account), self.assertRaises(InvalidAccount):\n                self.ledger.snapshot(account)\n        for amount in (0, -1, True, 1.5):\n            with self.subTest(amount=amount), self.assertRaises(InvalidAmount):\n                self.ledger.record_usage(\"learner-a\", amount)\n\n    def test_reporting_is_json_compatible_and_compact(self):\n        snap = self.ledger.record_usage(\"learner-a\", 3)\n        record = snapshot_record(snap)\n        self.assertEqual(record[\"remaining\"], 7)\n        self.assertEqual(record[\"used\"], 3)\n        self.assertIn(\"3/10 used\", format_summary(snap))\n\n    def test_naive_clock_is_rejected_without_writing_usage(self):\n        bad_clock = QuotaLedger(\n            QuotaPolicy(limit=10, window_seconds=60),\n            store=self.store,\n            clock=lambda: datetime(2025, 1, 1),\n        )\n        with self.assertRaises(InvalidClockValue):\n            bad_clock.record_usage(\"learner-a\", 1)\n        self.assertEqual(self.store.read(\"learner-a\").windows, {})\n\n    def test_invalid_store_contract_is_rejected_at_construction(self):\n        with self.assertRaises(TypeError):\n            QuotaLedger(\n                QuotaPolicy(limit=10, window_seconds=60),\n                store=object(),\n                clock=self.clock,\n            )\n\n    def test_account_identifiers_are_preserved_exactly(self):\n        self.ledger.record_usage(\" account \", 2)\n        self.ledger.record_usage(\"account\", 3)\n        self.assertEqual(self.ledger.snapshot(\" account \").used, 2)\n        self.assertEqual(self.ledger.snapshot(\"account\").used, 3)\n\n    def test_snapshot_is_immutable_and_rejects_inconsistent_window_keys(self):\n        snapshot = self.ledger.snapshot(\"learner-a\")\n        with self.assertRaises(FrozenInstanceError):\n            snapshot.used = 2\n        with self.assertRaises(ValueError):\n            replace(snapshot, window_key=\"not-the-start\")\n        with self.assertRaises(ValueError):\n            replace(snapshot, window_end=snapshot.window_start)\n\n    def test_snapshot_never_reports_negative_remaining_if_usage_exceeds_limit(self):\n        snapshot = self.ledger.snapshot(\"learner-a\")\n        over_limit = replace(snapshot, used=snapshot.limit + 1)\n        self.assertEqual(over_limit.remaining, 0)\n        self.assertTrue(over_limit.exhausted)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_policy.py": "from dataclasses import FrozenInstanceError\nimport unittest\n\nfrom quota_core import InvalidPolicy, QuotaPolicy\n\n\nclass QuotaPolicyTests(unittest.TestCase):\n    def test_zero_limit_and_positive_window_are_valid(self):\n        policy = QuotaPolicy(limit=0, window_seconds=1)\n        self.assertEqual(policy.limit, 0)\n        self.assertEqual(policy.window_seconds, 1)\n\n    def test_negative_limit_is_rejected(self):\n        with self.assertRaises(InvalidPolicy):\n            QuotaPolicy(limit=-1, window_seconds=60)\n\n    def test_boolean_and_fractional_limits_are_rejected(self):\n        for limit in (True, False, 1.5, \"3\"):\n            with self.subTest(limit=limit), self.assertRaises(InvalidPolicy):\n                QuotaPolicy(limit=limit, window_seconds=60)\n\n    def test_zero_negative_or_non_integer_window_is_rejected(self):\n        for seconds in (0, -60, True, 3.5, \"60\"):\n            with self.subTest(seconds=seconds), self.assertRaises(InvalidPolicy):\n                QuotaPolicy(limit=3, window_seconds=seconds)\n\n    def test_policy_is_immutable(self):\n        policy = QuotaPolicy(limit=3, window_seconds=60)\n        with self.assertRaises(FrozenInstanceError):\n            policy.limit = 4\n\n    def test_large_integer_limits_keep_exact_integer_values(self):\n        limit = 10**40 + 7\n        policy = QuotaPolicy(limit=limit, window_seconds=60)\n        self.assertEqual(policy.limit, limit)\n        self.assertEqual(policy.limit - 3, 10**40 + 4)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_reporting.py": "from datetime import datetime, timedelta, timezone\nimport unittest\n\nfrom quota_core import QuotaLedger, QuotaPolicy\nfrom quota_core.reporting import format_history, history_records\nfrom quota_core.windows import bounds_from_key, fixed_window\n\n\nclass MutableClock:\n    def __init__(self, value):\n        self.value = value\n\n    def __call__(self):\n        return self.value\n\n\nclass HistoryReportingTests(unittest.TestCase):\n    def test_ledger_history_is_chronological_and_skips_unrecorded_windows(self):\n        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))\n        ledger = QuotaLedger(QuotaPolicy(10, 60), clock=clock)\n        ledger.record_usage(\"account\", 2)\n        clock.value += timedelta(seconds=60)\n        ledger.record_usage(\"account\", 3)\n        clock.value += timedelta(seconds=120)\n        ledger.record_usage(\"account\", 1)\n\n        history = ledger.history(\"account\")\n        self.assertEqual([item.used for item in history], [2, 3, 1])\n        self.assertEqual([item.remaining for item in history], [8, 7, 9])\n        self.assertEqual(len({item.window_key for item in history}), 3)\n        records = history_records(history)\n        self.assertEqual([record[\"used\"] for record in records], [2, 3, 1])\n        self.assertEqual(format_history(history).count(\" used,\"), 3)\n\n    def test_empty_history_has_no_rows_or_text(self):\n        ledger = QuotaLedger(\n            QuotaPolicy(10, 60),\n            clock=lambda: datetime(2025, 6, 1, tzinfo=timezone.utc),\n        )\n        self.assertEqual(ledger.history(\"new-account\"), ())\n        self.assertEqual(history_records(()), [])\n        self.assertEqual(format_history(()), \"\")\n\n    def test_history_serializer_rejects_out_of_order_windows(self):\n        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))\n        ledger = QuotaLedger(QuotaPolicy(10, 60), clock=clock)\n        ledger.record_usage(\"account\", 1)\n        clock.value += timedelta(seconds=60)\n        ledger.record_usage(\"account\", 1)\n        history = ledger.history(\"account\")\n        with self.assertRaises(ValueError):\n            history_records(reversed(history))\n\n    def test_window_key_round_trips_and_requires_alignment(self):\n        start = datetime(2025, 6, 1, tzinfo=timezone.utc)\n        key = fixed_window(start, 60).key\n        bounds = bounds_from_key(key, 60)\n        self.assertEqual(bounds.start, fixed_window(start, 60).start)\n        with self.assertRaises(ValueError):\n            bounds_from_key(\"2025-06-01T00:00:01.000000Z\", 60)\n\n    def test_history_record_contains_utc_boundaries_and_exhaustion(self):\n        clock = MutableClock(datetime(2025, 6, 1, tzinfo=timezone.utc))\n        ledger = QuotaLedger(QuotaPolicy(2, 60), clock=clock)\n        snapshot = ledger.record_usage(\"account\", 2)\n        record = history_records((snapshot,))[0]\n        self.assertEqual(record[\"window_start\"], snapshot.window_key)\n        self.assertEqual(record[\"remaining\"], 0)\n        self.assertTrue(record[\"exhausted\"])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_store.py": "from concurrent.futures import ThreadPoolExecutor\nfrom datetime import datetime, timezone\nfrom threading import Barrier, Lock\nimport unittest\n\nfrom quota_core import (\n    AccountState,\n    InMemoryQuotaStore,\n    QuotaExceeded,\n    QuotaLedger,\n    QuotaPolicy,\n    WindowUsage,\n)\n\n\nclass BarrierClock:\n    def __init__(self, participants):\n        self.barrier = Barrier(participants)\n        self.value = datetime(2025, 4, 1, tzinfo=timezone.utc)\n        self.lock = Lock()\n        self.calls = 0\n\n    def __call__(self):\n        with self.lock:\n            self.calls += 1\n            should_wait = self.calls <= 2\n        if should_wait:\n            self.barrier.wait(timeout=5)\n        return self.value\n\n\nclass BarrierUpdateStore:\n    \"\"\"Hold transactions at their callback to prove account lock isolation.\"\"\"\n\n    def __init__(self, store, participants):\n        self.store = store\n        self.barrier = Barrier(participants)\n\n    def transact(self, account_id, update):\n        def wait_then_update(state):\n            self.barrier.wait(timeout=5)\n            return update(state)\n\n        return self.store.transact(account_id, wait_then_update)\n\n    def read(self, account_id):\n        return self.store.read(account_id)\n\n\nclass StoreTests(unittest.TestCase):\n    def test_callback_exception_does_not_commit_candidate_state(self):\n        store = InMemoryQuotaStore()\n\n        def raising(state):\n            state.with_usage(\"window\", 9)\n            raise RuntimeError(\"stop\")\n\n        with self.assertRaises(RuntimeError):\n            store.transact(\"account\", raising)\n        self.assertEqual(store.read(\"account\"), AccountState())\n\n        result = store.transact(\n            \"account\", lambda state: (state.with_usage(\"window\", 9), \"saved\")\n        )\n        self.assertEqual(result, \"saved\")\n        self.assertEqual(store.read(\"account\").usage_for(\"window\"), 9)\n\n    def test_account_state_copies_and_freezes_window_mapping(self):\n        source = {\"w\": WindowUsage(\"w\", 2)}\n        state = AccountState(source)\n        source[\"w\"] = WindowUsage(\"w\", 8)\n        self.assertEqual(state.usage_for(\"w\"), 2)\n        with self.assertRaises(TypeError):\n            state.windows[\"x\"] = WindowUsage(\"x\", 1)\n\n    def test_account_state_orders_windows_by_chronological_utc_key(self):\n        later = WindowUsage(\"2025-04-02T00:00:00.000000Z\", 2)\n        earlier = WindowUsage(\"2025-04-01T00:00:00.000000Z\", 1)\n        state = AccountState({later.window_key: later, earlier.window_key: earlier})\n        self.assertEqual(\n            [usage.window_key for usage in state.ordered_windows()],\n            [earlier.window_key, later.window_key],\n        )\n\n    def test_window_usage_rejects_negative_and_boolean_totals(self):\n        for amount in (-1, True, 1.5):\n            with self.subTest(amount=amount), self.assertRaises(ValueError):\n                WindowUsage(\"window\", amount)\n\n    def test_account_state_rejects_key_value_mismatch(self):\n        usage = WindowUsage(\"window\", 1)\n        with self.assertRaises(ValueError):\n            AccountState({\"different\": usage})\n\n    def test_two_concurrent_charges_cannot_oversubscribe_limit(self):\n        clock = BarrierClock(2)\n        store = InMemoryQuotaStore()\n        ledger = QuotaLedger(\n            QuotaPolicy(limit=10, window_seconds=60), store=store, clock=clock\n        )\n\n        def charge():\n            try:\n                return ledger.record_usage(\"same-account\", 7).used\n            except QuotaExceeded:\n                return \"rejected\"\n\n        with ThreadPoolExecutor(max_workers=2) as pool:\n            results = list(pool.map(lambda _: charge(), range(2)))\n        self.assertCountEqual(results, [7, \"rejected\"])\n        self.assertEqual(ledger.snapshot(\"same-account\").used, 7)\n\n    def test_separate_accounts_can_enter_transactions_concurrently(self):\n        base = InMemoryQuotaStore()\n        store = BarrierUpdateStore(base, 2)\n        ledger = QuotaLedger(\n            QuotaPolicy(limit=10, window_seconds=60),\n            store=store,\n            clock=lambda: datetime(2025, 4, 1, tzinfo=timezone.utc),\n        )\n        with ThreadPoolExecutor(max_workers=2) as pool:\n            results = list(\n                pool.map(\n                    lambda account: ledger.record_usage(account, 2).used,\n                    (\"account-a\", \"account-b\"),\n                )\n            )\n        self.assertEqual(results, [2, 2])\n        self.assertEqual(base.account_count(), 2)\n\n    def test_invalid_update_result_does_not_publish_state(self):\n        store = InMemoryQuotaStore()\n        with self.assertRaises(TypeError):\n            store.transact(\"account\", lambda state: (None, \"bad\"))\n        self.assertEqual(store.read(\"account\"), AccountState())\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/test_windows.py": "from datetime import datetime, timedelta, timezone\nimport unittest\n\nfrom quota_core.errors import InvalidPolicy\nfrom quota_core.windows import EPOCH, fixed_window, format_utc, parse_utc\n\n\nclass FixedWindowTests(unittest.TestCase):\n    def test_epoch_aligned_window_includes_start_and_excludes_end(self):\n        bounds = fixed_window(EPOCH + timedelta(seconds=19), 10)\n        self.assertEqual(bounds.start, EPOCH + timedelta(seconds=10))\n        self.assertEqual(bounds.end, EPOCH + timedelta(seconds=20))\n        self.assertTrue(bounds.contains(bounds.start))\n        self.assertFalse(bounds.contains(bounds.end))\n\n    def test_exact_boundary_starts_the_next_window(self):\n        instant = EPOCH + timedelta(seconds=20)\n        bounds = fixed_window(instant, 10)\n        self.assertEqual(bounds.start, instant)\n        self.assertEqual(bounds.key, format_utc(instant))\n\n    def test_offset_timestamp_is_normalized_to_utc(self):\n        local = datetime(\n            2025, 1, 1, 6, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))\n        )\n        bounds = fixed_window(local, 60)\n        self.assertEqual(\n            bounds.start, datetime(2025, 1, 1, 0, 30, tzinfo=timezone.utc)\n        )\n\n    def test_negative_epoch_uses_floor_division(self):\n        bounds = fixed_window(EPOCH - timedelta(microseconds=1), 10)\n        self.assertEqual(bounds.start, EPOCH - timedelta(seconds=10))\n        self.assertEqual(bounds.end, EPOCH)\n\n    def test_microsecond_before_boundary_stays_in_previous_window(self):\n        bounds = fixed_window(EPOCH + timedelta(seconds=10, microseconds=-1), 10)\n        self.assertEqual(bounds.start, EPOCH)\n\n    def test_naive_timestamp_is_rejected(self):\n        with self.assertRaises(ValueError):\n            fixed_window(datetime(2025, 1, 1), 60)\n\n    def test_invalid_window_lengths_are_rejected(self):\n        for length in (0, -1, True, 2.5):\n            with self.subTest(length=length), self.assertRaises(InvalidPolicy):\n                fixed_window(EPOCH, length)\n\n    def test_canonical_utc_parser_requires_fixed_microsecond_format(self):\n        value = \"2025-07-08T09:10:11.123456Z\"\n        self.assertEqual(format_utc(parse_utc(value)), value)\n        for malformed in (\n            \"2025-07-08T09:10:11Z\",\n            \"2025-07-08T09:10:11.123456+00:00\",\n            \"not-a-time\",\n        ):\n            with self.subTest(malformed=malformed), self.assertRaises(ValueError):\n                parse_utc(malformed)\n\n    def test_window_bounds_normalize_offsets_and_reject_empty_intervals(self):\n        start = datetime(2025, 7, 1, 2, tzinfo=timezone(timedelta(hours=2)))\n        end = start + timedelta(seconds=60)\n        from quota_core.windows import WindowBounds\n\n        bounds = WindowBounds(start, end)\n        self.assertEqual(bounds.start.tzinfo, timezone.utc)\n        with self.assertRaises(ValueError):\n            WindowBounds(start, start)\n\n    def test_contains_rejects_naive_instants(self):\n        bounds = fixed_window(EPOCH, 60)\n        with self.assertRaises(ValueError):\n            bounds.contains(datetime(1970, 1, 1))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+      "tests/visible/test_quota_feature.py": "from datetime import datetime, timezone\nimport unittest\n\nfrom quota_core import QuotaLedger, QuotaPolicy\n\n\nclass QuotaFeatureShapeTests(unittest.TestCase):\n    def setUp(self):\n        self.ledger = QuotaLedger(\n            QuotaPolicy(limit=5, window_seconds=60),\n            clock=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc),\n        )\n\n    def test_reserve_then_commit_moves_reserved_capacity_to_usage(self):\n        reserve = getattr(self.ledger, \"reserve\", None)\n        self.assertTrue(callable(reserve), \"QuotaLedger.reserve is required\")\n        reservation = reserve(\"acct\", 3, \"request-1\")\n        before = self.ledger.snapshot(\"acct\")\n        receipt = self.ledger.commit(\"acct\", reservation.reservation_id, \"commit-1\")\n        after = self.ledger.snapshot(\"acct\")\n        self.assertEqual(before.reserved, 3)\n        self.assertEqual((after.committed, after.reserved, after.remaining), (3, 0, 2))\n        self.assertEqual(receipt.reservation_id, reservation.reservation_id)\n\n    def test_commit_retry_is_stable_and_refund_restores_original_window(self):\n        reserve = getattr(self.ledger, \"reserve\", None)\n        self.assertTrue(callable(reserve), \"QuotaLedger.reserve is required\")\n        reservation = reserve(\"acct\", 3, \"request-2\")\n        first = self.ledger.commit(\"acct\", reservation.reservation_id, \"commit-2\")\n        self.assertEqual(\n            self.ledger.commit(\"acct\", reservation.reservation_id, \"commit-2\"), first\n        )\n        self.ledger.refund(\"acct\", reservation.reservation_id, 2, \"refund-1\")\n        self.assertEqual(self.ledger.snapshot(\"acct\").committed, 1)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    },
+    "public_check_paths": [
+      "tests/visible/test_quota_feature.py"
+    ]
+  },
+  "check": {
+    "exit_code": 1,
+    "stdout": "F\n=================================== FAILURES ===================================\n_ QuotaFeatureShapeTests.test_commit_retry_is_stable_and_refund_restores_original_window _\n\nself = <test_quota_feature.QuotaFeatureShapeTests testMethod=test_commit_retry_is_stable_and_refund_restores_original_window>\n\n    def test_commit_retry_is_stable_and_refund_restores_original_window(self):\n        reserve = getattr(self.ledger, \"reserve\", None)\n>       self.assertTrue(callable(reserve), \"QuotaLedger.reserve is required\")\nE       AssertionError: False is not true : QuotaLedger.reserve is required\n\ntests/visible/test_quota_feature.py:27: AssertionError\n=========================== short test summary info ============================\nFAILED tests/visible/test_quota_feature.py::QuotaFeatureShapeTests::test_commit_retry_is_stable_and_refund_restores_original_window\n!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n1 failed in 0.07s\n",
+    "stderr": "",
+    "selector_scope": [
+      "tests/visible/test_quota_feature.py"
+    ]
+  }
+}

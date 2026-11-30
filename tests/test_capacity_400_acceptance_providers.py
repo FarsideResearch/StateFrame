@@ -1,21 +1,22 @@
-# DECLARED RE-FREEZE 11-05 13:21 (release manager): freeze vLLM 16k refusal and 131k recovery.
 """CLI acceptance cases for provider-specific context-window HTTP 400 bodies."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 import json
 from pathlib import Path
 
 import pytest
 
+from _timeouts import scaled
+from stateframe.scripted_endpoint import Script, serve
 from test_capacity_400_acceptance import Case, _run_case
 
 
 pytestmark = pytest.mark.host_sandbox
 FIXTURES = Path(__file__).parent / "fixtures" / "capacity_400"
-PROVIDERS = ("openai", "llama_cpp", "vllm", "deepinfra", "anthropic_compatible")
+PROVIDERS = ("openai", "llama_cpp", "deepinfra", "anthropic_compatible")
 
 
 def _assert_recovered(case: Case) -> None:
@@ -31,7 +32,7 @@ def _assert_recovered(case: Case) -> None:
     assert case.summary["succeeded"] is True, case.summary
 
 
-def _run_provider_case(work: Path, provider: str) -> Case:
+def _run_provider_case(work: Path, provider: str, *, protected_task: bool = False) -> Case:
     fixture = json.loads((FIXTURES / f"{provider}.json").read_text(encoding="utf-8"))
     assert isinstance(fixture["source"], str) and fixture["source"]
     body = fixture["body"]
@@ -39,8 +40,8 @@ def _run_provider_case(work: Path, provider: str) -> Case:
     error = body["error"]
     assert isinstance(error, dict) and isinstance(error["message"], str)
     task = "Fix app.py so VALUE is 7."
-    if provider == "vllm":
-        # Add protected task context so refit cannot fit under vLLM's 16k limit.
+    if protected_task:
+        # Keep the original mandatory task context for the floor refusal.
         preserved_context = (
             "Keep this required release constraint in the active task context verbatim. "
         )
@@ -48,6 +49,20 @@ def _run_provider_case(work: Path, provider: str) -> Case:
         task += "\n" + preserved_context * repetitions
         assert len(task) <= 4096
     return _run_case(work, (body,), task=task)
+
+
+@pytest.fixture
+def vllm_tokenizer(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    # The strict OpenAI-compatible chat fixture has no tokenizer. Make this
+    # case's provider-window measurement explicit and independent of the host.
+    server = serve(Script({"model": "capacity-mock", "steps": [], "tokenize": {"mode": "ok"}}))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setenv("LLAMA_CPP_TOKENIZE_URL", origin + "/tokenize")
+    try:
+        yield origin
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.fixture(scope="module")
@@ -77,36 +92,58 @@ def capacity_cases(
         yield cases
 
 
+def _finished_case(cases: dict[str, Future[Case]], name: str) -> Case:
+    try:
+        return cases[name].result(timeout=scaled(600))
+    except TimeoutError:
+        pytest.fail(f"{name} capacity retry did not reach the final run summary")
+
+
 def test_code_only_context_length_exceeded_400_retries_once_and_completes(
     capacity_cases: dict[str, Future[Case]],
 ) -> None:
-    _assert_recovered(capacity_cases["code_only"].result())
+    _assert_recovered(_finished_case(capacity_cases, "code_only"))
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_provider_capacity_400_matches_fixture_expectation(
     capacity_cases: dict[str, Future[Case]], provider: str
 ) -> None:
-    case = capacity_cases[provider].result()
-    if provider == "vllm":
-        # The working-set allocator cannot admit a request under the learned limit, so the run
-        # suspends with a typed, resumable stop instead of resending or ending as a transport error.
-        learned = [event for event in case.events
-                   if event.get("kind") == "capacity_context_limit_learned"]
-        assert any(event.get("provider_limit_tokens") == 16_384 for event in learned), learned
-        assert any(event.get("kind") == "working_set_blocked" for event in case.events), case.events
-        assert len(case.requests) == 1, (len(case.requests), case.summary, case.output)
-        assert case.exit_code == 1, case.output
-        assert case.summary["engine_result"] == "BLOCKED", case.summary
-        assert case.summary["runtime_outcome"] == "suspended", case.summary
-        assert case.summary["succeeded"] is False, case.summary
-        terminal = case.summary["engine_terminal"]
-        assert terminal["reason_code"] == "WORKING_SET_ALLOCATION_BLOCKED", terminal
-        assert terminal["resumable"] is True, terminal
-        suspension = terminal["suspension"]
-        assert suspension["violated_limits"] == ["prompt_tokens"], suspension
-    else:
-        _assert_recovered(case)
+    _assert_recovered(_finished_case(capacity_cases, provider))
+
+
+def test_vllm_16k_refit_degrades_and_retries(tmp_path: Path, vllm_tokenizer: str) -> None:
+    case = _run_provider_case(tmp_path, "vllm")
+    assert any(event.get("kind") == "capacity_context_limit_learned"
+               and event.get("provider_limit_tokens") == 16_384 for event in case.events)
+    assert not any(event.get("kind") == "working_set_blocked" for event in case.events)
+    assert any(event.get("kind") == "working_set_omission" for event in case.events), case.summary
+    retry, = (event for event in case.events if event.get("kind") == "capacity_retry")
+    assert retry["retry_scheduled"] and retry["provider_limit_tokens"] == 16_384
+    assert any(event.get("kind") == "request_budget_final_wire"
+               and event.get("tokenize_route") == vllm_tokenizer
+               and event.get("measure_method") == "tokenize" for event in case.events)
+    _assert_recovered(case)
+
+
+def test_vllm_16k_refuses_measured_mandatory_source_floor(tmp_path: Path, vllm_tokenizer: str) -> None:
+    case = _run_provider_case(tmp_path, "vllm", protected_task=True)
+    assert len(case.requests) == 1
+    assert case.exit_code == 1
+    assert case.summary["runtime_outcome"] == "suspended"
+    terminal = case.summary["engine_terminal"]
+    assert terminal["result"] == "BLOCKED"
+    assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    assert terminal["resumable"] is True
+    suspension = terminal["suspension"]
+    assert suspension["violated_limits"] == ["prompt_tokens"]
+    proof = suspension["proof"]
+    assert proof["mandatory_only"] and proof["verified"]
+    assert proof["measurement_method"] == "tokenize"
+    assert proof["measured_tokens"] > proof["token_cap"]
+    assert any(event.get("kind") == "request_budget_final_wire"
+               and event.get("tokenize_route") == vllm_tokenizer
+               and event.get("measure_method") == "tokenize" for event in case.events)
 
 
 def test_vllm_131k_capacity_400_retries_once_and_completes(tmp_path: Path) -> None:

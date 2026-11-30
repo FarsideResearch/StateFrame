@@ -33,8 +33,8 @@ _TEST_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures"))
 sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures" / "parallel"))
 
-from barrier_endpoint import BarrierEndpoint
-from e2e_support import install_startup_hook, start_cli, tool_step
+from barrier_endpoint import BarrierEndpoint  # noqa: E402
+from e2e_support import install_startup_hook, start_cli, tool_step  # noqa: E402
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -279,6 +279,7 @@ def _run_allocator_case(
         barrier_timeout=_WATCHDOG_SECONDS,
     )
     with endpoint:
+        provider_origin = endpoint.url.removesuffix("/v1")
         with start_cli(
                 isolated_engine_python, endpoint.url, repo, run_dir,
                 "Read the owned source with one subframe.", parallel="2",
@@ -341,6 +342,13 @@ def _run_allocator_case(
     specs = list((run_dir / "parallel").glob(f"*/units/{UNIT}/spec.json"))
     assert len(specs) == 1, specs
     spec = json.loads(specs[0].read_text(encoding="utf-8"))
+    # A separate operator tokenizer can give this scripted provider a different
+    # first-frame count. Check the worker's actual meter, including its origin.
+    from _journal import measurement_events
+    metered_origins = {event["tokenize_route"] for event in measurement_events(specs[0].parent)
+                       if event.get("kind") == "request_diet_applied"
+                       and event.get("measure_method") == "tokenize"}
+    assert metered_origins == {provider_origin}
     assert spec["environment"].get("STATEFRAME_WORKING_SET_ALLOCATOR") == "on"
     assert spec.get("environment_sources", {}).get("STATEFRAME_WORKING_SET_ALLOCATOR") != (
         "runner:unit-allocator-pin")

@@ -163,7 +163,7 @@ def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool
         if not trust_source and not store.known(trace_id):
             return _notice("input refused (add --trust-source if you trust its records)", 2)
         dest, legacy = destination_ids(key, destination, store.destinations(trace_id))
-        reader = Reader(root, key)
+        reader = Reader(root, key, phase_spans=True) if resolved.phase_spans else Reader(root, key)
         occurrences, coverage = reader.poll()
         if _source_busy(root):
             return _refuse("source_busy")
@@ -190,6 +190,8 @@ def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool
             spans.extend(span for item in projector.consume(boundary) for span in item.spans)
         for space in sorted(spaces, key=lambda item: (item.attempt, item.unit or b"", item.incarnation or 0)):
             spans.extend(span for item in projector.seal(space, Coverage(True, ())) for span in item.spans)
+        if resolved.phase_spans:
+            spans.extend(projector.finish_phases())
         coverage = coverage_merge(coverage, projector.coverage)
         if stopped and summary is None:
             coverage = coverage_merge(coverage, Coverage(False, ((Reason.SOURCE_MISSING, None),)))
@@ -197,10 +199,12 @@ def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool
         if _source_busy(root) or policy_view(root) != view:
             return _refuse("source_changed")
         sampled = _sampled(resolved, trace_id)
-        store.record(dest, trace_id, tuple(spans), runtime=runtime, check=check,
-                     complete=coverage.complete, reasons=coverage.reasons, sampled=sampled,
-                     levels=resolved.levels, legacy=legacy)
-        while sampled and (batch := store.next_batch(dest, trace_id)) is not None:
+        withheld = store.record(
+            dest, trace_id, tuple(spans), runtime=runtime, check=check,
+            complete=coverage.complete, reasons=coverage.reasons, sampled=sampled,
+            levels=resolved.levels, legacy=legacy, phase_spans=resolved.phase_spans,
+        )
+        while sampled and (batch := store.next_batch(dest, trace_id, withheld=withheld)) is not None:
             result = _send(batch, dest, destination)
             if result.kind in {ResultKind.ACCEPTED, ResultKind.WARNING} and result.accepted == len(batch.spans):
                 store.settle(dest, trace_id, batch, partial=False)
@@ -210,7 +214,7 @@ def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool
                 continue
             reason = (result.reason or Reason.PEER_FAILURE).value
             return _notice(f"not delivered (receiver failure: {reason})", 1)
-        if sampled and store.partial(dest, trace_id):
+        if sampled and store.partial(dest, trace_id, include_phases=resolved.phase_spans):
             return _notice("not delivered (receiver accepted only part of a batch)", 1)
         if not coverage.complete:
             reasons = ", ".join(reason.value for reason, _ in coverage.reasons)

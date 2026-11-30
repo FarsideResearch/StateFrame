@@ -357,10 +357,32 @@ def _provision_fixture_after_readiness(
         listener.close()
 
 
+def _run_profile_switches(tree, profile_tree=None):
+    profile = (profile_tree or tree) / "src/stateframe/profiles/r2hc3.json"
+    switches = profiles.load(str(profile))
+    if profile_tree is not None and tree != profile_tree:
+        # Keep the predecessor's sizing and source behavior on the newer child.
+        switches["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+    return switches
+
+
+def test_worker_comparison_uses_the_archived_profile_only_for_the_comparison(tmp_path):
+    before, current = tmp_path / "before", tmp_path / "current"
+    old_switches = {"STATEFRAME_HARNESS_CARD": "off"}
+    new_switches = {"STATEFRAME_HARNESS_CARD": "on", "STATEFRAME_HERO_SOURCE_EVIDENCE": "on"}
+    for tree, values in ((before, old_switches), (current, new_switches)):
+        profile = tree / "src/stateframe/profiles/r2hc3.json"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": values}))
+    assert _run_profile_switches(before) == old_switches
+    assert _run_profile_switches(current, before) == {**old_switches, "STATEFRAME_HERO_SOURCE_EVIDENCE": "off"}
+    assert _run_profile_switches(current) == new_switches
+
+
 def _run(tree, work, *, minimal="off", indexed=None, hold=False, fallback=False,
          sends=None, resume=False, gate_seconds=None, analysis=None, analysis_resume=False,
          parity_fixture=False, disable_analysis_features=False, unshown_note=None, constant_menu=None,
-         background_analysis=None, slow_fixture=False):
+         background_analysis=None, slow_fixture=False, profile_tree=None):
     work.mkdir()
     repo = work / "repo"
     run = work / "run"
@@ -403,7 +425,7 @@ def _run(tree, work, *, minimal="off", indexed=None, hold=False, fallback=False,
         fixture_files = ((fixture_path, fixture_path.read_bytes()),)
         for path, _ in fixture_files:
             path.unlink()
-    switches = profiles.load(profiles.DEFAULT)
+    switches = _run_profile_switches(tree, profile_tree)
     switches.update({MINIMAL: minimal, "STATEFRAME_TURN_REPO_INTEL": "off",
                      "STATEFRAME_PER_REQUEST_TIMEOUT_S": str(REQUEST_BUDGET)})
     if indexed is not None:
@@ -629,7 +651,7 @@ def test_first_provider_request_matches_wave_one(tmp_path, tmp_path_factory):
     # The 0.8.18 request shape predates this 0.9.9 replay baseline.
     base = pinned_tree("29765b39", tmp_path_factory)
     baseline, _, _, _ = _run(base, tmp_path / "baseline", sends=1)
-    current, _, run, _ = _run(ROOT, tmp_path / "current", sends=1)
+    current, _, run, _ = _run(ROOT, tmp_path / "current", sends=1, profile_tree=base)
 
     first = current.requests[0][1]
     assert first == baseline.requests[0][1]
@@ -647,7 +669,7 @@ def test_background_analysis_off_preserves_release_requests(
 ):
     release = pinned_tree("39f73ee6", tmp_path_factory)
     options = {"minimal": "on", "indexed": "on", "fallback": True, "parity_fixture": True,
-               "disable_analysis_features": disable_analysis_features}
+               "disable_analysis_features": disable_analysis_features, "profile_tree": release}
     baseline, baseline_events, baseline_run, _ = _run(release, tmp_path / "release", **options)
     current, current_events, run, _ = _run(
         ROOT, tmp_path / "current", background_analysis=background_analysis, **options)

@@ -764,3 +764,43 @@ def test_frozen_count_refuses_provider_identity_drift(monkeypatch):
     changed["model"] = "different-provider"
     with pytest.raises(FrameRequestAllocationError, match="identity changed"):
         final_request_tokens(changed, meter, capture)
+
+
+def test_calibrated_overage_is_trim_pressure_but_exact_overage_stays_blocking():
+    from kernel_final_wire_allocation import _allow_calibrated_prompt_overage
+    from kernel_request_measurement import prompt_estimate_over_limit
+
+    events = []
+    capture = SimpleNamespace(
+        request_id="estimate-r1",
+        journal=SimpleNamespace(emit=lambda kind, **fields: events.append((kind, fields))),
+    )
+    over_limit = {
+        "status": "HOST_BLOCKED",
+        "measure_method": "calibrated_bytes",
+        "measurement": {"prompt_tokens": 34000},
+        "max_prompt_tokens": 33344,
+        "final_validation_failures": ["request_tokens_exceed_max_prompt_tokens"],
+    }
+    assert prompt_estimate_over_limit(34000, 33344, "calibrated_bytes")
+    assert not prompt_estimate_over_limit(34000, 33344, "tokenize")
+    softened = _allow_calibrated_prompt_overage(over_limit, capture)
+    assert softened["status"] == "READY"
+    assert softened["final_validation_failures"] == []
+    assert softened["estimated_prompt_overage"] == {
+        "prompt_tokens": 34000, "max_prompt_tokens": 33344,
+        "measure_method": "calibrated_bytes",
+    }
+    assert capture.request_budget_final_wire is softened
+    assert events[0][0] == "estimated_prompt_overage_advisory"
+
+    exact_over_limit = {
+        **over_limit,
+        "final_validation_failures": ["request_tokens_exceed_max_prompt_tokens"],
+        "fallback_rejection_method": "tokenize",
+        "fallback_rejection_bound": 34000,
+    }
+    assert _allow_calibrated_prompt_overage(exact_over_limit, capture) is exact_over_limit
+    assert exact_over_limit["final_validation_failures"] == [
+        "request_tokens_exceed_max_prompt_tokens",
+    ]

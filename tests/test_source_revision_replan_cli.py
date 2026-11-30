@@ -40,6 +40,27 @@ def _output(process: object, run: Path) -> str:
 
 
 @pytest.mark.host_sandbox
+def test_cli_mutating_public_check_can_still_send_the_current_source(tmp_path: Path) -> None:
+    process, run, script = _run_scripted(tmp_path, strict=True, steps=_steps(), write_during_intake=True)
+    output = _output(process, run)
+    assert process.returncode == 0, output
+    script.assert_consumed()
+    first = script.requests[0]["messages"]
+    assert any("# run_tests source revision 1" in row.get("content", "")
+               for row in first if row.get("role") == "user")
+    assert not any("# run_tests source revision 2" in row.get("content", "")
+                   for row in first if row.get("role") == "user")
+    events = measurement_events(run)
+    submit = next(index for index, event in enumerate(events) if event["kind"] == "request_submitted")
+    checks = [event for event in events[:submit] if event["kind"] == "test_subprocess_completed"]
+    # A subprocess completion can also appear in the test receipt envelope.
+    assert checks and all(event["binding_stable"] is False for event in checks), output
+    executions = {execution for event in checks for execution in event["canonical_check_execution_ids"]}
+    assert len(executions) == 1, output
+    assert not any(event["kind"] == "greenfact_green_now" for event in events[:submit])
+
+
+@pytest.mark.host_sandbox
 @pytest.mark.parametrize("revision_changes", [2, 3])
 def test_cli_reprepares_each_new_source_revision(
     tmp_path: Path, revision_changes: int,

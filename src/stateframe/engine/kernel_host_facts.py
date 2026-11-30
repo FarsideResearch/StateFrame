@@ -11,10 +11,15 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+from kernel_reason_log import emit_reason
 
 
 MODE_ENV = "STATEFRAME_HOST_FACTS"
@@ -66,6 +71,147 @@ def _canonical(value: object) -> bytes:
 
 def digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(_canonical(value)).hexdigest()
+
+
+CONFIG_PROVENANCE = "config_provenance"
+CONFIG_PROVENANCE_LIMIT = 4096
+_ROUTE_BOUNDS = {"temperature": (0, 2), "top_p": (0, 1), "top_k": (0, 2**31 - 1),
+                 "min_p": (0, 1)}
+_ROUTE_LAYERS = frozenset({"default", "recorded", "profile", "file", "env", "cli"})
+
+
+def config_provenance_enabled() -> bool:
+    return os.environ.get("STATEFRAME_CONFIG_PROVENANCE", "off") == "on"
+
+
+def parse_config_provenance_json(text: str) -> object:
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate configuration evidence key")
+        return value
+
+    return json.loads(text, object_pairs_hook=unique_object)
+
+
+def config_provenance_declaration(task: str) -> tuple[list[str], list[str]] | None:
+    prefix = "Config provenance: "
+    declarations = [line[len(prefix):] for line in task.splitlines() if line.startswith(prefix)]
+    if len(declarations) != 1 or len(declarations[0]) > CONFIG_PROVENANCE_LIMIT:
+        return None
+    try:
+        declaration = parse_config_provenance_json(declarations[0])
+    except (ValueError, RecursionError):
+        emit_reason("degrade", "config_declaration_invalid", "host_facts",
+                    "Config declaration could not be decoded", "omitting its optional fact",
+                    level="DEBUG", journal=False)
+        return None
+    if not isinstance(declaration, dict) or set(declaration) != {"argv", "paths"}:
+        return None
+    argv, paths = declaration["argv"], declaration["paths"]
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+            or not isinstance(paths, list) or not paths
+            or not all(isinstance(path, str) and path and not path.startswith("/")
+                       and re.fullmatch(r"[a-zA-Z0-9_./@-]+", path)
+                       and not {"", ".", ".."}.intersection(path.split("/")) for path in paths)
+            or len(set(paths)) != len(paths)):
+        return None
+    return argv, paths
+
+
+def config_provenance_revision(root: Path, paths: Sequence[str]) -> str | None:
+    """Bind an observation to the declared producer, loader and input files."""
+    from kernel_stateframe_headcarry import _read_optional_source
+
+    revisions = {}
+    for path in paths:
+        raw = _read_optional_source(root, path)
+        if raw is None:
+            return None
+        revisions[path] = hashlib.sha256(raw).hexdigest()
+    return digest(revisions)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigProvenance:
+    scenario_id: str
+    target_revision: str
+    role: str
+    unit_class: str | None
+    fields: tuple[tuple[str, int | float, str, str], ...]
+
+    @classmethod
+    def from_probe(cls, result: object, scenario_id: str, target_revision: str
+                   ) -> ConfigProvenance | None:
+        if (not isinstance(result, dict) or set(result) != {"resolver", "scope", "fields"}
+                or result["resolver"] != "stateframe-routes/1"):
+            return None
+        scope, fields = result["scope"], result["fields"]
+        if (not isinstance(scope, dict) or set(scope) != {"role", "unit_class"}
+                or not isinstance(fields, dict) or not 1 <= len(fields) <= len(_ROUTE_BOUNDS)):
+            return None
+        role, unit_class = scope["role"], scope["unit_class"]
+        if role not in ("read", "plan", "edit", "finish", "decide2", "unit"):
+            return None
+        scopes = {role}
+        if unit_class is not None:
+            if not isinstance(unit_class, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", unit_class):
+                return None
+            scopes.update(("unit", f"unit.{unit_class}"))
+        observed = []
+        for field, row in sorted(fields.items()):
+            if field not in _ROUTE_BOUNDS or not isinstance(row, dict) or set(row) != {"value", "layer", "scope"}:
+                return None
+            value, layer, winner = row["value"], row["layer"], row["scope"]
+            low, high = _ROUTE_BOUNDS[field]
+            if (type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value)
+                    or (field == "top_k" and type(value) is not int)
+                    or not isinstance(layer, str) or layer not in _ROUTE_LAYERS
+                    or not isinstance(winner, str) or winner not in scopes
+                    or (layer == "default" and winner != role)):
+                return None
+            observed.append((field, value, layer, winner))
+        return cls(scenario_id, target_revision, role, unit_class, tuple(observed))
+
+    def to_dict(self) -> dict[str, object]:
+        return {"kind": OBSERVATION, "scenario_id": self.scenario_id, "target_revision": self.target_revision,
+                "resolver": "stateframe-routes/1", "scope": {"role": self.role, "unit_class": self.unit_class},
+                "fields": {field: {"value": value, "layer": layer, "scope": scope}
+                           for field, value, layer, scope in self.fields}}
+
+
+def current_config_provenance(root: Path) -> dict[str, object] | None:
+    """Read the run-owned observation and recheck it against the live workspace."""
+    if root.name == "workspace":
+        run = root.parent
+    elif (root.name == "repo" and re.fullmatch(r"[0-9a-f]{32}", root.parent.name)
+          and root.parent.parent.name == "continuation-workspaces"
+          and root.parent.parent.parent.name == "worker"):
+        run = root.parents[3]
+    else:
+        return None
+    try:
+        spec = json.loads((run / "spec.json").read_bytes())
+        record = spec.get(CONFIG_PROVENANCE)
+        if not isinstance(record, dict):
+            return None
+        declaration = config_provenance_declaration(spec["public_row"]["msg"])
+        if declaration is None:
+            return None
+        argv, paths = declaration
+        revision = config_provenance_revision(root, paths)
+        if (revision is None or revision != record.get("target_revision")
+                or digest({"argv": argv, "paths": paths}) != record.get("scenario_id")):
+            return None
+        result = {key: record[key] for key in ("resolver", "scope", "fields")}
+        fact = ConfigProvenance.from_probe(result, record["scenario_id"], revision)
+        return fact.to_dict() if fact is not None else None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+        emit_reason("degrade", "config_provenance_unavailable", "host_facts",
+                    "Current config provenance could not be verified", "omitting its optional fact",
+                    journal=False)
+        return None
 
 
 def _copy(value: object) -> object:

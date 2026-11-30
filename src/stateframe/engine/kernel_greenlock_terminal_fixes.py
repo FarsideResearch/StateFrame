@@ -100,7 +100,12 @@ def public_verdict(runtime: object) -> str:
         from kernel_green_lock import _current_binding, _declared_selectors
         from kernel_verdict import SATISFIED, VIOLATED, evaluate_required_tests
         current = _current_binding(runtime)
-        required = _declared_selectors(runtime)
+        task = getattr(getattr(runtime, "owner", None), "task_row", None)
+        # A declared whole-command check has no pytest selector. The runtime
+        # supplies its actual command receipt ID, or an empty list without a command.
+        required = (runtime.required_public_selectors()
+                    if isinstance(task, Mapping) and task.get("runner_kind") == "generic"
+                    else _declared_selectors(runtime))
         if current is None or not required:
             return "UNKNOWN"
         state = evaluate_required_tests(

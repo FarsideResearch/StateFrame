@@ -23,7 +23,7 @@ from kernel_working_set_proof import verify_certificate
 CAP = 100_000
 
 
-def _runtime(tmp_path, monkeypatch, *, lean):
+def _runtime(tmp_path, monkeypatch, *, lean, tools=None):
     import kernel_read_admission as admission
     import kernel_wire_truth_gate as truth
     from kernel_provider_dialect import ProviderCapabilities
@@ -56,10 +56,11 @@ def _runtime(tmp_path, monkeypatch, *, lean):
     rt.current_request_id = capture.request_id
     rt.owner.current_request_id = capture.request_id
     rt._active_capture = capture
-    tools = [{"type": "function", "function": {"name": name, "description": name,
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
-                       "required": [], "additionalProperties": False}}}
-        for name in ("read", "shell")]
+    if tools is None:
+        tools = [{"type": "function", "function": {"name": name, "description": name,
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                           "required": [], "additionalProperties": False}}}
+            for name in ("read", "shell")]
     frame = build_typed_state([task], context, rt)
     body = {"model": "local", "messages": [{"role": "system", "content": "rules"}, task,
         {"role": "user", "content": _serialize_state_message({"state": {"framefit5": frame}})},
@@ -237,6 +238,121 @@ def test_unbounded_policy_refusal_is_distinct_from_snapshot_failure(tmp_path, mo
         "function": {"name": "shell", "arguments": "{}"}}], origin="unbounded")
     with pytest.raises(live.ReadAdmissionUnbounded):
         live.read_admission_snapshot(rt, body["messages"], byte_cap=CAP)
+
+
+def test_deferred_read_audit_does_not_interrupt_selected_read_on_resume(tmp_path, monkeypatch):
+    from kernel_read_receipts import begin_read_attempt, refused_calls
+    from kernel_working_set_state import WorkingSetState, reconstruct, replay_tail
+
+    rt, capture, _, _ = _runtime(tmp_path, monkeypatch, lean=False)
+    selected = begin_read_attempt(rt, {"path": "selected.txt"}, call_id="selected")
+    sibling = {"id": "sibling", "function": {"name": "read", "arguments": '{"path":"extra.txt"}'}}
+    before = [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
+    checkpoint = WorkingSetState()
+    for event in before:
+        checkpoint.apply_record(event)
+    assert checkpoint.open_read_attempt == selected.attempt_id
+
+    refused_calls(rt, [sibling])
+    selected.finish("OK")
+
+    events = [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
+    assert any(event.get("status") == "NOT_DISPATCHED" for event in events)
+    restored = WorkingSetState.from_checkpoint(checkpoint.checkpoint())
+    for state in (reconstruct(events), replay_tail(restored, events, before[-1]["sequence"])):
+        assert state.open_read_attempt is None
+        assert state.interrupted_reads == ()
+
+
+@pytest.mark.parametrize("siblings", [("read",), ("read", "read"), ("read", "grep", "shell")],
+                         ids=["one-read", "several-reads", "mixed"])
+@pytest.mark.parametrize("read_form", ["full", "range", "cursor", "cursor-alias"])
+def test_pressure_replans_siblings_and_qualifies_the_selected_read(tmp_path, monkeypatch,
+                                                            siblings, read_form):
+    import kernel_read_admission as admission
+    from kernel_completion_owner import _registry_schemas
+    from kernel_native_tools import NativeToolBatch
+    from kernel_read_exec import execute_read
+    from kernel_read_receipts import begin_read_attempt
+    from kernel_request_evidence_closure import SpanNeed
+    from kernel_source_delivery import _cursor, deliver_source
+    from kernel_stateframe_framefit5 import latest_complete_tool_exchange
+
+    schemas = dict(_registry_schemas())
+    tools = [{"type": "function", "function": {"name": name, "parameters": schemas[name]}}
+             for name in dict.fromkeys(("read", *siblings))]
+    rt, capture, body, plan = _runtime(tmp_path, monkeypatch, lean=False, tools=tools)
+    cap = 82_026
+    monkeypatch.setattr(admission, "request_byte_cap", lambda: cap)
+    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", cap)
+    body["messages"][0]["content"] += "p" * 70_000
+    admission.note_sealed_request(rt, body["messages"], body["tools"])
+    start = 1 if read_form == "full" else 217
+    source = (b"earlier\n" * (start - 1) + b"unseen sample " * 1_400 + b"\nlast row\n")
+    (tmp_path / "sample.txt").write_bytes(source)
+    args = {"path": "./sample.txt" if read_form == "cursor-alias" else "sample.txt",
+            "max_chars": 64_000}
+    if read_form == "range":
+        args.update(start_line=start, end_line=start + 1)
+    elif read_form.startswith("cursor"):
+        args["cursor"] = _cursor(source, start, 0)
+
+    def call(call_id, name, arguments):
+        return {"id": call_id, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments)}}
+
+    selected = call("selected", "read", args)
+    sibling_args = {"read": {"path": "other.txt"}, "grep": {"pattern": "sample"},
+                    "shell": {"cmd": "printf sample"}}
+    batch = rt.native_batch = NativeToolBatch()
+    batch.inflight = selected
+    batch.pending = [call(f"sibling-{i}", name, sibling_args[name]) for i, name in enumerate(siblings)]
+    batch.origin = "synthetic-batch"
+    batch.journal = capture.journal
+    batch._read_audit_runtime = rt
+    intended_siblings = list(batch.pending)
+
+    metadata = {}
+    scope = begin_read_attempt(rt, args, call_id=selected["id"])
+    result = execute_read(tmp_path, tmp_path / "sample.txt", "sample.txt", "sample.txt", 0,
+                          args=args, measurement=rt, step=1, delivery=metadata)
+    scope.finish(result[0])
+    assert result[0] == "OK", (metadata, admission._state(rt, None).floor_bytes)
+    assert not batch.pending
+    assert metadata["effective_range"]["start_line"] == start
+
+    captured, = rt.read_capture_ledger.all()
+    identity = captured.identity
+    plan["paths"].append(identity.path)
+    plan["revisions"][identity.path] = identity.revision
+    plan["source_contents"][identity.path] = source.decode()
+    plan["units"].append({**SpanNeed(identity.path, identity.first_line, identity.last_line,
+        "read", "admitted range", 0).as_dict(), "unit_handle": "selected-sample"})
+    exchange = [{"role": "assistant", "content": None, "tool_calls": [selected]},
+                {"role": "tool", "tool_call_id": selected["id"], "content": result[1]}]
+    assert batch.append_unexecuted_tool_results(exchange) == len(siblings)
+    # The newest exchange contains the deferrals. The selected page must
+    # reach the next request from its capture even after its native row folds.
+    newest = latest_complete_tool_exchange(exchange)
+    assert newest
+    body["messages"][-1:-1] = newest
+    record = build_qualified_request(capture, rt, body, endpoint="http://local/v1", key="")
+    assert len(record.wire) <= cap
+    assert verify_certificate(record.wire, capture._working_set_certificate)
+    record.validate(capture, rt)
+    assert b"unseen sample" in record.wire and b"NOT EXECUTED" in record.wire
+    events = [json.loads(line) for line in capture.journal.path.read_bytes().splitlines()]
+    assert any(row.get("kind") == "native_batch_discarded" and row["calls"] == intended_siblings
+               for row in events)
+    selected_result, = (row for row in events if row.get("kind") == "read_result"
+                        and row["attempt_id"] == scope.attempt_id)
+    assert selected_result["status"] == "OK" and selected_result["capture_id"] == captured.capture_id
+    receipt, = (row for row in events if row.get("kind") == "working_set_degrade_receipt")
+    assert receipt["page_chars"] > 0
+    assert receipt["read_arguments"]["cursor"].startswith(f"read1:{identity.revision[7:]}:{start}:")
+    following = deliver_source(source, "sample.txt", 0, args=receipt["read_arguments"])
+    assert following.metadata["byte_start"] == identity.byte_start + receipt["page_bytes"]
+    assert following.content
 
 
 def test_live_token_regression_detects_disconnected_meter(tmp_path, monkeypatch):

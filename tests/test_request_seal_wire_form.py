@@ -93,6 +93,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
                   prepare_source_revision_changes: int = 0,
                   repeat_same_revision_prepare: int = 0,
                   write_source_during_tests: bool = False,
+                  write_during_intake: bool = False,
                   revision_comparison_mutation: str | None = None,
                   kill_after_source_reprepared: bool = False,
                   resources_out: dict[str, object] | None = None,
@@ -103,18 +104,21 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
     (repo / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
     (repo / "tests").mkdir()
     test_source = "from app import VALUE\ndef test_value(): assert VALUE == 7\n"
-    if write_source_during_tests:
+    if write_source_during_tests or write_during_intake:
         test_source = (
+            "import os\n"
             "from pathlib import Path\n"
             "from app import VALUE\n\n"
             "def test_value():\n"
+            "    assert VALUE == 7\n"
+            f"    if {not write_during_intake!r} and os.environ.get('SF_FIXTURE_WRITE_SOURCE') != '1':\n"
+            "        return\n"
             "    app = Path(__file__).parents[1] / 'app.py'\n"
             "    source = app.read_text(encoding='utf-8')\n"
             "    count = sum(line.startswith('# run_tests source revision ') "
             "for line in source.splitlines()) + 1\n"
             "    app.write_text(source + f'# run_tests source revision {count}\\n', "
             "encoding='utf-8')\n"
-            "    assert VALUE == 7\n"
         )
     (repo / "tests/test_value.py").write_text(test_source, encoding="utf-8")
     script = Script({"model": "strict-mock" if strict else "scripted",
@@ -220,7 +224,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             "            edit_count += 1",
             "            if write_source_during_tests:",
             "                from expectation_ledger import run_typed_suite",
-            "                result = run_typed_suite(Path(runtime.owner.root), scope='target', selectors=('tests/test_value.py',))",
+            "                result = run_typed_suite(Path(runtime.owner.root), scope='target', selectors=('tests/test_value.py',), env={'SF_FIXTURE_WRITE_SOURCE': '1'})",
             "                if getattr(result.status, 'value', result.status) != 'PASS':",
             "                    raise AssertionError('pre-send run_tests source writer did not pass')",
             "            else:",
@@ -268,7 +272,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             "            change_count += 1",
             "            if write_source_during_tests:",
             "                from expectation_ledger import run_typed_suite",
-            "                result = run_typed_suite(Path(runtime.owner.root), scope='target', selectors=('tests/test_value.py',))",
+            "                result = run_typed_suite(Path(runtime.owner.root), scope='target', selectors=('tests/test_value.py',), env={'SF_FIXTURE_WRITE_SOURCE': '1'})",
             "                if getattr(result.status, 'value', result.status) != 'PASS':",
             "                    raise AssertionError('prepare-phase run_tests source writer did not pass')",
             "            else:",

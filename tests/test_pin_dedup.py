@@ -163,9 +163,8 @@ def test_switch_off_keeps_composed_request_bytes(case, monkeypatch):
     else:
         expected = _legacy_compose(body, tail_start=3)
         actual = compose_final_user_message(body, tail_start=3)
-    encode = lambda value: json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     assert encode(actual) == encode(expected)
 
 
@@ -356,14 +355,16 @@ def test_truncated_pin_keeps_exact_off_rows(monkeypatch):
     assert "requirements_omitted_ids=" in after
 
 
-def test_elision_keeps_off_failure_detail_and_clipping(monkeypatch):
+@pytest.mark.parametrize(("width", "expected_rows"), [(100, ["R1", "R2"]), (3640, ["R1"])])
+def test_elision_keeps_off_failure_detail_and_clipping(monkeypatch, width, expected_rows):
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "on")
     clause = "retain this exact requirement " + "y" * 3000
     runtime = SimpleNamespace(
         host_check_receipts=[{
             "status": "FAIL", "text": "q" * 1250 + "UNIQUE FAILURE DETAIL",
         }],
         requirements_ledger={"requirements": [
-            {"id": "R1", "exact_clause": "x" * 3640},
+            {"id": "R1", "exact_clause": "x" * width},
             {"id": "R2", "exact_clause": clause, "observed": "z" * 280,
              "source": "s" * 125},
         ]},
@@ -374,9 +375,39 @@ def test_elision_keeps_off_failure_detail_and_clipping(monkeypatch):
     monkeypatch.setenv("STATEFRAME_PIN_DEDUP", "on")
     after = render_evidence_pin(runtime, [], task_text=task)
 
-    assert [row[0] for row in _pin_rows(after)] == [row[0] for row in _pin_rows(before)]
+    assert [row[0] for row in _pin_rows(before)] == expected_rows
+    assert [row[0] for row in _pin_rows(after)] == expected_rows
+    if "R2" not in expected_rows:
+        assert "requirements_omitted_ids=R2;" in after
+        assert "requirements_retrieval_handle=requirements:" in after
     assert _pin_nonrow_lines(after) == _pin_nonrow_lines(before)
     assert "UNIQUE FAILURE DETAIL" in before and "UNIQUE FAILURE DETAIL" in after
+
+
+@pytest.mark.parametrize("case", ["resolved", "sibling-only", "incomplete", "failed-again", "single-selector"])
+def test_evidence_pin_keeps_unresolved_intermediate_check_failure(case):
+    selector = "tests/test_left.py"
+    sibling = "tests/test_right.py"
+    scope = [selector] if case == "single-selector" else [selector, sibling]
+
+    def receipt(ordinal, revision, target, status, summary, *, complete=True):
+        return {"kind": "check_receipt", "sequence": ordinal, "revision": revision,
+                "selector": target, "selector_scope": scope, "status": status, "summary": summary,
+                "receipt_id": f"receipt-{ordinal}", "execution_id": f"execution-{ordinal}",
+                "execution_complete": complete}
+
+    receipts = [receipt(1, "intermediate", selector, "FAIL", "intermediate failure")]
+    if case != "sibling-only":
+        receipts.append(receipt(2, "current", selector, "PASS", "matching pass", complete=case != "incomplete"))
+    receipts.append(receipt(3, "current", scope[-1], "PASS", "latest pass"))
+    if case == "failed-again":
+        receipts.append(receipt(4, "current", selector, "FAIL", "current failure"))
+    runtime = SimpleNamespace(host_check_receipts=receipts,
+                              _check_output_receipts={row["receipt_id"]: row for row in receipts})
+    pin = render_evidence_pin(runtime, [], frame={"product_revision": "current"})
+    assert ("historical_failure=intermediate failure" in pin) is (case != "resolved")
+    status = "FAIL" if case == "failed-again" else "PASS"
+    assert f"check_status={status}" in pin
 
 
 def test_cap_selection_keeps_exact_off_rows(monkeypatch):
@@ -437,6 +468,7 @@ def test_cap_selection_keeps_exact_off_rows(monkeypatch):
     ("keep this short", "keep this short", False),
 ])
 def test_clause_elision_requires_a_long_exact_word_bounded_match(clause, task, elided, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
     monkeypatch.setenv("STATEFRAME_PIN_DEDUP", "on")
     pin = render_evidence_pin(_runtime(_requirements(clause)), [], task_text="Task: " + task)
     assert ("verbatim=" not in pin) is elided
@@ -639,8 +671,19 @@ def test_pin_composition_does_not_dispatch_provider_work(monkeypatch):
 
 
 def test_switch_is_off_by_default_and_registered(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
     monkeypatch.delenv("STATEFRAME_PIN_DEDUP", raising=False)
     runtime = _runtime(_requirements("keep the contract"))
     assert "verbatim=keep the contract" in render_evidence_pin(runtime, [], task_text="Task: keep the contract")
     from kernel_release_switch_registry import release_stateframe_switches
     assert "STATEFRAME_PIN_DEDUP" in release_stateframe_switches()[0]
+
+
+def test_source_first_elides_only_short_clauses_present_in_the_outgoing_task(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "on")
+    monkeypatch.setenv("STATEFRAME_PIN_DEDUP", "off")
+    runtime = _runtime(_requirements("keep the contract", "keep the tests"))
+    pin = render_evidence_pin(runtime, [], task_text="Task: keep the contract.")
+    assert "verbatim=keep the contract" not in pin
+    assert "verbatim=keep the tests" in pin
+    assert [row[0] for row in _pin_rows(pin)] == ["R1", "R2"]

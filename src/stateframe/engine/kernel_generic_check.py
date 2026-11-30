@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -178,12 +179,21 @@ def check_result(root: Path, row: Mapping[str, object], *,
         return f"check refused: protected resource could not be read: {error}", 125
     if any(value is None for value in before.values()):
         return "check refused: a protected test resource is absent or unsafe", 125
+    coverage = getattr(runtime, "_partial_done_coverage", None)
+    writes = getattr(coverage, "check_writes", None)
+    changed_paths = ()
     try:
-        result = run_sandboxed(
-            command, root, timeout=None, check_watchdog=check_watchdog_config(),
-            cpu_seconds=check_cpu_backstop_seconds(),
-            output_limit=OUTPUT_LIMIT, generic_check=True,
-            **_check_tool_option())
+        try:
+            with writes.observe(root) if writes is not None else nullcontext(()) as changed_paths:
+                result = run_sandboxed(
+                    command, root, timeout=None, check_watchdog=check_watchdog_config(),
+                    cpu_seconds=check_cpu_backstop_seconds(),
+                    output_limit=OUTPUT_LIMIT, generic_check=True,
+                    **_check_tool_option())
+        finally:
+            if changed_paths:
+                runtime.note_mutation(changed_paths, "host_check")
+                runtime._invalidate_binding_cache()
     except (RuntimeError, OSError, ValueError) as error:
         detail = f"check refused: {type(error).__name__}: {error}"
         _record(runtime, binding, command, 127, detail, outcome="ENVIRONMENT")
@@ -283,6 +293,15 @@ def _record(runtime: object | None, binding: object, command: tuple[str, ...],
         typed.update(execution_stop=execution_stop, termination_reason=execution_stop["cause"],
                      status="UNKNOWN", execution_complete=False, reached_observation=False,
                      counts={})
+    from kernel_endpoint_size import HERO_OUTPUT_ENV
+    from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+
+    if HERO_OUTPUT_ENV in os.environ and source_first_enabled() and hero_source_evidence_enabled():
+        from kernel_check_receipts import current_wire_revision, record_check_output
+
+        record_check_output(runtime, selector=CHECK_ID, status=typed["status"], stdout=output,
+                            revision=current_wire_revision(runtime), exit_code=code,
+                            producer="generic_check")
     runtime.test_observation(
         [CHECK_ID], code, binding, observation=output,
         command=command,

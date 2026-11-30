@@ -15,9 +15,10 @@ import pytest
 from kernel_cache_layout_view import CacheLayoutError, FINAL_LAYOUT_NAME, semantic_messages
 import kernel_provider_dialect as provider_dialect
 from kernel_stateframe_page_log import _payload_has_authority_keys
-from _journal import measurement_events
+from _hero_profile import historical_profile_args, worker_profile
+from _journal import measurement_blob, measurement_events
 from stateframe.scripted_endpoint import Script, serve
-from tools.immediate_baseline import baseline_checkout  # noqa: F401  (pytest fixture)
+from tools.immediate_baseline import baseline_checkout as baseline_checkout
 from tools.sandbox_temp import timeout_scale
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,40 @@ def test_scripted_environment_pins_provider_dialect(monkeypatch):
     assert environment["PYTHONPATH"] == str(ROOT / "src")
     assert environment[provider_dialect.PROVIDER_OVERRIDE_ENV] == provider_dialect.LLAMA_CPP
     assert environment["STATEFRAME_WORKING_SET_ALLOCATOR"] == "off"
+
+
+def test_historical_profile_keeps_release_settings_in_both_arms(tmp_path):
+    release = tmp_path / "release"
+    candidate = tmp_path / "candidate"
+    baseline_env = {"STATEFRAME_FINAL_CACHE_LAYOUT": "off"}
+    candidate_env = baseline_env.copy()
+    expected = ["--profile", str(release / "src/stateframe/profiles/r2hc3.json")]
+
+    assert historical_profile_args(release, release, baseline_env) == expected
+    assert historical_profile_args(candidate, release, candidate_env) == expected
+    assert baseline_env == {"STATEFRAME_FINAL_CACHE_LAYOUT": "off"}
+    assert candidate_env == {
+        "STATEFRAME_FINAL_CACHE_LAYOUT": "off",
+        "STATEFRAME_HERO_SOURCE_EVIDENCE": "off",
+    }
+
+
+def test_historical_profile_preserves_source_evidence_when_both_engines_support_it(tmp_path):
+    release = tmp_path / "release"
+    src = release / "src/stateframe"
+    (src / "engine").mkdir(parents=True)
+    (src / "profiles").mkdir()
+    setting = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+    (src / "engine/switch-registry.json").write_text(json.dumps({"switches": [setting]}))
+    profile = {"switches": {setting: "on"}}
+    (src / "profiles/r2hc3.json").write_text(json.dumps(profile))
+    for tree in (release, tmp_path / "candidate"):
+        env = {}
+        assert historical_profile_args(tree, release, env) == [
+            "--profile", str(src / "profiles/r2hc3.json")
+        ]
+        assert env == {}
+        assert worker_profile(tree, reference=release) == profile
 
 
 def _parity_launchers(tmp_path):
@@ -89,8 +124,7 @@ def _parity_launchers(tmp_path):
     ("tiny_site", "Build the small static shop site described in the README."),
     ("brief_to_report", "Write the report the brief asks for."),
 ])
-def test_switch_off_bytes_match_base_release(tmp_path, baseline_checkout, example, task):
-    # Immediate base (explicit pin, origin/main, nearest remote ancestor, first parent, then release).
+def test_switch_off_bytes_match_base_release(tmp_path, baseline_checkout, example, task):  # noqa: F811
     baseline = baseline_checkout
     assert (baseline / "src/stateframe/engine/ENGINE_SOURCE.json").is_file()
     repo = tmp_path / "repo"
@@ -105,12 +139,14 @@ def test_switch_off_bytes_match_base_release(tmp_path, baseline_checkout, exampl
         # Pinned off on both sides: switch-off bytes must match the immediate base release.
         environment["STATEFRAME_FINAL_CACHE_LAYOUT"] = "off"
         environment["STATEFRAME_PAGE_LOG"] = "off"
+        profile_args = historical_profile_args(checkout, baseline, environment)
         try:
             result = subprocess.run(
                 [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
                  "--task", task, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run),
-                 "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
+                 "--test-python", sys.executable, "--max-turns", "16", "--quiet",
+                 *profile_args],
                 env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS)
             assert result.returncode == 0, result.stdout + result.stderr
             script.assert_consumed()
@@ -414,3 +450,249 @@ def test_scripted_final_sealed_wire_and_planted_violation(tmp_path):
     broken[2]["content"] += "\n[CONTINUATION LIMITS | planted]"
     with pytest.raises(CacheLayoutError, match="physically final"):
         semantic_messages(broken)
+
+
+def _assert_unmetered_source_floor(run_dir, source_line):
+    terminal = json.loads((run_dir / "summary.json").read_bytes())["engine_terminal"]
+    assert terminal["result"] == "BLOCKED" and terminal["resumable"]
+    assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    suspension = terminal["suspension"]
+    proof = suspension["proof"]
+    assert suspension["violated_limits"] == ["serialized_bytes"]
+    assert proof["verified"] and proof["mandatory_only"]
+    raw = json.loads(measurement_blob(run_dir, suspension["minimum_policy_candidate_ref"])).encode()
+    assert hashlib.sha256(raw).hexdigest() == proof["body_sha256"]
+    assert len(raw) == proof["mandatory_bytes"] == suspension["floor_bytes"]
+    assert len(raw) > proof["byte_cap"]
+    [pricing] = [row["content"] for row in json.loads(raw)["messages"]
+                 if row["content"].startswith("[Current source: shop/pricing.py]")]
+    assert source_line in pricing
+    assert "return round(price * percent / 100, 2)" in pricing
+
+
+def _assert_compact_page_refit(wire, events, full_tools, source):
+    from kernel_tokenlab_cache_stable import tool_argument_schema
+
+    def contracts(tools):
+        return [(tool["function"]["name"], tool_argument_schema(tool)) for tool in tools]
+
+    body = json.loads(wire)
+    [page] = [row["content"] for row in body["messages"] if row["role"] == "tool"]
+    header, continuation, delivered = page.split("\n", 2)
+    revision = hashlib.sha256(source).hexdigest()
+    assert f"revision=sha256:{revision}" in header and f"cursor=read1:{revision}:" in continuation
+    assert f"bytes={len(delivered.encode())} " in header
+    assert "PADDING = '" in delivered and source.startswith(delivered.encode())
+
+    digest = "sha256:" + hashlib.sha256(wire).hexdigest()
+    [receipt] = [row for row in events if row["kind"] == "request_budget_final_wire"
+                 and row.get("phase") == "frozen_transport_revalidation"
+                 and row.get("measurement_body_sha256") == digest]
+    assert receipt["status"] == "READY" and receipt["measure_method"] == "calibrated_bytes"
+    assert receipt["measured_prompt_tokens"] <= receipt["max_prompt_tokens"]
+    assert receipt["request_bytes"] == len(wire) <= receipt["max_request_bytes"]
+    assert contracts(body["tools"]) == contracts(full_tools)
+    assert len(json.dumps({**body, "tools": full_tools}).encode()) > receipt["max_request_bytes"]
+
+
+@pytest.mark.parametrize(("read_chars", "case"), [
+    (44_000, "estimated-prompt-overage"),
+    (46_000, "protected-page-refit"),
+    (60_000, "protected-bytes-over-limit"),
+    (46_000, "shipped-whole-source"),
+])
+def test_calibrated_over_limit_wire_trims_or_resumes_when_no_trim_remains(
+    tmp_path, read_chars, case,
+):
+    import signal
+    import threading
+    import time
+
+    from _stateframe_home import isolated_stateframe_home
+    from _timeouts import scaled
+    from engine_run import run_monitored, start_monitored
+    from fixtures.process_signals import record_identity, signal_run_verified
+    from kernel_frame_allocation_capture import calibrated_estimate
+    from kernel_request_budget import ENDPOINT_PROMPT_TOKEN_BUDGET
+    from kernel_request_diet import RequestTokenMeter
+    from stateframe.scripted_endpoint import Script, ScriptStepUnavailable
+
+    class PausingScript(Script):
+        def __init__(self):
+            super().__init__({
+                "model": "scripted", "slots": [131_072],
+                "steps": [
+                    {"tool": "read", "arguments": {
+                        "path": "shop/pricing.py", "max_chars": read_chars,
+                    }},
+                    {"tool": "str_replace", "arguments": {
+                        "path": "shop/pricing.py",
+                        "old_str": "    return round(price * percent / 100, 2)",
+                        "new_str": "    return round(price * (100 - percent) / 100, 2)",
+                    }},
+                    {"tool": "run_tests", "arguments": {"target": "tests/test_pricing.py"}},
+                    {"tool": "done", "arguments": {
+                        "summary": "Returned the discounted price and preserved rounding.",
+                    }},
+                ],
+            })
+            self.waiting = threading.Event()
+            self.release = threading.Event()
+            self.paused = False
+
+        def next_call(self, offered):
+            if len(self.requests) == 2 and not self.paused:
+                self.paused = True
+                self.waiting.set()
+                if not self.release.wait(120):
+                    raise TimeoutError("estimate test run was not interrupted")
+                raise ScriptStepUnavailable("request interrupted before a response")
+            return super().next_call(offered)
+
+    layout = "on"
+    repo = tmp_path / f"repo-{layout}"
+    shutil.copytree(ROOT / "examples/discount_bug", repo)
+    source_path = repo / "shop/pricing.py"
+    original_source = source_path.read_text(encoding="utf-8")
+    padding = "PADDING = '" + "x" * 70_000 + "'"
+    source_path.write_text(
+        original_source + "\n" + padding + "\n",
+        encoding="utf-8",
+    )
+    task = "Fix apply_discount in shop/pricing.py. Keep two-decimal rounding and pass tests/test_pricing.py."
+    run_dir = tmp_path / f"run-{layout}"
+    script = PausingScript()
+    server = serve(script)
+    endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("STATEFRAME_")}
+    environment.update(
+        PYTHONPATH=os.pathsep.join((str(ROOT / "src"),
+                                    str(ROOT / "src/stateframe/engine"),
+                                    str(ROOT / "tests"))),
+        STATEFRAME_HOME=isolated_stateframe_home(),
+        STATEFRAME_CHECKPOINT="off",
+        STATEFRAME_FINAL_CACHE_LAYOUT=layout,
+        STATEFRAME_PAGE_LOG="off",
+    )
+    if case != "shipped-whole-source":
+        environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
+    environment.pop("LLAMA_CPP_TOKENIZE_URL", None)
+    environment.pop("LLAMA_CPP_TOKENIZE_KEY_ENV", None)
+    command = [
+        sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+        "--task", task, "--endpoint", endpoint, "--model", "scripted",
+        "--run-dir", str(run_dir), "--test-python", sys.executable,
+        "--max-turns", "16", "--timeout", "3600", "--no-run-env", "--quiet", "--json",
+    ]
+    process = None
+    launched_after = time.time()
+    try:
+        process = start_monitored(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, run_dir=run_dir, expected_seconds=scaled(900),
+            step=f"{layout} estimated request before resume",
+        )
+        deadline = time.monotonic() + scaled(900)
+        while (not script.waiting.is_set() and process.poll() is None
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+        if case == "shipped-whole-source":
+            assert process.poll() is not None and process.returncode != 0
+            assert not script.requests
+            assert not list((run_dir / "wire").glob("*.request.json"))
+            _assert_unmetered_source_floor(run_dir, padding)
+            return
+        if case == "protected-bytes-over-limit":
+            assert not script.waiting.is_set(), "over-byte-limit minimum reached the endpoint"
+            assert process.poll() is not None and process.returncode != 0
+            assert len(script.requests) == 1
+            assert len(list((run_dir / "wire").glob("*.request.json"))) == 1
+            events = measurement_events(run_dir)
+            [minimum] = [row["minimum_detail"] for row in events
+                         if row["kind"] == "frame_minimum_exhausted"]
+            assert minimum["measure_method"] == "calibrated_bytes"
+            assert minimum["protected_request_bytes"] > minimum["protected_byte_limit"]
+            assert minimum["request_bytes"] > minimum["max_request_bytes"]
+            assert not any(row["kind"] == "estimated_prompt_overage_advisory" for row in events)
+            assert (run_dir / "workspace/shop/pricing.py").read_bytes() == source_path.read_bytes()
+            return
+        assert script.waiting.is_set(), "run did not reach the over-limit request"
+        request = script.requests[-1]
+        messages = request.get("messages", [])
+        assert any(str(row.get("content") or "").startswith("[read page]")
+                   for row in messages if row.get("role") == "tool")
+        meter = RequestTokenMeter(disabled=True)
+        meter.bind_request("estimate-runtime", "estimate-runtime")
+        estimated_tokens = calibrated_estimate(request, meter)
+        if case == "estimated-prompt-overage":
+            assert estimated_tokens > ENDPOINT_PROMPT_TOKEN_BUDGET, estimated_tokens
+        else:
+            assert estimated_tokens <= ENDPOINT_PROMPT_TOKEN_BUDGET, estimated_tokens
+
+        children = subprocess.check_output(
+            ["pgrep", "-P", str(process.pid)], text=True,
+        ).split()
+        assert len(children) == 1, children
+        child = int(children[0])
+        identity = record_identity(child, launched_after=launched_after,
+                                   command_fragment="_child.py")
+        signal_run_verified(
+            run_dir, child, identity, signal.SIGKILL,
+            deadline=time.monotonic() + scaled(120),
+            what=f"{layout} estimate resume verification",
+            require_checkpoint_saved=False,
+        )
+        script.release.set()
+        process.communicate(timeout=scaled(120))
+        completed = run_monitored(
+            [sys.executable, "-m", "stateframe", "resume", str(run_dir),
+             "--endpoint", endpoint],
+            env=environment, run_dir=run_dir, expected_seconds=scaled(900),
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    finally:
+        script.release.set()
+        if process is not None and process.poll() is None:
+            from fixtures.process_signals import signal_run_owned
+
+            signal_run_owned(
+                run_dir, process, signal.SIGKILL, deadline=time.monotonic(),
+                what=f"{layout} estimate test cleanup",
+                require_checkpoint_saved=False, group=True,
+            )
+            process.communicate(timeout=scaled(10))
+        server.shutdown()
+        server.server_close()
+
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["succeeded"] is True, summary
+    script.assert_consumed()
+    resume = summary["resume"]
+    assert resume["faithful"] and resume["divergence"] is None
+    assert resume["recorded_exchanges"] == resume["replayed"] == 1
+    interrupted = (run_dir / "attempts/1/wire/0002.request.json").read_bytes()
+    reissued = (run_dir / "wire/0002.request.json").read_bytes()
+    assert interrupted == reissued
+    body = json.loads(reissued)
+    assert len(script.requests) == 5  # Four answered calls and the interrupted second call.
+    assert script.requests[1] == script.requests[2] == body
+    joined = "\n".join(str(row.get("content") or "") for row in body["messages"])
+    assert "Fix apply_discount in shop/pricing.py" in joined
+    assert "return round(price * percent / 100, 2)" in joined
+    assert any(tool.get("function", {}).get("name") == "read" for tool in body["tools"])
+
+    events = measurement_events(run_dir)
+    if case == "protected-page-refit":
+        _assert_compact_page_refit(reissued, events, script.requests[0]["tools"], source_path.read_bytes())
+        return
+    [minimum] = [row for row in events if row["kind"] == "estimated_prompt_minimum_sent"
+                 and row["request_bytes"] == len(reissued)]
+    assert minimum["request_bytes"] <= minimum["max_request_bytes"]
+    assert minimum["prompt_tokens"] > minimum["max_prompt_tokens"]
+    [advisory] = [row for row in events if row["kind"] == "estimated_prompt_overage_advisory"
+                  and row["request_id"] == minimum["request_id"]]
+    assert advisory["prompt_tokens"] == minimum["prompt_tokens"]
+    assert advisory["max_prompt_tokens"] == minimum["max_prompt_tokens"]
+    refits = [row for row in events if row["kind"] == "f4_budget_fit"]
+    assert any(row["changed"] and row["initial_tokens"] > row["final_tokens"] for row in refits)

@@ -10,23 +10,34 @@ import json
 if __package__:
     from .kernel_working_set_cache import independent
     from .kernel_read_receipts import DecodedSpan, ReceiptIdentity, line_digests_with_numbers
-    from .kernel_working_set_allocator import FULL, DEFERRED
+    from .kernel_working_set_allocator import FULL, DEGRADED, DEFERRED
     from .kernel_working_set_snapshot import PreparationSnapshot, SourceSlot
     from .kernel_working_set_render import (AssignmentCertificate, CarrierWitness,
-                                           DeferredPlanWitness, _recovery_arguments, _unit_active,
+                                           DeferredPlanWitness, _degradation_arguments,
+                                           _recovery_arguments, _unit_active,
                                            deferred_plan_slot, digest, render_assignment)
 else:
     from kernel_working_set_cache import independent
     from kernel_read_receipts import DecodedSpan, ReceiptIdentity, line_digests_with_numbers
-    from kernel_working_set_allocator import FULL, DEFERRED
+    from kernel_working_set_allocator import FULL, DEGRADED, DEFERRED
     from kernel_working_set_snapshot import PreparationSnapshot, SourceSlot
     from kernel_working_set_render import (AssignmentCertificate, CarrierWitness,
-                                          DeferredPlanWitness, _recovery_arguments, _unit_active,
+                                          DeferredPlanWitness, _degradation_arguments,
+                                           _recovery_arguments, _unit_active,
                                           deferred_plan_slot, digest, render_assignment)
 
 
 class CertificateError(ValueError):
     """The trusted assignment, reconstructed body or physical witness differs."""
+
+
+def _validate_paging_authority(certificate: object, snapshot: object) -> None:
+    """Treat snapshots and certificates predating paging as paging-inactive."""
+    certificate_active = getattr(certificate, "paging_active", False)
+    snapshot_active = getattr(snapshot, "paging_active", False)
+    if (type(certificate_active) is not bool or type(snapshot_active) is not bool
+            or certificate_active != snapshot_active):
+        raise CertificateError("certificate paging authority differs")
 
 
 @cache
@@ -136,7 +147,7 @@ def verify_messages(messages, certificate: AssignmentCertificate) -> bool:
     verified_wire = None if key is None else _verified_wire(scope, key)
     wire = verified_wire
     if wire is None:
-        modes = {FULL.name: FULL, DEFERRED.name: DEFERRED}
+        modes = {FULL.name: FULL, DEGRADED.name: DEGRADED, DEFERRED.name: DEFERRED}
         wire = render_assignment(certificate.snapshot,
             {key: modes[mode] for key, mode in certificate.assignment}, certificate.layout).wire
     physical = json.loads(wire)["messages"]
@@ -159,6 +170,12 @@ def verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool:
     return verified
 
 
+def full_capture_witnesses(certificate: AssignmentCertificate) -> tuple[CarrierWitness, ...]:
+    """Select native read witnesses from an already verified certificate."""
+    captured = {slot.key for slot in certificate.snapshot.sources if slot.capture_ids}
+    return tuple(w for w in certificate.witnesses if w.mode == "FULL" and w.slot_id in captured)
+
+
 @independent
 def _verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool:
     """Validate exact bytes at host-owned coordinates, then recompute the wire.
@@ -169,19 +186,30 @@ def _verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool
     try:
         if not isinstance(wire, bytes) or digest(wire) != certificate.body_sha256:
             raise CertificateError("certificate body digest differs")
-        modes = {FULL.name: FULL, DEFERRED.name: DEFERRED}
+        modes = {FULL.name: FULL, DEGRADED.name: DEGRADED, DEFERRED.name: DEFERRED}
         assignment = {key: modes[mode] for key, mode in certificate.assignment}
         if len(assignment) != len(certificate.assignment):
             raise CertificateError("duplicate certified assignment")
         snapshot = certificate.snapshot
+        _validate_paging_authority(certificate, snapshot)
+        if certificate.page_witnesses != snapshot.page_witnesses:
+            raise CertificateError("certificate paging authority differs")
+        pages = {page.witness.parent_slot_id: page for page in snapshot.source_pages}
         slots = {s.key: s for s in snapshot.slots}
         ordered = sorted(snapshot.slots, key=lambda s: (s.admission_ordinal, s.key))
         aggregate_ids = tuple(s.key for s in ordered
-                              if assignment[s.key] == DEFERRED and deferred_plan_slot(s))
+                              if assignment[s.key] == DEFERRED and deferred_plan_slot(s)
+                              and s.key not in pages)
         expected_order = tuple(s.key for s in ordered if s.key not in aggregate_ids)
         if tuple(w.slot_id for w in certificate.witnesses) != expected_order:
             raise CertificateError("witnesses do not cover frozen slots exactly once")
         body = json.loads(wire)
+        if snapshot.task_page is not None:
+            if __package__:
+                from .kernel_working_set_paging import verify_task_carrier
+            else:
+                from kernel_working_set_paging import verify_task_carrier
+            verify_task_carrier(snapshot, body)
         aggregate = certificate.deferred_plan_witness
         if aggregate_ids:
             if aggregate is None or aggregate.slot_ids != aggregate_ids:
@@ -200,8 +228,28 @@ def _verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool
             raise CertificateError("unexpected deferred plan witness")
         for witness in certificate.witnesses:
             slot = slots[witness.slot_id]
-            recovery = (slot.recovery_arguments if assignment[slot.key] == FULL
-                        else _recovery_arguments(snapshot, slot))
+            paged_content = None
+            if slot.key in pages:
+                if __package__:
+                    from .kernel_working_set_paging import (
+                        byte_wall_degraded_source_page_carrier, source_page_carrier,
+                    )
+                else:
+                    from kernel_working_set_paging import (
+                        byte_wall_degraded_source_page_carrier, source_page_carrier,
+                    )
+                if slot.key in snapshot.byte_wall_degraded_slots:
+                    paged_content, arguments = byte_wall_degraded_source_page_carrier(
+                        snapshot, slot, pages[slot.key], body=body)
+                else:
+                    paged_content, arguments = source_page_carrier(
+                        snapshot, slot, pages[slot.key], body=body)
+                recovery = json.dumps(arguments, sort_keys=True, separators=(",", ":")).encode()
+            else:
+                recovery = (slot.recovery_arguments if assignment[slot.key] == FULL
+                            else (_degradation_arguments(snapshot, slot)
+                                  if assignment[slot.key] == DEGRADED
+                                  else _recovery_arguments(snapshot, slot)))
             if (witness.receipt_identity != slot.identity
                     or witness.obligation_ids != slot.obligation_ids
                     or witness.mode != assignment[slot.key].name
@@ -213,6 +261,14 @@ def _verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool
             if (witness.content_start != 0 or witness.content_end != len(raw)
                     or digest(raw) != witness.carrier_sha256):
                 raise CertificateError("owned carrier differs")
+            if paged_content is not None:
+                prefix = paged_content.encode()
+                native_page = slot.key in snapshot.byte_wall_degraded_slots
+                matches = raw == prefix or (
+                    (native_page or pages[slot.key].degrade_read) and raw.startswith(prefix + b"\n"))
+                expected_page_mode = DEGRADED if native_page else DEFERRED
+                if assignment[slot.key] != expected_page_mode or not matches:
+                    raise CertificateError("physical page differs from byte witness")
             if assignment[slot.key] == FULL:
                 start, end = witness.payload_start, witness.payload_end
                 if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(raw):
@@ -223,6 +279,12 @@ def _verify_certificate(wire: bytes, certificate: AssignmentCertificate) -> bool
                 if line_digests_with_numbers(payload.decode(), slot.identity.first_line) != (
                         slot.line_digests, slot.line_numbers):
                     raise CertificateError("FULL receipt line evidence differs")
+            elif assignment[slot.key] == DEGRADED and (count := dict(
+                    snapshot.degrade_excerpts).get(slot.key, 0)):
+                start, end = witness.payload_start, witness.payload_end
+                if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(raw)
+                        or raw[start:end] != slot.payload[:count].encode()):
+                    raise CertificateError("degraded prefix differs from immutable capture")
             elif witness.payload_start is not None or witness.payload_end is not None:
                 raise CertificateError("omission cannot claim a payload span")
         rebuilt = render_assignment(snapshot, assignment, certificate.layout)

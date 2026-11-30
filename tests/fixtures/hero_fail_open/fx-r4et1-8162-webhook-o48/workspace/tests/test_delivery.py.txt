@@ -1,0 +1,322 @@
+"""End-to-end tests for accepting and delivering webhook events."""
+
+import json
+import unittest
+
+from webhook import (
+    DeliveryError,
+    DeliveryService,
+    DeliveryState,
+    DeliveryWorker,
+    Endpoint,
+    EndpointRegistry,
+    HttpResponse,
+    InvalidDelivery,
+    InMemoryDeliveryStore,
+    ScriptedTransport,
+)
+from webhook.types import Attempt, EndpointNotFound, InvalidEndpoint
+
+
+class EndpointRegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = EndpointRegistry()
+
+    def endpoint(self, endpoint_id="north"):
+        return Endpoint(endpoint_id, "https://hooks.invalid/" + endpoint_id, "secret")
+
+    def test_register_and_get_endpoint(self):
+        endpoint = self.endpoint()
+        self.registry.register(endpoint)
+        self.assertEqual(self.registry.get("north"), endpoint)
+
+    def test_duplicate_registration_is_rejected(self):
+        self.registry.register(self.endpoint())
+        with self.assertRaises(ValueError):
+            self.registry.register(self.endpoint())
+
+    def test_update_requires_existing_endpoint(self):
+        with self.assertRaises(EndpointNotFound):
+            self.registry.update(self.endpoint())
+
+    def test_update_replaces_endpoint_configuration(self):
+        first = self.endpoint()
+        self.registry.register(first)
+        replacement = Endpoint("north", "https://new.invalid/hook", "next")
+        self.registry.update(replacement)
+        self.assertEqual(self.registry.get("north"), replacement)
+
+    def test_enabled_filter_is_sorted(self):
+        self.registry.register(self.endpoint("zulu"))
+        self.registry.register(Endpoint("alpha", "https://hooks.invalid/a", "s", False))
+        self.assertEqual([item.endpoint_id for item in self.registry.list(True)], ["zulu"])
+
+    def test_endpoint_rejects_bad_configuration(self):
+        with self.assertRaises(InvalidEndpoint):
+            Endpoint("north", "file:///etc/passwd", "secret")
+
+    def test_remove_returns_endpoint_and_then_fails_lookup(self):
+        endpoint = self.endpoint()
+        self.registry.register(endpoint)
+        self.assertEqual(self.registry.remove("north"), endpoint)
+        with self.assertRaises(EndpointNotFound):
+            self.registry.get("north")
+
+    def test_maybe_get_and_length_report_current_registry(self):
+        self.assertIsNone(self.registry.maybe_get("north"))
+        endpoint = self.endpoint()
+        self.registry.register(endpoint)
+        self.assertEqual(self.registry.maybe_get("north"), endpoint)
+        self.assertEqual(len(self.registry), 1)
+
+    def test_listing_all_endpoints_has_stable_order(self):
+        self.registry.register(self.endpoint("zulu"))
+        self.registry.register(self.endpoint("alpha"))
+        self.assertEqual([item.endpoint_id for item in self.registry.list()], ["alpha", "zulu"])
+
+    def test_removing_unknown_endpoint_is_typed(self):
+        with self.assertRaises(EndpointNotFound):
+            self.registry.remove("absent")
+
+
+class DeliveryServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = EndpointRegistry()
+        self.endpoint = Endpoint("north", "https://hooks.invalid/north", "secret")
+        self.registry.register(self.endpoint)
+        self.store = InMemoryDeliveryStore()
+        self.now = 1700000000.0
+        self.ids = iter(["delivery-a", "delivery-b", "delivery-c"])
+        self.service = DeliveryService(
+            self.registry,
+            self.store,
+            clock=lambda: self.now,
+            id_factory=lambda: next(self.ids),
+        )
+
+    def test_enqueue_persists_payload_and_timestamp(self):
+        delivery = self.service.enqueue("north", "invoice.paid", {"amount": 25})
+        self.assertEqual(delivery.created_at, self.now)
+        self.assertEqual(delivery.payload, {"amount": 25})
+        self.assertEqual(delivery.state, DeliveryState.PENDING)
+        self.assertEqual(delivery.sequence, 1)
+
+    def test_payload_is_detached_from_caller(self):
+        payload = {"account": {"id": 12}}
+        delivery = self.service.enqueue("north", "account.created", payload)
+        payload["account"]["id"] = 99
+        self.assertEqual(self.service.get(delivery.delivery_id).payload["account"]["id"], 12)
+
+    def test_read_returns_detached_payload(self):
+        delivery = self.service.enqueue("north", "account.created", {"id": 12})
+        copy = self.service.get(delivery.delivery_id)
+        copy.payload["id"] = 99
+        self.assertEqual(self.service.get(delivery.delivery_id).payload["id"], 12)
+
+    def test_unknown_endpoint_cannot_accept_event(self):
+        with self.assertRaises(EndpointNotFound):
+            self.service.enqueue("missing", "x", {})
+
+    def test_disabled_endpoint_cannot_accept_event(self):
+        self.registry.update(Endpoint("north", self.endpoint.url, "secret", False))
+        with self.assertRaises(DeliveryError):
+            self.service.enqueue("north", "x", {})
+
+    def test_blank_event_type_is_rejected(self):
+        with self.assertRaises(DeliveryError):
+            self.service.enqueue("north", "  ", {})
+
+    def test_delivery_ids_must_be_unique(self):
+        self.service.id_factory = lambda: "same-id"
+        self.service.enqueue("north", "x", {})
+        with self.assertRaises(ValueError):
+            self.service.enqueue("north", "x", {})
+
+    def test_endpoint_listing_uses_acceptance_order(self):
+        first = self.service.enqueue("north", "x", {"n": 1})
+        second = self.service.enqueue("north", "x", {"n": 2})
+        self.assertEqual(
+            [item.delivery_id for item in self.service.list_for_endpoint("north")],
+            [first.delivery_id, second.delivery_id],
+        )
+
+    def test_pending_count_ignores_other_endpoint(self):
+        self.registry.register(Endpoint("south", "https://hooks.invalid/s", "s"))
+        self.service.enqueue("north", "x", {})
+        self.service.enqueue("south", "x", {})
+        self.assertEqual(self.service.pending_count("north"), 1)
+
+    def test_non_json_payload_is_rejected_before_storage(self):
+        with self.assertRaises(InvalidDelivery):
+            self.service.enqueue("north", "x", {"bad": {1, 2}})
+        self.assertEqual(self.store.count(), 0)
+
+    def test_nan_payload_is_rejected_before_storage(self):
+        with self.assertRaises(InvalidDelivery):
+            self.service.enqueue("north", "x", {"value": float("nan")})
+        self.assertEqual(self.store.count(), 0)
+
+    def test_empty_payload_is_a_valid_json_object(self):
+        delivery = self.service.enqueue("north", "empty", {})
+        self.assertEqual(delivery.payload, {})
+
+    def test_list_requires_a_known_endpoint(self):
+        with self.assertRaises(EndpointNotFound):
+            self.service.list_for_endpoint("absent")
+
+
+class DeliveryWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = EndpointRegistry()
+        self.registry.register(Endpoint("north", "https://hooks.invalid/north", "secret"))
+        self.store = InMemoryDeliveryStore()
+        self.clock_value = [100.0]
+        self.transport = ScriptedTransport()
+        self.service = DeliveryService(
+            self.registry, self.store, clock=lambda: self.clock_value[0], id_factory=iter_ids()
+        )
+        self.worker = DeliveryWorker(
+            self.registry, self.store, self.transport, clock=lambda: self.clock_value[0]
+        )
+
+    def enqueue(self, payload=None):
+        return self.service.enqueue("north", "thing.changed", payload or {"id": 1})
+
+    def test_success_records_response_and_signature(self):
+        self.transport.queue(HttpResponse(202))
+        delivery = self.enqueue()
+        result = self.worker.run_one("north")
+        self.assertEqual(result.state, DeliveryState.DELIVERED)
+        self.assertEqual(result.attempt_count, 1)
+        self.assertEqual(self.transport.requests[0].headers["X-Delivery-Id"], delivery.delivery_id)
+        self.assertEqual(json.loads(self.transport.requests[0].body)["payload"], {"id": 1})
+
+    def test_non_success_status_is_a_terminal_failure(self):
+        self.transport.queue(HttpResponse(503))
+        result = self.worker.run_one("north") if self.enqueue() else None
+        self.assertEqual(result.state, DeliveryState.FAILED)
+        self.assertEqual(result.last_error, "HTTP 503")
+
+    def test_transport_exception_is_recorded_without_leaking_exception_object(self):
+        self.transport.queue(OSError("socket closed"))
+        result = self.worker.run_one("north") if self.enqueue() else None
+        self.assertEqual(result.state, DeliveryState.FAILED)
+        self.assertIn("OSError: socket closed", result.last_error)
+        self.assertIsInstance(result.attempts[0].error, str)
+
+    def test_run_one_returns_none_for_empty_endpoint(self):
+        self.assertIsNone(self.worker.run_one("north"))
+
+    def test_run_one_does_not_send_when_endpoint_disabled(self):
+        self.enqueue()
+        self.registry.update(Endpoint("north", "https://hooks.invalid/north", "secret", False))
+        self.assertIsNone(self.worker.run_one("north"))
+        self.assertEqual(self.transport.requests, [])
+
+    def test_run_batch_respects_limit(self):
+        for _ in range(3):
+            self.enqueue()
+        result = self.worker.run_batch("north", limit=2)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(self.transport.requests), 2)
+
+    def test_run_batch_rejects_negative_limit(self):
+        with self.assertRaises(ValueError):
+            self.worker.run_batch("north", limit=-1)
+
+    def test_attempt_timestamps_use_injected_clock(self):
+        self.enqueue()
+        self.clock_value[0] = 123.0
+        result = self.worker.run_one("north")
+        self.assertEqual(result.attempts[0].started_at, 123.0)
+        self.assertEqual(result.attempts[0].finished_at, 123.0)
+
+    def test_worker_selects_endpoint_local_sequence_order(self):
+        first = self.enqueue({"n": 1})
+        self.enqueue({"n": 2})
+        self.worker.run_one("north")
+        sent = json.loads(self.transport.requests[0].body)
+        self.assertEqual(sent["delivery_id"], first.delivery_id)
+
+    def test_attempt_number_is_validated_by_store(self):
+        delivery = self.enqueue()
+        claimed = self.store.claim_next("north")
+        attempt = Attempt(2, 0, 0, 200)
+        with self.assertRaises(ValueError):
+            self.store.finish(delivery.delivery_id, attempt, True)
+        self.assertEqual(claimed.state, DeliveryState.IN_FLIGHT)
+
+    def test_each_endpoint_has_an_independent_sequence(self):
+        self.registry.register(Endpoint("south", "https://hooks.invalid/south", "s"))
+        north = self.enqueue()
+        south = self.service.enqueue("south", "thing.changed", {"id": 2})
+        next_north = self.enqueue()
+        self.assertEqual((north.sequence, south.sequence, next_north.sequence), (1, 1, 2))
+
+    def test_claim_can_reserve_next_pending_record_while_another_is_in_flight(self):
+        first = self.enqueue({"n": 1})
+        second = self.enqueue({"n": 2})
+        first_claim = self.store.claim_next("north")
+        second_claim = self.store.claim_next("north")
+        self.assertEqual(first_claim.delivery_id, first.delivery_id)
+        self.assertEqual(second_claim.delivery_id, second.delivery_id)
+        self.assertEqual(self.store.get(second.delivery_id).state, DeliveryState.IN_FLIGHT)
+
+    def test_unknown_delivery_reads_as_none(self):
+        self.assertIsNone(self.store.get("missing"))
+
+    def test_store_returns_copy_from_insert(self):
+        created = self.enqueue()
+        created.payload["changed"] = True
+        self.assertNotIn("changed", self.store.get(created.delivery_id).payload)
+
+    def test_finish_requires_in_flight_state(self):
+        delivery = self.enqueue()
+        attempt = Attempt(1, 0, 1, 204)
+        with self.assertRaises(ValueError):
+            self.store.finish(delivery.delivery_id, attempt, True)
+
+    def test_finish_rejects_unknown_delivery(self):
+        attempt = Attempt(1, 0, 1, 204)
+        with self.assertRaises(KeyError):
+            self.store.finish("absent", attempt, True)
+
+    def test_state_counts_cover_all_endpoint_records(self):
+        first = self.enqueue()
+        self.enqueue()
+        self.worker.run_one("north")
+        counts = self.store.state_counts("north")
+        self.assertEqual(counts[DeliveryState.DELIVERED], 1)
+        self.assertEqual(counts[DeliveryState.PENDING], 1)
+        self.assertEqual(self.store.count(), 2)
+
+    def test_successful_attempt_has_no_error_and_http_status(self):
+        self.transport.queue(HttpResponse(204))
+        self.enqueue()
+        result = self.worker.run_one("north")
+        self.assertEqual(result.attempts[0].status_code, 204)
+        self.assertIsNone(result.attempts[0].error)
+
+    def test_request_contains_json_headers_and_endpoint_timeout(self):
+        self.registry.update(Endpoint("north", "https://hooks.invalid/north", "secret", True, 8.5))
+        self.enqueue()
+        self.worker.run_one("north")
+        request = self.transport.requests[0]
+        self.assertEqual(request.headers["Content-Type"], "application/json")
+        self.assertEqual(request.timeout_seconds, 8.5)
+        self.assertEqual(request.url, "https://hooks.invalid/north")
+
+    def test_batch_stops_when_no_more_pending_items(self):
+        self.enqueue()
+        results = self.worker.run_batch("north", limit=10)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(self.transport.requests), 1)
+
+
+def iter_ids():
+    values = iter(range(1, 1000))
+    return lambda: f"delivery-{next(values)}"
+
+
+if __name__ == "__main__":
+    unittest.main()

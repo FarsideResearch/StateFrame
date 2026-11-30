@@ -115,7 +115,8 @@ def test_offline_run_observation_reaches_next_frame(tmp_path):
     script.write_text(json.dumps({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
         {"tool": "mcp_fixture__echo", "arguments": {"value": "mcp-roundtrip"}},
         {"tool": "done", "arguments": {"summary": "Inspected the tool result."}}]}))
-    case = run_case(tmp_path, str(script), repo=repo, flags=("--mcp", str(mcp), "--no-run-env"))
+    case = run_case(tmp_path, str(script), repo=repo, flags=("--mcp", str(mcp), "--no-run-env"),
+                    task="Inspect the echo tool result without changing any files.")
     assert case.process.returncode == 0, (case.process.stdout, case.process.stderr, case.summary)
     case.assert_offered("mcp_fixture__echo")
     case.assert_reply("mcp-roundtrip")
@@ -373,7 +374,8 @@ def test_untrusted_descriptions_are_framed_in_actual_request(tmp_path):
     script.write_text(json.dumps({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
         {"tool": "mcp_fixture__echo", "arguments": {"value": "inspected"}},
         {"tool": "done", "arguments": {"summary": "Inspected metadata."}}]}))
-    case = run_case(tmp_path, str(script), repo=repo, flags=("--mcp", str(mcp), "--no-run-env"))
+    case = run_case(tmp_path, str(script), repo=repo, flags=("--mcp", str(mcp), "--no-run-env"),
+                    task="Inspect the available tool metadata without changing any files.")
     assert case.process.returncode == 0, (case.process.stdout, case.process.stderr)
     schema = next(item["function"] for item in case.requests[0]["tools"]
                   if item["function"]["name"] == "mcp_fixture__echo")

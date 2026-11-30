@@ -35,7 +35,9 @@ def _repo(tmp_path: Path) -> Path:
 
 
 def _run(tmp_path: Path, steps: list[dict[str, object]], *, extra_args: tuple[str, ...],
-         allocator: str | None, name: str) -> tuple[Path, list[dict[str, object]]]:
+         allocator: str | None, name: str,
+         task: str = "Change the values in a.py and b.py, each checked by its own test.",
+         ) -> tuple[Path, list[dict[str, object]]]:
     """Drive the real CLI against a scripted endpoint and return the run dir plus parsed wire requests."""
     repo = _repo(tmp_path / name)
     home = tmp_path / name / "home"
@@ -52,15 +54,15 @@ def _run(tmp_path: Path, steps: list[dict[str, object]], *, extra_args: tuple[st
     if allocator is not None:
         environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = allocator
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-               "--task", "Change the values in a.py and b.py, each checked by its own test.",
+               "--task", task,
                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                "--model", "scripted", "--run-dir", str(run),
                "--test-python", shutil.which("python3") or sys.executable,
                # The outer check runs inside bwrap, which cannot exec a uv venv interpreter
                # on the CI host; a system binary keeps the check path real without that dependency.
                "--test-cmd", shlex.join((shutil.which("true") or "true",)),
-               # --max-turns is also the parallel request allowance; 0 means no cap, as in the e2e harness.
-               "--max-turns", "0", "--quiet", *extra_args]
+               # Allow two three-request workers and the parent's four reserved requests.
+               "--max-turns", "16", "--quiet", *extra_args]
     try:
         completed = run_monitored(command, cwd=repo, env=environment, run_dir=run,
                                   expected_seconds=300, step=f"{name} parallel goal pre-run",
@@ -83,10 +85,13 @@ def _parallel_entries(request: dict[str, object]) -> list[dict[str, object]]:
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("extra_args", ((), ("--parallel", "off")), ids=("omitted", "off"))
 def test_t2_parallel_off_first_request_has_no_parallel_tool(tmp_path: Path, extra_args) -> None:
-    steps = [{"tool": "done", "required": True,
-              "arguments": {"summary": "Checked the values."}}]
+    steps = [
+        {"tool": "read", "required": True, "arguments": {"path": "a.py"}},
+        {"tool": "done", "required": True, "arguments": {"summary": "a.py sets VALUE_A to 1."}},
+    ]
     run, wires = _run(tmp_path, steps, extra_args=extra_args, allocator=None,
-                      name=f"t2-{len(extra_args)}")
+                      name=f"t2-{len(extra_args)}",
+                      task="Inspect a.py and report its value without changing files.")
     assert wires, "no provider request captured"
     first = wires[0]
     assert _parallel_entries(first) == []
@@ -94,6 +99,7 @@ def test_t2_parallel_off_first_request_has_no_parallel_tool(tmp_path: Path, extr
     assert json.dumps(_UNIT) not in serialized
     assert "{id, goal, owns}" not in serialized
     assert not (run / "parallel").exists()
+    assert json.loads((run / "summary.json").read_bytes())["succeeded"] is True
 
 
 # T3: with parallel on, the tool definition is byte-identical across sends of one run.
@@ -102,9 +108,15 @@ def test_t3_parallel_on_tool_definition_stable_across_sends(tmp_path: Path) -> N
     steps = [
         {"tool": "read", "required": True, "arguments": {"path": "a.py"}},
         {"tool": "read", "required": True, "arguments": {"path": "b.py"}},
-        {"tool": "done", "required": True, "arguments": {"summary": "Read both files."}},
+        {"tool": "str_replace", "required": True, "arguments": {
+            "path": "a.py", "old_str": "VALUE_A = 1", "new_str": "VALUE_A = 3"}},
+        {"tool": "str_replace", "required": True, "arguments": {
+            "path": "b.py", "old_str": "VALUE_B = 2", "new_str": "VALUE_B = 4"}},
+        {"tool": "done", "required": True, "arguments": {"summary": "Set VALUE_A to 3 and VALUE_B to 4."}},
     ]
-    _run_dir, wires = _run(tmp_path, steps, extra_args=("--parallel", "2"), allocator="on", name="t3")
+    run, wires = _run(
+        tmp_path, steps, extra_args=("--parallel", "2"), allocator="on", name="t3",
+        task="Change a.py to set VALUE_A to 3 and change b.py to set VALUE_B to 4.")
     assert len(wires) >= 2, "multi-turn run produced fewer than two sends"
     definitions = [_parallel_entries(request) for request in wires[:2]]
     assert all(len(entries) == 1 for entries in definitions), "parallel tool missing on a send"
@@ -113,6 +125,7 @@ def test_t3_parallel_on_tool_definition_stable_across_sends(tmp_path: Path) -> N
     assert definitions[0][0]["function"]["parameters"]["properties"]["subframes"]["items"]["required"] == [
         "id", "goal", "owns"]
     assert definitions[0][0]["function"]["name"] == PARALLEL_TOOL["function"]["name"]
+    assert json.loads((run / "summary.json").read_bytes())["succeeded"] is True
 
 
 # T1: parallel on x working-set allocator on/off; the short form is admitted and the schema offered says so.
@@ -123,8 +136,8 @@ def test_t1_short_form_subframes_admitted_under_allocator_matrix(tmp_path: Path,
         {"tool": "parallel", "required": True, "arguments": {"subframes": SHORT_FORM_SUBFRAMES}},
         {"tool": "done", "required": True, "arguments": {"summary": "Both values checked."}},
     ]
-    run, wires = _run(tmp_path, steps, extra_args=("--parallel", "2"), allocator=allocator,
-                      name=f"t1-{allocator}")
+    run, wires = _run(tmp_path, steps, extra_args=("--parallel", "2", "--parallel-subframe-max-requests", "3"),
+                      allocator=allocator, name=f"t1-{allocator}")
     assert wires, "no provider request captured"
     entries = _parallel_entries(wires[0])
     assert len(entries) == 1, "parallel tool not offered in the first send"

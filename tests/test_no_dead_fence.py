@@ -672,8 +672,9 @@ def test_journaled_closure_resume_matches_uncrashed_followups(tmp_path, kind):
     start.mkdir()
     journal, engine, current, closure, staged = _closed_case(start, kind)
     journal_now = closure["timestamp_ns"] // 1000
-    head, path = journal.head, journal.path.relative_to(start)
+    # Closing can append host telemetry to the authenticated chain.
     journal.close()
+    head, path = journal.head, journal.path.relative_to(start)
     baseline_dir = tmp_path / "baseline"
     crashed_dir = tmp_path / "crashed"
     shutil.copytree(start, baseline_dir)
@@ -727,8 +728,8 @@ def _exercise_source_child_recovery(tmp_path, kind, settled_first):
     if settled_first:
         engine.apply("settle_effect", effect_id="effect-1", receipt_ref=closure["event_id"],
                      current_binding=current, status="applied")
-    head, path = journal.head, journal.path.relative_to(start)
     journal.close()
+    head, path = journal.head, journal.path.relative_to(start)
     baseline_dir, recovered_dir = tmp_path / "baseline", tmp_path / "recovered"
     shutil.copytree(start, baseline_dir)
     shutil.copytree(start, recovered_dir)
@@ -750,6 +751,18 @@ def _exercise_source_child_recovery(tmp_path, kind, settled_first):
     finally:
         recovered.close()
         baseline.close()
+    return journal.path
+
+
+def test_source_child_resume_includes_close_time_summary(tmp_path, monkeypatch):
+    import kernel_reason_log
+    from _journal import journal_bytes
+
+    monkeypatch.setattr(kernel_reason_log, "_STATE", kernel_reason_log._fresh())
+    kernel_reason_log.emit_reason("refusal", "pending_summary", "test", "closed read", "test run")
+    journal_path = _exercise_source_child_recovery(tmp_path, "source_read_child", False)
+    last_event = journal_bytes(journal_path, decompress=True).splitlines()[-1]
+    assert json.loads(last_event)["kind"] == "reason_log_summary"
 
 
 @pytest.mark.parametrize("kind,settled_first", [
@@ -858,8 +871,8 @@ def test_old_partial_unknown_settlement_replay_does_not_republish(tmp_path):
     engine.apply("settle_effect", effect_id="effect-1", receipt_ref=closure["event_id"],
                  current_binding=current, status="unknown")
     revision = engine.state.revision
-    head, path = journal.head, journal.path
     journal.close()
+    head, path = journal.head, journal.path
     resumed = ContinuationJournal.resume(path, task_id="no-dead-fence",
         manifest={"origin": "test"}, expected_head=head)
     executive = ContinuationExecutive(resumed)
@@ -946,8 +959,8 @@ def test_planted_effect_reconciliation_covers_crash_window(
     effect = engine.state.effects["effect-1"]
     if closure_present:
         _closed_noop_write(journal, effect, current)
-    saved_head, path = journal.head, journal.path
     journal.close()
+    saved_head, path = journal.head, journal.path
     journal = ContinuationJournal.resume(path, task_id="no-dead-fence",
                                          manifest={"origin": "test"}, expected_head=saved_head)
     engine = ContinuationExecutive(journal)
@@ -977,8 +990,8 @@ def test_write_status_reconciles_or_blocks_without_closure(
     effect = engine.state.effects["effect-1"]
     if closure_present:
         _closed_noop_write(journal, effect, current)
-    saved_head, path = journal.head, journal.path
     journal.close()
+    saved_head, path = journal.head, journal.path
     journal = ContinuationJournal.resume(path, task_id="no-dead-fence",
                                          manifest={"origin": "test"}, expected_head=saved_head)
     engine = ContinuationExecutive(journal)
@@ -1057,8 +1070,8 @@ def test_restarted_unknown_read_rebuilds_same_wire_request_from_journal(tmp_path
     assert "read" in first.per_step_allow_set()
     first_request = _wire_request(first, tools)
     first_state = engine.state.document()
-    saved_head, path = journal.head, journal.path
     journal.close()
+    saved_head, path = journal.head, journal.path
     resumed_journal = ContinuationJournal.resume(path, task_id="no-dead-fence",
         manifest={"origin": "test"}, expected_head=saved_head)
     try:
@@ -1080,8 +1093,8 @@ def test_restarted_unknown_write_has_same_terminal_from_journal(tmp_path):
     assert first.terminal_blocked is True
     first_finding = json.dumps(first.completion_finding(), sort_keys=True)
     first_state = engine.state.document()
-    saved_head, path = journal.head, journal.path
     journal.close()
+    saved_head, path = journal.head, journal.path
     resumed_journal = ContinuationJournal.resume(path, task_id="no-dead-fence",
         manifest={"origin": "test"}, expected_head=saved_head)
     try:

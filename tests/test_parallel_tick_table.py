@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -234,42 +235,66 @@ def test_fresh_scans_share_one_scan_that_began_after_each_caller_arrived(monkeyp
     assert begun[1] >= max(arrived)
 
 
-def _reference_identity(pid: int):
+def _reference_identity(pid: int, proc: Path = Path("/proc")):
     """The text-based /proc/<pid>/stat parse the raw read replaced."""
-    from pathlib import Path
-
     from stateframe.engine.kernel_exec_tracker import ProcessIdentity
 
     try:
-        raw = (Path("/proc") / str(pid) / "stat").read_text()
+        raw = (proc / str(pid) / "stat").read_text()
     except (FileNotFoundError, ProcessLookupError):
         return None
     fields = raw[raw.rfind(")") + 2:].split()
     return ProcessIdentity(pid, int(fields[1]), int(fields[2]), int(fields[3]),
-                           (int(fields[19]), 0), fields[0] in {"Z", "X", "x"})
+                           (int(fields[19]), 0), fields[0] in {"Z", "X", "x"},
+                           exiting=bool(int(fields[6]) & 0x4))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="procfs only")
-def test_raw_stat_identity_matches_the_text_parse_for_every_process(tmp_path):
+def test_raw_stat_identity_matches_the_text_parse_for_every_process(tmp_path, monkeypatch):
+    from stateframe.engine import kernel_exec_tracker
+
     table = ProcessTable()
+    monkeypatch.setattr(kernel_exec_tracker, "Path",
+                        lambda path: tmp_path if path == "/proc" else Path(path))
     checked = 0
     for entry in os.listdir("/proc"):
         if not entry.isdecimal():
             continue
         pid = int(entry)
         try:
-            expected = _reference_identity(pid)
-        except (PermissionError, UnicodeDecodeError, IndexError, ValueError):
+            raw = (Path("/proc") / entry / "stat").read_bytes()
+        except (PermissionError, ProcessLookupError, FileNotFoundError):
+            continue
+        # Exit flags, parent and process group can all change between live reads.
+        # Give the two independent parsers the same kernel observation.
+        sample = tmp_path / entry
+        sample.mkdir()
+        (sample / "stat").write_bytes(raw)
+        try:
+            expected = _reference_identity(pid, tmp_path)
+        except (UnicodeDecodeError, IndexError, ValueError):
             continue
         got = table.identity(pid)
-        if expected is None or got is None:
-            continue  # exited between the two reads
-        if expected.zombie or got.zombie:
-            continue
-        assert got == expected, pid
+        assert expected is not None and got == expected, pid
         checked += 1
     assert checked > 5
     assert table.identity(2 ** 22 + 12345) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="procfs only")
+def test_reference_distinguishes_an_exiting_process_before_it_becomes_a_zombie(tmp_path):
+    pid = os.getpid()
+    directory = tmp_path / str(pid)
+    directory.mkdir()
+    name, _, tail = (Path("/proc") / str(pid) / "stat").read_text().rpartition(") ")
+    fields = tail.split()
+    fields[0] = "R"
+    for exiting in (False, True):
+        flags = int(fields[6]) & ~0x4
+        fields[6] = str(flags | (0x4 if exiting else 0))
+        (directory / "stat").write_text(name + ") " + " ".join(fields))
+        identity = _reference_identity(pid, tmp_path)
+        assert not identity.zombie and identity.exiting is exiting
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="procfs only")

@@ -4,6 +4,7 @@ Runs the bundled scripted discount_bug example offline (needs the host sandbox a
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -151,12 +152,12 @@ def test_switch_off_requests_match_the_released_baseline(
     # v0.4.0 turns final cache layout on by default; pin the released request order.
     expected = capture(
         baseline_checkout, sys.executable, launcher, script, repo, run_dir,
-        stable_tool_head="off", final_cache_layout="off",
+        stable_tool_head="off", final_cache_layout="off", profile_reference=baseline_checkout,
     )
     run_dir.rename(tmp_path / "baseline-run")
     actual = capture(
         ROOT, sys.executable, launcher, script, repo, run_dir,
-        stable_tool_head="off", final_cache_layout="off",
+        stable_tool_head="off", final_cache_layout="off", profile_reference=baseline_checkout,
     )
     run_dir.rename(tmp_path / "candidate-run")
 
@@ -165,6 +166,38 @@ def test_switch_off_requests_match_the_released_baseline(
         tmp_path / "baseline-run", tmp_path / "candidate-run") == []
     assert mask_wire_ids(actual) == mask_wire_ids(expected), (
         "STATEFRAME_STABLE_TOOL_HEAD=off changed requests vs immediate base")
+
+
+def _capacity_receipt_sequences(events, wires):
+    """Validate each added capacity receipt against the same physical send and frozen proof."""
+    capacity = [row for row in events if row["kind"] == "working_set_capacity"]
+    proofs = [row for row in events
+              if row["kind"] == "request_budget_final_wire"
+              and row.get("phase") == "frozen_transport_revalidation"]
+    assert len(capacity) == len(proofs) == len(wires)
+    for receipt, proof, wire in zip(capacity, proofs, wires, strict=True):
+        digest = hashlib.sha256(wire).hexdigest()
+        assert receipt["request_id"] == proof["request_id"]
+        assert receipt["body_sha256"] == digest
+        assert proof["body_sha256"] == f"sha256:{digest}"
+        assert receipt["prompt_tokens"] == proof["measured_prompt_tokens"]
+        assert receipt["sequence"] < proof["sequence"]
+    return tuple(row["sequence"] for row in capacity)
+
+
+def test_capacity_receipt_must_match_the_physical_request():
+    wire = b'{"messages":[]}'
+    digest = hashlib.sha256(wire).hexdigest()
+    capacity = {"kind": "working_set_capacity", "request_id": "send-1",
+                "body_sha256": digest, "prompt_tokens": 20, "sequence": 10}
+    proof = {"kind": "request_budget_final_wire", "phase": "frozen_transport_revalidation",
+             "request_id": "send-1", "body_sha256": f"sha256:{digest}",
+             "measured_prompt_tokens": 20, "sequence": 14}
+    assert _capacity_receipt_sequences([capacity, proof], [wire]) == (10,)
+    with pytest.raises(AssertionError):
+        _capacity_receipt_sequences([capacity, proof], [wire + b" "])
+    with pytest.raises(AssertionError):
+        _capacity_receipt_sequences([capacity, capacity, proof], [wire])
 
 
 def test_deferred_prefit_layout_off_keeps_released_request_bytes(
@@ -182,19 +215,25 @@ def test_deferred_prefit_layout_off_keeps_released_request_bytes(
     run_dir = tmp_path / "run"
 
     released = capture(baseline_checkout, sys.executable, launcher, script, repo, run_dir,
-                       stable_tool_head="off", final_cache_layout="off")
+                       stable_tool_head="off", final_cache_layout="off",
+                       profile_reference=baseline_checkout)
     run_dir.rename(tmp_path / "released-run")
     from _journal import measurement_events
 
-    def budget_slots(events):
-        return [(row.get("step"), row.get("sequence"))
+    def budget_slots(events, *, capacity_sequences=()):
+        return [(row["step"], row["sequence"] - sum(
+                    sequence < row["sequence"] for sequence in capacity_sequences),
+                 row["request_id"], row.get("phase"), row["status"])
                 for row in events
-                if row.get("kind") == "request_budget_final_wire"]
+                if row["kind"] == "request_budget_final_wire"]
 
-    released_slots = budget_slots(measurement_events(tmp_path / "released-run"))
+    released_events = measurement_events(tmp_path / "released-run")
+    released_slots = budget_slots(released_events)
     current = capture(ROOT, sys.executable, launcher, script, repo, run_dir,
-                      stable_tool_head="off", final_cache_layout="off")
-    assert len(_wire(run_dir)) >= 2
+                      stable_tool_head="off", final_cache_layout="off",
+                      profile_reference=baseline_checkout)
+    wires = [path.read_bytes() for path in sorted((run_dir / "wire").glob("*.request.json"))]
+    assert len(wires) >= 2
     events = measurement_events(run_dir)
     deferred = [row for row in events
                 if row.get("kind") == "request_budget_final_wire"
@@ -206,14 +245,21 @@ def test_deferred_prefit_layout_off_keeps_released_request_bytes(
     assert all(row.get("status") == "READY" and row.get("measure_method") == "tokenize"
                for row in proofs)
     assert current == released  # Includes every provider-visible request_id.
-    assert budget_slots(events) == released_slots
+    capacity_sequences = _capacity_receipt_sequences(events, wires)
+    # The release predates the capacity journal entry. Its verified addition
+    # accounts for the entire movement of the original budget slots.
+    comparison_sequences = (
+        () if any(row["kind"] == "working_set_capacity" for row in released_events)
+        else capacity_sequences
+    )
+    assert budget_slots(events, capacity_sequences=comparison_sequences) == released_slots
 
     # Planted control: dropping one deferred event must break the same slot
     # comparison. Request IDs can be content-derived, so check the journal too.
     skipped_events = list(events)
     skipped_events.remove(deferred[0])
     with pytest.raises(AssertionError):
-        assert budget_slots(skipped_events) == released_slots
+        assert budget_slots(skipped_events, capacity_sequences=comparison_sequences) == released_slots
 
 
 def test_switch_off_keeps_per_turn_menus(tmp_path):
@@ -244,7 +290,9 @@ def test_shipped_profile_finishes_scripted_symbol_lookup(tmp_path):
     assert len(steps) <= len(trace.requests) <= 8
 
 
-def _constant_menu_run(tmp_path: Path, switch: str) -> tuple[subprocess.CompletedProcess, Path]:
+def _constant_menu_run(
+        tmp_path: Path, switch: str, *, second_action: dict | None = None,
+) -> tuple[subprocess.CompletedProcess, Path]:
     repo = tmp_path / "repo"
     repo.mkdir(parents=True)
     (repo / "main.py").write_text("def answer():\n    return 42\n")
@@ -252,7 +300,7 @@ def _constant_menu_run(tmp_path: Path, switch: str) -> tuple[subprocess.Complete
         "model": "fixture",
         "steps": [
             {"tool": "read", "required": True, "arguments": {"path": "main.py"}},
-            {"tool": "read", "required": True, "arguments": {"path": "main.py"}},
+            second_action or {"tool": "read", "required": True, "arguments": {"path": "main.py"}},
             {"tool": "done", "required": True,
              "arguments": {"summary": "The answer function returns 42."}},
         ],
@@ -329,3 +377,23 @@ def test_constant_menu_keeps_the_first_transition_prefix(tmp_path):
                  for left, right in zip(on_prompts, on_prompts[1:])]
     assert off_prefix[0] < 60.0
     assert all(percent >= 60.0 for percent in on_prefix)
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+def test_generated_recall_executes_after_minimal_launch(tmp_path, switch):
+    result, run = _constant_menu_run(tmp_path, switch, second_action={
+        "tool": "recall_generated_artifact", "required": True,
+        "arguments": {"reference": "catalog"},
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    requests = _wire(run)
+    recall_tool = next(tool["function"] for tool in requests[1]["tools"]
+                       if tool["function"]["name"] == "recall_generated_artifact")
+    assert recall_tool["parameters"]["required"] == ["reference"]
+    heading = "[Generated artifact; UNVERIFIED proposal]\n"
+    observation = next(message["content"] for message in requests[2]["messages"]
+                       if message.get("role") == "tool" and message.get("content", "").startswith(heading))
+    catalog = json.loads(observation.removeprefix(heading))
+    assert catalog["authority"] == "MODEL_GENERATED_UNVERIFIED"
+    assert any(item["tool"] == "read" and item["artifact_kind"] == "native_tool_arguments"
+               for item in catalog["items"])

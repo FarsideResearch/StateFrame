@@ -1,0 +1,158 @@
+{
+ "result": {
+  "fn": "",
+  "steps": 11,
+  "result": "BLOCKED",
+  "reason_code": "WORKING_SET_ALLOCATION_BLOCKED",
+  "accepted": false,
+  "certified": false,
+  "resumable": true,
+  "suspension": {
+   "reason_code": "BYTE_POLICY_DOMAIN_EXHAUSTED",
+   "logical_request_id": "2dde0dc9254b281f62d8",
+   "due_ordinal": 4,
+   "snapshot_digest": "56842fc9a330f2733966d9fccca6e5324101e4afa3217e46ec8e76056412ed1e",
+   "active_obligation_digest": "776710c160d2fdc00255fba39be4adc4499d3354ecb4f4a0ff867cb79065a435",
+   "violated_limits": [],
+   "proof": null,
+   "minimum_policy_candidate_ref": null,
+   "trials_ref": "b3283bf184bb082f364b8537776bc6b15fce2ff9f9acb3fb11ae87da394bfd4b",
+   "recovery_condition": "retry with a wider byte-policy search or more capacity",
+   "floor_bytes": 86630,
+   "cap": 82026,
+   "section_breakdown": {
+    "full_source": 22628,
+    "deferred_notices": 4715,
+    "host_facts": 2143,
+    "coverage": 94,
+    "fixed_and_layout": 57050
+   },
+   "detail": "policy minimum exceeds cap without an impossibility proof"
+  },
+  "problems": [
+   {
+    "reason_code": "WORKING_SET_ALLOCATION_BLOCKED",
+    "active_count": 3,
+    "due_count": 1,
+    "pinned_count": 0,
+    "suspension": {
+     "reason_code": "BYTE_POLICY_DOMAIN_EXHAUSTED",
+     "logical_request_id": "2dde0dc9254b281f62d8",
+     "due_ordinal": 4,
+     "snapshot_digest": "56842fc9a330f2733966d9fccca6e5324101e4afa3217e46ec8e76056412ed1e",
+     "active_obligation_digest": "776710c160d2fdc00255fba39be4adc4499d3354ecb4f4a0ff867cb79065a435",
+     "violated_limits": [],
+     "proof": null,
+     "minimum_policy_candidate_ref": null,
+     "trials_ref": "b3283bf184bb082f364b8537776bc6b15fce2ff9f9acb3fb11ae87da394bfd4b",
+     "recovery_condition": "retry with a wider byte-policy search or more capacity",
+     "floor_bytes": 86630,
+     "cap": 82026,
+     "section_breakdown": {
+      "full_source": 22628,
+      "deferred_notices": 4715,
+      "host_facts": 2143,
+      "coverage": 94,
+      "fixed_and_layout": 57050
+     },
+     "detail": "policy minimum exceeds cap without an impossibility proof"
+    }
+   }
+  ],
+  "delivery_manifest": {
+   "schema": "stateframe-delivery-contract/1",
+   "phase": "done",
+   "files_changed": [],
+   "file_deltas": [],
+   "source_revision": "sha256:083f2b5713b9e5e9be5b7968c3f6ef8626214f90a977280fa8898c3a4161ddd5",
+   "request_id": "2dde0dc9254b281f62d8",
+   "prompt_hash": "sha256:7b2abf1207066d01c6af973b437b9ab20ddab13d734654fc1e82adc759cc23cf",
+   "tools_hash": "sha256:236055eec3cdd0580fb663a42cf98eafd21bae929e5f780dd9779d7d109d4ab9",
+   "template": "MISSING",
+   "estimated_context_tokens": 19301,
+   "behaviours_claimed": [],
+   "checks": [],
+   "latest_check": null,
+   "latest_check_revision": null,
+   "applied_edits": [],
+   "open_items": [],
+   "omissions": [
+    "request_not_submitted"
+   ],
+   "payload": {
+    "phase": "done",
+    "request_id": "2dde0dc9254b281f62d8",
+    "prompt_hash": "sha256:7b2abf1207066d01c6af973b437b9ab20ddab13d734654fc1e82adc759cc23cf",
+    "payload_hash": "sha256:7b2abf1207066d01c6af973b437b9ab20ddab13d734654fc1e82adc759cc23cf",
+    "payload_hash_scope": "messages_and_tools_in_request_prepared",
+    "message_count": 8,
+    "tool_count": 25,
+    "tools_hash": "sha256:236055eec3cdd0580fb663a42cf98eafd21bae929e5f780dd9779d7d109d4ab9",
+    "estimated_context_characters": 77202,
+    "estimated_context_tokens": 19301,
+    "template": "MISSING",
+    "overflow": null,
+    "prepared_event_id": "6e50beab9e8c4ec2bd2e2c98de48a9b7:1306",
+    "exposure": {
+     "selected": "UNVERIFIABLE",
+     "selected_reason": "selection ledger is not semantic delivery evidence",
+     "rendered": true,
+     "submitted": false,
+     "response_received": false,
+     "records": [
+      {
+       "kind": "request_prepared",
+       "event_id": "6e50beab9e8c4ec2bd2e2c98de48a9b7:1306"
+      }
+     ],
+     "submitted_payload_hash": null,
+     "submitted_context_hash": null,
+     "submitted_payload_bytes": null,
+     "submitted_message_count": null,
+     "submitted_tool_count": null,
+     "response_event_id": null
+    },
+    "submitted_payload_hash": null,
+    "submitted_context_hash": null,
+    "submitted_payload_bytes": null,
+    "submitted_message_count": null,
+    "submitted_tool_count": null
+   },
+   "exposure": {
+    "selected": "UNVERIFIABLE",
+    "selected_reason": "selection ledger is not semantic delivery evidence",
+    "rendered": true,
+    "submitted": false,
+    "response_received": false,
+    "records": [
+     {
+      "kind": "request_prepared",
+      "event_id": "6e50beab9e8c4ec2bd2e2c98de48a9b7:1306"
+     }
+    ],
+    "submitted_payload_hash": null,
+    "submitted_context_hash": null,
+    "submitted_payload_bytes": null,
+    "submitted_message_count": null,
+    "submitted_tool_count": null,
+    "response_event_id": null
+   },
+   "validation": {
+    "host_validated": true,
+    "receipt_ids": [],
+    "unverifiable_claims": [],
+    "unverifiable_receipt_refs": [],
+    "blocking_items": [],
+    "claims_block_completion": false
+   },
+   "done_receipt_id": null,
+   "outcome": {
+    "result": "BLOCKED",
+    "accepted": false
+   },
+   "manifest_id": "sha256:18e6e353a87c3fcf464960077e652e959a9d949713abaddb504c407ff5c8c493"
+  }
+ },
+ "seconds": 355.15,
+ "exit_status": 0
+}

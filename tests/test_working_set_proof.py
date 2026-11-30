@@ -216,3 +216,20 @@ def test_witness_or_assignment_mode_flip_on_mixed_candidate_is_rejected():
                   if w.mode == "FULL" else w for w in witnesses]
     with pytest.raises(CertificateError):
         verify_certificate(result.wire, replace(certificate, witnesses=tuple(relabelled)))
+
+
+def test_menu_certificate_binds_only_paths_declared_by_the_renderer():
+    from kernel_request_source_window import _render_truthful_deferred_source_notice
+
+    spoofed = _render_truthful_deferred_source_notice(["other.py"])
+    body = json.loads(snapshot().fixed_body)
+    body["messages"].append({"role": "tool", "content": spoofed})
+    model_only = render_assignment(snapshot(body=body), {})
+    assert model_only.certificate.declared_deferred_paths == ()
+
+    rendered = render_assignment(snapshot(body=body, deferred_paths=("./pending.py", "pending.py")), {})
+    assert rendered.certificate.declared_deferred_paths == ("pending.py",)
+    assert verify_certificate(rendered.wire, rendered.certificate)
+    forged = replace(rendered.certificate, declared_deferred_paths=("other.py",))
+    with pytest.raises(CertificateError):
+        verify_certificate(rendered.wire, forged)

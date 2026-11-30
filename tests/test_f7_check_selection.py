@@ -82,8 +82,7 @@ def test_default_checks_report_python_read_error(tmp_path, monkeypatch, checks):
             build_row(work, task="Fix app", checks=checks)
 
 
-@pytest.mark.parametrize("checks", [None, ["test_second.py"]], ids=["discovery", "selected"])
-def test_default_checks_report_python_decode_error(tmp_path, checks):
+def _assert_bad_python_check_refused(tmp_path, checks, *, preserve_utf8_bytes):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -94,7 +93,17 @@ def test_default_checks_report_python_decode_error(tmp_path, checks):
 
     work = create(repo, tmp_path / "copy")
     with pytest.raises(TaskRowError, match="test_second.py"):
-        build_row(work, task="Fix app", checks=checks)
+        build_row(work, task="Fix app", checks=checks, preserve_utf8_bytes=preserve_utf8_bytes)
+
+
+@pytest.mark.parametrize("checks", [None, ["test_second.py"]], ids=["discovery", "selected"])
+def test_default_checks_report_python_decode_error(tmp_path, checks):
+    _assert_bad_python_check_refused(tmp_path, checks, preserve_utf8_bytes=False)
+
+
+@pytest.mark.parametrize("checks", [None, ["test_second.py"]], ids=["discovery", "selected"])
+def test_whole_file_public_checks_reject_invalid_python_encoding(tmp_path, checks):
+    _assert_bad_python_check_refused(tmp_path, checks, preserve_utf8_bytes=True)
 
 
 @pytest.mark.parametrize(

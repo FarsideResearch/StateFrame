@@ -34,8 +34,10 @@ import test_checkpoint_b_resume_fidelity as fixture
 work, mode, brief = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 repo = work / "repo"
 shutil.copytree(fixture.ROOT / "examples/discount_bug", repo)
-profile = fixture._write_profile(work / "profile.json")
+profile = work / "profile.json"
 document = json.loads(profile.read_text())
+document["switches"]["STATEFRAME_CHECKPOINT"] = "on"
+document["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
 document["switches"]["STATEFRAME_HOST_CLOSURE"] = "off"
 if mode != "unset":
     document["switches"]["STATEFRAME_OUTCOME_MILESTONES"] = mode
@@ -100,8 +102,11 @@ for index, raw in enumerate(requests):
 """
 
 
-def _provider_requests(tree, work, mode):
+def _provider_requests(tree, work, mode, *, reference=None):
+    from _hero_profile import worker_profile
+
     work.mkdir()
+    (work / "profile.json").write_text(json.dumps(worker_profile(tree, reference=reference)))
     env = {name: value for name, value in os.environ.items()
            if name in {"PATH", "LANG", "TMPDIR"}}
     env["PYTHONPATH"] = os.pathsep.join(str(tree / path) for path in (
@@ -118,13 +123,13 @@ def _provider_requests(tree, work, mode):
 @pytest.mark.host_sandbox
 def test_f040_work_backward_requested_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
-    expected = _provider_requests(base, tmp_path / "base", "unset")
+    expected = _provider_requests(base, tmp_path / "base", "unset", reference=base)
     assert all(b"[StateFrame]" in wire and b"[OUTCOME MILESTONES]" not in wire
                for wire in expected)
     assert b"str_replace" in expected[2] and b"100 - percent" in expected[2]
     assert expected[2] == expected[3]
     for mode in ("unset", "off"):
-        assert _provider_requests(ROOT, tmp_path / mode, mode) == expected
+        assert _provider_requests(ROOT, tmp_path / mode, mode, reference=base) == expected
 
 
 @pytest.mark.host_sandbox
@@ -139,7 +144,7 @@ def test_f040_disabled_wire_matches_pinned_after_capacity_retry(
             patcher.setattr(capacity_fixture, "ROOT", tree)
             return capacity_fixture._run_case(
                 work, (capacity_fixture.CAPACITY_ERROR,),
-                task=f"{BRIEF} Fix app.py so VALUE is 7.",
+                task=f"{BRIEF} Fix app.py so VALUE is 7.", profile_reference=base,
             )
 
     expected = retry_case(base, tmp_path / "base-capacity-retry")

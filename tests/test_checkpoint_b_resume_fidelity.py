@@ -202,10 +202,11 @@ def _write_restore_index_hook(directory: Path, marker: Path) -> Path:
     return directory
 
 
-def _write_profile(path: Path) -> Path:
+def _write_profile(path: Path, *, switches: dict[str, str] | None = None) -> Path:
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
     profile.setdefault("switches", {})["STATEFRAME_CHECKPOINT"] = "on"
     profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
+    profile["switches"].update(switches or {})
     path.write_text(json.dumps(profile))
     return path
 
@@ -703,7 +704,7 @@ def test_progressing_check_rebuilds_full_pending_request_from_earlier_checkpoint
 def test_progressing_check_preserves_entire_request_bodies_and_healthy_receipts(
         tmp_path, tmp_path_factory, monkeypatch):
     from _journal import measurement_events
-    from test_hook_wiring_parity import _run_checkout, _write_launchers
+    from test_hook_wiring_parity import _expected_no_hooks_requests, _run_checkout, _write_launchers
     from tools.pinned_tree import pinned_tree
 
     # Compare the watchdog with its 0.7.50 base, which already omits empty
@@ -718,7 +719,7 @@ def test_progressing_check_preserves_entire_request_bodies_and_healthy_receipts(
     def capture(tree, trace, *, stable_tool_head, final_cache_layout):
         requests, *_ = _run_checkout(tree, repo, run, launcher, wrapper, tmp_path / trace,
                                      stable_tool_head=stable_tool_head,
-                                     final_cache_layout=final_cache_layout)
+                                     final_cache_layout=final_cache_layout, profile_reference=baseline)
         audit_keys = {"timestamp_ns", "previous_hash", "record_hash", "run_id",
                       "task_id", "event_id", "sequence"}
         receipts = [{key: value for key, value in event.items() if key not in audit_keys}
@@ -731,7 +732,7 @@ def test_progressing_check_preserves_entire_request_bodies_and_healthy_receipts(
     run.rename(tmp_path / "base")
     requests, receipts = capture(ROOT, "current.json", stable_tool_head="off",
                                  final_cache_layout="off")
-    assert requests == base_requests
+    assert requests == _expected_no_hooks_requests(base_requests)
     assert receipts == base_receipts
     summary = json.loads((run / "summary.json").read_text())
     assert summary["problems"]["by_cause"]["degrade:execution_progress"]["count"] >= 3

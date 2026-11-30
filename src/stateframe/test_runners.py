@@ -9,7 +9,7 @@ import os
 import re
 import shlex
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from .workcopy import IGNORE_DIRS
@@ -36,10 +36,10 @@ TEST_PATTERNS = ("test_*.py", "*_test.py", "conftest.py", "*.test.*", "*.spec.*"
                  "*_test.go", "*.test.sh", "test*.sh", "check*.sh", "tests/**", "test/**", "__tests__/**")
 
 
-def is_test_file(path: str) -> bool:
+def is_test_file(path: str, *, include_shell_checks: bool = True) -> bool:
     name = PurePosixPath(path).name
-    return any(fnmatch.fnmatchcase(path, pattern) if "/" in pattern else
-               fnmatch.fnmatchcase(name, pattern) for pattern in TEST_PATTERNS)
+    return any(fnmatch.fnmatchcase(path if "/" in pattern else name, pattern)
+               for pattern in TEST_PATTERNS if include_shell_checks or pattern != "check*.sh")
 
 
 def is_pytest_test_file(path: str) -> bool:
@@ -90,16 +90,18 @@ def _pytest_config_options(config: Path) -> dict[str, object] | None:
     return dict(parser.items(section))
 
 
-def _pytest_discovery_settings(repo: Path | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if repo is None:
-        return DEFAULT_PYTEST_FILE_PATTERNS, ()
-    for name in PYTEST_CONFIG_FILES:
-        config = repo / name
-        if not config.is_file():
-            continue
-        options = _pytest_config_options(config)
-        if options is None:
-            continue
+def discover_pytest_paths(paths: Iterable[str], *, repo: Path | None = None,
+                          source_versions: Sequence[Mapping[str, str | bytes | None]] = ()) -> tuple[str, ...]:
+    """Find pytest modules, optionally requiring test definitions for custom filenames."""
+    patterns, testpaths = DEFAULT_PYTEST_FILE_PATTERNS, ()
+    classes, functions = ("Test",), ("test",)
+    options = None
+    if repo is not None:
+        for name in PYTEST_CONFIG_FILES:
+            config = repo / name
+            if config.is_file() and (options := _pytest_config_options(config)) is not None:
+                break
+    if options is not None:
         patterns = _pytest_option_values(
             options.get("python_files"), option="python_files", config=config,
             default=DEFAULT_PYTEST_FILE_PATTERNS)
@@ -109,21 +111,68 @@ def _pytest_discovery_settings(repo: Path | None) -> tuple[tuple[str, ...], tupl
             normalized = PurePosixPath(testpath.replace("\\", "/"))
             if normalized.is_absolute() or ".." in normalized.parts:
                 raise ValueError(f"cannot inspect pytest testpaths in {config}: {testpath}")
-        return patterns, testpaths
-    return DEFAULT_PYTEST_FILE_PATTERNS, ()
-
-
-def discover_pytest_paths(paths: Iterable[str], *, repo: Path | None = None) -> tuple[str, ...]:
-    """Find runnable Python test modules using the repository's pytest file settings."""
-    patterns, testpaths = _pytest_discovery_settings(repo)
+        if source_versions:
+            classes = _pytest_option_values(
+                options.get("python_classes"), option="python_classes", config=config, default=classes)
+            functions = _pytest_option_values(
+                options.get("python_functions"), option="python_functions", config=config, default=functions)
     matches = []
     for path in paths:
         if not is_runnable_pytest_file(path, patterns):
             continue
         if testpaths and not _within_pytest_testpaths(path, testpaths):
             continue
+        if source_versions and not is_pytest_test_file(path) and not any(
+                _defines_pytest_tests(sources.get(path), classes, functions) for sources in source_versions):
+            continue
         matches.append(path)
     return tuple(sorted(matches))
+
+
+def _defines_pytest_tests(source: str | bytes | None, classes: tuple[str, ...],
+                          functions: tuple[str, ...]) -> bool:
+    if source is None:
+        return False
+    try:
+        module = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+
+    def matches(name: str, patterns: tuple[str, ...]) -> bool:
+        return any(name.startswith(pattern) or fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+    def test_function(statement: ast.stmt) -> bool:
+        return isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and matches(statement.name, functions)
+
+    return _defines_unittest_case(module) or any(test_function(statement) or (
+        isinstance(statement, ast.ClassDef) and matches(statement.name, classes)
+        and any(test_function(method) for method in statement.body)) for statement in module.body)
+
+
+def _defines_unittest_case(module: ast.Module) -> bool:
+    """Pytest collects unittest cases independently of its class and function patterns."""
+    unittest_modules = {"unittest", "unittest.case", "unittest.async_case"}
+    case_names = {"TestCase", "IsolatedAsyncioTestCase"}
+    module_names: set[str] = set()
+    imported_cases: set[str] = set()
+    for statement in module.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.name in unittest_modules:
+                    module_names.update((alias.asname,) if alias.asname else ("unittest", alias.name))
+        elif (isinstance(statement, ast.ImportFrom) and statement.level == 0
+              and statement.module in unittest_modules):
+            imported_cases.update(alias.asname or alias.name for alias in statement.names
+                                  if alias.name in case_names)
+        elif isinstance(statement, ast.ClassDef):
+            for base in statement.bases:
+                if isinstance(base, ast.Name) and base.id in imported_cases:
+                    return True
+                if (isinstance(base, ast.Attribute) and base.attr in case_names
+                        and isinstance(base.value, (ast.Name, ast.Attribute))
+                        and ast.unparse(base.value) in module_names):
+                    return True
+    return False
 
 
 def _within_pytest_testpaths(path: str, testpaths: tuple[str, ...]) -> bool:
@@ -187,6 +236,7 @@ _PYTEST_RESULT = re.compile(
 _COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|reruns?)\b")
 _PYTEST_NONRUN_FLAGS = frozenset({"--collect-only", "--co", "--version", "-V", "--help", "-h"})
 _NODE_TEST_NAME = re.compile(r"test|test-.*|.+[._-]test")
+_NODE_TEST_IMPORT = re.compile(rb"""\b(?:from\s+|import\s*\(?\s*|require\s*\(\s*)['\"]node:test['\"]""")
 _NODE_JS_SUFFIXES = frozenset({".js", ".cjs", ".mjs"})
 _NODE_TS_SUFFIXES = frozenset({".ts", ".cts", ".mts"})
 _NODE_TEST_REPORTERS = frozenset({"--test-reporter=tap", "--test-reporter=spec"})
@@ -449,6 +499,23 @@ def has_discovered_test_files(repo: Path) -> bool:
     return any(is_test_file(path) for path in repository_paths(repo))
 
 
+def is_node_test_file(path: str) -> bool:
+    """Match files selected by Node's default test discovery."""
+    relative = PurePosixPath(path)
+    return (relative.suffix in _NODE_JS_SUFFIXES | _NODE_TS_SUFFIXES
+            and ("test" in relative.parts[:-1] or _NODE_TEST_NAME.fullmatch(relative.stem) is not None))
+
+
+def uses_node_test_runner(kind: str, command: tuple[str, ...], repo: Path) -> bool:
+    return _runner_for_command(kind, command, repo) == "node"
+
+
+def imports_node_test(source: str | bytes | None) -> bool:
+    if isinstance(source, str):
+        source = source.encode()
+    return source is not None and _NODE_TEST_IMPORT.search(source) is not None
+
+
 def _is_direct_node_test(argv: tuple[str, ...], paths: set[str]) -> bool:
     if len(argv) < 2 or argv[0] not in {"node", "node.exe"} or argv[1] != "--test":
         return False
@@ -467,9 +534,7 @@ def _is_direct_node_test(argv: tuple[str, ...], paths: set[str]) -> bool:
                     or path.suffix not in _NODE_JS_SUFFIXES or not is_test_file(relative)):
                 return False
         return True
-    candidates = [path for path in map(PurePosixPath, paths)
-                  if path.suffix in _NODE_JS_SUFFIXES | _NODE_TS_SUFFIXES
-                  and ("test" in path.parts[:-1] or _NODE_TEST_NAME.fullmatch(path.stem))]
+    candidates = [PurePosixPath(path) for path in paths if is_node_test_file(path)]
     # Newer Node versions can collect TypeScript too. Auto-discover JavaScript
     # only when the generic row can protect every file that Node may run.
     return bool(candidates) and all(path.suffix in _NODE_JS_SUFFIXES and is_test_file(path.as_posix())

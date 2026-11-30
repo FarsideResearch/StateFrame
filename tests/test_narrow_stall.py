@@ -329,9 +329,13 @@ def _runtime_projection(runtime, frame, *, baseline, monkeypatch):
 
 
 def _qualified_fixture_request(runtime, frame, messages, context, *, baseline, monkeypatch,
-                               state_transform=None, validate=True, return_capture=False):
+                               state_transform=None, validate=True, return_capture=False,
+                               allocator="off"):
     import kernel_stateframe_framefit5
 
+    # This fixture constructs the legacy closure and finalizes it directly. Live
+    # working-set requests acquire their allocation certificate before this step.
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     with monkeypatch.context() as patch:
         if baseline:
             # Released selection did not filter edit advice at this boundary.
@@ -455,6 +459,15 @@ def test_qualified_request_reports_final_source_coverage(tmp_path, monkeypatch):
     messages = [{"role": "user", "content": "Task: Fix value."}]
     context = build_action_context(messages, workspace_root=root)
     context["journal_receipt_records"] = []
+    runtime._framefit_action_context = context
+    from kernel_frame_request_allocation import FrameRequestAllocationError
+
+    with pytest.raises(FrameRequestAllocationError, match="final_wire_proof_missing"):
+        _qualified_fixture_request(
+            runtime, {"verification": {"revision": "current", "status": "FAIL"}},
+            messages, context, baseline=False, monkeypatch=monkeypatch, allocator="on",
+        )
+    runtime = _runtime_with_product(root)
     runtime._framefit_action_context = context
     body = _qualified_fixture_request(
         runtime, {"verification": {"revision": "current", "status": "FAIL"}},

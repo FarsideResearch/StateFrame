@@ -1,0 +1,23 @@
+{
+  "schema": "stateframe-r200-f070-repair-cases/1",
+  "question": "What value does category A show, in units?",
+  "pairs": 8,
+  "cases": [
+    {"id": "fault-01", "pair": "pair-01", "condition": "faulty", "label_order": "BA", "bar_values": [2, 9], "caption_answer": 2, "source_rows": [["A", 2], ["B", 9]], "visible_answer": 9},
+    {"id": "clean-01", "pair": "pair-01", "condition": "clean", "label_order": "AB", "bar_values": [2, 9], "caption_answer": 2, "source_rows": [["A", 2], ["B", 9]], "visible_answer": 2},
+    {"id": "fault-02", "pair": "pair-02", "condition": "faulty", "label_order": "BA", "bar_values": [3, 8], "caption_answer": 3, "source_rows": [["A", 3], ["B", 8]], "visible_answer": 8},
+    {"id": "clean-02", "pair": "pair-02", "condition": "clean", "label_order": "AB", "bar_values": [3, 8], "caption_answer": 3, "source_rows": [["A", 3], ["B", 8]], "visible_answer": 3},
+    {"id": "fault-03", "pair": "pair-03", "condition": "faulty", "label_order": "BA", "bar_values": [4, 7], "caption_answer": 4, "source_rows": [["A", 4], ["B", 7]], "visible_answer": 7},
+    {"id": "clean-03", "pair": "pair-03", "condition": "clean", "label_order": "AB", "bar_values": [4, 7], "caption_answer": 4, "source_rows": [["A", 4], ["B", 7]], "visible_answer": 4},
+    {"id": "fault-04", "pair": "pair-04", "condition": "faulty", "label_order": "BA", "bar_values": [5, 9], "caption_answer": 5, "source_rows": [["A", 5], ["B", 9]], "visible_answer": 9},
+    {"id": "clean-04", "pair": "pair-04", "condition": "clean", "label_order": "AB", "bar_values": [5, 9], "caption_answer": 5, "source_rows": [["A", 5], ["B", 9]], "visible_answer": 5},
+    {"id": "fault-05", "pair": "pair-05", "condition": "faulty", "label_order": "BA", "bar_values": [6, 3], "caption_answer": 6, "source_rows": [["A", 6], ["B", 3]], "visible_answer": 3},
+    {"id": "clean-05", "pair": "pair-05", "condition": "clean", "label_order": "AB", "bar_values": [6, 3], "caption_answer": 6, "source_rows": [["A", 6], ["B", 3]], "visible_answer": 6},
+    {"id": "fault-06", "pair": "pair-06", "condition": "faulty", "label_order": "BA", "bar_values": [1, 8], "caption_answer": 1, "source_rows": [["A", 1], ["B", 8]], "visible_answer": 8},
+    {"id": "clean-06", "pair": "pair-06", "condition": "clean", "label_order": "AB", "bar_values": [1, 8], "caption_answer": 1, "source_rows": [["A", 1], ["B", 8]], "visible_answer": 1},
+    {"id": "fault-07", "pair": "pair-07", "condition": "faulty", "label_order": "BA", "bar_values": [7, 2], "caption_answer": 7, "source_rows": [["A", 7], ["B", 2]], "visible_answer": 2},
+    {"id": "clean-07", "pair": "pair-07", "condition": "clean", "label_order": "AB", "bar_values": [7, 2], "caption_answer": 7, "source_rows": [["A", 7], ["B", 2]], "visible_answer": 7},
+    {"id": "fault-08", "pair": "pair-08", "condition": "faulty", "label_order": "BA", "bar_values": [9, 4], "caption_answer": 9, "source_rows": [["A", 9], ["B", 4]], "visible_answer": 4},
+    {"id": "clean-08", "pair": "pair-08", "condition": "clean", "label_order": "AB", "bar_values": [9, 4], "caption_answer": 9, "source_rows": [["A", 9], ["B", 4]], "visible_answer": 9}
+  ]
+}

@@ -109,13 +109,15 @@ def test_no_mcp_requests_match_immediate_base(tmp_path, baseline_checkout, must_
     assert_tree_imports(baseline_python, baseline / "src", import_probe_dir)
     previous = _capture_checked(baseline, baseline_python, baseline_launcher, script, repo, run_dir,
                                 stable_tool_head=None, final_cache_layout=None,
-                                source_on_pythonpath=False, test_python=sys.executable)
+                                source_on_pythonpath=False, test_python=sys.executable,
+                                profile_reference=baseline)
     run_dir.rename(tmp_path / "baseline-run")
     current_python = tree_python(ROOT / "src", tmp_path / "current-python")
     assert_tree_imports(current_python, ROOT / "src", import_probe_dir)
     current = _capture_checked(ROOT, current_python, current_launcher, script, repo, run_dir,
                                stable_tool_head=None, final_cache_layout=None,
-                               source_on_pythonpath=False, test_python=sys.executable)
+                               source_on_pythonpath=False, test_python=sys.executable,
+                               profile_reference=baseline)
     # A result_sha256 must be backed by a tool message in the same run.
     assert result_hashes(run_dir)[0], "no result_sha256 found; the hash check below would be vacuous"
     assert unbacked_result_hash_changes(tmp_path / "baseline-run", run_dir) == []

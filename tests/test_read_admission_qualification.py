@@ -14,7 +14,8 @@ from kernel_stateframe_framefit5 import _serialize_state_message, build_typed_st
 from kernel_working_set_proof import verify_certificate
 
 
-def seal_fixture(tmp_path, monkeypatch, *, identity_content=None, wire_truth=False):
+def seal_fixture(tmp_path, monkeypatch, *, identity_content=None, wire_truth=False,
+                 task_text="inspect source"):
     """Real runtime, capture, contract and sealed body up to the read batch."""
     import kernel_read_admission as admission
     import kernel_wire_truth_gate as truth
@@ -30,7 +31,7 @@ def seal_fixture(tmp_path, monkeypatch, *, identity_content=None, wire_truth=Fal
         monkeypatch.setattr(truth, "enabled", lambda: False)
     monkeypatch.setattr("kernel_provider_dialect.capabilities_for",
                         lambda *a, **k: ProviderCapabilities(dialect="llama.cpp"))
-    task = {"role": "user", "content": "Task: inspect source"}
+    task = {"role": "user", "content": "Task: " + task_text}
     journal = AuditJournal(tmp_path, "read-admission", {})
     context = build_action_context([task], workspace_root=tmp_path)
     context["journal_receipt_records"] = []

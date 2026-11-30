@@ -13,6 +13,7 @@ import stat
 
 from .identity import derive
 from .levels import ATTRIBUTE_NAMES, Levels, detail_attribute_keys
+from .phases import SPAN_NAMES as PHASE_SPAN_NAMES
 from .schema import pack_local, unpack_local
 from .types import SafeSpan, Signal, SignalBatch
 
@@ -99,7 +100,8 @@ class Store:
     def record(self, destination: bytes, trace: bytes, spans: tuple[SafeSpan, ...],
                *, runtime: str, check: str, complete: bool, reasons: tuple, sampled: bool,
                levels: Levels = Levels(),
-               legacy: frozenset[bytes] = frozenset()) -> None:
+               legacy: frozenset[bytes] = frozenset(), phase_spans: bool = False) -> frozenset[bytes]:
+        """Record the snapshot and return phase span IDs withheld from this delivery."""
         with self.db:
             self._validate_states(trace)
             self.db.execute(
@@ -107,7 +109,7 @@ class Store:
                 (trace, runtime, check, int(complete), json.dumps(reasons)),
             )
             if not sampled:
-                return
+                return frozenset()
             current: dict[bytes, SafeSpan] = {}
             for span in spans:
                 if span.trace_id != trace:
@@ -123,14 +125,7 @@ class Store:
                         if identity not in current:
                             current[identity] = self._unpack_span(trace, identity, payload)
                 if prior != destination:
-                    self.db.execute(
-                        "INSERT INTO spans SELECT ?, trace, span, NULL, NULL, state FROM spans "
-                        "WHERE destination=? AND trace=? AND state IN ('acked', 'partial') "
-                        "ON CONFLICT(destination, trace, span) DO UPDATE SET state=excluded.state, "
-                        "payload=NULL, signature=NULL WHERE spans.state='queued' OR excluded.state='acked'",
-                        (destination, prior, trace),
-                    )
-                    self.db.execute("DELETE FROM spans WHERE destination=? AND trace=?", (prior, trace))
+                    self._move_settled(prior, destination, trace)
             allowed = frozenset(detail_attribute_keys(levels))
             for span in current.values():
                 span = _select_detail(span, allowed)
@@ -143,6 +138,9 @@ class Store:
                     "WHERE spans.state='queued' AND spans.signature<>excluded.signature",
                     (destination, trace, span.span_id, payload, self._signature(identity, payload)),
                 )
+            return (frozenset() if phase_spans else frozenset(
+                span.span_id for span in current.values() if span.name in PHASE_SPAN_NAMES
+            ))
 
     def destinations(self, trace: bytes) -> frozenset[bytes]:
         self._validate_states(trace)
@@ -153,23 +151,65 @@ class Store:
         self._validate_states(trace)
         return self.db.execute("SELECT 1 FROM runs WHERE trace=?", (trace,)).fetchone() is not None
 
-    def partial(self, destination: bytes, trace: bytes) -> bool:
+    def partial(self, destination: bytes, trace: bytes, *, include_phases: bool = True) -> bool:
         self._validate_states(trace)
-        return self.db.execute(
-            "SELECT 1 FROM spans WHERE destination=? AND trace=? AND state='partial' LIMIT 1",
+        with closing(self.db.execute(
+            "SELECT span, payload, signature FROM spans WHERE destination=? AND trace=? AND state='partial'",
             (destination, trace),
-        ).fetchone() is not None
+        )) as rows:
+            return any(include_phases or not self._partial_is_phase(destination, trace, *row) for row in rows)
 
-    def next_batch(self, destination: bytes, trace: bytes) -> SignalBatch | None:
+    def _partial_is_phase(self, destination: bytes, trace: bytes, identity: bytes,
+                          payload: bytes | None, signature: bytes | None) -> bool:
+        # Older destination migrations discarded the payload. Without it
+        # a quarantined span has no authenticated classification.
+        if payload is None:
+            return False
+        if signature is None:
+            raise ValueError("state_unavailable")
+        self._authenticate(destination + trace + identity, payload, signature)
+        return self._unpack_span(trace, identity, payload).name in PHASE_SPAN_NAMES
+
+    def _move_settled(self, prior: bytes, destination: bytes, trace: bytes) -> None:
+        self.db.execute(
+            "INSERT INTO spans SELECT ?, trace, span, NULL, NULL, state FROM spans "
+            "WHERE destination=? AND trace=? AND state IN ('acked', 'partial') "
+            "ON CONFLICT(destination, trace, span) DO UPDATE SET state=excluded.state, "
+            "payload=NULL, signature=NULL WHERE spans.state='queued' OR excluded.state='acked'",
+            (destination, prior, trace),
+        )
+        # Keep enough authenticated evidence to apply the phase opt-out
+        # after migration, while leaving the quarantine terminal.
+        with closing(self.db.execute(
+            "SELECT span, payload, signature FROM spans WHERE destination=? AND trace=? "
+            "AND state='partial' AND payload IS NOT NULL",
+            (prior, trace),
+        )) as rows:
+            for identity, payload, signature in rows:
+                if self._partial_is_phase(prior, trace, identity, payload, signature):
+                    self.db.execute(
+                        "UPDATE spans SET payload=?, signature=? WHERE destination=? AND trace=? "
+                        "AND span=? AND state='partial' AND payload IS NULL",
+                        (payload, self._signature(destination + trace + identity, payload),
+                         destination, trace, identity),
+                    )
+        self.db.execute("DELETE FROM spans WHERE destination=? AND trace=?", (prior, trace))
+
+    def next_batch(self, destination: bytes, trace: bytes, *,
+                   withheld: frozenset[bytes] = frozenset()) -> SignalBatch | None:
         self._validate_states(trace)
         spans = []
         size = 0
         with closing(self.db.execute(
             "SELECT span, payload, signature FROM spans WHERE destination=? AND trace=? AND state='queued' "
             "ORDER BY rowid LIMIT ?",
-            (destination, trace, _BATCH_ITEMS),
+            (destination, trace, _BATCH_ITEMS + len(withheld)),
         )) as rows:
             for identity, payload, authenticator in rows:
+                if identity in withheld:
+                    continue
+                if len(spans) >= _BATCH_ITEMS:
+                    break
                 if size + len(payload) > _BATCH_BYTES and spans:
                     break
                 self._authenticate(destination + trace + identity, payload, authenticator)

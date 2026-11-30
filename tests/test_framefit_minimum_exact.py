@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
+from kernel_frame_request_allocation import FrameRequestAllocationError
 from kernel_request_budget import HARD_MAX_REQUEST_BYTES
 from kernel_stateframe_capacity import protected_bytes, protected_limit
 from kernel_stateframe_action_ledger import build_action_context
@@ -43,6 +44,8 @@ class OutageMeter(ExactMeter):
 def test_exact_counted_protected_minimum_uses_verified_byte_envelope(tmp_path, monkeypatch):
     import kernel_request_budget
 
+    # The legacy fixture assembles source windows without a working-set allocation.
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     root = tmp_path / "workspace"
     (root / "pkg").mkdir(parents=True)
     (root / "tests").mkdir()
@@ -76,6 +79,7 @@ def test_exact_counted_protected_minimum_uses_verified_byte_envelope(tmp_path, m
 def test_frozen_exact_label_does_not_admit_after_tokenizer_outage(tmp_path, monkeypatch):
     import kernel_request_budget
 
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     root = tmp_path / "workspace"
     (root / "pkg").mkdir(parents=True)
     (root / "tests").mkdir()
@@ -100,10 +104,10 @@ def test_frozen_exact_label_does_not_admit_after_tokenizer_outage(tmp_path, monk
     assert error.value.detail["measure_method"] == "tokenize"
 
 
-def test_below_cap_request_keeps_legacy_bytes(tmp_path, monkeypatch):
+def _qualify_below_cap_request(root, monkeypatch, *, allocator):
     import kernel_request_budget
 
-    root = tmp_path / "workspace"
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", allocator)
     (root / "pkg").mkdir(parents=True)
     (root / "tests").mkdir()
     (root / "pkg/__init__.py").write_text("VALUE = 1\n")
@@ -116,11 +120,21 @@ def test_below_cap_request_keeps_legacy_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(kernel_request_budget, "_request_token_meter",
                         lambda *_args, **_kwargs: ExactMeter())
 
-    body = narrow._qualified_fixture_request(
+    return narrow._qualified_fixture_request(
         runtime, {"verification": {"revision": "current", "status": "FAIL"}},
-        messages, context, baseline=False, monkeypatch=monkeypatch,
+        messages, context, baseline=False, monkeypatch=monkeypatch, allocator=allocator,
     )
+
+
+def test_below_cap_request_keeps_legacy_bytes(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    body = _qualify_below_cap_request(root, monkeypatch, allocator="off")
 
     assert protected_bytes(body) < HARD_MAX_REQUEST_BYTES
     wire = json.dumps(body).replace(str(root), "<ROOT>").encode()
     assert hashlib.sha256(wire).hexdigest() == "6862d8ec24e03d8cdd74d090736da5bab6867896a71e7df5839e37e0b2e2b4fa"
+
+
+def test_below_cap_without_allocated_source_is_refused(tmp_path, monkeypatch):
+    with pytest.raises(FrameRequestAllocationError, match="final_wire_proof_missing"):
+        _qualify_below_cap_request(tmp_path / "workspace", monkeypatch, allocator="on")

@@ -247,20 +247,23 @@ def _scripted_read_repo(tmp_path: Path, shape: str):
     return repo, {"tool": "read", "arguments": arguments}
 
 
-def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, context_mode=None):
+def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, context_mode=None,
+                            profile_root=None, tokenizer_available=False):
     from _timeouts import scaled
     from stateframe.scripted_endpoint import Script, serve
 
     repo, read = _scripted_read_repo(tmp_path, shape)
     profile_args = []
     if context_mode is not None:
-        profile_data = json.loads((checkout / "src/stateframe/profiles/r2hc3.json").read_text())
+        profile_data = json.loads(((profile_root or checkout) / "src/stateframe/profiles/r2hc3.json").read_text())
+        if profile_root is not None and checkout == CHECKOUT:
+            profile_data["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
         profile_data["switches"]["STATEFRAME_FRAMEFIT5_ACTION_CONTEXT"] = context_mode
         profile = tmp_path / "profile.json"
         profile.write_text(json.dumps(profile_data))
         profile_args = ["--profile", str(profile)]
 
-    script = Script({"steps": [
+    script = Script({"tokenize": {"mode": "ok"} if tokenizer_available else {}, "steps": [
         read,
         {"tool": "done", "arguments": {"summary": "Read completed."}},
     ]})
@@ -324,7 +327,8 @@ def _assert_once_before_next_send(run_dir):
 
 @pytest.mark.parametrize("shape", ["unicode_separator", "long_line"])
 def test_shipped_profile_builds_next_request_after_blank_read(tmp_path, monkeypatch, shape):
-    summary, script, run_dir = _scripted_open_site_run(tmp_path, monkeypatch, shape)
+    summary, script, run_dir = _scripted_open_site_run(
+        tmp_path, monkeypatch, shape, tokenizer_available=shape == "long_line")
     assert summary["engine_result"] != "ENGINE_ERROR", summary.get("engine_terminal")
     assert len(script.requests) == 2
     _assert_unverifiable_site(script.requests[1])
@@ -332,16 +336,28 @@ def test_shipped_profile_builds_next_request_after_blank_read(tmp_path, monkeypa
     script.assert_consumed()
 
 
+def test_long_line_without_tokenizer_preserves_source_capacity_stop(tmp_path, monkeypatch):
+    summary, script, _ = _scripted_open_site_run(tmp_path, monkeypatch, "long_line")
+    assert summary["engine_result"] == "BLOCKED"
+    terminal = summary["engine_terminal"]
+    assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    proof = terminal["suspension"]["proof"]
+    assert proof["mandatory_bytes"] > proof["byte_cap"] > 0
+    assert not script.requests
+
+
 @pytest.mark.parametrize("context_mode", ["off", "on"])
 def test_valid_site_request_bytes_match_base(tmp_path, tmp_path_factory, monkeypatch, context_mode):
     from tools.pinned_tree import pinned_tree
 
     wires = []
-    for name, checkout in (("base", pinned_tree(BASE, tmp_path_factory)), ("current", CHECKOUT)):
+    baseline = pinned_tree(BASE, tmp_path_factory)
+    for name, checkout in (("base", baseline), ("current", CHECKOUT)):
         case = tmp_path / name
         case.mkdir()
         summary, script, run_dir = _scripted_open_site_run(
             case, monkeypatch, "ordinary", checkout=checkout, context_mode=context_mode,
+            profile_root=baseline,
         )
         assert summary["engine_result"] != "ENGINE_ERROR", summary.get("engine_terminal")
         assert len(script.requests) == 2

@@ -11,6 +11,11 @@ from kernel_frame_request_allocation import (
     FrameRequestAllocationError,
     canonical_allocation_bytes,
 )
+from kernel_host_facts import (
+    CONFIG_PROVENANCE,
+    config_provenance_enabled,
+    current_config_provenance,
+)
 from kernel_stateframe_headcarry import _seal_byte_count
 
 
@@ -143,6 +148,8 @@ def snapshot_optional_inputs(
         "dependency_revisions": dependencies,
         "panel": panel,
     }
+    if CONFIG_PROVENANCE in frame and config_provenance_enabled():
+        optional[CONFIG_PROVENANCE] = copy.deepcopy(frame[CONFIG_PROVENANCE])
     site_ids = [site_identity(site) for site in sites]
     inventory = {
         "inventory_identity": site_ids,
@@ -165,6 +172,11 @@ def selection_from_frame(
     """Capture a measured subset without making the wire its own authority."""
     heads = copy.deepcopy(dict(optional))
     sites = copy.deepcopy(dict(inventory))
+    if config_provenance_enabled():
+        if CONFIG_PROVENANCE not in frame:
+            heads.pop(CONFIG_PROVENANCE, None)
+        elif frame[CONFIG_PROVENANCE] != heads.get(CONFIG_PROVENANCE):
+            raise FrameAllocationReplanNeeded("configuration provenance changed during allocation")
     panel = frame.get("headcarry")
     if isinstance(panel, Mapping):
         if heads["panel"] is None:
@@ -229,6 +241,9 @@ def validate_optional_dependencies(optional: Mapping[str, object], *, root: Path
             )
             if current != revision:
                 raise FrameAllocationReplanNeeded("optional dependency changed")
+        if CONFIG_PROVENANCE in optional and config_provenance_enabled():
+            if optional[CONFIG_PROVENANCE] != current_config_provenance(root):
+                raise FrameAllocationReplanNeeded("configuration provenance dependency changed")
 
 
 def render_optional_selection(
@@ -241,6 +256,12 @@ def render_optional_selection(
     """Render a detached exact selection; never write it into action authority."""
     validate_optional_dependencies(optional, root=root)
     result = copy.deepcopy(dict(frame))
+    if config_provenance_enabled():
+        observation = optional.get(CONFIG_PROVENANCE)
+        if observation is not None:
+            result[CONFIG_PROVENANCE] = copy.deepcopy(observation)
+        else:
+            result.pop(CONFIG_PROVENANCE, None)
     panel = optional.get("panel")
     if isinstance(panel, Mapping):
         selected = optional["retained_identities"]
@@ -283,9 +304,26 @@ def render_optional_selection(
 
 
 def singleton_alias_candidate(frame: Mapping[str, object]) -> dict[str, object] | None:
-    """The sole permitted inventory compression preserves every semantic site."""
+    """Offer an advisory-free envelope and preserve every semantic site."""
     site = frame.get("next_site")
     if not isinstance(site, Mapping) or frame.get("open_sites") != [site]:
+        if CONFIG_PROVENANCE in frame and config_provenance_enabled():
+            advisory_free = {
+                key: value for key, value in frame.items() if key != CONFIG_PROVENANCE
+            }
+            from kernel_open_site_capacity import location_inventory_candidate
+
+            compact = location_inventory_candidate(advisory_free)
+            # This helper has no access to the current read-recovery menu. A
+            # location row that requires an unavailable read route would fail
+            # final validation, so compact only when every range is already
+            # delivered in this request; otherwise retain the complete bytes.
+            if compact is not None and all(
+                row.get("range_delivery") == "same_request"
+                for row in compact["open_sites"]
+            ):
+                return compact
+            return advisory_free
         return None
     key = site_identity(site)
     return render_optional_selection(

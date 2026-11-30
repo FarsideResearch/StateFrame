@@ -44,7 +44,9 @@ def test_capability_matrix(tmp_path, loop, name):
         *setup, {"tool": name, "arguments": arguments},
         {"tool": "shell", "arguments": {"command": "printf matrix-next-frame"}},
         {"tool": "done", "arguments": {"summary": "Inspected the tool result."}}]}))
-    case = run_case(tmp_path, str(script), repo=repo, flags=tuple(flags))
+    task = ("Run the file generator and verify its output." if name == "generate_tool" else
+            "Inspect the requested tool result without changing any files.")
+    case = run_case(tmp_path, str(script), repo=repo, flags=tuple(flags), task=task)
     if loop == "lean":
         assert case.process.returncode != 0
         assert "REFUSED LEAN_UNSUPPORTED:" in case.process.stderr

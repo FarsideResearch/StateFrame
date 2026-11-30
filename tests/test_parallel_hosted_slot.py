@@ -5,11 +5,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from stateframe._child import configure_subframe_slot
 from stateframe.replay_tape import Replayer
+
+
+@pytest.fixture(autouse=True)
+def preserve_process_environment():
+    # The production child changes its own environment. These tests run that
+    # child setup inside a pytest worker which also hosts unrelated providers.
+    with patch.dict(os.environ):
+        yield
 
 
 def test_unpinned_subframe_keeps_lease_identity_out_of_provider_environment(

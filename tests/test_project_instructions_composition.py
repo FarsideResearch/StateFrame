@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -54,7 +53,8 @@ def _case(tmp_path: Path, name: str, runner: str, *extra: str):
     base.mkdir()
     repo, flags, script = _inputs(base)
     runner_flags, default_test_cmd = RUNNERS[runner]
-    case = run_case(base, str(script), repo=repo, flags=(*flags, *runner_flags, *extra),
+    case = run_case(base, str(script), repo=repo, task="Inspect the tool result without changing any files.",
+                    flags=(*flags, *runner_flags, *extra),
                     default_test_cmd=default_test_cmd)
     assert case.process.returncode == 0, (case.process.stdout, case.process.stderr, case.summary)
     assert case.summary and case.summary["succeeded"], case.summary

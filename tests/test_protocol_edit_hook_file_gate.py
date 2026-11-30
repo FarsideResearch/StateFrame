@@ -16,6 +16,7 @@ from probes import react_repair
 
 from kernel_edit_handles import DeliveredSpan, SpanKind, mint_handles
 from kernel_edit_source_tool import EditProtocolRunState, execute_edit_source, execute_rewrite_source
+from kernel_model_read_revisions import ModelReadRevisionLedger, revision_of
 
 REFUSAL = "REFUSED HOOK_FILE: hook definition or bundled input is read-only"
 HOOK_REL = "hooks/guard.json"
@@ -44,14 +45,15 @@ def _work_def(name: str) -> ast.FunctionDef:
     return defs[0]
 
 
-def _compile_def(name: str, scope: dict) -> object:
-    module = ast.fix_missing_locations(ast.Module(body=[_work_def(name)], type_ignores=[]))
+def _compile_def(name: str, scope: dict, *, dependencies: tuple[str, ...] = ()) -> object:
+    body = [_work_def(symbol) for symbol in (*dependencies, name)]
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     namespace = {**vars(react_repair), **scope}
     exec(compile(module, react_repair.__file__, "exec"), namespace)
     return namespace[name]
 
 
-def _not_editable(root: Path, wiring: object | None):
+def _not_editable(root: Path, wiring: object | None, *, operation="edit_source", known_revisions=None):
     return _compile_def("_ep_not_editable", {
         "root": root,
         "baseline_tests": set(),
@@ -60,7 +62,9 @@ def _not_editable(root: Path, wiring: object | None):
         "protected_test_path": react_repair.protected_test_path,
         "_scope_widen": lambda relative: None,
         "_outside_edit_scope": lambda relative: False,
-    })
+        "_ep_tool": operation,
+        "model_read_revisions": ModelReadRevisionLedger(known_revisions),
+    }, dependencies=("_ep_revision_refusal",))
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -109,7 +113,7 @@ def test_rewrite_source_refuses_hook_file_and_keeps_bytes(tmp_path):
     handle = state.handle_map.records[0].handle
     out = execute_rewrite_source(
         root, {"handle": handle, "new_text": '{"schema": "x", "hooks": [{}]}\n'},
-        state=state, read_bytes=_read, not_editable=_not_editable(root, wiring))
+        state=state, read_bytes=_read, not_editable=_not_editable(root, wiring, operation="rewrite_source"))
     assert out.status == "REJECTED", out.observation()
     assert REFUSAL in out.observation()
     assert out.changed_paths == ()
@@ -160,3 +164,23 @@ def test_edit_source_on_product_file_without_hook_wiring_still_applies(tmp_path)
         {"edits": [{"handle": handle, "old_text": "return 1", "new_text": "return 10"}]},
         state=state, read_bytes=_read, not_editable=_not_editable(root, None))
     assert out.status == "APPLIED", out.observation()
+
+
+def test_unprotected_product_edit_still_refuses_a_stale_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_COLLAB_DRIFT", "off")
+    root = _repo(tmp_path)
+    product = root / PRODUCT_REL
+    latest = PRODUCT_TEXT.replace("return 1", "return 2")
+    product.write_text(latest)
+    state = _state(SpanKind.SPAN, PRODUCT_REL, latest)
+    handle = state.handle_map.records[0].handle
+    out = execute_edit_source(
+        root,
+        {"edits": [{"handle": handle, "old_text": "return 2", "new_text": "return 10"}]},
+        state=state, read_bytes=_read,
+        not_editable=_not_editable(root, None, known_revisions={PRODUCT_REL: revision_of(PRODUCT_TEXT.encode())}),
+    )
+    assert out.status == "REJECTED", out.observation()
+    assert "changed since your last read" in out.observation()
+    assert out.changed_paths == ()
+    assert product.read_text() == latest

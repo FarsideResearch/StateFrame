@@ -10,8 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 import kernel_measurement as measurement
+from kernel_frame_allocation_capture import FrozenRequestCounter
 from kernel_final_wire_allocation import _recover_post_fit_growth
 from kernel_pilot import ACTIVE_PARENT
+from kernel_request_diet import RequestTokenMeter
 from kernel_request_seal import RequestSealError
 
 
@@ -45,20 +47,24 @@ def test_distinct_candidate_qualification_budget(repository, monkeypatch, record
     history = [{"role": "user", "content": f"read result {step}"} for step in range(200)]
     fitted = {"messages": history, "tools": []}
     projected = {**fitted, "messages": [*history, {"role": "user", "content": "too large"}]}
-    fitted_inputs = {"token_ceiling": 200, "byte_ceiling": 100_000}
+    meter = RequestTokenMeter(tokenizer=lambda text: max(1, len(text) // 4))
+    tokens, method = meter.measure(fitted)
+    assert method == "tokenize"
+    fitted_inputs = {"token_ceiling": tokens, "byte_ceiling": 100_000}
     capture = SimpleNamespace(request_id="fit", _frame_candidate_inputs=fitted_inputs)
     counts = Counter()
 
-    def count(body, _meter, _capture, **_kwargs):
+    def count(body, live_meter, _capture, **_kwargs):
         messages = len(body["messages"])
         counts[messages] += 1
-        return messages, "tokenize"
+        return live_meter.measure(body)
 
     monkeypatch.setattr("kernel_frame_allocation_capture.final_request_tokens", count)
+    counter = FrozenRequestCounter.capture(fitted, meter, tokens, method, capture.request_id)
     started = time.perf_counter()
     result, recovered = _recover_post_fit_growth(
-        capture, SimpleNamespace(repo=repository), projected, fitted, object(),
-        fitted_inputs, {}, meter=SimpleNamespace(measure_method="tokenize"), endpoint="local", key="",
+        capture, SimpleNamespace(repo=repository), projected, fitted, counter,
+        fitted_inputs, {}, meter=meter, endpoint="local", key="",
     )
     elapsed = time.perf_counter() - started
     assert recovered and json.dumps(result) == json.dumps(fitted)

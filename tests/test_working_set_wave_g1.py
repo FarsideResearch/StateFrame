@@ -17,7 +17,6 @@ from kernel_working_set_proof import verify_certificate
 from test_working_set_render import snapshot, source
 from test_working_set_state import accept, runtime, submit
 from test_working_set_state import capture as read_capture
-from _stateframe_home import isolated_stateframe_home
 
 REV1, REV2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
 
@@ -31,6 +30,19 @@ def resident_chunks(count=3, *, previous_mode="F"):
     return [replace(source(f"a{i}", f"line {i}\n" * 120, first=1 + 120 * i, revision=REV1,
                            state="RESIDENT", ordinal=i + 1), previous_mode=previous_mode)
             for i in range(count)]
+
+
+@pytest.mark.parametrize("source_first", [False, True])
+def test_retiring_stale_residency_is_not_a_capacity_omission(source_first):
+    from kernel_working_set_omission import source_omissions
+
+    slot, = resident_chunks(1)
+    for revision, expected in ((REV1, [slot.key]), (REV2, [])):
+        frozen = replace(snapshot(slot, current_revisions=(("a.py", revision),)),
+                         source_first=source_first)
+        rendered = render_assignment(frozen, {slot.key: DEFERRED}, "plain")
+        omissions = source_omissions(frozen, SimpleNamespace(rendered=rendered))
+        assert [row["slot_id"] for row in omissions] == expected
 
 
 def test_edit_without_reread_retires_exposed_obsolete_residents():
@@ -282,49 +294,7 @@ def test_real_overflow_freezes_every_capture_and_retires_on_acceptance(tmp_path,
 
 
 def test_off_provider_bytes_match_group_base(tmp_path, tmp_path_factory):
-    import difflib
-    import os
-    from pathlib import Path
-    import subprocess
-    import sys
-    from tools.pinned_tree import pinned_tree
+    from test_working_set_off_parity_base import allocator_off_wires
 
-    baseline = pinned_tree("56af0dc6d6c7b632808070e137b9d95f66db882e", tmp_path_factory)
-    current = Path(__file__).resolve().parents[1]
-    driver = '''
-import json, sys
-from pathlib import Path
-import pytest
-from test_request_determinism import _run_scripted_example, EXAMPLES
-from stateframe.scripted_endpoint import Script
-with pytest.MonkeyPatch.context() as patch:
-    original = Script.__init__
-    def record(self, document):
-        original(self, {**document, "request_log": sys.argv[3]})
-    patch.setattr(Script, "__init__", record)
-    patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
-    from stateframe import runner
-    runner.test_interpreter.choose = lambda *args, **kwargs: (sys.executable, "parity test interpreter")
-    patch.setenv("SF_LAB_DETFIX3", "on")
-    hashes, requests, _ = _run_scripted_example(
-        patch, "discount_bug", EXAMPLES["discount_bug"], Path(sys.argv[1]))
-    Path(sys.argv[2]).write_text(json.dumps(hashes))
-'''
-    hashes, requests = [], []
-    for label, tree in (("base", baseline), ("current", current)):
-        destination = tmp_path / f"{label}.json"
-        request_log = tmp_path / f"{label}-requests.jsonl"
-        environment = {k: v for k, v in os.environ.items() if not k.startswith("STATEFRAME_")}
-        environment["STATEFRAME_HOME"] = isolated_stateframe_home()
-        environment["PYTHONPATH"] = os.pathsep.join(str(tree / path) for path in
-            ("src", "src/stateframe/engine", "tests"))
-        completed = subprocess.run([sys.executable, "-c", driver, str(tmp_path / label),
-            str(destination), str(request_log)], cwd=tree, env=environment,
-            capture_output=True, text=True, timeout=900, check=False)
-        assert completed.returncode == 0, completed.stdout[-4000:] + completed.stderr[-4000:]
-        hashes.append(json.loads(destination.read_text()))
-        requests.append([json.loads(row) for row in request_log.read_text().splitlines()])
-    difference = "\n".join(difflib.unified_diff(
-        json.dumps(requests[0], indent=2).splitlines(),
-        json.dumps(requests[1], indent=2).splitlines(), fromfile="base", tofile="current"))
-    assert hashes[0] and hashes[0] == hashes[1], difference[:12_000]
+    release, current = allocator_off_wires(tmp_path_factory)
+    assert release and current == release

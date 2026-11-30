@@ -20,10 +20,28 @@ from types import SimpleNamespace
 import pytest
 
 from fixtures.process_signals import signal_run_owned
+from _timeouts import scaled
 from _journal import journal_bytes, measurement_journal_paths, write_journal_bytes
 from stateframe.scripted_endpoint import Script, serve
 from stateframe.otel.types import Coverage, Cursor, Family, Namespace, SourceOccurrence
 from tests.otlp_receiver import OTLPReceiver, assert_capture_clean, assert_no_duplicate_spans, assert_valid_traces
+
+
+# Bounded wait for the test's release of an interrupted provider reply. It runs in the scripted endpoint's HTTP handler
+# thread, where an exception would only reset the client connection, so a timeout is recorded on the script (and the
+# done step returned); the test thread asserts on it after the run, which puts the reason in the pytest report.
+_RELEASE_WAIT_S = 120.0
+
+
+def _await_release(script, step: str) -> None:
+    if not script.release_reply.wait(timeout=scaled(_RELEASE_WAIT_S)):
+        script.release_timeout = step
+
+
+def _assert_released(script) -> None:
+    assert script.release_timeout is None, (
+        f"scripted provider reply was never released within {scaled(_RELEASE_WAIT_S):g} s: "
+        f"the test never observed the run reach {script.release_timeout}")
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,12 +72,40 @@ class _InterruptedScript(_WorkloadScript):
     def __init__(self, document):
         self.awaiting_reply = Event()
         self.release_reply = Event()
+        self.release_timeout = None
         super().__init__(document)
 
     def next_call(self, offered):
         self.awaiting_reply.set()
         if not self.release_reply.is_set():
-            self.release_reply.wait()
+            _await_release(self, "the interrupted first provider wait")
+            return {"tool": "done", "arguments": {"summary": "Interrupted."}}
+        return super().next_call(offered)
+
+
+class _ReplayInterruptedScript(_WorkloadScript):
+    """Let the first response complete, then interrupt the second provider wait."""
+
+    def __init__(self, document):
+        self.awaiting_reply = Event()
+        self.release_reply = Event()
+        self.release_timeout = None
+        self.calls = 0
+        super().__init__(document)
+
+    def reset(self, document):
+        super().reset(document)
+        self.awaiting_reply = Event()
+        self.release_reply = Event()
+        self.release_timeout = None
+        self.release_reply.set()
+        self.calls = 0
+
+    def next_call(self, offered):
+        self.calls += 1
+        if self.calls == 2 and not self.release_reply.is_set():
+            self.awaiting_reply.set()
+            _await_release(self, "the interrupted second provider wait (replay)")
             return {"tool": "done", "arguments": {"summary": "Interrupted."}}
         return super().next_call(offered)
 
@@ -169,7 +215,9 @@ def _run_tree(root):
         if path.is_symlink():
             record += (os.readlink(path),)
         elif path.is_file():
-            record += (hashlib.sha256(path.read_bytes()).digest(),)
+            contents = (journal_bytes(path) if path.name in {"events.jsonl", "events.jsonl.xz"}
+                        else path.read_bytes())
+            record += (hashlib.sha256(contents).digest(),)
         entries[path.relative_to(root)] = record
     return entries
 
@@ -184,17 +232,73 @@ def _interrupt(python, workspace, environment, arguments, script):
                           env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdin=subprocess.DEVNULL, start_new_session=True) as process:
         try:
-            while not script.awaiting_reply.wait(0.05):
+            ready_deadline = time.monotonic() + scaled(60.0)
+            while not script.awaiting_reply.wait(timeout=min(0.05, max(0.0, ready_deadline - time.monotonic()))):
                 assert process.poll() is None, "run exited before recording the interrupted request"
+                assert time.monotonic() < ready_deadline, (
+                    "run never reached the interrupted provider request within "
+                    f"{scaled(60.0):g} s")
             signal_run_owned(
                 workspace / "run", process, signal.SIGINT,
                 deadline=time.monotonic() + 5,
                 what="held provider request", require_checkpoint_saved=False,
             )
-            process.communicate()
+            script.release_reply.set()
+            try:
+                process.communicate(timeout=scaled(60.0))
+            except subprocess.TimeoutExpired:
+                # A run that waits for its held provider request after SIGINT would deadlock with this test (the reply
+                # waits for release, release waits for the process): stop it and fail with that reason instead.
+                signal_run_owned(
+                    workspace / "run", process, signal.SIGKILL,
+                    deadline=time.monotonic(), what="held provider request cleanup",
+                    require_checkpoint_saved=False, group=True,
+                )
+                try:
+                    process.communicate(timeout=scaled(5.0))
+                except subprocess.TimeoutExpired:
+                    pytest.fail("run did not exit after SIGKILL following the SIGINT timeout")
+                pytest.fail("run did not exit after SIGINT while a provider request was held")
             assert process.returncode != 0
         finally:
             script.release_reply.set()
+
+
+def test_resume_interrupt_releases_provider_reply_before_communicate(monkeypatch, tmp_path):
+    script = SimpleNamespace(awaiting_reply=Event(), release_reply=Event())
+    script.awaiting_reply.set()
+    steps = []
+
+    class Process:
+        pid = 123
+        returncode = 1
+        communicated_timeout = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def poll(self):
+            return None
+
+        def communicate(self, *, timeout):
+            assert script.release_reply.is_set()
+            assert steps == ["signal"]
+            self.communicated_timeout = timeout
+
+    process = Process()
+
+    def signal_owned(*_args, **_kwargs):
+        steps.append("signal")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(sys.modules[__name__], "signal_run_owned", signal_owned)
+
+    _interrupt(sys.executable, tmp_path, {}, ["run"], script)
+
+    assert process.communicated_timeout == scaled(60.0)
 
 
 def _workload(name, workspace, python):
@@ -203,10 +307,11 @@ def _workload(name, workspace, python):
         document = {"steps": _scenario_document("two_turn_chat")["steps"] + [
             {"tool": "done", "arguments": {"summary": "Follow-up complete."}},
         ]}
-    script = _InterruptedScript(document) if name == "resume_interrupt" else _WorkloadScript(document)
+    script = (_InterruptedScript(document) if name == "resume_interrupt" else
+              _ReplayInterruptedScript(document) if name == "resume_replay" else _WorkloadScript(document))
     model = serve(script)
     model_url = f"http://127.0.0.1:{model.server_port}/v1"
-    if name == "resume_interrupt":
+    if name in {"resume_interrupt", "resume_replay"}:
         model.handle_error = lambda *_args: None
     environment = _environment(model_url, workspace)
     archived_spans = []
@@ -216,12 +321,17 @@ def _workload(name, workspace, python):
     try:
         if name == "parallel_workers":
             arguments.extend(("--parallel", "2"))
-        if name == "resume_interrupt":
+        if name in {"resume_interrupt", "resume_replay"}:
             _interrupt(python, workspace, environment, arguments, script)
+            _assert_released(script)
             interrupted_calls = len(script.requests)
             with OTLPReceiver() as receiver:
                 archived_spans = _export(python, workspace, run, environment, receiver)
             script.reset(document)
+            if name == "resume_replay":
+                with script.lock:
+                    script.position = 1
+                    script._states[0] = "consumed"
             result = _native(python, workspace, environment, "resume", "run")
         elif name == "chat":
             result = _native(python, workspace, environment, "chat", "--session-dir", "session",
@@ -298,8 +408,26 @@ def _native_journals(run):
         for pattern in patterns:
             for path in attempt.glob(pattern):
                 if path.suffix in {".xz", ".jsonl"}:
-                    with (lzma.open(path, "rb") if path.suffix == ".xz" else path.open("rb")) as stream:
-                        yield path.relative_to(run), [json.loads(line) for line in stream]
+                    rows = [json.loads(line) for line in journal_bytes(path, decompress=True).splitlines() if line]
+                    yield path.relative_to(run), rows
+
+
+def _replayed_request_events(run):
+    sends_path = run / "sends.jsonl"
+    if not sends_path.is_file() or not any(
+            json.loads(line).get("replayed") is True for line in sends_path.read_text().splitlines()):
+        return set()
+    from stateframe.otel.sources import Reader
+    from tests.otel.test_sources import KEY
+
+    reader = Reader(run, KEY)
+    try:
+        occurrences, _coverage = reader.poll()
+    finally:
+        reader.close()
+    return {(item.space.attempt, item.row.get("event_id")) for item in occurrences
+            if item.family is Family.JOURNAL and item.row.get("replayed") is True
+            and type(item.row.get("event_id")) is str}
 
 
 def _assert_recorded_spans(run, spans):
@@ -307,14 +435,21 @@ def _assert_recorded_spans(run, spans):
     by_name = Counter(span["name"] for span in spans)
     durations = []
     submitted = actions = worker_streams = 0
+    replayed_events = _replayed_request_events(run)
+    spec = json.loads((run / "spec.json").read_text(encoding="utf-8"))
+    resume = spec.get("resume")
+    current_attempt = resume.get("attempt", 1) if type(resume) is dict else 1
     for path, rows in _native_journals(run):
+        attempt = int(path.parts[1]) if path.parts[0] == "attempts" else current_attempt
         calls = sum(row["kind"] == "request_submitted" and row.get("dispatch") is not False
-                    and not row.get("replayed") for row in rows)
+                    and not row.get("replayed") and (attempt, row.get("event_id")) not in replayed_events
+                    for row in rows)
         submitted += calls
         if "units" in path.parts and calls:
             worker_streams += 1
         for row in rows:
-            if row["kind"] in {"response_received", "transport_error", "response"} and not row.get("replayed"):
+            if (row["kind"] in {"response_received", "transport_error", "response"}
+                    and not row.get("replayed") and (attempt, row.get("event_id")) not in replayed_events):
                 if "elapsed_ns" in row:
                     durations.append(row["elapsed_ns"])
                 elif "seconds" in row:
@@ -339,12 +474,14 @@ def _assert_recorded_spans(run, spans):
     return submitted, worker_streams
 
 
-@pytest.mark.parametrize("name", ["run", "chat", "resume_interrupt", "parallel_workers",
+@pytest.mark.parametrize("name", ["run", "chat", "resume_interrupt", "resume_replay", "parallel_workers",
                                   "failing_check", "collector_down"])
 def test_end_to_end_reader(tmp_path, name):
     python = _isolated_python(tmp_path)
     _workspace(tmp_path, passing_check=name != "failing_check", parallel=name == "parallel_workers")
     environment, runs, archived_spans, expected_calls = _workload(name, tmp_path, python)
+    if name == "resume_replay":
+        environment["OTEL_STATEFRAME_PHASE_SPANS"] = "true"
     assert len(runs) == (2 if name == "chat" else 1)
     model_calls = 0
     for run in runs:
@@ -382,11 +519,44 @@ def test_end_to_end_reader(tmp_path, name):
                 assert outcomes[1]["stateframe.outcome"] == "error"
                 assert any(_attrs(span)["stateframe.outcome"] == "fail" and span["status"]["code"] == 2
                            for span in spans if span["name"] == "stateframe.check")
-            if name == "resume_interrupt":
+            if name in {"resume_interrupt", "resume_replay"}:
                 assert outcomes[2]["stateframe.resume"] == "resumed"
                 assert [int(_attrs(span)["stateframe.attempt"]) for span in spans
                         if span["name"] == "stateframe.attempt.context"] == [1, 2]
                 assert _ids(archived_spans) <= _ids(spans)
+            if name == "resume_replay":
+                replayed_sends = [json.loads(line) for line in (run / "sends.jsonl").read_text().splitlines()
+                                  if json.loads(line).get("replayed") is True]
+                assert replayed_sends
+                current_journals = [rows for path, rows in _native_journals(run)
+                                    if path.parts[0] == "worker" and "measurement-runs" in path.parts]
+                completed = []
+                for rows in current_journals:
+                    submitted = {}
+                    for row in rows:
+                        if row.get("kind") == "request_submitted":
+                            submitted[row.get("event_id")] = row
+                        elif row.get("kind") == "response_received":
+                            start = submitted.get(row.get("transport_attempt_id"))
+                            if start is not None:
+                                completed.append((start, row))
+                replayed_by_digest = Counter(row["request_sha256"] for row in replayed_sends)
+                expected_waits = set()
+                for start, finish in sorted(completed, key=lambda pair: pair[0]["sequence"]):
+                    digest = str(start.get("request_body_digest", start.get("payload_hash", "")))
+                    digest = digest.removeprefix("sha256:")
+                    if replayed_by_digest[digest]:
+                        replayed_by_digest[digest] -= 1
+                    else:
+                        expected_waits.add((start["timestamp_ns"], finish["timestamp_ns"]))
+                actual_waits = {
+                    (int(span["startTimeUnixNano"]), int(span["endTimeUnixNano"]))
+                    for span in spans if span["name"] == "stateframe.phase.request_wait"
+                    and int(_attrs(span).get("stateframe.attempt", 0)) == 2
+                }
+                assert expected_waits
+                assert not any(replayed_by_digest.values())
+                assert actual_waits == expected_waits
 
             request_count = len(receiver.requests)
             before = _run_tree(run)

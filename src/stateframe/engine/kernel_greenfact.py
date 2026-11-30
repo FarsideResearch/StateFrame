@@ -81,6 +81,18 @@ def maybe_append_greenfact(
         turn: object = None, validate: Callable[[], bool] | None = None,
         request_id: str | None = None) -> bool:
     """Append once per request/revision; calls without an ID deduplicate by revision."""
+    from kernel_gate_switches import visible_refresh_enabled
+
+    refresh_enabled = visible_refresh_enabled()
+    if refresh_enabled:
+        from kernel_visible_refresh import (
+            append_pending_cues, cached_result, refresh as refresh_visible_checks,
+        )
+
+        prior = cached_result(runtime) if runtime is not None else None
+        if prior is not None and prior.status in {"FAIL", "UNAVAILABLE"}:
+            append_pending_cues(messages, runtime, request_id=request_id)
+            return False
     if not enabled():
         return False
     active_journal = journal if journal is not None else getattr(runtime, "journal", None)
@@ -93,6 +105,12 @@ def maybe_append_greenfact(
         return False
     if revision is None:
         return False
+
+    if refresh_enabled:
+        current_check = refresh_visible_checks(runtime)
+        if current_check.status not in {"PASS", "NO_CHECKS"}:
+            append_pending_cues(messages, runtime, request_id=request_id)
+            return False
 
     event_fields: dict[str, object] = {"revision": revision[:80], "turn": turn}
     if isinstance(request_id, str) and request_id:

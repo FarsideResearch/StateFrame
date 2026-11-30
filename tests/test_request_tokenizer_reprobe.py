@@ -13,6 +13,7 @@ from time import monotonic
 
 import pytest
 
+from _hero_profile import historical_profile_args
 from _stateframe_home import isolated_stateframe_home
 from _journal import measurement_events
 from engine_run import run_monitored
@@ -430,6 +431,7 @@ def test_tool_schema_meter_records_one_initial_retry_group(monkeypatch):
 def _run_compact_edit_replay(
         scratch: Path, *, probe_interval: int | None = None,
         request_limit: int | None = None, source_root: Path | None = None,
+        profile_reference: Path | None = None,
 ) -> corpus.ReplayOutcome:
     # The allocation corpus's first turn reads five full files. Under the current
     # conservative outage estimate its next mandatory body honestly exceeds the
@@ -487,6 +489,8 @@ def _run_compact_edit_replay(
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0",
     })
+    profile_args = (historical_profile_args(source_root.parent, profile_reference, environment)
+                    if profile_reference is not None else [])
     if request_limit is not None:
         environment["STATEFRAME_FINAL_CACHE_LAYOUT"] = "off"
     run_dir = scratch / "run"
@@ -513,7 +517,7 @@ def _run_compact_edit_replay(
                 "--endpoint", endpoint.url, "--model", "allocation-replay-model",
                 "--run-dir", str(run_dir), "--test-python", sys.executable,
                 "--shell-read", str(source_root), "--slot", "1", "--max-turns", "20",
-                "--timeout", str(engine_timeout), "--quiet", "--python", str(wrapper),
+                "--timeout", str(engine_timeout), "--quiet", "--python", str(wrapper), *profile_args,
             ],
             expected_seconds=engine_timeout + 60,
             run_dir=run_dir, step="bounded tokenizer outage replay",
@@ -675,21 +679,24 @@ def test_permanent_tokenizer_outage_replay_submits_with_bounded_probes():
 
 def _capture_clean_meter_request_bodies(
         tmp_path: Path, *, request_limit: int = 6,
-        source_root: Path | None = None,
+        source_root: Path | None = None, profile_reference: Path,
 ) -> tuple[bytes, ...]:
     outcome = _run_compact_edit_replay(
-        tmp_path, request_limit=request_limit, source_root=source_root,
+        tmp_path, request_limit=request_limit, source_root=source_root, profile_reference=profile_reference,
     )
-    assert outcome.engine_result == "RUN_INCOMPLETE", (
+    assert outcome.engine_result == "BUDGET_EXHAUSTED", (
         f"capture stop result={outcome.engine_result!r}; exit={outcome.returncode}; "
         f"requests={outcome.endpoint_requests}\n{outcome.evidence[-6000:]}"
     )
-    assert outcome.returncode == 1, outcome.summary
+    assert outcome.returncode == 2, outcome.summary
     assert outcome.summary is not None
-    assert outcome.summary.get("runtime_outcome") == "incomplete"
+    assert outcome.summary["child_exit_code"] == 1
+    assert outcome.summary["engine_terminal"] == {
+        "result": "BUDGET_EXHAUSTED", "error": "SubframeBudgetExhausted",
+    }
     assert '"kind":"token_counting_unavailable"' not in outcome.engine_log
     assert outcome.endpoint_requests == request_limit
-    assert len(outcome.request_hashes) >= request_limit
+    assert len(outcome.request_hashes) == request_limit
     capture_marker = tmp_path / "run" / "capture-limit-reached"
     assert capture_marker.is_file(), "request-capped wrapper did not record its stop marker"
     assert capture_marker.read_text(encoding="ascii") == str(request_limit)
@@ -787,7 +794,7 @@ def test_intake_normalizer_keeps_existing_base_wire_and_detects_other_changes():
 
 
 @pytest.mark.host_sandbox
-def test_healthy_measurement_preserves_baseline_request_bytes(baseline_checkout):
+def test_healthy_measurement_preserves_baseline_request_bytes(baseline_checkout):  # noqa: F811 (pytest fixture)
     body = _body("wire identity")
     expected = (
         b'{"model":"allocation-replay-model","messages":[{"role":"user",'
@@ -821,9 +828,9 @@ def test_healthy_measurement_preserves_baseline_request_bytes(baseline_checkout)
         baseline_bodies = _capture_clean_meter_request_bodies(
             baseline_capture_root,
             request_limit=2,
-            source_root=baseline_tree / "src",
+            source_root=baseline_tree / "src", profile_reference=baseline_tree,
         )
-        request_bodies = _capture_clean_meter_request_bodies(scratch_root)
+        request_bodies = _capture_clean_meter_request_bodies(scratch_root, profile_reference=baseline_tree)
     baseline_masked_hashes, baseline_copy_counts = _clean_meter_fingerprints(baseline_bodies)
     computed_masked_hashes, countdown_copy_counts = _clean_meter_fingerprints(request_bodies)
     # Every current request has one stable active-frame allowance; the old release's

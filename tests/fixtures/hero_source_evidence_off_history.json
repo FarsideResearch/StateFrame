@@ -1,0 +1,33 @@
+{
+  "scenario": "examples/discount_bug.script.json",
+  "predecessor": "d0690fa1f4285d22bde801b8bbdeba7e198d9993",
+  "first_default_on": "157c2769c9ae62679fd740c1600d244727b1667e",
+  "historical_comparison": {
+    "driver": "tests/test_working_set_off_parity_base.py at 157c2769c",
+    "allocator": "on",
+    "candidate_hero_source_evidence": "off",
+    "harness_card": "off on both arms",
+    "request_sha256_on_both_arms": [
+      "6464c5d4ca0c09bb3c5767cb613ee3bf7c297b79a51a5b874bc9dd826d20a7e2",
+      "0e9bee766f822480b921a782f68d21c29b5173b67fa249caf76b43b3c19f187d",
+      "6005a4ece0131de0ff8abf5067c64d5f2348cc8a422ef5092beaea21daf12716",
+      "ca06214bd5bdceb0c1459c335876ba190c21c9050e9c82b145e12d14c669fbcc"
+    ],
+    "driver_sha256": "c28d84a8e1d21c0656aae961317f003faa3e2acd49e543b6f5fef7adcb60599a",
+    "predecessor_profile_sha256": "7faa57a62d2277150b5b065084841255a1482be55119b6d287fee3497a57abd4",
+    "first_default_on_profile_sha256": "7faa57a62d2277150b5b065084841255a1482be55119b6d287fee3497a57abd4",
+    "script_sha256": "a7c3f66c6d82ee60329f264f6d8c85754a850554c8ee783d8f03428318e7d0a0"
+  },
+  "predecessor_with_subsequent_test_driver": {
+    "harness_card": "on",
+    "test_environment": {
+      "PYTEST_ADDOPTS": "-q"
+    },
+    "request_sha256": [
+      "bce3517bbec54ba3184da687b67ef8d2d00778a58efcbf0cbc3a46052c328462",
+      "517427fb1e2bbfd610c9467da3e2939ecffef4d10eec4a1e372b713588f5ad1f",
+      "75e13c02b8468217efcbf9d9e0d760304282df1493c2472338a27bd62e153d97",
+      "6ba20f6b9c36cccd0d1db08ec1c28f5ef07e01fb72bc6996c802e99f8a08793e"
+    ]
+  }
+}

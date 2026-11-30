@@ -64,9 +64,26 @@ def test_on_pretrim_preserves_heads_until_allocator_snapshot(tmp_path, monkeypat
     assert {mode for mode, _ in propose_slots(frozen)[0].allowed} >= {FULL}
 
 
+def test_only_final_fit_reclaims_discretionary_rows_with_allocator_enabled(monkeypatch):
+    from kernel_request_budget import _graceful_trim_optional_messages
+
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    body = frame_body({})
+    note = {"role": "user", "content": "Discretionary annotation", "_request_budget_section": "optional"}
+    source = {"role": "user", "content": "[Current source: a.py]\nVALUE = 13", "_request_budget_section": "optional"}
+    bound = {"role": "user", "content": "Bound by the caller", "_request_budget_section": "optional"}
+    body["messages"][2:2] = [note, source, bound]
+    original = copy.deepcopy(body)
+    limits = dict(protected_contents=(), protected_messages=(bound,), max_request_bytes=1)
+    assert _graceful_trim_optional_messages(body, **limits) == ()
+    assert body == original
+    assert _graceful_trim_optional_messages(body, **limits, final_frame_fit=True) == ("optional",)
+    assert body["messages"] == [row for row in original["messages"] if row != note]
+
+
 def test_off_pretrim_matches_pinned_base_bytes(tmp_path, monkeypatch):
     from kernel_request_budget import _graceful_trim_optional_messages
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR", raising=False)
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     monkeypatch.setenv("STATEFRAME_HEADCARRY", "on")
     root = Path(__file__).resolve().parents[1]
     original = subprocess.check_output(
@@ -176,7 +193,12 @@ def test_floor_proof_uses_the_smallest_rendered_envelope(with_due):
     failed = prepare_candidate(replace(snap, byte_cap=len(smallest.wire) - 1))
     assert isinstance(failed, Blocked)
     assert failed.reason is ReasonCode.FLOOR_INFEASIBLE
+    assert failed.proof is not None
+    failed.proof.validate()
     assert failed.proof.mandatory_wire == smallest.wire
+    assert failed.proof.byte_cap == len(smallest.wire) - 1
+    assert failed.floor_bytes == len(smallest.wire)
+    assert not failed.trials
 
 
 @pytest.mark.parametrize("recovery", [False, True])
@@ -194,6 +216,17 @@ def test_compact_site_routes_must_match_the_frozen_recovery_surface(recovery):
             "required": ["path", "cursor"], "additionalProperties": False}).encode())
     for variant in _envelope_variants(snap):
         assert typed_frame(variant.fixed_body).get("site_inventory_encoding") != LOCATION_MODE
+
+    # A line-range route is legal when the frozen read schema accepts its
+    # arguments and the owner admits recovery.
+    matching = replace(snap, recovery_schema=json.dumps({
+        "type": "object", "properties": {
+            "path": {"type": "string"}, "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"}},
+        "required": ["path", "start_line", "end_line"], "additionalProperties": False,
+    }).encode())
+    assert any(typed_frame(variant.fixed_body).get("site_inventory_encoding") == LOCATION_MODE
+               for variant in _envelope_variants(matching)) is recovery
 
 
 def test_envelope_variants_leave_opaque_suffix_and_exchange_byte_exact():

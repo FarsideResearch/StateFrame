@@ -83,7 +83,8 @@ def test_fresh_due_and_recovery_cannot_degrade_or_retire():
     ws.record_capture(rt, capture(), recovery_pin=True)
     o, = ws.state_for(rt).active_obligations()
     for mode in ("D", "O"):
-        with pytest.raises(ValueError, match="F-only"):
+        expected = "certified page authority" if mode == "D" else "F-only"
+        with pytest.raises(ValueError, match=expected):
             submit(rt, modes={o.obligation_id: mode})
     submit(rt)
     accept(rt)
@@ -96,6 +97,40 @@ def test_fresh_due_and_recovery_cannot_degrade_or_retire():
         submit(rt, "promote", {o.obligation_id: "F"})
     ws.record_capture(rt, capture(2), recovery_pin=True)
     assert o.state == "DUE" and o.recovery_pin
+
+
+@pytest.mark.parametrize("recovery_pin", [False, True])
+def test_fresh_degradation_requires_a_revision_bound_page_receipt(recovery_pin):
+    rt = runtime()
+    ws.record_capture(rt, capture(), recovery_pin=recovery_pin)
+    obligation, = ws.state_for(rt).active_obligations()
+    with pytest.raises(ValueError, match="certified page authority"):
+        submit(rt, modes={obligation.obligation_id: "D"})
+    receipt = {obligation.obligation_id: {
+        "path": obligation.identity.path,
+        "revision": obligation.identity.revision,
+        "reason": "byte_cap",
+        "read_arguments": {"path": obligation.identity.path,
+                           "start_line": 1, "end_line": 1},
+    }}
+    with pytest.raises(ValueError, match="receipt"):
+        ws.record_submission(rt, request_id="degraded", body_sha256="1" * 64,
+                             modes={obligation.obligation_id: "D"},
+                             degradation_receipts=receipt)
+    receipt[obligation.obligation_id]["read_arguments"]["expected_revision"] = obligation.identity.revision
+    if recovery_pin:
+        with pytest.raises(ValueError, match="recovery pins are F-only"):
+            ws.record_submission(rt, request_id="degraded", body_sha256="1" * 64,
+                                 modes={obligation.obligation_id: "D"}, degradation_receipts=receipt)
+        assert obligation.state == "DUE"
+        return
+    ws.record_submission(rt, request_id="degraded", body_sha256="1" * 64,
+                         modes={obligation.obligation_id: "D"},
+                         degradation_receipts=receipt)
+    ws.record_response(rt, request_id="degraded", response_id="response-degraded",
+                       body_sha256="1" * 64, disposition="accepted")
+    assert obligation.state == "DEGRADED"
+    assert rt.journal.events[-2]["degradation_receipts"] == receipt
 
 
 def test_revision_preserves_unexposed_history_then_supersedes():
@@ -186,7 +221,7 @@ def test_duplicate_replay_and_checkpoint_roundtrip():
 
 
 def test_off_is_inert(monkeypatch):
-    monkeypatch.delenv("STATEFRAME_WORKING_SET_ALLOCATOR")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
     rt = runtime()
     ws.record_capture(rt, capture())
     submit(rt, modes={})

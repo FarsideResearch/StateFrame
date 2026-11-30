@@ -62,6 +62,21 @@ def test_partial_acknowledgement_stays_ambiguous(private_root):
         assert store.partial(DEST, span.trace_id)
 
 
+@pytest.mark.parametrize("name", ["stateframe.phase.request_wait", "stateframe.invocation"])
+def test_legacy_destination_migration_preserves_partial_phase_classification(private_root, name):
+    span = replace(synthetic_batch().spans[0], name=name)
+    trace = span.trace_id
+    with closing(Store(private_root, KEY)) as store:
+        _record(store, span, destination=OTHER_DEST)
+        store.settle(OTHER_DEST, trace, store.next_batch(OTHER_DEST, trace), partial=True)
+        store.record(DEST, trace, (), runtime="completed", check="pass", complete=True, reasons=(),
+                     sampled=True, legacy=frozenset({OTHER_DEST}))
+        assert store.destinations(trace) == {DEST}
+        assert store.next_batch(DEST, trace) is None
+        assert store.partial(DEST, trace, include_phases=True)
+        assert store.partial(DEST, trace, include_phases=False) == (name == "stateframe.invocation")
+
+
 def test_modified_outbox_cannot_authorize_delivery(private_root):
     span = synthetic_batch().spans[0]
     with closing(Store(private_root, KEY)) as store:
