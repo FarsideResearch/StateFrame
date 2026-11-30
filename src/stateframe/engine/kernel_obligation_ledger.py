@@ -304,7 +304,7 @@ OBLIGATIONS_TOOL: dict[str, object] = {
             "dispute, link, list, source, or supersede. Depend records the complete current dependency set, "
             "with an empty list to clear it. There is no edit or delete operation; split an obligation to refine it. "
             "Supersede must include a verbatim source quote and a reason. "
-            "For list, pass next_cursor back as cursor to continue until next_cursor is null."
+            "Call with no arguments to list open obligations. For later pages, use list with next_cursor as cursor."
         ),
         "parameters": {
             "type": "object",
@@ -328,9 +328,8 @@ OBLIGATIONS_TOOL: dict[str, object] = {
                 "why": {"type": "string", "maxLength": 1000},
                 "cursor": _LIST_CURSOR_SCHEMA,
             },
-            "required": ["op"],
             "additionalProperties": False,
-            "oneOf": list(_OBLIGATION_OP_SCHEMAS),
+            "oneOf": [*_OBLIGATION_OP_SCHEMAS, {"type": "object", "properties": {}, "additionalProperties": False}],
         },
     },
 }
@@ -1477,7 +1476,7 @@ def handle_obligations_tool(ledger: Ledger, arguments: Mapping[str, object]) -> 
         return {"ok": False, "error": "obligation ledger is unavailable"}
     if not isinstance(arguments, Mapping):
         return {"ok": False, "error": "obligations arguments must be an object"}
-    return ledger.apply(dict(arguments))
+    return ledger.apply(dict(arguments) if arguments else {"op": "list"})
 
 
 def make_obligations_handler(ledger: Ledger) -> Callable[[Mapping[str, object]], dict[str, object]]:

@@ -17007,7 +17007,7 @@ def work(d, *, resume=None):
                         "error": "spec obligations are unavailable because task-start extraction failed",
                     }
                 else:
-                    if isinstance(_args, Mapping) and _args.get("op") == "list":
+                    if isinstance(_args, Mapping) and (not _args or _args.get("op") == "list"):
                         _spec_result = _spec_obligations_list_page(
                             _spec_ledger, _args.get("cursor"))
                     else:

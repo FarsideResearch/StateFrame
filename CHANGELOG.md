@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.5 (2026-11-30)
+
+- Calling `obligations` with an empty object reads the first page of open requirements. Explicit list operations and their cursors continue to work.
+
 ## 0.11.4 (2026-11-30)
 
 - Independent acceptance-test authors receive declared Python input types and the argument order of public functions and methods. This helps generated tests construct valid inputs before exercising project behavior. An ellipsis marks function and method parameter defaults.

@@ -1,5 +1,7 @@
 # Known limitations
 
+An empty `obligations` call opens the first page of the current requirements ledger. Repeating it returns the same page while the ledger is unchanged. Later pages require the cursor returned by the preceding page.
+
 Independent test authors can see declared Python parameter types. Untyped arguments offer no type hint. For input parameters, the signature view omits executable annotation expressions, literal metadata and complex annotations that exceed its rendering limits. A generated test can still fail during setup.
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.

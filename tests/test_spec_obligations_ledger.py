@@ -87,6 +87,20 @@ def test_tool_schema_validates_every_operation_and_only_one_tool_is_exposed() ->
     assert not validator.is_valid({"op": "source", "id": "O1", "cursor": "1:3"})
 
 
+def test_empty_tool_call_reads_the_ledger_without_recording_an_event() -> None:
+    ledger = Ledger()
+    _add(ledger, "Preserve existing task behavior.")
+    events = copy.deepcopy(ledger.to_state())
+    validator = Draft202012Validator(OBLIGATIONS_TOOL["function"]["parameters"])
+
+    assert validator.is_valid({})
+    assert handle_obligations_tool(ledger, {}) == handle_obligations_tool(ledger, {"op": "list"})
+    for arguments in ({"id": "O1"}, {"cursor": "1:0"}, {"text": "add a note"}, {"op": ""}):
+        assert not validator.is_valid(arguments)
+        assert handle_obligations_tool(ledger, arguments)["ok"] is False
+    assert ledger.to_state() == events
+
+
 def test_split_parent_closes_only_after_every_child_closes() -> None:
     ledger = Ledger()
     parent = _add(ledger, "Implement durable persistence.")
