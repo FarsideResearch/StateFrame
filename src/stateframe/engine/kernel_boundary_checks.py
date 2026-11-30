@@ -2740,7 +2740,9 @@ def compile_boundary_bundle(task_id: str | Mapping[str, object], brief: str | No
     def load_public_brief(value: object) -> str:
         if not isinstance(value, str):
             return str(value or "")
-        if root is None or not (value.endswith(".md") or "/" in value):
+        # Inline tickets routinely contain paths or slashes. Only a single
+        # line naming a Markdown document can be a public brief file.
+        if root is None or not value.endswith(".md") or len(value.splitlines()) != 1:
             return value
         path = Path(root) / value
         try:
@@ -2750,6 +2752,10 @@ def compile_boundary_bundle(task_id: str | Mapping[str, object], brief: str | No
                            or "backup" in part.lower() for part in relative.parts)):
                 return ""
             return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # A sentence can end in a filename. A bare missing reference
+            # supplies no task, while its surrounding words remain public text.
+            return value if any(character.isspace() for character in value) else ""
         except (OSError, UnicodeError, ValueError):
             return ""
 

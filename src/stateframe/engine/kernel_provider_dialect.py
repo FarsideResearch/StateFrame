@@ -603,18 +603,19 @@ def require_selected_request_features(
     *,
     route_slot: int | None = None,
     call_purpose: str | None = None,
+    inherit_run_cache: bool = True,
     environ: Mapping[str, str] | None = None,
 ) -> None:
     """Refuse explicitly selected native request features before provider dispatch."""
     source = os.environ if environ is None else environ
-    run_unpinned = source.get("STATEFRAME_PROMPT_CACHE_UNPINNED", "off") == "on"
-    if not run_unpinned and source.get("STATEFRAME_KV_CHUNK_REUSE", "off").strip().lower() in {
+    run_unpinned = inherit_run_cache and source.get("STATEFRAME_PROMPT_CACHE_UNPINNED", "off") == "on"
+    if inherit_run_cache and not run_unpinned and source.get("STATEFRAME_KV_CHUNK_REUSE", "off").strip().lower() in {
             "on", "1", "true", "yes"}:
         require_feature(capabilities, "KV_CHUNK_REUSE", slots=True)
     prompt_cache_enabled = source.get("STATEFRAME_PROMPT_CACHE", "off").strip().lower() in {
         "on", "1", "true", "yes",
     }
-    raw_slot = source.get("REACT_SLOT_ID")
+    raw_slot = source.get("REACT_SLOT_ID") if inherit_run_cache else None
     prompt_cache_slot_selected = (
         "id_slot" in body or body.get("cache_prompt") is True
         or raw_slot is not None or type(route_slot) is int
@@ -627,7 +628,7 @@ def require_selected_request_features(
                     "STATEFRAME_PROMPT_CACHE", "cache_prompt=true without id_slot")
         else:
             if raw_slot is None:
-                prompt_cache_slot = body.get("id_slot", route_slot)
+                prompt_cache_slot = route_slot if type(route_slot) is int else body.get("id_slot")
             else:
                 try:
                     prompt_cache_slot = int(raw_slot)

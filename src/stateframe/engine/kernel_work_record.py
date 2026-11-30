@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from kernel_obligation_seed import (
@@ -53,6 +54,9 @@ MAX_RENDER_CHARS = 8_192
 MAX_RENDER_OPEN = 32
 MAX_RENDER_SUMMARIES = 64
 MAX_RENDER_DECISIONS = 8
+_SPEC_CLOSE_HINT = (
+    "test_O<id>_<what>/docstring O<id>: fail without, pass with; green cited test closes"
+)
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 _FIELD_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
@@ -292,14 +296,398 @@ def _is_open_obligation_step(row: Mapping[str, object]) -> bool:
 
 
 def _obligation_notice(payload: dict, validated_steps: Sequence[Mapping[str, object]],
-                       shown_steps: Sequence[Mapping[str, object]]) -> None:
+                       shown_steps: Sequence[Mapping[str, object]], *,
+                       spec_notice: str = "") -> None:
     """Add an explicit, counted notice when open obligation steps are not displayed."""
     shown_ids = {row["id"] for row in shown_steps}
     hidden = sum(1 for row in validated_steps
                  if _is_open_obligation_step(row) and row["id"] not in shown_ids)
+    notices = []
     if hidden:
-        payload["notice"] = f"({hidden} more obligations not shown; all are tracked)"
+        notices.append(f"({hidden} more obligations not shown; all are tracked)")
         payload["omitted"]["obligations_not_shown"] = hidden
+    if spec_notice:
+        notices.append(spec_notice)
+    if notices:
+        payload["notice"] = "\n".join(notices)
+
+
+def _mapping_value(row: object, *names: str, default: object = "") -> object:
+    if isinstance(row, Mapping):
+        for name in names:
+            if name in row:
+                return row[name]
+    else:
+        for name in names:
+            if hasattr(row, name):
+                return getattr(row, name)
+    return default
+
+
+def _plain_text(value: object) -> str:
+    if isinstance(value, str):
+        return " ".join(value.split())
+    return ""
+
+
+def _spec_id(row: object) -> str:
+    ident = _plain_text(_mapping_value(row, "id"))
+    if ident:
+        return ident
+    key = _plain_text(_mapping_value(row, "key"))
+    return key.removeprefix("spec:")
+
+
+def _bounded_line(value: str, *, max_bytes: int = 512) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return value
+    suffix = "..."
+    return raw[:max(0, max_bytes - len(suffix))].decode("utf-8", errors="ignore") + suffix
+
+
+def _open_spec_line(row: object) -> tuple[bool, str] | None:
+    ident = _spec_id(row)
+    if not ident:
+        return None
+    status_value = _mapping_value(row, "status", "state", default="READY")
+    status = _plain_text(getattr(status_value, "value", status_value)).upper()
+    blockers_value = _mapping_value(
+        row, "blocking_ids", "blocked_by", "blocking", default=())
+    if isinstance(blockers_value, str):
+        blockers = (blockers_value,)
+    elif isinstance(blockers_value, Sequence):
+        blockers = tuple(_plain_text(item) for item in blockers_value if _plain_text(item))
+    else:
+        blockers = ()
+    blocked = status.startswith("BLOCKED") or bool(blockers)
+    description = _plain_text(_mapping_value(row, "obligation", "text", "title"))
+    prefix = ("BLOCKED-BY " + (",".join(blockers) or "?") + f" {ident}:"
+              if blocked else f"READY {ident}:")
+    line = prefix + (f" {description}" if description else "")
+    return blocked, _bounded_line(line)
+
+
+def _cycle_line(cycle: object) -> str:
+    if isinstance(cycle, str):
+        text = _plain_text(cycle)
+        if not text:
+            return ""
+        if "cycle" in text.lower() and "depend" in text.lower():
+            return _bounded_line(text)
+        ids = tuple(part.strip() for part in text.split("<->") if part.strip())
+    else:
+        raw_ids = _mapping_value(cycle, "ids", "cycle", "members", default=cycle)
+        if isinstance(raw_ids, str):
+            ids = tuple(part.strip() for part in raw_ids.split("<->") if part.strip())
+        elif isinstance(raw_ids, Sequence):
+            ids = tuple(_plain_text(item) for item in raw_ids if _plain_text(item))
+        else:
+            ids = ()
+    if len(ids) < 2:
+        return ""
+    return _bounded_line(" <-> ".join(ids) + " cycle; pick one with depend")
+
+
+def _regression_line(row: object) -> str:
+    regression = _mapping_value(row, "regression", "regression_notice", default=None)
+    if regression is None:
+        regressions = _mapping_value(row, "regressions", default=())
+        if isinstance(regressions, Sequence) and not isinstance(regressions, (str, bytes)):
+            regression = next(
+                (item for item in reversed(regressions) if isinstance(item, Mapping)), None)
+    status = _plain_text(_mapping_value(row, "status", "state")).lower()
+    kind = _plain_text(_mapping_value(row, "kind")).lower()
+    if regression is None and status not in {"regression", "regressed"} \
+            and kind not in {"regression", "regress"}:
+        return ""
+    test = _plain_text(_mapping_value(
+        regression, "test", "test_name", default=_mapping_value(
+            row, "regression_test", "test")))
+    edit = _plain_text(_mapping_value(
+        regression, "edit", "edit_name", default=_mapping_value(
+            row, "regression_edit", "edit", "edit_receipt")))
+    detail = _plain_text(regression) if isinstance(regression, str) else ""
+    ident = _plain_text(_mapping_value(row, "id", "key"))
+    label = ident or test or detail or "test"
+    subject = test or detail or label
+    return _bounded_line(f"REGRESSION {label}: {subject} failed after edit {edit or 'unknown edit'}")
+
+
+def _test_display_name(value: object) -> str:
+    name = _plain_text(value)
+    if not name:
+        return ""
+    if "::" in name:
+        name = name.rsplit("::", 1)[-1]
+    else:
+        name = name.rsplit("/", 1)[-1]
+        if name.endswith(".py"):
+            name = name[:-3]
+    return _bounded_line(name, max_bytes=128)
+
+
+def _spec_metadata(row: object) -> Mapping[str, object]:
+    raw = _mapping_value(row, "metadata", default={})
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return {
+            str(pair[0]): pair[1]
+            for pair in raw
+            if isinstance(pair, Sequence) and not isinstance(pair, (str, bytes))
+            and len(pair) == 2
+        }
+    return {}
+
+
+def _graph_test_hint(row: object) -> tuple[str, str] | None:
+    kind_value = _mapping_value(row, "kind", default="")
+    kind = _plain_text(getattr(kind_value, "value", kind_value)).lower()
+    if kind != "spec":
+        return None
+    metadata = _spec_metadata(row)
+    ident = _plain_text(metadata.get("spec_id") or metadata.get("id")) or _spec_id(row)
+    if not ident:
+        return None
+    test = _test_display_name(
+        metadata.get("test") or metadata.get("test_name")
+        or _mapping_value(row, "test", "test_name", default=""))
+    state_value = _mapping_value(row, "state", "status", default="")
+    state = _plain_text(getattr(state_value, "value", state_value)).upper()
+    reason = _plain_text(_mapping_value(row, "reason", default=""))
+    if state in {"MISSING", "RED", "FAILED", "REGRESSION", "REGRESSED"}:
+        return ident, (test, "red")
+    if state == "VACUOUS" or "asserts nothing" in reason.lower():
+        return ident, (test, "asserts nothing")
+    return None
+
+
+def _graph_test_hints(graph: object | None) -> dict[str, tuple[str, str]]:
+    obligations = _mapping_value(graph, "obligations", default=())
+    if not isinstance(obligations, Sequence) or isinstance(obligations, (str, bytes)):
+        return {}
+    hints: dict[str, tuple[str, str]] = {}
+    recorded = _mapping_value(graph, "spec_test_hints", default={})
+    if isinstance(recorded, Mapping):
+        for raw_ident, raw_hint in recorded.items():
+            if (not isinstance(raw_hint, Sequence)
+                    or isinstance(raw_hint, (str, bytes)) or len(raw_hint) != 2):
+                continue
+            ident = _plain_text(raw_ident)
+            test = _test_display_name(raw_hint[0])
+            status = _plain_text(raw_hint[1]).upper()
+            label = (
+                "red" if status in {"MISSING", "RED", "FAILED", "REGRESSION", "REGRESSED"}
+                else "asserts nothing" if status in {"VACUOUS", "ASSERTS NOTHING"}
+                else ""
+            )
+            if ident and label:
+                hints[ident] = (test, label)
+    for row in obligations:
+        hint = _graph_test_hint(row)
+        if hint is not None:
+            previous = hints.get(hint[0])
+            if previous is None:
+                hints[hint[0]] = hint[1]
+            else:
+                hints[hint[0]] = (hint[1][0] or previous[0], hint[1][1])
+    return hints
+
+
+def _row_test_hint(row: object) -> tuple[str, str] | None:
+    test = _test_display_name(
+        _mapping_value(row, "citing_test", "test_name", "test", default=""))
+    vacuous = _mapping_value(row, "vacuous", default=None)
+    if isinstance(vacuous, Mapping):
+        test = _test_display_name(
+            _mapping_value(vacuous, "test", "test_name", default=test)) or test
+        if vacuous:
+            return test, "asserts nothing"
+    elif _plain_text(vacuous):
+        return test, "asserts nothing"
+
+    status_value = _mapping_value(
+        row, "test_status", "citing_test_status", default="")
+    if isinstance(status_value, Mapping):
+        test = _test_display_name(
+            _mapping_value(status_value, "test", "test_name", default=test)) or test
+        status_value = _mapping_value(status_value, "state", "status", default="")
+    status = _plain_text(getattr(status_value, "value", status_value)).upper()
+    if status in {"MISSING", "RED", "FAILED", "REGRESSION", "REGRESSED"}:
+        return test, "red"
+    if status in {"VACUOUS", "ASSERTS NOTHING"}:
+        return test, "asserts nothing"
+
+    regression = _mapping_value(row, "regression", "regression_notice", default=None)
+    if regression is None:
+        regressions = _mapping_value(row, "regressions", default=())
+        if isinstance(regressions, Sequence) and not isinstance(regressions, (str, bytes)):
+            regression = next(
+                (item for item in reversed(regressions) if isinstance(item, Mapping)), None)
+    row_status = _plain_text(_mapping_value(row, "status", "state")).lower()
+    row_kind = _plain_text(_mapping_value(row, "kind")).lower()
+    has_regression = (regression is not None or row_status in {"regression", "regressed"}
+                      or row_kind in {"regression", "regress"})
+    if has_regression:
+        regression_test = _test_display_name(_mapping_value(
+            regression, "test", "test_name", default=_mapping_value(
+                row, "regression_test", "test", default=test)))
+        return regression_test or test, "red"
+    graph_hint = _graph_test_hint(row)
+    return graph_hint[1] if graph_hint is not None else None
+
+
+def _spec_test_suffix(row: object, ident: str,
+                      graph_hints: Mapping[str, tuple[str, str]]) -> str:
+    hint = graph_hints.get(ident) or _row_test_hint(row)
+    if hint is None:
+        return ""
+    test, status = hint
+    label = test or f"test_{ident}_*"
+    return f" ({label} {status})"
+
+
+def linked_files_not_shown_note(paths: Sequence[str]) -> str:
+    """Render the allocator's bounded linked-file omission note."""
+    unique = tuple(dict.fromkeys(path for path in paths if isinstance(path, str) and path))
+    if not unique:
+        return ""
+    return f"{len(unique)} linked files not shown: " + ", ".join(unique)
+
+
+def render_open_spec(ledger_open: Sequence[object], *, cycles: Sequence[object] = (),
+                     current_clause: str = "", cap_items: int = 8,
+                     cap_bytes: int = 24_000,
+                     obligation_graph: object | None = None) -> str:
+    """Render one clause-sized NEXT batch plus a counted compact remainder."""
+    if (not isinstance(ledger_open, Sequence) or isinstance(ledger_open, (str, bytes))
+            or not isinstance(cycles, Sequence) or isinstance(cycles, (str, bytes))):
+        raise TypeError("ledger_open and cycles must be finite sequences")
+    if type(cap_items) is not int or cap_items < 0:
+        raise ValueError("cap_items must be a non-negative integer")
+    if type(cap_bytes) is not int or cap_bytes < 0:
+        raise ValueError("cap_bytes must be a non-negative integer")
+
+    graph_hints = _graph_test_hints(obligation_graph)
+    ready: list[object] = []
+    blocked: list[object] = []
+    regressions: list[str] = []
+    vacuous: list[str] = []
+    for row in ledger_open:
+        rendered = _open_spec_line(row)
+        if rendered is None:
+            continue
+        is_blocked, _line = rendered
+        (blocked if is_blocked else ready).append(row)
+        regression = _regression_line(row)
+        if regression and regression not in regressions:
+            regressions.append(regression)
+        reason = _plain_text(_mapping_value(row, "vacuous", default=""))
+        if reason:
+            ident = _plain_text(_mapping_value(row, "id", "key"))
+            line = _bounded_line(f"VACUOUS {ident}: {reason}")
+            if line not in vacuous:
+                vacuous.append(line)
+
+    if not ready and not blocked:
+        return ""
+    cycle_lines = list(dict.fromkeys(line for line in map(_cycle_line, cycles) if line))
+    if current_clause and any(
+            str(_mapping_value(row, "clause", default="")) == current_clause for row in ready):
+        batch_clause = current_clause
+    else:
+        batch_clause = str(_mapping_value(ready[0], "clause", default="")) if ready else ""
+    batch = [row for row in ready
+             if str(_mapping_value(row, "clause", default="")) == batch_clause][:min(cap_items, 8)]
+
+    def render_batch(selected: Sequence[object]) -> str:
+        shown_ids = {_spec_id(row) for row in selected}
+        remaining = [row for row in (*ready, *blocked)
+                     if _spec_id(row) not in shown_ids]
+        counts: Counter[str] = Counter()
+        labels: list[str] = []
+        for row in remaining:
+            kind = _plain_text(_mapping_value(row, "kind", default=""))
+            clause = _plain_text(_mapping_value(row, "clause", default=""))
+            label = kind or (f"clause {clause}" if clause else "unspecified")
+            if label not in counts:
+                labels.append(label)
+            counts[label] += 1
+        lines = ["NEXT:", _SPEC_CLOSE_HINT]
+        for row in selected:
+            ident = _spec_id(row)
+            clause = _plain_text(_mapping_value(row, "clause", default=""))
+            kind = _plain_text(_mapping_value(row, "kind", default=""))
+            obligation = _plain_text(_mapping_value(row, "obligation", "text", "title"))
+            context = ", ".join(value for value in
+                                 (f"clause {clause}" if clause else "", kind) if value)
+            line = f"{ident}{f' [{context}]' if context else ''} (test_{ident}_*): {obligation}"
+            suffix = _spec_test_suffix(row, ident, graph_hints)
+            if suffix:
+                line += suffix
+            lines.append(line)
+        if not selected and not ready:
+            lines.append("No READY obligations; repair dependencies or dispute blocked work.")
+        if remaining:
+            count_line = ", ".join(f"{label} {counts[label]}" for label in labels)
+            lines.append(f"+{len(remaining)} open: {count_line}")
+        lines.append("work incrementally; the ledger tracks the rest")
+        for row in blocked[:3]:
+            ident = _spec_id(row)
+            blockers = _mapping_value(row, "blocking_ids", "blocked_by", "blocking", default=())
+            if isinstance(blockers, str):
+                blockers = (blockers,)
+            blocking_text = (",".join(_plain_text(value) for value in blockers)
+                             if isinstance(blockers, Sequence) else "?")
+            lines.append(_bounded_line(f"BLOCKED-BY {blocking_text or '?'}: {ident}"))
+        lines.extend(cycle_lines[:3])
+        lines.extend(regressions[:3])
+        lines.extend(vacuous[:3])
+        return "\n".join(lines)
+
+    for keep in range(len(batch), -1, -1):
+        rendered = render_batch(batch[:keep])
+        if len(rendered.encode("utf-8")) <= cap_bytes:
+            return rendered
+    raise ValueError("cap_bytes is too small to show the counted open remainder")
+
+
+def _spec_obligations_enabled() -> bool:
+    try:
+        from kernel_spec_obligations import enabled as spec_obligations_enabled
+    except ModuleNotFoundError as error:
+        if error.name != "kernel_spec_obligations":
+            raise
+        value = os.environ.get("STATEFRAME_SPEC_OBLIGATIONS", "off")
+        if value not in {"off", "on"}:
+            raise ValueError("STATEFRAME_SPEC_OBLIGATIONS must be off or on")
+        return value == "on"
+    return spec_obligations_enabled()
+
+
+def _spec_notice(spec_ledger: object | None, linked_files_not_shown: Sequence[str]) -> str:
+    if spec_ledger is None or not _spec_obligations_enabled():
+        return ""
+    open_items = getattr(spec_ledger, "open_items", None)
+    cycles = getattr(spec_ledger, "cycles", None)
+    if not callable(open_items) or not callable(cycles):
+        raise TypeError("spec_ledger must provide open_items() and cycles()")
+    current_clause = getattr(spec_ledger, "current_clause", None)
+    clause = current_clause() if callable(current_clause) else ""
+    graph = getattr(spec_ledger, "obligation_graph", None)
+    if graph is None:
+        graph = getattr(spec_ledger, "graph", None)
+    if graph is None:
+        rendered = render_open_spec(open_items(), cycles=cycles(), current_clause=clause)
+    else:
+        rendered = render_open_spec(open_items(), cycles=cycles(), current_clause=clause,
+                                    obligation_graph=graph)
+    parts = [rendered]
+    linked_note = linked_files_not_shown_note(linked_files_not_shown)
+    if linked_note:
+        parts.append(_bounded_line(linked_note, max_bytes=512))
+    return "\n".join(part for part in parts if part)
 
 
 def _take_bounded(rows: list[dict], limit: int) -> tuple[list[dict], int]:
@@ -392,7 +780,9 @@ def _outcome_milestone_projection(steps: Sequence[Mapping[str, object]],
 def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
                        *, max_chars: int = MAX_RENDER_CHARS,
                        compact: bool = False,
-                       outcome_sources: Mapping[str, str] | None = None) -> str:
+                       outcome_sources: Mapping[str, str] | None = None,
+                       spec_ledger: object | None = None,
+                       linked_files_not_shown: Sequence[str] = ()) -> str:
     """Render a deterministic, bounded model-facing work-record block."""
     if isinstance(state, WorkRecordStore):
         state = state.snapshot()
@@ -410,6 +800,7 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
                    "open_goals": goals, **outcome}
         rendered = OUTCOME_MILESTONE_PREFIX + _canonical(payload)
         return rendered if len(rendered.encode("utf-8")) <= max_chars else ""
+    spec_notice = _spec_notice(spec_ledger, linked_files_not_shown)
     if compact:
         open_goals = [
             {"id": row["id"], "status": row["status"], "title": row["title"]}
@@ -444,7 +835,8 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
                 "decisions_older": max(0, len(validated["decisions"]) - len(decisions)),
             },
         }
-        _obligation_notice(payload, validated["steps"], shown_open_steps)
+        _obligation_notice(payload, validated["steps"], shown_open_steps,
+                           spec_notice=spec_notice)
         encoded = _canonical(payload)
         return "[WORK RECORD]\n" + encoded + "\n[/WORK RECORD]"
     goals_open = [copy.deepcopy(row) for row in validated["goals"]
@@ -480,7 +872,8 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
             "steps_done": steps_done_omitted, "steps_dropped": steps_dropped_omitted,
         },
     }
-    _obligation_notice(payload, validated["steps"], steps_open)
+    _obligation_notice(payload, validated["steps"], steps_open,
+                       spec_notice=spec_notice)
     prefix_len = len("[WORK RECORD]\n") + len("\n[/WORK RECORD]")
     payload_limit = max(1, max_chars - prefix_len)
     encoded = _canonical(payload)
@@ -507,6 +900,8 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
             "omitted": {"goals_open": goals_open_omitted, "steps_open": steps_open_omitted,
                         "render_compacted": True},
         }
+        _obligation_notice(compact, validated["steps"], compact["steps"]["open"],
+                           spec_notice=spec_notice)
         encoded = _canonical(compact)
         while len(encoded) > payload_limit:
             goals = compact["goals"]["open"]
@@ -517,8 +912,11 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
             compact[key]["open"].pop()
             compact["omitted"][key + "_open"] += 1
             encoded = _canonical(compact)
-        fallback = encoded; visible = compact["steps"]["open"]
-        _obligation_notice(compact, validated["steps"], visible); encoded = _canonical(compact)
+        fallback = encoded
+        visible = compact["steps"]["open"]
+        _obligation_notice(compact, validated["steps"], visible,
+                           spec_notice=spec_notice)
+        encoded = _canonical(compact)
         while len(encoded) > payload_limit:
             goals, steps = compact["goals"]["open"], compact["steps"]["open"]
             if not goals and not steps:
@@ -527,7 +925,8 @@ def render_work_record(state: Mapping[str, object] | "WorkRecordStore",
             key = "goals" if len(goals) > len(steps) else "steps"
             compact[key]["open"].pop()
             compact["omitted"][key + "_open"] += 1
-            _obligation_notice(compact, validated["steps"], compact["steps"]["open"])
+            _obligation_notice(compact, validated["steps"], compact["steps"]["open"],
+                               spec_notice=spec_notice)
             encoded = _canonical(compact)
     return "[WORK RECORD]\n" + encoded + "\n[/WORK RECORD]"
 
@@ -1069,6 +1468,6 @@ def brief_for_owner(owner: object) -> str:
 __all__ = [
     "ALL_STATUSES", "GOAL_STATUSES", "MAX_RENDER_CHARS", "MODE_ENV", "OP_SCHEMAS",
     "SCHEMA", "STEP_STATUSES", "WORK_TOOL", "WorkRecordError", "WorkRecordStore",
-    "brief_for_owner", "enabled", "instructions", "mode", "open_obligations", "open_work",
-    "render_work_record", "tool_surface",
+    "brief_for_owner", "enabled", "instructions", "linked_files_not_shown_note", "mode",
+    "open_obligations", "open_work", "render_open_spec", "render_work_record", "tool_surface",
 ]

@@ -256,6 +256,10 @@ Offer and auto rules are evaluated once at run start; a file the agent creates l
 
 ## Checks
 
+Specification extraction and witness authoring use additional calls to the configured provider. The same model can write the tests and implement the feature. A witness can misread the brief, assume the wrong API or fail during setup. Its ledger entry links to the source requirement for review. Ordinary pytest runs collect project tests separately from intact host-authored witnesses. Explicit witness selectors still run them. If a verified host witness fails to import before any test runs, the check stays unsuccessful and the result identifies the collection error. A passing declared check covers its own scope, and a run can reach its time limit with open requirements and no submitted result.
+
+Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` and `checks.spec_obligations` both to `false` to skip extraction and authoring.
+
 Ordinary non-verbose `go test` output reports package success without a positive test count, so it receives the weaker `verified by check command` label. Use `go test -v` to include named passing tests for test verification.
 
 Go and Rust command paths are implemented but their toolchains are not exercised on this project's automated gates. A repository with no tests can still finish from a passing declared build or type check, an agent-written check with a failing parent and passing candidate, or an unverified result when no check exists. Structured wrong-test evidence is advertised on an explicit `--protect-tests task|off` selection, or `all` for a generic runner; omitting the new flags preserves the 0.2.6 request schema.

@@ -5,14 +5,14 @@ import copy
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from test_hero_reduced_output_reserve import _hero_size, _measure_tokens
 import test_hero_fail_open as hero_fail_open
-from test_hero_fail_open import replay as hero_replay
 
+
+hero_replay = hero_fail_open.replay
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "hero_fail_open"
            / "fx-pk2-8162-perms-sd" / "requests" / "0005.json")
@@ -174,6 +174,44 @@ def test_recorded_permissions_request_seals_and_dispatches_with_reduced_reserve(
     assert len(script.requests) == 1
     assert script.requests[0]["max_tokens"] == fitted_output
     assert json.loads(record.wire)["max_tokens"] == fitted_output
+
+
+def test_late_action_coverage_refit_keeps_reduced_output_authority(hero_replay, monkeypatch):
+    import kernel_working_set_live as live
+    from test_framefit_action_coverage_degrade import _replay
+
+    size = _hero_size(monkeypatch)
+    _, runtime, capture, events = hero_replay
+    _required_permissions_files(runtime)
+    _, action_context, journal, _ = _replay()
+    reconcile = live._reconcile_coverage_before_certification
+    seen_initial = False
+
+    def reconcile_after_allocation(body, owner, candidate):
+        nonlocal seen_initial
+        # The producer's action frontier becomes visible after the first allocation.
+        if seen_initial:
+            # Supply the updated coverage index to its consumer. The independent
+            # edit-site inventory belongs to the recorded permissions request.
+            owner = copy.copy(owner)
+            owner._framefit_action_context = action_context
+        seen_initial = True
+        return reconcile(body, owner, candidate)
+
+    monkeypatch.setattr(live, "_reconcile_coverage_before_certification", reconcile_after_allocation)
+    events.clear()
+    record = _qualify_recorded_request(
+        monkeypatch, runtime, capture, _recorded_request(), prompt_tokens=33_649,
+        frame_ceiling=40_000)
+
+    assert any(kind == "working_set_recertified" and fields["request_id"] == capture.request_id
+               for kind, fields in events)
+    assert any(row["kind"] == "framefit_action_coverage_degraded" for row in journal.records)
+    receipt = capture.request_budget_final_wire
+    assert receipt["max_prompt_tokens"] == record.measurement.max_prompt_tokens == 40_000
+    assert receipt["output_reserve_reduced"]["expected_prompt_limit"] == size.prompt_budget
+    assert record.measurement.prompt_tokens == 33_649
+    assert json.loads(record.wire)["max_tokens"] == size.context_tokens - 33_649 - size.safety_tokens
 
 
 def test_impossible_hero_request_keeps_the_typed_stop(hero_replay, monkeypatch):

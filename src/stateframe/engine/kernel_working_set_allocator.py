@@ -73,6 +73,7 @@ class PriorityTier(IntEnum):
 # Fresh slots order by kind: product sources before tests before context before anything else.
 KIND_ORDER: Mapping[str, int] = {"product": 0, "tests": 1, "context": 2}
 _UNRANKED_KIND = len(KIND_ORDER)
+LINKED_KEEP_FIRST_MAX_SOURCE_BUDGET_FRACTION = 0.5
 
 
 @dataclass(frozen=True)
@@ -235,12 +236,88 @@ def optional_order_key(slot: Slot) -> tuple[object, ...]:
     return (-slot.last_use_ordinal, slot.richest_cost, slot.key)
 
 
-def priority_groups(slots: Sequence[Slot]) -> tuple[list[Slot], list[Slot], list[Slot], list[Slot]]:
-    """Slots split by tier, each list already in its decision order."""
+def _linked_optional_order_key(slot: Slot, links: Sequence[str]) -> tuple[object, ...]:
+    rank = next((index for index, link in enumerate(links)
+                 if _matches_link(slot.key, link)), len(links))
+    return rank, optional_order_key(slot)
+
+
+def _matches_link(slot_key: str, linked_file: str) -> bool:
+    """Accept source keys as well as path-shaped keys such as ``whole:path``."""
+    return (slot_key == linked_file
+            or slot_key == "whole:" + linked_file
+            or slot_key.endswith(":" + linked_file)
+            or slot_key.startswith(linked_file + ":"))
+
+
+def _ordered_links(linked_keep_first: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(linked_keep_first, (str, bytes)):
+        raise TypeError("linked_keep_first must be a sequence of file keys")
+    links: list[str] = []
+    for link in linked_keep_first:
+        if not isinstance(link, str) or not link:
+            raise ValueError("linked_keep_first entries must be non-empty strings")
+        if link not in links:
+            links.append(link)
+    return tuple(links)
+
+
+def cap_linked_keep_first(
+    slots: Sequence[Slot], linked_keep_first: Sequence[str], *, source_budget_bytes: int
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Keep a priority-ordered prefix of linked files within half the source budget.
+
+    Each file is priced by its richest allocatable source slots. The caller owns
+    the link order (READY obligations first, then most recent link).
+    """
+    if (not isinstance(source_budget_bytes, int) or isinstance(source_budget_bytes, bool)
+            or source_budget_bytes < 0):
+        raise ValueError("source_budget_bytes must be a non-negative int")
+    links = _ordered_links(linked_keep_first)
+    limit = int(source_budget_bytes * LINKED_KEEP_FIRST_MAX_SOURCE_BUDGET_FRACTION)
+    used = 0
+    selected: list[str] = []
+    hidden: list[str] = []
+    for index, link in enumerate(links):
+        matches = tuple(slot for slot in slots if _matches_link(slot.key, link))
+        if not matches:
+            hidden.append(link)
+            continue
+        cost = sum(slot.richest_cost for slot in matches)
+        if used + cost <= limit:
+            selected.append(link)
+            used += cost
+        else:
+            # Keep a ranked prefix: later links never jump ahead of a READY or
+            # more recently linked file that could not fit under the fixed cap.
+            hidden.extend(links[index:])
+            break
+    return tuple(selected), tuple(dict.fromkeys(hidden))
+
+
+def linked_files_not_shown_note(paths: Sequence[str]) -> str:
+    """Return the frame notice for links that did not receive keep-first priority."""
+    links = _ordered_links(paths)
+    if not links:
+        return ""
+    return f"{len(links)} linked files not shown: " + ", ".join(links)
+
+
+def priority_groups(
+    slots: Sequence[Slot], *, linked_keep_first: Sequence[str] = ()
+) -> tuple[list[Slot], list[Slot], list[Slot], list[Slot]]:
+    """Slots split by tier, each list already in its decision order.
+
+    Linked optional sources keep their ordinary tier and domain, but sort ahead
+    of optional byte-LRU candidates. Fresh and protected sources retain priority.
+    """
+    links = _ordered_links(linked_keep_first)
+
     fresh = sorted((s for s in slots if s.priority_tier is PriorityTier.FRESH), key=fresh_order_key)
     protected = sorted((s for s in slots if s.priority_tier is PriorityTier.PROTECTED), key=protected_order_key)
     carried = sorted((s for s in slots if s.priority_tier is PriorityTier.CARRIED), key=carried_order_key)
-    optional = sorted((s for s in slots if s.priority_tier is PriorityTier.OPTIONAL), key=optional_order_key)
+    optional = sorted((s for s in slots if s.priority_tier is PriorityTier.OPTIONAL),
+                      key=lambda slot: _linked_optional_order_key(slot, links))
     return fresh, protected, carried, optional
 
 
@@ -277,7 +354,8 @@ def _validate(slots: Sequence[Slot], fixed_bytes: int, cap: int) -> None:
 # Solver
 
 
-def solve(slots: Sequence[Slot], fixed_bytes: int, cap: int) -> Assignment | Blocked:
+def solve(slots: Sequence[Slot], fixed_bytes: int, cap: int, *,
+          linked_keep_first: Sequence[str] = ()) -> Assignment | Blocked:
     """Floor-first, then greedy domain restriction in priority order. Pure and deterministic.
 
     Guarantees (checked against the exhaustive reference in the tests):
@@ -295,7 +373,10 @@ def solve(slots: Sequence[Slot], fixed_bytes: int, cap: int) -> Assignment | Blo
     if floor > cap:
         return Blocked(reason="FLOOR_INFEASIBLE", floor_bytes=floor, cap=cap, breakdown=breakdown)
 
-    fresh, protected, carried, optional = priority_groups(slots)
+    linked, _hidden = cap_linked_keep_first(
+        slots, linked_keep_first, source_budget_bytes=cap - fixed_bytes)
+    fresh, protected, carried, optional = priority_groups(
+        slots, linked_keep_first=linked)
 
     chosen: dict[str, Mode] = {}
     order: list[str] = []
@@ -337,7 +418,7 @@ def solve(slots: Sequence[Slot], fixed_bytes: int, cap: int) -> Assignment | Blo
         tail.extend(carried[index:])
         break
 
-    for slot in sorted(tail, key=optional_order_key):
+    for slot in sorted(tail, key=lambda item: _linked_optional_order_key(item, linked)):
         richest_feasible(slot)
 
     assert remaining_floor == 0 and len(chosen) == len(slots)
@@ -459,9 +540,11 @@ def fresh_exposure_allowance(cap: int, fixed_bytes: int, protected_slots: Iterab
 
 
 __all__ = [
-    "ADMIT_FULL", "ADMIT_REFUSED", "ADMIT_TRUNCATE", "AdmissionDecision", "Assignment", "Blocked",
-    "DEFAULT_MODES", "DEFERRED", "DEGRADED", "FULL", "FloorBreakdown", "KIND_ORDER", "LineAdmissionDecision",
-    "Mode", "PriorityTier", "Slot", "admit_read_bytes", "admit_read_lines", "carried_order_key", "floor_breakdown",
-    "fresh_exposure_allowance", "fresh_order_key", "optional_order_key", "priority_groups",
-    "protected_order_key", "solve",
+    "ADMIT_FULL", "ADMIT_REFUSED", "ADMIT_TRUNCATE", "DEFAULT_MODES", "DEFERRED",
+    "DEGRADED", "FULL", "KIND_ORDER", "LINKED_KEEP_FIRST_MAX_SOURCE_BUDGET_FRACTION",
+    "AdmissionDecision", "Assignment", "Blocked", "FloorBreakdown", "LineAdmissionDecision",
+    "Mode", "PriorityTier", "Slot", "admit_read_bytes", "admit_read_lines",
+    "cap_linked_keep_first", "carried_order_key", "floor_breakdown",
+    "fresh_exposure_allowance", "fresh_order_key", "linked_files_not_shown_note",
+    "optional_order_key", "priority_groups", "protected_order_key", "solve",
 ]

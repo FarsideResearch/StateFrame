@@ -31,6 +31,16 @@ _FROM_IMPORT = re.compile(
     r"from\s+(?P<module>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+import\s+(?P<name>[A-Za-z_]\w*)"
 )
 
+_IMPORT_ERROR = re.compile(
+    r"^[ \t]*(?:E[ \t]+)?(?P<type>ImportError|ModuleNotFoundError):[ \t]+(?P<detail>[^\r\n]+)",
+    re.MULTILINE,
+)
+_COLLECTION_ERROR = re.compile(r"^_+[ \t]+ERROR collecting [^\r\n]+[ \t]+_+$", re.MULTILINE)
+_BOUND_EXPORT = re.compile(
+    _IMPORT_NAME.pattern + r"[ \t]+\((?P<origin>[^)\r\n]+\.py)\)"
+    r"(?:\.[ \t]+Did you mean: [^\r\n]+)?[ \t]*",
+)
+
 
 def mode(environ: Mapping[str, str] | None = None) -> str:
     source = os.environ if environ is None else environ
@@ -96,6 +106,43 @@ def _failure_parts(blob: str, traceback_path: str) -> tuple[str, str] | None:
         module = _module_from_path(traceback_path, None)
         return module, "<missing symbol>"
     return None
+
+
+def missing_local_export(output: str, *, root: Path) -> dict[str, str] | None:
+    """Bind one unambiguous pytest collection failure to a real product module."""
+    if len(_COLLECTION_ERROR.findall(output)) != 1:
+        return None
+
+    from kernel_non_product_paths import is_non_product
+
+    failures: dict[tuple[str, str, str], dict[str, str]] = {}
+    for error in _IMPORT_ERROR.finditer(output):
+        match = _BOUND_EXPORT.fullmatch(error["detail"])
+        if match is None or error["type"] != "ImportError":
+            return None
+        origin = Path(match["origin"])
+        if not origin.is_absolute():
+            return None
+        try:
+            origin = origin.resolve(strict=True)
+            relative = origin.relative_to(root.resolve(strict=True))
+            if not origin.is_file():
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if (is_non_product(relative) or not _is_product_path(relative.as_posix(), None)
+                or relative.name == "conftest.py" or relative.name.startswith("test_")
+                or relative.name.endswith("_test.py")):
+            return None
+
+        module, name = match["module"], match["name"]
+        parts = tuple(module.split("."))
+        possible_suffixes = ((*parts, "__init__.py"), (*parts[:-1], parts[-1] + ".py"))
+        if not any(relative.parts[-len(suffix):] == suffix for suffix in possible_suffixes):
+            return None
+        path = relative.as_posix()
+        failures[module, name, path] = {"module": module, "missing_symbol": name, "path": path}
+    return next(iter(failures.values())) if len(failures) == 1 else None
 
 
 def classify(blob: object, *, root: str | Path | None = None,

@@ -1166,6 +1166,9 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_UNIT_PLAN_V2": ("off", "on"),  # index-ordered multi-file unit plan
     "STATEFRAME_SEAM_RECALL": ("off", "on"),  # cross-file seam_violations recall
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
+    "STATEFRAME_SPEC_OBLIGATIONS": ("off", "on"),  # task spec ledger and in-world done gate
+    "STATEFRAME_SPEC_WITNESSES": ("off", "on"),  # independent, host-authored spec acceptance witnesses
+    "STATEFRAME_SPEC_WITNESS_PARALLEL": (),  # concurrent per-clause witness author calls; positive integer, default 3
     "STATEFRAME_UNIT_COALESCE": ("off", "on"),
     "STATEFRAME_UNIT_POLICY_VISIBLE_ASSERTS": ("off", "on"),
     "STATEFRAME_SEND_INDEX_HEADER": ("off", "on"),  # label each chat POST with its send and attempt number
@@ -1317,6 +1320,8 @@ OPT_IN_ALIASES = {
     "STATEFRAME_PLAN_OBSERVATION_VALUE": {"0": "off", "false": "off"},
     "STATEFRAME_PROPOSITION_FOOTNOTES": {"false": "off", "0": "off"},
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": {"true": "on", "1": "on", "false": "off", "0": "off"},
+    "STATEFRAME_SPEC_OBLIGATIONS": {"0": "off", "false": "off", "1": "on", "true": "on"},
+    "STATEFRAME_SPEC_WITNESSES": {"0": "off", "false": "off", "1": "on", "true": "on"},
 }
 # The host can consume these settings without an engine reader. Parallel and launch inputs
 # cross the child boundary as typed spec records. Schedule witness can also have an engine reader.
@@ -1403,6 +1408,27 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
             if name not in engine_switches(engine_dir):
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(step)
+            continue
+        if name == "STATEFRAME_SPEC_WITNESS_PARALLEL":
+            try:
+                parallelism = int(raw) if raw.isascii() and raw.isdecimal() else 0
+            except ValueError:
+                parallelism = 0
+            if parallelism < 1:
+                _reason_log.emit_refusal(
+                    "runner", what="invalid spec witness author parallelism",
+                    why=f"{name} must be a positive integer", cause_key="spec_witness_parallel_invalid",
+                    level="WARN",
+                )
+                raise RunError(f"{name} must be a positive integer")
+            if name not in engine_switches(engine_dir):
+                _reason_log.emit_refusal(
+                    "runner", what="unsupported spec witness author parallelism",
+                    why="this engine does not support the switch", cause_key="spec_witness_parallel_unsupported",
+                    level="WARN",
+                )
+                raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
+            chosen[name] = str(parallelism)
             continue
         if name == "STATEFRAME_STABLE_WIRE_HEADROOM":
             value = _positive_int(name, raw)

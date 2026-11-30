@@ -12,6 +12,7 @@ from kernel_working_set_paging import _source_proposals
 from kernel_working_set_prepare import (
     Blocked, Measurement, PreparedCandidate, Trial, _envelope_variants, _minimum_completion,
     _violations, compact_menu_snapshot, enable_overcap_degradation, grow_degraded_pages,
+    render_fixed_assignment,
 )
 from kernel_working_set_render import (
     RenderedCandidate, domain, propose_slots, render_assignment,
@@ -26,6 +27,7 @@ class FloorRequired(RequestSealError):
 
 TASK_HEAD_CHARS = 1024
 _TASK_PATH_PREFIX = "@stateframe-task-"
+_TASK_CONTINUATION_REFERENCE = "See the task and its continuation."
 
 
 def _task_path(task: str) -> str:
@@ -47,16 +49,24 @@ def _task_page_notice(path: str) -> str:
             + f'task with read(path="{path}"). Follow its page cursor.')
 
 
-def read_task_page(capture: object, arguments: Mapping[str, object]) -> str | None:
-    """Serve one bounded page of the original task after its handle was sent."""
+def certified_floor_task(capture: object, path: object) -> str | None:
+    """Return the task only when its floor handle was issued on the current request."""
     if getattr(capture, "_guaranteed_floor_used", False) is not True:
         return None
     task = original_task_text(capture)
-    path = arguments.get("path")
     if not isinstance(task, str) or not isinstance(path, str) or path != _task_path(task):
         return None
     record = getattr(capture, "qualified_request", None)
     if record is None or verified_task_page_path(capture, record.body, record.wire, "") != path:
+        return None
+    return task
+
+
+def read_task_page(capture: object, arguments: Mapping[str, object]) -> str | None:
+    """Serve one bounded page of the original task after its handle was sent."""
+    path = arguments.get("path")
+    task = certified_floor_task(capture, path)
+    if task is None:
         return None
     from kernel_source_delivery import MAX_READ_CHARS, deliver_source
 
@@ -130,9 +140,9 @@ def _with_task_page(snapshot: PreparationSnapshot, original_task: str | None) ->
     def without_task_copy(value: object) -> object:
         if isinstance(value, str):
             if ticket and ticket in value:
-                value = value.replace(ticket, "See the task and its continuation.")
+                value = value.replace(ticket, _TASK_CONTINUATION_REFERENCE)
             if original_task in value:
-                value = value.replace(original_task, "See the task and its continuation.")
+                value = value.replace(original_task, _TASK_CONTINUATION_REFERENCE)
             return value
         if isinstance(value, dict):
             return {key: without_task_copy(item) for key, item in value.items()}
@@ -154,7 +164,7 @@ def _with_task_page(snapshot: PreparationSnapshot, original_task: str | None) ->
     if isinstance(objective, dict):
         requirements = objective.get("public_requirements")
         if isinstance(requirements, str) and requirements in original_task:
-            objective["public_requirements"] = "See the task and its continuation."
+            objective["public_requirements"] = _TASK_CONTINUATION_REFERENCE
     frame = state.get("framefit5", {})
     task_identity = frame.get("task")
     if isinstance(task_identity, dict):
@@ -175,6 +185,90 @@ def _with_task_page(snapshot: PreparationSnapshot, original_task: str | None) ->
         state.update(sanitized_state)
     body["messages"][layout.state_index]["content"] = _serialize_state_message(payload)
     return replace(snapshot, fixed_body=json.dumps(body).encode())
+
+
+def _restore_task_message(
+        snapshot: PreparationSnapshot, original_task: str) -> PreparationSnapshot | None:
+    from kernel_stateframe_framefit5 import _serialize_state_message, _state_payload
+    from kernel_stateframe_message_layout import validate_stateframe_message_order
+
+    body = json.loads(snapshot.fixed_body)
+    messages = body["messages"]
+    layout = validate_stateframe_message_order(
+        messages, require_task_label=True, allow_native_exchange=True,
+        allow_user_context_before_stateframe=True,
+    )
+    head = messages[layout.task_index].get("content")
+    path = _task_path(original_task)
+    if head != original_task[:TASK_HEAD_CHARS] + _task_page_notice(path):
+        return None
+    payload, state = _state_payload(messages[layout.state_index])
+    frame = state["framefit5"]
+    identity = frame.get("task", {})
+    digest = path.removeprefix(_TASK_PATH_PREFIX)
+    if (identity.get("original_sha256") != digest
+            or identity.get("sha256") != hashlib.sha256(head.encode()).hexdigest()):
+        return None
+
+    messages[layout.task_index]["content"] = original_task
+    identity["sha256"] = digest
+    del identity["original_sha256"]
+    objective = state.get("objective", {})
+    if objective.get("public_requirements") == _TASK_CONTINUATION_REFERENCE:
+        objective["public_requirements"] = "See the complete task message."
+    for clause in frame.get("open_work", {}).get("ticket_clauses", ()):
+        if clause.get("delivery") == "task_continuation":
+            clause["delivery"] = "task_message"
+    messages[layout.state_index]["content"] = _serialize_state_message(payload)
+    return replace(snapshot, fixed_body=json.dumps(body).encode())
+
+
+def whole_task_candidate(
+        prepared: PreparedCandidate, *, original_task: str | None,
+        measure: Callable[[bytes], Measurement], prompt_limit: int | None = None,
+        byte_cap: int | None = None, fit_output: bool = False,
+) -> PreparedCandidate | None:
+    """Replace a certified task page without trading away any selected source or check."""
+    certificate = prepared.rendered.certificate
+    snapshot = certificate.snapshot
+    if not snapshot.guaranteed_floor or not original_task or len(original_task) <= TASK_HEAD_CHARS:
+        return None
+    try:
+        whole = _restore_task_message(snapshot, original_task)
+    except ValueError:
+        return None
+    if whole is None:
+        return None
+    whole = replace(
+        whole, prompt_limit=prompt_limit if prompt_limit is not None else whole.prompt_limit,
+        byte_cap=byte_cap if byte_cap is not None else whole.byte_cap,
+    )
+    candidate = render_fixed_assignment(whole, assignment=certificate.assignment,
+                                        layout=certificate.layout)
+    if len(candidate.wire) > whole.byte_cap:
+        return None
+    measured = measure(candidate.wire)
+    if (measured.method != "tokenize" or not measured.contract_valid
+            or not measured.tokenizer_identity
+            or (prepared.measurement.method == "tokenize"
+                and prepared.measurement.tokenizer_identity != measured.tokenizer_identity)
+            or _violations(whole, candidate, measured)):
+        return None
+    if not fit_output and whole.context_limit is not None:
+        body = json.loads(candidate.wire)
+        output = body.get("max_completion_tokens", body.get("max_tokens", body.get("n_predict", 0)))
+        if measured.prompt_tokens + output + whole.output_reserve + whole.safety_reserve > whole.context_limit:
+            return None
+    rebound = render_fixed_assignment(
+        replace(whole, tokenizer_identity=measured.tokenizer_identity),
+        assignment=certificate.assignment, layout=certificate.layout,
+    )
+    if rebound.wire != candidate.wire:
+        raise FloorRequired("task capacity binding changed the measured wire")
+    trial = Trial(rebound.certificate.assignment_digest, rebound.certificate.body_sha256,
+                  len(rebound.wire), measured, ())
+    return replace(prepared, rendered=rebound, measurement=measured, cap=whole.byte_cap,
+                   trials=(*prepared.trials, trial))
 
 
 def prepare_floor(
@@ -273,7 +367,9 @@ def prepare_floor(
         best = grow_degraded_pages(body, best, max(body.byte_cap, exact_bytes), qualify=qualify_prefix)
         measurement = next(trial.measurement for trial in reversed(trials)
                            if trial.body_sha256 == best.certificate.body_sha256)
-    return prepared(best, measurement, modes)
+    result = prepared(best, measurement, modes)
+    whole = whole_task_candidate(result, original_task=original_task, measure=measure)
+    return whole if whole is not None and qualifies(whole) else result
 
 
 def floor_source_contents(

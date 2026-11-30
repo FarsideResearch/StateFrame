@@ -4040,6 +4040,12 @@ class RequestCapture:
                 boundary_state.phase = "provider_submission"
                 boundary_state.submitted = True
             self._transport_submission_started = True
+            from kernel_length_cutoff import (
+                REASONING_RECOVERY_SUBMISSION,
+                consume_reasoning_recovery,
+                reasoning_recovery_submission,
+            )
+            reasoning_recovery = reasoning_recovery_submission(self, final_wire_body)
             sent = self.journal.emit(
                 "request_submitted", request_id=self.request_id, step=self.step,
                 socket_timeout_s=attempt_timeout, wall_timeout_s=attempt_wall_timeout,
@@ -4060,7 +4066,11 @@ class RequestCapture:
                     key: value for key, value in request_extensions.items()
                     if key != "kv_chunk_reuse"
                 }),
+                **({REASONING_RECOVERY_SUBMISSION: reasoning_recovery}
+                   if reasoning_recovery is not None else {}),
             )
+            if reasoning_recovery is not None:
+                consume_reasoning_recovery(self.journal)
             if attempt == 0:
                 self.journal.emit(
                     "request_body",
@@ -6522,7 +6532,11 @@ class RequestCapture:
                                   endpoint_host=urllib.parse.urlsplit(endpoint).hostname,
                                   model=route.model, overridden_fields=route.overridden_fields,
                                   escalated_from=route.escalated_from, dispatch=False)
-        if os.environ.get("STATEFRAME_PROMPT_CACHE_UNPINNED", "off") == "on":
+        # A bound proposal owns its route. Reusing the solver's slot for an
+        # independent request would mix its cache with parallel proposals.
+        from kernel_request_kind import is_bound_proposal
+        inherit_run_cache = not is_bound_proposal(self, side_call_contract)
+        if inherit_run_cache and os.environ.get("STATEFRAME_PROMPT_CACHE_UNPINNED", "off") == "on":
             body.pop("id_slot", None)
             body["cache_prompt"] = True
         if self.qualified_request is None and side_call_contract is None:
@@ -6570,6 +6584,7 @@ class RequestCapture:
                     candidate,
                     route_slot=route_slot,
                     call_purpose=call_purpose,
+                    inherit_run_cache=inherit_run_cache,
                 )
             except ProviderCapabilityError as error:
                 self.journal.emit(
@@ -6746,6 +6761,7 @@ class RequestCapture:
             try:
                 record = build_qualified_request(
                     self, wire_truth_runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                    provider_capabilities=provider_capabilities,
                 )
             except WireTruthBlocked as blocked:
                 # Preserve the existing single bounded wire-truth replacement.
@@ -7416,7 +7432,7 @@ class RequestCapture:
             kv_chunk_reuse_transport = None
             try:
                 from kernel_kv_chunk_reuse import enabled as kv_chunk_reuse_enabled
-                if kv_chunk_reuse_enabled():
+                if inherit_run_cache and kv_chunk_reuse_enabled():
                     from kernel_kv_chunk_reuse import configure_transport
                     kv_chunk_reuse_transport = configure_transport(
                         body, endpoint, key, capabilities=provider_capabilities,
@@ -8184,6 +8200,16 @@ class RequestCapture:
             # provider owner composes with r120/r121's generic capture path.
             response_extensions = self._request_capture_response_extensions(
                 response, tools=body.get("tools"))
+            from kernel_length_cutoff import (
+                REASONING_CUTOFF_SOURCE,
+                reasoning_cutoff_source,
+                remember_reasoning_cutoff,
+            )
+            cutoff = reasoning_cutoff_source(
+                self, body, response, dialect=provider_capabilities.dialect, origin=provider_origin,
+            )
+            if cutoff is not None:
+                response_extensions[REASONING_CUTOFF_SOURCE] = cutoff
             if os.environ.get("STATEFRAME_DEGENERATION_GUARD", "off").strip().lower() == "on":
                 response_extensions["logical_token_accounting"] = {
                     "prompt_tokens": self.v43g_logical_prompt_tokens,
@@ -8397,6 +8423,8 @@ class RequestCapture:
                     self.journal, accounting,
                     self.prompt_cache_arm or request_arm(body.get("messages", ())))
             self.response_event_id = received["event_id"]
+            if cutoff is not None:
+                remember_reasoning_cutoff(self.journal, received)
             self.transport_attempt_id = sent["event_id"]
             choice = response["choices"][0]
             if isinstance(choice, Mapping):

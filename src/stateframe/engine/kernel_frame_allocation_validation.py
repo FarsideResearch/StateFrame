@@ -320,10 +320,17 @@ def validate_allocation_authority(
     snapshot = getattr(certificate, "snapshot", None)
     source_first = getattr(snapshot, "source_first", False)
     if source_first:
+        # A source-first snapshot carries the effective prompt authority. HERO
+        # may negotiate a larger prompt ceiling when it reserves less output,
+        # so the legacy endpoint default is not an upper bound on this path.
         expected_token_ceiling = snapshot.prompt_limit
+        if retry_limits is not None:
+            expected_token_ceiling = min(
+                expected_token_ceiling, retry_limits.max_prompt_tokens,
+            )
     if (
         runtime.frame_ceiling != capacity["frame_ceiling"]
-        or capacity["token_ceiling"] != expected_token_ceiling
+        or capacity["token_ceiling"] > expected_token_ceiling
         or (source_first and capacity["byte_ceiling"] > snapshot.byte_cap)
         or capacity.get("host_byte_ceiling", HARD_MAX_REQUEST_BYTES)
         != HARD_MAX_REQUEST_BYTES

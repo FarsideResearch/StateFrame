@@ -1551,6 +1551,55 @@ def test_whole_source_and_latest_check_fit_before_optional_history(tmp_path):
     assert [row for row in messages if row["role"] in {"assistant", "tool"}] == exchange
 
 
+@pytest.mark.parametrize("dispatch", [None, "REFUSED_OPEN_REQUIREMENTS", "WITNESS_VERIFICATION_REQUIRED"])
+def test_whole_source_omission_keeps_exact_gated_done_fact(tmp_path, dispatch):
+    from types import SimpleNamespace
+
+    from kernel_stateframe_framefit5 import _volatile_tail_content
+    from kernel_wire_truth_facts import render_fact_messages
+    from kernel_wire_truth_gate import evaluate_wire
+    from kernel_working_set_omission import prepare_omission
+    from kernel_working_set_prepare import Measurement, PreparedCandidate
+    from kernel_working_set_windows import whole_task_windows
+    from test_working_set_envelope_findings import frame_body, history_frame
+
+    code = "def price(quantity):\n    return quantity * 17\n"
+    (tmp_path / "price.py").write_text(code)
+    owner = SimpleNamespace(root=tmp_path, task_row={"files": ["price.py"]})
+    whole, = whole_task_windows(SimpleNamespace(owner=owner), (), (), ())
+    history = history_frame(count=90)
+    history["owner_protocol"]["evidence_pin"] = "scope: price.py"
+    body = frame_body(history)
+    body["tools"] = [{"type": "function", "function": {"name": "done"}}]
+    facts = {"done_dispatch_outcome": dispatch} if dispatch else {}
+    optional = "long-check-receipt " * 600
+    rendered = render_fact_messages({
+        "check_execution_ref": optional,
+        "done_dispatch_outcome": dispatch or "REFUSED_OPEN_REQUIREMENTS",
+    })
+    body["messages"][3:] = [{"role": "user", "content": _volatile_tail_content(
+        None, [row["content"] for row in rendered], 0)}]
+    frozen = replace(snapshot(whole, byte_cap=4200, hero_source_evidence=True, source_first=True),
+                     fixed_body=json.dumps(body).encode(), truth_message_indexes=(3,))
+    prepared, _, _ = prepare_omission(
+        frozen, measure=lambda wire: Measurement(len(wire) // 4, 0, "tokenize"),
+        frame_index=2, newest_suffix=(), original_task=None, done_dispatch_outcome=dispatch)
+
+    assert isinstance(prepared, PreparedCandidate), prepared
+    certificate = prepared.rendered.certificate
+    assert certificate.snapshot.omitted_wire_facts
+    assert len(prepared.wire) <= frozen.byte_cap
+    assert verify_certificate(prepared.wire, certificate)
+    assert dict(certificate.assignment)[whole.key] == "FULL"
+    assert optional.encode() not in prepared.wire
+    assert (b"done_dispatch_outcome:" in prepared.wire) == (dispatch is not None)
+    verdict = evaluate_wire(prepared.wire, {
+        "require_done": True, "certification_complete": False, "has_applied_edit": True,
+        "done_dispatch_outcome": dispatch or "UNCERTIFIED_SUBMIT", "required_facts": facts,
+    })
+    assert verdict.verdict == "PASS", verdict.failed
+
+
 @pytest.mark.parametrize(("reduced_limit", "strict", "meter", "shows_capture"), (
     (1200, False, "stable", False), (20_000, False, "stable", True),
     (20_000, True, "stable", False), (20_000, False, "outage", False),

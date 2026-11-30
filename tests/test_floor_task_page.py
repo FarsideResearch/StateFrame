@@ -143,6 +143,30 @@ def test_guaranteed_floor_pages_complete_authorized_ticket_once(carrier):
 
 
 
+@pytest.mark.parametrize("carrier", ["message", "state"])
+def test_guaranteed_floor_retains_whole_authorized_task_when_it_fits(carrier):
+    from dataclasses import replace
+
+    from kernel_guaranteed_floor import prepare_floor
+    from kernel_stateframe_framefit5 import _state_payload
+    from kernel_working_set_prepare import PreparedCandidate
+
+    _, _, original, snapshot, _ = _ticket_floor_case(carrier)
+    snapshot = replace(snapshot, prompt_limit=64_000, byte_cap=200_000)
+    result = prepare_floor(
+        snapshot, measure=_character_measurement, exact_bytes=snapshot.byte_cap,
+        original_task=original, qualifies=lambda _: True,
+    )
+
+    assert isinstance(result, PreparedCandidate)
+    messages = json.loads(result.wire)["messages"]
+    assert messages[1]["content"] == original
+    assert sum(str(row.get("content") or "").count(original) for row in messages) == 1
+    _, state = _state_payload(next(row for row in messages if row["content"].startswith("[StateFrame]")))
+    assert state["framefit5"]["task"] == {"sha256": hashlib.sha256(original.encode()).hexdigest()}
+    assert "[Task continuation]" not in result.wire.decode()
+
+
 def test_ordinary_task_does_not_gain_a_page_or_change_its_text():
     from kernel_completion_owner import _registry_schemas
     from kernel_guaranteed_floor import _with_task_page
@@ -184,7 +208,7 @@ def _large_public_task(size_bytes: int) -> str:
     return task
 
 
-def _public_task_page_script(interrupt: bool):
+def _public_task_page_script(interrupt: bool, *, context_tokens: int = 65_536, read_prefix: bool = False):
     """Build a public repair sequence that reads the target, edits, checks, and finishes."""
     from stateframe.scripted_endpoint import Script, ScriptStepUnavailable
 
@@ -192,7 +216,7 @@ def _public_task_page_script(interrupt: bool):
         def __init__(self) -> None:
             super().__init__({
                 "model": "scripted",
-                "slots": [65_536],
+                "slots": [context_tokens],
                 "tokenize": {"mode": "ok"},
                 "steps": [
                     {"tool": "read", "arguments": {"path": "shop/pricing.py"}},
@@ -211,8 +235,25 @@ def _public_task_page_script(interrupt: bool):
             self.interrupted = False
             self.waiting = threading.Event()
             self.release = threading.Event()
+            self.task_reads: list[dict[str, object]] = []
 
         def next_call(self, offered: list[str]) -> dict:
+            if read_prefix and len(self.task_reads) < 2:
+                contents = [str(row.get("content") or "") for row in self.requests[-1]["messages"]]
+                task = next((content for content in contents if content.startswith("Task:")), "")
+                route = _TASK_PAGE.search(task)
+                if route is None or "read" not in offered:
+                    raise ScriptStepUnavailable("no callable task continuation was offered")
+                arguments: dict[str, object] = {"path": route[1], "max_chars": 1_024}
+                if self.task_reads:
+                    page = next((content for content in reversed(contents)
+                                 if content.startswith("[Task page]")), "")
+                    cursor = re.search(r"page with cursor=(\S+)", page)
+                    if cursor is None:
+                        raise ScriptStepUnavailable("the issued task page did not have a cursor")
+                    arguments["cursor"] = cursor[1]
+                self.task_reads.append(arguments)
+                return {"tool": "read", "arguments": arguments}
             if self.interrupt and self.position == 2 and not self.interrupted:
                 self.interrupted = True
                 self.waiting.set()
@@ -224,7 +265,7 @@ def _public_task_page_script(interrupt: bool):
     return TaskPageScript()
 
 
-def _serve_public_task_script(script: object):
+def _serve_public_task_script(script: object, *, count_tokens=None):
     from http.server import ThreadingHTTPServer
 
     from stateframe.scripted_endpoint import make_handler
@@ -236,7 +277,7 @@ def _serve_public_task_script(script: object):
             if self.path.rstrip("/").endswith("/tokenize"):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 content = str(json.loads(raw).get("content") or "")
-                count = max(1, len(content) // 5)
+                count = count_tokens(content) if count_tokens else max(1, len(content) // 5)
                 self._send(200, {"tokens": list(range(count))})
                 return
             super().do_POST()
@@ -244,6 +285,26 @@ def _serve_public_task_script(script: object):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def test_long_task_interrupt_wait_reports_early_child_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _timeouts
+    import engine_run
+
+    # Start a known, finite child and wait for its exit before exercising the
+    # interrupt path. Its pipe output remains available for the real diagnosis.
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('EARLY_EXIT_MARKER'); sys.exit(23)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as child:
+        assert child.wait(timeout=_timeouts.scaled(20)) == 23
+        monkeypatch.setattr(engine_run, "start_monitored", lambda *_args, **_kwargs: child)
+        monkeypatch.setattr(_timeouts, "scaled", lambda _seconds: 2.0)
+        with pytest.raises(AssertionError, match="stopped before its target request") as error:
+            test_public_loopback_long_task_route_and_reaches_done(tmp_path, 60_000, 8192, True)
+        assert "EARLY_EXIT_MARKER" in str(error.value)
 
 
 @pytest.mark.host_sandbox
@@ -256,6 +317,7 @@ def test_public_loopback_long_task_route_and_reaches_done(
     from _timeouts import scaled
     from engine_run import run_monitored, start_monitored
     from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
+    from test_checkpoint_b_resume_fidelity import _wait_for_pause
 
     repo = tmp_path / "repo"
     shutil.copytree(ROOT / "examples/discount_bug", repo)
@@ -292,7 +354,9 @@ def test_public_loopback_long_task_route_and_reaches_done(
                 text=True, run_dir=run_dir, expected_seconds=scaled(900),
                 step="long authorized task interrupted run",
             )
-            assert script.waiting.wait(scaled(900)), "run did not reach the held test request"
+            _wait_for_pause(
+                script.waiting, process, scaled(900), "long authorized task interrupt",
+            )
             assert len(script.requests) == 3
             children = subprocess.check_output(
                 ["pgrep", "-P", str(process.pid)], text=True,
@@ -365,3 +429,91 @@ def test_public_loopback_long_task_route_and_reaches_done(
 
             if task_page:
                 assert all(task not in value for value in string_values(state))
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("mode", ["implicit-hero", "explicit-output", "small-window", "explicit-prompt"])
+def test_native_whole_task_uses_hero_reserve_only_when_negotiable(tmp_path, mode):
+    from _journal import measurement_events
+    from _stateframe_home import isolated_stateframe_home
+    from engine_run import run_monitored
+
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "examples/discount_bug", repo)
+    final_requirement = "Keep zero-percent purchases at their original price."
+    task = _large_public_task(12_000) + "\n\n" + final_requirement
+    task_file = tmp_path / "task.txt"
+    task_file.write_text(task, encoding="utf-8")
+    run_dir = tmp_path / "run"
+    window = 32_768 if mode == "small-window" else 65_536
+    script = _public_task_page_script(False, context_tokens=window, read_prefix=mode == "small-window")
+
+    def prompt_tokens(content):
+        if final_requirement in content:
+            return 32_000
+        return max(1, len(content) // 5)
+
+    server = _serve_public_task_script(script, count_tokens=prompt_tokens)
+    endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("STATEFRAME_") and not key.startswith("LLAMA_CPP_TOKENIZE")}
+    environment.update(
+        PYTHONPATH=str(ROOT / "src"), STATEFRAME_HOME=isolated_stateframe_home(),
+        STATEFRAME_CONTEXT_TOKENS=str(window), STATEFRAME_WORKING_SET_ALLOCATOR="on",
+        STATEFRAME_HERO_SOURCE_EVIDENCE="on",
+        STATEFRAME_SPEC_OBLIGATIONS="off", STATEFRAME_SPEC_WITNESSES="off",
+    )
+    if mode == "explicit-prompt":
+        environment["STATEFRAME_PROMPT_BUDGET"] = "28512"
+    elif mode == "explicit-output":
+        environment["STATEFRAME_HERO_OUTPUT_TOKENS"] = "17000"
+    try:
+        completed = run_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+             "--task", f"@{task_file}", "--endpoint", endpoint, "--model", "scripted",
+             "--run-dir", str(run_dir), "--test-python", sys.executable,
+             "--max-turns", "10", "--no-run-env", "--quiet", "--json"],
+            env=environment, run_dir=run_dir, check=False, expected_seconds=120,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    script.assert_consumed()
+    raw = (run_dir / "wire" / "0001.request.json").read_bytes()
+    wire = json.loads(raw)
+    if mode == "small-window":
+        first, second = script.task_reads
+        assert first["path"] == second["path"]
+        assert "cursor" not in first and second["cursor"]
+        reply = json.loads((run_dir / "wire" / "0003.request.json").read_bytes())
+        assert any(str(row.get("content") or "").startswith("[Task page]")
+                   for row in reply["messages"] if row.get("role") == "tool")
+    task_row = next(row["content"] for row in wire["messages"]
+                    if str(row.get("content", "")).startswith("Task:"))
+    paged = mode in {"small-window", "explicit-prompt"}
+    assert ("[Task continuation]" in task_row) == paged
+    if paged:
+        assert task not in task_row
+        path = _TASK_PAGE.search(task_row)[1]
+        assert path in task_row
+    else:
+        assert task in task_row
+        assert task_row.count(task) == 1
+    all_text = "\n".join(str(row.get("content") or "") for row in wire["messages"])
+    assert "[Current source: shop/pricing.py]" in all_text
+    assert "[Current source: tests/test_pricing.py]" in all_text
+    assert "[Public check output]" in all_text
+    capacity = next(row for row in measurement_events(run_dir)
+                    if row.get("kind") == "working_set_capacity"
+                    and row.get("body_sha256") == hashlib.sha256(raw).hexdigest())
+    assert capacity["measurement_method"] == "tokenize"
+    assert capacity["output_tokens"] == wire["max_tokens"]
+    assert capacity["prompt_tokens"] + capacity["output_tokens"] + capacity["margin_tokens"] <= window
+    if paged:
+        assert capacity["prompt_tokens"] <= capacity["prompt_limit"] <= 28_512
+    else:
+        assert 28_512 < capacity["prompt_tokens"] <= capacity["prompt_limit"]
+        assert 16_000 <= capacity["output_tokens"] < 48_000
+        if mode == "explicit-output":
+            assert capacity["output_tokens"] == 17_000

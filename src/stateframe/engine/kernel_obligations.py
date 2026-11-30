@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -72,6 +73,7 @@ class ObligationKind(str, Enum):
     ORACLE = "oracle"
     UNIT = "unit"
     CONTRACT = "contract"
+    SPEC = "spec"
 
 
 # Compatibility aliases make the state vocabulary easy to discover for
@@ -83,6 +85,7 @@ _KIND_ORDER = {
     ObligationKind.ORACLE.value: 0,
     ObligationKind.UNIT.value: 1,
     ObligationKind.CONTRACT.value: 2,
+    ObligationKind.SPEC.value: 3,
 }
 _GREEN_RESULTS = frozenset(
     {
@@ -242,8 +245,12 @@ def _result_class(record: Mapping[str, object]) -> str:
     return ""
 
 
-def _state_for_result(value: object) -> ObligationState | None:
+def _state_for_result(
+    value: object, *, allow_partial_pass: bool = False,
+) -> ObligationState | None:
     result = _normal(value)
+    if result == "PARTIAL_PASS" and allow_partial_pass:
+        return ObligationState.SATISFIED
     if result in _GREEN_RESULTS:
         return ObligationState.SATISFIED
     if result in _MISSING_RESULTS:
@@ -353,7 +360,50 @@ def _full_selector(record: Mapping[str, object], selectors: Sequence[str]) -> bo
     return any(item.endswith(".py") and "::" not in item for item in selectors)
 
 
-def _failure_tail(record: Mapping[str, object]) -> str:
+def _check_output_failure_text(
+    record: Mapping[str, object], check_outputs: Mapping[str, object] | None,
+) -> str:
+    handle = _text(record.get("check_output_receipt") or record.get("full_output_handle"))
+    if not handle or not isinstance(check_outputs, Mapping):
+        return ""
+    output = check_outputs.get(handle)
+    if not isinstance(output, Mapping):
+        return ""
+    streams = tuple(
+        _text(output.get(name))
+        for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+        if _text(output.get(name))
+    )
+    combined = "\n".join(streams)
+    if not combined or not _FAILED_SELECTOR.search(combined):
+        return ""
+
+    expected_identity = _text(record.get("failure_identity"))
+    if expected_identity:
+        from kernel_tool_call_loop_breaker import failing_test_identity
+
+        compact_output = _text(record.get("detail") or record.get("test_output"))
+        identity_source = compact_output or (
+            f"CHECK_FAILURE_SUMMARY exit=1 full_output_handle={handle}"
+        )
+        observed_identity = failing_test_identity(identity_source, check_outputs=check_outputs)
+        if observed_identity != expected_identity:
+            return ""
+    return combined
+
+
+def _check_output_failure_tail(
+    record: Mapping[str, object], check_outputs: Mapping[str, object] | None,
+) -> str:
+    return _clip(_check_output_failure_text(record, check_outputs))
+
+
+def _failure_tail(
+    record: Mapping[str, object], *, check_outputs: Mapping[str, object] | None = None,
+) -> str:
+    resolved = _check_output_failure_tail(record, check_outputs)
+    if resolved:
+        return resolved
     for field_name in (
         "first_failing_atom",
         "failing_atom",
@@ -389,10 +439,25 @@ def _failure_tail(record: Mapping[str, object]) -> str:
     return ""
 
 
-def _failed_selectors(record: Mapping[str, object], tail: str) -> tuple[str, ...]:
+def _failed_selectors(
+    record: Mapping[str, object], tail: str,
+    check_outputs: Mapping[str, object] | None = None,
+) -> tuple[str, ...]:
     """Extract explicit pytest failure node IDs from receipt evidence."""
 
     sources: list[str] = [tail]
+    full_output = _check_output_failure_text(record, check_outputs)
+    if full_output:
+        sources.append(full_output)
+    sources.extend(
+        output_text
+        for output in _spec_check_output_rows(record, check_outputs)
+        if (output_text := "\n".join(
+            _text(output.get(name))
+            for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+            if _text(output.get(name))
+        ))
+    )
     for field_name in (
         "first_failing_atom",
         "failing_atom",
@@ -437,6 +502,109 @@ def _failed_selectors(record: Mapping[str, object], tail: str) -> tuple[str, ...
             path, node = selector.split("::", 1)
             selectors.append(f"{path}::{node.split('[', 1)[0]}")
     return _dedupe(selectors)
+
+
+def _spec_pytest_result_counts(
+    record: Mapping[str, object], tail: str,
+    check_outputs: Mapping[str, object] | None = None,
+) -> dict[str, int] | None:
+    """Return complete pytest summary counts when the receipt proves them."""
+    raw_counts = record.get("counts")
+    if isinstance(raw_counts, Mapping):
+        normalized: dict[str, int] = {}
+        for target, names in (
+            ("passed", ("passed",)),
+            ("failed", ("failed",)),
+            ("errors", ("errors", "error", "errored")),
+            ("skipped", ("skipped",)),
+            ("xfailed", ("xfailed",)),
+            ("xpassed", ("xpassed",)),
+        ):
+            value = next((raw_counts[name] for name in names if name in raw_counts), None)
+            if type(value) is int and value >= 0:
+                normalized[target] = value
+        if ("passed" in normalized and "failed" in normalized) or any(
+            normalized.get(name, 0) > 0
+            for name in ("errors", "skipped", "xfailed", "xpassed")
+        ):
+            return normalized
+
+    sources = [tail]
+    full_output = _check_output_failure_text(record, check_outputs)
+    if full_output:
+        sources.append(full_output)
+    for field_name in ("output_tail", "test_output", "observation", "stdout", "stderr"):
+        value = _text(record.get(field_name))
+        if value:
+            sources.append(value)
+    count_pattern = re.compile(
+        r"(?<![A-Za-z0-9_])(?P<count>\d+)\s+"
+        r"(?P<status>passed|failed|errors?|errored|skipped|xfailed|xpassed)\b",
+        re.IGNORECASE,
+    )
+    duration_pattern = re.compile(
+        r"\bin\s+(?:\d+(?:\.\d+)?s|<duration>)(?:\s|['\"]|$)", re.IGNORECASE
+    )
+
+    def parse_summary(source_values: Sequence[str]) -> dict[str, int] | None:
+        for source in source_values:
+            for line in reversed(source.splitlines()):
+                if not duration_pattern.search(line):
+                    continue
+                matches = tuple(count_pattern.finditer(line))
+                if not matches:
+                    continue
+                counts: dict[str, int] = {}
+                for match in matches:
+                    status = match.group("status").lower()
+                    if status in {"error", "errors", "errored"}:
+                        status = "errors"
+                    counts[status] = int(match.group("count"))
+                if counts:
+                    return counts
+        return None
+
+    handles = _dedupe(
+        _text(value)
+        for value in (
+            *_values(record.get("check_receipt_ids")),
+            record.get("check_output_receipt"),
+            record.get("full_output_handle"),
+        )
+    )
+    if len(handles) > 1 and isinstance(check_outputs, Mapping):
+        aggregate: dict[str, int] = {}
+        complete = True
+        for handle in handles:
+            output = check_outputs.get(handle)
+            if not isinstance(output, Mapping):
+                complete = False
+                break
+            output_sources = [
+                _text(output.get(name))
+                for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+                if _text(output.get(name))
+            ]
+            parsed = parse_summary(output_sources)
+            if parsed is None:
+                complete = False
+                break
+            for name, count in parsed.items():
+                aggregate[name] = aggregate.get(name, 0) + count
+        if complete and aggregate:
+            return aggregate
+
+    parsed = parse_summary(sources)
+    if parsed:
+        return parsed
+    return None
+
+
+def pytest_all_selected_passed(record: Mapping[str, object]) -> bool:
+    """Whether the native result counts certify that every executed case passed."""
+    counts = _spec_pytest_result_counts(record, _text(record.get("runner_tail")))
+    return (counts is not None and counts.get("passed", 0) > 0
+            and not any(value for key, value in counts.items() if key != "passed"))
 
 
 def _reason(record: Mapping[str, object]) -> str:
@@ -1105,6 +1273,44 @@ def _compile_event(graph: ObligationGraph, event: str) -> Record:
     }
 
 
+_SPEC_METADATA_FIELDS = (
+    "clause", "obligation", "check", "depends_on", "files", "source", "why", "kind",
+)
+
+
+def _spec_metadata_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool)):
+        return _text(value)
+    return json.dumps(
+        _canonical(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _spec_obligation(value: object) -> Obligation:
+    record = _mapping(value)
+    if record is None:
+        raise TypeError("spec obligations must be mappings or expose to_dict()")
+    key = _text(record.get("id"))
+    if not key:
+        raise ValueError("spec obligation id must not be empty")
+    metadata = tuple(
+        (field_name, _spec_metadata_value(record[field_name]))
+        for field_name in _SPEC_METADATA_FIELDS
+        if field_name in record
+    )
+    return Obligation(
+        key=key,
+        kind=ObligationKind.SPEC,
+        state=ObligationState.UNKNOWN,
+        metadata=metadata,
+    )
+
+
 def compile_obligation_graph(
     task: Mapping[str, object],
     *,
@@ -1113,6 +1319,7 @@ def compile_obligation_graph(
     unit_plan: object | None = None,
     include_units: bool | None = None,
     include_contract: bool | None = None,
+    spec: Sequence[object] = (),
 ) -> ObligationGraph:
     """Compile a stable graph from a task row, oracle IDs, plan, and contract.
 
@@ -1200,6 +1407,16 @@ def compile_obligation_graph(
                 compile_gaps.append("contract-empty")
             obligations.extend(contract_obligations)
 
+    compiled_spec: list[Obligation] = []
+    seen_spec_ids: set[str] = set()
+    for item in spec:
+        compiled = _spec_obligation(item)
+        if compiled.key in seen_spec_ids:
+            raise ValueError(f"duplicate spec obligation id: {compiled.key}")
+        seen_spec_ids.add(compiled.key)
+        compiled_spec.append(compiled)
+    obligations.extend(compiled_spec)
+
     source_kind = _source_kind(task, creative, build, bool(resolved_oracle_ids))
     graph = ObligationGraph(
         task_id=task_id,
@@ -1214,6 +1431,570 @@ def compile_obligation_graph(
 build_obligation_graph = compile_obligation_graph
 compile_graph = compile_obligation_graph
 compile_obligations = compile_obligation_graph
+
+
+def _spec_test_tree_path(value: object) -> str:
+    path = _path(_text(value))
+    raw_parts = path.split("/")
+    if ".." in raw_parts:
+        return ""
+    parts = tuple(part for part in raw_parts if part not in {"", "."})
+    if not path.endswith(".py") or "tests" not in parts:
+        return ""
+    return "/".join(parts)
+
+
+def _spec_test_cases(
+    test_files: Mapping[str, str],
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    """Collect pytest-discoverable test functions from supplied test-tree files."""
+
+    cases: list[tuple[str, str, str, str, str]] = []
+    for raw_path, source in test_files.items():
+        path = _spec_test_tree_path(raw_path)
+        if not path or not isinstance(source, str):
+            continue
+        try:
+            tree = ast.parse(source, filename=path)
+        except (SyntaxError, ValueError):
+            continue
+        functions: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.append((node, ""))
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                functions.extend(
+                    (member, node.name)
+                    for member in node.body
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+        for function, class_name in functions:
+            if not function.name.startswith("test"):
+                continue
+            docstring = ast.get_docstring(function, clean=False) or ""
+            cases.append((path, class_name, function.name, source, docstring))
+    return tuple(cases)
+
+
+def _spec_citation_matches(identifier: str, test_name: str, test_source: str,
+                           test_path: str = "") -> bool:
+    return re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(identifier)}(?![A-Za-z0-9])",
+        f"{test_path}\n{test_name}\n{test_source}",
+    ) is not None
+
+
+def _spec_case_matches_selector(
+    case: tuple[str, str, str, str, str], selector: str, *, include_suite: bool
+) -> bool:
+    path, class_name, function_name, _, _ = case
+    candidate = _path(selector)
+    if "::" not in candidate:
+        if candidate.endswith(".py"):
+            return (
+                include_suite
+                and bool(_spec_test_tree_path(candidate))
+                and _paths_equivalent(path, candidate)
+            )
+        if candidate.startswith("test") and function_name == candidate.split("[", 1)[0]:
+            return True
+        return False
+    selected_path, *nodes = candidate.split("::")
+    if (
+        not _spec_test_tree_path(selected_path)
+        or not _paths_equivalent(path, selected_path)
+    ):
+        return False
+    if not nodes:
+        return include_suite
+    selected_function = nodes[-1].split("[", 1)[0]
+    if selected_function.startswith("test"):
+        return function_name == selected_function and (
+            len(nodes) == 1 or class_name == nodes[-2]
+        )
+    return include_suite and class_name == selected_function
+
+
+def _spec_directory_selector(selector: str) -> str:
+    """Return a tests-tree directory selector, excluding test function names."""
+    candidate = _path(selector).rstrip("/")
+    if not candidate or "::" in candidate or candidate.endswith(".py"):
+        return ""
+    parts = candidate.split("/")
+    if ".." in parts:
+        return ""
+    test_indexes = [index for index, part in enumerate(parts) if part == "tests"]
+    if not test_indexes:
+        return ""
+    return candidate
+
+
+def _extract_spec_receipt_selectors(record: Mapping[str, object]) -> tuple[str, ...]:
+    """Add spec-only execution scope without changing legacy graph replay."""
+    values = list(_extract_selectors(record))
+    intent = _text(record.get("intent"))
+    if _kind(record.get("kind", record.get("type"))) == "test" and intent:
+        # Persisted native receipts retain the bounded run_tests target as intent,
+        # while their live in-memory form can also carry structured selectors.
+        # Split shell-quoted target tokens to recover every node in a multi-selector
+        # action; the unsplit string is not itself a usable selector.
+        values = [value for value in values if value != intent]
+        try:
+            intent_selectors = shlex.split(intent)
+        except ValueError:
+            intent_selectors = ()
+        values.extend(
+            value for value in intent_selectors
+            if _is_selector(value) or _spec_directory_selector(value)
+        )
+    if "selector_scope" in record:
+        values.extend(_text(item) for item in _values(record["selector_scope"]))
+    if (_kind(record.get("kind", record.get("type"))) == "test"
+            and _spec_directory_selector(intent)):
+        values.append(intent)
+    return _dedupe(values)
+
+
+def _spec_case_matches_scope(
+    case: tuple[str, str, str, str, str], selector: str, *, include_suite: bool
+) -> bool:
+    directory = _spec_directory_selector(selector)
+    if directory:
+        path = case[0]
+        return path == directory or path.startswith(directory + "/")
+    filtered = _spec_filtered_k_scope(selector)
+    if filtered is not None:
+        selected_path, expression = filtered
+        if (not _spec_test_tree_path(selected_path)
+                or not _paths_equivalent(case[0], selected_path)):
+            return False
+        # Native pytest receipts preserve this structured marker for a bare -k
+        # expression. Pytest treats a simple expression as a case-insensitive
+        # substring over the collected node name, so include every expanded
+        # sibling within the recorded file scope.
+        node_name = " ".join(value for value in case[1:3] if value)
+        return bool(expression.strip()) and expression.strip().casefold() in node_name.casefold()
+    return _spec_case_matches_selector(case, selector, include_suite=include_suite)
+
+
+def _spec_filtered_k_scope(selector: object) -> tuple[str, str] | None:
+    match = re.fullmatch(r"(.+?)::filtered\[-k=(.+)\]", _path(_text(selector)))
+    return match.groups() if match is not None else None
+
+
+def _spec_check_output_rows(
+    record: Mapping[str, object],
+    check_outputs: Mapping[str, object] | None,
+) -> tuple[Mapping[str, object], ...]:
+    if not isinstance(check_outputs, Mapping):
+        return ()
+    handles = _dedupe(
+        _text(value)
+        for value in (
+            *_values(record.get("check_receipt_ids")),
+            record.get("check_output_receipt"),
+            record.get("full_output_handle"),
+        )
+    )
+    matched = [
+        output for handle in handles
+        if isinstance((output := check_outputs.get(handle)), Mapping)
+    ]
+    matched_ids = {id(output) for output in matched}
+    action_selectors = _extract_spec_receipt_selectors(record)
+    bare_selectors = {
+        selector for selector in action_selectors
+        if selector.startswith("test_") and "/" not in selector and "::" not in selector
+    }
+
+    def output_selectors(output: Mapping[str, object]) -> tuple[str, ...]:
+        return _dedupe(
+            _text(value)
+            for value in (
+                output.get("selector"), *_values(output.get("selector_scope"))
+            )
+        )
+
+    def matches_action_selector(action_selector: str, output_selector: str) -> bool:
+        requested = _path(action_selector).rstrip("/")
+        observed = _path(output_selector).rstrip("/")
+        if not requested or not observed:
+            return False
+        if observed == requested or observed.startswith(requested + "::"):
+            return True
+        if "::" not in requested:
+            requested_directory = _spec_directory_selector(requested)
+            observed_path = observed.split("::", 1)[0]
+            if requested_directory:
+                return observed_path.startswith(requested_directory + "/")
+            requested_path = _spec_test_tree_path(requested)
+            observed_path = _spec_test_tree_path(observed_path)
+            return bool(
+                requested_path and observed_path
+                and _paths_equivalent(requested_path, observed_path)
+            )
+        return False
+
+    def candidates_for(action_selector: str, upper_sequence: int | None) -> list[Mapping[str, object]]:
+        candidates: list[Mapping[str, object]] = []
+        for output in check_outputs.values():
+            if not isinstance(output, Mapping) or id(output) in matched_ids:
+                continue
+            sequence = output.get("sequence")
+            if type(sequence) is not int or (
+                upper_sequence is not None and sequence > upper_sequence
+            ):
+                continue
+            observed_selectors = output_selectors(output)
+            if not any(
+                matches_action_selector(action_selector, observed)
+                for observed in observed_selectors
+            ):
+                continue
+            if action_selector in bare_selectors and not any(
+                _spec_filtered_k_scope(scope) is not None
+                for value in _values(output.get("selector_scope"))
+                if (scope := _text(value))
+            ):
+                continue
+            candidates.append(output)
+
+        requested = _path(action_selector).rstrip("/")
+        exact = [
+            output for output in candidates
+            if any(_path(observed).rstrip("/") == requested
+                   for observed in output_selectors(output))
+        ]
+        return exact or candidates
+
+    # Check receipts use journal event sequences; action ``turn`` values are a
+    # separate counter. Anchor sibling recovery to the action's referenced last
+    # child, then take the latest matching receipt for each earlier selector.
+    anchor_sequences = [
+        output["sequence"] for output in matched
+        if type(output.get("sequence")) is int
+    ]
+    if not anchor_sequences and action_selectors:
+        final_candidates = candidates_for(action_selectors[-1], None)
+        anchor_sequences = [
+            output["sequence"] for output in final_candidates
+            if type(output.get("sequence")) is int
+        ]
+    upper_sequence = max(anchor_sequences) if anchor_sequences else None
+
+    for action_selector in action_selectors:
+        if any(
+            _path(action_selector).rstrip("/") == _path(observed).rstrip("/")
+            for output in matched
+            for observed in output_selectors(output)
+        ):
+            continue
+        candidates = candidates_for(action_selector, upper_sequence)
+        if not candidates:
+            continue
+        latest_sequence = max(
+            output["sequence"] for output in candidates
+            if type(output.get("sequence")) is int
+        )
+        for output in candidates:
+            if output.get("sequence") == latest_sequence:
+                matched.append(output)
+                matched_ids.add(id(output))
+
+    return tuple(sorted(
+        matched,
+        key=lambda output: output.get("sequence")
+        if type(output.get("sequence")) is int else -1,
+    ))
+
+
+def _spec_full_suite(record: Mapping[str, object]) -> bool:
+    intent = _normal(record.get("intent"))
+    return intent == "BARE_RUN" or _full_selector(record, ())
+
+
+def _spec_per_test_results(
+    record: Mapping[str, object],
+) -> tuple[tuple[str, ObligationState], ...]:
+    """Read optional node-level results without treating suite summaries as node results."""
+    entries: list[tuple[str, ObligationState]] = []
+    selector_fields = ("selector", "nodeid", "test_id", "test_selector", "test_name", "name")
+    result_fields = ("result", "result_class", "status", "outcome", "state")
+
+    def add(selector: object, result: object) -> None:
+        selected = _text(selector)
+        state = _state_for_result(result, allow_partial_pass=True)
+        if selected and state is not None:
+            entries.append((selected, state))
+
+    def add_record(value: object) -> None:
+        if isinstance(value, Mapping):
+            selector = next((value[name] for name in selector_fields if _text(value.get(name))), None)
+            result = next((value[name] for name in result_fields if _text(value.get(name))), None)
+            if selector is not None and result is not None:
+                add(selector, result)
+            else:
+                for selector, result in value.items():
+                    add(selector, result)
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            for item in value:
+                add_record(item)
+
+    for field_name in (
+        "per_test_results", "test_results", "node_results", "test_case_results",
+        "pytest_results", "test_outcomes",
+    ):
+        if field_name in record:
+            add_record(record[field_name])
+    return tuple(entries)
+
+
+def _spec_case_result(
+    case: tuple[str, str, str, str, str],
+    entries: Sequence[tuple[str, ObligationState]],
+) -> ObligationState | None:
+    matched = {
+        state for selector, state in entries
+        if _spec_case_matches_selector(case, selector, include_suite=False)
+    }
+    if len(matched) == 1:
+        return next(iter(matched))
+    if len(matched) > 1:
+        return ObligationState.UNKNOWN
+    return None
+
+
+def _spec_check_output_results(
+    record: Mapping[str, object],
+    cases: Sequence[tuple[str, str, str, str, str]],
+    check_outputs: Mapping[str, object] | None,
+) -> dict[tuple[str, str, str, str, str], ObligationState]:
+    """Project linked host check receipts onto their selected in-world test cases."""
+    outcomes: dict[tuple[str, str, str, str, str], ObligationState] = {}
+    for output in _spec_check_output_rows(record, check_outputs):
+        selector = _text(output.get("selector"))
+        state = _state_for_result(
+            output.get("status"), allow_partial_pass=True,
+        ) or _state_for_result(output.get("outcome"), allow_partial_pass=True)
+        if not selector or state not in {
+            ObligationState.SATISFIED, ObligationState.MISSING,
+        }:
+            continue
+        output_scopes = tuple(
+            _text(value) for value in _values(output.get("selector_scope"))
+        )
+        record_filtered_scopes = tuple(
+            scope for value in _values(record.get("selector_scope"))
+            if (scope := _text(value)) and _spec_filtered_k_scope(scope) is not None
+        )
+        # Automatic verification retains the enclosing action scope on each
+        # child receipt. A concrete pytest selector only proves its own child.
+        concrete_child = (_spec_test_tree_path(selector.split("::", 1)[0])
+                          or _spec_directory_selector(selector))
+        scopes = ((selector,) if concrete_child else
+                  _dedupe((*output_scopes, *record_filtered_scopes, selector)))
+        selected = tuple(
+            case for case in cases
+            if any(_spec_case_matches_scope(case, scope, include_suite=True)
+                   for scope in scopes)
+        )
+        if state is ObligationState.SATISFIED:
+            summary_tail = "\n".join(
+                _text(output.get(name))
+                for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+                if _text(output.get(name))
+            )
+            summary_counts = _spec_pytest_result_counts(output, summary_tail)
+            if summary_counts is not None and any(
+                summary_counts.get(name, 0) > 0
+                for name in ("skipped", "xfailed", "xpassed")
+            ):
+                # Aggregate green output does not prove a skipped or expected-failure
+                # sibling passed. Without node-level results, leave this scope open.
+                for case in selected:
+                    outcomes.setdefault(case, ObligationState.UNKNOWN)
+                continue
+            for case in selected:
+                outcomes[case] = state
+            continue
+
+        output_text = "\n".join(
+            _text(output.get(name))
+            for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+            if _text(output.get(name))
+        )
+        failures = _failed_selectors({}, output_text)
+        failed_cases = {
+            case for case in selected
+            if any(_spec_case_matches_selector(case, failed, include_suite=False)
+                   for failed in failures)
+        }
+        if failed_cases:
+            for case in failed_cases:
+                outcomes[case] = ObligationState.MISSING
+        elif len(selected) == 1:
+            # A red file receipt names its sole collected in-world test by scope.
+            outcomes[selected[0]] = ObligationState.MISSING
+    return outcomes
+
+
+def _spec_receipt_cases(
+    record: Mapping[str, object],
+    cases: Sequence[tuple[str, str, str, str, str]],
+    state: ObligationState,
+    tail: str,
+    check_outputs: Mapping[str, object] | None = None,
+) -> tuple[tuple[tuple[str, str, str, str, str], ObligationState], ...]:
+    full_run = _spec_full_suite(record)
+    empty_run_selectors = {"BARE", "BARE_RUN", "FULL", "FULL_SELECTOR", "FULL_SUITE", "ALL"}
+    selectors = tuple(
+        selector for selector in _extract_spec_receipt_selectors(record)
+        if not (full_run and _normal(selector) in empty_run_selectors)
+    )
+    check_scopes = tuple(
+        scope
+        for output in _spec_check_output_rows(record, check_outputs)
+        for value in _values(output.get("selector_scope"))
+        if (scope := _text(value)) and _spec_filtered_k_scope(scope) is not None
+    )
+    selectors = _dedupe((*selectors, *check_scopes))
+    full_suite = not selectors and full_run
+    if not selectors and not full_suite:
+        return ()
+    failures = (
+        _failed_selectors(record, tail, check_outputs)
+        if state is ObligationState.MISSING else ()
+    )
+    node_results = _spec_per_test_results(record)
+    check_output_results = _spec_check_output_results(record, cases, check_outputs)
+    scopes = selectors or ("",)
+    selected: list[tuple[str, str, str, str, str]] = []
+    selected_set: set[tuple[str, str, str, str, str]] = set()
+    outcomes: dict[tuple[str, str, str, str, str], ObligationState] = {}
+    for selector in scopes:
+        candidate = _path(selector).rstrip("/")
+        directory = bool(_spec_directory_selector(selector))
+        selected_node = candidate.split("::")[-1].split("[", 1)[0]
+        broad_selector = (not selected_node.startswith("test")
+                          if "::" in candidate
+                          else candidate.endswith(".py") or directory
+                          or not candidate.startswith("test"))
+        scope_matches = tuple(
+            case for case in cases
+            if (not selector and full_suite)
+            or _spec_case_matches_scope(
+                case, selector, include_suite=True,
+            )
+        )
+        for case in scope_matches:
+            if case not in selected_set:
+                selected_set.add(case)
+                selected.append(case)
+        if node_results:
+            # A node-result inventory is explicit coverage evidence. Do not
+            # infer results for collected tests absent from that inventory.
+            for case in scope_matches:
+                outcome = _spec_case_result(case, node_results)
+                if outcome is not None:
+                    outcomes[case] = outcome
+        elif check_output_results:
+            for case in scope_matches:
+                outcome = check_output_results.get(case)
+                if outcome is not None:
+                    outcomes[case] = outcome
+        elif state is ObligationState.MISSING:
+            if failures:
+                # A suite-level RED is not a per-node result. Attribute named
+                # failures here; complete passing coverage is inferred below.
+                continue
+            if not broad_selector:
+                for case in scope_matches:
+                    outcomes[case] = state
+            elif not full_suite and candidate.endswith(".py"):
+                # A targeted file-level red receipt without node IDs is itself
+                # evidence that the selected file is red.
+                for case in scope_matches:
+                    outcomes[case] = state
+        else:
+            for case in scope_matches:
+                outcomes[case] = state
+
+    if state is ObligationState.MISSING and not node_results and failures:
+        failing_cases = {
+            case for case in selected
+            if any(_spec_case_matches_selector(case, failed, include_suite=False)
+                   for failed in failures)
+        }
+        for case in failing_cases:
+            outcomes[case] = ObligationState.MISSING
+
+        counts = _spec_pytest_result_counts(record, tail, check_outputs)
+        if counts is not None:
+            passed_count = counts.get("passed")
+            failed_count = counts.get("failed", len(failing_cases))
+            other_count = sum(
+                counts.get(name, 0)
+                for name in ("errors", "skipped", "xfailed", "xpassed")
+            )
+            if (passed_count is not None and passed_count > 0
+                    and failed_count == len(failing_cases)
+                    and other_count == 0
+                    and passed_count + failed_count == len(selected)):
+                for case in selected:
+                    if case not in failing_cases:
+                        outcomes[case] = ObligationState.SATISFIED
+
+        # A multi-selector action can end with an unrelated passing child. Use
+        # each linked red child's own scope and summary so its passing siblings
+        # are not lost behind that final child's counts.
+        for output in _spec_check_output_rows(record, check_outputs):
+            output_state = _state_for_result(
+                output.get("status"), allow_partial_pass=True,
+            ) or _state_for_result(output.get("outcome"), allow_partial_pass=True)
+            if output_state is not ObligationState.MISSING:
+                continue
+            output_text = "\n".join(
+                _text(output.get(name))
+                for name in ("stdout", "stderr", "assertion_context", "runner_tail")
+                if _text(output.get(name))
+            )
+            output_scopes = _dedupe(
+                _text(value)
+                for value in (
+                    *_values(output.get("selector_scope")), output.get("selector"),
+                )
+            )
+            output_selected = tuple(
+                case for case in selected
+                if any(
+                    _spec_case_matches_scope(case, scope, include_suite=True)
+                    for scope in output_scopes
+                )
+            )
+            output_failures = _failed_selectors({}, output_text)
+            output_failing_cases = {
+                case for case in output_selected
+                if any(_spec_case_matches_selector(case, failed, include_suite=False)
+                       for failed in output_failures)
+            }
+            output_counts = _spec_pytest_result_counts(output, output_text)
+            if output_counts is None or not output_failing_cases:
+                continue
+            output_passed = output_counts.get("passed")
+            output_failed = output_counts.get("failed")
+            output_other = sum(
+                output_counts.get(name, 0)
+                for name in ("errors", "skipped", "xfailed", "xpassed")
+            )
+            if (output_passed is not None and output_passed > 0
+                    and output_failed == len(output_failing_cases)
+                    and output_other == 0
+                    and output_passed + output_failed == len(output_selected)):
+                for case in output_selected:
+                    if case not in output_failing_cases:
+                        outcomes[case] = ObligationState.SATISFIED
+
+    return tuple((case, outcomes[case]) for case in selected if case in outcomes)
 
 
 def _copy_obligation(
@@ -1320,6 +2101,9 @@ def _explicit_outcomes(
 ) -> tuple[tuple[str, ObligationState, str, str], ...]:
     outcomes: list[tuple[str, ObligationState, str, str]] = []
     default_state = _state_for_result(result) or ObligationState.UNKNOWN
+    spec_keys = {
+        item.key for item in graph.obligations if item.kind is ObligationKind.SPEC
+    }
 
     def add(
         value: object, state: ObligationState, hint: str = "", *, skip_oracle: bool = False
@@ -1335,6 +2119,8 @@ def _explicit_outcomes(
                 local_reason = _text(details.get("reason", details.get("na_reason"))) or local_reason
                 local_tail = _failure_tail(details) or local_tail
             for key in _resolve_obligation_keys(graph, raw, hint):
+                if key in spec_keys:
+                    continue
                 if skip_oracle and key.startswith("oracle:"):
                     continue
                 outcomes.append((key, local_state, local_reason, local_tail))
@@ -1375,6 +2161,8 @@ def _explicit_outcomes(
             detail_mapping = _mapping(detail)
             local_reason = _reason(detail_mapping) if detail_mapping is not None else _text(detail)
             for key in keys:
+                if key in spec_keys:
+                    continue
                 outcomes.append((key, ObligationState.NOT_APPLICABLE, local_reason, ""))
     if "obligation" in record:
         add(record["obligation"], default_state)
@@ -1392,6 +2180,8 @@ def _explicit_outcomes(
                 local_reason = _text(details.get("reason")) or local_reason
                 local_tail = _failure_tail(details) or local_tail
             for key in _resolve_obligation_keys(graph, raw):
+                if key in spec_keys:
+                    continue
                 outcomes.append((key, local_state, local_reason, local_tail))
     return tuple(outcomes)
 
@@ -2304,6 +3094,272 @@ def update_obligation_graph(graph: ObligationGraph, receipts: Iterable[object]) 
 apply_receipts = update_obligation_graph
 replay_receipts = update_obligation_graph
 update_from_receipts = update_obligation_graph
+
+
+def discharge_spec(
+    graph: ObligationGraph,
+    *,
+    test_files: Mapping[str, str],
+    receipts: Iterable[object],
+    check_outputs: Mapping[str, object] | None = None,
+) -> ObligationGraph:
+    """Replay in-world test receipts for SPEC obligations only.
+
+    A receipt can affect a spec item only when it selects a collected test
+    function whose name or docstring cites that item's exact ID. Green
+    receipts also pass through the ledger's vacuity check before they count.
+    """
+
+    if not isinstance(graph, ObligationGraph):
+        raise TypeError("graph must be an ObligationGraph")
+    if not isinstance(test_files, Mapping):
+        raise TypeError("test_files must be a mapping of test paths to source")
+    spec_obligations = tuple(
+        item for item in graph.obligations if item.kind is ObligationKind.SPEC
+    )
+    if not spec_obligations:
+        return graph
+
+    cases = _spec_test_cases(test_files)
+    spec_ids = {item.key for item in spec_obligations}
+    cited_by_case: dict[tuple[str, str, str], tuple[str, ...]] = {}
+    for case in cases:
+        path, class_name, function_name, _, docstring = case
+        cited_by_case[(path, class_name, function_name)] = tuple(
+            identifier
+            for identifier in sorted(spec_ids)
+            if _spec_citation_matches(identifier, function_name, docstring, path)
+        )
+
+    receipt_values: Iterable[object]
+    if isinstance(receipts, Mapping) or isinstance(receipts, (str, bytes)):
+        receipt_values = (receipts,)
+    else:
+        receipt_values = receipts
+    ordered = sorted(enumerate(receipt_values), key=_receipt_order)
+    latest: dict[
+        str,
+        tuple[
+            ObligationState,
+            str,
+            str,
+            Record,
+            int,
+            str,
+            int | None,
+            str,
+        ],
+    ] = {}
+    latest_test_hints: dict[str, tuple[str, str]] = {}
+    latest_citing_test_results: dict[
+        str, dict[str, tuple[ObligationState, str]]
+    ] = {}
+    receipt_refs = list(graph.receipt_refs)
+    last_edit_turn = graph.last_edit_turn
+    last_edit_fingerprint = graph.last_edit_fingerprint
+    seen_successful_edit = False
+    vacuity_check: Callable[[str, str], str | None] | None = None
+
+    for index, raw in ordered:
+        record = convert_receipt(raw, index=index)
+        result = _result_class(record)
+        state = _state_for_result(result, allow_partial_pass=True) or ObligationState.UNKNOWN
+        tail = _failure_tail(record, check_outputs=check_outputs)
+        evidence_ref = _evidence_ref(record, index)
+        prior_edit_turn = last_edit_turn
+        prior_edit_fingerprint = last_edit_fingerprint
+        receipt_turn = _record_turn(record, index)
+        if (
+            not seen_successful_edit
+            and graph.last_edit_turn is not None
+            and receipt_turn is not None
+            and graph.last_edit_turn >= receipt_turn
+        ):
+            # A graph pre-updated from the full receipt tape may carry a later
+            # edit. Do not attribute that future edit to this earlier test.
+            prior_edit_turn = None
+            prior_edit_fingerprint = ""
+        if evidence_ref not in receipt_refs:
+            receipt_refs.append(evidence_ref)
+
+        if record.get("kind") == "test":
+            matched_cases = _spec_receipt_cases(
+                record, cases, state, tail, check_outputs=check_outputs)
+            node_results = _spec_per_test_results(record)
+            receipt_outcomes: dict[
+                str, list[tuple[ObligationState, str, str, str]]
+            ] = {}
+            for case, receipt_outcome in matched_cases:
+                path, class_name, function_name, source, _ = case
+                for identifier in cited_by_case.get((path, class_name, function_name), ()):
+                    outcome = receipt_outcome
+                    reason = ""
+                    display_test = (f"{class_name}::{function_name}"
+                                    if class_name else function_name)
+                    citing_test = (f"{path}::{display_test}" if path else display_test)
+                    if outcome is ObligationState.NOT_APPLICABLE:
+                        outcome = ObligationState.UNKNOWN
+                    if outcome is ObligationState.SATISFIED:
+                        if vacuity_check is None:
+                            import kernel_obligation_ledger
+
+                            vacuity_check = kernel_obligation_ledger.vacuous_reason
+                        reason = _text(vacuity_check(source, display_test))
+                        if reason:
+                            outcome = ObligationState.UNKNOWN
+                    latest_citing_test_results.setdefault(identifier, {})[citing_test] = (
+                        outcome, reason)
+                    receipt_outcomes.setdefault(identifier, []).append(
+                        (outcome, reason, tail, citing_test)
+                    )
+
+            for identifier, outcomes in receipt_outcomes.items():
+                # A file-level green receipt may cover several cited tests. Any
+                # non-vacuous green test is evidence; a targeted red is still a
+                # failure for the shared obligation.
+                previous_hint = latest_test_hints.get(identifier)
+                outcome = next(
+                    (item for item in outcomes if item[0] is ObligationState.MISSING),
+                    None,
+                )
+                if (outcome is None and previous_hint is not None
+                        and previous_hint[1] == "MISSING"):
+                    outcome = next(
+                        (item for item in outcomes
+                         if item[0] is ObligationState.SATISFIED
+                         and item[3] == previous_hint[0]),
+                        None,
+                    )
+                if outcome is None:
+                    outcome = next(
+                        (item for item in outcomes if item[0] is ObligationState.SATISFIED),
+                        None,
+                    )
+                if outcome is None:
+                    outcome = next(
+                        (item for item in outcomes if item[1]),
+                        outcomes[-1],
+                    )
+                citing_test_status = (
+                    "MISSING" if outcome[0] is ObligationState.MISSING else
+                    "VACUOUS" if "asserts nothing" in outcome[1].lower() else
+                    "SATISFIED" if outcome[0] is ObligationState.SATISFIED else
+                    "UNKNOWN"
+                )
+                latest_test_hints[identifier] = (outcome[3], citing_test_status)
+                latest[identifier] = (
+                    outcome[0],
+                    outcome[1],
+                    outcome[2],
+                    record,
+                    index,
+                    evidence_ref,
+                    prior_edit_turn,
+                    prior_edit_fingerprint,
+                )
+
+        edit_context = _successful_edit_context(record, index)
+        if edit_context is not None:
+            last_edit_turn, last_edit_fingerprint = edit_context
+            seen_successful_edit = True
+
+    obligations = {item.key: item for item in graph.obligations}
+    transitions = list(graph.transitions)
+    changed = False
+    for previous in spec_obligations:
+        outcome = latest.get(previous.key)
+        if outcome is None:
+            state = ObligationState.UNKNOWN
+            reason = ""
+            tail = ""
+            evidence_ref = ""
+            record: Record = {}
+            index = 0
+            edit_turn = None
+            edit_fingerprint = ""
+        else:
+            (
+                state,
+                reason,
+                tail,
+                record,
+                index,
+                evidence_ref,
+                edit_turn,
+                edit_fingerprint,
+            ) = outcome
+        current = _copy_obligation(
+            previous,
+            state=state,
+            reason=reason,
+            failure_tail=tail if state is ObligationState.MISSING else "",
+            evidence_ref=evidence_ref,
+        )
+        obligations[previous.key] = current
+        if current.state is not previous.state:
+            _record_state_transitions(
+                graph,
+                {previous.key: previous},
+                obligations,
+                transitions,
+                record,
+                index=index,
+                result=_result_class(record),
+                tail=tail,
+                evidence_ref=evidence_ref,
+                edit_turn=edit_turn,
+                edit_fingerprint=edit_fingerprint,
+            )
+        if obligations[previous.key] != previous:
+            changed = True
+
+    if tuple(receipt_refs) != graph.receipt_refs:
+        changed = True
+    if (
+        last_edit_turn != graph.last_edit_turn
+        or last_edit_fingerprint != graph.last_edit_fingerprint
+    ):
+        changed = True
+
+    updated = ObligationGraph(
+        task_id=graph.task_id,
+        obligations=tuple(obligations.values()),
+        source_kind=graph.source_kind,
+        compile_gaps=graph.compile_gaps,
+        graph_digest=graph.graph_digest,
+        events=graph.events,
+        receipt_refs=tuple(receipt_refs),
+        transitions=tuple(transitions),
+        regression_notice_keys=graph.regression_notice_keys,
+        last_edit_turn=last_edit_turn,
+        last_edit_fingerprint=last_edit_fingerprint,
+    )
+    if changed:
+        updated.events = (
+            *graph.events,
+            _update_graph_event(updated, "OBLIGATION_GRAPH_SPEC_UPDATED"),
+        )
+    updated.spec_test_hints = latest_test_hints
+    updated.spec_test_results = {
+        identifier: {
+            test: (state.value, reason)
+            for test, (state, reason) in test_results.items()
+        }
+        for identifier, test_results in latest_citing_test_results.items()
+    }
+    return updated
+
+
+def open_spec(graph: ObligationGraph) -> tuple[Obligation, ...]:
+    """Return unresolved SPEC items in graph order."""
+
+    if not isinstance(graph, ObligationGraph):
+        raise TypeError("graph must be an ObligationGraph")
+    return tuple(
+        item
+        for item in graph.obligations
+        if item.kind is ObligationKind.SPEC and item.is_blocking
+    )
 
 
 def complete_enough(graph: ObligationGraph) -> bool:

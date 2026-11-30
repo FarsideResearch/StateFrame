@@ -270,6 +270,25 @@ SKIP_DIRS = frozenset({
 })
 
 
+_CALL_SOURCE_BYTES = 256 * 1024
+
+
+def read_usage_source(root: pathlib.Path, relative: str) -> str | None:
+    """Read one bounded workspace source file without crossing a symlink."""
+    path = pathlib.PurePosixPath(relative)
+    if path.is_absolute() or ".." in path.parts or path.as_posix() != relative:
+        return None
+    candidate = root.joinpath(*path.parts)
+    try:
+        if candidate.resolve(strict=True) != candidate or not candidate.is_file():
+            return None
+        with candidate.open("rb") as stream:
+            raw = stream.read(_CALL_SOURCE_BYTES + 1)
+        return raw.decode("utf-8") if len(raw) <= _CALL_SOURCE_BYTES else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 class UsageIndex:
     """How THIS codebase uses a symbol. Built once, queried many times."""
 
@@ -317,6 +336,57 @@ class UsageIndex:
             rows = [r for r in rows if r.usage_kind == usage_kind]
         return list(rows[:limit])
 
+    def anchored_call_examples(
+        self, rows: Iterable[UsageExemplar], *, max_bytes: int = 1_800,
+    ) -> tuple[str, ...]:
+        """Return complete Python call spans from the exact indexed source revision."""
+        files: dict[str, tuple[str, ast.Module] | None] = {}
+        result: list[str] = []
+        used: set[tuple[str, int, int]] = set()
+        for row in rows:
+            if row.language != "python" or row.usage_kind not in {USE_CALL, USE_ATTR_CALL}:
+                continue
+            if row.path not in files:
+                files[row.path] = self._verified_call_source(row.path)
+            file = files[row.path]
+            if file is None:
+                continue
+            text, tree = file
+            matches = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Call) and node.lineno == row.line
+                and node.end_lineno == row.end_line
+                and (row.symbol in {_dotted(node.func), getattr(node.func, "attr", None)})
+            ]
+            if len(matches) != 1:
+                continue
+            call = matches[0]
+            key = row.path, row.line, call.col_offset
+            expression = ast.get_source_segment(text, call)
+            if key in used or not expression or row.end_line - row.line >= 16:
+                continue
+            lines = str(row.line) if row.line == row.end_line else f"{row.line}-{row.end_line}"
+            example = f"{row.path}:{lines} (byte column {call.col_offset + 1})\n{expression}"
+            size = len(example.encode("utf-8")) + 2
+            if size > min(max_bytes, 700):
+                continue
+            result.append(example)
+            used.add(key)
+            max_bytes -= size
+        return tuple(result)
+
+    def _verified_call_source(self, path: str) -> tuple[str, ast.Module] | None:
+        expected = self.files_hashed.get(path)
+        if expected is None:
+            return None
+        source = read_usage_source(self.root.resolve(), path)
+        if source is None or _sha256(source.replace("\r\n", "\n").replace("\r", "\n")) != expected:
+            return None
+        try:
+            return source, ast.parse(source)
+        except (SyntaxError, RecursionError, ValueError):
+            return None
+
     def kwarg_frequency(self, symbol: str) -> list:
         """``[(kwarg, n), ...]`` most-used first — 'called with what'."""
         counts: dict = {}
@@ -356,7 +426,7 @@ def _shape(ex: UsageExemplar) -> str:
 
 
 def build_usage_index(repo_root, *, languages: Iterable | None = None,
-                      max_files: int | None = None) -> UsageIndex:
+                      max_files: int | None = None, confined: bool = False) -> UsageIndex:
     """Walk ``repo_root`` and index every symbol use a backend can see.
 
     Deterministic by construction: files are visited in sorted order and every
@@ -390,11 +460,17 @@ def build_usage_index(repo_root, *, languages: Iterable | None = None,
         backend = by_suffix.get(path.suffix)
         if backend is None:
             continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue                       # never silently "replace" bytes
         rel = path.relative_to(root).as_posix()
+        if confined:
+            source = read_usage_source(root, rel)
+            if source is None:
+                continue
+            text = source.replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue                   # never silently "replace" bytes
         rows = list(backend.extract(rel, text))
         vocab.update(n for n in backend.definitions(rel, text)
                      if isinstance(n, str) and n)

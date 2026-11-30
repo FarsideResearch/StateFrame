@@ -23,6 +23,132 @@ TOOL_CALL_TRUNCATED_FACT = (
     "files in smaller pieces (create a short file, then append or str_replace the rest)"
 )
 
+REASONING_CUTOFF_SOURCE = "primary_reasoning_cutoff"
+REASONING_RECOVERY_SUBMISSION = "primary_reasoning_recovery"
+_PENDING_REASONING_RECOVERY = "_pending_primary_reasoning_recovery"
+
+
+def _primary(capture: object) -> bool:
+    from kernel_request_kind import PRIMARY
+
+    return getattr(capture, "request_kind", None) == PRIMARY
+
+
+def _unbounded_primary(body: Mapping[str, object], dialect: object) -> bool:
+    from kernel_provider_dialect import LLAMA_CPP
+    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+
+    maximum = body.get("max_tokens")
+    template = body.get("chat_template_kwargs")
+    model = body.get("model")
+    return (
+        dialect == LLAMA_CPP
+        and type(body.get("reasoning_budget_tokens")) is int
+        and body["reasoning_budget_tokens"] == -1
+        and type(maximum) is int and maximum > DEFAULT_REASONING_BUDGET_TOKENS
+        and isinstance(model, str) and bool(model)
+        and body.get("tool_choice") in (None, "auto")
+        and bool(body.get("tools"))
+        and body.get("reasoning_effort") is None
+        and body.get("continue_final_message") is not True
+        and body.get("enable_thinking") is not False
+        and (not isinstance(template, Mapping) or template.get("enable_thinking") is not False)
+    )
+
+
+def reasoning_cutoff_source(
+    capture: object, body: Mapping[str, object], response: object, *, dialect: str, origin: str,
+) -> dict[str, object] | None:
+    """Identify the accepted physical reply eligible to bound one successor."""
+    if not _primary(capture):
+        return None
+    choices = response.get("choices") if isinstance(response, Mapping) else None
+    if not isinstance(choices, list) or len(choices) != 1:
+        return None
+    choice = choices[0]
+    if not isinstance(choice, Mapping) or choice.get("finish_reason") != "length":
+        return None
+    if not _unbounded_primary(body, dialect):
+        return None
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        return None
+    reasoning = message.get("reasoning_content")
+    content = message.get("content")
+    if (not isinstance(reasoning, str) or not reasoning.strip()
+            or (content is not None and (not isinstance(content, str) or content.strip()))
+            or message.get("tool_calls") not in (None, [])
+            or message.get("function_call") is not None
+            or message.get("refusal") not in (None, "")):
+        return None
+    return {"origin": origin, "model": body.get("model")}
+
+
+def remember_reasoning_cutoff(journal: object, event: Mapping[str, object]) -> None:
+    source = event.get(REASONING_CUTOFF_SOURCE)
+    response_id = event.get("event_id")
+    if (isinstance(source, Mapping) and isinstance(response_id, str) and response_id
+            and isinstance(source.get("origin"), str) and isinstance(source.get("model"), str)):
+        setattr(journal, _PENDING_REASONING_RECOVERY, {
+            "origin": source["origin"], "model": source["model"], "source_response_id": response_id,
+        })
+
+
+def _pending_reasoning_recovery(journal: object) -> dict[str, str] | None:
+    if not hasattr(journal, _PENDING_REASONING_RECOVERY):
+        setattr(journal, _PENDING_REASONING_RECOVERY, None)
+        records = getattr(journal, "cached_records", None)
+        if callable(records):
+            # A reopened journal already verifies these events. Rebuild once,
+            # using dispatch evidence to avoid replaying a consumed allowance.
+            for event in reversed(records()):
+                if event["kind"] == "request_submitted" and REASONING_RECOVERY_SUBMISSION in event:
+                    break
+                if event["kind"] == "response_received" and REASONING_CUTOFF_SOURCE in event:
+                    remember_reasoning_cutoff(journal, event)
+                    break
+    return getattr(journal, _PENDING_REASONING_RECOVERY)
+
+
+def prepare_reasoning_recovery(
+    capture: object, body: Mapping[str, object], *, dialect: str, origin: str,
+) -> Mapping[str, object]:
+    """Apply the default bound before allocating or sealing a successor."""
+    if not _primary(capture) or not _unbounded_primary(body, dialect):
+        return body
+    pending = _pending_reasoning_recovery(capture.journal)
+    if pending is None or (pending["origin"], pending["model"]) != (origin, body.get("model")):
+        return body
+    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+
+    capture._reasoning_recovery_source_id = pending["source_response_id"]
+    return {**body, "reasoning_budget_tokens": DEFAULT_REASONING_BUDGET_TOKENS}
+
+
+def reasoning_recovery_submission(
+    capture: object, body: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Describe pending recovery at the next physical primary submission."""
+    if not _primary(capture):
+        return None
+    pending = _pending_reasoning_recovery(capture.journal)
+    if pending is None:
+        return None
+    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+
+    source = pending["source_response_id"]
+    budget = body.get("reasoning_budget_tokens")
+    return {
+        "source_response_id": source,
+        "reasoning_budget_tokens": budget,
+        "applied": (getattr(capture, "_reasoning_recovery_source_id", None) == source
+                    and budget == DEFAULT_REASONING_BUDGET_TOKENS),
+    }
+
+
+def consume_reasoning_recovery(journal: object) -> None:
+    setattr(journal, _PENDING_REASONING_RECOVERY, None)
+
 
 def _bounded_tail(value: str, byte_limit: int) -> str:
     raw = value.encode("utf-8", "replace")

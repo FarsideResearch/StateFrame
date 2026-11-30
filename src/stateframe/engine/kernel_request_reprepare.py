@@ -71,6 +71,13 @@ def _captured_replacement_source_layout(
         ) from exc
 
 
+def replacement_wire_layout(capture: object) -> FrameRequestAllocation | None:
+    """Only sealed allocation can supply rendered rows during replacement."""
+    if getattr(capture, "_replacement_allocation_proposed", False):
+        return None
+    return getattr(capture, "_replacement_allocation", None)
+
+
 def _current_binding(runtime: object) -> object:
     # A cached run-boundary binding cannot authenticate an external file write.
     # Refresh the existing workspace view/cache, without preparing another step.
@@ -296,6 +303,7 @@ class PreparationInput:
 _STABLE = """
 _source_replan_inputs
 _tokenize_logical_request_id _tokenize_deadline _tokenize_endpoint
+_provider_probe_provenance linked_keep_first
 lean_request_shape lean_shape_event_id
 ticket_identity stateframe_f4_mode stateframe_think_prefill_mode
 _qualified_request_gate _qualified_host_text_preparer
@@ -332,8 +340,10 @@ template_conformance_runtime template_conformance_renderer
 _host_authorship""".split())
 _REGENERATED = frozenset("""provider_adapter_contract request_action_contract _lean_required_source_paths
 _turn_contract_rebuilt
+_capacity_retry_original_body
 _request_measurement _frame_candidate_measurement
 _frame_request_allocation_candidate _frame_candidate_inputs _replacement_allocation _replacement_lineage
+_replacement_allocation_proposed
 _frame_candidate_counter _frame_candidate_fallback_fit _hero_output_reserve_reduced
 _code_bookmark_transition _final_cache_layout_record _stable_wire_reserves_record
 _visibility_required_paths
@@ -461,6 +471,7 @@ def prepare_replacement(runtime: object, original: object, preparation: Preparat
         from kernel_final_wire_allocation import build_qualified_request
         candidate._framefit5_pending_qualification = True
         candidate._replacement_allocation = _captured_replacement_source_layout(preparation)
+        candidate._replacement_allocation_proposed = preparation.source_layout_proposal is not None
         candidate._replacement_lineage = candidate._tokenize_logical_request_id
         candidate._request_source_closure_override = copy.deepcopy(
             getattr(candidate, "_request_source_closure_override", None)
@@ -473,6 +484,9 @@ def prepare_replacement(runtime: object, original: object, preparation: Preparat
             candidate._frame_request_allocation_candidate = FrameSelectionProposal(
                 freeze(allocation.optional_heads), freeze(allocation.site_inventory),
                 freeze(allocation.capacity))
+        # A subsequent provider capacity rejection must refit this generation's
+        # qualified input, never the discarded original draft.
+        candidate._capacity_retry_original_body = copy.deepcopy(body)
         record = build_qualified_request(candidate, context, body,
                                          endpoint=endpoint, key=key, deadline=deadline)
         body = record.body
@@ -505,7 +519,8 @@ def _replacement_capture(original: object):
     """A fresh capture carrying the original's stable fields; opaque ones by reference."""
     from kernel_measurement import RequestCapture
     fresh = RequestCapture(original.journal, original.step, original.snapshot_id,
-        endpoint_profile=original.endpoint_profile, parent_meter=original.parent_meter)
+        endpoint_profile=original.endpoint_profile, parent_meter=original.parent_meter,
+        identity_content={"wire_replacement_of": original.request_id})
     unknown = set(vars(original)) - set(vars(fresh)) - set(_STABLE) - _REGENERATED
     if unknown:
         raise RequestPreparationContractError("unsupported replacement ownership fields: " + ",".join(sorted(unknown)))
@@ -571,6 +586,11 @@ def _prepare_replacement_candidate(runtime: object, original: object, preparatio
     # immutable source layout only for assembly; the replacement must still
     # capture and seal a new allocation before it can be sent.
     replacement_source_layout = _captured_replacement_source_layout(preparation)
+    # A rejected fitted candidate can suggest source placement and lineage.
+    # Its compacted task and exchange are not the immutable preparation input.
+    sealed_source_layout = (
+        replacement_source_layout if preparation.frame_request_allocation is not None else None
+    )
     if replacement_source_layout is not None:
         from kernel_request_seal import FrameSelectionProposal, freeze
         prior = replacement_source_layout
@@ -768,7 +788,7 @@ def _prepare_replacement_candidate(runtime: object, original: object, preparatio
             owner_contract=contract,
             owner_source_messages=framefit5_source_messages,
             owner_presentation=fresh.owner_presentation,
-            frame_request_allocation=replacement_source_layout,
+            frame_request_allocation=sealed_source_layout,
         )
         body["messages"] = messages
         if boundary_recovery:
@@ -789,7 +809,7 @@ def _prepare_replacement_candidate(runtime: object, original: object, preparatio
                 owner_contract=contract,
                 owner_source_messages=framefit5_source_messages,
                 owner_presentation=fresh.owner_presentation,
-                frame_request_allocation=replacement_source_layout,
+                frame_request_allocation=sealed_source_layout,
             )
             body["messages"] = messages
         framefit5_validation = validate_product_request(

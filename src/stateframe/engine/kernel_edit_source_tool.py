@@ -19,7 +19,7 @@ import codecs
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 from kernel_destructive_edit_guard import edit_admission, guard_write
@@ -28,9 +28,11 @@ from kernel_edit_drift import (
 from kernel_edit_handles import HandleMap, HandleRecord, SpanKind
 from kernel_edit_refusal_codes import Refusal, RefusalCode
 from kernel_edit_source_batch import (
-    UNRESOLVED_PATH, BatchEdit, BatchInputError, BatchValidation, CoveredSpan, task_scope_refusal,
+    UNRESOLVED_PATH, BatchEdit, BatchInputError, BatchValidation, CoveredSpan,
+    task_scope_refusal as _task_scope_refusal,
     validate_edit_source_batch)
 from kernel_edit_tool_names import EDIT_SOURCE_TOOL, REWRITE_SOURCE_TOOL, is_destructive_edit_tool
+from kernel_effects import Effect, WorkspaceEffectPolicy
 from kernel_paged_source import source_revision
 from kernel_revision_bound_edit import CandidateTransaction, EditAuthority, EditPlanError, validate_source
 
@@ -194,6 +196,9 @@ def _publish(tool: str, root: Path, relative: str, raw: bytes, current: str,
              validation: BatchValidation, *, read_bytes: ReadBytes,
              write_bytes: WriteBytes | None, journal: object) -> EditOutcome:
     """EditAuthority -> prepare -> publish -> one workspace write."""
+    witness_refusal = _witness_refusal_outcome(tool, relative, journal)
+    if witness_refusal is not None:
+        return witness_refusal
     abs_path = root / relative
     authority = EditAuthority(root=root, sources={relative: raw}, base_revision=current,
                               authority_ref=AUTHORITY_REF, allowed_paths=[relative],
@@ -221,6 +226,115 @@ def _publish(tool: str, root: Path, relative: str, raw: bytes, current: str,
         return _rejected(tool, path=relative, generation_id=receipt.generation_id,
                          detail=withheld or f"{tool} effect withheld")
     return EditOutcome(tool, APPLIED, relative, (), (relative,), receipt.generation_id, "")
+
+
+def _witness_refusal_outcome(tool: str, relative: str, journal: object) -> EditOutcome | None:
+    reason = _blind_witness_refusal(relative, journal)
+    if reason is None:
+        return None
+    return _rejected(
+        tool, path=relative, detail=reason,
+        refusals=(Refusal.build(RefusalCode.NOT_EDITABLE, edit_index=0,
+                                path=relative, old_text=""),))
+
+
+def _blind_witness_refusal(relative: str, journal: object) -> str | None:
+    """Keep host-authored witness tests immutable while spec witnesses are enabled."""
+    from kernel_blind_witness import enabled as witnesses_enabled, is_witness_path, refusal_text
+
+    if not witnesses_enabled():
+        return None
+
+    if not is_witness_path(relative):
+        return None
+    reason = refusal_text(relative)
+    from kernel_reason_log import emit_refusal
+
+    emit_refusal("blind_witness", what="refused edit to host-owned witness", why=reason, journal=False)
+    for name in ("emit", "append", "write"):
+        writer = getattr(journal, name, None)
+        if not callable(writer):
+            continue
+        try:
+            writer("blind_witness_edit_refused", producer="kernel_edit_source_tool",
+                   path=relative, reason=reason)
+            break
+        except TypeError:
+            if name == "append":
+                entry = {
+                    "event": "blind_witness_edit_refused", "producer": "kernel_edit_source_tool",
+                    "path": relative, "reason": reason,
+                }
+                try:
+                    writer(kind="blind_witness_edit_refused",
+                           arguments={"path": relative, "reason": reason},
+                           resources={}, result="refused", observation=entry)
+                    break
+                except TypeError:
+                    try:
+                        writer(entry)
+                        break
+                    except Exception as error:
+                        emit_refusal("blind_witness", what="could not journal witness edit refusal",
+                                     why=type(error).__name__, journal=False)
+                except Exception as error:
+                    emit_refusal("blind_witness", what="could not journal witness edit refusal",
+                                 why=type(error).__name__, journal=False)
+        except Exception as error:
+            emit_refusal("blind_witness", what="could not journal witness edit refusal",
+                         why=type(error).__name__, journal=False)
+    return reason
+
+
+@dataclass(frozen=True)
+class _WitnessEffectPolicy(WorkspaceEffectPolicy):
+    journal: object = None
+
+    def authorize(self, effect: Effect) -> tuple[bool, str]:
+        reason = _blind_witness_refusal(effect.path, self.journal)
+        if reason is not None:
+            return False, f"protected test tree: {reason}"
+        return super().authorize(effect)
+
+
+def bind_witness_effect_policy(root: Path, journal: object) -> None:
+    """Use the same witness refusal for the run's reconciled command effects."""
+    from kernel_shell_tool import service
+
+    shell = service()
+    if shell is None or shell.root != root:
+        return
+    from kernel_blind_witness import enabled as witnesses_enabled
+
+    if not witnesses_enabled():
+        return
+
+    def install_policy() -> None:
+        if not isinstance(shell.policy, _WitnessEffectPolicy):
+            shell.policy = _WitnessEffectPolicy(
+                **{field.name: getattr(shell.policy, field.name) for field in fields(WorkspaceEffectPolicy)},
+                journal=journal,
+            )
+
+    load_policy = shell._load_effect_policy
+    if load_policy is None:
+        install_policy()
+    else:
+        def install_after_load() -> None:
+            load_policy()
+            install_policy()
+
+        shell._load_effect_policy = install_after_load
+    shell.invalidate_manifest_cache()
+
+
+def task_scope_refusal(relative: object, scope: object) -> str | None:
+    """Apply the witness read-only boundary before legacy path-scoped writers."""
+    if isinstance(relative, str):
+        witness_refusal = _blind_witness_refusal(relative, None)
+        if witness_refusal is not None:
+            return witness_refusal
+    return _task_scope_refusal(relative, scope)
 
 
 def _read_current(root: Path, relative: str, read_bytes: ReadBytes,
@@ -311,6 +425,9 @@ def execute_edit_source(root: Path, args: Mapping[str, object], *, state: EditPr
             return state.remember(key, _rejected(tool, refusals=refusals))
 
         relative = primary.path
+        witness_refusal = _witness_refusal_outcome(tool, relative, journal)
+        if witness_refusal is not None:
+            return state.remember(key, witness_refusal)
         # Resolve authority for every submitted handle before reading or publishing.
         # A mixed-file batch may contain a forbidden file after an allowed primary.
         if not_editable is not None:
@@ -395,6 +512,9 @@ def execute_rewrite_source(root: Path, args: Mapping[str, object], *, state: Edi
             Refusal.build(RefusalCode.STALE_HANDLE, edit_index=0, path=UNRESOLVED_PATH,
                           old_text=""),)))
     relative = record.path
+    witness_refusal = _witness_refusal_outcome(tool, relative, journal)
+    if witness_refusal is not None:
+        return state.remember(key, witness_refusal)
     if record.kind is not SpanKind.REWRITE:
         return state.remember(key, _rejected(
             tool, path=relative, detail=f"{tool} requires a REWRITE handle", refusals=(

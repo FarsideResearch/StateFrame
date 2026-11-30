@@ -678,11 +678,14 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     from kernel_working_set_prepare import (
         Blocked, PreparedCandidate, prepare_candidate, prepare_reclaimed_candidate,
         qualify_recovery_candidate, recovery_exact_cap, richest_release_candidate,
+        unshown_linked_files,
     )
     from kernel_working_set_proof import full_capture_witnesses
     from kernel_working_set_shadow import freeze_shadow, SnapshotFailure
     from kernel_working_set_stop import ReasonCode
-    from kernel_guaranteed_floor import FloorRequired, original_task_text, prepare_floor
+    from kernel_guaranteed_floor import (
+        FloorRequired, original_task_text, prepare_floor, whole_task_candidate,
+    )
     from kernel_working_set_omission import (
         message_omissions, prepare_omission, slot_bytes,
         source_omissions, with_notice,
@@ -694,6 +697,13 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     from kernel_working_set_exact import (
         byte_wall_degrade_enabled, collect_byte_ceilings, recovery_enabled, trial_measurement,
     )
+
+    linked_keep_first = ()
+    spec_ledger_on = getattr(runtime, "stateframe_spec_obligations_mode", "off") == "on"
+    if spec_ledger_on:
+        links = getattr(runtime, "linked_keep_first", ())
+        if isinstance(links, (list, tuple)):
+            linked_keep_first = tuple(links)
 
     chain_recovery = recovery_enabled()
     capture._hero_output_reserve_reduced = None
@@ -824,7 +834,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             return measured
 
         expanded = replace(snapshot, byte_cap=ceiling)
-        return expanded, prepare_candidate(expanded, measure=exact_or_offline)
+        return expanded, prepare_candidate(
+            expanded, measure=exact_or_offline, linked_keep_first=linked_keep_first)
 
     omissions = []
     reasons = []
@@ -959,7 +970,9 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
 
     def prepare_candidate_attempt(candidate_snapshot):
         if not chain_recovery:
-            return prepare_candidate(candidate_snapshot, measure=measure), None, None
+            candidate = prepare_candidate(
+                candidate_snapshot, measure=measure, linked_keep_first=linked_keep_first)
+            return candidate, None, None
         with trial_measurement(meter) as candidate_trial:
             def count(wire):
                 measured_candidate = candidate_trial.measure(wire)
@@ -972,7 +985,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                     rejected_limits.add("prompt_tokens")
                 return measured_candidate
 
-            candidate = prepare_candidate(candidate_snapshot, measure=count)
+            candidate = prepare_candidate(
+                candidate_snapshot, measure=count, linked_keep_first=linked_keep_first)
             proof = qualify(candidate) if isinstance(candidate, PreparedCandidate) else None
             if proof is not None and source_delivery_satisfied(proof[3]):
                 candidate_trial.select(candidate.wire)
@@ -1206,7 +1220,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             newest_suffix=getattr(capture, "_framefit5_newest_user_suffix", ()),
             original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
             offline_byte_limit=offline_bytes,
-            reduced_prompt_limit=reduced_prompt_limit)
+            reduced_prompt_limit=reduced_prompt_limit,
+            done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None))
         if isinstance(result, Blocked):
             retry_original = retry_source_tokens and result.proof is None
             if (blocked is None or retry_original) and (chain_recovery or chain_degrade):
@@ -1499,6 +1514,39 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         except (ValueError, RequestSealError, FrameFit5Error, AssertionError):
             # Optional context never invalidates the already qualified control.
             pass
+    selected_snapshot = prepared.rendered.certificate.snapshot
+    if working_set_enabled() and chain_recovered is None and selected_snapshot.guaranteed_floor:
+        reserve = (hero_output_reserve_limits(snapshot, frame_ceiling=getattr(runtime, "frame_ceiling", None))
+                   if _fit_output_for_seal and limits is None else None)
+        whole_prompt_limit = selected_snapshot.prompt_limit
+        if reserve is not None:
+            from kernel_request_seal import context_window_and_margin
+
+            window, margin = context_window_and_margin(capture)
+            available = window - reserve["minimum_output_tokens"] - margin
+            whole_prompt_limit = max(
+                0, min(max(whole_prompt_limit, reserve["reduced_prompt_limit"]), available),
+            )
+        with trial_measurement(meter) as task_trial:
+            task_trial.stable_identity = True
+            whole = whole_task_candidate(
+                prepared, original_task=original_task_text(capture), measure=task_trial.measure,
+                prompt_limit=whole_prompt_limit, byte_cap=ceilings.exact_cap(exact_bytes),
+                fit_output=_fit_output_for_seal,
+            )
+            if whole is not None:
+                whole_proof = qualify(whole, omitted=abbreviated, detached=True)
+                if source_delivery_satisfied(whole_proof[3]) and passes_final_check(whole, whole_proof):
+                    prepared = whole
+                    body, closure, sources, receipt, witness_binding = whole_proof
+                    prepared_trial, prepared_trial_wire = task_trial, whole.wire
+                    capture._working_set_certificate = whole.rendered.certificate
+                    capture._request_source_closure_override = closure
+                    capture.request_source_final_delivery = receipt
+                    capture._working_set_measurement_trial = task_trial
+            # Failed optional trials publish no count for the rejected body.
+            task_trial.select(prepared.wire)
+
     if chain_recovery and chain_recovered is None:
         if (prepared_trial is not None and prepared_trial_wire == prepared.wire
                 and source_delivery_satisfied(receipt)):
@@ -1553,17 +1601,18 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         byte_limit = min(byte_limit, measured_byte_limit)
         reserve_limits = hero_output_reserve_limits(
             snapshot, frame_ceiling=getattr(runtime, "frame_ceiling", None))
+        # A recertified snapshot may already carry the larger fitted ceiling.
+        # Compare its measured body to the ordinary policy for this request.
+        ordinary_prompt_limit = min(prompt_limit, snapshot.prompt_limit)
         if (tokenized and reserve_limits is not None
-                and measured.prompt_tokens > snapshot.prompt_limit
-                and certificate.snapshot.prompt_limit > snapshot.prompt_limit
-                and measured.prompt_tokens <= certificate.snapshot.prompt_limit
+                and ordinary_prompt_limit < measured.prompt_tokens <= certificate.snapshot.prompt_limit
                 and certificate.snapshot.prompt_limit <= reserve_limits["reduced_prompt_limit"]):
             reduced_event = {
                 "event_schema": "stateframe-output-reserve-reduced/1",
                 "producer": "kernel_working_set_live", "fact_owner": "HOST",
                 "request_id": capture.request_id, "step": capture.step,
                 "window_tokens": certificate.snapshot.context_limit,
-                "expected_prompt_limit": snapshot.prompt_limit,
+                "expected_prompt_limit": ordinary_prompt_limit,
                 "prompt_limit": certificate.snapshot.prompt_limit,
                 "prompt_tokens": measured.prompt_tokens,
                 "expected_output_tokens": snapshot.expected_output_tokens,
@@ -1575,7 +1624,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 "request_id": capture.request_id,
                 "window_tokens": certificate.snapshot.context_limit,
                 "prompt_tokens": measured.prompt_tokens,
-                "expected_prompt_limit": snapshot.prompt_limit,
+                "expected_prompt_limit": ordinary_prompt_limit,
                 "reduced_prompt_limit": certificate.snapshot.prompt_limit,
                 "minimum_output_tokens": reserve_limits["minimum_output_tokens"],
                 "margin_tokens": reserve_limits["margin_tokens"],
@@ -1619,6 +1668,11 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         capture.journal.emit("working_set_optional_evidence_dropped",
                             request_id=capture.request_id, body_sha256=certificate.body_sha256,
                             **evidence_drop)
+    if spec_ledger_on:
+        unshown = unshown_linked_files(certificate, linked_keep_first)
+        runtime._spec_linked_files_not_shown = unshown
+        if unshown != prepared.linked_files_not_shown:
+            prepared = replace(prepared, linked_files_not_shown=unshown)
     return body, prepared
 
 

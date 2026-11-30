@@ -54,6 +54,65 @@ def test_frame_pricing_requires_a_fitting_tokenizer_trial_for_the_same_wire():
         certified_source_frame_fits(dict(body, max_tokens=21), prepared, 700)
 
 
+def test_omission_notice_binds_an_exact_trial_to_the_rewritten_certificate():
+    from kernel_working_set_omission import NOTICE, with_notice
+    from test_working_set_prepare import snapshot, source
+
+    frozen = snapshot(
+        source("optional", "x" * 10_000 + "\n", state="OPTIONAL"),
+        byte_cap=3_000, source_first=True, prompt_limit=1_200, frame_limit=None,
+    )
+    measured = Measurement(700, 900, "tokenize", "local-tokenizer")
+    prepared = prepare_candidate(frozen, measure=lambda _wire: measured)
+    assert isinstance(prepared, PreparedCandidate)
+    assert dict(prepared.rendered.certificate.assignment) == {"optional": "DEFERRED"}
+
+    fitted = with_notice(prepared, lambda _wire: measured)
+    assert isinstance(fitted, PreparedCandidate)
+    assert NOTICE.encode() in fitted.wire
+    certificate = fitted.rendered.certificate
+    matching = [trial for trial in fitted.trials
+                if trial.body_sha256 == certificate.body_sha256
+                and trial.assignment_digest == certificate.assignment_digest]
+    assert len(matching) == 1
+    assert matching[0].total_bytes == len(fitted.wire)
+    assert matching[0].measurement == fitted.measurement == measured
+    assert matching[0].violated_limits == ()
+    assert certified_source_frame_fits(json.loads(fitted.wire), fitted, 700)
+
+
+def test_prepare_omission_records_a_trial_for_its_final_render():
+    from kernel_working_set_omission import prepare_omission
+    from kernel_working_set_prepare import Measurement, PreparedCandidate
+    from kernel_working_set_snapshot import PreparationSnapshot
+
+    body = {"model": "scripted", "tools": [], "messages": [
+        {"role": "system", "content": "Read the requested source."},
+        {"role": "user", "content": "Task: " + "review public settings. " * 100},
+        {"role": "assistant", "content": "Prior summary " * 100},
+        {"role": "user", "content": "Continue with the current change."},
+    ]}
+    frozen = PreparationSnapshot(
+        json.dumps(body).encode(), (), "omission-trial", 1, 8_000,
+        source_first=True, prompt_limit=1_200, frame_limit=None,
+    )
+    measured = Measurement(700, 900, "tokenize", "local-tokenizer")
+    fitted, _, _ = prepare_omission(
+        frozen, measure=lambda _wire: measured, frame_index=None,
+        newest_suffix=(), original_task=None,
+    )
+    assert isinstance(fitted, PreparedCandidate), fitted
+    certificate = fitted.rendered.certificate
+    matching = [trial for trial in fitted.trials
+                if trial.body_sha256 == certificate.body_sha256
+                and trial.assignment_digest == certificate.assignment_digest]
+    assert len(matching) == 1
+    assert matching[0].total_bytes == len(fitted.wire)
+    assert matching[0].measurement == fitted.measurement == measured
+    assert matching[0].violated_limits == ()
+    assert certified_source_frame_fits(json.loads(fitted.wire), fitted, 700)
+
+
 @pytest.mark.host_sandbox
 def test_complete_source_above_frame_estimate_reaches_provider_and_finishes(tmp_path):
     fixture = ROOT / "examples/discount_bug"

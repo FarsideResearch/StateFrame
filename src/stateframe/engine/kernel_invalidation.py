@@ -2062,17 +2062,6 @@ def _refresh_runtime_consumers(runtime: object, index: LedgerIndex) -> None:
             setattr(runtime, "_invalidation_requirement_notices", notices)
         except (ImportError, TypeError, ValueError):
             pass
-    graph = getattr(runtime, "obligation_graph", None)
-    if graph is None:
-        graph = getattr(runtime, "_obligation_graph", None)
-    if graph is not None:
-        try:
-            from kernel_obligations import reopen_dirty_obligations
-            updated = reopen_dirty_obligations(graph, index)
-            setattr(runtime, "obligation_graph", updated)
-            setattr(runtime, "_obligation_graph", updated)
-        except (ImportError, TypeError, ValueError):
-            pass
     if hypothesis_tracker is not None:
         mark_path_stale = getattr(hypothesis_tracker, "mark_path_stale", None)
         if callable(mark_path_stale):

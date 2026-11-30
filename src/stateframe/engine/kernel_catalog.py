@@ -237,6 +237,7 @@ class UnknownRecord:
     check_identity: str | None = None
     revision: str | None = None
     dependency_fingerprint: str | None = None
+    native_check_binding: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -372,6 +373,7 @@ class _UnknownDraft:
     check_identity: str | None = None
     revision: str | None = None
     dependency_fingerprint: str | None = None
+    native_check_binding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -677,6 +679,7 @@ def reduce_receipt(state: CatalogState, receipt: object) -> CatalogState:
         record,
         kind=kind,
         entities=entities,
+        sequence=sequence,
     )
     if resolved_unknown_ids:
         retained_unknowns = [
@@ -944,6 +947,30 @@ def _canonical_binding(binding: Mapping[str, object]) -> dict[str, object]:
         if binding.get(key) not in (None, ""):
             result[key] = copy.deepcopy(binding[key])
     return result
+
+
+def _native_check_binding_key(record: Receipt, field: str) -> str | None:
+    if record.get("catalog_native_check_binding") is not True or record.get("host_admitted") is not True:
+        return None
+    binding = _binding_mapping(record, field)
+    if binding is None:
+        return None
+    selectors = _strings(record.get("selector_scope"))
+    product = _binding_value(binding, "product_revision")
+    harness = _binding_value(binding, "test_harness_revision")
+    environment = _binding_value(binding, "environment_revision")
+    if not selectors or not product or not harness or not environment:
+        return None
+    return _digest({
+        "selectors": selectors,
+        "product": product,
+        "harness": harness,
+        "environment": environment,
+        "policy": binding.get("policy_identity"),
+        "tenant": binding.get("tenant_identity"),
+        "authorization": binding.get("authorization_scope"),
+        "namespace": _namespace(record),
+    })
 
 
 def _selectors(record: Mapping[str, object]) -> tuple[str, ...]:
@@ -1441,6 +1468,7 @@ def _unknown_drafts(
                 Resolution.REFRESH,
                 required_by,
                 scope,
+                native_check_binding=_native_check_binding_key(record, "after_binding"),
             ))
         missing_dependencies = tuple(
             dependency.entity_id
@@ -1560,7 +1588,7 @@ def _upsert_unknown(
     receipt_id: str,
     sequence: int,
 ) -> tuple[UnknownRecord, list[UnknownRecord]]:
-    unknown_id = "unknown:" + _digest({
+    identity = {
         "subject": draft.subject.entity_id if draft.subject else None,
         "predicate": draft.predicate,
         "reason": draft.reason,
@@ -1569,7 +1597,10 @@ def _upsert_unknown(
         "check_identity": draft.check_identity,
         "revision": draft.revision,
         "dependency_fingerprint": draft.dependency_fingerprint,
-    })[:24]
+    }
+    if draft.native_check_binding is not None:
+        identity["native_check_binding"] = draft.native_check_binding
+    unknown_id = "unknown:" + _digest(identity)[:24]
     candidate = UnknownRecord(
         unknown_id,
         draft.subject,
@@ -1583,6 +1614,7 @@ def _upsert_unknown(
         draft.check_identity,
         draft.revision,
         draft.dependency_fingerprint,
+        draft.native_check_binding,
     )
     for index, existing in enumerate(unknowns):
         if existing.unknown_id == unknown_id:
@@ -1803,6 +1835,7 @@ def _resolved_unknown_ids_for_state(
     *,
     kind: str,
     entities: Sequence[EntityRef],
+    sequence: int,
 ) -> frozenset[str]:
     explicit: set[str] = set()
     if _host_admitted(record):
@@ -1811,13 +1844,18 @@ def _resolved_unknown_ids_for_state(
         scopes = record.get("resolution_scopes")
         for unknown_id in requested:
             item = by_id.get(unknown_id)
+            if item is None or (item.native_check_binding is not None
+                                and record.get("host_admitted") is not True):
+                continue
             scoped_record: Receipt = record
             if isinstance(scopes, Mapping) and isinstance(scopes.get(unknown_id), Mapping):
                 scoped_record = dict(record)
                 scoped_record["resolution_scope"] = scopes[unknown_id]
-            if item is not None and _resolution_scope_matches(item, scoped_record):
+            if _resolution_scope_matches(item, scoped_record):
                 explicit.add(unknown_id)
         from kernel_step_contract import _evictfix_enabled
+        if kind == "check":
+            explicit.update(_resolved_native_check_bindings(unknowns, record, entities, sequence))
         if (kind == "check" and _evictfix_enabled()
                 and _canonical_check_outcome(record) == "ENVIRONMENT"):
             check_identity = _check_identity(record)
@@ -1827,9 +1865,37 @@ def _resolved_unknown_ids_for_state(
                     if item.predicate == "check.result"
                     and item.check_identity == check_identity
                 )
-    # A later PASS is evidence, not a resolution command. Without an explicit
-    # predicate-scoped relation it must leave every prior unknown open.
+    # A test's result alone never supplies a resolution relation.
     return frozenset(explicit)
+
+
+def _resolved_native_check_bindings(
+    unknowns: Sequence[UnknownRecord], record: Receipt, entities: Sequence[EntityRef], sequence: int,
+) -> set[str]:
+    """Record a new stable measurement of an earlier unresolved binding."""
+    if (not unknowns or record.get("catalog_native_check_binding") is not True
+            or record.get("host_admitted") is not True
+            or record.get("binding_stable") is not True
+            or record.get("canonical_outcome") not in {"PASS", "FAIL", "BEHAVIOR_FAIL"}
+            or record.get("execution_complete") is False or record.get("execution_stop")
+            or record.get("replay_green_injected") is True):
+        return set()
+    check = _check_identity(record)
+    binding = _native_check_binding_key(record, "after_binding")
+    if not check or not binding or binding != _native_check_binding_key(record, "before_binding"):
+        return set()
+    required_by = set(_strings(record.get("required_by", record.get("required_for", ()))))
+    subject = entities[0] if entities else None
+    dependency = _dependency_fingerprint(record)
+    return {
+        item.unknown_id for item in unknowns
+        if item.predicate == "check.binding" and item.native_check_binding == binding
+        and item.admitted_seq < sequence
+        and item.check_identity == check and item.subject == subject
+        and item.blocking_scope == record.get("scope")
+        and required_by == set(item.required_by)
+        and item.dependency_fingerprint == dependency
+    }
 
 
 def _resolution_scope_matches(item: UnknownRecord, record: Receipt) -> bool:
@@ -1881,6 +1947,7 @@ def _unique_unknown_drafts(values: Sequence[_UnknownDraft]) -> tuple[_UnknownDra
             value.check_identity,
             value.revision,
             value.dependency_fingerprint,
+            value.native_check_binding,
         )
         if key not in seen:
             seen.add(key)

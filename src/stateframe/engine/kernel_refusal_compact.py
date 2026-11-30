@@ -1,8 +1,8 @@
 """Bounded refusal and evidence panels at the actual provider request boundary."""
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -29,6 +29,7 @@ _CHECK_FIELDS = (
     "host_check_receipts", "host_repair_check_receipts", "test_receipts",
     "recent_test_feedback", "probe_receipts", "receipts",
 )
+_CANONICAL_CHECK_SOURCE = "_check_output_receipts"
 
 
 def enabled() -> bool:
@@ -110,9 +111,18 @@ def _revision(value: object) -> str:
 
 
 def _current_revision(runtime: object, frame: Mapping[str, object]) -> str:
-    # Public check receipts are product-wide.  A target file hash is useful
-    # evidence, but comparing it with a product binding creates a false stale
-    # result and can steer the owner into an unnecessary rerun/refusal.
+    # The outgoing pin makes a wire claim. Receipt preparation and the input
+    # frame can still describe an earlier product after an applied edit.
+    from kernel_check_receipts import _current_revision as receipt_revision
+    from kernel_check_receipts import current_wire_revision
+
+    try:
+        if hasattr(runtime, "binding"):
+            return current_wire_revision(runtime)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return "UNKNOWN"
+
+    # Older render-only callers may provide an explicit product-bound frame.
     frame_product = {
         key: frame[key]
         for key in ("product_revision", "current_product_revision", "binding_revision")
@@ -123,9 +133,8 @@ def _current_revision(runtime: object, frame: Mapping[str, object]) -> str:
         if revision != "UNKNOWN":
             return revision
     try:
-        from kernel_check_receipts import _current_revision as receipt_revision
         current = receipt_revision(runtime)
-    except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         current = "UNKNOWN"
     if current != "UNKNOWN":
         return current
@@ -298,6 +307,7 @@ def _check_rows(
     for key in _CHECK_FIELDS:
         sources.append((key, frame.get(key)))
         sources.append((key, getattr(runtime, key, None)))
+    sources.append((_CANONICAL_CHECK_SOURCE, getattr(runtime, _CANONICAL_CHECK_SOURCE, None)))
     contract = _as_mapping(frame.get("completion_contract"))
     if contract is not None:
         sources.append(("current_public_checks", contract.get("current_public_checks")))
@@ -329,7 +339,7 @@ def _check_rows(
             action = _as_mapping(row.get("action"))
             kind = str(row.get("kind", "")).lower()
             action_kind = str(action.get("action_kind", "")).lower() if action else ""
-            checkish = source in _CHECK_FIELDS or source in {"current_public_checks"} \
+            checkish = source in _CHECK_FIELDS or source in {"current_public_checks", _CANONICAL_CHECK_SOURCE} \
                 or kind in {"test_subprocess_completed", "host_repair_check", "check_receipt"} \
                 or action_kind in {"run_tests", "gate", "check"} \
                 or str(row.get("tool", "")).lower() in {"run_tests", "gate", "check", "pytest", "test"}
@@ -348,7 +358,7 @@ def _check_rows(
             for key in (
                     "full_output_handle", "receipt_id", "stdout_bytes", "stderr_bytes",
                     "stdout_omitted_bytes", "stderr_omitted_bytes",
-                    "assertion_context_omitted_bytes"):
+                    "assertion_context_omitted_bytes", "selector", "selector_scope", "execution_complete"):
                 if row.get(key) not in (None, ""):
                     normalized[key] = row[key]
             for key in ("execution_id", "host_execution_id"):
@@ -369,7 +379,7 @@ def _collapse_to_canonical_receipts(
     execution id or receipt id) now carries that receipt's status and text, and
     duplicate views collapse to one row at the latest ordinal.
     """
-    store = getattr(runtime, "_check_output_receipts", None)
+    store = getattr(runtime, _CANONICAL_CHECK_SOURCE, None)
     if not isinstance(store, Mapping) or not store:
         return rows
     by_receipt: dict[str, Mapping[str, object]] = {}
@@ -837,7 +847,9 @@ def render_evidence_pin(
         readiness = "UNKNOWN_PRODUCT_REVISION"
     elif measured_revision == current_revision:
         freshness = "FRESH"
-        readiness = "VALID_ONLY_FOR_MEASURED_REVISION"
+        readiness = ("VALID_ONLY_FOR_MEASURED_REVISION"
+                     if selected.get("status") in _PASS_STATUSES | _FAILURE_STATUSES
+                     else "UNKNOWN_CHECK_OUTCOME")
     else:
         freshness = "STALE"
         readiness = "INVALIDATED_BY_PRODUCT_REVISION_CHANGE"
@@ -1108,7 +1120,9 @@ def _strip_pin_spans(content: str, *, exact: str | None = None,
 
 def _remove_evidence_pin_blocks(
         messages: list[dict[str, object]], *, preserve_stateframe: bool,
-) -> None:
+        preserve_exact: str | None = None,
+) -> bool:
+    changed = False
     for message in messages:
         if not _is_host_pin_row(message):
             continue
@@ -1119,13 +1133,21 @@ def _remove_evidence_pin_blocks(
             continue
         if content.startswith(_OPAQUE_WINDOW_PREFIXES):
             continue
+        if (preserve_exact is not None and preserve_exact in content
+                and EVIDENCE_START not in content.replace(preserve_exact, "", 1)):
+            preserve_exact = None
+            continue
         if content.startswith(_SOURCE_WINDOW_PREFIXES):
             source_prefix = content.split(EVIDENCE_START, 1)[0]
-            message["content"] = (
+            stripped = (
                 source_prefix[:-2] if source_prefix.endswith("\n\n") else source_prefix
             )
-            continue
-        message["content"] = _strip_pin_spans(content)
+        else:
+            stripped = _strip_pin_spans(content)
+        if stripped != content:
+            message["content"] = stripped
+            changed = True
+    return changed
 
 
 def _append_evidence_pin_panel(
@@ -1247,11 +1269,27 @@ def append_evidence_pin(runtime: object, messages: Sequence[dict], tools: object
     return result, panel if delivered else ""
 
 
-def ensure_final_evidence_pin(runtime: object, messages: Sequence[Mapping[str, object]]) -> tuple[list[dict], bool]:
-    """Restore the exact typed pin after late presentation filters."""
-    from kernel_completion_owner import _owner_block_value
+def ensure_final_evidence_pin(
+        runtime: object, messages: Sequence[Mapping[str, object]], *,
+        request_id: str | None = None, tools: object = (),
+        frame: Mapping[str, object] | None = None,
+) -> tuple[list[dict], bool]:
+    """Bind a pin before certification, or restore the sealed value after it."""
+    from kernel_completion_owner import _owner_block, _owner_block_value
     from kernel_request_source_window import DEFERRED_SOURCE_NOTICE_HEADER
 
+    if request_id is not None:
+        # Preliminary overflow can skip the regular owner render. A later
+        # fitter can still admit this request, so bind its own pin before any
+        # final presentation or allocation contract captures the digest.
+        owner_block = _owner_block(runtime, "evidence_pin")
+        if owner_block is None or owner_block.get("request_id") != request_id:
+            result, panel = append_evidence_pin(
+                runtime, messages, tools, frame=frame, request_id=request_id,
+            )
+            if not panel:
+                raise RuntimeError("current request evidence pin was not delivered")
+            return result, True
     value = _owner_block_value(runtime, "evidence_pin")
     if not isinstance(value, str) or EVIDENCE_START not in value or EVIDENCE_END not in value:
         return [dict(message) for message in messages], False
@@ -1265,7 +1303,12 @@ def ensure_final_evidence_pin(runtime: object, messages: Sequence[Mapping[str, o
         for message in result:
             handled, changed = _replace_framefit5_owner_pin(message, value)
             if handled:
-                return result, changed
+                # An already bound owner's exact legacy mirror can stay in
+                # place. A different standalone pin still contradicts it.
+                removed = _remove_evidence_pin_blocks(
+                    result, preserve_stateframe=True, preserve_exact=value if not changed else None,
+                )
+                return result, changed or removed
     # Only host-authored rows can carry the wire pin.  The exact typed value is
     # matched by equality first because its JSON can itself contain the end marker;
     # any other marker-delimited span in a host row is a stale or foreign pin.

@@ -79,7 +79,12 @@ def with_notice(prepared, measure, *, strict_prompt_limit=False, enabled=True):
     measured = _fit_measurement(snapshot, candidate, measure, strict_prompt_limit=strict_prompt_limit)
     if measured is None:
         return None
-    return replace(prepared, rendered=candidate, measurement=measured, fits_without_degrade=False)
+    trial = Trial(
+        candidate.certificate.assignment_digest, candidate.certificate.body_sha256,
+        len(candidate.wire), measured, (),
+    )
+    return replace(prepared, rendered=candidate, measurement=measured,
+                   trials=(*prepared.trials, trial), fits_without_degrade=False)
 
 
 def reduced_output_prompt_limit(snapshot):
@@ -117,10 +122,33 @@ def _compact_owned_tail(row):
     return {**row, "content": _volatile_tail_content(None, facts, green)}
 
 
+def _minimal_owned_tail(row, done_dispatch_outcome):
+    from kernel_spec_done import GATED_DISPATCH_OUTCOMES
+    from kernel_stateframe_framefit5 import (
+        _is_volatile_tail_message, _split_host_greenfact,
+        _split_volatile_tail_content, _volatile_tail_content,
+    )
+    from kernel_wire_truth_facts import FACT_SCHEMA
+
+    required = []
+    if (isinstance(done_dispatch_outcome, str) and done_dispatch_outcome in GATED_DISPATCH_OUTCOMES
+            and _is_volatile_tail_message(row)):
+        payload, _ = _split_host_greenfact(_split_volatile_tail_content(row["content"]))
+        parts = payload if isinstance(payload, list) else [payload]
+        prefix = f"[WIRE_TRUTH_FACT {FACT_SCHEMA}] done_dispatch_outcome: "
+        for part in parts:
+            content = part.get("text") if isinstance(part, dict) else part
+            if isinstance(content, str):
+                required.extend(line for line in content.strip("\n").split("\n\n")
+                                if line.startswith(prefix)
+                                and line[len(prefix):] in GATED_DISPATCH_OUTCOMES)
+    return {**row, "content": _volatile_tail_content(None, required, 0)}
+
+
 @transaction
 def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
                      strict_prompt_limit=False, offline_byte_limit=None,
-                     reduced_prompt_limit=None):
+                     reduced_prompt_limit=None, done_dispatch_outcome=None):
     """Price the required envelope, then recent source, then older context."""
     fixed = json.loads(snapshot.fixed_body)
     original_tools = fixed.get("tools")
@@ -180,7 +208,13 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         measured = _fit_measurement(value, candidate, measure, strict_prompt_limit=strict_prompt_limit)
         if measured is None:
             return None
-        return PreparedCandidate(candidate, measured, len(surface_wire), value.byte_cap, (), False)
+        trial = Trial(
+            candidate.certificate.assignment_digest, candidate.certificate.body_sha256,
+            len(candidate.wire), measured, (),
+        )
+        return PreparedCandidate(
+            candidate, measured, len(surface_wire), value.byte_cap, (trial,), False,
+        )
 
     def can_page(slot):
         if (len(slot.payload) <= 1 or slot.recovery_pin or slot.previous_mode == "O"
@@ -368,14 +402,11 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             rows[frame_index] = {**rows[frame_index], "content": _serialize_state_message(payload)}
             prepared = render()
     if prepared is None and required:
-        if prepared is None:
-            from kernel_stateframe_framefit5 import _volatile_tail_content
-
-            if tail - {frame_index}:
-                for index in tail - {frame_index}:
-                    rows[index] = {**rows[index], "content": _volatile_tail_content(None, [], 0)}
-                base = replace(base, omitted_wire_facts=True)
-                prepared = render()
+        if tail - {frame_index}:
+            for index in tail - {frame_index}:
+                rows[index] = _minimal_owned_tail(rows[index], done_dispatch_outcome)
+            base = replace(base, omitted_wire_facts=True)
+            prepared = render()
         if prepared is None:
             for index in suffix_indexes:
                 rows.pop(index, None)
@@ -417,6 +448,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                     frame_index=frame_index, newest_suffix=newest_suffix,
                     original_task=original_task, strict_prompt_limit=True,
                     offline_byte_limit=offline_byte_limit,
+                    done_dispatch_outcome=done_dispatch_outcome,
                 )
             if measured.prompt_tokens > token_cap:
                 proof = MandatoryEnvelopeProof(wire, cap, (("fixed", size),),

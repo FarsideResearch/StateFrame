@@ -539,10 +539,19 @@ def evaluate_wire(wire: bytes, context: Mapping[str, object], *,
     if context.get("require_done") is True:
         if "done" not in _tool_names(tools):
             failed.append("required_done_missing")
-    if (context.get("require_done") is True
-            and context.get("certification_complete") is False
-            and context.get("done_dispatch_outcome") != "UNCERTIFIED_SUBMIT"):
-        failed.append("uncertified_done_dispatch_not_typed")
+    if context.get("require_done") is True and context.get("certification_complete") is False:
+        # A registered done tool may remain callable even when a done gate
+        # refuses or needs its own verification. Require the exact on-wire fact.
+        from kernel_spec_done import GATED_DISPATCH_OUTCOMES
+
+        outcome = context.get("done_dispatch_outcome")
+        facts = context.get("required_facts")
+        projected_gate = (
+            isinstance(outcome, str) and outcome in GATED_DISPATCH_OUTCOMES
+            and isinstance(facts, Mapping) and facts.get("done_dispatch_outcome") == outcome
+        )
+        if outcome != "UNCERTIFIED_SUBMIT" and not projected_gate:
+            failed.append("uncertified_done_dispatch_not_typed")
     names = _tool_names(tools)
     if len(names) != len(set(names)):
         failed.append("duplicate_tool_name")

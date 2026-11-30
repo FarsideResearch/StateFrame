@@ -72,10 +72,10 @@ def _assert_classified(
                for reason in documented_reject.values())
 
 
-@lru_cache(maxsize=1)
-def _journal_event_kinds() -> frozenset[str]:
+@lru_cache(maxsize=2)
+def _journal_event_kinds(source_root: Path = SOURCE_ROOT) -> frozenset[str]:
     """Read emitted literal kinds and named event constants from engine source."""
-    source_files = sorted(SOURCE_ROOT.rglob("*.py"))
+    source_files = sorted(source_root.rglob("*.py"))
     source_text = {path: path.read_text(encoding="utf-8") for path in source_files}
     constants_by_file: dict[Path, dict[str, set[str]]] = {}
     assignment = re.compile(
@@ -93,9 +93,9 @@ def _journal_event_kinds() -> frozenset[str]:
 
     def journal_receiver(node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
-            return node.id == "journal"
+            return node.id in {"journal", "_journal"}
         if isinstance(node, ast.Attribute):
-            return node.attr == "journal" or journal_receiver(node.value)
+            return node.attr in {"journal", "_journal"} or journal_receiver(node.value)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             return node.func.id == "getattr" and any(
                 isinstance(arg, ast.Constant) and arg.value == "journal" for arg in node.args
@@ -104,7 +104,7 @@ def _journal_event_kinds() -> frozenset[str]:
 
     event_kinds: set[str] = set()
     for path, text in source_text.items():
-        if "emit(" not in text:
+        if "emit" not in text:
             continue
         tree = ast.parse(text, filename=str(path))
         local_symbols = {name: set(values) for name, values in constants_by_file[path].items()}
@@ -113,15 +113,70 @@ def _journal_event_kinds() -> frozenset[str]:
             for child in ast.iter_child_nodes(parent):
                 parents[child] = parent
 
+        def ancestors(node: ast.AST) -> Iterable[ast.AST]:
+            while node in parents:
+                node = parents[node]
+                yield node
+
+        function_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
         def scope(node: ast.AST) -> ast.AST:
-            parent = parents.get(node)
-            while parent is not None and not isinstance(
-                    parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                parent = parents.get(parent)
-            return parent if parent is not None else tree
+            return next((parent for parent in ancestors(node)
+                         if isinstance(parent, function_types)), tree)
+
+        def owner_class(node: ast.AST) -> ast.ClassDef | None:
+            return next((parent for parent in ancestors(node)
+                         if isinstance(parent, ast.ClassDef)), None)
+
+        classes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+
+        def inherits_writer(derived: ast.ClassDef | None, base: ast.ClassDef, name: str) -> bool:
+            pending = [derived] if derived is not None else []
+            visited: set[ast.ClassDef] = set()
+            while pending:
+                current = pending.pop()
+                if current is base:
+                    return True
+                if current not in visited:
+                    visited.add(current)
+                    if any(isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                           and member.name == name for member in current.body):
+                        continue
+                    pending.extend(classes[ancestor.id] for ancestor in current.bases
+                                   if isinstance(ancestor, ast.Name) and ancestor.id in classes)
+            return False
+
+        def receiver_binding(node: ast.AST, use: ast.AST) -> tuple[ast.AST, str] | None:
+            if isinstance(node, ast.Name):
+                return scope(use), node.id
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and node.value.id in {"self", "cls"}):
+                owner = owner_class(use)
+                if owner is not None:
+                    return owner, node.attr
+            return None
+
+        def journal_callback(value: ast.AST) -> bool:
+            if isinstance(value, ast.Attribute):
+                return value.attr == "emit" and journal_receiver(value.value)
+            if (not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name)
+                    or value.func.id != "getattr" or len(value.args) < 2
+                    or not journal_receiver(value.args[0])):
+                return False
+            name = value.args[1]
+            if isinstance(name, ast.Constant):
+                return name.value == "emit"
+            return isinstance(name, ast.Name) and any(
+                isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                and loop.target.id == name.id and isinstance(loop.iter, (ast.Tuple, ast.List))
+                and any(isinstance(method, ast.Constant) and method.value == "emit"
+                        for method in loop.iter.elts)
+                for loop in ancestors(value)
+            )
 
         journal_emit_aliases: set[tuple[ast.AST, str]] = set()
-        module_name = ".".join(path.relative_to(SOURCE_ROOT.parent).with_suffix("").parts)
+        constructors: dict[tuple[ast.AST, str], set[str | None]] = {}
+        module_name = ".".join(path.relative_to(source_root.parent).with_suffix("").parts)
         if module_name.endswith(".__init__"):
             module_name = module_name[:-9]
         for node in ast.walk(tree):
@@ -148,13 +203,15 @@ def _journal_event_kinds() -> frozenset[str]:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 value = node.value
-                if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
-                        and value.func.id == "getattr" and len(value.args) >= 2
-                        and isinstance(value.args[1], ast.Constant)
-                        and value.args[1].value == "emit" and journal_receiver(value.args[0])):
-                    for target in targets:
-                        if isinstance(target, ast.Name):
+                for target in targets:
+                    binding = receiver_binding(target, node)
+                    if isinstance(target, ast.Name):
+                        if value is not None and journal_callback(value):
                             journal_emit_aliases.add((scope(node), target.id))
+                    if binding is not None and value is not None:
+                        constructor = (value.func.id if isinstance(value, ast.Call)
+                                       and isinstance(value.func, ast.Name) else None)
+                        constructors.setdefault(binding, set()).add(constructor)
                 if value is None:
                     continue
                 event_targets = [
@@ -170,8 +227,9 @@ def _journal_event_kinds() -> frozenset[str]:
                     )
                 continue
 
-        writer_kind_parameters: set[tuple[str, str, int, bool]] = set()
-        for node in ast.walk(tree):
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        writer_kind_parameters: set[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str, int]] = set()
+        for node in calls:
             if not isinstance(node, ast.Call) or not node.args:
                 continue
             function = node.func
@@ -189,7 +247,7 @@ def _journal_event_kinds() -> frozenset[str]:
             # Keep the broader rule scoped to engine modules so the CLI's
             # separate run-event stream is not mistaken for continuation journal.
             is_engine_emit_site = (
-                path.is_relative_to(SOURCE_ROOT / "engine")
+                path.is_relative_to(source_root / "engine")
                 and (
                     isinstance(function, ast.Name) and function.id == "emit"
                     or isinstance(function, ast.Attribute) and function.attr == "emit"
@@ -206,25 +264,37 @@ def _journal_event_kinds() -> frozenset[str]:
                 parameter_names = [parameter.arg for parameter in parameters]
                 if first_arg.id in parameter_names:
                     parameter_index = parameter_names.index(first_arg.id)
-                    is_method = bool(parameter_names and parameter_names[0] in {"self", "cls"})
-                    writer_kind_parameters.add((
-                        function_scope.name, first_arg.id, parameter_index, is_method))
+                    writer_kind_parameters.add((function_scope, first_arg.id, parameter_index))
 
         # Resolve common journal adapters such as ``_emit(kind)`` by following
         # their statically visible call sites in the same module.
-        for writer_name, parameter_name, parameter_index, is_method in writer_kind_parameters:
+        for writer, parameter_name, parameter_index in writer_kind_parameters:
+            owner = parents[writer] if isinstance(parents[writer], ast.ClassDef) else None
+            is_method = owner is not None
             call_index = parameter_index - int(is_method)
             if call_index < 0:
                 continue
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
+            for node in calls:
                 function = node.func
-                name = function.attr if isinstance(function, ast.Attribute) else (
-                    function.id if isinstance(function, ast.Name) else None
-                )
-                if name != writer_name:
-                    continue
+                if owner is None:
+                    if (not isinstance(function, ast.Name) or function.id != writer.name
+                            or (scope(writer) is not tree and scope(writer) not in ancestors(node))):
+                        continue
+                else:
+                    if not isinstance(function, ast.Attribute) or function.attr != writer.name:
+                        continue
+                    receiver = function.value
+                    if isinstance(receiver, ast.Name) and receiver.id in {"self", "cls"}:
+                        receiver_class = owner_class(node)
+                    elif isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name):
+                        receiver_class = classes.get(receiver.func.id)
+                    else:
+                        binding = receiver_binding(receiver, node)
+                        assigned = constructors.get(binding, set()) if binding is not None else set()
+                        constructor, = assigned if len(assigned) == 1 else (None,)
+                        receiver_class = classes.get(constructor) if constructor is not None else None
+                    if not inherits_writer(receiver_class, owner, writer.name):
+                        continue
                 if call_index < len(node.args):
                     event_kinds.update(_static_strings(node.args[call_index], local_symbols))
                 else:
@@ -241,6 +311,82 @@ def test_every_static_engine_journal_kind_has_a_resume_classification() -> None:
     documented_reject = getattr(restart, "DOCUMENTED_REJECT", {})
     assert isinstance(documented_reject, dict)
     _assert_classified(_journal_event_kinds(), safe_tail, documented_reject)
+
+
+def test_static_census_distinguishes_bound_journal_adapters_from_name_collisions(tmp_path) -> None:
+    source_root = tmp_path / "stateframe"
+    engine = source_root / "engine"
+    engine.mkdir(parents=True)
+    (engine / "appenders.py").write_text(
+        """
+class Writer:
+    def append(self, kind):
+        self.journal.emit(kind)
+
+    def write(self):
+        self.append(kind="planted_self_writer")
+
+class Other:
+    def append(self, value):
+        return value
+
+    def write(self):
+        self.append("ordinary_value_from_another_class")
+
+class Derived(Writer):
+    def write(self):
+        self.append("planted_inherited_writer")
+
+class Overridden(Writer):
+    def append(self, value):
+        return value
+
+    def write(self):
+        self.append("ordinary_value_from_an_override")
+
+class Host:
+    def __init__(self):
+        self.writer = Writer()
+
+    def write(self):
+        self.writer.append("planted_writer_field")
+
+def use_writer():
+    writer = Writer()
+    writer.append("planted_bound_writer")
+    values = []
+    values.append("ordinary_value_from_a_list")
+    Other().append("ordinary_value_from_a_constructor")
+""",
+        encoding="utf-8",
+    )
+    (engine / "callbacks.py").write_text(
+        """
+def use_callback(journal):
+    record = journal.emit
+    record("planted_journal_callback")
+
+def forward(journal, kind):
+    for method in ("emit", "append"):
+        callback = getattr(journal, method)
+        if callable(callback):
+            callback(kind)
+            return
+
+def call_forward(journal):
+    forward(journal, kind="planted_dynamic_callback")
+""",
+        encoding="utf-8",
+    )
+
+    found = _journal_event_kinds(source_root)
+    assert found == {
+        "planted_self_writer", "planted_bound_writer", "planted_inherited_writer", "planted_writer_field",
+        "planted_journal_callback", "planted_dynamic_callback",
+    }
+    for kind in found:
+        with pytest.raises(AssertionError, match=kind):
+            _assert_classified({kind}, restart.SAFE_TAIL, restart.DOCUMENTED_REJECT)
 
 
 def test_submission_reopened_event_has_a_resume_classification() -> None:

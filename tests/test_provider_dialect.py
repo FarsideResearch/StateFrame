@@ -1167,3 +1167,21 @@ def test_enabled_prompt_cache_needs_endpoint_slot_proof_before_dispatch():
             {"model": "local", "messages": [], "id_slot": 0, "cache_prompt": True},
             environ={"STATEFRAME_PROMPT_CACHE": "on", "REACT_SLOT_ID": "0"},
         )
+
+
+def test_proposal_cache_policy_proves_its_own_route_and_preserves_solver_pin():
+    caps = ProviderCapabilities("llama.cpp", True, frozenset({0, 1}))
+    env = {"STATEFRAME_PROMPT_CACHE": "on", "REACT_SLOT_ID": "0"}
+
+    def check(body, **kwargs):
+        require_selected_request_features(caps, body, environ=env, **kwargs)
+
+    with pytest.raises(ProviderCapabilityError, match="selected id_slot"):
+        check({}, call_purpose="decide2")
+    check({"id_slot": 0, "cache_prompt": True})
+    check({}, inherit_run_cache=False)
+    check({"id_slot": 1, "cache_prompt": True}, route_slot=1, inherit_run_cache=False)
+    with pytest.raises(ProviderCapabilityError, match="selected id_slot"):
+        check({"id_slot": 0, "cache_prompt": True}, route_slot=1, inherit_run_cache=False)
+    with pytest.raises(ProviderCapabilityError, match="/slots id 77"):
+        check({"id_slot": 77, "cache_prompt": True}, route_slot=77, inherit_run_cache=False)

@@ -48,7 +48,6 @@ from detreason.knowledge import build_usage_index
 from detreason.uledger import ClosureRecord, ULedger, URow
 from kernel_edit_guard import host_observed_findings
 from kernel_findings import lexical_token_count
-from kernel_obligations import complete_enough, coverage_receipt
 from kernel_pivot import fingerprint as stable_fingerprint
 from kernel_retry_gate import RetryGate
 
@@ -109,8 +108,6 @@ __all__ = [
     "ULedger",
     "URow",
     "check_closure",
-    "complete_enough",
-    "coverage_receipt",
 ]
 
 
