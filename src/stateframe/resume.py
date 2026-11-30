@@ -1204,6 +1204,7 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
                       "previous_status": state.get("previous_status"),
                       "resumed": datetime.now(UTC).isoformat(timespec="seconds"),
                       "tape": tape,
+                      **({"wall_time_override": True} if timeout_override_s is not None else {}),
                       **({"pending": pending} if pending is not None else {}),
                       **({"pending_check": {"status": "skipped", "reason": skipped_reason}}
                          if skipped_reason is not None else {}),

@@ -121,6 +121,15 @@ def first_difference(recorded: bytes, replayed: bytes, context: int = 160) -> di
 _COUNTDOWN = re.compile(
     rb"(sandbox_seconds_remaining=)(unbounded|[0-9]+\.[0-9] \(about (?:[0-9]+|999\+) minutes left"
     rb"(?:, ~(?:[0-9]+|999\+|----) turns at your pace)?\))")
+_WALL_LABEL_LINE = re.compile(
+    r"\[CONTINUATION LIMITS \| stateframe-continuation-limits/1\] "
+    r"model_decisions_remaining=[^;]+; tool_attempts_remaining=[^;]+; "
+    r"automatic_checks_remaining=[^;]+; terminal_reserves_remaining=[0-9]+; "
+    r"(?:funded_terminal_responses_remaining=[0-9]+; )?output_reservation_tokens=[^;]+; "
+    r"sandbox_seconds_remaining=(unbounded|limited \(wall allowance (?:[0-9]+s|undeclared)\)); "
+    r"next_action_admission=(?:allowed|denied); cap_stop_reasons=model_decisions\|"
+    r"tool_attempts\|automatic_checks\|terminal_reserve\|output_reservation\|sandbox_deadline(?:; .+)?"
+)
 
 
 def with_recorded_countdown(request: bytes, recorded: bytes) -> bytes | None:
@@ -476,6 +485,35 @@ class Replayer:
             return request_path.read_bytes()
         except OSError:
             return None
+
+    def wall_label_for_rebuild(self) -> str | None:
+        """Read the typed wall label without substituting any bytes during verification."""
+        request_path = self.next_request_path()
+        if request_path is None:
+            return None
+        try:
+            request = json.loads(request_path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return None
+        messages = request.get("messages") if isinstance(request, dict) else None
+        if not isinstance(messages, list):
+            return None
+        labels = {
+            match[1]
+            for message in messages
+            if isinstance(message, dict) and message.get("role") in ("system", "user")
+            and isinstance(message.get("content"), str)
+            for line in message["content"].splitlines()
+            if (match := _WALL_LABEL_LINE.fullmatch(line))
+        }
+        allowance = recorded_time_allowance(request_path)
+        if allowance is not None:
+            declared = f"limited (wall allowance {allowance:.0f}s)"
+            # A later attempt can record its live clock beside a copied historical
+            # body. The sidecar can select a label only if that request used it.
+            if declared in labels:
+                return declared
+        return next(iter(labels)) if len(labels) == 1 else None
 
     def _route_matches(self, expected: dict[str, object], actual: dict[str, object] | None) -> bool:
         if actual is None:

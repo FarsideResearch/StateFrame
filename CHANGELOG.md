@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.3 (2026-11-30)
+
+- A run that exhausts its wall-clock budget records `DEADLINE_EXCEEDED`. Its CLI message shows how to continue with more time. Tool and decision limits retain their own stop reasons.
+- Resuming with a new wall allowance preserves the original budget display when verifying recorded requests. Live work uses the requested allowance and carries forward the tool calls and decisions already spent.
+
 ## 0.11.2 (2026-11-30)
 
 - The default profile keeps a resumable ledger of task requirements and asks for independent acceptance tests based on the brief and public API signatures. The user configuration can disable each check or limit concurrent test authoring.

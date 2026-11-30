@@ -404,6 +404,9 @@ HOST_GLOBALS = frozenset(
     ("kernel_cache_layout_candidate", "_REPLAY_STABLE_WIRE_DECISION_PROVIDER"),
     ("kernel_cache_layout_candidate", "_REPLAY_STABLE_WIRE_WINDOWS_PROVIDER"),
     ("kernel_cache_layout_candidate", "_REPLAY_STABLE_WIRE_RESERVES_PROVIDER"),
+    ("kernel_read_fixes", "_REPLAY_WALL_LABEL"),
+    ("kernel_read_fixes", "_CHECKPOINT_WALL_OVERRIDE"),
+    ("kernel_read_fixes", "_RESUMED_DEADLINE_MONOTONIC"),
     # The mutation runtime the resuming host installed; kernel_mutate_runtime.rebind_after_checkpoint
     # copies its host settings onto the restored _active runtime.
     ("kernel_mutate_runtime", "_host"),
@@ -5306,6 +5309,14 @@ def _clock_name(obj) -> str | None:
 
 def _current_clock(name: str):
     return getattr(time, name)
+
+
+def rebase_host_monotonic_deadline(deadline: float) -> float:
+    """Translate the new process's deadline to the restored engine clock."""
+    real_clock = _REAL_CLOCKS.get("monotonic")
+    if not callable(real_clock):
+        return deadline
+    return time.monotonic() + (deadline - real_clock())
 
 
 def install_continuous_clock(saved: dict) -> None:

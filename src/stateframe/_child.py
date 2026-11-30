@@ -421,6 +421,7 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             install_replay_stable_wire_reserves_provider,
         )
         from kernel_cache_layout_view import FINAL_LAYOUT_NAME
+        from kernel_read_fixes import install_replay_wall_label_provider
         from kernel_stateframe_final_message import AUTHORITY_OVERLAY_HEADER
         from kernel_stable_wire import recorded_window_layout
 
@@ -465,6 +466,7 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
 
         install_replay_stable_wire_windows_provider(replay_stable_wire_windows)
         install_replay_stable_wire_reserves_provider(replayer.reserves_for_layout_decision)
+        install_replay_wall_label_provider(replayer.wall_label_for_rebuild)
 
     wire_dir = run / "wire"
     wire_dir.mkdir(exist_ok=True)
@@ -1923,6 +1925,14 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
     else:
         kernel_checkpoint.configure_product_host()
         kernel_checkpoint.configure_runner_home_identity_pin(startup_home_identity)
+        if checkpoint is not None and resume.get("wall_time_override") is True:
+            from kernel_read_fixes import install_checkpoint_wall_override
+
+            environment = spec["environment"]
+            install_checkpoint_wall_override(
+                float(environment["CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC"]),
+                float(environment["STATEFRAME_RUN_TIME_ALLOWANCE_S"]),
+            )
         try:
             # Register the installation key before any model/tool activity, including no-key runs.
             kernel_checkpoint.verify_stateframe_home_identity(run)

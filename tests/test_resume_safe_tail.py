@@ -10,13 +10,16 @@ import pytest
 
 @pytest.mark.parametrize("create_missing_witness", [False, True])
 def test_authenticated_spec_tail_distinguishes_audit_from_witness_state(
-    tmp_path, create_missing_witness,
+    tmp_path, monkeypatch, create_missing_witness,
 ):
+    import kernel_reason_log as reasons
     from kernel_blind_witness import _missing
     from kernel_continuation_journal import ContinuationJournal
     from kernel_host_facts import journal_exposure_manifest
     from probes.react_repair import _BlindWitnessRunJournal
 
+    # Closing the journal flushes its run's reasons. Leave this worker's prior reasons alone.
+    monkeypatch.setattr(reasons, "_STATE", reasons._fresh())
     with ContinuationJournal(tmp_path, "spec-tail", {}) as journal:
         checkpoint = journal.emit("continuation_worker_checkpoint", checkpoint_kind="fixture")
         journal_exposure_manifest(journal, {"fact_ids": [], "permission_digest": "fixture"})

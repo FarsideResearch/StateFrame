@@ -10,8 +10,9 @@ from .test_runners import parse_command, verification_evidence_for_tests
 
 
 USER_LIMIT_REACHED = "USER_LIMIT_REACHED"
+DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
 # Keep earlier engine statuses readable when projecting saved runs.
-BUDGET_STOPS = {USER_LIMIT_REACHED, "RESPONSE_BUDGET_EXHAUSTED",
+BUDGET_STOPS = {USER_LIMIT_REACHED, DEADLINE_EXCEEDED, "RESPONSE_BUDGET_EXHAUSTED",
                 "ATTEMPT_BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED"}
 INCOMPLETE = {"RUN_INCOMPLETE", "STOPPED_INCOMPLETE", "TEST_REPORTED_WRONG"}
 # The engine could not build/seal its next request (a harness contract or finalization failure): an engine

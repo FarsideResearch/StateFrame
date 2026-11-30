@@ -149,6 +149,7 @@ def _stop_reason(result: Mapping[str, object], terminal: str, *, accepted: bool)
         "INTERRUPTED": "INTERRUPTED_CHECK",
         "INTERRUPTED_CHECK": "INTERRUPTED_CHECK",
         "TIMEOUT": "TIMEOUT",
+        "DEADLINE_EXCEEDED": "DEADLINE_EXCEEDED",
         "RESOURCE": "RESOURCE_EXHAUSTION",
         "RESOURCE_EXHAUSTION": "RESOURCE_EXHAUSTION",
         "FINALIZATION_ERROR": "FINALIZATION_ERROR",
@@ -164,6 +165,8 @@ def _stop_reason(result: Mapping[str, object], terminal: str, *, accepted: bool)
         return aliases[value]
     if accepted:
         return "DONE"
+    if terminal == "DEADLINE_EXCEEDED":
+        return terminal
     if terminal == "INCOMPLETE":
         # A plain incomplete terminal is not a finalization error. Labelling it one let the
         # lattice's failure rank override the real INCOMPLETE result once failures outranked it.
