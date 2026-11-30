@@ -698,7 +698,7 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
             from kernel_visible_refresh import public_check_evidence, public_check_output
             from kernel_working_set_windows import whole_task_windows
 
-        test_paths, check = public_check_evidence(runtime)
+        test_paths, check = public_check_evidence(runtime, prefer_required_failure=True)
         check_output = public_check_output(runtime, check)
         for slot in whole_task_windows(runtime, test_paths, edited_paths, sources):
             whole_revisions[slot.identity.path] = slot.identity.revision

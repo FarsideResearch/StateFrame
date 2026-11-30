@@ -141,7 +141,62 @@ def _selectors(runtime: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
 
 
-def public_check_evidence(runtime: object) -> tuple[tuple[str, ...], Mapping[str, object] | None]:
+def _same_check_harness(runtime: object, check: Mapping) -> bool:
+    """A source-only revision cannot establish the freshness of editable tests."""
+    task = getattr(getattr(runtime, "owner", None), "task_row", {})
+    if isinstance(task, Mapping) and task.get("protect_tests") == "all":
+        return True
+    execution = check.get("execution_id")
+    harness = _test_harness_revision(runtime)
+    if not execution or not harness:
+        return False
+    for receipt in reversed(getattr(runtime, "test_receipts", ())):
+        if not isinstance(receipt, Mapping) or execution not in (receipt.get("execution_ids") or ()):
+            continue
+        binding = receipt.get("after_binding")
+        return (receipt.get("binding_stable") is True and isinstance(binding, Mapping)
+                and binding.get("test_harness_revision") == harness)
+    return False
+
+
+def _current_required_failure(runtime: object, selectors: tuple[str, ...],
+                              receipts: Mapping, latest: Mapping) -> Mapping:
+    """Keep a current configured failure in view after an unrelated public check."""
+    from kernel_check_receipts import current_wire_revision
+
+    def overlaps(first: str, second: str) -> bool:
+        return first == second or first.startswith(second + "::") or second.startswith(first + "::")
+
+    latest_scope = latest.get("selector_scope", ())
+    if not selectors or any(overlaps(s, r) for s in latest_scope for r in selectors):
+        return latest
+    revision = current_wire_revision(runtime)
+    if revision == "UNKNOWN" or latest.get("revision") != revision:
+        return latest
+    superseded: set[str] = set()
+    for row in reversed(tuple(receipts.values())):
+        if row.get("revision") != revision:
+            continue
+        scope = row.get("selector_scope")
+        if not isinstance(scope, (tuple, list)) or not all(isinstance(s, str) and s for s in scope):
+            continue
+        affected = {r for r in selectors if any(overlaps(s, r) for s in scope)}
+        if not affected:
+            continue
+        # A mixed or broader failure may have come from an unrelated case. It
+        # supersedes old evidence but cannot identify a required failure.
+        if (affected.isdisjoint(superseded) and row.get("outcome") == "BEHAVIOR_FAIL"
+                and row.get("reached_observation") is True and row.get("exit_code") == 1
+                and row.get("status") == "FAIL" and row.get("capture_complete") is True
+                and all(any(s == r or s.startswith(r + "::") for r in affected) for s in scope)
+                and _same_check_harness(runtime, row)):
+            return row
+        superseded.update(affected)
+    return latest
+
+
+def public_check_evidence(runtime: object, *, prefer_required_failure: bool = False,
+                          ) -> tuple[tuple[str, ...], Mapping[str, object] | None]:
     """Return the materialized public selectors and their latest executed check."""
     from kernel_public_evidence import public_check_files
 
@@ -161,6 +216,8 @@ def public_check_evidence(runtime: object) -> tuple[tuple[str, ...], Mapping[str
         if (type(check.get("exit_code")) is int
                 and any(selector in selectors or selector.split("::", 1)[0] in paths
                         for selector in check.get("selector_scope", ()))):
+            if prefer_required_failure:
+                check = _current_required_failure(runtime, selectors, receipts, check)
             return paths, check
     return paths, None
 
