@@ -4577,6 +4577,10 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
         from kernel_response_truncation import note_checked as _truncation_checked
         _truncation_checked(getattr(capture, "journal", None))
     send_limits = {"deadline": deadline} if deadline is not None else {}
+    recovery_context = (getattr(capture, "_boundary_recovery_refit", None)
+                        if capture is not None else None)
+    boundary_recovery_dispatch = isinstance(recovery_context, Mapping)
+    single_entry_dispatch = boundary_recovery_dispatch or frozen_timeout_retry_active
 
     def _one_call(body, call_timeout):
         if capture is not None:
@@ -4584,7 +4588,6 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
                     or os.environ.get("STATEFRAME_DEGENERATION_GREEDY_REPLAN") == "on"):
                 capture.degeneration_output_ceiling = output_ceiling
                 capture.degeneration_replan = False
-            recovery_context = getattr(capture, "_boundary_recovery_refit", None)
             if isinstance(recovery_context, Mapping):
                 return capture.send_boundary_recovery(body, API, KEY, **send_limits)
             if frozen_timeout_retry_active:
@@ -4775,6 +4778,10 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
             _ex.shutdown(wait=False)
             from kernel_request_kind import reject_ambiguous_timeout
             reject_ambiguous_timeout(fut, capture=capture)
+            if single_entry_dispatch:
+                if fut.done() and not fut.cancelled():
+                    fut.result()  # Re-raise the send's original settled exception.
+                raise
             if deadline is not None and time.monotonic() >= deadline:
                 raise
             if timeout_retry_active:
@@ -4829,6 +4836,9 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
                                 RequestPreparationContractError, RequestSealError,
                                 FrameFit5Error, ToolSchemaContractError, WireTruthBlocked))):
                 raise
+            if single_entry_dispatch:
+                _mark_http_contract(_te)
+                raise
             if timeout_retry_active and is_provider_request_timeout_error(_te):
                 if frozen_timeout_retry_active:
                     raise _te
@@ -4879,6 +4889,17 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
         reasoning_content = m.get("reasoning_content") if isinstance(m, Mapping) else ""
         replan = getattr(capture, "degeneration_replan", False)
         if replan or choice.get("finish_reason") == "length":
+            if single_entry_dispatch:
+                if capture is not None:
+                    capture.journal.emit(
+                        "model_retry", request_id=capture.request_id,
+                        reason=("degeneration_replan_single_entry" if replan
+                                else "response_length_limit_single_entry"), attempt=attempt,
+                        previous_max_tokens=mt, retry_scheduled=False,
+                        next_max_tokens=None, tool_dispatched=False)
+                # Let the live turn append its normal cutoff fact and prepare a
+                # successor. The consumed capture cannot be sent again.
+                return "", []
             if action_schema_mode:
                 from kernel_step_contract import record_action_envelope_metrics
                 record_action_envelope_metrics(
@@ -12095,6 +12116,8 @@ def work(d, *, resume=None):
                     return
                 _turn_contract_rebuild_pending = None
                 capture = getattr(prepared, "capture", None)
+                if capture is not None:
+                    capture._turn_contract_rebuilt = True
                 measurement.journal.emit(
                     "turn_contract_rebuilt",
                     event_schema="stateframe-turn-contract-rebuilt/1",
@@ -12512,6 +12535,71 @@ def work(d, *, resume=None):
                         ask_for_text = partial(ask, deadline=deadline)
                 rerouted = False
                 reroute_action = None
+
+                def _pending_recovery_capture():
+                    pending = _boundary_live_recovery_pending
+                    capture = getattr(_prepared, "capture", None)
+                    context = getattr(capture, "_boundary_recovery_refit", None)
+                    if (not isinstance(pending, Mapping)
+                            or not isinstance(context, Mapping)
+                            or context.get("failed_request_id") != pending.get("request_id")
+                            or context.get("attempt_id") != getattr(capture, "request_id", None)):
+                        return None
+                    return capture
+
+                def _settle_received_recovery_response() -> bool:
+                    nonlocal _boundary_live_recovery_pending
+                    pending = _boundary_live_recovery_pending
+                    capture = _pending_recovery_capture()
+                    response_event_id = getattr(capture, "response_event_id", None)
+                    if (not isinstance(pending, Mapping) or capture is None
+                            or not isinstance(response_event_id, str) or not response_event_id):
+                        return False
+                    from kernel_boundary_recovery import journal_boundary_recovery_refit
+
+                    journal_boundary_recovery_refit(
+                        measurement.journal, capture, pending,
+                    )
+                    measurement.journal.emit(
+                        "boundary_live_recovery", producer="kernel_boundary_recovery",
+                        outcome="continued",
+                        failed_request_id=pending["request_id"],
+                        resumed_request_id=capture.request_id,
+                        step=step,
+                        failure=pending["failure"],
+                        dispatch=False,
+                    )
+                    _boundary_live_recovery_pending = None
+                    return True
+
+                def _fail_consumed_recovery(error: Exception) -> None:
+                    nonlocal _boundary_live_recovery_pending
+                    pending = _boundary_live_recovery_pending
+                    capture = _pending_recovery_capture()
+                    if (not isinstance(pending, Mapping) or capture is None
+                            or getattr(capture, "response_event_id", None)
+                            or not (getattr(capture, "_send_generation", 0) > 0
+                                    or getattr(capture, "_transport_submission_started", False))):
+                        return
+                    from kernel_boundary_recovery import (
+                        BoundaryRecoveryAttemptFailed, boundary_error_fields,
+                        journal_boundary_recovery_refit,
+                    )
+
+                    journal_boundary_recovery_refit(
+                        measurement.journal, capture, pending,
+                    )
+                    measurement.journal.emit(
+                        "boundary_live_recovery", producer="kernel_boundary_recovery",
+                        outcome="failed", failed_request_id=pending["request_id"],
+                        step=step, recovery_limit_reason="recovery_dispatch_failed",
+                        failure=boundary_error_fields(error), dispatch=False,
+                    )
+                    _boundary_live_recovery_pending = None
+                    terminal = BoundaryRecoveryAttemptFailed(
+                        "live request boundary recovery failed after one fresh-frame attempt")
+                    raise terminal from error
+
                 while True:
                     delivery_journal = None
                     original_journal_emit = None
@@ -12576,30 +12664,16 @@ def work(d, *, resume=None):
                                     tools=_request_tools, known_refs=_action_known_refs)
                         else:
                             response = ask_for_text(list(_prepared.messages), temp=run_temp)
+                        _settle_received_recovery_response()
                         if _migration_site_partition and _provider_request:
                             from kernel_stateframe_framefit5 import record_migration_delivery
                             record_migration_delivery(_prepared.capture, measurement)
                         if _unit is not None and _provider_request:
                             measurement._unit_first_request_sent = True
-                        if _boundary_live_recovery_pending is not None:
-                            from kernel_boundary_recovery import journal_boundary_recovery_refit
-
-                            journal_boundary_recovery_refit(
-                                measurement.journal, _prepared.capture,
-                                _boundary_live_recovery_pending,
-                            )
-                            measurement.journal.emit(
-                                "boundary_live_recovery", producer="kernel_boundary_recovery",
-                                outcome="continued",
-                                failed_request_id=_boundary_live_recovery_pending["request_id"],
-                                resumed_request_id=_prepared.capture.request_id,
-                                step=step,
-                                failure=_boundary_live_recovery_pending["failure"],
-                                dispatch=False,
-                            )
-                            _boundary_live_recovery_pending = None
                         return response
                     except Exception as error:                       # noqa: BLE001
+                        _settle_received_recovery_response()
+                        _fail_consumed_recovery(error)
                         if (_provider_request
                                 and (getattr(error, "boundary_failure_journaled", False)
                                      or getattr(error, "boundary_recovery_stop", False))
@@ -12802,13 +12876,13 @@ def work(d, *, resume=None):
                             _regen_msgs, _regen_uncapped = (
                                 _preserved_request_inputs(measurement, msgs, _uncapped_messages)
                                 if _provider_request else (msgs, _uncapped_messages))
-                            _leg_suffix = _regen_msgs[len(msgs):]
+                            _route_suffix = _regen_msgs[len(msgs):]
                             if _provider_request and _repeat_repair_pending(
                                     _repeat_active, _repeat_rewrite_applied):
                                 _regen_msgs, _regen_uncapped = _rerender_repeat_views(
                                     msgs, _uncapped_messages, capped_tags=_repeat_live_tags,
                                     uncapped_tags=_repeat_uncapped_tags, active=_repeat_active,
-                                    prepare_host_inputs=_prepare_host_inputs, suffix=_leg_suffix,
+                                    prepare_host_inputs=_prepare_host_inputs, suffix=_route_suffix,
                                     retained_wires=_repeat_retained_wires,
                                 )
                             elif _provider_request and _repeat_retained_wires:
@@ -14322,7 +14396,8 @@ def work(d, *, resume=None):
                 ) and getattr(e, "failure_origin", None) != "provider"
                 _is_live_hero = bool(
                     getattr(measurement, "stateframe_framefit_mode", "off") == "on"
-                    and getattr(_failed_capture, "qualified_request", None) is not None
+                    and (getattr(_failed_capture, "qualified_request", None) is not None
+                         or getattr(_failed_capture, "_turn_contract_rebuilt", False))
                 )
                 if _is_boundary_failure and _is_live_hero:
                     from kernel_boundary_recovery import (

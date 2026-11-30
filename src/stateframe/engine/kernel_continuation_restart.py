@@ -1158,6 +1158,10 @@ DOCUMENTED_REJECT.update({
     "boundary_failure": "The failed capture may already have submitted; reconcile its transport evidence first.",
     "boundary_live_recovery": "The live worker allocated recovery against a failed request; restore cannot replay that transition.",
     "boundary_recovery_refit": "The refit binds the original attempt to a replacement capture and dispatch state.",
+    "boundary_recovery_replanned": (
+        "The replan changes the replacement request's suffix or exhausts its allowance; "
+        "checkpoint restore cannot reconstruct that in-flight recovery."
+    ),
     "check_replay_archive_lookup_failed": "The fallback can re-execute a fixture and change the workspace; this notice is not its result.",
     "context_capacity_refused": "The capture refused an unsafe provider envelope and its terminal handling must be reconciled.",
     "empty_turn_recovery": "The worker changed the next frame and its empty-turn recovery accounting.",

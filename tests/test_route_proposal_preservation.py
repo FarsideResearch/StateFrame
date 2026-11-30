@@ -167,6 +167,36 @@ def test_v2_native_batch_commits_only_the_returned_subset(monkeypatch):
     assert batch.size == 1
 
 
+def test_escalated_batch_can_commit_once_on_the_accepting_route(monkeypatch):
+    install_split_table()
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
+    journal = Journal()
+    batch = NativeToolBatch()
+    calls = [READ, EDIT]
+
+    def reject(decoded):
+        raise frame_routes.RouteEscalation("edit", decoded)
+
+    def next_on(request_id, callback):
+        capture = SimpleNamespace(journal=journal, request_id=request_id, snapshot_id="snap",
+                                  selected_response_event_id=request_id + "-response")
+        token = ACTIVE_REQUEST.set(capture)
+        try:
+            return batch.next(lambda *_args, **_kwargs: ("", calls), [], before_commit=callback)
+        finally:
+            ACTIVE_REQUEST.reset(token)
+
+    with pytest.raises(frame_routes.RouteEscalation) as handoff:
+        next_on("read-leg", reject)
+    assert handoff.value.calls == calls
+    assert not journal.events
+    assert batch.pending == [] and batch.inflight is None
+    next_on("edit-leg", lambda proposal: proposal)
+    assert committed_names(journal) == ["read", "edit"]
+    assert batch.origin == "edit-leg" and batch.origin_response_event_id == "edit-leg-response"
+    assert [name for name, _ in journal.events].count("native_batch_action_selected") == 1
+
+
 def test_v1_native_batch_commits_full_batch_when_before_commit_returns_none():
     # v1 before_commit only raises or returns None; a None return commits the full batch.
     install_split_table()
@@ -320,7 +350,7 @@ def test_v2_withheld_proposal_makes_next_request_resolve_to_target_role(monkeypa
 def test_v2_role_falls_back_after_preserved_proposal_is_consumed(monkeypatch):
     monkeypatch.setenv("STATEFRAME_ROUTING_SCHEMA", "2")
     _install_temperature_split_table()
-    before = frame_routes.role_for_request("rev-A")
+    assert frame_routes.role_for_request("rev-A") != "edit"
     frame_routes.preserve_proposal(Journal(), request_id="r1", target_role="edit",
                                    calls=[EDIT], revision="rev-A")
     assert frame_routes.role_for_request("rev-A") == "edit"
@@ -359,7 +389,8 @@ def test_v2_carrying_request_keeps_target_role_after_the_carry_is_consumed(monke
     # Live order: the carry is consumed before prepare() asks for the role, so the role must survive it.
     import kernel_frame_routes as fr
     monkeypatch.setenv("STATEFRAME_ROUTING_SCHEMA", "2")
-    fr.PRESERVED_PROPOSALS.clear(); fr.CARRY_TARGET.clear()
+    fr.PRESERVED_PROPOSALS.clear()
+    fr.CARRY_TARGET.clear()
     fr.PRESERVED_PROPOSALS.append({"target_role": "edit", "revision": "r1", "calls": [], "digest": "d"})
     messages = fr.take_preserved_messages("r1")
     assert messages and not fr.PRESERVED_PROPOSALS
@@ -372,7 +403,8 @@ def test_v2_carrying_request_keeps_target_role_after_the_carry_is_consumed(monke
 def test_v1_take_preserved_messages_sets_no_carry_target(monkeypatch):
     import kernel_frame_routes as fr
     monkeypatch.delenv("STATEFRAME_ROUTING_SCHEMA", raising=False)
-    fr.PRESERVED_PROPOSALS.clear(); fr.CARRY_TARGET.clear()
+    fr.PRESERVED_PROPOSALS.clear()
+    fr.CARRY_TARGET.clear()
     fr.PRESERVED_PROPOSALS.append({"target_role": "edit", "revision": "r1", "calls": [], "digest": "d"})
     fr.take_preserved_messages("r1")
     assert fr.CARRY_TARGET == {}

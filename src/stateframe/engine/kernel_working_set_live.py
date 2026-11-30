@@ -49,6 +49,25 @@ def assert_certified_body(body, prepared) -> None:
     verify_certificate(prepared.wire, prepared.rendered.certificate)
 
 
+def certified_source_frame_fits(body, prepared, ceiling):
+    """Use a successful exact trial of this physical whole-source request as its frame upper bound."""
+    certificate = prepared.rendered.certificate
+    snapshot = certificate.snapshot
+    measured = prepared.measurement
+    if (not snapshot.source_first or snapshot.frame_limit is not None
+            or measured.method != "tokenize" or not measured.tokenizer_identity
+            or not 0 < measured.prompt_tokens <= min(ceiling, snapshot.prompt_limit)):
+        return False
+    if not any(trial.body_sha256 == certificate.body_sha256
+               and trial.assignment_digest == certificate.assignment_digest
+               and trial.total_bytes == len(prepared.wire)
+               and trial.measurement == measured and not trial.violated_limits
+               for trial in reversed(prepared.trials)):
+        return False
+    assert_certified_body(body, prepared)
+    return True
+
+
 def _reconcile_coverage_before_certification(body, runtime, capture) -> bool:
     """Run the coverage writer on the final candidate before publishing its certificate.
 
@@ -286,14 +305,27 @@ def live_measure(meter, *, stable_exact=False, tokenize_limits=None):
     return measure
 
 
-def hero_output_reserve_limits(snapshot):
+def hero_frame_ceiling_for_capture(capture, snapshot=None):
+    """Find the frame-only ceiling that will validate this sealed request."""
+    for owner in (capture, getattr(capture, "_wire_truth_runtime", None),
+                  getattr(capture, "completion_owner_runtime", None)):
+        ceiling = getattr(owner, "frame_ceiling", None)
+        if type(ceiling) is int and ceiling > 0:
+            return ceiling
+    ceiling = getattr(snapshot, "frame_limit", None)
+    return ceiling if type(ceiling) is int and ceiling > 0 else None
+
+
+def hero_output_reserve_limits(snapshot, *, frame_ceiling=None):
     """Return the ordinary and minimum-output prompt ceilings for implicit HERO."""
     if (not getattr(snapshot, "source_first", False)
             or type(getattr(snapshot, "context_limit", None)) is not int
             or type(getattr(snapshot, "expected_output_tokens", None)) is not int):
         return None
     from kernel_request_budget import ENDPOINT_SIZE
-    from kernel_endpoint_size import DEFAULT_HERO_MIN_OUTPUT_TOKENS
+    from kernel_endpoint_size import (
+        DEFAULT_HERO_MIN_OUTPUT_TOKENS, hero_reduced_prompt_limit,
+    )
 
     if ENDPOINT_SIZE.budget_explicit:
         return None
@@ -302,7 +334,11 @@ def hero_output_reserve_limits(snapshot):
         minimum = DEFAULT_HERO_MIN_OUTPUT_TOKENS
     margin = snapshot.output_reserve + snapshot.safety_reserve
     normal = snapshot.context_limit - snapshot.expected_output_tokens - margin
-    reduced = snapshot.context_limit - minimum - margin
+    if type(frame_ceiling) is not int or frame_ceiling <= 0:
+        frame_ceiling = getattr(snapshot, "frame_limit", None)
+    reduced = hero_reduced_prompt_limit(
+        snapshot.context_limit, minimum, margin, frame_ceiling,
+    )
     if normal < 1 or reduced <= normal:
         return None
     return {"expected_prompt_limit": normal, "reduced_prompt_limit": reduced,
@@ -310,11 +346,13 @@ def hero_output_reserve_limits(snapshot):
 
 
 def hero_send_prompt_limit(capture, ordinary_limit, candidate_limit=None, *, output_tokens=None,
-                           marker=None, require_marker=False):
+                           marker=None, require_marker=False, frame_ceiling=None):
     """Select the single certified HERO prompt ceiling shared by seal and retries."""
     certificate = getattr(capture, "_working_set_certificate", None)
     snapshot = getattr(certificate, "snapshot", None)
-    limits = hero_output_reserve_limits(snapshot)
+    if type(frame_ceiling) is not int or frame_ceiling <= 0:
+        frame_ceiling = hero_frame_ceiling_for_capture(capture, snapshot)
+    limits = hero_output_reserve_limits(snapshot, frame_ceiling=frame_ceiling)
     fitted = candidate_limit if type(candidate_limit) is int and candidate_limit >= 0 else None
     selected = min(ordinary_limit, fitted) if fitted is not None else ordinary_limit
     capture_marker = getattr(capture, "_hero_output_reserve_reduced", None)
@@ -497,6 +535,7 @@ def _validate_enclosing_guard(capture, runtime, body, prepared, optional_inputs)
         validate_final_product_boundary(
             runtime, body["messages"], body.get("tools"), refresh_sources=False,
             refresh_headcarry=False, optional_inputs=optional_inputs,
+            certified_working_set=(body, prepared),
         )
         assert_certified_body(body, prepared)
     finally:
@@ -723,7 +762,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             )
         retry_prompt_limit = getattr(capture, "_hero_output_reserve_retry_prompt_limit", None)
         if source_first and type(retry_prompt_limit) is int and retry_prompt_limit > 0:
-            reserve_limits = hero_output_reserve_limits(value)
+            reserve_limits = hero_output_reserve_limits(
+                value, frame_ceiling=getattr(runtime, "frame_ceiling", None))
             if reserve_limits is not None:
                 value = replace(value, prompt_limit=min(
                     retry_prompt_limit, reserve_limits["reduced_prompt_limit"]))
@@ -1118,7 +1158,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     def fail_open(reason, *, blocked=None):
         nonlocal chain_recovered
         mandatory_source = has_mandatory_source(snapshot)
-        reserve_limits = hero_output_reserve_limits(snapshot)
+        frame_ceiling = getattr(runtime, "frame_ceiling", None)
+        reserve_limits = hero_output_reserve_limits(snapshot, frame_ceiling=frame_ceiling)
         # Try the measured whole-source envelope before paying for alternate
         # page assignments that cannot reduce its mandatory sources.
         retry_source_tokens = (mandatory_source and limits is None and reserve_limits is not None
@@ -1136,13 +1177,10 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         reasons.append(reason)
         reduced_prompt_limit = (reserve_limits["reduced_prompt_limit"]
                                 if limits is None and reserve_limits is not None else None)
-        frame_ceiling = getattr(runtime, "frame_ceiling", None)
         omission_snapshot = snapshot
         if (source_first and snapshot.hero_source_evidence
                 and type(frame_ceiling) is int and frame_ceiling > 0):
             omission_snapshot = replace(snapshot, prompt_limit=min(snapshot.prompt_limit, frame_ceiling))
-            if reduced_prompt_limit is not None:
-                reduced_prompt_limit = min(reduced_prompt_limit, frame_ceiling)
         fixed_messages = json.loads(snapshot.fixed_body)["messages"]
         try:
             frame_index = request_frame_index(fixed_messages, capture=capture)
@@ -1513,7 +1551,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     byte_limit = certificate.snapshot.byte_cap
     if source_first:
         byte_limit = min(byte_limit, measured_byte_limit)
-        reserve_limits = hero_output_reserve_limits(snapshot)
+        reserve_limits = hero_output_reserve_limits(
+            snapshot, frame_ceiling=getattr(runtime, "frame_ceiling", None))
         if (tokenized and reserve_limits is not None
                 and measured.prompt_tokens > snapshot.prompt_limit
                 and certificate.snapshot.prompt_limit > snapshot.prompt_limit

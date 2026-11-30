@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.11 (2026-11-29)
+
+- A whole-source request can use its verified token count at final frame validation. If reducing the reply reserve makes the entire request fit, the model receives the complete source without an omission warning.
+- When a provider-bound request needs a fresh allocation, recovery now sends the newly qualified request through its own capture. The reduced output reserve respects the active frame ceiling during fitting, validation and dispatch.
+- Recovery can reprice the latest user guidance if it changes during the final fit. If the guidance keeps changing, the run records a bounded recovery stop before another provider call.
+- With frame routing enabled, route escalation occurs before native read execution. Each routed step keeps its own guidance through resume.
+
 ## 0.10.10 (2026-11-29)
 
 - Fresh pages from the same read batch take priority over optional copies of older source when the engine fits the next provider request.

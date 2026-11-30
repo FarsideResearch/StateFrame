@@ -581,9 +581,24 @@ def capture_candidate(
     suffix_start = exchange_start - len(suffix)
     if (suffix_start < 0 or suffix_start > exchange_start
             or list(messages[suffix_start:exchange_start]) != suffix):
-        # Something between capture and allocation inserted, moved or edited a
-        # row of the newest user turn. The request is unsent: re-prepare it once
-        # from the workspace (logged) instead of ending the run.
+        # A fresh boundary frame may have had its tail rewritten by the final
+        # wire floor path after its first suffix snapshot. Re-snapshot the live
+        # contiguous user suffix and rebuild this allocation within that same
+        # recovery attempt. Ordinary requests keep the existing source replan.
+        from kernel_boundary_recovery import replan_changed_newest_user_suffix
+
+        if replan_changed_newest_user_suffix(
+                capture, messages, exchange_start=exchange_start,
+                task_index=task_index):
+            return capture_candidate(
+                runtime=runtime, capture=capture, body=body,
+                source_plan=source_plan, receipt=receipt, sources=sources,
+                optional_inputs=optional_inputs, byte_ceiling=byte_ceiling,
+                token_ceiling=token_ceiling,
+                measurement_identity=measurement_identity,
+                previous_allocation=previous_allocation,
+                request_lineage=request_lineage,
+            )
         from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
         raise FrameAllocationReplanNeeded("newest user suffix changed during allocation")
     exchange_end = exchange_start + len(exchange)

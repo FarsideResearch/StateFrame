@@ -138,7 +138,10 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
         FrameFit5ImpossibleMinimum, carry_final_request_tokens,
         final_request_tokens, finalize_frame_candidate,
     )
-    from kernel_working_set_live import hero_output_reserve_limits, hero_send_prompt_limit
+    from kernel_working_set_live import (
+        hero_frame_ceiling_for_capture, hero_output_reserve_limits,
+        hero_send_prompt_limit,
+    )
     from kernel_cache_layout_candidate import (
         replay_stable_wire_decision, replay_stable_wire_windows,
     )
@@ -166,10 +169,14 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
         inputs = candidate._frame_candidate_inputs
         fitted_ceiling = inputs["token_ceiling"]
         certificate = getattr(candidate, "_working_set_certificate", None)
-        reserve_limits = hero_output_reserve_limits(getattr(certificate, "snapshot", None))
+        snapshot = getattr(certificate, "snapshot", None)
+        frame_ceiling = hero_frame_ceiling_for_capture(candidate, snapshot)
+        reserve_limits = hero_output_reserve_limits(
+            snapshot, frame_ceiling=frame_ceiling)
         ordinary_limit = (reserve_limits["expected_prompt_limit"]
                           if reserve_limits is not None else fitted_ceiling)
-        return hero_send_prompt_limit(candidate, ordinary_limit, fitted_ceiling)
+        return hero_send_prompt_limit(
+            candidate, ordinary_limit, fitted_ceiling, frame_ceiling=frame_ceiling)
 
     def measure_fit(value):
         if bounded:
@@ -271,7 +278,7 @@ def _finalize_provider_request_body(capture, body, capabilities):
     return selected
 
 
-def _validate_qualified_product_body(runtime, candidate, body, *, reuse):
+def _validate_qualified_product_body(runtime, candidate, body, *, reuse, allocated):
     from kernel_stateframe_framefit5 import validate_final_product_boundary
 
     optional_inputs = candidate._frame_candidate_inputs["optional_inputs"]
@@ -308,6 +315,8 @@ def _validate_qualified_product_body(runtime, candidate, body, *, reuse):
             # optional inputs from. Validate them against the frozen candidate
             # inputs rather than indexing an absent frame row.
             selection = {"optional_inputs": optional_inputs}
+    if allocated is not None:
+        selection["certified_working_set"] = (body, allocated)
     return validate_final_product_boundary(
         runtime, body["messages"], body.get("tools"), refresh_sources=False,
         refresh_headcarry=False, **selection,
@@ -613,7 +622,9 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         extensions = candidate._request_capture_pre_wire_extensions(
             body, endpoint, key, deadline=deadline, runtime=context, read_only=True,
         )
-        product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
+        product_validation = _validate_qualified_product_body(
+            context, candidate, body, reuse=reuse, allocated=allocated,
+        )
         # Output normalization can change body identity and prompt reserves. It
         # precedes the final receipt, whose measurement is carried into the seal.
         if allocated is None:
@@ -639,7 +650,9 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             # projection. Rebind both against the canonical recovered body.
             extensions = candidate._request_capture_pre_wire_extensions(
                 body, endpoint, key, deadline=deadline, runtime=context, read_only=True)
-            product_validation = _validate_qualified_product_body(context, candidate, body, reuse=reuse)
+            product_validation = _validate_qualified_product_body(
+                context, candidate, body, reuse=reuse, allocated=allocated,
+            )
         budget = dict(getattr(candidate, "request_budget_final_wire", None) or {})
         budget["max_request_bytes"] = candidate._frame_candidate_inputs["byte_ceiling"]
         candidate.request_budget_final_wire = budget

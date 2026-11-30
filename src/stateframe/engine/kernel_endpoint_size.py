@@ -10,6 +10,7 @@ PROMPT_ENV = "STATEFRAME_PROMPT_BUDGET"
 HERO_OUTPUT_ENV = "STATEFRAME_HERO_OUTPUT_TOKENS"
 HERO_EXPECTED_OUTPUT_ENV = "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"
 HERO_MIN_OUTPUT_ENV = "STATEFRAME_HERO_MIN_OUTPUT_TOKENS"
+FRAME_CEILING_ENV = "STATEFRAME_CEILING"
 DEFAULT_HERO_OUTPUT_TOKENS = 48_000
 DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS = 36_000
 DEFAULT_HERO_MIN_OUTPUT_TOKENS = 16_000
@@ -89,6 +90,13 @@ def resolve_endpoint_size(environment: Mapping[str, str] | None = None) -> Endpo
         maximum = context - expected - safety
     budget = (_positive_integer(PROMPT_ENV, source[PROMPT_ENV]) if budget_set
               else maximum if hero else context * DEFAULT_PROMPT_BUDGET // DEFAULT_CONTEXT_TOKENS)
+    # The final frame-only product check and the HERO fitter must agree on one
+    # request ceiling. A configured frame ceiling can be tighter than HERO's
+    # output-reserve budget; let the working-set fitter cut optional scaffolding
+    # to that shared limit before dispatch.
+    if hero and FRAME_CEILING_ENV in source:
+        budget = min(budget, _positive_integer(
+            FRAME_CEILING_ENV, source[FRAME_CEILING_ENV]))
     # An explicit prompt ceiling can spend the historical prompt allocation.
     # The provider can stop generation at the context boundary.
     if hero and budget_set:
@@ -118,6 +126,15 @@ def hero_margin_for_context(context: int) -> int:
     if context < DEFAULT_CONTEXT_TOKENS:
         return 2 * (context * DEFAULT_SAFETY_TOKENS // DEFAULT_CONTEXT_TOKENS)
     return HERO_MARGIN_TOKENS
+
+
+def hero_reduced_prompt_limit(window_tokens: int, minimum_output_tokens: int,
+                              margin_tokens: int, frame_ceiling: int | None = None) -> int:
+    """Bound HERO's reduced-output prompt allowance by the live frame ceiling."""
+    limit = window_tokens - minimum_output_tokens - margin_tokens
+    if type(frame_ceiling) is int and frame_ceiling > 0:
+        limit = min(limit, frame_ceiling)
+    return max(0, limit)
 
 
 def _legacy_endpoint_size(size: EndpointSize) -> EndpointSize:

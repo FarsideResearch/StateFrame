@@ -78,6 +78,7 @@ _SAFE_ERROR_MESSAGES = frozenset({
     "replacement owner identity changed",
     "boundary recovery has no frozen owner contract",
     "boundary recovery owner contract identity changed",
+    "boundary recovery could not stabilize newest user suffix",
     "replacement input lacks prepared messages/tools",
     "boundary source deferral produced invalid messages",
     "boundary source deferral did not retain its verified paths",
@@ -127,6 +128,7 @@ _SAFE_FAILURE_CODES = frozenset({
     "request_contract_violation",
     "request_boundary_contract_violation",
     "boundary_recovery_failed",
+    "boundary_recovery_suffix_unstable",
     "boundary_unrecoverable",
     "wire_string_hygiene_violation",
     "retry_authority_wire_mismatch",
@@ -148,6 +150,7 @@ _SAFE_ERROR_CLASSES = frozenset({
     "WireTruthBlocked",
     "BoundaryRecoveryMenuConflict",
     "BoundaryRecoveryStop",
+    "BoundaryRecoverySuffixReplanExhausted",
 })
 _BEARER_SECRET = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+")
 _KEY_SECRET = re.compile(r"(?i)\b(sk-[A-Za-z0-9_-]{12,})\b")
@@ -227,6 +230,17 @@ class BoundaryRecoveryStop(RuntimeError):
         self.boundary_recovery_attempted = bool(recovery_attempted)
         if self.boundary_configuration_error and self.boundary_recovery_attempted:
             self.stop_code = "boundary_unrecoverable"
+
+
+class BoundaryRecoverySuffixReplanExhausted(BoundaryRecoveryStop):
+    """A fresh recovery frame kept changing its newest user suffix."""
+
+    stop_code = "boundary_recovery_suffix_unstable"
+
+    def __init__(self, *, replans: int) -> None:
+        super().__init__("boundary recovery could not stabilize newest user suffix")
+        self.stop_code = type(self).stop_code
+        self.replan_count = replans
 
 
 class BoundaryRecoveryAttemptFailed(RuntimeError):
@@ -343,9 +357,10 @@ def _state(journal: object) -> dict[str, object]:
         if (isinstance(current, dict)
                 and isinstance(current.get("request_ids"), set)
                 and type(current.get("count")) is int):
+            current.setdefault("suffix_replans", {})
             return current
         return {}
-    current = {"count": 0, "request_ids": set()}
+    current = {"count": 0, "request_ids": set(), "suffix_replans": {}}
     try:
         setattr(journal, "_stateframe_boundary_recovery", current)
     except (AttributeError, TypeError):
@@ -353,6 +368,97 @@ def _state(journal: object) -> dict[str, object]:
         # journal cannot safely provide the run-wide cap, so fail closed below.
         return {}
     return current
+
+
+def replan_changed_newest_user_suffix(
+        capture: object, messages: Sequence[Mapping[str, object]], *,
+        exchange_start: int, task_index: int,
+) -> bool:
+    """Refresh a recovery allocation's changed suffix and bound its replans.
+
+    The final-wire floor fit may rewrite the tail after a fresh recovery frame
+    captured its original suffix. Rebind only the current recovery allocation;
+    ordinary sends retain the strict source-revision replan behavior.
+    """
+    context = getattr(capture, "_boundary_recovery_refit", None)
+    if not isinstance(context, Mapping):
+        runtime = getattr(capture, "completion_owner_runtime", None)
+        context = getattr(runtime, "_boundary_live_recovery_frame_pending", None)
+    if not isinstance(context, Mapping):
+        return False
+
+    failed_request_id = context.get("failed_request_id")
+    attempt_id = context.get("attempt_id")
+    key = failed_request_id if isinstance(failed_request_id, str) else attempt_id
+    journal = getattr(capture, "journal", None)
+    state = _state(journal) if journal is not None else {}
+    counts = state.get("suffix_replans")
+    if not isinstance(key, str) or not isinstance(counts, dict):
+        raise BoundaryRecoverySuffixReplanExhausted(replans=0)
+
+    reason = "newest_user_suffix_changed_during_allocation"
+    captured_suffix_count = len(getattr(capture, "_framefit5_newest_user_suffix", ()))
+    with _LOCK:
+        completed = counts.get(key, 0)
+        if type(completed) is not int or completed < 0:
+            raise BoundaryRecoverySuffixReplanExhausted(replans=0)
+        next_count = completed + 1
+        if next_count > 2:
+            journal.emit(
+                "boundary_recovery_replanned", producer="kernel_boundary_recovery",
+                request_id=getattr(capture, "request_id", None),
+                failed_request_id=failed_request_id, attempt_id=attempt_id,
+                step=getattr(capture, "step", None), reason=reason,
+                replan_count=next_count, suffix_message_count=captured_suffix_count,
+                outcome="exhausted", dispatch=False,
+            )
+            raise BoundaryRecoverySuffixReplanExhausted(replans=completed)
+
+        from kernel_stateframe_framefit5 import _task_and_latest_turn
+
+        try:
+            from kernel_stable_wire_ownership import request_frame_index
+
+            frame_index = request_frame_index(
+                list(messages), exchange_start=exchange_start, newest_count=0,
+            )
+            task_message = messages[task_index]
+            _task, current_suffix, _current_task_index, _last_action_index = (
+                _task_and_latest_turn((
+                    task_message, *messages[frame_index + 1:exchange_start],
+                ))
+            )
+            from kernel_stateframe_framefit5 import _wire_messages
+
+            current_suffix = _wire_messages(current_suffix)
+        except (TypeError, ValueError, RuntimeError):
+            raise BoundaryRecoverySuffixReplanExhausted(replans=completed) from None
+        snapshot = [copy.deepcopy(dict(message)) for message in current_suffix]
+        start = exchange_start - len(snapshot)
+        capture._framefit5_newest_user_suffix = copy.deepcopy(snapshot)
+        try:
+            from kernel_measurement import ACTIVE_REQUEST
+
+            active_capture = ACTIVE_REQUEST.get()
+        except (ImportError, LookupError):
+            active_capture = None
+        if (active_capture is not None and active_capture is not capture
+                and getattr(active_capture, "request_id", None)
+                == getattr(capture, "request_id", None)
+                and isinstance(getattr(active_capture, "_boundary_recovery_refit", None), Mapping)):
+            active_capture._framefit5_newest_user_suffix = copy.deepcopy(snapshot)
+        counts[key] = next_count
+
+    journal.emit(
+        "boundary_recovery_replanned", producer="kernel_boundary_recovery",
+        request_id=getattr(capture, "request_id", None),
+        failed_request_id=failed_request_id, attempt_id=attempt_id,
+        step=getattr(capture, "step", None), reason=reason,
+        replan_count=next_count, suffix_message_count=len(snapshot),
+        suffix_start=start, exchange_start=exchange_start, task_index=task_index,
+        outcome="replanned", dispatch=False,
+    )
+    return True
 
 
 def reserve(journal: object, request_id: str) -> tuple[bool, str]:

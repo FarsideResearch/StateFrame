@@ -136,6 +136,78 @@ def _assert_native_sidecar_resume(tmp_path, monkeypatch, *, close_summary):
     assert reason and "host_check_bundle_source" in reason
 
 
+@pytest.mark.parametrize(("changes", "close_summary"), [
+    pytest.param(1, False, id="1"), pytest.param(3, False, id="3"),
+    pytest.param(1, True, id="1-close-summary"), pytest.param(3, True, id="3-close-summary"),
+])
+def test_boundary_suffix_replan_requires_reconciliation_after_restart(tmp_path, monkeypatch, changes, close_summary):
+    import kernel_reason_log as reasons
+    from kernel_boundary_recovery import (
+        BoundaryRecoverySuffixReplanExhausted,
+        replan_changed_newest_user_suffix,
+    )
+    from kernel_continuation_journal import ContinuationJournal, JournalError
+    from kernel_measurement import digest
+
+    monkeypatch.setattr(reasons, "_STATE", {})
+    reasons.reset_for_tests()
+    reasons.configure(level="WARN", problems_path=tmp_path / "problems.jsonl")
+    if close_summary:
+        assert reasons.emit_reason("fallback", "boundary-suffix-tail", "prepare", "using fallback",
+                                   "a prior optional observation was unavailable", journal=False)
+    messages = [
+        {"role": "system", "content": "Work in the supplied repository."},
+        {"role": "user", "content": "Task: inspect app.py."},
+        {"role": "user", "content": "[StateFrame]\nCurrent state"},
+        {"role": "user", "content": "Read the new version of app.py."},
+        {"role": "assistant", "content": None},
+    ]
+    saved = {"conversation": messages[:2], "runtime": {}}
+    with ContinuationJournal(tmp_path, "boundary-suffix-tail", {}) as journal:
+        checkpoint = journal.emit("continuation_worker_checkpoint", checkpoint=saved,
+                                  checkpoint_hash=digest(saved))
+        capture = SimpleNamespace(
+            journal=journal, request_id="replacement", step=1,
+            _boundary_recovery_refit={"failed_request_id": "failed", "attempt_id": "attempt"},
+            _framefit5_newest_user_suffix=[{"role": "user", "content": "Old suffix."}],
+        )
+        for _ in range(min(changes, 2)):
+            assert replan_changed_newest_user_suffix(capture, messages, exchange_start=4, task_index=1)
+        assert capture._framefit5_newest_user_suffix == messages[3:4]
+        if changes == 3:
+            with pytest.raises(BoundaryRecoverySuffixReplanExhausted):
+                replan_changed_newest_user_suffix(capture, messages, exchange_start=4, task_index=1)
+        episode_head = journal.head
+        path = journal.path
+
+    final_head = journal.head
+    if close_summary:
+        with pytest.raises(JournalError, match="trusted journal head mismatch"):
+            ContinuationJournal.resume(path, task_id="boundary-suffix-tail", manifest={}, expected_head=episode_head)
+    with ContinuationJournal.resume(path, task_id="boundary-suffix-tail", manifest={},
+                                    expected_head=final_head) as restored:
+        records = list(restored.records(rebuild=True))
+    stored = next(row for row in records if row["sequence"] == checkpoint["sequence"])
+    last = next(row for row in records if row["record_hash"] == episode_head)
+    anchor, = [row for row in records if row["record_hash"] == final_head]
+    if close_summary:
+        assert anchor["sequence"] == last["sequence"] + 1 and anchor["previous_hash"] == episode_head
+        assert (anchor["kind"], anchor["producer"], anchor["dispatch"]) == ("reason_log_summary", "kernel_reason_log", False)
+    else:
+        assert anchor == last
+    tail = [row for row in records if checkpoint["sequence"] < row["sequence"] <= last["sequence"]]
+    assert stored["checkpoint"] == saved
+    assert restart.resume_tail_rejection_reason([]) is None
+    outcomes = ["replanned"] if changes == 1 else ["replanned", "replanned", "exhausted"]
+    assert [(row["kind"], row["outcome"], row["replan_count"], row["dispatch"]) for row in tail] == [
+        ("boundary_recovery_replanned", outcome, count, False)
+        for count, outcome in enumerate(outcomes, start=1)
+    ]
+    for row in tail:
+        reason = restart.resume_tail_rejection_reason([row])
+        assert reason and "requires reconciliation: boundary_recovery_replanned" in reason
+
+
 def test_census_events_from_killed_worker_are_admitted_for_resume() -> None:
     rejection_reason = getattr(restart, "resume_event_rejection_reason", None)
     assert callable(rejection_reason), "resume must expose its event-kind decision"

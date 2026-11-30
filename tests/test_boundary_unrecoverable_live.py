@@ -14,6 +14,7 @@ import pytest
 
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
+from _timeouts import scaled
 from stateframe.scripted_endpoint import Script, make_handler
 from test_final_cache_layout_host import ROOT, RUN_TIMEOUT_SECONDS, _parity_launchers, _scripted_environment
 
@@ -21,6 +22,30 @@ from test_final_cache_layout_host import ROOT, RUN_TIMEOUT_SECONDS, _parity_laun
 FIXTURE = (Path(__file__).parent / "fixtures" / "hero_fail_open" /
            "fx-pk4-8163-perms-sd")
 TASK_HANDLE = re.compile(r"@stateframe-task-[0-9a-f]{64}")
+
+# Fault hooks import the engine before the normal worker binds its package.
+_WORKER_IMPORT_PATHS = (
+    "package = Path(child).resolve().parent\n"
+    "engine = package / 'engine'\n"
+    "sys.path[:0] = [str(engine / 'probes'), str(engine), str(package), str(package.parent)]\n"
+)
+
+
+def test_fault_worker_pins_the_checkout_before_importing_engine(tmp_path):
+    package = tmp_path / "checkout" / "src" / "stateframe"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("origin = 'checkout'\n")
+    other = tmp_path / "installed"
+    other.mkdir()
+    (other / "stateframe.py").write_text("origin = 'installed'\n")
+    probe = (
+        "import sys\nfrom pathlib import Path\n"
+        "child, other = sys.argv[1:]\nsys.path.insert(0, other)\n"
+        + _WORKER_IMPORT_PATHS
+        + "import stateframe\nassert stateframe.origin == 'checkout'\n"
+    )
+    subprocess.run([sys.executable, "-I", "-c", probe, str(package / "_child.py"), str(other)],
+                   check=True)
 
 
 class _CaseScript(Script):
@@ -75,11 +100,8 @@ def _run_case(
         "import json, os, runpy, sys\n"
         "from pathlib import Path\n"
         "child, run = sys.argv[1:]\n"
-        "engine = Path(child).parent / 'engine'\n"
-        "sys.path.insert(0, str(Path(child).parent))\n"
-        "sys.path.insert(0, str(engine))\n"
-        "sys.path.insert(0, str(engine / 'probes'))\n"
-        "import kernel_request_kind\n"
+        + _WORKER_IMPORT_PATHS
+        + "import kernel_request_kind\n"
         "_guard = kernel_request_kind.guard_physical_send\n"
         "_faulted_steps = set()\n"
         f"_fault_steps_to_inject = {set(fault_steps)!r}\n"
@@ -127,6 +149,9 @@ def _run_case(
     if expected_output_tokens is not None:
         environment["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] = str(expected_output_tokens)
     task = task_text if task_text is not None else (FIXTURE / "task.md").read_text()
+    timeout_args = (
+        [] if wall_seconds is None else ["--timeout", str(max(1, round(scaled(wall_seconds))))]
+    )
     try:
         try:
             completed = subprocess.run(
@@ -135,8 +160,7 @@ def _run_case(
                  "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run), "--quiet",
                  "--test-python", sys.executable, "--no-run-env", "--shell", "read-only",
-                 "--max-turns", str(max_turns),
-                 *(["--timeout", str(wall_seconds)] if wall_seconds is not None else [])],
+                 "--max-turns", str(max_turns), *timeout_args],
                 env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired as error:

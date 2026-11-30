@@ -2,19 +2,18 @@
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
-## Long HERO runs (0.10.10)
+## Long runs and request recovery (0.10.11)
 
 Long runs can stop during request preparation, recovery or submission in the following situations.
 
 - If the complete required product files and visible checks exceed the endpoint's capacity, the run stops before sending them. Use a narrower task with explicit target files or an endpoint with a larger context window.
-- A run can stop in boundary recovery after the output reserve is cut several times in a row.
-- After a host-frame re-certification, a retry can be refused because it no longer matches the sealed request. Rerun the task if this happens.
+- If the latest user guidance keeps changing while the engine rebuilds a request, the run stops with `boundary_recovery_suffix_unstable`. The affected request stays local. Inspect the saved run to see the last completed step.
+- If an interruption leaves a request replan after the last checkpoint, resume can stop because that checkpoint lacks the replacement guidance and retry count. Inspect the saved run and start a fresh run from the verified workspace.
 - Setting the expected output to 16,000 tokens can still leave a required frame too large for the endpoint.
-- Final frame validation can stop a large source request even when the endpoint tokenizer measures it below the prompt limit. The final check can still apply a conservative byte estimate to that request.
+- Without a verified token count for the exact whole-source request, final frame validation still uses a conservative byte estimate. A measured request must fit both the frame ceiling and the prompt limit.
 - Reads can span several requests. A delegated edit requires the complete current file to fit one request. The worker can refuse an edit even after it has read every page.
-- When a request is close to its size limit, the engine can record a full source page while only part of that page reaches the model on the next request. Request the missing line range before editing code that depends on it.
+- A large read can be retained in the journal while only a prefix fits on the next provider request. This occurred both with a working tokenizer and when token measurement was unavailable. Request the missing line range before editing code that depends on it. A run that exhausts its response budget can stop before submission.
 - Tasks that ask for a report on named files can finish with an unchanged workspace. For broader reviews, include "do not modify any files" when an unchanged workspace is expected. A conditional repair that calls for verification needs passing receipts for every declared public check on the submitted revision to finish unchanged.
-- With frame routes configured, a batch rejected by route escalation can leave a selection record in the journal, and a routed step can carry the previous leg's suffix. Resume may replay them.
 
 ## In-place delivery while the repository is being edited
 

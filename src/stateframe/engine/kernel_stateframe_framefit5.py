@@ -9,6 +9,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from kernel_stateframe_f4 import (
     HANDOFF_HEADER, escape_state_marker_data, latest_complete_tool_exchange,
@@ -20,6 +21,9 @@ from kernel_frame_request_allocation import (
     FrameRequestAllocation,
     FrameRequestAllocationError,
 )
+
+if TYPE_CHECKING:
+    from kernel_working_set_prepare import PreparedCandidate
 
 SCHEMA = "stateframe-framefit5/1"
 PRODUCT_MODE = "FRAME_ONLY"
@@ -5628,6 +5632,7 @@ def validate_final_product_boundary(
         frame_request_allocation: FrameRequestAllocation | None = None,
         frame_selection: object = None,
         optional_inputs: tuple[Mapping[str, object], Mapping[str, object]] | None = None,
+        certified_working_set: tuple[Mapping[str, object], PreparedCandidate] | None = None,
 ) -> dict[str, object]:
     """Validate final dispatch messages; optional refreshes must precede assembly."""
     from kernel_context import token_estimate
@@ -5639,6 +5644,10 @@ def validate_final_product_boundary(
     ceiling = getattr(runtime, "frame_ceiling", None)
     if type(ceiling) is not int or ceiling <= 0:
         raise FrameFit5Error("frame-only request has no valid token ceiling")
+    from kernel_endpoint_size import ENDPOINT_SIZE
+    if (ENDPOINT_SIZE.expected_output_tokens is not None
+            and ENDPOINT_SIZE.budget_explicit):
+        ceiling = min(ceiling, ENDPOINT_SIZE.prompt_budget)
     if not isinstance(messages, list) or any(not isinstance(row, dict) for row in messages):
         raise FrameFit5Error("final frame-only messages are not refreshable")
 
@@ -5678,7 +5687,17 @@ def validate_final_product_boundary(
 
     estimate = token_estimate({"messages": messages, "tools": tools})
     if estimate > ceiling:
-        raise FrameFit5Error("final frame-only request exceeds its token ceiling")
+        # Whole-source fitting charges the physical request against its tokenizer.
+        # A token count for that complete envelope also bounds its frame. Other
+        # request paths retain their original frame selection ceiling.
+        from kernel_working_set_live import certified_source_frame_fits
+        fits = False
+        if certified_working_set is not None:
+            body, prepared = certified_working_set
+            fits = (body.get("messages") is messages and body.get("tools") is tools
+                    and certified_source_frame_fits(body, prepared, ceiling))
+        if not fits:
+            raise FrameFit5Error("final frame-only request exceeds its token ceiling")
     from kernel_stateframe_f4 import assert_f4_invariants
     assert_f4_invariants(messages)
     if _api_attribute_rows_enabled():
