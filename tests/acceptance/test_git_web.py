@@ -43,13 +43,25 @@ def test_u9_git_in_non_git_repo_is_typed_refusal(tmp_path):
     case.assert_reply("REFUSED NOT_A_GIT_REPO:")
 
 
-def test_u11_private_address_refused_when_web_enabled(tmp_path):
-    case = run_case(tmp_path, "web.script.json", flags=("--web",))
+@pytest.mark.parametrize("web_setting", [None, False])
+def test_u11_private_address_refused_when_web_enabled(tmp_path, web_setting):
+    flags = ("--web",)
+    if web_setting is not None:
+        path = tmp_path / "operator.toml"
+        path.write_text("web = false\n")
+        flags += ("--config", str(path))
+    case = run_case(tmp_path, "web.script.json", flags=flags)
     case.assert_offered("web_fetch")
     case.assert_reply("REFUSED WEB_REFUSED_ADDRESS:")
 
 
-def test_u11_web_not_offered_by_default(tmp_path):
-    case = run_case(tmp_path, "web.script.json", force_missing_tool=True)
+@pytest.mark.parametrize("web_setting", [None, True])
+def test_u11_web_not_offered_by_default(tmp_path, web_setting):
+    flags = ()
+    if web_setting is not None:
+        path = tmp_path / "operator.toml"
+        path.write_text("web = true\n")
+        flags = ("--config", str(path))
+    case = run_case(tmp_path, "web.script.json", flags=flags, force_missing_tool=True)
     case.assert_not_offered("web_fetch")
     assert "WEB_REFUSED_ADDRESS" not in case.transcript

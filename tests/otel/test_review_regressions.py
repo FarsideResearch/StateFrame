@@ -75,6 +75,19 @@ def _span(**changes):
     return replace(synthetic_batch().spans[0], **changes)
 
 
+@pytest.mark.parametrize("legacy_disabled", [None, "false"])
+def test_whitespace_only_export_enabled_env_does_not_refuse(historical, monkeypatch, legacy_disabled):
+    _root, _spec, spans, receiver, export = historical
+    monkeypatch.setenv("STATEFRAME_TELEMETRY_EXPORT_ENABLED", " \t")
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    if legacy_disabled is not None:
+        monkeypatch.setenv("OTEL_SDK_DISABLED", legacy_disabled)
+    spans.append(_span())
+
+    assert export() == 0
+    assert len(receiver.requests) == 1
+
+
 def _legacy_store(root, key):
     with sqlite3.connect(root / DB_FILENAME) as db:
         db.executescript("""

@@ -2,22 +2,22 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
 import io
 import json
 import os
 import sys
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from gettext import gettext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from . import __version__, _startup_optimization_enabled, profiles
-from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError
+from .endpoint import Endpoint, EndpointError, EndpointKeyEnvironmentError
 
 _defer_subcommand_imports = _startup_optimization_enabled()
 if not _defer_subcommand_imports:
     from . import inspect_run
 
-from . import routes
 from .task_row import TaskRowError
 from .workcopy import WorkCopyError
 from .engine.kernel_tool_settings import ToolSettings, ToolSettingsError
@@ -108,22 +108,24 @@ def _days(value: str) -> float:
     return number
 
 
-def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = False) -> None:
+def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = False,
+                        defer_model: bool = False) -> None:
     """Keep the run contract and chat task options defined in one place."""
     command.add_argument("--repo", required=True, type=Path, help="repository to work on")
     if for_run:
         command.add_argument("--task", required=True, type=_task_text,
                              help='what to fix: text, or @file to read it from a file')
+    command.add_argument("--config", type=Path, help="read settings from this configuration file")
     # Endpoint and model may come from STATEFRAME_ENDPOINT / STATEFRAME_MODEL so a container
     # (or a shell profile) can set them once; an explicit flag always wins.
     endpoint = command.add_argument("--endpoint", default=os.environ.get("STATEFRAME_ENDPOINT"),
-                                    required="STATEFRAME_ENDPOINT" not in os.environ,
+                                    required=not defer_model and "STATEFRAME_ENDPOINT" not in os.environ,
                                     help="OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 "
                                          "(default: $STATEFRAME_ENDPOINT)")
     endpoint.contract_default_kind = "runtime"
     endpoint.contract_required_unless_env = "STATEFRAME_ENDPOINT"
     model = command.add_argument("--model", default=os.environ.get("STATEFRAME_MODEL"),
-                                 required="STATEFRAME_MODEL" not in os.environ,
+                                 required=not defer_model and "STATEFRAME_MODEL" not in os.environ,
                                  help="model name the server serves (default: $STATEFRAME_MODEL)")
     model.contract_default_kind = "runtime"
     model.contract_required_unless_env = "STATEFRAME_MODEL"
@@ -138,7 +140,9 @@ def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = Fal
     for setting, option in PARALLEL_LIMIT_OPTIONS.items():
         flag = option["flag"]
         label = display_limit_name(setting)
-        command.add_argument(flag, type=_positive, default=None, dest=setting, metavar="N",
+        aliases = (("--parallel-max-concurrency", "--parallel-max-concurrent-subframes")
+                   if setting == "max_concurrency" else ())
+        command.add_argument(flag, *aliases, type=_positive, default=None, dest=setting, metavar="N",
                              help=f"{label.replace('_', ' ')} limit")
     command.add_argument("--test-cmd",
                          help="command that decides pass/fail before, during and after "
@@ -267,15 +271,109 @@ def _add_mutation_arguments(command: argparse.ArgumentParser) -> None:
                          help="attach a retained observing mutation to post_tool or session_end")
 
 
-class _JSONArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        arguments = list(sys.argv[1:] if args is None else args)
+        parsed, extras = self.parse_known_args(arguments, namespace)
+        if extras:
+            from .redaction import redact_output_text
+
+            if getattr(parsed, "command", None) == "config" and getattr(parsed, "json", False):
+                # Preserve the established argument display in config error diagnostics.
+                option_arguments = arguments[:arguments.index("--")] if "--" in arguments else arguments
+                json_option = next((token for token in reversed(option_arguments)
+                                    if token.startswith("--")
+                                    and "--json".startswith(token.partition("=")[0])), None)
+                if json_option is not None and json_option not in extras:
+                    extras.append(json_option)
+            message = gettext("unrecognized arguments: %s") % redact_output_text(extras)
+            if not self.exit_on_error:
+                raise argparse.ArgumentError(None, message)
+            self._emit_error(message)
+        return parsed
+
+    def error(self, message: str) -> NoReturn:
+        from .redaction import redact_output_text
+
+        self._emit_error(redact_output_text(message))
+
+    def _emit_error(self, message: str) -> NoReturn:
+        super().error(message)
+
+
+class _JSONArgumentError(ValueError):
+    """A sanitized parse failure for the CLI's JSON error report."""
+
+
+class _JSONArgumentParser(_SafeArgumentParser):
+    def _emit_error(self, message: str) -> NoReturn:
         """Route parse failures through main's JSON error boundary, including subcommands."""
         self.print_usage(sys.stderr)
-        raise ValueError(message)
+        raise _JSONArgumentError(message)
 
 
-def build_parser(*, json_errors: bool = False, doctor_only: bool = False) -> argparse.ArgumentParser:
-    parser_class = _JSONArgumentParser if json_errors else argparse.ArgumentParser
+class _CaptureOption:
+    """Keep the parsed value of each spelling before argparse combines them."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        if option_string is None:
+            return
+        flags = vars(namespace).setdefault("_config_flags", {})
+        spelling = self._config_spellings.get(option_string, option_string)
+        if alternate := self._config_alias_pair.get(spelling):
+            flags.pop(alternate, None)  # Repeated uses of the same alias keep argparse's last value.
+        value = getattr(namespace, self.dest)
+        if self._config_inverted:
+            value = option_string == self._config_positive
+            setattr(namespace, self.dest, not value)
+        if isinstance(self, argparse._AppendAction):
+            value = [*flags.get(spelling, []), values]
+            setattr(namespace, self.dest, value)
+        flags[spelling] = value
+
+
+def _register_config_aliases(*commands: argparse.ArgumentParser) -> None:
+    from .config.catalog import load
+
+    aliases = {old: entry.cli for entry in load() if entry.cli for old in getattr(entry, "old_cli", ())}
+    classes = {}
+    for command in commands:
+        for action in command._actions:
+            if not action.option_strings:
+                continue
+            original = action.option_strings[0]
+            public = aliases.get(original)
+            spelling = {name: name for name in action.option_strings}
+            alias_pair = {}
+            if isinstance(action, argparse.BooleanOptionalAction):
+                spelling = dict.fromkeys(spelling, original)
+            if public:
+                new = [public]
+                if isinstance(action, argparse.BooleanOptionalAction):
+                    new.append("--no-" + public.removeprefix("--"))
+                    negative_original = "--no-" + original.removeprefix("--")
+                    spelling[negative_original] = negative_original
+                    alias_pair = {original: negative_original, negative_original: original,
+                                  public: new[1], new[1]: public}
+                for name in new:
+                    if name not in action.option_strings:
+                        action.option_strings.append(name)
+                    command._option_string_actions[name] = action
+                    spelling[name] = name
+            kind = type(action)
+            if kind not in classes:
+                classes[kind] = type(kind.__name__, (_CaptureOption, kind), {})
+            action.__class__ = classes[kind]
+            action._config_spellings = spelling
+            action._config_alias_pair = alias_pair
+            action._config_inverted = bool(public and original.startswith("--no-"))
+            action._config_positive = public
+
+
+def build_parser(*, json_errors: bool = False, doctor_only: bool = False,
+                 defer_run_model: bool = False, config_aliases: bool = True) -> argparse.ArgumentParser:
+    parser_class = _JSONArgumentParser if json_errors else _SafeArgumentParser
     parser = parser_class(
         prog="stateframe",
         description="Run the StateFrame coding agent on a local repository.")
@@ -284,7 +382,7 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False) -> arg
 
     if not doctor_only:
         run_cmd = commands.add_parser("run", help="fix a task in a repository (works on a safe copy)")
-        _add_task_arguments(run_cmd, for_run=True)
+        _add_task_arguments(run_cmd, for_run=True, defer_model=defer_run_model)
 
     doctor_cmd = commands.add_parser(
         "doctor", help="check host and local model server readiness",
@@ -334,12 +432,8 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False) -> arg
                             help="relocate a role endpoint or rename its model")
     resume_cmd.add_argument("--routes", type=Path, help="TOML or JSON route configuration file")
 
-    config_cmd = commands.add_parser("config", help="create a commented route configuration")
-    config_actions = config_cmd.add_subparsers(dest="config_command", required=True)
-    config_init = config_actions.add_parser("init", help="write an inactive routes.toml example")
-    # Resolved in the handler: build_parser runs for every command, and HOME may be absent (containers).
-    config_init.add_argument("--path", type=Path, default=None,
-                             help="where to write it (default: ~/.stateframe/routes.toml)")
+    from .config.cli import register as register_config
+    register_config(commands)
 
     inspect_cmd = commands.add_parser("inspect", help="show the frames and request bytes of a run")
     inspect_cmd.add_argument("run_dir", type=Path)
@@ -377,7 +471,7 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False) -> arg
                                help="show the restore plan without writing env/")
 
     chat_cmd = commands.add_parser("chat", help="interactive session (preview): tasks and follow-ups")
-    _add_task_arguments(chat_cmd)
+    _add_task_arguments(chat_cmd, defer_model=defer_run_model)
     chat_cmd.add_argument("--session-dir", type=Path,
                           help="where to keep the session (default: ~/.stateframe/sessions/<repo>-<time>)")
     skill_cmd = commands.add_parser("skill", help="manage installed instruction bundles")
@@ -398,10 +492,12 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False) -> arg
     register_powerups(commands)
     from . import mutations_cli
     mutations_cli.register(commands)
+    if config_aliases:
+        _register_config_aliases(run_cmd, chat_cmd, resume_cmd)
     return parser
 
 
-def _run_options(args: argparse.Namespace, endpoint: Endpoint, *, warn: bool = True,
+def _run_options(args: argparse.Namespace, endpoint: Endpoint | None, *, warn: bool = True,
                  execution_boundary: Boundary | None = None) -> RunOptions:
     from .runner import RunOptions
 
@@ -477,7 +573,108 @@ def _run_options(args: argparse.Namespace, endpoint: Endpoint, *, warn: bool = T
     return options
 
 
-def _container_boundary_for_command(args: argparse.Namespace) -> Boundary | None:
+def _task_parser(parser: argparse.ArgumentParser, command: str) -> argparse.ArgumentParser:
+    return next(action.choices[command] for action in parser._actions
+                if isinstance(action, argparse._SubParsersAction))
+
+
+def _default_tool_settings(command: str) -> ToolSettings:
+    parser = build_parser(config_aliases=False, defer_run_model=True)
+    arguments = [command, "--repo", "."]
+    if command == "run":
+        arguments += ["--task", "measure defaults"]
+    return _run_options(parser.parse_args(arguments), None).tool_settings
+
+
+def _configure_run(args: argparse.Namespace, parser: argparse.ArgumentParser, scope: ExitStack,
+                   *, chat_task: bool = False) -> dict | None:
+    from .config.resolver import ConfigError, alias_carriers, carrier_scope, check_host_grant, resolve_for_run
+
+    run_parser = _task_parser(parser, args.command)
+    actions = run_parser._option_string_actions
+    flags = getattr(args, "_config_flags", {})
+    flags = {flag: [f"{key}={value}" for key, value in items]
+             if actions[flag].dest == "test_env" else items for flag, items in flags.items()}
+    path = safe_expanduser(args.config).absolute() if args.config is not None else None
+    resolved = resolve_for_run(flags, os.environ, args.repo, safe_home(), path, library=False)
+    if resolved is None:
+        scope.enter_context(carrier_scope(alias_carriers(os.environ, flags)))
+        missing = [flag for flag, name in (("--endpoint", "STATEFRAME_ENDPOINT"),
+                                            ("--model", "STATEFRAME_MODEL"))
+                   if flag not in flags and name not in os.environ]
+        if missing:
+            message = "the following arguments are required: " + ", ".join(missing)
+            if chat_task:
+                raise ConfigError(message)
+            run_parser.error(message)
+        return None
+
+    from .config import catalog
+    from .runner import _configuration_record
+
+    for key, entry in catalog.by_key().items():
+        flag = entry.cli
+        source = resolved.sources[key]
+        value = resolved.values[key]
+        missing_model_setting = flag in {"--endpoint", "--model"} and value is not None
+        if flag in actions and (source in {"env", "config", "project", "user"}
+                                or missing_model_setting and getattr(args, actions[flag].dest) is None):
+            where = str(resolved._locations.get(key, entry.env or flag))
+            check_host_grant(flag, value, where)
+            action = actions[flag]
+            if action.type is not None and value is not None:
+                try:
+                    value = ([action.type(item) if isinstance(item, str) else item for item in value]
+                             if isinstance(value, list) else
+                             action.type(value) if isinstance(value, str) else value)
+                except (argparse.ArgumentTypeError, ValueError) as error:
+                    raise ConfigError(f"{where}: {error}") from error
+            dest = action.dest
+            if getattr(action, "_config_inverted", False):
+                value = not value
+            setattr(args, dest, value)
+            if dest in {"shell", "shell_sandbox", "shell_network"}:
+                setattr(args, dest + "_configured", True)
+    if args.shell_sandbox == "off" and "--shell" not in flags and not args.yolo:
+        raise ConfigError("--shell unrestricted must be supplied on the command line with --shell-sandbox off")
+    if resolved.sources.get("shell_ask") == "default":
+        resolved.values["shell_ask"] = args.shell_ask
+    if resolved.sources.get("run_environment") == "default" and args.shell == "off":
+        resolved.values["run_environment"] = False
+        resolved.sources["run_environment"] = "derived from shell"
+    record = _configuration_record(resolved)
+    scope.enter_context(carrier_scope({**alias_carriers(os.environ), **record["environment"]}))
+    if args.endpoint is None:
+        args.endpoint = os.environ.get("STATEFRAME_ENDPOINT")
+    if args.model is None:
+        args.model = os.environ.get("STATEFRAME_MODEL")
+    return record
+
+
+@contextmanager
+def _chat_task_options(startup_args: argparse.Namespace, parser: argparse.ArgumentParser):
+    from .config import configuration_lock
+
+    with configuration_lock, ExitStack() as scope:
+        args = argparse.Namespace(**vars(startup_args))
+        for name in ("endpoint", "model"):
+            if "--" + name not in getattr(args, "_config_flags", {}):
+                setattr(args, name, os.environ.get("STATEFRAME_" + name.upper()))
+        try:
+            record = _configure_run(args, parser, scope, chat_task=True)
+            _yolo_notice(args)
+            if refusal := _mutation_platform_refusal(args, record):
+                raise RunError(refusal)
+            endpoint = Endpoint.from_args(args.endpoint, args.model, args.api_key_env)
+            options = _run_options(args, endpoint, warn=False)
+        except ValueError as error:
+            raise RunError(str(error)) from error
+        options._configuration_checked = True
+        options._configuration = record
+        yield options
+
+
+def _container_boundary_for_command(args: argparse.Namespace, configuration: dict | None = None) -> Boundary | None:
     """Authorize the opt-in boundary before project hooks, probes, or task code can run."""
     if not getattr(args, "container_is_sandbox", False):
         return None
@@ -499,7 +696,7 @@ def _container_boundary_for_command(args: argparse.Namespace) -> Boundary | None
         if level is None:
             level = os.environ.get("STATEFRAME_MUTATIONS")
         if level is None:
-            level = profiles.load(args.profile).get("STATEFRAME_MUTATIONS", "off")
+            level = profiles.recorded_switches(args.profile, configuration).get("STATEFRAME_MUTATIONS", "off")
         if str(level).strip().lower() != "off" or bool(args.mutation_hook):
             conflicts.append("mutations")
     if getattr(args, "yolo", False):
@@ -511,7 +708,7 @@ def _container_boundary_for_command(args: argparse.Namespace) -> Boundary | None
             True, conflicts=conflicts, detection=detection, uid=getattr(os, "geteuid", lambda: -1)())
 
     if args.command == "run":
-        if args.shell_network != "full" or not args.shell_network_explicit:
+        if args.shell_network != "full" or not getattr(args, "shell_network_explicit", False):
             raise BoundaryRefused("CONTAINER_NETWORK")
         if args.shell not in ("off", "standard", "unrestricted"):
             raise BoundaryRefused("CONTAINER_CONFLICT")
@@ -543,14 +740,16 @@ def _yolo_notice(args: argparse.Namespace) -> None:
         return
     # An explicit narrower value stops here, so no combination forces the host on.
     targets = {"shell": "unrestricted", "shell_sandbox": "off", "shell_network": "full"}
+    supplied = {name for name in targets
+                if getattr(args, name + "_explicit", False) or getattr(args, name + "_configured", False)}
     for name, target in targets.items():
-        if not getattr(args, name + "_explicit", False):
+        if name not in supplied:
             setattr(args, name, target)
         elif name != "shell_network" and getattr(args, name) != target:
             break
     conflicts = [f"--{name.replace('_', '-')}={getattr(args, name)}"
                  for name, target in targets.items()
-                 if getattr(args, name + "_explicit", False) and getattr(args, name) != target]
+                 if name in supplied and getattr(args, name) != target]
     host = args.shell == "unrestricted" and args.shell_sandbox == "off"
     if host:
         suffix = "; explicit values retained: " + ", ".join(conflicts) if conflicts else ""
@@ -561,7 +760,7 @@ def _yolo_notice(args: argparse.Namespace) -> None:
               + ", ".join(conflicts), file=sys.stderr)
 
 
-def _mutation_platform_refusal(args: argparse.Namespace) -> str | None:
+def _mutation_platform_refusal(args: argparse.Namespace, configuration: dict | None = None) -> str | None:
     """Refuse requested mutation work before run or chat state can be created."""
     if sys.platform == "linux":
         return None
@@ -572,7 +771,7 @@ def _mutation_platform_refusal(args: argparse.Namespace) -> str | None:
         elif "STATEFRAME_MUTATIONS" in os.environ:
             level = os.environ["STATEFRAME_MUTATIONS"]
         else:
-            level = profiles.load(args.profile).get("STATEFRAME_MUTATIONS", "off")
+            level = profiles.recorded_switches(args.profile, configuration).get("STATEFRAME_MUTATIONS", "off")
         requested = str(level).strip().lower() != "off" or bool(args.mutation_hook)
     elif args.command == "resume":
         try:
@@ -736,8 +935,13 @@ def _print_summary(summary: dict) -> None:
         print(f"apply error: {summary['apply_error']}")
 
 
-def _report_error(args: argparse.Namespace, message: str, exit_code: int = 2) -> int:
+def _report_error(args: argparse.Namespace, message: str, exit_code: int = 2,
+                  *, already_redacted: bool = False) -> int:
     """Keep diagnostics on stderr and supply a JSON result before a summary exists."""
+    if not already_redacted:
+        from .redaction import redact_output_text
+
+        message = redact_output_text(message)
     print(message, file=sys.stderr)
     if getattr(args, "json", False):
         print(json.dumps({"error": message, "exit_code": exit_code, "succeeded": False}, indent=1))
@@ -781,12 +985,27 @@ def main(argv: list[str] | None = None) -> int:
     from .resume import ResumeRefused
     from .runner import RunError
 
+    config_scope = ExitStack()
     try:
-        parser = build_parser(json_errors=args.json)
+        if argv and argv[0] in {"run", "chat", "resume"}:
+            from .config import configuration_lock
+
+            # The parser itself reads ambient endpoint and model defaults.
+            config_scope.enter_context(configuration_lock)
+        parser = build_parser(json_errors=args.json, defer_run_model=True)
         args = parser.parse_args(argv)
-        container_boundary = _container_boundary_for_command(args)
+        chat_args = argparse.Namespace(**vars(args)) if args.command == "chat" else None
+        configuration = None
+        if args.command in {"run", "chat", "resume"}:
+            from .config.resolver import alias_carriers, carrier_scope
+
+            if args.command == "resume":
+                config_scope.enter_context(carrier_scope(alias_carriers(os.environ, getattr(args, "_config_flags", {}))))
+            else:
+                configuration = _configure_run(args, parser, config_scope)
+        container_boundary = _container_boundary_for_command(args, configuration)
         _yolo_notice(args)
-        refusal = _mutation_platform_refusal(args)
+        refusal = _mutation_platform_refusal(args, configuration)
         if refusal is not None:
             return _report_error(args, f"stateframe: refused: {refusal}")
         if args.command == "contract":
@@ -844,21 +1063,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             return result.exit_code
         if args.command == "config":
-            home = safe_home()
-            if args.path is None and home is None:
-                print("stateframe: config init: cannot find the home directory; set HOME or pass --path",
-                      file=sys.stderr)
-                return 2
-            path = safe_expanduser(args.path) if args.path is not None else home / ".stateframe" / "routes.toml"
-            if home is not None and path.parent == home / ".stateframe":
-                from .state_dirs import private_directory
-                private_directory(path.parent)
-            else:
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with path.open("x", encoding="utf-8") as output:
-                output.write(routes.example())
-            print(f"wrote {path}")
-            return 0
+            from .config.cli import dispatch
+            from .config import configuration_lock
+
+            with configuration_lock:
+                return dispatch(args, home=safe_home())
         if args.command == "hooks":
             from .hook_host import trust_project_hooks
             trust_project_hooks(args.repo, remove=args.remove)
@@ -873,13 +1082,8 @@ def main(argv: list[str] | None = None) -> int:
                     args, "stateframe: refused: repeat both host flags exactly with: "
                     "stateframe resume RUN --shell unrestricted --shell-sandbox off")
             host_authorization = args.yolo or (args.shell, args.shell_sandbox) == ("unrestricted", "off")
-            endpoint = None
-            if args.endpoint or args.api_key_env:
-                spec = json.loads((args.run_dir / "spec.json").read_text())
-                endpoint = Endpoint.from_args(
-                    args.endpoint or spec["chat_url"].removesuffix(CHAT_SUFFIX), args.model or spec["model"],
-                    args.api_key_env or spec.get("api_key_env"))
-            summary = resume_run(args.run_dir, endpoint=endpoint, max_turns=args.max_turns, model=args.model,
+            summary = resume_run(args.run_dir, endpoint_url=args.endpoint, api_key_env=args.api_key_env,
+                                 max_turns=args.max_turns, model=args.model,
                                  timeout_s=args.timeout, quiet=args.quiet or args.json,
                                  route_cli=args.route, routes_file=args.routes,
                                  keep_checkpoints=args.keep_checkpoints, keep_run_env=args.keep_run_env,
@@ -910,10 +1114,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "chat":
             from . import chat
             base = _run_options(args, endpoint, warn=False)
+            base._configuration_checked = True
+            base._configuration = configuration
+            config_scope.close()
             session = chat.Session(repo=args.repo.resolve(), base=base,
-                                   home=(args.session_dir or chat.default_home(args.repo)).resolve())
+                                   home=(args.session_dir or chat.default_home(args.repo)).resolve(),
+                                   task_options=lambda: _chat_task_options(chat_args, parser))
             return chat.repl(session, print_summary=lambda p: _print_summary(json.loads(p.read_text())))
         options = _run_options(args, endpoint, warn=False, execution_boundary=container_boundary)
+        options._configuration_checked = True
+        options._configuration = configuration
         summary = run(options, printer=(lambda *_: None) if args.json else print)
         if args.json:
             print(json.dumps(summary, indent=1))
@@ -922,6 +1132,8 @@ def main(argv: list[str] | None = None) -> int:
         return summary["exit_code"]
     except ResumeRefused as error:
         return _report_error(args, f"stateframe: cannot resume: {error}")
+    except (_JSONArgumentError, EndpointKeyEnvironmentError) as error:
+        return _report_error(args, f"stateframe: error: {error}", already_redacted=True)
     except Exception as error:
         if any(base.__name__ == "BoundaryRefused" and base.__module__ in {
                 "stateframe.engine.kernel_execution_boundary", "kernel_execution_boundary"}
@@ -932,6 +1144,8 @@ def main(argv: list[str] | None = None) -> int:
         raise
     except KeyboardInterrupt:
         return _report_error(args, "stateframe: interrupted", 130)
+    finally:
+        config_scope.close()
 
 
 if __name__ == "__main__":

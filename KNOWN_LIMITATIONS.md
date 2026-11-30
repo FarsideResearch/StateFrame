@@ -2,6 +2,16 @@
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
+## Configuration and resume
+
+A started run keeps the configuration and profile it recorded. To apply an edit
+to either file, start another run. Resume requires the same engine that started
+the original run. Use the matching release when the engine has changed.
+
+The engine continues to require explicit command-line grants for unrestricted shell,
+full shell network access, or enabling web tools. A shared config file can restrict
+these capabilities. See the [configuration guide](docs/guide/configuration.md).
+
 ## Long runs and request recovery (0.10.11)
 
 Long runs can stop during request preparation, recovery or submission in the following situations.

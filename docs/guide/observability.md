@@ -68,6 +68,9 @@ and trace-specific OTLP environment forms for `PROTOCOL`, `COMPRESSION`, `TIMEOU
 
 `--config FILE` takes an absolute owner-only TOML file outside the repository, run directory,
 and tool grants. The supported tables are `[otlp]`, `[traces]`, `[sampling]`, and `[detail]`.
+Pass `--stateframe-config FILE` to `export` or `status` to select a shared StateFrame
+configuration file. The exporter-specific `--config FILE` takes precedence for
+settings supplied by both files.
 CLI, trace-specific environment, generic environment, trace TOML, generic TOML, and defaults
 determine settings in that order. Requests use direct HTTP connections without proxies or
 redirects. `OTEL_SDK_DISABLED=true` refuses export. `--traces none` also disables it.

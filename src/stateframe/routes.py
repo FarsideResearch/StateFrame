@@ -29,6 +29,7 @@ ACCOUNTING_FIELDS = frozenset({"cost_input_per_mtok", "cost_cached_input_per_mto
 _CLASS = re.compile(r"[a-z][a-z0-9_-]*\Z")
 _ENV_FIELDS = sorted(FIELDS, key=len, reverse=True)
 _SPEC_ONLY = {"STATEFRAME_ROUTE_SCOPE", "STATEFRAME_ROUTE_UNIT_CLASS", "STATEFRAME_ROUTE_SLOT"}
+_ENV_PREFIX = "STATEFRAME_ROUTE_"
 
 
 class RouteError(ValueError):
@@ -212,21 +213,27 @@ def routes_path(explicit: Path | None, environ: Mapping[str, str]) -> Path | Non
     return default if default.is_file() else None
 
 
+def environment_field(name: str) -> tuple[str, str] | None:
+    if not name.startswith(_ENV_PREFIX) or name in _SPEC_ONLY or name == "STATEFRAME_ROUTE_BUDGET":
+        return None
+    tail = name.removeprefix(_ENV_PREFIX)
+    field = next((candidate for candidate in _ENV_FIELDS if tail.endswith("_" + candidate.upper())), None)
+    if field is None:
+        raise RouteError(f"unknown route setting {name}; use STATEFRAME_ROUTE_<ROLE>_<FIELD> or unset it")
+    role = tail[:-(len(field) + 1)].lower()
+    if role.startswith("unit_"):
+        role = "unit." + role[5:]
+    return role, field
+
+
 def _env_blocks(environ: Mapping[str, str]) -> dict[str, dict[str, object]]:
     warn_legacy_switch(environ)
     result: dict[str, dict[str, object]] = {}
     for name, raw in environ.items():
-        # Deprecated engine alias, not a per-role model setting.
-        if (not name.startswith("STATEFRAME_ROUTE_") or name in _SPEC_ONLY
-                or name == "STATEFRAME_ROUTE_BUDGET"):
+        setting = environment_field(name)
+        if setting is None:
             continue
-        tail = name.removeprefix("STATEFRAME_ROUTE_")
-        field = next((candidate for candidate in _ENV_FIELDS if tail.endswith("_" + candidate.upper())), None)
-        if field is None:
-            raise RouteError(f"unknown route setting {name}; use STATEFRAME_ROUTE_<ROLE>_<FIELD> or unset it")
-        role = tail[:-(len(field) + 1)].lower()
-        if role.startswith("unit_") and role != "unit":
-            role = "unit." + role[5:]
+        role, field = setting
         _check_role(role)
         result.setdefault(role, {})[field] = _value(role, field, raw, text_value=True)
     return result
@@ -238,12 +245,21 @@ def _cli_blocks(values: list[str]) -> dict[str, dict[str, object]]:
         left, sep, raw = entry.partition("=")
         role, dot, field = left.rpartition(".")
         if not sep or not dot:
-            raise RouteError(f"--route {entry!r} must be ROLE.FIELD=VALUE; change --route")
+            from .redaction import redact_output_text
+
+            safe_entry = redact_output_text(entry, allow_references=False)
+            raise RouteError(f"--route {safe_entry!r} must be ROLE.FIELD=VALUE; change --route")
         _check_role(role)
         if field not in FIELDS:
             raise RouteError(f"unknown route field {role}.{field}; fields are {', '.join(FIELDS)}; change --route")
         result.setdefault(role, {})[field] = _value(role, field, raw, text_value=True)
     return result
+
+
+def cli_environment(values: list[str]) -> dict[str, str]:
+    """Match per-field CLI overrides to their configuration carriers."""
+    return {f"{_ENV_PREFIX}{role.upper().replace('.', '_')}_{field.upper()}": str(value)
+            for role, settings in _cli_blocks(values).items() for field, value in settings.items()}
 
 
 def _role_base(default: Mapping[str, object], role: str) -> dict[str, object]:

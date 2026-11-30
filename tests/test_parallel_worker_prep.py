@@ -929,6 +929,30 @@ def test_prepare_worker_inherits_working_set_allocator_for_subframes(
         assert prepared["environment_sources"][key] == "parent:profile"
 
 
+@pytest.mark.parametrize("value", ["on", "off"])
+def test_prepare_worker_inherits_resolved_configuration_and_provenance(tmp_path, value):
+    from stateframe import runner
+    from stateframe.config.catalog import by_env
+    from stateframe.config.resolver import resolve_for_run
+
+    snapshot, run_dir, spec_path, spec, parent_spec, _parent_run = _unit_fixture(tmp_path)
+    name = "STATEFRAME_WORKING_SET_ALLOCATOR"
+    key = by_env(name).key
+    file = tmp_path / "operator.toml"
+    file.write_text(f'{key} = "{value}"\n')
+    resolved = resolve_for_run({}, {}, tmp_path, None, file, library=True)
+    options = RunOptions(tmp_path, "inspect the repository", endpoint=None)
+    options._configuration = runner._configuration_record(resolved)
+    parent_spec["environment"][name] = runner._configured_profile(options)[name]
+    parent_spec.setdefault("environment_sources", {})[name] = f"configuration:{resolved.sources[key]}"
+
+    prepare_worker(spec, spec_path, run_dir, snapshot, parent_spec=parent_spec)
+
+    worker = json.loads((run_dir / "spec.json").read_text())
+    assert worker["environment"][name] == value
+    assert worker["environment_sources"][name] == "configuration:config"
+
+
 def test_prepare_worker_binds_workspace_store_when_enabled(tmp_path, monkeypatch):
     snapshot, run_dir, spec_path, spec, parent_spec, _parent_run = _unit_fixture(tmp_path)
     # A 0002 umask makes a default 0777 directory group-writable; binding must secure it first.

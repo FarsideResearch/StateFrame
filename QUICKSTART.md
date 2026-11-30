@@ -80,3 +80,11 @@ Different ids mean a different tokenizer: wrong counts can overflow the context 
 ## License
 
 StateFrame is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only), or under a separate commercial license from Farside Research LLC (see COMMERCIAL-LICENSE.md). Third-party dependencies keep their own licenses; see THIRD_PARTY_LICENSES.md.
+
+## Save configuration for later runs
+
+Run `stateframe config init` to create a commented reference in
+`~/.config/stateframe/config.toml`. Uncomment the section and settings you
+want to use, then run `stateframe config show` to confirm which source wins.
+See the [configuration guide](docs/guide/configuration.md) for project files
+and embedded runs.

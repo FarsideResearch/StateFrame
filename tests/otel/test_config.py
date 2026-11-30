@@ -1,9 +1,13 @@
 from __future__ import annotations
+import json
 import os
-
+import subprocess
+import sys
+from inspect import getsource
 from pathlib import Path
 
 import pytest
+from tools.pinned_tree import pinned_tree
 
 from stateframe.otel import cli, config
 
@@ -64,6 +68,124 @@ def test_config_file_rejects_world_writable_ancestor(private_root):
 
     assert result.traces is None
     assert "invalid_config" in result.diagnostics
+
+
+_VETO_INPUTS = ["", " \t", "TRUE", "True", " true ", "invalid"]
+_LEGACY_VETO = "OTEL_SDK_DISABLED"
+_POSITIVE_VETO = "STATEFRAME_TELEMETRY_EXPORT_ENABLED"
+_ADDITIONAL_EXPORT_CONTROLS = (
+    "OTEL_STATEFRAME_INCLUDE_COST", "OTEL_TRACES_EXPORTER",
+    "OTEL_TRACES_SAMPLER", "OTEL_LOGS_EXPORTER",
+)
+
+
+def _export_gate(result):
+    return {
+        "disabled": result.sdk_disabled,
+        "can_deliver": result.traces is not None and not result.diagnostics,
+        "diagnostics": list(result.diagnostics),
+        "include_cost": result.levels.include_cost,
+        "sampler": result.sampler,
+    }
+
+
+@pytest.fixture(scope="module")
+def base_export_gates(tmp_path_factory):
+    baseline = pinned_tree("8bb12dad3a8be50871e1ab3bd6b4b7c86cedb61f", tmp_path_factory)
+    inputs = {
+        **dict.fromkeys(_ADDITIONAL_EXPORT_CONTROLS, _VETO_INPUTS),
+        _LEGACY_VETO: [*_VETO_INPUTS, "true", "false"],
+    }
+    probe = subprocess.run(
+        [sys.executable, "-c", getsource(_export_gate) + """
+import json
+import sys
+from stateframe.otel import config
+
+print(json.dumps({
+    name: {value: _export_gate(config.resolve(config.Settings(), {name: value})) for value in values}
+    for name, values in json.load(sys.stdin).items()
+}))
+"""],
+        cwd=baseline, env={**os.environ, "PYTHONPATH": str(baseline / "src")},
+        input=json.dumps(inputs), capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(probe.stdout)
+
+
+@pytest.mark.parametrize("value", _VETO_INPUTS)
+def test_legacy_export_veto_matches_base(value, base_export_gates):
+    env = {_LEGACY_VETO: value}
+    expected = base_export_gates[_LEGACY_VETO][value]
+    assert _export_gate(config.resolve(config.Settings(), env)) == expected
+    assert config.sdk_disabled(env) is expected["disabled"]
+
+
+@pytest.mark.parametrize(("value", "legacy_value"), [
+    # A blank or whitespace-only positive switch counts as unset, so it matches an unset legacy veto.
+    ("", ""), (" \t", ""), ("TRUE", "false"), ("True", "false"),
+    (" true ", "false"), ("invalid", "invalid"), ("false", "true"),
+])
+def test_positive_export_veto_matches_equivalent_base_setting(value, legacy_value, base_export_gates):
+    env = {_POSITIVE_VETO: value}
+    expected = base_export_gates[_LEGACY_VETO][legacy_value]
+    assert _export_gate(config.resolve(config.Settings(), env)) == expected
+    assert config.sdk_disabled(env) is expected["disabled"]
+
+
+@pytest.mark.parametrize("name", _ADDITIONAL_EXPORT_CONTROLS)
+@pytest.mark.parametrize("value", _VETO_INPUTS)
+def test_other_export_controls_match_base(name, value, base_export_gates):
+    result = config.resolve(config.Settings(), {name: value})
+    assert _export_gate(result) == base_export_gates[name][value]
+
+
+@pytest.mark.parametrize(("legacy_disabled", "enabled", "disabled", "diagnostics"), [
+    ("true", "true", True, ("invalid_config",)),
+    ("true", "false", True, ()),
+    ("false", "false", True, ("invalid_config",)),
+    ("false", "true", False, ()),
+    ("true", "", True, ()),
+    (" true ", "true", False, ()),
+    (" true ", "false", True, ("invalid_config",)),
+    (" \t", "true", False, ("invalid_config",)),
+])
+def test_export_veto_with_both_env_spellings(legacy_disabled, enabled, disabled, diagnostics):
+    env = {"OTEL_SDK_DISABLED": legacy_disabled, "STATEFRAME_TELEMETRY_EXPORT_ENABLED": enabled}
+    result = config.resolve(config.Settings(), env)
+    assert result.sdk_disabled is disabled
+    assert (result.traces is None) is disabled
+    assert result.diagnostics == diagnostics
+    assert config.sdk_disabled(env) is disabled
+
+
+@pytest.mark.parametrize("empty_positive_env", [False, True])
+@pytest.mark.parametrize(("setting", "disabled", "diagnostics"), [
+    ('telemetry_disabled = "true"', True, ()),
+    ('telemetry_disabled = "false"', False, ()),
+    ('telemetry_disabled = "empty"', False, ("invalid_config",)),
+    ("telemetry_export_enabled = false", True, ()),
+    ("telemetry_export_enabled = true", False, ()),
+])
+def test_export_control_from_shared_user_config(
+    private_root, monkeypatch, setting, disabled, diagnostics, empty_positive_env,
+):
+    monkeypatch.chdir(private_root)
+    path = private_root / ".config/stateframe/config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"[observability]\n{setting}\n", encoding="utf-8")
+    path.chmod(0o600)
+    env = {"HOME": str(private_root), "OTEL_TRACES_EXPORTER": "otlp"}
+    if empty_positive_env:
+        env[_POSITIVE_VETO] = ""
+
+    operator = config.operator_settings(env, None, private_root / "run", ())
+    result = config.resolve(config.Settings(), env, operator=operator)
+
+    assert result.diagnostics == diagnostics
+    assert result.sdk_disabled is disabled
+    if not diagnostics:
+        assert (result.traces is None) is disabled
 
 
 @pytest.mark.parametrize("command", ["status", "export", "purge"])

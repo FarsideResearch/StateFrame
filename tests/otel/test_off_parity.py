@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import runpy
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -11,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from stateframe import __version__
 from tests._journal import journal_bytes
 from tests.otel.test_phases import write_phase_run
 from tests.otel.test_sources import KEY
@@ -340,6 +343,12 @@ def _run_record_fixture(source, run, *, ambient):
     return payload["imports"], records
 
 
+def _assert_no_added_native_imports(candidate, baseline):
+    assert not set(candidate) - set(baseline)
+    # Route discovery is deferred to the settings/route consumers.
+    assert set(baseline) - set(candidate) <= {"stateframe.routes"}
+
+
 @pytest.mark.parametrize("otel_disabled", ["true", "false"])
 def test_native_raw_requests_journals_receipts(tmp_path, release_base_source, otel_disabled):
     imports, expected = _run_record_fixture(release_base_source, tmp_path / "before", ambient={})
@@ -348,7 +357,7 @@ def test_native_raw_requests_journals_receipts(tmp_path, release_base_source, ot
         ambient={"OTEL_EXPORTER_OTLP_HEADERS": "x-canary=synthetic", "OTEL_SDK_DISABLED": otel_disabled,
                  "OTEL_TRACES_EXPORTER": "otlp"},
     )
-    assert candidate_imports == imports
+    _assert_no_added_native_imports(candidate_imports, imports)
     assert not any(name.startswith("stateframe.otel") for name in imports)
     request = "wire/0001.request.json"
     journal = "raw-journal.jsonl"
@@ -396,7 +405,7 @@ def test_phases_with_export_disabled_preserve_native_bytes_from_base(tmp_path, r
         "OTEL_STATEFRAME_PHASE_SPANS": "true",
         "OTEL_SDK_DISABLED": "true",
     })
-    assert actual_imports == imports
+    _assert_no_added_native_imports(actual_imports, imports)
     assert {"wire/0001.request.json", "wire/0001.response.json", "sends.jsonl", "raw-journal.jsonl",
             "requests.pack.xz", "r2hc3.profile.json", "r2hc3.resolved-profile.json"} <= baseline.keys()
     assert any(name.endswith("/events.jsonl.xz") for name in baseline)
@@ -448,23 +457,65 @@ class _ParityReceiver(OTLPReceiver):
         return Handler
 
 
+def _assert_service_version(request, protocol, version):
+    if protocol == "http/json":
+        version_attrs = [attr["value"]["stringValue"]
+                         for resource in request.decoded_json["resourceSpans"]
+                         for attr in resource["resource"]["attributes"] if attr["key"] == "service.version"]
+        assert version_attrs == [version]
+    else:
+        from stateframe.otel.codec import _pb_key_value, _proto_fields
+
+        fields_read = [0]
+        (resource_spans,) = (value for tag, wire, value in _proto_fields(request.raw_body, fields_read)
+                             if tag == 1 and wire == 2)
+        (resource,) = (value for tag, wire, value in _proto_fields(resource_spans, fields_read)
+                       if tag == 1 and wire == 2)
+        attributes = [value for tag, wire, value in _proto_fields(resource, fields_read)
+                      if tag == 1 and wire == 2]
+        assert attributes.count(_pb_key_value("service.version", version)) == 1
+
+
+def _with_product_version(source, target, old_version):
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+    metadata = target / "stateframe/__init__.py"
+    old = f'__version__ = "{old_version}"'.encode()
+    body = metadata.read_bytes()
+    assert body.count(old) == 1
+    metadata.write_bytes(body.replace(old, f'__version__ = "{__version__}"'.encode(), 1))
+    return target
+
+
 @pytest.mark.parametrize("protocol", ["http/json", "http/protobuf"])
 def test_phases_off_preserve_base_export_and_status_bytes(private_root, release_base_source, phase_journal, protocol):
     run = write_phase_run(private_root / "run", phase_journal, archived=True)
-    with _ParityReceiver(responses=["empty_body"] * 3) as receiver:
+    old_version = runpy.run_path(str(release_base_source / "stateframe/__init__.py"))["__version__"]
+    with _ParityReceiver(responses=["empty_body"] * 4) as receiver:
         baseline = _export_fixture(release_base_source, run, private_root / "before",
                                    receiver.url, protocol)
         assert [result.returncode for result in baseline] == [0, 0], [result.stderr for result in baseline]
+        expected_results = [(result.returncode, result.stdout, result.stderr) for result in baseline]
+        assert receiver.requests
+        for request in receiver.requests:
+            _assert_service_version(request, protocol, old_version)
         expected = tuple((request.headers, request.raw_body) for request in receiver.requests)
-        assert expected and all(body for _headers, body in expected)
+        if old_version != __version__:
+            # Use the released exporter with only the version metadata changed.
+            # Both the command and its subprocesses must see this metadata.
+            versioned_source = _with_product_version(release_base_source, private_root / "versioned-source", old_version)
+            prior = len(receiver.requests)
+            versioned = _export_fixture(versioned_source, run, private_root / "versioned", receiver.url, protocol)
+            assert [(result.returncode, result.stdout, result.stderr) for result in versioned] == expected_results
+            versioned_requests = receiver.requests[prior:]
+            assert versioned_requests
+            for request in versioned_requests:
+                _assert_service_version(request, protocol, __version__)
+            expected = tuple((request.headers, request.raw_body) for request in versioned_requests)
         for name, phase_value in (("default", None), ("explicit", "false")):
             prior = len(receiver.requests)
             actual = _export_fixture(ROOT / "src", run, private_root / name,
                                      receiver.url, protocol, phase_value=phase_value)
-            assert [(p.returncode, p.stdout, p.stderr) for p in actual] == [
-                (0, baseline[0].stdout, baseline[0].stderr),
-                (0, baseline[1].stdout, baseline[1].stderr),
-            ]
+            assert [(p.returncode, p.stdout, p.stderr) for p in actual] == expected_results
             assert tuple((request.headers, request.raw_body) for request in receiver.requests[prior:]) == expected
 
 

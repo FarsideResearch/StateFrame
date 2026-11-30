@@ -203,7 +203,7 @@ def test_run_start_reports_the_models_probe_overflow(monkeypatch, capsys, tmp_pa
     monkeypatch.setattr(cli, "_print_summary", lambda _summary: None)
     with _server(_payload(MAX_JSON_BYTES + 1)) as (url, seen):
         code = cli.main(["run", "--repo", str(tmp_path), "--task", "probe endpoint",
-                         "--endpoint", url, "--model", "served", "--check-cmd", "true"])
+                         "--endpoint", url, "--model", "served", "--check-command", "true"])
     captured = capsys.readouterr()
     assert code == 2
     assert captured.err == (

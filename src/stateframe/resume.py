@@ -18,6 +18,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -859,6 +860,9 @@ def assess(run: Path, *, max_turns: int | None = None, model: str | None = None,
               "external_operations": external,
               "model_swap": model_swap_for(spec, model),
               "attempt": attempt}
+    configured_timeout = configured_run_timeout(spec)
+    if configured_timeout is not None:
+        result["configured_timing"] = _configured_attempt_time(wire, spec.get("resume") or {}, configured_timeout)
     if parallel_recovery is not None:
         result["parallel_recovery"] = parallel_recovery
     return result
@@ -1048,11 +1052,44 @@ def _resumed_time(tape: list[dict[str, object]], pending: dict[str, object] | No
     return {"seconds_left": seconds[-1], "time_allowance_seconds": allowance}
 
 
+def configured_run_timeout(spec: dict) -> float | None:
+    """Read the recorded allowance even when no request countdown is available."""
+    values = (spec.get("configuration") or {}).get("values", {})
+    allowance = values.get("run_timeout_seconds") if isinstance(values, dict) else None
+    if allowance is None:
+        return None
+    if type(allowance) not in (int, float) or not math.isfinite(allowance) or allowance <= 0:
+        raise ResumeRefused("recorded run_timeout_seconds must be finite and positive")
+    return float(allowance)
+
+
+def _configured_attempt_time(wire_dir: Path, prior: dict, allowance: float) -> dict[str, float]:
+    """Read the latest send timing, including failed sends, or the saved attempt allowance."""
+    previous_allowance = prior.get("time_allowance_seconds")
+    timing = {}
+    if (type(previous_allowance) in (int, float) and math.isfinite(previous_allowance)
+            and previous_allowance > 0):
+        timing["time_allowance_seconds"] = previous_allowance
+    for _, request in reversed(replay_tape.numbered_wire_files(wire_dir, ".request.json")):
+        seconds = replay_tape.recorded_time_left(request)
+        if seconds is not None:
+            recorded_allowance = replay_tape.recorded_time_allowance(request)
+            return {"seconds_left": seconds, "time_allowance_seconds": (
+                recorded_allowance or timing.get("time_allowance_seconds", allowance))}
+    # Before its first send, an attempt can have an allowance without a countdown.
+    seconds = prior.get("seconds_left")
+    if timing and type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0:
+        timing["seconds_left"] = seconds
+    return timing
+
+
 def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoint: bool = True,
-                    tape_from: Path | None = None, replay_external: bool = False) -> Path:
+                    tape_from: Path | None = None, replay_external: bool = False,
+                    timeout_override_s: float | None = None) -> Path:
     """Move the stopped attempt's files to attempts/<n>/ and point the spec at its tape."""
     run: Path = state["run"]  # type: ignore[assignment]
     spec: dict = state["spec"]  # type: ignore[assignment]
+    configured_timeout = configured_run_timeout(spec)
     if (run / "checkpoints" / ".workspace-activation.json").exists():
         from .engine import kernel_checkpoint
         from .runner import _workspace_engine_imports
@@ -1154,6 +1191,14 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
         # The engine now asks for the name the endpoint serves; replay compares with the recorded name.
         spec["model"] = swap["served"]
         spec["environment"]["DS_MODEL"] = swap["served"]
+    timing = {}
+    if configured_timeout is not None:
+        if timeout_override_s is not None:
+            # Publish the replacement with the attempt, before any child can record a countdown.
+            timing = {"time_allowance_seconds": timeout_override_s}
+        else:
+            # A checkpoint fallback can replay an older tape, while timing comes from this attempt.
+            timing = _configured_attempt_time(folder / "wire", spec.get("resume") or {}, configured_timeout)
     spec["resume"] = {"schema": replay_tape.SCHEMA, "attempt": number + 1,
                       "previous_attempt": str(source),
                       "previous_status": state.get("previous_status"),
@@ -1167,7 +1212,7 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
                       "archived_external_operations": (external if restart_live else
                           (spec.get("resume") or {}).get("archived_external_operations", [])),
                       **({"model_swap": swap} if isinstance(swap, dict) else {})}
-    spec["resume"].update(_resumed_time(tape, pending, source / "wire"))
+    spec["resume"].update(timing or _resumed_time(tape, pending, source / "wire"))
     if checkpoint is not None:
         spec["resume"]["checkpoint"] = checkpoint
     elif (run / "checkpoints").is_dir():

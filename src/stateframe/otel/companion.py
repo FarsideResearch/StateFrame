@@ -114,8 +114,11 @@ def _sampled(config, trace_id: bytes) -> bool:
     return True
 
 
-def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool = False) -> int:
-    if os.environ.get("OTEL_SDK_DISABLED", "").lower() == "true":
+def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool = False,
+           load_operator_config: bool = False) -> int:
+    from .config import sdk_disabled
+
+    if sdk_disabled(os.environ):
         return _notice("disabled", 2)
     root = Path(os.path.abspath(root))
     reader = store = lock = None
@@ -137,7 +140,19 @@ def export(root: Path, *, settings=(), stopped: bool = False, trust_source: bool
         if not config_path_allowed(cli_settings.config, root, view.grants):
             return _refuse("config_refused")
         credentials = application_credentials(os.environ, _read_record(root / "spec.json"))
-        resolved = resolve(cli_settings, os.environ, credentials)
+        operator = {}
+        if load_operator_config or cli_settings.stateframe_config is not None:
+            from ..config.resolver import ConfigError
+            from .config import operator_settings
+
+            try:
+                operator = operator_settings(os.environ, cli_settings.stateframe_config, root, view.grants)
+            except ConfigError:
+                return _refuse("config_refused")
+        resolved = (resolve(cli_settings, os.environ, credentials, operator=operator)
+                    if operator else resolve(cli_settings, os.environ, credentials))
+        if resolved.sdk_disabled:
+            return _notice("disabled", 2)
         destination = resolved.traces
         if destination is None or resolved.diagnostics:
             return _refuse("config_refused")

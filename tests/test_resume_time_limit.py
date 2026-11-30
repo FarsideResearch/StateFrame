@@ -233,6 +233,195 @@ def test_resume_keeps_the_run_time_limit_unless_one_is_given():
     assert "seconds_left" not in resume and given._deadline is None
 
 
+@pytest.mark.parametrize(("override", "expected"), [(None, 12), (5.0, 5)])
+def test_resume_enforces_configuration_deadline_before_first_request(tmp_path, monkeypatch, override, expected):
+    from stateframe import runner
+    from stateframe.config.resolver import resolve
+    from stateframe.engine import kernel_request_auth_identity
+
+    repo, run_dir = tmp_path / "repo", tmp_path / "run"
+    repo.mkdir()
+    run_dir.mkdir()
+    path = tmp_path / "operator.toml"
+    path.write_text("run_timeout_seconds = 12\n")
+    record = json.loads(json.dumps(runner._configuration_record(
+        resolve({}, {}, repo, tmp_path, path, library=True))))
+    spec = {"repo": str(repo), "chat_url": "http://localhost/v1/chat/completions", "model": "test",
+            "environment": {}, "configuration": record, "public_row": {}}
+    (run_dir / "spec.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(runner.resume_module, "assess", lambda *args, **kwargs: {"max_turns": 1, "spec": spec})
+    monkeypatch.setattr(kernel_request_auth_identity, "protected_home_identity", lambda *a, **kw: {})
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 100.0)
+
+    class ReachedDeadlineSetup(Exception):
+        pass
+
+    def check_deadline(options):
+        assert options.timeout_s == expected
+        assert options._deadline == 100 + expected
+        raise ReachedDeadlineSetup
+
+    monkeypatch.setattr(runner, "_wall_deadline", check_deadline)
+    with pytest.raises(ReachedDeadlineSetup):
+        runner.resume_run(run_dir, timeout_s=override)
+
+
+@pytest.mark.parametrize("last_send", ["completed", "pending", "failed", "archived"])
+def test_resume_uses_newer_countdown_before_arming_deadline(tmp_path, monkeypatch, last_send):
+    from stateframe import profiles, runner
+    from stateframe.config.resolver import resolve
+    from stateframe.engine import kernel_request_auth_identity
+
+    run = tmp_path / "run"
+    parent = run / "parent"
+    parent.mkdir(parents=True)
+    config = tmp_path / "operator.toml"
+    config.write_text("run_timeout_seconds = 12\n")
+    record = runner._configuration_record(resolve({}, {}, tmp_path, tmp_path, config, library=True))
+    spec = {"schema": "stateframe-run/1", "repo": str(tmp_path), "parent_snapshot": str(parent),
+            "chat_url": "http://localhost/v1/chat/completions", "model": "test", "max_turns": 10,
+            "environment": {}, "engine_source": profiles.engine_source_summary(), "public_row": {},
+            "configuration": record}
+    (run / "spec.json").write_text(json.dumps(spec))
+    wire = run / "wire"
+    wire.mkdir()
+    # A resume with --timeout 120 recorded a sidecar with 100 seconds left.
+    (wire / "0001.request.json").write_bytes(_limits("12.0 (about 0 minutes left)"))
+    (wire / "0001.time-left.json").write_text(json.dumps({"seconds_left": 100, "time_allowance_seconds": 120}))
+    if last_send == "completed":
+        (wire / "0001.response.json").write_text(json.dumps({"choices": [{"message": {"content": "ok"}}]}))
+    elif last_send in ("failed", "archived"):
+        (wire / "0001.error.txt").write_text("provider request failed\n")
+    assess = runner.resume_module.assess
+    if last_send == "archived":
+        runner.resume_module.archive_attempt(assess(run), ENGINE, use_checkpoint=False)
+
+    now = 100.0
+
+    def assess_with_elapsed_setup(*args, **kwargs):
+        nonlocal now
+        state = assess(*args, **kwargs)
+        now += 13
+        return state
+
+    class ReachedEndpointSetup(Exception):
+        pass
+
+    def check_deadline(options):
+        assert options.timeout_s == 120
+        assert runner._remaining(options) == 107
+        raise ReachedEndpointSetup
+
+    monkeypatch.setattr(runner.resume_module, "assess", assess_with_elapsed_setup)
+    monkeypatch.setattr(kernel_request_auth_identity, "protected_home_identity", lambda *a, **kw: {})
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now)
+    monkeypatch.setattr(runner, "_check_engine_python", check_deadline)
+    with pytest.raises(ReachedEndpointSetup):
+        runner.resume_run(run)
+
+
+@pytest.mark.parametrize("stop_at_archive", [False, True], ids=["before-provisioning", "after-archive"])
+@pytest.mark.parametrize("had_request", [False, True], ids=["empty-run", "prior-countdown"])
+def test_resume_persists_timeout_override_before_first_request(
+    tmp_path, monkeypatch, stop_at_archive, had_request,
+):
+    from stateframe import profiles, runner, shell_host
+    from stateframe.config.resolver import resolve
+    from stateframe.engine import kernel_checkpoint, kernel_request_auth_identity
+
+    run = tmp_path / "run"
+    parent = run / "parent"
+    parent.mkdir(parents=True)
+    config = tmp_path / "operator.toml"
+    config.write_text("run_timeout_seconds = 12\n")
+    record = runner._configuration_record(resolve({}, {}, tmp_path, tmp_path, config, library=True))
+    spec = {"schema": "stateframe-run/1", "repo": str(tmp_path), "parent_snapshot": str(parent),
+            "chat_url": "http://localhost/v1/chat/completions", "model": "test", "max_turns": 10,
+            "environment": {}, "engine_source": profiles.engine_source_summary(), "public_row": {},
+            "configuration": record, "run_identity_seed": "a" * 32}
+    spec_path = run / "spec.json"
+    spec_path.write_text(json.dumps(spec))
+    if had_request:
+        wire = run / "wire"
+        wire.mkdir()
+        _tape(wire, _limits("8.0 (about 0 minutes left)"))
+        (wire / "0001.time-left.json").write_text(json.dumps({"seconds_left": 8, "time_allowance_seconds": 12}))
+
+    archive_attempt = runner.resume_module.archive_attempt
+
+    def interrupt_before_request(*args, **kwargs):
+        raise InterruptedError("stopped before writing a request")
+
+    def interrupt_after_archive(*args, **kwargs):
+        archive_attempt(*args, **kwargs)
+        interrupt_before_request()
+
+    monkeypatch.setattr(kernel_checkpoint, "recorded_home_identity", lambda spec: {})
+    monkeypatch.setattr(kernel_request_auth_identity, "protected_home_identity", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "_check_engine_python", lambda options: None)
+    monkeypatch.setattr(runner, "_provider_model", lambda *args: {})
+    monkeypatch.setattr(runner, "check_slot_context", lambda *args: None)
+    monkeypatch.setattr(shell_host, "provision", interrupt_before_request)
+    if stop_at_archive:
+        monkeypatch.setattr(runner.resume_module, "archive_attempt", interrupt_after_archive)
+    with pytest.raises(InterruptedError, match="stopped before writing a request"):
+        runner.resume_run(run, timeout_s=120)
+    assert json.loads(spec_path.read_bytes())["resume"]["attempt"] == 2
+    assert not (run / "wire").exists()
+
+    now = 100.0
+    assess = runner.resume_module.assess
+
+    def assess_with_elapsed_setup(*args, **kwargs):
+        nonlocal now
+        state = assess(*args, **kwargs)
+        now += 13
+        return state
+
+    def check_deadline(options):
+        assert options.timeout_s == 120
+        assert runner._remaining(options) == 107
+
+    monkeypatch.setattr(runner.resume_module, "assess", assess_with_elapsed_setup)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now)
+    monkeypatch.setattr(runner, "_check_engine_python", check_deadline)
+    for attempt in (3, 4):
+        with pytest.raises(InterruptedError, match="stopped before writing a request"):
+            runner.resume_run(run)
+        saved = json.loads(spec_path.read_bytes())
+        assert saved["resume"]["attempt"] == attempt
+        assert saved["resume"]["time_allowance_seconds"] == 120
+        assert "seconds_left" not in saved["resume"]
+        assert saved["configuration"]["values"]["run_timeout_seconds"] == 12
+
+
+def test_resume_keeps_configured_timeout_after_first_send_fails(tmp_path):
+    from stateframe import profiles, resume
+
+    run = tmp_path / "run"
+    parent = run / "parent"
+    parent.mkdir(parents=True)
+    spec = {"schema": "stateframe-run/1", "repo": str(tmp_path), "parent_snapshot": str(parent),
+            "chat_url": "http://localhost/v1/chat/completions", "model": "test", "max_turns": 10,
+            "environment": {}, "engine_source": profiles.engine_source_summary(), "public_row": {},
+            "configuration": {"values": {"run_timeout_seconds": 12}}}
+    (run / "spec.json").write_text(json.dumps(spec))
+    wire = run / "wire"
+    wire.mkdir()
+    (wire / "0001.request.json").write_bytes(_limits("00012.0 (about 0000 minutes left, ~---- turns)"))
+    (wire / "0001.time-left.json").write_text(json.dumps({"seconds_left": 8, "time_allowance_seconds": 12}))
+    (wire / "0001.error.txt").write_text("provider request failed\n")
+
+    for attempt in (1, 2):
+        state = resume.assess(run)
+        assert state["tape_count"] == 0
+        assert resume.archive_attempt(state, ENGINE, use_checkpoint=False) == run / "attempts" / str(attempt)
+        saved = json.loads((run / "spec.json").read_bytes())["resume"]
+        assert saved["tape"] == [] and "pending" not in saved
+        assert saved["seconds_left"] == 8
+        assert saved["time_allowance_seconds"] == 12
+
+
 class _StopAtThirdRequest(Script):
     """Answers two requests, then holds the third until the test kills the engine."""
 
