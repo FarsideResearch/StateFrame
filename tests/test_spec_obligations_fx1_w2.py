@@ -69,6 +69,7 @@ def test_live_obligations_list_paginates_large_ledger_as_valid_json(tmp_path: Pa
         for number, clause in enumerate(clauses, start=1)
     ]
     steps = [_step("spec_obligations_answer", obligations=obligations)]
+    steps.append(_step("obligations"))
     steps.extend(
         _step("obligations", op="list", **({"cursor": f"1:{offset}"} if offset else {}))
         for offset in range(0, 12, 3)
@@ -91,8 +92,9 @@ def test_live_obligations_list_paginates_large_ledger_as_valid_json(tmp_path: Pa
 
     assert trace.exit_code == 0, trace.output
     replies = _obligation_tool_replies(trace)
-    assert len(replies) == 4
-    pages = [json.loads(reply) for reply in replies]
+    assert len(replies) == 5
+    assert replies[0] == replies[1]
+    pages = [json.loads(reply) for reply in replies[1:]]
     assert all(len(reply) <= 1800 for reply in replies)
     assert all(isinstance(page, dict) for page in pages)
     assert all(page.get("ok") is True for page in pages)
