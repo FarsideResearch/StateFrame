@@ -8020,20 +8020,22 @@ def _spec_obligation_tool_surface(tools: list[dict], *, enabled: bool) -> list[d
     return selected
 
 
-def _spec_obligations_list_page(ledger: object, cursor: object = None) -> dict[str, object]:
+def _spec_obligations_list_page(
+    ledger: object, cursor: object = None,
+) -> tuple[dict[str, object], str]:
     """Return one valid JSON-sized ledger page and reject cursors made stale by edits."""
     apply = getattr(ledger, "apply", None)
     if not callable(apply):
         return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}
+                "next_cursor": None}, "UNAVAILABLE"
     result = apply({"op": "list"})
     if not isinstance(result, Mapping) or result.get("ok") is not True:
         return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}
+                "next_cursor": None}, "UNAVAILABLE"
     items = result.get("items")
     if not isinstance(items, list):
         return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}
+                "next_cursor": None}, "UNAVAILABLE"
 
     events = getattr(ledger, "events", ())
     generation = str(len(events)) if isinstance(events, Sequence) else "0"
@@ -8041,19 +8043,19 @@ def _spec_obligations_list_page(ledger: object, cursor: object = None) -> dict[s
     if cursor is not None:
         if not isinstance(cursor, str):
             return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}
+                    "next_cursor": None}, "SELECTOR_ERROR"
         parts = cursor.split(":")
         if (len(parts) != 2 or any(not part or not part.isascii() or not part.isdigit()
                                    for part in parts)):
             return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}
+                    "next_cursor": None}, "SELECTOR_ERROR"
         if parts[0] != generation:
             return {"ok": False, "error": "ledger changed; restart list", "items": [],
-                    "next_cursor": f"{generation}:0"}
+                    "next_cursor": f"{generation}:0"}, "SELECTOR_ERROR"
         offset = int(parts[1])
         if offset > len(items):
             return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}
+                    "next_cursor": None}, "SELECTOR_ERROR"
 
     page: list[object] = []
     next_offset = offset
@@ -8073,7 +8075,23 @@ def _spec_obligations_list_page(ledger: object, cursor: object = None) -> dict[s
             break
 
     next_cursor = f"{generation}:{next_offset}" if next_offset < len(items) else None
-    return {**dict(result), "items": page, "next_cursor": next_cursor}
+    return {**dict(result), "items": page, "next_cursor": next_cursor}, "OK"
+
+
+def _spec_obligation_action(
+    ledger: object | None, arguments: dict[str, object],
+) -> tuple[dict[str, object], str]:
+    if ledger is None:
+        return {
+            "ok": False,
+            "error": "spec obligations are unavailable because task-start extraction failed",
+        }, "UNAVAILABLE"
+    if isinstance(arguments, Mapping) and (not arguments or arguments.get("op") == "list"):
+        return _spec_obligations_list_page(ledger, arguments.get("cursor"))
+    apply_tool = getattr(ledger, "apply_tool_with_receipt", None)
+    if not callable(apply_tool):
+        return {"ok": False, "error": "obligation ledger is unavailable"}, "UNAVAILABLE"
+    return apply_tool(arguments)
 
 
 def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: int,
@@ -17000,22 +17018,12 @@ def work(d, *, resume=None):
                                 {"role": "user", "content": _legacy_grounding_feedback})
                     continue
             if line == "obligations":
-                _spec_ledger = _spec_obligation_state(measurement)
-                if _spec_ledger is None:
-                    _spec_result = {
-                        "ok": False,
-                        "error": "spec obligations are unavailable because task-start extraction failed",
-                    }
-                else:
-                    if isinstance(_args, Mapping) and (not _args or _args.get("op") == "list"):
-                        _spec_result = _spec_obligations_list_page(
-                            _spec_ledger, _args.get("cursor"))
-                    else:
-                        _spec_result = _spec_ledger.apply(_args)
+                _spec_result, _spec_outcome = _spec_obligation_action(
+                    _spec_obligation_state(measurement), _args)
                 _spec_reply = json.dumps(
                     _spec_result, ensure_ascii=False, sort_keys=True, default=str)
                 bolt.receipt("obligation", "obligations", json.dumps(_args, sort_keys=True),
-                             "LEDGER_RESPONSE", detail=_spec_reply[:240])
+                             _spec_outcome, detail=_spec_reply[:240])
                 measurement.observe(line, _spec_reply)
                 msgs.append(_tool_reply_for_call(msgs, tool_call_id, _spec_reply)
                             if tool_call_id else {"role": "user", "content": _spec_reply})

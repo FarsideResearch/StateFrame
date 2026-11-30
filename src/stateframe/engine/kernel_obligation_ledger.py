@@ -941,6 +941,26 @@ class Ledger:
                 notes.append(str(outcome["message"]))
         return linked, notes
 
+    def apply_tool_with_receipt(self, arguments: dict[str, object]) -> tuple[dict[str, object], str]:
+        """Classify the requested operation from its public reply and the events it committed."""
+        kind = arguments.get("op") if isinstance(arguments, Mapping) else None
+        if isinstance(kind, str) and kind in _EVENTS and kind not in _TOOL_OPS:
+            return {"ok": False, "error": f"unsupported obligation operation: {kind}"}, "REJECTED_CONTRACT"
+
+        start = len(self._events)
+        result = self.apply(arguments)
+        if kind not in _TOOL_OPS:
+            return result, "REJECTED_CONTRACT"
+        if kind in ("list", "source"):
+            return result, "OK" if result.get("ok") is True else "SELECTOR_ERROR"
+        if result.get("ok") is not True:
+            return result, "REJECTED"
+        # A refused link can successfully append a validation note. Only the
+        # requested ledger event establishes that the intended write landed.
+        if any(event["op"] == kind for event in self._events[start:]):
+            return result, "ACCEPTED"
+        return result, "REJECTED"
+
     def apply(self, op: dict[str, object]) -> dict[str, object]:
         """Apply one model or host operation without editing prior events."""
         if not isinstance(op, Mapping):
