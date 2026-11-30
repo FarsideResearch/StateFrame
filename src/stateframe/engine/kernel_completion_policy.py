@@ -563,11 +563,18 @@ def _emit_pass_through(runtime: object, admissible: object, codes: Sequence[str]
 
 
 def render(runtime: object) -> str:
+    from kernel_spec_done import project_completion
+
     decision = evaluate(runtime)
+    extra_gate = project_completion(runtime)
+    assessment = UNKNOWN if extra_gate is not None and decision.assessment != VIOLATED else decision.assessment
+    certified = extra_gate is None and decision.certified
     lines = [RENDER_HEADER,
              f"snapshot={decision.snapshot_id}",
-             f"assessment={decision.assessment} (certified={'true' if decision.certified else 'false'})"]
-    if decision.assessment == VIOLATED:
+             f"assessment={assessment} (certified={'true' if certified else 'false'})"]
+    if extra_gate is not None:
+        lines.append("done now: " + extra_gate.explanation)
+    elif decision.assessment == VIOLATED:
         lines.append("done now: " + ("challenged once, repair first" if decision.action == "challenge"
                                      else "stops the attempt unsubmitted (STOPPED_INCOMPLETE)"))
     else:

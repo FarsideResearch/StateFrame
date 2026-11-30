@@ -2,6 +2,53 @@
  "model": "scripted",
  "steps": [
   {
+   "tool": "spec_obligations_answer",
+   "required": false,
+   "arguments": {
+    "obligations": [
+     {
+      "id": "O1",
+      "clause": "intro",
+      "obligation": "The JSON summary counts tickets by category.",
+      "check": "Compare the summary with the source CSV.",
+      "source": {
+       "quote": "report/summary.json",
+       "clause": "intro"
+      },
+      "kind": "behavior",
+      "why": "The report is used to review the weekly support queue.",
+      "depends_on": [],
+      "files": [
+       "report/summary.json"
+      ]
+     },
+     {
+      "id": "O2",
+      "clause": "intro",
+      "obligation": "The written report gives the same counts as the data.",
+      "check": "Compare the written category counts with the source CSV.",
+      "source": {
+       "quote": "report/report.md",
+       "clause": "intro"
+      },
+      "kind": "behavior",
+      "why": "The report is used to review the weekly support queue.",
+      "depends_on": [],
+      "files": [
+       "report/report.md"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "tool": "decide2_answer",
+   "required": false,
+   "arguments": {
+    "source": "import csv\nimport json\nimport re\nfrom collections import Counter\nfrom pathlib import Path\n\n\ndef category_counts():\n    with Path(\"input/tickets.csv\").open(encoding=\"utf-8\") as stream:\n        return Counter(row[\"category\"] for row in csv.DictReader(stream))\n\n\ndef test_O1_summary_counts():\n    summary = json.loads(Path(\"report/summary.json\").read_text(encoding=\"utf-8\"))\n    assert summary[\"by_category\"] == category_counts()\n\n\ndef test_O2_report_counts():\n    report = Path(\"report/report.md\").read_text(encoding=\"utf-8\")\n    rows = re.findall(r\"^- (\\w+): (\\d+)$\", report, re.MULTILINE)\n    assert {name: int(count) for name, count in rows} == category_counts()\n"
+   }
+  },
+  {
    "tool": "file_create",
    "required": true,
    "arguments": {

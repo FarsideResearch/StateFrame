@@ -11,9 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from kernel_completion_owner import _wire_evidence_pin, _wire_pin_is_typed
+from kernel_completion_owner import _owner_block, _wire_evidence_pin, _wire_pin_is_typed, record_owner_block
 from kernel_evidence_pin import EVIDENCE_END, EVIDENCE_START
-from kernel_refusal_compact import append_evidence_pin, render_evidence_pin
+from kernel_refusal_compact import append_evidence_pin, ensure_final_evidence_pin, render_evidence_pin
 from kernel_stateframe_final_message import (
     PAGE_LOG_FINAL_MESSAGE_NAME,
     compose_final_user_message,
@@ -408,6 +408,170 @@ def test_evidence_pin_keeps_unresolved_intermediate_check_failure(case):
     assert ("historical_failure=intermediate failure" in pin) is (case != "resolved")
     status = "FAIL" if case == "failed-again" else "PASS"
     assert f"check_status={status}" in pin
+
+
+def _check_receipt(sequence, revision, selector, status):
+    return {
+        "kind": "check_receipt", "sequence": sequence, "revision": revision,
+        "selector": selector, "selector_scope": [selector], "status": status,
+        "summary": f"{status} for {selector} on {revision}",
+        "receipt_id": f"check-receipt:{sequence:024x}", "execution_id": f"execution-{sequence}",
+        "execution_complete": True,
+    }
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["standalone", "typed"])
+@pytest.mark.parametrize("current", ["current", "unchecked", "UNKNOWN"])
+def test_wire_pin_uses_current_product_and_preserves_historical_failure(monkeypatch, typed, current):
+    monkeypatch.setenv("STATEFRAME_FRAME_CONTINUITY", "on")
+    selector = "tests/test_app.py"
+    failure = _check_receipt(10, "before-edit", selector, "FAIL")
+    passing = _check_receipt(11, "current", selector, "PASS")
+    runtime = SimpleNamespace(
+        binding=lambda: {"product_revision": current},
+        prepared_binding={"product_revision": "before-edit"},
+        host_check_receipts=[failure],
+        _check_output_receipts={row["receipt_id"]: row for row in (failure, passing)},
+        _framefit_action_context={"journal_receipt_records": (failure, passing)},
+    )
+    messages = [{"role": "user", "content": "Task: fix the app."}]
+    if typed:
+        payload = {"state": {"framefit5": {
+            "schema": "stateframe-framefit5/1",
+            "owner_protocol": {
+                "schema": "stateframe-framefit5-owner/1",
+                "evidence_pin": "[EVIDENCEPIN]\ncheck_status=FAIL; freshness=FRESH\n[/EVIDENCEPIN]",
+            },
+        }}}
+        messages.append({"role": "user", "content": "[StateFrame]\n" + json.dumps(payload)})
+    sent, pin = append_evidence_pin(
+        runtime, messages, [], frame={"product_revision": "before-edit"}, request_id="request-1",
+    )
+    assert _wire_evidence_pin(sent) == (pin, 1)
+    expected_freshness = {"current": "FRESH", "unchecked": "STALE", "UNKNOWN": "UNKNOWN"}
+    assert f"check_status=PASS; freshness={expected_freshness[current]}" in pin
+    assert f"check_output=PASS for {selector} on current" in pin
+    historical_freshness = "UNKNOWN" if current == "UNKNOWN" else "STALE"
+    assert f"historical_failure=FAIL for {selector} on before-edit; freshness={historical_freshness}" in pin
+    assert "check_status=FAIL; freshness=FRESH" not in pin
+
+
+def test_wire_pin_reads_current_canonical_receipt_without_a_wrapper_view():
+    selector = "tests/test_app.py"
+    passing = _check_receipt(10, "before-edit", selector, "PASS")
+    failure = _check_receipt(11, "current", selector, "FAIL")
+    runtime = SimpleNamespace(
+        binding=lambda: {"product_revision": "current"},
+        host_check_receipts=[passing],
+        _check_output_receipts={row["receipt_id"]: row for row in (passing, failure)},
+    )
+    pin = render_evidence_pin(runtime, [], include_framefit_journal=False)
+    assert "check_status=FAIL; freshness=FRESH" in pin
+    assert f"check_output=FAIL for {selector} on current" in pin
+
+
+def test_wire_pin_does_not_treat_another_selector_as_a_recheck():
+    failure = _check_receipt(10, "before-edit", "tests/test_app.py", "FAIL")
+    unrelated = _check_receipt(11, "current", "tests/test_other.py\ncheck_status=ambiguous", "PASS")
+    runtime = SimpleNamespace(
+        binding=lambda: {"product_revision": "current"},
+        _framefit_action_context={"journal_receipt_records": (failure, unrelated)},
+    )
+    pin = render_evidence_pin(runtime, [], include_framefit_journal=True)
+    assert "check_status=PASS; freshness=FRESH" in pin
+    assert "check_output=journal check receipt status=PASS revision=current selector=tests/test_other.py" in pin
+    assert sum(line.startswith("check_status=") for line in pin.splitlines()) == 1
+    assert "historical_failure=journal check receipt status=FAIL revision=before-edit selector=tests/test_app.py" in pin
+
+
+def test_wire_pin_does_not_treat_an_unknown_receipt_as_verification():
+    receipt = {
+        **_check_receipt(10, "current", "tests/test_app.py", "UNKNOWN"),
+        "execution_complete": False,
+    }
+    runtime = SimpleNamespace(
+        binding=lambda: {"product_revision": "current"},
+        _check_output_receipts={receipt["receipt_id"]: receipt},
+    )
+    pin = render_evidence_pin(runtime, [], include_framefit_journal=False)
+    assert "check_status=UNKNOWN; freshness=FRESH" in pin
+    assert "readiness_claim=UNKNOWN_CHECK_OUTCOME" in pin
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["standalone", "typed"])
+def test_final_wire_preparation_reauthors_the_previous_requests_pin(monkeypatch, typed):
+    monkeypatch.setenv("STATEFRAME_FRAME_CONTINUITY", "on")
+    monkeypatch.setenv("STATEFRAME_PIN_DEDUP", "on")
+    revision = "current"
+    passing = _check_receipt(11, revision, "tests/test_app.py", "PASS")
+    runtime = SimpleNamespace(
+        binding=lambda: {"product_revision": revision},
+        _check_output_receipts={passing["receipt_id"]: passing},
+    )
+    old = "[EVIDENCEPIN]\ncheck_status=FAIL; freshness=FRESH\n[/EVIDENCEPIN]"
+    record_owner_block(runtime, "evidence_pin", old, request_id="earlier-request")
+    messages = [{"role": "user", "content": "Task: fix the app.\n\n" + old}]
+    if typed:
+        payload = {"state": {"framefit5": {
+            "schema": "stateframe-framefit5/1",
+            "owner_protocol": {"schema": "stateframe-framefit5-owner/1", "evidence_pin": old},
+        }}}
+        messages.append({"role": "user", "content": "[StateFrame]\n" + json.dumps(payload)})
+
+    prepared, changed = ensure_final_evidence_pin(
+        runtime, messages, tools=[], request_id="current-request",
+    )
+    assert changed
+    pin, count = _wire_evidence_pin(prepared)
+    assert count == 1
+    assert "check_status=PASS; freshness=FRESH" in pin
+    assert _owner_block(runtime, "evidence_pin")["request_id"] == "current-request"
+    assert all(old not in row["content"] for row in prepared)
+    if typed:
+        _row, _payload, owner = _fixture_owner({"messages": prepared})
+        assert owner["evidence_pin"] == pin
+    else:
+        assert any(pin in row["content"] for row in prepared)
+
+    # Late retries restore the authorized pin bytes even if the runtime has
+    # observed a subsequent binding since this request was authenticated.
+    revision = "next"
+    restored, changed = ensure_final_evidence_pin(runtime, messages)
+    assert changed
+    assert _wire_evidence_pin(restored)[0] == pin
+    assert all(old not in row["content"] for row in restored)
+    assert _owner_block(runtime, "evidence_pin")["request_id"] == "current-request"
+
+
+@pytest.mark.parametrize("status", ["NO_CHECK", "PASS"])
+@pytest.mark.parametrize("standalone_matches", [True, False], ids=["matching", "contradictory"])
+def test_final_wire_preserves_only_an_equivalent_existing_pin(monkeypatch, status, standalone_matches):
+    monkeypatch.setenv("STATEFRAME_FRAME_CONTINUITY", "on")
+    runtime = SimpleNamespace()
+    pin = f"[EVIDENCEPIN]\ncheck_status={status}\n[/EVIDENCEPIN]"
+    old_pin = "[EVIDENCEPIN]\ncheck_status=FAIL\n[/EVIDENCEPIN]"
+    owner_block = record_owner_block(runtime, "evidence_pin", pin, request_id="current-request")
+    payload = {"state": {"framefit5": {
+        "schema": "stateframe-framefit5/1",
+        "owner_protocol": {"schema": "stateframe-framefit5-owner/1", "evidence_pin": pin},
+    }}}
+    messages = [
+        {"role": "user", "content": "[StateFrame]\n" + json.dumps(payload)},
+        {"role": "user", "content": "Host context.\n\n" + (pin if standalone_matches else old_pin)},
+        {"role": "tool", "content": old_pin},
+    ]
+
+    restored, changed = ensure_final_evidence_pin(runtime, messages)
+
+    assert changed is not standalone_matches
+    assert _owner_block(runtime, "evidence_pin") == owner_block
+    assert _wire_evidence_pin(restored) == (pin, 1)
+    assert restored[0] == messages[0]
+    assert restored[2] == messages[2]
+    if standalone_matches:
+        assert restored == messages
+    else:
+        assert restored[1]["content"] == "Host context."
 
 
 def test_cap_selection_keeps_exact_off_rows(monkeypatch):

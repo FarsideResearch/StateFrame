@@ -614,7 +614,43 @@ class KernelBolt:
     _SURE_MAX_ROUNDS = 6
     _SURE_COOLDOWN_STEPS = 6
 
-    def sure_orient(self, step: int = 0) -> str | None:
+    def _sure_target_from_failure(self, output: str) -> str | None:
+        """Bind a pytest terminal frame in the declared product target to a live definition."""
+        import ast
+
+        from detreason.knowledge import read_usage_source
+
+        path = str(getattr(self, "target_path", "") or "")
+        if (not path.endswith(".py") or path.startswith("tests/")
+                or pathlib.PurePosixPath(path).name.startswith("test_")):
+            return None
+        failure = re.search(
+            r"(?m)^=+ FAILURES =+\s*\n(.*?)(?=^-+ Captured |^=+ short test summary info =+)",
+            output, re.DOTALL,
+        )
+        if failure is None:
+            return None
+        matches = re.findall(
+            rf"(?m)^{re.escape(path)}:([0-9]{{1,8}}): (?:[A-Za-z_][\w.]*)(?:\r)?$",
+            failure[1],
+        )
+        if len(set(matches)) != 1:
+            return None
+        source = read_usage_source(self.root.resolve(), path)
+        if source is None:
+            return None
+        line = int(matches[0])
+        try:
+            definitions = [
+                n for n in ast.walk(ast.parse(source))
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.lineno <= line <= n.end_lineno
+            ]
+        except (SyntaxError, RecursionError, ValueError):
+            return None
+        return definitions[0].name if len(definitions) == 1 else None
+
+    def sure_orient(self, step: int = 0, *, native_stdout: str | None = None) -> str | None:
         """Bounded get_sure orientation round.
 
         Fires on each NEW uncertainty signature — the latest red-test anchor (file:line)
@@ -633,8 +669,16 @@ class KernelBolt:
         obs_list = getattr(self, "_sure_observations", [])
         anchor = next((o.get("primary_anchor") for o in reversed(obs_list)
                        if o.get("kind") == "test" and o.get("primary_anchor")), None)
+        exact_callers = native_stdout is not None
+        function = self.fn
+        if exact_callers and not function:
+            function = self._sure_target_from_failure(native_stdout)
+            if function is None:
+                return None
         sig = (anchor or "ungrounded").split(":")[0] + ":" + \
               ((anchor or "").split(":") + ["?"])[1]
+        if exact_callers and not anchor:
+            sig = f"{self._target_label()}:{function}"
         if sig in seen:
             return None
         seen.add(sig)
@@ -648,10 +692,10 @@ class KernelBolt:
                         for o in obs_list)
             rnd = len(seen)
             row = URow(
-                id=f"react:{self.task_id}:{self._target_label()}:{self.fn}"
+                id=f"react:{self.task_id}:{self._target_label()}:{function}"
                    f"#orientation:{rnd}:{sig}",
                 utype=UNGROUNDED_SYMBOL if (hits0 or not anchor) else UNKNOWN_ATOM,
-                claim=(f"Static usage around {self._target_label()}:{self.fn}"
+                claim=(f"Static usage around {self._target_label()}:{function}"
                        f" must be grounded for repair orientation; not a patch verdict."),
                 severity=0.7, irreversibility=0.0, u=1.0,
                 closure_criterion=EVIDENCE_SPAN,
@@ -662,11 +706,17 @@ class KernelBolt:
                              gs.policy_for_tier(gs.R2))
             ledger.open(row)
             usage_index = getattr(self, "_sure_usage_index", None)
-            if usage_index is None:
+            if exact_callers:
+                revision = getattr(self, "workspace_revision", 0)
+                if getattr(self, "_sure_call_index_revision", None) != revision:
+                    self._sure_call_index = build_usage_index(self.root, max_files=1_000, confined=True)
+                    self._sure_call_index_revision = revision
+                usage_index = self._sure_call_index
+            elif usage_index is None:
                 usage_index = self._sure_usage_index = build_usage_index(self.root)
             context = gs.GetSureContext(
                 base_facts={"target_path": getattr(self, "target_path", ""),
-                            "function": self.fn, "observations": list(obs_list)},
+                            "function": function, "observations": list(obs_list)},
                 usage_index=usage_index, witness_inputs={},
                 environment_id=f"react:{self.task_id}:sure")
             result, _decisions, evidences = gs.run_get_sure(
@@ -677,6 +727,19 @@ class KernelBolt:
                 tier=gs.R2,
                 catalog={gs.USAGE_INDEX_LOOKUP: gs.CATALOG[gs.USAGE_INDEX_LOOKUP]},
                 dry_run=False)
+            if exact_callers:
+                self._rec("skeptic", "sure_orient", str(getattr(result, "status", "?")))
+                locations = {
+                    (row["path"], row["line"], row["statement"])
+                    for ev in evidences for row in ev.observations if row.get("kind") == "usage"
+                }
+                rows = (row for row in usage_index.query(function)
+                        if (row.path, row.line, row.statement) in locations)
+                examples = usage_index.anchored_call_examples(rows)
+                if examples:
+                    return (f"[kernel] deterministic usage grounding for `{function}` "
+                            "(indexed call spellings; receiver identity unknown)\n" + "\n\n".join(examples))
+                return None
             cites = []
             for ev in evidences:
                 for c in list(getattr(ev, "citations", ()))[:4]:

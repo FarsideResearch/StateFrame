@@ -75,6 +75,56 @@
       "witness_assertion": "assert current_hashes == release_hashes"
     },
     {
+      "scenario_id": "test_spec_obligations_e2e_test_switch_off_journal_parity_with_fixed_host_timings",
+      "nodeid": "tests/test_spec_obligations_e2e.py::test_switch_off_journal_parity_with_fixed_host_timings",
+      "item_nodeids": [
+        "tests/test_spec_obligations_e2e.py::test_switch_off_journal_parity_with_fixed_host_timings"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert current.requests == baseline.requests"
+    },
+    {
+      "scenario_id": "test_spec_obligations_frame_test_work_record_frame_is_byte_identical_when_spec_switch_is_off",
+      "nodeid": "tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off",
+      "item_nodeids": [
+        "tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert with_ledger == baseline"
+    },
+    {
+      "scenario_id": "test_spec_obligations_fx1_w4_test_work_record_is_byte_identical_when_spec_switch_is_off",
+      "nodeid": "tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off",
+      "item_nodeids": [
+        "tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert with_ledger == baseline"
+    },
+    {
       "scenario_id": "test_green_partial_done_continues_on_same_candidate_test_off_wire_parity_with_baseline_including_resume",
       "nodeid": "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume",
       "item_nodeids": [

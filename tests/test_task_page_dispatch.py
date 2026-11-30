@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -116,7 +117,9 @@ def _task_page_script(interrupt: bool):
     return TaskPageScript()
 
 
-def _serve(script: object) -> ThreadingHTTPServer:
+def _serve(
+    script: object, *, token_count: Callable[[str], int] | None = None,
+) -> ThreadingHTTPServer:
     from stateframe.scripted_endpoint import make_handler
 
     base_handler = make_handler(script)
@@ -126,7 +129,8 @@ def _serve(script: object) -> ThreadingHTTPServer:
             if self.path.rstrip("/").endswith("/tokenize"):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 content = str(json.loads(raw).get("content") or "")
-                self._send(200, {"tokens": list(range(max(1, len(content) // 5)))})
+                count = token_count(content) if token_count else max(1, len(content) // 5)
+                self._send(200, {"tokens": list(range(count))})
                 return
             super().do_POST()
 
@@ -292,6 +296,122 @@ def test_public_task_pages_are_captured_and_do_not_block_followup_actions(tmp_pa
     }
     assert len(page_ranges) > 2, "new task-page ranges must count as distinct read progress"
     _check_submitted_task_pages(run_dir, script.task_path)
+
+
+@pytest.mark.host_sandbox
+def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
+    from _stateframe_home import isolated_stateframe_home
+    from _timeouts import scaled
+    from engine_run import run_monitored
+    from stateframe.scripted_endpoint import Script, ScriptStepUnavailable
+
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "examples/discount_bug", repo)
+    source_path = "shop/pricing.py"
+    check_path = "tests/test_pricing.py"
+    old = "return round(price * percent / 100, 2)"
+    new = "return round(price * (100 - percent) / 100, 2)"
+    tail = "Round the final discounted price to two decimal places, including fractional cents."
+    task = (
+        "Fix apply_discount in shop/pricing.py to return the discounted price. "
+        "Keep two-decimal rounding, edit only shop/pricing.py and pass tests/test_pricing.py.\n"
+        "The following price examples describe the desired behavior.\n"
+        + "\n".join(
+            f"A ${price}.00 item discounted by 10 percent should cost ${price * 0.9:.2f}."
+            for price in range(1, 66)
+        )
+        + "\n" + tail
+    )
+    task_file = tmp_path / "task.txt"
+    task_file.write_text(task, encoding="utf-8")
+    run_dir = tmp_path / "run"
+
+    class RecoverTaskReference(Script):
+        path: str | None = None
+        sent_initial_check = False
+
+        def next_call(self, offered: list[str]) -> dict:
+            messages = self.requests[-1]["messages"]
+            task_message = next(row["content"] for row in messages
+                                if str(row.get("content")).startswith("Task:"))
+            route = _TASK_PAGE.search(task_message)
+            replies = [str(row.get("content") or "") for row in messages if row.get("role") == "tool"]
+            turn = len(self.requests)
+            if turn == 1:
+                if route or tail not in task_message:
+                    raise ScriptStepUnavailable("the initial request must contain the complete task")
+                self.sent_initial_check = True
+                call = {"tool": "run_tests", "arguments": {"target": check_path}}
+            elif turn == 2:
+                if not route or tail in task_message:
+                    raise ScriptStepUnavailable("the next request must advertise a task reference")
+                self.path = route.group(1)
+                call = {"tool": "read", "arguments": {"path": self.path[1:]}}
+            elif turn == 3:
+                expected = f'MISSING: this task reference needs its leading @. Use read(path="{self.path}").'
+                if expected not in replies:
+                    raise ScriptStepUnavailable(f"no precise task reference correction in {replies!r}")
+                call = {"tool": "read", "arguments": {"path": self.path}}
+            else:
+                if turn == 4 and not any(reply.startswith(f"[Task page] path={self.path} ")
+                                        for reply in replies):
+                    raise ScriptStepUnavailable("the corrected read did not deliver a task page")
+                return super().next_call(offered)
+            if call["tool"] not in offered:
+                raise ScriptStepUnavailable(f"{call['tool']} is not available")
+            return call
+
+    script = RecoverTaskReference({
+        "model": "scripted", "slots": [65_536], "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "read", "arguments": {"path": source_path}},
+            {"tool": "str_replace", "arguments": {"path": source_path, "old_str": old, "new_str": new}},
+            {"tool": "run_tests", "arguments": {"target": check_path}},
+            {"tool": "done", "arguments": {"summary": "Corrected discount prices and passed the pricing tests."}},
+        ],
+    })
+    budget = 20_000
+
+    def count_tokens(content: str) -> int:
+        # Once the first check is requested, the full task exceeds the measured
+        # budget. The allocator chooses how to deliver the task from there.
+        inline_task_after_check = script.sent_initial_check and tail in content
+        return budget + 1 if inline_task_after_check else max(1, len(content) // 5)
+
+    server = _serve(script, token_count=count_tokens)
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("STATEFRAME_", "LLAMA_CPP_TOKENIZE_"))}
+    environment.update(
+        PYTHONPATH=os.pathsep.join((str(ROOT / "src"), str(ROOT / "src/stateframe/engine"))),
+        STATEFRAME_HOME=isolated_stateframe_home(),
+        STATEFRAME_PROMPT_BUDGET_TOKENS=str(budget),
+        STATEFRAME_SPEC_OBLIGATIONS="off", STATEFRAME_SPEC_WITNESSES="off",
+    )
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    environment["LLAMA_CPP_TOKENIZE_URL"] = f"{endpoint}/tokenize"
+    try:
+        result = run_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--apply-changes", "--repo", str(repo),
+             "--task", f"@{task_file}", "--endpoint", f"{endpoint}/v1", "--model", "scripted",
+             "--profile", str(ROOT / "src/stateframe/profiles/r2hc3.json"),
+             "--check", check_path, "--test-python", sys.executable, "--run-dir", str(run_dir),
+             "--max-turns", "20", "--timeout", "180", "--no-run-env", "--quiet", "--json"],
+            env=environment, run_dir=run_dir, expected_seconds=scaled(180),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    script.assert_consumed()
+    assert script.path
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["tests_before"]["exit_code"] == 1, summary
+    assert summary["succeeded"] is True and summary["check_outcome"] == "pass", summary
+    assert new in (repo / source_path).read_text()
+    missing = _task_page_receipts(run_dir, script.path[1:])
+    assert [row["status"] for row in missing] == ["MISSING"]
+    _check_submitted_task_pages(run_dir, script.path)
 
 
 def test_task_page_dispatch_preserves_floor_character_limits(monkeypatch):

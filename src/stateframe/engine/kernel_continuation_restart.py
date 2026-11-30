@@ -510,6 +510,12 @@ SAFE_TAIL = frozenset({
     # none is continuation authority, and the probe is re-derived from restored state.
     "requested_evidence_probe_trigger", "requested_evidence_probe_response",
     "requested_evidence_probe_read", "requested_evidence_probe_used",
+    # Refused writes preserve workspace bytes. The action receipt owns the refusal.
+    "blind_witness_edit_refused", "obligation_test_shrink",
+    # These audit projections carry no authority. The fixed spec gate configuration
+    # determines supersession and the existing completion check owns any refusal.
+    "exposure_manifest", "requirement_recheck_superseded", "tokenlab_v19_counterexample_refusal",
+    "request_token_meter_observer_failed", "run_vitals",
     # Check-receipt execution-binding scope could not be resolved; the receipt falls back
     # to the unpinned scope. Audit only (dispatch=False), re-derived from the same pinned
     # inputs on replay, so the tail row carries no authority.
@@ -1148,6 +1154,78 @@ DOCUMENTED_REJECT.update({
     ),
     "unit_tool_refused": (
         "A refused unit tool call changes subframe observations and is not replayed on restore."
+    ),
+})
+
+DOCUMENTED_REJECT.update({
+    "blind_witness_author_request": (
+        "The author side call follows a claimed schedule group; restore cannot settle the in-flight author request."
+    ),
+    "blind_witness_authored": (
+        "The host created a witness file and bound its digest to the author registry after the checkpoint."
+    ),
+    "blind_witness_authoring_failed": (
+        "Witness authoring failure disables the active schedule and changes completion admission."
+    ),
+    "blind_witness_authoring_wave": (
+        "The author wave advances the checkpointed schedule and may create witness files."
+    ),
+    "blind_witness_capacity_retry": (
+        "The completion attempt began retrying a capacity-dropped witness and has no restored triage result."
+    ),
+    "blind_witness_dropped": (
+        "The witness registry changed and triage can move the active file into quarantine."
+    ),
+    "blind_witness_gate_failed": (
+        "Witness completion failed after triage began; restore cannot derive the gate result or any witness transitions."
+    ),
+    "blind_witness_missing": (
+        "The host recorded a missing witness and advanced its authoring attempt state."
+    ),
+    "blind_witness_workspace_copy_dropped": (
+        "A failed triage copy changes witness capacity handling and can change acceptance at completion."
+    ),
+    "early_blind_witness_observed": (
+        "The witnessed result consumes the early observation attempt and can change the next request."
+    ),
+    "model_policy_resolved": (
+        "The effective launch policy is a separate durable binding that the launch path must verify."
+    ),
+    "obligation_gate_fail_closed": (
+        "A failed obligation computation refused completion and changed the next action."
+    ),
+    "obligation_gate_fail_open": (
+        "A failed obligation computation can permit completion without a gate result for restore to verify."
+    ),
+    "spec_obligation_gate_refused": (
+        "The refusal updates the progress-keyed completion budget and the action response."
+    ),
+    "spec_obligation_ledger_event": (
+        "The obligation ledger moved beyond its checkpointed hash chain."
+    ),
+    "spec_obligation_witness_triage_merged": (
+        "The final report includes the results of executed witness triage that restore has not reconciled."
+    ),
+    "spec_obligations_call_failed": (
+        "An extraction side call was attempted and may have consumed the provider allocation."
+    ),
+    "spec_obligations_extract": (
+        "The extractor selected the obligation set used to initialize the checkpointed ledger."
+    ),
+    "spec_obligations_final_report": (
+        "The spec gate accepted a progress marker and may have recorded unmet obligations in the ledger."
+    ),
+    "spec_obligations_parse_failed": (
+        "The extraction side call returned an invalid result that changes its retry or fallback path."
+    ),
+    "tokenlab_v19_postgreen_no_progress_applied": (
+        "The completion override changed submission authority after the checkpoint."
+    ),
+    "tokenlab_v19_postgreen_no_progress_stop": (
+        "The worker acquired the post-green stop and changed which outstanding checks remain gating."
+    ),
+    "tokenlab_v20_no_progress_quieting_blocked": (
+        "The quieting guard can release the current stop owner and change the set of completion blockers."
     ),
 })
 

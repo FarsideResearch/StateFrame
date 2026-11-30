@@ -157,7 +157,7 @@ class _ContinuationJournalView:
         self.scanned_total += scanned
 
 CONTROL_TOOLS = frozenset({"done", "continuation_detour", "continuation_reobserve",
-                           "work_update", "note_update", "work"})
+                           "work_update", "note_update", "work", "obligations"})
 EFFECT_TOOLS = READ_ONLY | {
     "job_stop", *EDIT_TOOLS, "run_tests",
 } | AUTHORED_CHECK_TOOLS

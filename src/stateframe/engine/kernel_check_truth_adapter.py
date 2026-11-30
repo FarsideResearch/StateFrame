@@ -197,6 +197,22 @@ def receipts_since(runtime: object, previous_ids: Sequence[str] | set[str] | fro
     )
 
 
+def single_native_red_stdout(runtime: object, previous_ids: frozenset[str]) -> str | None:
+    """Return the complete raw stdout of one newly observed behavior failure."""
+    red = [row for row in receipts_since(runtime, previous_ids) if row.get("status") == "FAIL"]
+    if len(red) != 1:
+        return None
+    receipt = red[0]
+    if (receipt.get("outcome") != "BEHAVIOR_FAIL" or receipt.get("exit_code") != 1
+            or receipt.get("capture_complete") is not True
+            or receipt.get("reached_observation") is not True):
+        return None
+    output = getattr(runtime, "_check_output_receipts", None)
+    private = output.get(receipt.get("receipt_id")) if isinstance(output, Mapping) else None
+    stdout = private.get("stdout") if isinstance(private, Mapping) else None
+    return stdout if isinstance(stdout, str) and len(stdout) <= 48_000 else None
+
+
 def automatic_result_identity(
         runtime: object, previous_ids: Sequence[str] | set[str] | frozenset[str],
 ) -> dict[str, object]:
@@ -439,6 +455,6 @@ __all__ = [
     "CheckExecutionBindingError",
     "begin_check_execution", "finish_check_execution", "handoff_automatic_result",
     "pin_check_execution_context",
-    "pending_check_execution_id", "receipt_ids", "receipts_since",
+    "pending_check_execution_id", "receipt_ids", "receipts_since", "single_native_red_stdout",
     "record_native_observation", "record_wrapper_parse_error",
 ]

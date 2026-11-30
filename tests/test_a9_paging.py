@@ -111,6 +111,20 @@ def certified_task_read(tmp_path, monkeypatch):
     return runtime, {"path": chosen.task_handle, "cursor": cursor, "max_chars": 750}
 
 
+def test_recovery_keeps_the_accepted_working_set_page_cursor(tmp_path, certified_task_read):
+    from kernel_read_exec import execute_read
+
+    runtime, arguments = certified_task_read
+    canonical = arguments["path"]
+    bare = canonical[1:]
+    result, text, content = execute_read(
+        tmp_path, tmp_path / bare, bare, bare, 0, args={**arguments, "path": bare},
+        measurement=runtime, step=1,
+    )
+    assert result == "MISSING" and content is None
+    assert f'path="{canonical}" and the same read arguments' in text
+
+
 def _run_native_read_route(runtime, args, *, wiring=None, tool="read"):
     """Run the work loop's native visibility check, gate, and read branch."""
     from probes import react_repair

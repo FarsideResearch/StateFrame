@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.2 (2026-11-30)
+
+- The default profile keeps a resumable ledger of task requirements and asks for independent acceptance tests based on the brief and public API signatures. The user configuration can disable each check or limit concurrent test authoring.
+- Ordinary pytest runs keep project tests separate from unchanged host-authored witnesses. Explicit witness collection failures retain a failed outcome and identify the source of the error.
+- The requirement ledger declines a file link when the sandbox cannot check Git's ignore rules. Exported source trees without Git metadata still support links.
+- The bundled report example supports the default profile's independent acceptance checks. The obligation-list tool accepts the continuation cursor returned on longer lists.
+- When a long task is paged or a request gains an omission notice, StateFrame keeps the exact token count with the final request. This lets a request that fits a small prompt limit reach the provider.
+- Long runs keep the original user task when older messages are trimmed. If a coverage update changes the final request, StateFrame verifies the new input and fitted output together before sending.
+- With an unlimited reasoning budget on a compatible llama.cpp endpoint, a solver response that uses its entire output allowance on reasoning can retry with a bounded reasoning budget.
+- The solver sees the latest test result for the current code and selector when the frame is rebuilt. An older failure remains available as history. Test results for a subset of cases identify which cases actually ran.
+- After a public Python test failure, GetSure can show complete source expressions for callers found in the repository. An unresolved caller stays unresolved.
+- When a read omits the leading `@` from the current task-page reference, the missing-file reply shows the issued reference so the caller can retry. An existing workspace file with that name still opens normally.
+
 ## 0.11.1 (2026-11-29)
 
 - The checkpoint disk-reuse tests now use a private temporary StateFrame home. This prevents another test's temporary identity key from changing the active save test's secret generation; the same-home key-rotation refusal remains covered.

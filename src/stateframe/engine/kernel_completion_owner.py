@@ -4148,16 +4148,23 @@ def completion_route_notice(runtime: object,
     if _visible_refresh_status(runtime) in {"FAIL", "UNAVAILABLE"}:
         return ""
     from kernel_done_is_submit_authority import enabled as done_submit_enabled
+    from kernel_spec_done import project_completion
+
+    extra_gate = project_completion(runtime)
     if done_submit_enabled(runtime):
+        if extra_gate is not None:
+            actions = _done_submit_next_actions_line(runtime, decision)
+            return f"{actions}[host] Completion: {extra_gate.explanation}."
         return (
             _done_submit_next_actions_line(runtime, decision)
             + "[host] Calling done now captures and submits the current candidate, then ends the run. "
             "Readiness, certification, evidence currency, open items, counterexamples, coverage, "
             "and catalog status are recorded as labels for the grader."
         )
-    submit_notice = _shared_uncertified_submit_notice(runtime)
-    if submit_notice is not None:
-        return submit_notice
+    if extra_gate is None:
+        submit_notice = _shared_uncertified_submit_notice(runtime)
+        if submit_notice is not None:
+            return submit_notice
     route = decision or completion_route_decision(runtime)
     typed_route = (
         f"Typed completion route: reason_category={route.reason_category}; "
@@ -4171,12 +4178,15 @@ def completion_route_notice(runtime: object,
             str(action.get("route")) for action in route.actions
             if action.get("tool") == "done" and action.get("route")
         )
-        if "UNCERTIFIED_SUBMIT" in done_routes:
-            notice += " done remains available as UNCERTIFIED_SUBMIT; open obligations stay unresolved."
-        elif "CERTIFIED_ACCEPTANCE" in done_routes:
-            notice += " done remains available to submit the certified revision."
+        if extra_gate is None:
+            if "UNCERTIFIED_SUBMIT" in done_routes:
+                notice += " done remains available as UNCERTIFIED_SUBMIT; open obligations stay unresolved."
+            elif "CERTIFIED_ACCEPTANCE" in done_routes:
+                notice += " done remains available to submit the certified revision."
         return notice + " " + typed_route
     if route.route == "UNCERTIFIED_SUBMIT":
+        if extra_gate is not None:
+            return f"{TERMINAL_CHOICE_HEADER} {typed_route}Completion: {extra_gate.explanation}."
         open_label = ", ".join(str(row.get("obligation_id", ""))
                                 for row in route.obligation_bindings
                                 if row.get("obligation_id"))

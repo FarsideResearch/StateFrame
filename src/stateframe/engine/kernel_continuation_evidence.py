@@ -212,6 +212,7 @@ READ_RECEIPT_KINDS = {tool: ("read" if tool in {
 # Read routes are checked against all three registries below.
 EXECUTION_RECEIPT_CONTRACTS = {
     "done": "completion_control",
+    "obligations": "spec_obligation_ledger_control",
     "parallel": "edit_action_receipt",
     "continuation_detour": "continuation_control",
     "continuation_reobserve": "continuation_control",

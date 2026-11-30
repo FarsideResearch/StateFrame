@@ -11,6 +11,8 @@ Text replacement takes a path, the exact text to find, and replacement text. The
 
 ## Reading source
 
+A long task can advertise a reference beginning with `@stateframe-task-`. Pass the complete reference to `read`, and use the returned cursor to continue. If the leading `@` is missing, the error identifies the current reference when the caller can use it. A workspace file with the requested name takes precedence.
+
 The `read` tool supplies source-read evidence. Files containing a NUL byte are reported as binary and their contents are withheld; UTF-16 files are reported as binary. Invalid UTF-8 text without NUL bytes is shown with replacement characters and a note identifying the undecodable bytes.
 
 By default, `STATEFRAME_STABLE_TOOL_HEAD` keeps provider-visible tool definitions in first-seen order after they are first offered. A listed tool is not necessarily callable on the current step: dispatch still follows that step's callable menu. Calls outside the menu are refused with `not offered for the current state`, and the request names the callable tools. Set the switch to `off` to restore per-step lists; see [Running](running.md#prompt-cache-stable-tool-head).

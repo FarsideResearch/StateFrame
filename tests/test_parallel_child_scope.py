@@ -12,6 +12,7 @@ import pytest
 from stateframe import routes
 import kernel_frame_allocation_capture as allocation_capture
 import kernel_frame_allocation_validation as allocation_validation
+import kernel_final_wire_allocation as final_wire_allocation
 import kernel_completion_owner
 import kernel_stateframe_f4
 import kernel_stateframe_framefit5
@@ -411,6 +412,121 @@ def test_allocation_authority_uses_unit_scoped_sites_and_ledger(scoped_allocatio
         allocation_validation.validate_allocation_authority(
             allocation, runtime, request_messages, check_layout=False,
         )
+
+
+def test_capacity_authority_replan_rebuilds_under_current_context(scoped_allocation):
+    allocation, runtime, request_messages, _owned_site, _sibling_site = scoped_allocation
+    from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+
+    old_ceiling = runtime.frame_ceiling
+    allocation.capacity["frame_ceiling"] = old_ceiling
+    live = {"frame_ceiling": old_ceiling}
+    attempts = []
+
+    def build():
+        attempts.append(live["frame_ceiling"])
+        if len(attempts) == 1:
+            live["frame_ceiling"] = old_ceiling - 1024
+            runtime.frame_ceiling = live["frame_ceiling"]
+            with pytest.raises(FrameAllocationReplanNeeded, match="allocation capacity authority changed"):
+                allocation_validation.validate_allocation_authority(
+                    allocation, runtime, request_messages, check_layout=False,
+                )
+            raise FrameAllocationReplanNeeded("allocation capacity authority changed")
+        allocation.capacity["frame_ceiling"] = live["frame_ceiling"]
+        allocation_validation.validate_allocation_authority(
+            allocation, runtime, request_messages, check_layout=False,
+        )
+        return allocation.capacity["frame_ceiling"]
+
+    result = final_wire_allocation._build_with_capacity_replan(build)
+    assert result == old_ceiling - 1024
+    assert attempts == [old_ceiling, old_ceiling - 1024]
+
+
+def test_capacity_retry_limit_change_rebinds_prompt_and_byte_ceilings(scoped_allocation):
+    allocation, runtime, request_messages, _owned_site, _sibling_site = scoped_allocation
+    limits = SimpleNamespace(max_prompt_tokens=24_000, max_request_bytes=800_000)
+    snapshot = SimpleNamespace(source_first=True, prompt_limit=40_000, byte_cap=900_000)
+    runtime._active_capture = SimpleNamespace(
+        _capacity_retry_limits=limits,
+        _working_set_certificate=SimpleNamespace(snapshot=snapshot),
+    )
+    allocation.capacity.update(byte_ceiling=800_000, token_ceiling=24_000)
+    allocation_validation.validate_allocation_authority(
+        allocation, runtime, request_messages, check_layout=False,
+    )
+
+    limits.max_prompt_tokens = 18_000
+    limits.max_request_bytes = 700_000
+    with pytest.raises(FrameAllocationReplanNeeded, match="allocation capacity authority changed"):
+        allocation_validation.validate_allocation_authority(
+            allocation, runtime, request_messages, check_layout=False,
+        )
+
+    allocation.capacity.update(byte_ceiling=700_000, token_ceiling=18_000)
+    allocation_validation.validate_allocation_authority(
+        allocation, runtime, request_messages, check_layout=False,
+    )
+
+
+def test_source_first_capacity_is_bounded_by_snapshot(scoped_allocation):
+    allocation, runtime, request_messages, _owned_site, _sibling_site = scoped_allocation
+    runtime._active_capture = SimpleNamespace(
+        _capacity_retry_limits=None,
+        _working_set_certificate=SimpleNamespace(
+            snapshot=SimpleNamespace(source_first=True, prompt_limit=40_000, byte_cap=900_000),
+        ),
+    )
+    allocation.capacity.update(
+        byte_ceiling=800_000,
+        token_ceiling=28_512,
+    )
+
+    allocation_validation.validate_allocation_authority(
+        allocation, runtime, request_messages, check_layout=False,
+    )
+
+    allocation.capacity["token_ceiling"] = 40_001
+    with pytest.raises(FrameAllocationReplanNeeded, match="allocation capacity authority changed"):
+        allocation_validation.validate_allocation_authority(
+            allocation, runtime, request_messages, check_layout=False,
+        )
+
+
+def test_capacity_replan_is_single_and_other_replans_fail_closed():
+    from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+
+    attempts = []
+
+    def repeated_capacity_change():
+        attempts.append(1)
+        raise FrameAllocationReplanNeeded("allocation capacity authority changed")
+
+    with pytest.raises(FrameAllocationReplanNeeded, match="allocation capacity authority changed"):
+        final_wire_allocation._build_with_capacity_replan(repeated_capacity_change)
+    assert len(attempts) == 2
+
+    attempts.clear()
+
+    def unrelated_replan():
+        attempts.append(1)
+        raise FrameAllocationReplanNeeded("allocation workspace authorization changed")
+
+    with pytest.raises(FrameAllocationReplanNeeded, match="workspace authorization changed"):
+        final_wire_allocation._build_with_capacity_replan(unrelated_replan)
+    assert len(attempts) == 1
+
+
+def test_no_capacity_change_keeps_single_build_path():
+    attempts = []
+
+    def build():
+        attempts.append(1)
+        return "qualified"
+
+    assert final_wire_allocation._build_with_capacity_replan(build) == "qualified"
+    assert attempts == [1]
 
 
 @pytest.mark.parametrize("minimum", [False, True], ids=["recent", "minimum"])

@@ -212,6 +212,62 @@ def _assert_no_unsubmitted_provider_charge(events) -> None:
 
 
 @pytest.mark.host_sandbox
+def test_wire_truth_replacement_reproves_request_and_dispatches_once(monkeypatch, tmp_path):
+    _enable_frozen_timeout_retry(monkeypatch)
+    _inject_worker_source(monkeypatch, """\
+import kernel_measurement as _measurement
+import kernel_final_wire_allocation as _allocation
+import kernel_wire_truth_gate as _truth
+_build_qualified_request = _allocation.build_qualified_request
+_check_wire = _truth.check_wire
+_injected_rejected_wire = False
+def _bind_prepared_fields(capture, runtime, body, *, endpoint, **kwargs):
+    if not _injected_rejected_wire:
+        assert isinstance(capture._capacity_retry_original_body, dict)
+        capture.linked_keep_first = ("vaultdocs/errors.py",)
+        _measurement._record_probe_destination_provenance(capture, endpoint)
+    return _build_qualified_request(capture, runtime, body, endpoint=endpoint, **kwargs)
+_allocation.build_qualified_request = _bind_prepared_fields
+def _reject_first_draft(wire, context, **kwargs):
+    global _injected_rejected_wire
+    if not _injected_rejected_wire:
+        _injected_rejected_wire = True
+        facts = {**context.get("required_facts", {}), "candidate_revision": "planted-wrong-revision"}
+        context = {**context, "required_facts": facts}
+    return _check_wire(wire, context, **kwargs)
+_truth.check_wire = _reject_first_draft
+""")
+    run, requests, _ = live_case._run_case(
+        tmp_path, fault_steps=(), prompt_budget=None, task_text=_TASK, script_steps=_STEPS,
+    )
+    events = measurement_events(run)
+    rejected, = _rows(events, "WIRE_TRUTH_BLOCKED")
+    assert "fact_missing_or_mismatched:candidate_revision" in rejected["failed"]
+    replacement, = _rows(events, "request_reprepared")
+    assert replacement["request_id"] == rejected["request_id"]
+    fresh_id = replacement["replacement_request_id"]
+    assert fresh_id != rejected["request_id"]
+    submitted = _rows(events, "request_submitted")
+    assert sum(row["request_id"] == fresh_id for row in submitted) == 1
+    assert all(row["request_id"] != rejected["request_id"] for row in submitted)
+    capacity = [row for row in _rows(events, "working_set_capacity")
+                if row["request_id"] in {rejected["request_id"], fresh_id}]
+    original_fit, replacement_fit = capacity
+    fields = ("prompt_tokens", "output_tokens", "margin_tokens", "detected_window_tokens")
+    assert tuple(original_fit[field] for field in fields) == tuple(
+        replacement_fit[field] for field in fields)
+    assert (replacement_fit["prompt_tokens"] + replacement_fit["output_tokens"]
+            + replacement_fit["margin_tokens"] <= replacement_fit["detected_window_tokens"])
+    assert any(row["request_id"] == fresh_id and row["verdict"] == "PASS"
+               for row in _rows(events, "wire_truth_checked"))
+    assert len(requests) == 2
+    assert any("applied_edits" in str(message.get("content"))
+               and "vaultdocs/permissions.py" in str(message.get("content"))
+               for message in requests[1]["messages"])
+    assert json.loads((run / "engine-result.json").read_text())["result"]["result"] == "SUBMITTED"
+
+
+@pytest.mark.host_sandbox
 def test_frozen_then_fresh_dispatch_preserves_the_first_error(monkeypatch, tmp_path):
     run, requests, _task_result_path = _run_case(
         monkeypatch, tmp_path, mode="handoff_failure")

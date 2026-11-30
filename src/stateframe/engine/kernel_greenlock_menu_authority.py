@@ -75,6 +75,30 @@ def enabled(runtime: object | None = None) -> bool:
     return mode() == "on"
 
 
+def _spec_obligations_enabled(runtime: object) -> bool:
+    configured = getattr(runtime, "stateframe_spec_obligations_mode", None)
+    if configured is not None:
+        return configured == "on"
+    try:
+        from kernel_spec_obligations import enabled as spec_obligations_enabled
+    except ImportError:
+        return False
+    return spec_obligations_enabled()
+
+
+def _with_spec_obligations_tool(
+        runtime: object, selected: Sequence[dict]) -> list[dict]:
+    """Keep the enabled ledger control surface inside the projected menu."""
+    result = list(selected)
+    if not _spec_obligations_enabled(runtime):
+        return result
+    from kernel_obligation_ledger import OBLIGATIONS_TOOL
+
+    if not any(_name(tool) == "obligations" for tool in result):
+        result.append(copy.deepcopy(OBLIGATIONS_TOOL))
+    return result
+
+
 def _history_arm(runtime: object | None) -> bool:
     try:
         from kernel_stateframe_hstate_plus import history_arm
@@ -718,6 +742,11 @@ def decide(lock: object, action: object, arguments: Mapping[str, object] | None 
     requested = _norm(action)
     name = canonical_action(requested)
     args = dict(arguments) if isinstance(arguments, Mapping) else {}
+    if requested == "obligations" and _spec_obligations_enabled(lock.runtime):
+        # Ledger operations are the explicit recovery path for open requirements.
+        # They remain dispatchable through a terminal lock so the model can split,
+        # dispute, or otherwise make progress on the blocking ledger.
+        return Decision(name, True, "spec_obligation_ledger")
     from kernel_tool_surface import dispatch_admissible
     # A protocol tool still needs its own runner capability.
     dispatch_name = requested if requested in PROTOCOL_EDIT_TOOL_NAMES else name
@@ -866,6 +895,7 @@ def project_request_menu(runtime: object, selected: Sequence[dict],
     lock = getattr(runtime, "green_lock", None)
     if not applies(lock):
         return list(selected) if not isinstance(selected, list) else selected
+    selected = _with_spec_obligations_tool(runtime, selected)
     setattr(runtime, "_greenlock_menu_authority_empty", None)
     if getattr(runtime, "_r47_red_menu_reopened", None) is not None:
         setattr(runtime, "_r47_red_menu_reopened", None)
@@ -1055,6 +1085,25 @@ def finalize_wire_menu_authority(
             tools[:] = project_candidate_tools(
                 runtime, tools, full_tools=full_tools,
             )
+
+    spec_obligations_on = (
+        getattr(runtime, "stateframe_spec_obligations_mode", "off") == "on")
+    if not spec_obligations_on:
+        spec_setting = os.environ.get("STATEFRAME_SPEC_OBLIGATIONS", "").strip().lower()
+        if spec_setting not in {"", "off", "0", "false"}:
+            from kernel_spec_obligations import enabled as spec_obligations_enabled
+
+            spec_obligations_on = spec_obligations_enabled()
+    if isinstance(tools, list) and spec_obligations_on:
+        full_tools = getattr(runtime, "_completion_owner_full_tools", ()) or tools
+        obligation_tool = next((tool for tool in full_tools
+                                if isinstance(tool, Mapping)
+                                and _name(tool) == "obligations"), None)
+        if (isinstance(obligation_tool, Mapping)
+                and not any(_name(tool) == "obligations" for tool in tools)):
+            # The ledger remains an actionable control surface after terminal
+            # menus project workspace tools down to done-only or recovery-only.
+            tools.append(copy.deepcopy(dict(obligation_tool)))
 
     names: list[str] = []
     seen: set[str] = set()

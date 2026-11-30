@@ -30,6 +30,12 @@ RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 EXPECTED_ENTRIES = (
     ("tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults", "all"),
     ("tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes", "requires:host_sandbox"),
+    ("tests/test_spec_obligations_e2e.py::test_switch_off_journal_parity_with_fixed_host_timings",
+     "requires:host_sandbox"),
+    ("tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off",
+     "all"),
+    ("tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off",
+     "all"),
     ("tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume", "linux_requires:host_sandbox"),
     ("tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity", "linux_requires:host_sandbox"),
     ("tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction", "all"),
@@ -297,6 +303,12 @@ EXPECTED_ASSERTIONS = {
         "assert not mismatches, mismatches",
     "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes":
         "assert current_hashes == release_hashes",
+    "tests/test_spec_obligations_e2e.py::test_switch_off_journal_parity_with_fixed_host_timings":
+        "assert current.requests == baseline.requests",
+    "tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off":
+        "assert with_ledger == baseline",
+    "tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off":
+        "assert with_ledger == baseline",
     "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume":
         "assert sequences[0] == sequences[1]",
     "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity":

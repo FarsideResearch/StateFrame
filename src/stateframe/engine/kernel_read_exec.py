@@ -628,6 +628,22 @@ def _stale_coordinate_result(expected: object, current: str, *, display: str,
     return "STALE_REVISION", observation, None
 
 
+def _missing_read_message(root: Path, raw: str, display: str, arguments: Mapping[str, object],
+                          measurement: object) -> str:
+    if arguments.get("path") == raw and re.fullmatch(r"stateframe-task-[0-9a-f]{64}", raw):
+        from kernel_guaranteed_floor import certified_floor_task
+        from kernel_working_set_paging import has_certified_task_page
+
+        path = "@" + raw
+        capture = getattr(measurement, "_active_capture", None)
+        if certified_floor_task(capture, path) is not None or has_certified_task_page(measurement, path):
+            if len(arguments) > 1:
+                return (f'MISSING: this task reference needs its leading @. Retry with path="{path}" '
+                        "and the same read arguments.")
+            return f'MISSING: this task reference needs its leading @. Use read(path="{path}").'
+    return missing_path_message(root, display)
+
+
 def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
                  args: object, measurement: object, step: object,
                  policy: object | None = None,
@@ -709,7 +725,8 @@ def execute_read(root: Path, p: Path, raw: str, display: str, start: int, *,
             if delivery is not None:
                 delivery.update({"host_outcome": UNKNOWN, "failure_class": "missing"})
                 delivery["read_reuse"] = _ordinary_read_receipt(step, raw, start, "source_missing")
-            return "MISSING", missing_path_message(root, display), None
+            message = _missing_read_message(root, raw, display, read_arguments, measurement)
+            return "MISSING", message, None
         if p.is_dir():
             _cursor = args.get("cursor") if isinstance(args, Mapping) else None
             _page_size = args.get("page_size") if isinstance(args, Mapping) else None

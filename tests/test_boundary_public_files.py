@@ -64,3 +64,37 @@ def test_large_module_parameter_shapes_index_class_owners_once(monkeypatch):
     assert shapes["shop.cart.Cart.save"] == {
         "posonly": (), "positional": ("value",), "keyword_only": ("flush",),
     }
+
+
+@pytest.mark.parametrize("brief", [
+    "Call the read/write API exactly once.",
+    "Keep URLs intact and document the result in docs/contract.md",
+    "1. Open app/cart.py.\n2. Preserve the supplied total.",
+    "The /cart endpoint must preserve the total.\nSee docs/contracts.md",
+])
+def test_inline_brief_with_slash_reaches_compiler_unchanged(tmp_path, monkeypatch, brief):
+    import kernel_boundary_checks as boundary
+
+    monkeypatch.setenv("STATEFRAME_BOUNDARY_CHECKS", "on")
+    monkeypatch.setattr(boundary._Compiler, "compile", lambda self: self.brief)
+    row = _row({"shop/cart.py": {"parent_src": PRODUCT}})
+    row["brief"] = brief
+    assert boundary.compile_boundary_bundle(row, root=tmp_path) == brief
+
+
+def test_public_brief_file_reference_resolves_only_inside_workspace(tmp_path, monkeypatch):
+    import kernel_boundary_checks as boundary
+
+    monkeypatch.setenv("STATEFRAME_BOUNDARY_CHECKS", "on")
+    monkeypatch.setattr(boundary._Compiler, "compile", lambda self: self.brief)
+    docs = tmp_path / "public notes"
+    docs.mkdir()
+    (docs / "task.md").write_text("Read the public value.", encoding="utf-8")
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "task.md").write_text("private text", encoding="utf-8")
+    for raw, expected in [("public notes/task.md", "Read the public value."),
+                          ("missing.md", ""), ("hidden/task.md", "")]:
+        row = _row({"shop/cart.py": {"parent_src": PRODUCT}})
+        row.update(task_id=raw, brief=raw)
+        assert boundary.compile_boundary_bundle(row, root=tmp_path) == expected

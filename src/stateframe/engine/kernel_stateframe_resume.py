@@ -17,12 +17,25 @@ from collections.abc import Mapping, Sequence
 from kernel_continuation_state import ContinuationError, ContinuationState, transition
 from kernel_measurement import digest
 
+try:
+    from kernel_spec_obligations import STATE_KEY, SpecObligationState
+except ImportError:  # the source chunk may be absent while the rest of resume is used
+    STATE_KEY = "spec_obligations"
+    SpecObligationState = None
+
+SPEC_EXTRACTION_OWNER = "spec_obligation_extraction"
+WITNESS_OWNER = "public_witness_authoring"
+
 SCHEMA = "stateframe-true-resume/1"
 CHECKPOINT_SCHEMA = "continuation-worker-checkpoint/4"
-OWNER_NAMES = (
+BASE_OWNER_NAMES = (
     "continuation_state", "obligations", "requirements", "coordinated_ledger",
     "findings", "environment", "green_lock", "stall_counters", "model_policy",
 )
+LEGACY_OWNER_NAMES = (*BASE_OWNER_NAMES[:4], STATE_KEY, *BASE_OWNER_NAMES[4:])
+OWNER_NAMES = (*BASE_OWNER_NAMES[:4], SPEC_EXTRACTION_OWNER, STATE_KEY,
+               *BASE_OWNER_NAMES[4:])
+WITNESS_OWNER_NAMES = (*OWNER_NAMES, WITNESS_OWNER)
 
 
 class ResumeError(RuntimeError):
@@ -205,6 +218,9 @@ def replay_continuation_state(records: Sequence[Mapping[str, object]]) -> Contin
 
 _OWNER_SOURCES: dict[str, tuple[str, ...]] = {
     "obligations": ("obligation_graph", "obgraph", "obligation_ledger"),
+    STATE_KEY: (STATE_KEY,),
+    SPEC_EXTRACTION_OWNER: ("_spec_obligation_extraction_state",),
+    WITNESS_OWNER: ("_blind_witness_state",),
     "requirements": ("requirements_ledger", "requirements_admissions"),
     "coordinated_ledger": ("coordinated_change_ledger",),
     "findings": ("history_findings", "host_closure_payload", "_host_facts"),
@@ -245,12 +261,26 @@ def _green_lock_snapshot(lock: object) -> dict[str, object] | None:
 def _owner_snapshot(name: str, value: object) -> object | None:
     if name == "green_lock":
         return _json_value(_green_lock_snapshot(value))
+    if name == STATE_KEY:
+        serializer = getattr(value, "to_state", None)
+        if callable(serializer):
+            return _json_value(serializer())
+    if name == SPEC_EXTRACTION_OWNER:
+        if not isinstance(value, Mapping):
+            return _json_value(value)
+        state: dict[str, object] = {}
+        for key, item in value.items():
+            serializer = getattr(item, "to_state", None)
+            state[str(key)] = serializer() if callable(serializer) else item
+        return _json_value(state)
     return _json_value(value)
 
 
 def _owner_feature_enabled(runtime: object, name: str) -> bool:
     flags = {
         "obligations": ("stateframe_host_closure_mode",),
+        STATE_KEY: ("stateframe_spec_obligations_mode",),
+        SPEC_EXTRACTION_OWNER: ("stateframe_spec_obligations_mode",),
         "requirements": ("stateframe_requirements_ledger_mode", "stateframe_requirement_alignment_mode"),
         "coordinated_ledger": ("stateframe_coordinated_change_mode", "stateframe_coordination_guidance_mode"),
         "findings": ("stateframe_history_findings_mode", "stateframe_settled_findings_mode", "stateframe_host_closure_mode", "stateframe_host_facts_mode"),
@@ -317,7 +347,14 @@ def capture_owner_restore(runtime: object) -> dict[str, object]:
     owners: dict[str, object] = {
         "continuation_state": {"status": "replayed", "source": "continuation_transition.reducer"},
     }
-    for name, candidates in _OWNER_SOURCES.items():
+    spec_owner_attached = (getattr(runtime, STATE_KEY, None) is not None
+                           or getattr(runtime, "_spec_obligation_extraction_state", None) is not None)
+    owner_names = (OWNER_NAMES if spec_owner_attached
+                   or _owner_feature_enabled(runtime, STATE_KEY) else BASE_OWNER_NAMES)
+    if getattr(runtime, "_blind_witness_state", None) is not None:
+        owner_names = WITNESS_OWNER_NAMES
+    for name in owner_names[1:]:
+        candidates = _OWNER_SOURCES[name]
         attached = [candidate for candidate in candidates if hasattr(runtime, candidate)]
         if not attached:
             owners[name] = {"status": "absent", "reason": "owner is not enabled in this runtime profile"}
@@ -344,14 +381,22 @@ def capture_owner_restore(runtime: object) -> dict[str, object]:
     return {"schema": SCHEMA, "owners": owners}
 
 
+def _manifest_owner_names(owners: Mapping[str, object]) -> tuple[str, ...]:
+    for names in (WITNESS_OWNER_NAMES, OWNER_NAMES, LEGACY_OWNER_NAMES, BASE_OWNER_NAMES):
+        if owners.keys() == set(names):
+            return names
+    raise ResumeError("owner restore manifest is incomplete")
+
+
 def validate_owner_restore(value: object) -> dict[str, object]:
     if not isinstance(value, Mapping) or value.get("schema") != SCHEMA:
         raise ResumeError("missing owner restore manifest")
     owners = value.get("owners")
-    if not isinstance(owners, Mapping) or set(owners) != set(OWNER_NAMES):
+    if not isinstance(owners, Mapping):
         raise ResumeError("owner restore manifest is incomplete")
+    owner_names = _manifest_owner_names(owners)
     result: dict[str, object] = {}
-    for name in OWNER_NAMES:
+    for name in owner_names:
         row = owners[name]
         if not isinstance(row, Mapping) or row.get("status") not in {"replayed", "restored", "absent", "non_restorable"}:
             raise ResumeError(f"owner {name} has no restore status")
@@ -367,7 +412,8 @@ def restore_owner_state(runtime: object, manifest: Mapping[str, object]) -> None
     owners = manifest.get("owners")
     if not isinstance(owners, Mapping):
         raise ResumeError("owner restore manifest is malformed")
-    for name in OWNER_NAMES:
+    owner_names = _manifest_owner_names(owners)
+    for name in owner_names:
         row = owners[name]
         if not isinstance(row, Mapping):
             raise ResumeError(f"owner {name} has no restore row")
@@ -379,16 +425,74 @@ def restore_owner_state(runtime: object, manifest: Mapping[str, object]) -> None
         if status != "restored":
             raise ResumeError(f"owner {name} has an invalid restore status")
         source = row.get("source")
+        if name == WITNESS_OWNER:
+            state = row.get("state")
+            if source != "_blind_witness_state" or not isinstance(state, dict):
+                raise ResumeError("public witness checkpoint is malformed")
+            if "author_schedule" in state:
+                from kernel_blind_witness import pending_witness_ids
+
+                extraction_state = getattr(runtime, "_spec_obligation_extraction_state", None)
+                extracted = (extraction_state.get(STATE_KEY)
+                             if isinstance(extraction_state, Mapping) else None)
+                task = getattr(extracted, "task_text", None)
+                if not isinstance(task, str) or not task:
+                    raise ResumeError("public witness checkpoint lacks its originating task")
+                try:
+                    pending_witness_ids(state["author_schedule"], spec_text=task)
+                except (TypeError, ValueError) as error:
+                    raise ResumeError("public witness schedule failed validation") from error
+            setattr(runtime, source, copy.deepcopy(state))
+            continue
+        if name in {STATE_KEY, SPEC_EXTRACTION_OWNER} and isinstance(source, str) and not hasattr(runtime, source):
+            setattr(runtime, source, None)
         if not isinstance(source, str) or not hasattr(runtime, source):
             raise ResumeError(f"restored owner {name} has no live source")
         expected = row.get("state")
         current = getattr(runtime, source)
+        if name == SPEC_EXTRACTION_OWNER:
+            if not isinstance(expected, Mapping) or SpecObligationState is None:
+                raise ResumeError("spec-obligation extraction checkpoint is malformed")
+            extracted = expected.get(STATE_KEY)
+            restored = (SpecObligationState.from_state(extracted)
+                        if extracted is not None else None)
+            setattr(runtime, source, ({STATE_KEY: restored} if restored is not None else {}))
+            if _owner_snapshot(name, getattr(runtime, source)) != expected:
+                raise ResumeError("spec-obligation extraction restoration postcondition mismatch")
+            continue
         if name == "green_lock":
             if not isinstance(expected, Mapping):
                 raise ResumeError("green-lock owner snapshot is malformed")
             _restore_green_lock(current, expected)
             if _owner_snapshot(name, current) != expected:
                 raise ResumeError("green-lock restoration postcondition mismatch")
+            continue
+        if name == STATE_KEY:
+            if not isinstance(expected, Mapping):
+                raise ResumeError("spec-obligation ledger checkpoint is malformed")
+            if _owner_snapshot(name, current) != expected:
+                from kernel_obligation_ledger import Ledger
+
+                extraction_state = getattr(runtime, "_spec_obligation_extraction_state", {})
+                extracted = (extraction_state.get(STATE_KEY)
+                             if isinstance(extraction_state, Mapping) else None)
+                spec_text = getattr(extracted, "task_text", "")
+                import inspect
+
+                from_state = Ledger.from_state
+                restored_ledger = (from_state(expected, spec_text=spec_text)
+                                   if "spec_text" in inspect.signature(from_state).parameters
+                                   else from_state(expected))
+                setattr(runtime, source, restored_ledger)
+                current = restored_ledger
+            extraction_state = getattr(runtime, "_spec_obligation_extraction_state", {})
+            extracted = (extraction_state.get(STATE_KEY)
+                         if isinstance(extraction_state, Mapping) else None)
+            bind_spec = getattr(current, "bind_spec_text", None)
+            if callable(bind_spec):
+                bind_spec(getattr(extracted, "task_text", ""))
+            if _owner_snapshot(name, current) != expected:
+                raise ResumeError("spec-obligation ledger restoration postcondition mismatch")
             continue
         if name == "coordinated_ledger" and current is None:
             if not isinstance(expected, Mapping):

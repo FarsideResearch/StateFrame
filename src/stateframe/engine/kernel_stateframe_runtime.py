@@ -14288,7 +14288,15 @@ class StateFrameRuntime:
         self.completion_menu = tuple(tool["function"]["name"] for tool in selected)
         self._question_done_available = any(
             tool.get("function", {}).get("name") == "done" for tool in selected)
-        return self._idealpath_project_menu(selected)
+        selected = self._idealpath_project_menu(selected)
+        if getattr(self, "stateframe_spec_obligations_mode", "off") == "on":
+            from kernel_obligation_ledger import OBLIGATIONS_TOOL
+
+            if not any(tool.get("function", {}).get("name") == "obligations"
+                       for tool in selected):
+                selected = [*selected, copy.deepcopy(OBLIGATIONS_TOOL)]
+            self.completion_menu = tuple(tool["function"]["name"] for tool in selected)
+        return selected
 
     def _tool_menu_legacy(self, tools: list[dict], messages: Sequence[dict]) -> list[dict]:
         from kernel_work_record import tool_surface as work_record_tool_surface
@@ -18932,8 +18940,17 @@ class StateFrameRuntime:
                     if type(sequence) is not int or sequence < 0:
                         receipt["seq"] = admitted_count + 1
                     host_admitted = self._catalog_host_admitted(value, source)
+                    receipt.pop("catalog_native_check_binding", None)
                     if host_admitted:
                         receipt["host_admitted"] = True
+                        # Only this native subprocess boundary can recover binding debt.
+                        execution_ids = receipt.get("canonical_check_execution_ids")
+                        if (source == "tests" and receipt.get("producer") == "test_subprocess"
+                                and isinstance(execution_ids, (list, tuple))
+                                and bool(receipt.get("execution_id"))
+                                and receipt["execution_id"] in execution_ids
+                                and type(receipt.get("exit_code")) is int):
+                            receipt["catalog_native_check_binding"] = True
                     else:
                         # Preserve the observation as history, but do not let a
                         # model claim seed task completion debt.
@@ -19007,7 +19024,9 @@ class StateFrameRuntime:
                     matches = []
                     resolution_scopes: dict[str, dict[str, object]] = {}
                     for unknown in prior_unknowns:
-                        if not str(getattr(unknown, "predicate", "")).startswith("check."):
+                        predicate = getattr(unknown, "predicate", "")
+                        # Binding debt is handled chronologically by the catalog reducer.
+                        if predicate == "check.binding" or not str(predicate).startswith("check."):
                             continue
                         if str(getattr(unknown, "check_identity", "") or "") != check_identity:
                             continue
@@ -26263,7 +26282,12 @@ class StateFrameRuntime:
                 prepared = deduplicated
                 estimate = token_estimate({"messages": prepared, "tools": tools})
             from kernel_refusal_compact import ensure_final_evidence_pin
-            prepared, evidence_pin_restored = ensure_final_evidence_pin(self, prepared)
+            pin_request_id = (capture.request_id
+                              if getattr(self, "stateframe_completion_owner_mode", "off") == "on"
+                              else None)
+            prepared, evidence_pin_restored = ensure_final_evidence_pin(
+                self, prepared, request_id=pin_request_id, tools=tools, frame=frame,
+            )
             if evidence_pin_restored:
                 estimate = token_estimate({"messages": prepared, "tools": tools})
                 self.journal.emit(

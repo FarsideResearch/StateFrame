@@ -153,6 +153,8 @@ def fact_failures(messages: object, expected: object,
         if match is None:
             failures.append(f"fact_missing_or_mismatched:{name}")
             continue
+        if name == "done_dispatch_outcome" and len(rows) != 1:
+            failures.append("fact_duplicate:done_dispatch_outcome")
         if wanted.upper() in {"UNKNOWN", "OMITTED"}:
             handle = _fact_handle(expected_value)
             if handle is None or match[1] != handle or handle not in known_handles:
@@ -332,6 +334,16 @@ def _context_facts(
             raw_open, (str, bytes)) else None
     if shared_done_decision is None and open_ids is None and decision is not None and getattr(decision, "accepted", None) is True:
         open_ids = []
+    from kernel_spec_done import project_completion
+
+    extra_gate = project_completion(runtime)
+    if extra_gate is not None and extra_gate.open_ids:
+        from kernel_boundary_recovery import safe_obligation_ids
+        from kernel_done_readiness_authority import MAX_SPECIFICS
+
+        open_ids = list(safe_obligation_ids(
+            (*extra_gate.open_ids, *(open_ids or ())), limit=MAX_SPECIFICS,
+        ))
     refused = next((row for row in reversed(receipts)
                     if isinstance(row, Mapping)
                     and _result(row) in {"REFUSED", "REJECTED", "DENIED", "BLOCKED"}), None)
@@ -359,7 +371,7 @@ def _context_facts(
             "APPLIED" if applied_edit else "REFUSED_ONLY" if refused_edit else "NONE"
         ),
     }
-    if (shared_done_decision is not None
+    if (extra_gate is None and shared_done_decision is not None
             and shared_done_decision.decision == "ACCEPTED_UNCERTIFIED"):
         from kernel_done_readiness_authority import host_debt_disposition_text
         values["host_debt_disposition"] = host_debt_disposition_text(shared_done_decision)
@@ -369,6 +381,8 @@ def _context_facts(
         facts[field] = _omission_fact(field, request_id, store) if value is None else value
     if "host_debt_disposition" in values:
         facts["host_debt_disposition"] = values["host_debt_disposition"]
+    if extra_gate is not None:
+        facts["done_dispatch_outcome"] = extra_gate.outcome
     certification_complete = (
         shared_done_decision.decision == "ACCEPTED_CERTIFIED"
         if shared_done_decision is not None
@@ -380,12 +394,15 @@ def _context_facts(
     route = getattr(runtime, "_completion_owner_completion_decision", None)
     if shared_done_decision is None and route is not None:
         certification_complete = bool(getattr(route, "certified_acceptance", False))
+    if extra_gate is not None:
+        certification_complete = False
     return facts, require_done, applied_edit, turns_left, {
         "candidate_changed": changed,
         "current_green": current_green,
         "certification_complete": certification_complete,
         "done_dispatch_outcome": (
-            "UNCERTIFIED_SUBMIT" if require_done and not certification_complete
+            extra_gate.outcome if extra_gate is not None
+            else "UNCERTIFIED_SUBMIT" if require_done and not certification_complete
             else "CERTIFIED_SUBMIT" if require_done else None
         ),
         "fact_store": store,
@@ -538,7 +555,8 @@ def capture_context(capture: object, runtime: object, body: Mapping[str, object]
                 context["retrievable_omission_handles"] = tuple(
                     str(item) for item in bounded.get("omitted_handles", ()) if str(item)
                 )
-    if context.get("require_done") is True:
+    disposition = context.get("done_dispatch_outcome")
+    if context.get("require_done") is True or isinstance(disposition, str):
         disposition = str(context.get("done_dispatch_outcome", "UNCERTIFIED_SUBMIT"))
         try:
             setattr(capture, "wire_truth_done_disposition", disposition)

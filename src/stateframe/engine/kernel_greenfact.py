@@ -112,6 +112,13 @@ def maybe_append_greenfact(
             append_pending_cues(messages, runtime, request_id=request_id)
             return False
 
+    from kernel_spec_done import project_completion
+
+    extra_gate = project_completion(runtime)
+    if extra_gate is not None:
+        _record_skipped(runtime, active_journal, revision=revision, reason=extra_gate.outcome, turn=turn)
+        return False
+
     event_fields: dict[str, object] = {"revision": revision[:80], "turn": turn}
     if isinstance(request_id, str) and request_id:
         event_fields["request_id"] = request_id

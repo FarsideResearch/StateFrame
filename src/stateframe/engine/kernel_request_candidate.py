@@ -61,6 +61,7 @@ def candidate_source_plan(capture, runtime):
 
 def render_candidate(capture, runtime, body):
     from kernel_frame_source_snapshot import frame_source_snapshot
+    from kernel_request_reprepare import replacement_wire_layout
     from kernel_stateframe_framefit5 import assemble_framefit5_request
     from kernel_frame_optional_allocation import render_optional_selection
     from kernel_stateframe_framefit5 import _state_payload, _workspace_root, _serialize_state_message
@@ -85,7 +86,7 @@ def render_candidate(capture, runtime, body):
         owner_contract=capture.request_action_contract,
         owner_presentation=capture.owner_presentation,
         host_text_messages=body["messages"],
-        frame_request_allocation=getattr(capture, "_replacement_allocation", None),
+        frame_request_allocation=replacement_wire_layout(capture),
     )}
 
 

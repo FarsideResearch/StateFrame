@@ -15,7 +15,7 @@ import math
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from functools import lru_cache
@@ -29,6 +29,7 @@ if __package__:
     )
     from .kernel_working_set_proof import CertificateError, verify_certificate
     from .kernel_working_set_render import (
+        AssignmentCertificate,
         RenderedCandidate,
         _degradation_arguments,
         materialize,
@@ -47,6 +48,7 @@ else:
     )
     from kernel_working_set_proof import CertificateError, verify_certificate
     from kernel_working_set_render import (
+        AssignmentCertificate,
         RenderedCandidate,
         _degradation_arguments,
         materialize,
@@ -125,6 +127,7 @@ class PreparedCandidate:
     cap: int
     trials: tuple[Trial, ...]
     fits_without_degrade: bool
+    linked_files_not_shown: tuple[str, ...] = ()
 
     @property
     def total_bytes(self) -> int:
@@ -1048,11 +1051,14 @@ def _choose_slot(snapshot: PreparationSnapshot, slot: core.Slot,
 
 def _solve_bytes(snapshot: PreparationSnapshot, slots: tuple[core.Slot, ...],
                  minimum: Mapping[str, core.Mode], floor: RenderedCandidate,
-                 cap: int) -> RenderedCandidate | None:
+                 cap: int, *, linked_keep_first: Sequence[str] = ()) -> RenderedCandidate | None:
     if isinstance(_floor_check(slots, minimum, floor, cap), core.Blocked):
         return None
     modes = dict(minimum)
-    fresh, protected, carried, optional = core.priority_groups(slots)
+    linked, _hidden = core.cap_linked_keep_first(
+        slots, linked_keep_first, source_budget_bytes=max(0, cap - len(floor.wire)))
+    fresh, protected, carried, optional = core.priority_groups(
+        slots, linked_keep_first=linked)
     for slot in (*fresh, *protected):
         choice = _choose_slot(snapshot, slot, modes, cap, carried_prefix=True)
         if choice is None:
@@ -1067,7 +1073,16 @@ def _solve_bytes(snapshot: PreparationSnapshot, slots: tuple[core.Slot, ...],
             tail.extend(carried[index:])
             break
         modes[slot.key] = choice[0]
-    for slot in sorted(tail, key=core.optional_order_key):
+    # Re-tier copies only for ordering; the original carried slots retain their
+    # previous-mode domain cap when the optional tail is allocated.
+    optional_tail = tuple(
+        replace(slot, priority_tier=core.PriorityTier.OPTIONAL) for slot in tail
+    )
+    _, _, _, ordered_tail = core.priority_groups(
+        optional_tail, linked_keep_first=linked)
+    tail_by_key = {slot.key: slot for slot in tail}
+    for ranked_slot in ordered_tail:
+        slot = tail_by_key[ranked_slot.key]
         choice = _choose_slot(snapshot, slot, modes, cap, carried_prefix=False)
         if choice is None:
             return None
@@ -1202,6 +1217,20 @@ def _matches_verified_floor(candidate, floor: RenderedCandidate) -> bool:
             and getattr(candidate, "layout", "plain") == certificate.layout)
 
 
+def unshown_linked_files(
+    certificate: AssignmentCertificate, links: Sequence[str],
+) -> tuple[str, ...]:
+    """Report missing source from the chosen wire, independent of link priority."""
+    if not links:
+        return ()
+    shown = {key for witness in certificate.witnesses
+             if witness.mode == "FULL" or witness.payload_start is not None
+             for key in (witness.slot_id, witness.receipt_identity.path)}
+    shown.update(key for page in certificate.page_witnesses
+                 for key in (page.parent_slot_id, page.path))
+    return tuple(link for link in dict.fromkeys(links) if link not in shown)
+
+
 def without_working_notes(snapshot: PreparationSnapshot) -> PreparationSnapshot:
     body = json.loads(snapshot.fixed_body)
     messages = body["messages"]
@@ -1217,14 +1246,15 @@ def without_working_notes(snapshot: PreparationSnapshot) -> PreparationSnapshot:
 
 
 @transaction
-def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None = None
+def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None = None,
+                      linked_keep_first: Sequence[str] = ()
                       ) -> PreparedCandidate | Blocked:
     """Keep admitted reads on the next wire when compact tool descriptions suffice."""
-    result = _prepare_candidate(snapshot, measure=measure)
+    result = _prepare_candidate(snapshot, measure=measure, linked_keep_first=linked_keep_first)
     if isinstance(result, Blocked) or not result.fits_without_degrade:
         stripped = without_working_notes(snapshot)
         if stripped is not snapshot:
-            return prepare_candidate(stripped, measure=measure)
+            return prepare_candidate(stripped, measure=measure, linked_keep_first=linked_keep_first)
     fresh = {slot.key for slot in snapshot.sources if slot.state == "DUE" and slot.capture_ids}
 
     def full_captures(candidate: PreparedCandidate) -> set[str]:
@@ -1243,7 +1273,7 @@ def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None 
         return result
     # Reprice against the same full schemas. A compact menu must preserve all
     # previously carried fresh reads and restore at least one more.
-    retried = _prepare_candidate(compact, measure=measure)
+    retried = _prepare_candidate(compact, measure=measure, linked_keep_first=linked_keep_first)
     if isinstance(result, PreparedCandidate):
         if not isinstance(retried, PreparedCandidate):
             return result
@@ -1266,7 +1296,8 @@ def compact_menu_snapshot(snapshot: PreparationSnapshot) -> PreparationSnapshot:
     return replace(snapshot, fixed_body=json.dumps(body).encode())
 
 
-def _prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None
+def _prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None,
+                       linked_keep_first: Sequence[str] = ()
                        ) -> PreparedCandidate | Blocked:
     """Prepare candidates until one fits or the frozen search makes no progress.
 
@@ -1328,7 +1359,9 @@ def _prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None
         rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
 
         while True:
-            candidate = _solve_bytes(snapshot, slots, minimum, floor, byte_cap)
+            candidate = _solve_bytes(
+                snapshot, slots, minimum, floor, byte_cap,
+                linked_keep_first=linked_keep_first)
             if candidate is not None and snapshot.degrade_due_keys:
                 candidate = grow_degraded_pages(snapshot, candidate, byte_cap)
             digest = hashlib.sha256(candidate.wire).hexdigest() if candidate is not None else ""
@@ -1404,9 +1437,10 @@ def _prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None
                 rich_assignment = tuple(sorted((key, mode.name) for key, mode in rich.items()))
             floor_measured |= candidate.wire == floor.wire
             if not failed:
+                hidden_links = unshown_linked_files(candidate.certificate, linked_keep_first)
                 return PreparedCandidate(candidate, measured, len(floor.wire), snapshot.byte_cap,
                                          tuple(trials), candidate.certificate.assignment
-                                         == rich_assignment)
+                                         == rich_assignment, hidden_links)
             rejected.add(digest)
             ratios = [1.0]
             if measured.prompt_tokens > snapshot.prompt_limit:

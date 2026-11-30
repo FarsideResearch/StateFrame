@@ -60,6 +60,17 @@ def is_auxiliary(capture) -> bool:
             or getattr(getattr(capture, "_request_protocol", None), "kind", None) in AUXILIARY)
 
 
+def is_bound_proposal(capture, contract) -> bool:
+    """Only an independently bound proposal may select its own cache policy."""
+    from kernel_v46_mechanism_wiring import Decide2SideCallContract
+
+    protocol = getattr(capture, "_request_protocol", None)
+    return (isinstance(protocol, RequestProtocol) and protocol.kind == "decide2"
+            and getattr(capture, "request_kind", None) == protocol.kind
+            and isinstance(contract, Decide2SideCallContract)
+            and getattr(capture, "qualified_request", None) is None)
+
+
 @contextmanager
 def isolated_auxiliary_runtime(capture):
     """Retain generic budget checks without borrowing the parent's owner/source state."""
@@ -84,10 +95,12 @@ def validate_auxiliary_response(capture, choice) -> None:
     if isinstance(message, Mapping) and message.get("function_call"):
         raise RequestKindError("auxiliary_workspace_response_forbidden")
     calls = message.get("tool_calls", ()) if isinstance(message, Mapping) else ()
+    contract = getattr(capture, "_wire_truth_side_call_contract", None)
+    expected_tool = getattr(contract, "tool_name", "decide2_answer")
     if calls and (getattr(capture, "request_kind", None) != "decide2" or any(
             not isinstance(call, Mapping)
             or not isinstance(call.get("function"), Mapping)
-            or call["function"].get("name") != "decide2_answer" for call in calls)):
+            or call["function"].get("name") != expected_tool for call in calls)):
         raise RequestKindError("auxiliary_workspace_response_forbidden")
     if getattr(capture, "request_kind", None) == "public_identifier_slot":
         from kernel_r200_f012_draft_caller_freely import selected_name

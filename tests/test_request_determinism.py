@@ -2050,6 +2050,15 @@ def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
     assert hashes, f"{example} produced no recorded sends"
     assert all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                for value in hashes)
+    # Include independent author requests in the determinism contract. The
+    # endpoint records a request even when the script rejects it, whereas the
+    # successful-send journal omits that failure.
+    wire_files = sorted((run / "wire").glob("*.request.json"))
+    raw_requests = [path.read_bytes() for path in wire_files]
+    assert [hashlib.sha256(raw).hexdigest() for raw in raw_requests] == hashes
+    assert [json.loads(raw) for raw in raw_requests] == script.requests
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert (summary.get("engine_terminal") or {}).get("result") == "SUBMITTED", summary.get("engine_result")
     import lzma
 
     capture_events = 0
@@ -2081,6 +2090,26 @@ def _cached_prefix_problems(requests: list) -> list[str]:
     def encoded(value):
         return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
+    # The extractor and the independent author have their own prompts and a
+    # single forced tool. Their full physical bytes are compared across runs.
+    author_prompts = {
+        "spec_obligations_answer": "Read this feature request and extract ",
+        "decide2_answer": "You are an independent acceptance-test author.",
+    }
+
+    def is_author_request(request):
+        choice = request.get("tool_choice")
+        if not isinstance(choice, dict):
+            return False
+        name = choice.get("function", {}).get("name")
+        first = request["messages"][0]
+        return (name in author_prompts and choice.get("type") == "function"
+                and [t.get("function", {}).get("name") for t in request.get("tools", ())] == [name]
+                and first.get("role") == "user" and first["content"].startswith(author_prompts[name]))
+
+    requests = [request for request in requests if not is_author_request(request)]
+    if not requests:
+        return ["no primary solver request"]
     problems = []
     systems = [encoded(request["messages"][0]) for request in requests]
     if any(system != systems[0] for system in systems):
@@ -2102,6 +2131,14 @@ def test_cached_prefix_guard_rejects_a_changed_system_message_or_reordered_tools
     assert _cached_prefix_problems([base, changed_system])
     reordered = {**grown, "tools": [{"name": "edit"}, {"name": "read"}, {"name": "run_tests"}]}
     assert _cached_prefix_problems([base, reordered])
+
+    forced_tool = {"type": "function", "function": {"name": "decide2_answer"}}
+    author = {"messages": [{"role": "user", "content": "You are an independent acceptance-test author."}],
+              "tools": [forced_tool], "tool_choice": forced_tool}
+    assert _cached_prefix_problems([author, base, grown]) == []
+    assert _cached_prefix_problems([author, base, changed_system])
+    assert _cached_prefix_problems([author])
+    assert _cached_prefix_problems([base, {**author, "tool_choice": "auto"}])
 
 
 @pytest.mark.host_sandbox

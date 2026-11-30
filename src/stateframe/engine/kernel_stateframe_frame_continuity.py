@@ -615,10 +615,10 @@ def journal_check_receipts(action_context: object) -> tuple[dict[str, object], .
             row["text"] += " revision=" + revision
         if isinstance(receipt_id, str):
             row["receipt_id"] = receipt_id
-        for key in ("selector",):
-            value = record.get(key)
-            if isinstance(value, (str, int)) and not isinstance(value, bool):
-                row[key] = value
+        selector = record.get("selector")
+        if isinstance(selector, str) and selector.strip():
+            row["selector"] = selector
+            row["text"] += " selector=" + " ".join(selector.split())
         result.append(row)
     return tuple(result)
 

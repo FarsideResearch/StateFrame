@@ -7,11 +7,14 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import TypeVar
 
 import kernel_frame_routes as _frame_routes
 
 from kernel_request_seal import QualifiedRequest, OwnerPresentation, RequestSealError, log_seal_violation, freeze
+
+_BuildResult = TypeVar("_BuildResult")
 
 
 def _final_cache_message_label(message):
@@ -88,6 +91,23 @@ def allocation_keywords(candidate):
     """Candidate inputs that capture_candidate takes; the witness binding is for the final check only."""
     return {name: value for name, value in candidate._frame_candidate_inputs.items()
             if name != "source_delivery_witness_binding"}
+
+
+def _build_with_capacity_replan(build: Callable[[], _BuildResult]) -> _BuildResult:
+    """Rebuild once when live capacity changes during qualification.
+
+    The first candidate is rejected before dispatch by the request seal. A
+    fresh build re-reads the current capacity owner and binds a new allocation;
+    all other replan reasons remain fail-closed.
+    """
+    from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
+
+    try:
+        return build()
+    except FrameAllocationReplanNeeded as error:
+        if str(error) != "allocation capacity authority changed":
+            raise
+    return build()
 
 
 def _allow_calibrated_prompt_overage(receipt, capture):
@@ -323,7 +343,8 @@ def _validate_qualified_product_body(runtime, candidate, body, *, reuse, allocat
     )
 
 
-def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=None):
+def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=None,
+                            provider_capabilities=None):
     """Complete, fit and prove detached state, then publish one coherent record."""
     from kernel_request_kind import classify, gate_required, validate_adapter, RequestKindError
     if not classify(capture, runtime, body):
@@ -346,6 +367,13 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
         return previous
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("request deadline expired before qualification")
+    if provider_capabilities is not None:
+        from kernel_length_cutoff import prepare_reasoning_recovery
+        from kernel_provider_dialect import origin_of
+
+        body = prepare_reasoning_recovery(
+            capture, body, dialect=provider_capabilities.dialect, origin=origin_of(endpoint),
+        )
     from kernel_read_receipts import enabled as working_set_enabled
     if working_set_enabled():
         from kernel_stable_wire import require_allocator_compatibility
@@ -406,8 +434,8 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
             lineage = identity["request_lineage"]
             generation = identity["generation"] + 1
         with qualification_proof(capture.request_id, lineage, generation):
-            return build_candidate()
-    return build_candidate()
+            return _build_with_capacity_replan(build_candidate)
+    return _build_with_capacity_replan(build_candidate)
 
 
 def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline, reuse, input_digest,
@@ -426,7 +454,7 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         render_visibility_sources,
     )
     from kernel_request_visibility import qualify_visibility
-    from kernel_request_reprepare import PreparationInput
+    from kernel_request_reprepare import PreparationInput, replacement_wire_layout
     from kernel_request_tool_surface import author_final_tool_surface
     from kernel_tool_schema_lint import lint_tools, ToolSchemaContractError
     from kernel_wire_truth_gate import (
@@ -530,7 +558,7 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         plan = candidate_source_plan(candidate, context)
         body["messages"], host_receipt = host_preparer(
             body["messages"], runtime=context, tools=body.get("tools", []),
-            frame_request_allocation=getattr(candidate, "_replacement_allocation", None),
+            frame_request_allocation=replacement_wire_layout(candidate),
             framefit5_inputs={
                 "source_messages": getattr(candidate, "_framefit5_semantic_messages", body["messages"]),
                 "task_message": candidate._framefit5_task_message,
@@ -757,9 +785,13 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             capture_context(candidate, context, body, side_call=False))
         if (allocated is not None
                 and allocated.rendered.certificate.snapshot.omitted_wire_facts):
-            # The certified budget fit omitted the authored fact carrier. The
-            # gate still proves whole-file delivery and the live tool authority.
-            candidate._wire_truth_context["required_facts"] = {}
+            # The certified budget fit removed optional facts. The typed spec
+            # or witness disposition still governs the advertised done tool.
+            required_facts = candidate._wire_truth_context.get("required_facts")
+            dispatch = required_facts.get("done_dispatch_outcome") if isinstance(required_facts, Mapping) else None
+            candidate._wire_truth_context["required_facts"] = (
+                {"done_dispatch_outcome": dispatch} if dispatch is not None else {}
+            )
         try:
             check = check_wire(wire, candidate._wire_truth_context, emit=candidate.journal.emit,
                                attempt=1, allow_done_repair=False, capture=candidate,

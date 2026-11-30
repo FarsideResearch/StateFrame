@@ -298,6 +298,12 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
         "tool": "read", "arguments": {"path": "tests/visible/test_quota_feature.py"},
     }]})
     sent = []
+    root = Path(__file__).resolve().parents[1]
+    profile = json.loads((root / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "off"
+    profile["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
+    profile_path = tmp_path / "cutoff-only-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
 
     class Provider(make_handler(script)):
         def do_POST(self):
@@ -321,7 +327,7 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
             self.wfile.write(response)
 
     monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
-    monkeypatch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
+    monkeypatch.setenv("STATEFRAME_ENDPOINT_REQUEST_FORMAT", "llama.cpp")
     monkeypatch.setenv("STATEFRAME_HERO_OUTPUT_TOKENS", str(saved_request["max_tokens"]))
     monkeypatch.setenv("STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS", "24000")
     workspace = tmp_path / "quota"
@@ -338,6 +344,7 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
         cli.main([
             "run", "--repo", str(workspace), "--task", task,
             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", str(profile_path),
             "--run-dir", str(run), "--test-python", sys.executable,
             "--max-turns", "4", "--timeout", str(scaled(90)), "--quiet",
         ])
@@ -348,6 +355,9 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
         assert not thread.is_alive(), "quota replay provider did not shut down"
 
     output = capsys.readouterr()
+    spec = json.loads((run / "spec.json").read_bytes())
+    assert spec["environment"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
+    assert spec["environment"]["STATEFRAME_SPEC_WITNESSES"] == "off"
     assert len(sent) == 3, output.out + output.err
     assert len(set(sent)) == 3
     assert sent[1] != (REPLAY_DIR / "0005.request.json").read_bytes()
@@ -370,6 +380,85 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
     assert second_saved_response["usage"]["completion_tokens"] == 40000
 
 
+def test_reasoning_cutoff_latch_survives_interleaved_bounded_author_calls(tmp_path, monkeypatch):
+    from kernel_blind_witness import author_witnesses
+    from kernel_length_cutoff import (
+        prepare_reasoning_recovery,
+        reasoning_cutoff_source,
+        reasoning_recovery_submission,
+        remember_reasoning_cutoff,
+    )
+    from kernel_provider_dialect import LLAMA_CPP
+
+    class Journal(dict):
+        pass
+
+    capture, body, response = _reasoning_case()
+    journal = Journal()
+    capture.journal = journal
+    origin = "http://127.0.0.1:8162/v1"
+    source = reasoning_cutoff_source(
+        capture, body, response, dialect=LLAMA_CPP, origin=origin,
+    )
+    assert source is not None
+    remember_reasoning_cutoff(journal, {
+        "event_id": "response-public-length-cutoff",
+        "primary_reasoning_cutoff": source,
+    })
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "counter.py").write_text("COUNT = 2\nSTATUS = 'ready'\n", encoding="utf-8")
+    obligations = [
+        {"id": "O1", "clause": "count", "obligation": "Return the public count as 2.",
+         "check": "Check the public count.", "files": ["counter.py"],
+         "source": {"clause": "count", "quote": "Return the public count as 2."}},
+        {"id": "O2", "clause": "status", "obligation": "Preserve the separate status as ready.",
+         "check": "Check the public status.", "files": ["counter.py"],
+         "source": {"clause": "status", "quote": "Preserve the separate status as ready."}},
+    ]
+    sources = {
+        "O1": "from counter import COUNT\n\ndef test_O1_behavior():\n    assert COUNT == 2\n",
+        "O2": (
+            "from counter import STATUS\n\n"
+            "def test_O2_behavior():\n    assert STATUS == 'ready'\n"
+        ),
+    }
+    author_limits = []
+    author_lock = threading.Lock()
+
+    def author_call(prompt, limit):
+        with author_lock:
+            author_limits.append(limit)
+        obligation_id = next(item for item in sources if f"OBLIGATION ID:\n{item}\n" in prompt)
+        return sources[obligation_id]
+
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    authored = author_witnesses(
+        obligations,
+        spec_text="Return count 2 and preserve status ready.",
+        repo_root=repo,
+        call=author_call,
+        window=65_536,
+        cap=48_000,
+        journal=journal,
+        api_signatures="",
+    )
+    assert set(authored) == {"O1", "O2"}
+    assert author_limits == [8_192, 8_192]
+
+    next_capture = SimpleNamespace(request_kind=capture.request_kind, journal=journal)
+    next_primary = prepare_reasoning_recovery(
+        next_capture, body, dialect=LLAMA_CPP, origin=origin,
+    )
+    assert next_primary["reasoning_budget_tokens"] == 4_096
+    assert reasoning_recovery_submission(next_capture, next_primary) == {
+        "source_response_id": "response-public-length-cutoff",
+        "reasoning_budget_tokens": 4_096,
+        "applied": True,
+    }
+
+
 def test_recorded_length_fixture_loads_with_no_machine_paths(monkeypatch):
     original_is_file = Path.is_file
 
@@ -383,3 +472,191 @@ def test_recorded_length_fixture_loads_with_no_machine_paths(monkeypatch):
     assert response["usage"]["completion_tokens"] == 40000
     assert _response_parts(response)[2].endswith(
         "Hmm wait, I think there's another issue. What if the request_id was used for a reservation")
+
+
+def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkeypatch, capsys):
+    from _journal import measurement_events
+
+    from stateframe import cli
+    from stateframe.scripted_endpoint import Script, make_handler
+
+    root = Path(__file__).resolve().parents[1]
+    workspace = tmp_path / "repo"
+    shutil.copytree(root / "examples" / "discount_bug", workspace)
+    script = Script({"tokenize": {"mode": "ok"}, "slots": [65536], "steps": [{
+        "tool": "read", "arguments": {"path": "shop/pricing.py"},
+    }]})
+    responses = [(REPLAY_DIR / f"{turn:04d}.response.json").read_bytes() for turn in (5, 6)]
+    following_bodies = []
+
+    class Provider(make_handler(script)):
+        def do_POST(self):
+            if self.path != "/v1/chat/completions" or not script.requests:
+                return super().do_POST()
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            index = len(following_bodies)
+            following_bodies.append(raw)
+            if index >= len(responses):
+                self._send(200, {"choices": [{"finish_reason": "stop",
+                                            "message": {"role": "assistant", "content": ""}}]})
+                return
+            response = responses[index]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_ENDPOINT_REQUEST_FORMAT", "llama.cpp")
+    monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "-1")
+    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
+    run = tmp_path / "run"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cli.main([
+            "run", "--repo", str(workspace), "--task", "Fix the discount calculation in shop/pricing.py.",
+            "--check", "tests/test_pricing.py", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
+            "--max-turns", "4", "--run-timeout-seconds", str(scaled(180)), "--no-run-environment", "--quiet",
+        ])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    output = capsys.readouterr()
+    assert len(following_bodies) == 3, output.out + output.err
+    cases = [json.loads(raw) for raw in following_bodies]
+    assert [body["reasoning_budget_tokens"] for body in cases] == [-1, 4096, -1]
+    assert all(body["max_tokens"] > 4096 for body in cases)
+    for ordinal, raw in enumerate(following_bodies, start=2):
+        assert raw == (run / "wire" / f"{ordinal:04d}.request.json").read_bytes()
+    rows = measurement_events(run)
+    (source,) = [row for row in rows if "primary_reasoning_cutoff" in row]
+    (submitted,) = [row for row in rows if "primary_reasoning_recovery" in row]
+    assert submitted["primary_reasoning_recovery"] == {
+        "source_response_id": source["event_id"], "reasoning_budget_tokens": 4096, "applied": True,
+    }
+
+
+def _reasoning_case():
+    from kernel_request_kind import PRIMARY
+
+    _, response = _length_replay()
+    body = {"model": "scripted", "max_tokens": 40000, "reasoning_budget_tokens": -1,
+            "tools": [{"type": "function", "function": {"name": "read"}}], "tool_choice": "auto"}
+    return SimpleNamespace(request_kind=PRIMARY, journal=SimpleNamespace()), body, response
+
+
+@pytest.mark.parametrize("overrides", [
+    {"reasoning_content": ""}, {"content": "Visible reply"}, {"tool_calls": [{"id": "tool"}]},
+    {"function_call": {"name": "read"}}, {"refusal": "Cannot respond"},
+])
+def test_only_a_verified_thinking_length_reply_arms_reasoning_recovery(overrides):
+    from kernel_length_cutoff import reasoning_cutoff_source
+
+    capture, body, response = _reasoning_case()
+    (choice,) = response["choices"]
+    choice["message"].update(overrides)
+    assert reasoning_cutoff_source(capture, body, response, dialect="llama.cpp", origin="local") is None
+
+
+def test_stop_and_multi_choice_replies_do_not_arm_reasoning_recovery():
+    from kernel_length_cutoff import reasoning_cutoff_source
+
+    capture, body, response = _reasoning_case()
+    route = {"dialect": "llama.cpp", "origin": "local"}
+    (choice,) = response["choices"]
+    assert reasoning_cutoff_source(
+        capture, body, {"choices": [{**choice, "finish_reason": "stop"}]}, **route,
+    ) is None
+    assert reasoning_cutoff_source(capture, body, {"choices": [choice, choice]}, **route) is None
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("reasoning_budget_tokens", 0), ("reasoning_budget_tokens", 64),
+    ("reasoning_budget_tokens", 4096), ("reasoning_effort", "minimal"),
+    ("max_tokens", 4096), ("continue_final_message", True),
+    ("chat_template_kwargs", {"enable_thinking": False}),
+    ("tool_choice", {"type": "function", "function": {"name": "done"}}),
+])
+def test_reasoning_recovery_respects_explicit_or_insufficient_successor_settings(field, value):
+    from kernel_length_cutoff import (
+        REASONING_CUTOFF_SOURCE,
+        prepare_reasoning_recovery,
+        reasoning_cutoff_source,
+        remember_reasoning_cutoff,
+    )
+
+    capture, body, response = _reasoning_case()
+    source = reasoning_cutoff_source(capture, body, response, dialect="llama.cpp", origin="local")
+    assert source is not None
+    remember_reasoning_cutoff(capture.journal, {
+        REASONING_CUTOFF_SOURCE: source, "event_id": "cutoff",
+    })
+    original = {**body, field: value}
+    assert prepare_reasoning_recovery(capture, original, dialect="llama.cpp", origin="local") is original
+
+
+def test_reasoning_recovery_replays_only_an_unconsumed_primary_cutoff():
+    from kernel_length_cutoff import (
+        REASONING_CUTOFF_SOURCE,
+        REASONING_RECOVERY_SUBMISSION,
+        consume_reasoning_recovery,
+        prepare_reasoning_recovery,
+        reasoning_cutoff_source,
+        reasoning_recovery_submission,
+    )
+
+    capture, body, response = _reasoning_case()
+    route = {"dialect": "llama.cpp", "origin": "local"}
+    source = reasoning_cutoff_source(capture, body, response, **route)
+    assert source is not None
+    records = [{"kind": "response_received", REASONING_CUTOFF_SOURCE: source, "event_id": "cutoff"}]
+    capture.journal.cached_records = lambda: records
+    auxiliary = SimpleNamespace(request_kind="decide2", journal=capture.journal)
+    assert prepare_reasoning_recovery(auxiliary, body, **route) is body
+    assert reasoning_recovery_submission(auxiliary, body) is None
+    assert prepare_reasoning_recovery(capture, body, dialect="openai-strict", origin="local") is body
+    assert prepare_reasoning_recovery(capture, body, dialect="llama.cpp", origin="other") is body
+    prepared = prepare_reasoning_recovery(capture, body, **route)
+    assert prepared == {**body, "reasoning_budget_tokens": 4096}
+    assert prepare_reasoning_recovery(capture, body, **route) == prepared
+    delivery = reasoning_recovery_submission(capture, prepared)
+    assert delivery == {
+        "source_response_id": "cutoff", "reasoning_budget_tokens": 4096, "applied": True,
+    }
+    records.append({"kind": "request_submitted", REASONING_RECOVERY_SUBMISSION: delivery})
+    consume_reasoning_recovery(capture.journal)
+    assert prepare_reasoning_recovery(capture, body, **route) is body
+    capture.journal = SimpleNamespace(cached_records=lambda: records)
+    assert prepare_reasoning_recovery(capture, body, **route) is body
+    assert reasoning_cutoff_source(capture, prepared, response, **route) is None
+
+
+def test_an_explicit_next_primary_budget_consumes_the_pending_recovery():
+    from kernel_length_cutoff import (
+        REASONING_CUTOFF_SOURCE,
+        consume_reasoning_recovery,
+        prepare_reasoning_recovery,
+        reasoning_cutoff_source,
+        reasoning_recovery_submission,
+        remember_reasoning_cutoff,
+    )
+
+    capture, body, response = _reasoning_case()
+    route = {"dialect": "llama.cpp", "origin": "local"}
+    remember_reasoning_cutoff(capture.journal, {
+        REASONING_CUTOFF_SOURCE: reasoning_cutoff_source(capture, body, response, **route),
+        "event_id": "cutoff",
+    })
+    bounded = {**body, "reasoning_budget_tokens": 64}
+    assert prepare_reasoning_recovery(capture, bounded, **route) is bounded
+    assert reasoning_recovery_submission(capture, bounded) == {
+        "source_response_id": "cutoff", "reasoning_budget_tokens": 64, "applied": False,
+    }
+    consume_reasoning_recovery(capture.journal)
+    assert prepare_reasoning_recovery(capture, body, **route) is body

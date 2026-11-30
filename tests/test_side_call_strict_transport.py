@@ -18,11 +18,14 @@ import kernel_provider_dialect
 from kernel_decide2 import DecisionRequest, build_frame, build_micro_request
 from kernel_launch_identity_cost import ProviderBoundaryContractError, enforce_provider_body
 from kernel_measurement import _finalize_provider_refit
-from kernel_request_kind import RequestKindError, bind_auxiliary, guard_physical_send
+from kernel_request_kind import (
+    RequestKindError, bind_auxiliary, guard_physical_send,
+    validate_auxiliary_response,
+)
 from kernel_v46_mechanism_wiring import Decide2SideCallContract, _invoke_decide2_provider
 
 
-TOOL_NAMES = ("decide2_answer", "forced_ask_judge")
+TOOL_NAMES = ("decide2_answer", "forced_ask_judge", "spec_obligations_answer")
 
 
 def request(contract):
@@ -45,6 +48,9 @@ def request(contract):
 def test_captured_side_call_sends_explicit_reasoning_off(
         tmp_path, monkeypatch, tool_name, dialect, solver_effort, attempt_limit):
     monkeypatch.setenv("STATEFRAME_TRANSPORT_BACKOFF_S", "0")
+    monkeypatch.setenv("STATEFRAME_PROMPT_CACHE", "on")
+    monkeypatch.setenv("REACT_SLOT_ID", "0")
+    monkeypatch.setenv("STATEFRAME_KV_CHUNK_REUSE", "on")
     if solver_effort is None:
         monkeypatch.delenv("REACT_REASONING_EFFORT", raising=False)
     else:
@@ -59,6 +65,7 @@ def test_captured_side_call_sends_explicit_reasoning_off(
 
     def fake_http(capture, wire, endpoint, key, **kwargs):
         sent = json.loads(wire)
+        assert "id_slot" not in sent and sent.get("cache_prompt") is not True
         assert sent["reasoning_effort"] == "none"
         if dialect == "openai-strict":
             assert "chat_template_kwargs" not in sent
@@ -140,6 +147,17 @@ def strict_admission(contract):
     for key in ("chat_template_kwargs", "reasoning_mode", "reasoning_budget_tokens", "rung", "decision_id"):
         body.pop(key)
     return capture, body
+
+
+def test_auxiliary_response_uses_the_configured_side_call_tool_name():
+    contract = Decide2SideCallContract("spec-obligations", tool_name="spec_obligations_answer")
+    capture = SimpleNamespace(request_kind="decide2", _wire_truth_side_call_contract=contract)
+    expected = {"message": {"tool_calls": [{"function": {"name": "spec_obligations_answer"}}]}}
+    validate_auxiliary_response(capture, expected)
+
+    wrong = {"message": {"tool_calls": [{"function": {"name": "decide2_answer"}}]}}
+    with pytest.raises(RequestKindError, match="auxiliary_workspace_response_forbidden"):
+        validate_auxiliary_response(capture, wrong)
 
 
 @pytest.mark.parametrize("tool_name", TOOL_NAMES)

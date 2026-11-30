@@ -8,6 +8,37 @@ import kernel_continuation_restart as restart
 import pytest
 
 
+@pytest.mark.parametrize("create_missing_witness", [False, True])
+def test_authenticated_spec_tail_distinguishes_audit_from_witness_state(
+    tmp_path, create_missing_witness,
+):
+    from kernel_blind_witness import _missing
+    from kernel_continuation_journal import ContinuationJournal
+    from kernel_host_facts import journal_exposure_manifest
+    from probes.react_repair import _BlindWitnessRunJournal
+
+    with ContinuationJournal(tmp_path, "spec-tail", {}) as journal:
+        checkpoint = journal.emit("continuation_worker_checkpoint", checkpoint_kind="fixture")
+        journal_exposure_manifest(journal, {"fact_ids": [], "permission_digest": "fixture"})
+        if create_missing_witness:
+            state = {}
+            _missing(_BlindWitnessRunJournal(state, journal), "O1", "fixture_author_error")
+            assert state["blind_witnesses"]["O1"]["status"] == "missing"
+        path = journal.path
+    with ContinuationJournal.resume(
+        path, task_id="spec-tail", manifest={}, expected_head=journal.head,
+    ) as reopened:
+        tail = [row for row in reopened.records(rebuild=True)
+                if row["sequence"] > checkpoint["sequence"]]
+
+    assert tail[0]["kind"] == "exposure_manifest"
+    reason = restart.resume_tail_rejection_reason(tail)
+    if create_missing_witness:
+        assert reason and "requires reconciliation: blind_witness_missing" in reason
+    else:
+        assert reason is None
+
+
 @pytest.mark.parametrize("summary_before_checkpoint", [False, True], ids=["flush-on-close", "already-flushed"])
 def test_interrupted_request_preparation_and_effectful_recovery_tails(
     tmp_path, monkeypatch, summary_before_checkpoint,
