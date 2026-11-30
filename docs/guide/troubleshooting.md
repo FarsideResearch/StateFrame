@@ -17,6 +17,7 @@
 | `passed, but ... test file weakened` | One or more changed tests appear to remove coverage. Non-Python detection is heuristic. | Review each named file and test before applying the result. |
 | `stopped: test reported wrong, see evidence` | The agent supplied a judging test, its assertion, an explanation and observed behavior. No pass was claimed. | Inspect the structured evidence and decide whether to change the test or the product. |
 | `not offered for the current state` | A listed tool is not callable in this step's current menu. | Use one of the callable tools named in the request, or make the needed lookup earlier in the run. See [Agent tools](tools.md). |
+| A Linux public review probe reports `PROBE_RED` | The probe process exited with status 1. This can happen during setup or inside the test. | Inspect the recorded output for the pytest test name and assertion. If an older release reports `not allowed to raise maximum limit` before pytest starts, upgrade to 0.11.11 or later. |
 | `no interpreter for your tests` | No `.venv/`, `venv/` or `env/` in the repository, and no usable `python3` on PATH. | Pass `--test-python PATH`. |
 | Before-checks fail with import errors | The test Python lacks your project's dependencies. | Point `--test-python` at your project's environment. |
 | `endpoint does not serve model ...` | The server lists other model names. | Pass `--model` with a name it lists. |

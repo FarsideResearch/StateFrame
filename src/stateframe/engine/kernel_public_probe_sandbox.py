@@ -11,7 +11,10 @@ if sys.platform != 'linux':
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
 resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
-resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+# The outer launcher can impose a tighter soft or hard ceiling.
+inherited = resource.getrlimit(resource.RLIMIT_NOFILE)
+descriptor_cap = min(value for value in (256, *inherited) if value != resource.RLIM_INFINITY)
+resource.setrlimit(resource.RLIMIT_NOFILE, (descriptor_cap, descriptor_cap))
 # Missing library, unsupported syscalls or filter installation errors fail closed.
 seccomp = ctypes.CDLL('libseccomp.so.2', use_errno=True)
 seccomp.seccomp_init.argtypes = [ctypes.c_uint32]

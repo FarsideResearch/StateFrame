@@ -268,6 +268,8 @@ Offer and auto rules are evaluated once at run start; a file the agent creates l
 
 ## Checks
 
+A Linux public review probe can open up to 256 file descriptors or fewer if the runner supplies a lower limit. Inspect the pytest output when a probe reports `PROBE_RED`. A startup exception can produce the same exit code as a failing assertion.
+
 Specification extraction and witness authoring use additional calls to the configured provider. The same model can write the tests and implement the feature. A witness can misread the brief, assume the wrong API or fail during setup. Its ledger entry links to the source requirement for review. Ordinary pytest runs collect project tests separately from intact host-authored witnesses. Explicit witness selectors still run them. If a verified host witness fails to import before any test runs, the check stays unsuccessful and the result identifies the collection error. A passing declared check covers its own scope, and a run can reach its time limit with open requirements and no submitted result.
 
 Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` and `checks.spec_obligations` both to `false` to skip extraction and authoring.

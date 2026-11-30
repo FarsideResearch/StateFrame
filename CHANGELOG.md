@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.11 (2026-11-30)
+
+- Fixed Linux public review probes exiting before pytest started when the runner supplied a lower open-file limit.
+
 ## 0.11.10 (2026-11-30)
 
 - Fixed a subframe refusing the second file edit in one model response when the model had received the complete current source for both files.
