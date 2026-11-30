@@ -26,7 +26,10 @@ OVERHEAD = 256 << 10
 
 
 @pytest.fixture(autouse=True)
-def _checkpoint_environment(monkeypatch):
+def _checkpoint_environment(monkeypatch, tmp_path):
+    # Each worker/test needs its own legacy installation home. Otherwise another test
+    # creating identity.key during save changes the process-wide secret generation.
+    monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "state-home"))
     monkeypatch.setenv(checkpoint.LEGACY_DIRECT_ENGINE_ENV, "1")
     monkeypatch.setattr(checkpoint, "_SIGNING_KEY", [b"disk-reuse-signing-key-0123456789ab"])
     context = {name: {} for name in ("hostfns", "participants", "framecells", "framefuncs", "cvars")}
@@ -121,6 +124,28 @@ def test_second_checkpoint_adds_only_changed_bytes(tmp_path):
     changed = len(((run / "payload.json").read_bytes()))
     assert second <= changed + OVERHEAD, f"second checkpoint allocated {second} bytes"
     assert (checkpoint.latest(run) / "run" / "payload.json").read_bytes() == (run / "payload.json").read_bytes()
+
+
+@posix_only
+def test_other_state_home_key_creation_does_not_abort_save(tmp_path, monkeypatch):
+    # The harness may inherit a shared STATEFRAME_HOME. Another test can create its
+    # installation key while this save is staged; this test must use its own home.
+    active_home = tmp_path / "state-home"
+    assert Path(os.environ["STATEFRAME_HOME"]) == active_home
+    shared_home = tmp_path / "other-test-home"
+    assert shared_home != active_home
+    run = _plain_run(tmp_path / "fixture")
+    original_fsync = checkpoint._fsync_snapshot
+
+    def create_other_test_key(snapshot_root, *args):
+        original_fsync(snapshot_root, *args)
+        from stateframe.engine import kernel_request_auth_identity as auth
+
+        auth._create_secret(shared_home / "identity.key")
+
+    monkeypatch.setattr(checkpoint, "_fsync_snapshot", create_other_test_key)
+    ledger = _Ledger(run / "checkpoints")
+    ledger.save(run, 1)
 
 
 @posix_only

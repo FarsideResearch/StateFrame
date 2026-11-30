@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1 (2026-11-29)
+
+- The checkpoint disk-reuse tests now use a private temporary StateFrame home. This prevents another test's temporary identity key from changing the active save test's secret generation; the same-home key-rotation refusal remains covered.
+
 ## 0.11.0 (2026-11-29)
 
 - Added TOML configuration for run and chat settings. Run `stateframe config init` for a commented reference, then use `config show`, `explain`, `diff`, or `update` to inspect effective settings or refresh the reference. Existing environment variables and command-line flags remain supported.
