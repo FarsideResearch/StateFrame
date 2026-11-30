@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Linux public review probe limits | The launcher checked the memory allowance supplied to public probes. | Run a passing and a failing product through the real probe executor. Check that the inner runner honors a lower descriptor limit and caps a higher limit at 256. | A setup error and a failed assertion can both exit with status 1. The probe output must show which test ran. |
 | Batched subframe edits | Source admission covered the initiating edit. | Verify that later edits can use complete source delivered in the same request and that stale, missing or unrelated source evidence is refused. | Each queued edit must retain its own source provenance. |
 | Current configured check failure | A later additional check could replace the configured failure in the compact request. | Preserve a current scoped failure after an unrelated check. Cover newer overlapping results, mixed scope, stale product and changed test harness. | The model needs to see the failure it was asked to resolve. |
 | Early witness delivery | The observer could record a failure while compact request assembly removed its message. | Inspect the next recorded solver request and verify exact ownership, current revision, stale refitting and eligible execution. | The solver needs the current observation to act on it. |
