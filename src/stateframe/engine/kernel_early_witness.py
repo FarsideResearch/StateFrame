@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
@@ -188,7 +189,16 @@ def _invocation(path: Path, name: str) -> str:
     return "".join(lines[node.lineno - 1:node.end_lineno])[:1350].rstrip()
 
 
-def early_witness_note(root: Path, runtime: object, state: Mapping[str, object], task: str) -> str | None:
+@dataclass(frozen=True, slots=True)
+class EarlyWitnessObservation:
+    content: str
+    product_revision: str
+    witness_digest: str
+    evidence_id: str
+
+
+def early_witness_note(root: Path, runtime: object, state: Mapping[str, object],
+                       task: str) -> EarlyWitnessObservation | None:
     """Observe one product-frame failure without upgrading any check or ledger verdict."""
     if (getattr(runtime, "_early_witness_attempted", False)
             or not getattr(runtime, "_last_product_edit_request_id", None)):
@@ -235,9 +245,12 @@ def early_witness_note(root: Path, runtime: object, state: Mapping[str, object],
     except (AttributeError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as error:
         _LOGGER.debug("Unable to bind early witness evidence (%s)", type(error).__name__)
         return None
-    return (
+    content = (
         f"[Early public witness observation] revision={revision}; witness={witness_digest}\n"
         f"Public requirement {obligation}: {quotes[obligation]}\n"
         f"Observed FAIL: {relative}::{name} — {error}\n"
         "Executed witness source (preview):\n" + invocation
+    )
+    return EarlyWitnessObservation(
+        content, revision, witness_digest, f"early-witness:{relative}::{obligation}",
     )

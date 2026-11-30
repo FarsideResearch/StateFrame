@@ -4020,6 +4020,10 @@ class RequestCapture:
                 restate_delivery = restate_submission(self, wire)
             self._guard_retry_submission(attempt, attempt_reasons)
             final_wire_body = json.loads(wire)
+            if getattr(self, "_early_witness_observation", None) is not None:
+                from kernel_early_witness_wire import attest_witness
+
+                attest_witness(self, final_wire_body)
             self._evictfix_final_wire_messages = final_wire_body.get("messages", ())
             _remember_last_wire_messages(self, self._evictfix_final_wire_messages)
             self.journal.emit(

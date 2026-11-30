@@ -14240,16 +14240,20 @@ def work(d, *, resume=None):
             _primary_base_uncapped_tags = copy.deepcopy(_repeat_uncapped_tags)
             _primary_tools = _request_tools
             _primary_prepare_attempts = 0
-            _early_witness_note = None
+            _early_witness_observation = None
             if (_provider_request and _spec_witnesses_on and not _witness_initialization_failed
                     and _witness_state is not None
                     and getattr(measurement, "stateframe_get_sure_mode", "off") == "on"):
                 from kernel_early_witness import early_witness_note
 
-                _early_witness_note = early_witness_note(
+                _early_witness_observation = early_witness_note(
                     pathlib.Path(root), measurement, _witness_state, _witness_spec)
+            _early_witness_qualified = (
+                _early_witness_observation is not None
+                and getattr(measurement, "stateframe_framefit_mode", "off") == "on"
+            )
 
-            def _make_primary_turn_preparer():
+            def _make_primary_turn_preparer(witness_observation, witness_qualified):
                 nonlocal msgs, _uncapped_messages, _repeat_live_tags, _primary_prepare_attempts
                 nonlocal _repeat_uncapped_tags, _leg_msgs, _leg_uncapped, _leg_suffix
 
@@ -14307,8 +14311,8 @@ def work(d, *, resume=None):
                         leg_uncapped = [
                             *leg_uncapped, {"role": "user", "content": _design_cue},
                         ]
-                    if _early_witness_note is not None:
-                        witness_row = {"role": "user", "content": _early_witness_note}
+                    if witness_observation is not None and not witness_qualified:
+                        witness_row = {"role": "user", "content": witness_observation.content}
                         leg_messages = [*leg_messages, witness_row]
                         leg_uncapped = [*leg_uncapped, witness_row]
                     leg_preparer = _make_turn_preparer(
@@ -14319,6 +14323,11 @@ def work(d, *, resume=None):
                         use_live_inputs_once=live_first,
                     )
                     prepared = leg_preparer()
+                    if witness_qualified:
+                        from kernel_request_kind import PRIMARY
+
+                        if prepared.capture.request_kind == PRIMARY:
+                            prepared.capture._early_witness_observation = witness_observation
                     msgs = current_messages
                     _uncapped_messages = current_uncapped
                     _repeat_live_tags = current_repeat_tags
@@ -14346,7 +14355,7 @@ def work(d, *, resume=None):
                         pathlib.Path(POC).parent)
                     _unit_prechecked_capture = prepared.capture
 
-            _turn_preparer = _make_primary_turn_preparer()
+            _turn_preparer = _make_primary_turn_preparer(_early_witness_observation, _early_witness_qualified)
             try:
                 _prepared = _prepare_turn_request(
                     _turn_preparer, validate=_precheck_first_unit_request)

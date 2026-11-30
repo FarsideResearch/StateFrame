@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.8 (2026-11-30)
+
+- Fixed an early witness result getting dropped when StateFrame rebuilt a compact request. A current result can reach the next model request after fitting, with its source requirement and observed failure.
+
 ## 0.11.7 (2026-11-30)
 
 - Fixed a requirements ledger update failure after a source edit. The runner can save subsequent check results, including when none of the requirements relied on the changed evidence. Requirements reopened by a change retain their evidence history.

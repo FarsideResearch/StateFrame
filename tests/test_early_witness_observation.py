@@ -171,7 +171,9 @@ def test_early_witness_requires_fresh_owned_inputs_and_attempts_once(tmp_path, m
     note = early.early_witness_note(tmp_path, runtime, state, task)
 
     if kind == "fresh":
-        assert note and relative + "::test_O1" in note and digest in note and task in note
+        assert note and relative + "::test_O1" in note.content and task in note.content
+        assert note.witness_digest == digest
+        assert note.evidence_id == f"early-witness:{relative}::O1"
         assert len(events) == 1
         assert not early.early_witness_note(tmp_path, runtime, state, task)
     else:
@@ -230,7 +232,8 @@ def test_native_next_decision_carries_only_eligible_witness_evidence(tmp_path, m
         cli_args=("--profile", str(profile_path), "--apply-changes", "--no-run-environment"),
     ), tmp_path)
     observed = [event for event in trace.events if event.get("kind") == "early_blind_witness_observed"]
-    wires = [(idx, msg["content"]) for idx, request in enumerate(trace.request_json)
+    attestations = [event for event in trace.events if event.get("kind") == "public_observation_final_wire"]
+    wires = [(idx, msg) for idx, request in enumerate(trace.request_json)
              for msg in request["messages"]
              if isinstance(msg.get("content"), str) and "[Early public witness observation]" in msg["content"]]
     assert any(e.get("kind") == "test_subprocess_completed" and e.get("exit_code") == 0
@@ -238,11 +241,17 @@ def test_native_next_decision_carries_only_eligible_witness_evidence(tmp_path, m
     assert {e["id"] for e in trace.events if e.get("kind") == "blind_witness_authored"} == {"O1", "O2"}
     if mode == "eligible":
         assert len(observed) == len(wires) == 1, trace.output
-        _, text = wires[0]
+        _, witness = wires[0]
+        assert witness["role"] == "user"
+        assert witness["name"] == "stateframe_early_witness"
+        text = witness["content"]
         assert observed[0]["obligation_id"] == "O2"
         assert "::test_O2_status" in text and "AttributeError" in text
         assert "assert read_label('status') == 'ready'" in text
         assert _REQUIREMENTS[1] in text
         assert observed[0]["product_revision"] in text and observed[0]["witness_digest"] in text
+        assert len(attestations) == 1 and attestations[0]["status"] == "delivered"
+        assert attestations[0]["product_revision"] == observed[0]["product_revision"]
+        assert attestations[0]["evidence_ids"] == [f"early-witness:{observed[0]['witness_path']}::O2"]
     else:
-        assert not observed and not wires
+        assert not observed and not wires and not attestations

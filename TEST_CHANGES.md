@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Early witness delivery | The observer could record a failure while compact request assembly removed its message. | Inspect the next recorded solver request and verify exact ownership, current revision, stale refitting and eligible execution. | The solver needs the current observation to act on it. |
 | Requirements ledger after edits | Requirement validation did not exercise an edit followed by a later host check. | Check an unrelated edit, a genuine reopening, a later receipt, and a serialized ledger with earlier empty history. Reject malformed metadata. | An ordinary edit could cause subsequent check results to be dropped. |
 | Requirements lookup receipt | The paging test checked the returned JSON. A native batch could still present that page as rejected. | Check the dispatched outcome, the next solver request in both receipt modes, refused links, accepted notes and malformed calls. | The solver uses both the page and the status when deciding what to do next. |
 | First requirements page | The native paging test started with an explicit list operation. | Exercise the empty call and explicit list, compare their exact replies, then read all later pages. Reject incomplete mutations and cursor-only calls. | A natural lookup should return the existing page and preserve the ledger history. |
