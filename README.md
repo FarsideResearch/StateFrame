@@ -55,6 +55,8 @@ stateframe run --repo ~/code/shop \
 
 > **Subframes replace sub-agents.** Instead of handing work to separate agents with their own chat histories, briefs and reports, StateFrame forks the task. Each subframe starts from a frozen snapshot of the parent's workspace, works on only the files it owns, and hands back a sealed proposal. The parent verifies every proposal and joins it into its one authoritative state. No hand-offs, no summaries, no drift between agents.
 
+A subframe can return edits to multiple owned files in one response. For each edit, StateFrame verifies the source the model received and checks that the target file still matches.
+
 Use subframes when a task has separate pieces that change different files and each has a focused check. Set the mode
 with `stateframe run --repo <repo> --task "<task>" --parallel <off|auto|N>`. For example:
 

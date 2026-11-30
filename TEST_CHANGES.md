@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Batched subframe edits | Source admission covered the initiating edit. | Verify that later edits can use complete source delivered in the same request and that stale, missing or unrelated source evidence is refused. | Each queued edit must retain its own source provenance. |
 | Current configured check failure | A later additional check could replace the configured failure in the compact request. | Preserve a current scoped failure after an unrelated check. Cover newer overlapping results, mixed scope, stale product and changed test harness. | The model needs to see the failure it was asked to resolve. |
 | Early witness delivery | The observer could record a failure while compact request assembly removed its message. | Inspect the next recorded solver request and verify exact ownership, current revision, stale refitting and eligible execution. | The solver needs the current observation to act on it. |
 | Requirements ledger after edits | Requirement validation did not exercise an edit followed by a later host check. | Check an unrelated edit, a genuine reopening, a later receipt, and a serialized ledger with earlier empty history. Reject malformed metadata. | An ordinary edit could cause subsequent check results to be dropped. |

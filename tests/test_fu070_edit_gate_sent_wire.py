@@ -140,3 +140,127 @@ def test_edit_gate_refusal_path_never_dereferences_capture_directly() -> None:
     assert re.search(r"getattr\(getattr\(_prepared, \"capture\", None\)", block)
     assert rr._admit_sent_edit(SimpleNamespace(messages=(), capture=None),
                             path="a.py", source=b"x\n")[0] is False
+
+
+@pytest.mark.parametrize("case", [
+    "sent", "stale", "omitted", "foreign_request", "foreign_response", "foreign_snapshot",
+    "foreign_dispatch", "unverified_delivery", "missing_selection", "prefix_disabled",
+    "truncated", "foreign_empty", "empty_sent", "empty_omitted",
+])
+def test_queued_unit_edit_is_bound_to_its_own_complete_sent_source(monkeypatch, case):
+    import hashlib
+    from contextlib import nullcontext
+    import kernel_native_prefix as prefix
+    from kernel_continuation_executive import ContinuationExecutive
+    from kernel_continuation_state import ContinuationError
+    from probes.react_repair import _admit_sent_edit
+
+    origin = "original-send"
+    old = "" if case in {"empty_sent", "empty_omitted"} else "return_value = 1\n"
+    wire = (file_floor_messages(PATH, old) if old else
+            [{"role": "user", "content": f"[Working source: {PATH}]\n"}])
+    batch = SimpleNamespace(selected_ref="selected", index=2, origin=origin,
+                            origin_snapshot="origin-snapshot", origin_response_event_id="response")
+    selected = dict(batch_index=1, new_model_request=False, request_id="logical-dispatch",
+                    dispatch_snapshot_id="after-first-write", origin_request_id=origin,
+                    origin_snapshot_id="origin-snapshot", origin_response_event_id="response")
+
+    def event(ref, kind):
+        if case == "missing_selection":
+            raise ContinuationError("missing selection")
+        assert (ref, kind) == ("selected", "native_batch_action_selected")
+        return selected
+
+    def verified_origin(evidence, actual):
+        assert actual == selected
+        bound = {"origin_snapshot_id":"origin-snapshot", "origin_binding":{
+            "product_files":{PATH:"sha256:" + hashlib.sha256(old.encode()).hexdigest()}}}
+        body = {"messages": ([TASK] if case in {"omitted", "empty_omitted"} else wire)}
+        return [], bound, {"event_id":"response"}, {}, body, case != "unverified_delivery"
+
+    monkeypatch.setattr(prefix, "_origin_delivery", verified_origin)
+    executive = ContinuationExecutive.__new__(ContinuationExecutive)
+    executive._evidence = SimpleNamespace(native_prefix=case != "prefix_disabled", event=event)
+    executive.journal = SimpleNamespace(ownership=nullcontext)
+    queued = _prepared(wire, wire)
+    queued.capture.request_id = "logical-dispatch"
+    queued.capture.snapshot_id = "after-first-write"
+    current = old.encode() if case != "stale" else b"return_value = 4\n"
+    if case in {"truncated", "foreign_empty"}:
+        current = b""
+    if case in {"foreign_request", "foreign_empty"}:
+        batch.origin = "another-send"
+    if case == "foreign_response":
+        batch.origin_response_event_id = "another-response"
+    if case == "foreign_snapshot":
+        batch.origin_snapshot = "other-origin-snapshot"
+    if case == "foreign_dispatch":
+        queued.capture.snapshot_id = "other-dispatch-snapshot"
+    ok, _, _ = _admit_sent_edit(queued, batch=batch, continuation=SimpleNamespace(engine=executive),
+                                path=PATH, source=current)
+    assert ok is (case in {"sent", "empty_sent"})
+
+
+def test_native_worker_applies_two_sent_disjoint_edits_and_parent_submits(tmp_path, monkeypatch):
+    import json
+    import os
+    import sys
+
+    from engine_run import run_monitored
+    from stateframe.scripted_endpoint import Script, serve
+
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "left.py").write_text("VALUE = 1\n")
+    (repo / "right.py").write_text("VALUE = 2\n")
+    check = "tests/test_values.py"
+    selector = check + "::test_pair"
+    (repo / check).write_text("import left, right\n\ndef test_pair():\n"
+                              "    assert (left.VALUE, right.VALUE) == (3, 4)\n")
+    config = tmp_path / "config.toml"
+    config.write_text("[checks]\nspec_obligations = false\nspec_witnesses = false\n")
+    config.chmod(0o600)
+    paths = ("left.py", "right.py")
+    writes = [{"tool":"str_replace", "arguments":{"path":path, "old_str":f"VALUE = {before}",
+                                                  "new_str":f"VALUE = {before + 2}"}}
+              for before, path in enumerate(paths, 1)]
+    script = Script({"slots":[65536, 65536], "steps":[
+        {"tool":"parallel", "arguments":{"subframes":[{"id":"pair", "goal":"Update both values",
+                                                       "owns":list(paths), "check":selector}]}},
+        {**writes[0], "also":[writes[1]]},
+        {"tool":"run_tests", "arguments":{"target":check}},
+        {"tool":"done", "arguments":{"summary":"Both updates verified."}},
+    ]})
+    server = serve(script)
+    run = tmp_path / "run"
+    from _stateframe_home import isolated_stateframe_home
+
+    monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
+    environment = {key:value for key, value in os.environ.items() if not key.startswith("STATEFRAME_")}
+    environment.update({"PYTHONPATH":str(Path(__file__).resolve().parents[1] / "src"),
+                        "STATEFRAME_HOME":isolated_stateframe_home()})
+    command = [sys.executable, "-m", "stateframe", "run", "--config", str(config), "--repo", str(repo),
+               "--task", "Update left.py VALUE to 3 and right.py VALUE to 4.", "--model", "scripted",
+               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--check", check,
+               "--parallel", "1", "--parallel-min-subframes", "1", "--parallel-max-subframes", "1",
+               "--parallel-subframe-max-requests", "3", "--slot", "0", "--parallel-slots", "1",
+               "--protect-tests", "all", "--max-turns", "14", "--run-dir", str(run),
+               "--keep-run-environment", "--json"]
+    try:
+        completed = run_monitored(command, cwd=repo, env=environment, run_dir=run,
+                                  expected_seconds=60, step="native worker sibling edits")
+    finally:
+        server.shutdown()
+        server.server_close()
+    calls = [req for req in script.requests if req.get("id_slot") == 1]
+    assert len(calls) == 1, "both edits must apply from the one provider response"
+    for path in paths:
+        assert any(msg["role"] == "user" and msg.get("content", "").startswith(f"[Current source: {path}]")
+                   and (repo / path).read_text() in msg["content"] for msg in calls[0]["messages"])
+    result_file, = (run / "parallel").glob("*/result.json")
+    unit, = json.loads(result_file.read_bytes())["outcomes"]
+    assert unit["status"] == "COMMITTED" and unit["check"] == "PASS"
+    assert {row["path"] for row in unit["files"]} == set(paths)
+    assert completed.returncode == 0, completed.stdout[-1000:]
+    assert json.loads(completed.stdout)["succeeded"] is True
+    assert (run / "workspace" / check).read_bytes() == (repo / check).read_bytes()

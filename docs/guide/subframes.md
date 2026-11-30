@@ -7,6 +7,8 @@ subframe's proposal becomes parent state only after the host verifies it and pub
 result is joined back only through that verified transaction. Subframes never see another subframe's work in progress,
 only the committed interface projections of producers they depend on.
 
+When a subframe proposes edits to several files in one response, each edit stays tied to the request that produced it. The worker checks the target against the complete file source in that request. The parent verifies the resulting proposal before committing it.
+
 ## When to use them
 
 Use `parallel` when a change has at least two distinct pieces that each need their own read, edit, and check cycle,

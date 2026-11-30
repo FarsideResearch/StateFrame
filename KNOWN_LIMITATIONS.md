@@ -226,6 +226,8 @@ Subframes are opt-in through `--parallel`, which defaults to `off`. They do not 
 requests share the model server's capacity, and each subframe adds setup and verification work. See the
 [subframes guide](docs/guide/subframes.md) for the contract, limits, and result records.
 
+A queued subframe edit needs complete source evidence for its target from the request that produced the edit. If a preceding action changes that file, the subframe needs fresh source evidence before editing it again.
+
 - Slot leases are cooperative advisory leases. They do not reserve a model server against clients that do not use
   StateFrame's lease files.
 - A subframe's check runs on a full copy of the snapshot, so withheld files are present in its workspace. When the

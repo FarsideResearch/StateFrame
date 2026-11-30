@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.10 (2026-11-30)
+
+- Fixed a subframe refusing the second file edit in one model response when the model had received the complete current source for both files.
+
 ## 0.11.9 (2026-11-30)
 
 - Kept a confirmed failure from a configured check visible in the model's compact working context after it ran an unrelated check.
