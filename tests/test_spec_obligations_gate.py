@@ -395,6 +395,59 @@ def test_off_state_lookup_does_not_import_the_optional_organ(
     assert react_repair._spec_obligation_state(SimpleNamespace()) is None
 
 
+def test_native_obligation_queries_preserve_the_public_page_and_ledger() -> None:
+    from stateframe.engine.kernel_obligation_ledger import Ledger
+
+    ledger = Ledger()
+    before = ledger.to_state()
+    expected = {"ok": True, "items": [], "next_cursor": None}
+    assert react_repair._spec_obligation_action(ledger, {}) == (expected, "OK")
+    assert react_repair._spec_obligation_action(ledger, {"op": "list"}) == (expected, "OK")
+    for arguments in ({"op": "list", "cursor": "bad"}, {"op": "source", "id": "O9"}):
+        reply, receipt = react_repair._spec_obligation_action(ledger, arguments)
+        assert reply["ok"] is False and reply["error"]
+        assert receipt == "SELECTOR_ERROR"
+    assert ledger.to_state() == before
+    reply, receipt = react_repair._spec_obligation_action(None, {})
+    assert reply["ok"] is False and "unavailable" in reply["error"]
+    assert receipt == "UNAVAILABLE"
+    for arguments in ({}, {"op": "note", "text": "Remember the decision."}):
+        reply, receipt = react_repair._spec_obligation_action(object(), arguments)
+        assert reply["ok"] is False and "unavailable" in reply["error"]
+        assert receipt == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("arguments", [
+    {"op": "unknown"},
+    {"op": []},
+    {"id": "O1"},
+    {"op": "discharge", "id": "O1", "test": "test_example", "green": True},
+])
+def test_native_obligation_contract_refusal_never_mutates(arguments: dict[str, object]) -> None:
+    from stateframe.engine.kernel_obligation_ledger import Ledger
+
+    ledger = Ledger()
+    assert ledger.apply({"op": "add", "obligation": "Preserve existing behavior."})["ok"]
+    before = ledger.to_state()
+    reply, receipt = react_repair._spec_obligation_action(ledger, arguments)
+    assert reply["ok"] is False and reply["error"]
+    assert receipt == "REJECTED_CONTRACT"
+    assert ledger.to_state() == before
+
+
+def test_native_obligation_write_requires_a_journaled_event() -> None:
+    from stateframe.engine.kernel_obligation_ledger import Ledger, LedgerJournalError
+
+    class FailedJournal:
+        def emit(self, kind: str, **fields: object) -> None:
+            raise OSError("could not append event")
+
+    with pytest.raises(LedgerJournalError, match="could not append obligation event"):
+        react_repair._spec_obligation_action(
+            Ledger(journal=FailedJournal()), {"op": "note", "text": "Preserve the public API."},
+        )
+
+
 def test_obligations_tool_is_registered_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _install_ledger_module(monkeypatch)
     base = [{"type": "function", "function": {"name": "done", "parameters": {}}}]

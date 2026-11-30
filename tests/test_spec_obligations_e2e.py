@@ -229,6 +229,59 @@ def _main_scenario() -> Scenario:
     )
 
 
+@pytest.mark.parametrize("source_evidence", ["on", "off"])
+def test_native_obligations_receipts_match_the_dispatched_operation(
+    tmp_path: Path, source_evidence: str,
+) -> None:
+    base = _main_scenario()
+    steps = [
+        _step("obligations"),
+        _step("obligations", op="list"),
+        _step("obligations", op="source", id="O1"),
+        _step("obligations", op="source", id="O99"),
+        _step("obligations", op="link", id="O1", path="missing.py"),
+        _step("obligations", op="note", id="O1", text="Check the public return value."),
+        _step("obligations", op="unknown"),
+    ]
+    trace = run(Scenario(
+        files=base.files, task=base.task,
+        steps=[base.steps[0], *steps, _step("read", path="pkg/value.py")],
+        switches={**SWITCHES, "STATEFRAME_FRAME_EDIT_INTEGRITY": "on",
+                  "STATEFRAME_HERO_SOURCE_EVIDENCE": source_evidence},
+        max_turns=len(steps) + 1,
+    ), tmp_path)
+    receipts = [row for row in trace.events
+                if row.get("kind") == "native_batch_call_receipt" and row.get("tool") == "obligations"]
+    closed = {row["tool_call_id"]: row["result"] for row in trace.events
+              if row.get("kind") == "native_batch_action_closed"}
+    assert [(closed[row["tool_call_id"]], row["receipt_status"]) for row in receipts] == [
+        ("OK", "APPLIED"), ("OK", "APPLIED"), ("OK", "APPLIED"),
+        ("SELECTOR_ERROR", "ERROR"), ("REJECTED", "REJECTED"), ("ACCEPTED", "APPLIED"),
+        ("REJECTED_CONTRACT", "REJECTED"),
+    ]
+    for receipt in receipts:
+        call_id = receipt["tool_call_id"]
+        subsequent = [request for request in trace.request_json if any(
+            m.get("role") == "tool" and m.get("tool_call_id") == call_id
+            for m in request["messages"])]
+        assert subsequent, call_id
+        frame = "\n".join(str(m.get("content") or "") for m in subsequent[0]["messages"])
+        prefix = f"call {receipt['batch_index']} obligations: "
+        panel = [line for line in frame.splitlines() if line.startswith(prefix)]
+        status = receipt["receipt_status"]
+        if source_evidence == "on" and status == "APPLIED":
+            # Source-first frames deliver the result and omit uneventful successes.
+            assert panel == []
+        else:
+            assert len(panel) == 1
+            assert panel[0].removeprefix(prefix).partition("(")[0] == status
+        assert "LEDGER_RESPONSE" not in frame
+    payloads = _tool_payloads(trace)
+    assert any(payload.get("ok") is True and payload.get("items") for payload in payloads)
+    assert any(payload.get("ok") is True and payload.get("linked") is False for payload in payloads)
+    assert any(payload.get("ok") is False and "O99" in payload.get("error", "") for payload in payloads)
+
+
 def test_scripted_spec_ledger_extracts_refuses_splits_discharges_regresses_and_finishes(
     tmp_path: Path,
 ) -> None:

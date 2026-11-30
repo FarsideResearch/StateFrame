@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.6 (2026-11-30)
+
+- Native tool receipts distinguish successful requirements lookups and edits from errors and refused links. Previously the solver could receive a valid ledger page labeled rejected.
+
 ## 0.11.5 (2026-11-30)
 
 - Calling `obligations` with an empty object reads the first page of open requirements. Explicit list operations and their cursors continue to work.
