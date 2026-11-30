@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 (2026-11-29)
+
+- Added TOML configuration for run and chat settings. Run `stateframe config init` for a commented reference, then use `config show`, `explain`, `diff`, or `update` to inspect effective settings or refresh the reference. Existing environment variables and command-line flags remain supported.
+- `stateframe config check FILE --json` reports validation errors by rule and line. Project files can set only project-safe options. Host grants still require explicit command-line flags, and credential settings reference environment variable names.
+- Configured runs record their effective settings for resume. Embedded runs load files when their caller opts in. The switch catalog includes the request sizing, completion checks, source delivery and trace settings available in the 0.10.11 engine.
+
 ## 0.10.11 (2026-11-29)
 
 - A whole-source request can use its verified token count at final frame validation. If reducing the reply reserve makes the entire request fit, the model receives the complete source without an omission warning.

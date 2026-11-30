@@ -1,0 +1,136 @@
+old_env	old_cli	new_key	new_env	new_cli	reason
+	--in-place	apply_changes		--apply-changes	Makes clear that the run applies verified changes to the repository.
+STATEFRAME_TURN_ATOMIC_PUBLICATION		atomic_journal_and_checkpoint_writes	STATEFRAME_ATOMIC_JOURNAL_AND_CHECKPOINT_WRITES		Names the records protected against interruption during grouped writes.
+STATEFRAME_SHELL_ENV_IDENTITY_EPOCH		cache_shell_environment_identity	STATEFRAME_CACHE_SHELL_ENVIRONMENT_IDENTITY		Describes caching the identity of an unchanged shell environment.
+	--check-cmd	check_command		--check-command	Spells out command for the non-test check.
+STATEFRAME_CHECKPOINT_ASYNC		checkpoint_background_writes	STATEFRAME_CHECKPOINT_BACKGROUND_WRITES		Spells out that checkpoint writes can run in the background.
+STATEFRAME_CHECKPOINT_EVERY		checkpoint_interval_steps	STATEFRAME_CHECKPOINT_INTERVAL_STEPS		Names the engine step unit for the checkpoint interval.
+STATEFRAME_CHECKPOINT_KEEP		checkpoint_retention_count	STATEFRAME_CHECKPOINT_RETENTION_COUNT		Names the number of checkpoints kept during a run.
+STATEFRAME_EXEC_RPC_SECONDS		command_supervisor_timeout_seconds	STATEFRAME_COMMAND_SUPERVISOR_TIMEOUT_SECONDS		Names the component being waited on and the time unit.
+STATEFRAME_COLLAB_DRIFT		concurrent_edit_merge	STATEFRAME_CONCURRENT_EDIT_MERGE		Describes merging edits made after the original read.
+STATEFRAME_CROSSFILE_EXISTENCE_CHECK		cross_file_existence_check	STATEFRAME_CROSS_FILE_EXISTENCE_CHECK		Separates cross and file in the reference check name.
+STATEFRAME_CROSSFILE_INDEX		cross_file_index	STATEFRAME_CROSS_FILE_INDEX		Separates cross and file in the symbol index name.
+STATEFRAME_CROSSFILE_SIGNATURE_CHECK		cross_file_signature_check	STATEFRAME_CROSS_FILE_SIGNATURE_CHECK		Separates cross and file in the signature check name.
+STATEFRAME_PARALLEL_DROP_TOOL_AFTER_TERMINAL		deduplicate_parallel_dispatches	STATEFRAME_DEDUPLICATE_PARALLEL_DISPATCHES		Names the guard against dispatching an already completed parallel plan.
+	--api-key-env	endpoint_key_environment_variable		--endpoint-key-environment-variable	Names the environment variable that holds the model endpoint key.
+STATEFRAME_ENDPOINT_MAX_JSON_BYTES		endpoint_probe_max_bytes	STATEFRAME_ENDPOINT_PROBE_MAX_BYTES		Names the endpoint responses subject to the byte limit.
+STATEFRAME_PROVIDER		endpoint_request_format	STATEFRAME_ENDPOINT_REQUEST_FORMAT		Names the request format selected for the model endpoint.
+STATEFRAME_ENV_SEED_MAX_GB		environment_cache_max_gigabytes	STATEFRAME_ENVIRONMENT_CACHE_MAX_GIGABYTES		Names the cache whose size is limited and spells out gigabytes.
+STATEFRAME_CACHE_LAYOUT		group_stable_prompt_sections	STATEFRAME_GROUP_STABLE_PROMPT_SECTIONS		Distinguishes grouping stable sections from moving changing prompt content to the end.
+STATEFRAME_HISTORY_DIGEST_IDS		include_action_identifiers_in_history	STATEFRAME_INCLUDE_ACTION_IDENTIFIERS_IN_HISTORY		Names the action identifiers included in the request history.
+STATEFRAME_UNIT_POLICY_VISIBLE_ASSERTS		include_check_assertions_in_subframes	STATEFRAME_INCLUDE_CHECK_ASSERTIONS_IN_SUBFRAMES		Names the declared check assertions the subframe can see.
+STATEFRAME_SEAM_RECALL		include_cross_file_violations_in_edits	STATEFRAME_INCLUDE_CROSS_FILE_VIOLATIONS_IN_EDITS		Names the cross-file violations brought back into the edit request.
+STATEFRAME_SUBFRAME_INTERFACE_BEHAVIOR		include_subframe_interface_documentation	STATEFRAME_INCLUDE_SUBFRAME_INTERFACE_DOCUMENTATION		Names the interface documentation a subframe can receive.
+STATEFRAME_CATALOG_FULL_COVERAGE		index_all_source_files	STATEFRAME_INDEX_ALL_SOURCE_FILES		Says that the source index covers every eligible file.
+STATEFRAME_PARALLEL_FANOUT_CONTINUATION		keep_parallel_context	STATEFRAME_KEEP_PARALLEL_CONTEXT		Names the subframe guidance and source shown when the parent continues.
+STATEFRAME_STABLE_WIRE_RETAIN_PREFIX		keep_prior_source_windows	STATEFRAME_KEEP_PRIOR_SOURCE_WINDOWS		Spells out which earlier source can stay in the request.
+STATEFRAME_EVICTFIX		keep_read_source	STATEFRAME_KEEP_READ_SOURCE		Names the policy for keeping recently read source in context.
+STATEFRAME_KEEP_RUN_ENV	--keep-run-env	keep_run_environment	STATEFRAME_KEEP_RUN_ENVIRONMENT	--keep-run-environment	Spells out the run environment retained on completion.
+STATEFRAME_STABLE_TOOL_HEAD		keep_tool_definitions	STATEFRAME_KEEP_TOOL_DEFINITIONS		Names the definitions that stay in later requests.
+STATEFRAME_SEND_INDEX_HEADER		label_model_requests	STATEFRAME_LABEL_MODEL_REQUESTS		Names the outgoing requests labeled with their send and attempt numbers.
+STATEFRAME_UNIT_COALESCE		merge_compatible_edit_units	STATEFRAME_MERGE_COMPATIBLE_EDIT_UNITS		Names the edit units that can be grouped into one plan.
+STATEFRAME_UNIT_PLAN_V2		ordered_multi_file_edit_plan	STATEFRAME_ORDERED_MULTI_FILE_EDIT_PLAN		Describes ordered edits across multiple files.
+STATEFRAME_PARALLEL_CHECK_PERMITS	--parallel-check-permits	parallel_check_concurrency	STATEFRAME_PARALLEL_CHECK_CONCURRENCY	--parallel-check-concurrency	Names the number of parallel checks that can run at once.
+STATEFRAME_PARALLEL_MAX_CONCURRENCY	--parallel-max-concurrency	parallel_max_concurrent_subframes	STATEFRAME_PARALLEL_MAX_CONCURRENT_SUBFRAMES	--parallel-max-concurrent-subframes	Names the parallel work units counted by the limit.
+STATEFRAME_PARALLEL_MAX_OWNED_SOURCE_BYTES	--parallel-max-owned-bytes	parallel_max_owned_source_bytes	STATEFRAME_PARALLEL_MAX_OWNED_SOURCE_BYTES	--parallel-max-owned-source-bytes	Names source as the content counted under the byte limit.
+STATEFRAME_PARALLEL_PARENT_RESERVE_REQUESTS	--parallel-parent-reserve	parallel_parent_reserve_requests	STATEFRAME_PARALLEL_PARENT_RESERVE_REQUESTS	--parallel-parent-reserve-requests	Names requests as the units reserved for the parent.
+STATEFRAME_PARALLEL_SUBFRAME_REQUEST_TOKENS	--parallel-subframe-tokens	parallel_subframe_request_tokens	STATEFRAME_PARALLEL_SUBFRAME_REQUEST_TOKENS	--parallel-subframe-request-tokens	Identifies the budget as tokens per request.
+STATEFRAME_PARALLEL_SUGGEST_EDIT_FRACTION_PCT		parallel_suggest_edit_percent	STATEFRAME_PARALLEL_SUGGEST_EDIT_PERCENT		Names the estimated edited share and the percent unit.
+STATEFRAME_PARALLEL_SUGGEST_INPUT_SHARE_PCT		parallel_suggest_input_share_percent	STATEFRAME_PARALLEL_SUGGEST_INPUT_SHARE_PERCENT		Spells out the percent unit for the input share threshold.
+STATEFRAME_PARALLEL_SUGGEST_MIN_UNITS		parallel_suggest_min_file_pairs	STATEFRAME_PARALLEL_SUGGEST_MIN_FILE_PAIRS		Names the independent file pairs counted before recommending parallel work.
+STATEFRAME_PARALLEL_BYTE_TOKEN_HEADROOM_PCT		parallel_token_estimate_headroom_percent	STATEFRAME_PARALLEL_TOKEN_ESTIMATE_HEADROOM_PERCENT		Spells out the margin added to subframe token estimates.
+STATEFRAME_PARALLEL_BYTE_TOKEN_CALIBRATION		parallel_token_estimate_profile	STATEFRAME_PARALLEL_TOKEN_ESTIMATE_PROFILE		Names the profile used to estimate the number of request tokens.
+STATEFRAME_FINAL_CACHE_LAYOUT		place_changing_prompt_content_last	STATEFRAME_PLACE_CHANGING_PROMPT_CONTENT_LAST		Says where the changing parts of a request are placed for prompt caching.
+STATEFRAME_WORKING_SET_STABLE_FIRST		place_stable_source_first	STATEFRAME_PLACE_STABLE_SOURCE_FIRST		Names the source that is placed ahead of changing request content.
+	--no-powerups	powerups		--powerups	Names the feature in the positive sense so its value can select on or off.
+STATEFRAME_TURN_GENERATION_OVERLAP		prepare_work_during_model_response	STATEFRAME_PREPARE_WORK_DURING_MODEL_RESPONSE		Names when the engine does eligible preparation work.
+STATEFRAME_OBLIGATION_SEED_LOSSLESS		preserve_requirement_occurrences	STATEFRAME_PRESERVE_REQUIREMENT_OCCURRENCES		Names the task requirements whose exact occurrences are retained.
+	--no-project-hooks	project_hooks		--project-hooks	Names the feature in the positive sense so its value can select on or off.
+STATEFRAME_PROMPT_BUDGET		prompt_budget_tokens	STATEFRAME_PROMPT_BUDGET_TOKENS		Makes the token unit explicit.
+STATEFRAME_QUEUE_WAIT_MAX_S		queue_wait_max_seconds	STATEFRAME_QUEUE_WAIT_MAX_SECONDS		Spells out the seconds unit for the queue wait cap.
+STATEFRAME_PARALLEL_USAGE_FEEDBACK		record_parallel_token_usage	STATEFRAME_RECORD_PARALLEL_TOKEN_USAGE		Names the observed token data recorded for later calibration.
+STATEFRAME_HOST_ROW_IDENTITY		record_request_authorship	STATEFRAME_RECORD_REQUEST_AUTHORSHIP		Names the record of which parts of a request the host wrote.
+STATEFRAME_PER_REQUEST_TIMEOUT_S		request_timeout_seconds	STATEFRAME_REQUEST_TIMEOUT_SECONDS		Names the per-request limit and spells out its time unit.
+STATEFRAME_STRICT_DRIFT		require_unchanged_edit_source	STATEFRAME_REQUIRE_UNCHANGED_EDIT_SOURCE		Describes refusing an edit when its source has changed since the read.
+STATEFRAME_TURN_BOUNDED_QUALIFICATION		reuse_final_request_checks	STATEFRAME_REUSE_FINAL_REQUEST_CHECKS		Names the checks that can be reused when their inputs are unchanged.
+STATEFRAME_TURN_REPO_INTEL		reuse_repository_analysis	STATEFRAME_REUSE_REPOSITORY_ANALYSIS		Names the verified repository information available for reuse.
+STATEFRAME_TURN_PANELS		reuse_request_sections	STATEFRAME_REUSE_REQUEST_SECTIONS		Names the parts of a request that can be reused between turns.
+STATEFRAME_TURN_DELIVERY_PROOFS		reuse_result_delivery_evidence	STATEFRAME_REUSE_RESULT_DELIVERY_EVIDENCE		Names the existing evidence reused when it already covers a proposed result.
+STATEFRAME_SEND1_WAVE4		reuse_startup_work	STATEFRAME_REUSE_STARTUP_WORK		Names the startup work the run can reuse after checking its inputs.
+STATEFRAME_PARALLEL_SALVAGE_ADOPT		reuse_stopped_subframe_edits	STATEFRAME_REUSE_STOPPED_SUBFRAME_EDITS		Names the edits the parent may reuse when a subframe stops early.
+STATEFRAME_ROUTE_DECIDE2_ALLOW_REMOTE		route_advisory_decision_allow_remote	STATEFRAME_ROUTE_ADVISORY_DECISION_ALLOW_REMOTE		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_TOP_K		route_advisory_decision_candidate_token_count	STATEFRAME_ROUTE_ADVISORY_DECISION_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_DECIDE2_CONTEXT_TOKENS		route_advisory_decision_context_tokens	STATEFRAME_ROUTE_ADVISORY_DECISION_CONTEXT_TOKENS		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_TOP_P		route_advisory_decision_cumulative_token_probability	STATEFRAME_ROUTE_ADVISORY_DECISION_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_DECIDE2_ENDPOINT		route_advisory_decision_endpoint	STATEFRAME_ROUTE_ADVISORY_DECISION_ENDPOINT		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_API_KEY_ENV		route_advisory_decision_endpoint_key_environment_variable	STATEFRAME_ROUTE_ADVISORY_DECISION_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_DECIDE2_MAX_TOKENS		route_advisory_decision_max_output_tokens	STATEFRAME_ROUTE_ADVISORY_DECISION_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_DECIDE2_MIN_P		route_advisory_decision_minimum_relative_token_probability	STATEFRAME_ROUTE_ADVISORY_DECISION_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_DECIDE2_MODEL		route_advisory_decision_model	STATEFRAME_ROUTE_ADVISORY_DECISION_MODEL		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_COST_CACHED_INPUT_PER_MTOK		route_advisory_decision_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_ADVISORY_DECISION_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_DECIDE2_COST_INPUT_PER_MTOK		route_advisory_decision_price_per_million_input_tokens	STATEFRAME_ROUTE_ADVISORY_DECISION_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_DECIDE2_COST_OUTPUT_PER_MTOK		route_advisory_decision_price_per_million_output_tokens	STATEFRAME_ROUTE_ADVISORY_DECISION_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_DECIDE2_SLOT		route_advisory_decision_slot	STATEFRAME_ROUTE_ADVISORY_DECISION_SLOT		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_TEMPERATURE		route_advisory_decision_temperature	STATEFRAME_ROUTE_ADVISORY_DECISION_TEMPERATURE		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_DECIDE2_TIMEOUT_S		route_advisory_decision_timeout_seconds	STATEFRAME_ROUTE_ADVISORY_DECISION_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+STATEFRAME_ROUTE_DECIDE2_TOKENIZER		route_advisory_decision_tokenizer	STATEFRAME_ROUTE_ADVISORY_DECISION_TOKENIZER		Names the role by its advisory purpose.
+STATEFRAME_ROUTE_EDIT_TOP_K		route_edit_candidate_token_count	STATEFRAME_ROUTE_EDIT_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_EDIT_TOP_P		route_edit_cumulative_token_probability	STATEFRAME_ROUTE_EDIT_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_EDIT_API_KEY_ENV		route_edit_endpoint_key_environment_variable	STATEFRAME_ROUTE_EDIT_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_EDIT_MAX_TOKENS		route_edit_max_output_tokens	STATEFRAME_ROUTE_EDIT_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_EDIT_MIN_P		route_edit_minimum_relative_token_probability	STATEFRAME_ROUTE_EDIT_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_EDIT_COST_CACHED_INPUT_PER_MTOK		route_edit_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_EDIT_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_EDIT_COST_INPUT_PER_MTOK		route_edit_price_per_million_input_tokens	STATEFRAME_ROUTE_EDIT_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_EDIT_COST_OUTPUT_PER_MTOK		route_edit_price_per_million_output_tokens	STATEFRAME_ROUTE_EDIT_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_EDIT_TIMEOUT_S		route_edit_timeout_seconds	STATEFRAME_ROUTE_EDIT_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+STATEFRAME_ROUTE_FINISH_TOP_K		route_finish_candidate_token_count	STATEFRAME_ROUTE_FINISH_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_FINISH_TOP_P		route_finish_cumulative_token_probability	STATEFRAME_ROUTE_FINISH_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_FINISH_API_KEY_ENV		route_finish_endpoint_key_environment_variable	STATEFRAME_ROUTE_FINISH_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_FINISH_MAX_TOKENS		route_finish_max_output_tokens	STATEFRAME_ROUTE_FINISH_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_FINISH_MIN_P		route_finish_minimum_relative_token_probability	STATEFRAME_ROUTE_FINISH_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_FINISH_COST_CACHED_INPUT_PER_MTOK		route_finish_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_FINISH_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_FINISH_COST_INPUT_PER_MTOK		route_finish_price_per_million_input_tokens	STATEFRAME_ROUTE_FINISH_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_FINISH_COST_OUTPUT_PER_MTOK		route_finish_price_per_million_output_tokens	STATEFRAME_ROUTE_FINISH_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_FINISH_TIMEOUT_S		route_finish_timeout_seconds	STATEFRAME_ROUTE_FINISH_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+STATEFRAME_ROUTE_PLAN_TOP_K		route_plan_candidate_token_count	STATEFRAME_ROUTE_PLAN_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_PLAN_TOP_P		route_plan_cumulative_token_probability	STATEFRAME_ROUTE_PLAN_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_PLAN_API_KEY_ENV		route_plan_endpoint_key_environment_variable	STATEFRAME_ROUTE_PLAN_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_PLAN_MAX_TOKENS		route_plan_max_output_tokens	STATEFRAME_ROUTE_PLAN_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_PLAN_MIN_P		route_plan_minimum_relative_token_probability	STATEFRAME_ROUTE_PLAN_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_PLAN_COST_CACHED_INPUT_PER_MTOK		route_plan_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_PLAN_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_PLAN_COST_INPUT_PER_MTOK		route_plan_price_per_million_input_tokens	STATEFRAME_ROUTE_PLAN_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_PLAN_COST_OUTPUT_PER_MTOK		route_plan_price_per_million_output_tokens	STATEFRAME_ROUTE_PLAN_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_PLAN_TIMEOUT_S		route_plan_timeout_seconds	STATEFRAME_ROUTE_PLAN_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+STATEFRAME_ROUTE_READ_TOP_K		route_read_candidate_token_count	STATEFRAME_ROUTE_READ_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_READ_TOP_P		route_read_cumulative_token_probability	STATEFRAME_ROUTE_READ_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_READ_API_KEY_ENV		route_read_endpoint_key_environment_variable	STATEFRAME_ROUTE_READ_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_READ_MAX_TOKENS		route_read_max_output_tokens	STATEFRAME_ROUTE_READ_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_READ_MIN_P		route_read_minimum_relative_token_probability	STATEFRAME_ROUTE_READ_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_READ_COST_CACHED_INPUT_PER_MTOK		route_read_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_READ_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_READ_COST_INPUT_PER_MTOK		route_read_price_per_million_input_tokens	STATEFRAME_ROUTE_READ_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_READ_COST_OUTPUT_PER_MTOK		route_read_price_per_million_output_tokens	STATEFRAME_ROUTE_READ_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_READ_TIMEOUT_S		route_read_timeout_seconds	STATEFRAME_ROUTE_READ_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+STATEFRAME_ROUTE_UNIT_TOP_K		route_unit_candidate_token_count	STATEFRAME_ROUTE_UNIT_CANDIDATE_TOKEN_COUNT		Names the number of most likely tokens considered when sampling.
+STATEFRAME_ROUTE_UNIT_TOP_P		route_unit_cumulative_token_probability	STATEFRAME_ROUTE_UNIT_CUMULATIVE_TOKEN_PROBABILITY		Names the cumulative token probability used for sampling.
+STATEFRAME_ROUTE_UNIT_API_KEY_ENV		route_unit_endpoint_key_environment_variable	STATEFRAME_ROUTE_UNIT_ENDPOINT_KEY_ENVIRONMENT_VARIABLE		Names the environment variable holding the endpoint key for this role.
+STATEFRAME_ROUTE_UNIT_MAX_TOKENS		route_unit_max_output_tokens	STATEFRAME_ROUTE_UNIT_MAX_OUTPUT_TOKENS		Identifies which tokens count toward this limit.
+STATEFRAME_ROUTE_UNIT_MIN_P		route_unit_minimum_relative_token_probability	STATEFRAME_ROUTE_UNIT_MINIMUM_RELATIVE_TOKEN_PROBABILITY		Names the minimum probability relative to the most likely token.
+STATEFRAME_ROUTE_UNIT_COST_CACHED_INPUT_PER_MTOK		route_unit_price_per_million_cached_input_tokens	STATEFRAME_ROUTE_UNIT_PRICE_PER_MILLION_CACHED_INPUT_TOKENS		Spells out the price unit for cached input tokens.
+STATEFRAME_ROUTE_UNIT_COST_INPUT_PER_MTOK		route_unit_price_per_million_input_tokens	STATEFRAME_ROUTE_UNIT_PRICE_PER_MILLION_INPUT_TOKENS		Spells out the price unit for input tokens.
+STATEFRAME_ROUTE_UNIT_COST_OUTPUT_PER_MTOK		route_unit_price_per_million_output_tokens	STATEFRAME_ROUTE_UNIT_PRICE_PER_MILLION_OUTPUT_TOKENS		Spells out the price unit for output tokens.
+STATEFRAME_ROUTE_UNIT_TIMEOUT_S		route_unit_timeout_seconds	STATEFRAME_ROUTE_UNIT_TIMEOUT_SECONDS		Spells out the timeout unit for requests on this route.
+	--run-env	run_environment		--run-environment	Spells out environment for the run-local tool setting.
+STATEFRAME_ENV_SEED		run_environment_setup	STATEFRAME_RUN_ENVIRONMENT_SETUP		Names the setup policy for a fresh run environment.
+	--timeout	run_timeout_seconds		--run-timeout-seconds	Distinguishes the duration limit for a whole run from the limit per request.
+STATEFRAME_STABLE_WIRE_HEADROOM		source_window_retention_tokens	STATEFRAME_SOURCE_WINDOW_RETENTION_TOKENS		Names the token allowance for retained source windows.
+STATEFRAME_TURN_MINIMAL_LAUNCH		start_before_repository_analysis	STATEFRAME_START_BEFORE_REPOSITORY_ANALYSIS		Explains when the first request can start with repository analysis still running.
+STATEFRAME_STARTUP_PROBE_SECONDS		startup_probe_timeout_seconds	STATEFRAME_STARTUP_PROBE_TIMEOUT_SECONDS		Distinguishes the startup probe timeout from its measured duration.
+STATEFRAME_WORKSPACE_OBJECTS		store_reusable_workspace_snapshots	STATEFRAME_STORE_REUSABLE_WORKSPACE_SNAPSHOTS		Names the workspace snapshots that can be stored for reuse.
+	--test-cmd	test_command		--test-command	Spells out command for the test runner.
+	--pytest-plugins	test_plugins		--test-plugins	Names the installed test plugins the run can load.
+	--mcp	tool_servers		--tool-servers	Names the servers whose settings the flag accepts.
+STATEFRAME_TRANSPORT_BACKOFF_S		transport_retry_delay_seconds	STATEFRAME_TRANSPORT_RETRY_DELAY_SECONDS		Names the delay before a connection retry and spells out its time unit.
+STATEFRAME_SEND_STALL_S		upload_stall_timeout_seconds	STATEFRAME_UPLOAD_STALL_TIMEOUT_SECONDS		Names the upload progress timeout and spells out its time unit.
+STATEFRAME_GIT_COMMIT		version_control_snapshots	STATEFRAME_VERSION_CONTROL_SNAPSHOTS		Names the snapshots that can be recorded during a run.
+	--git-tool	version_control_tool		--version-control-tool	Names the capability exposed by the tool.
+OTEL_SDK_DISABLED		telemetry_export_enabled	STATEFRAME_TELEMETRY_EXPORT_ENABLED		Names the positive export switch while retaining the SDK veto as an alias.

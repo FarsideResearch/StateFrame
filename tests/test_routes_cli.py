@@ -13,6 +13,7 @@ from stateframe.scripted_endpoint import Script, make_handler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 
 
@@ -40,6 +41,41 @@ def test_cli_accepts_route_flags_on_run_chat_resume(tmp_path):
     assert parsed.route == ["edit.model=renamed"]
 
 
+def test_argument_error_redacts_sensitive_bare_flag_values(capsys):
+    parser = cli._SafeArgumentParser(prog="stateframe")
+    message = ("unrecognized arguments: --headers Authorization: Bearer header-secret "
+               "--endpoint-key-environment-variable ROUTE_KEY_ENV_SECRET")
+
+    with pytest.raises(SystemExit):
+        parser.error(message)
+
+    error = capsys.readouterr().err
+    assert "header-secret" not in error
+    assert "ROUTE_KEY_ENV_SECRET" not in error
+    assert "--headers ***" in error
+    assert "--endpoint-key-environment-variable ***" in error
+
+
+@pytest.mark.parametrize("arguments", [("--json", "--unknown-option"), ("--unknown-option", "--json")])
+def test_run_json_lists_only_unrecognized_arguments(arguments, capsys):
+    assert cli.main(["run", "--repo", ".", "--task", "test CLI parsing", *arguments]) == 2
+
+    output = capsys.readouterr()
+    message = "stateframe: error: unrecognized arguments: --unknown-option"
+    assert output.err.splitlines()[-1] == message
+    assert json.loads(output.out)["error"] == message
+
+
+def test_malformed_route_error_redacts_api_key_environment_value():
+    secret = "ROUTE_KEY_ENV_SECRET"
+
+    with pytest.raises(routes.RouteError) as raised:
+        routes._cli_blocks([f"api_key_env={secret}"])
+
+    assert secret not in str(raised.value)
+    assert "api_key_env=***" in str(raised.value)
+
+
 def test_route_shell_names_are_recognized_but_unit_spec_names_are_ignored():
     names = {"STATEFRAME_ROUTES": "routes.toml", "STATEFRAME_ROUTE_READ_MODEL": "small",
              "STATEFRAME_ROUTE_UNIT_PATCH_SLOT": "2", "STATEFRAME_ROUTE_SCOPE": "unit",
@@ -49,12 +85,27 @@ def test_route_shell_names_are_recognized_but_unit_spec_names_are_ignored():
 
 
 @pytest.fixture
-def servers():
+def servers(request):
+    route_model, listing_status = getattr(request, "param", ("small", None))
+
+    def routed_handler(handler):
+        class Handler(handler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/v1/models":
+                    self._send(listing_status, {"data": []})
+                else:
+                    super().do_GET()
+
+        return Handler
+
     active = []
-    for model in ("base", "small"):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Script({
+    for index, model in enumerate(("base", route_model)):
+        handler = make_handler(Script({
             "model": model, "slots": [65536, 65536],
-        })))
+        }))
+        if index == 1 and listing_status is not None:
+            handler = routed_handler(handler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         active.append((server, thread))
@@ -64,6 +115,7 @@ def servers():
         for server, thread in active:
             server.shutdown()
             thread.join(timeout=scaled(2))
+            assert not thread.is_alive(), "scripted route server did not stop"
             server.server_close()
 
 
@@ -213,25 +265,72 @@ def test_route_preflight_401_error_names_repair_without_exposing_key(monkeypatch
             server.server_close()
 
 
-def test_routed_start_lines_and_public_spec(servers, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("servers", "route_model"), [
+    pytest.param((model, listing_status), model, id=case)
+    for model, listing_status, case in (
+        ("small", None, "small"),
+        ("sk-qwen3-coder-30b", None, "sk-qwen3-coder-30b"),
+        ("sk-qwen3-coder-30b", 404, "alias-models-404"),
+        ("sk-qwen3-coder-30b", 200, "alias-models-empty"),
+        ("sk-qwen3-coder-30b-a3b-instruct", 404, "instruct-alias-models-404"),
+        ("sk-qwen3-coder-30b-a3b-instruct", 200, "instruct-alias-models-empty"),
+    )
+], indirect=("servers",))
+def test_routed_start_lines_and_public_spec(servers, route_model, tmp_path, monkeypatch):
+    import kernel_frame_routes
+
     monkeypatch.delenv("LLAMA_CPP_TOKENIZE_URL", raising=False)
-    default, small = servers
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    default, routed = servers
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "calc.py").write_text("def answer():\n    return 1\n")
     (repo / "test_calc.py").write_text("from calc import answer\ndef test_answer(): assert answer() == 1\n")
     options = runner.RunOptions(repo=repo, task="Fix answer", endpoint=Endpoint(default, "base"),
-                                run_dir=tmp_path / "run", route_cli=[f"read.endpoint={small}",
-                                                                   "read.model=small"])
+                                run_dir=tmp_path / "run", route_cli=[f"read.endpoint={routed}",
+                                                                   f"read.model={route_model}"])
     lines = []
     runner._probe_routes(options, lines.append)
     assert options._routes is not None
-    assert any(line.startswith("route read: small at 127.0.0.1:") for line in lines)
+    assert any(line.startswith(f"route read: {route_model} at 127.0.0.1:") for line in lines)
     assert any(line.startswith("route edit: default (base at 127.0.0.1:") for line in lines)
     run_dir, _, spec = runner.prepare(options)
+    try:
+        kernel_frame_routes.install(spec["routes"], baseline=runner._route_defaults(options))
+        assert kernel_frame_routes.resolve("read").model == route_model
+    finally:
+        kernel_frame_routes.install(None)
     assert spec["routes"]["digest"] == options._routes.digest
-    assert spec["routes"]["roles"]["read"]["model"] == "small"
+    assert spec["routes"]["roles"]["read"]["model"] == route_model
     assert json.loads((run_dir / "spec.json").read_text())["routes"] == spec["routes"]
+
+
+@pytest.mark.parametrize(("model", "use_as_api_key"), (
+    pytest.param("sk-qwen3-coder-30b-s3cr3t-PLACEHOLDER", False, id="alias-with-secret-suffix"),
+    pytest.param("sk-qwen3-coder-30b", True, id="alias-equals-configured-key"),
+    pytest.param("sk-qwen3-coder-30b-a3b-instruct-s3cr3t-PLACEHOLDER", False,
+                 id="instruct-alias-with-secret-suffix"),
+    pytest.param("sk-qwen3-coder-30b-a3b-instruct", True, id="instruct-alias-equals-configured-key"),
+))
+def test_missing_model_listing_keeps_route_model_credentials_redacted(monkeypatch, model, use_as_api_key):
+    endpoint_url = "http://127.0.0.1:8080/v1"
+    route_cli = [f"read.model={model}"]
+    environ = {}
+    if use_as_api_key:
+        key_name = "ROUTE_PREFLIGHT_KEY"
+        monkeypatch.setenv(key_name, model)
+        environ[key_name] = model
+        route_cli.append(f"read.api_key_env={key_name}")
+    monkeypatch.setattr(runner, "_provider_model", lambda *_: {"models_listed": False, "model_found": None})
+    table = routes.resolve({"endpoint": endpoint_url, "model": "base"}, cli=route_cli, environ=environ)
+    options = runner.RunOptions(repo=None, task="task", endpoint=Endpoint(endpoint_url, "base"))
+
+    endpoint = runner._routed_endpoint(table.roles["read"])
+    assert runner._check_routed_model(options, endpoint, "read", table.sources["read"], None)
+    spec = runner._redacted_route_spec(table, verified_models=options._verified_route_models)
+
+    assert spec["roles"]["read"]["model"] == "***"
+    assert model not in json.dumps(spec)
 
 
 def test_default_endpoint_pin_is_removed_before_routed_capability_checks(servers, monkeypatch):

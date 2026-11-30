@@ -18,19 +18,26 @@ def available() -> list[str]:
     return sorted(p.stem for p in HERE.glob("*.json"))
 
 
+def profile_path(name: str) -> Path:
+    path = Path(name)
+    return path if path.suffix else HERE / f"{name}.json"
+
+
 def load(name: str) -> dict[str, str]:
     """Switch values of a profile (a name from ``available()`` or a path to a profile file)."""
-    path = Path(name)
-    if not path.suffix:
-        path = HERE / f"{name}.json"
+    path = profile_path(name)
     if not path.is_file():
         raise ValueError(f"unknown profile {name!r}; available: {', '.join(available())}")
-    document = json.loads(path.read_text())
-    if document.get("schema") != "stateframe-product-profile/1":
+    return profile_switches(json.loads(path.read_text()), path)
+
+
+def profile_switches(document: object, path: Path) -> dict[str, str]:
+    if not isinstance(document, dict) or document.get("schema") != "stateframe-product-profile/1":
         raise ValueError(f"{path.name} is not a StateFrame product profile")
-    switches = document["switches"]
+    switches = document.get("switches")
     if not isinstance(switches, dict):
         raise ValueError(f"{path.name}: switches must be an object")
+    switches = dict(switches)
     warn_legacy_switch(switches, source="profile")
     if LEGACY_MODE_ENV in switches:
         legacy = switches.pop(LEGACY_MODE_ENV)
@@ -49,11 +56,13 @@ def load(name: str) -> dict[str, str]:
 
 def load_routes(name: str) -> object:
     """Read a profile's optional routing table separately from engine switches."""
-    path = Path(name)
-    if not path.suffix:
-        path = HERE / f"{name}.json"
-    document = json.loads(path.read_text())
+    document = json.loads(profile_path(name).read_text())
     return document.get("routes", {})
+
+
+def recorded_switches(name: str, configuration: dict | None) -> dict[str, str]:
+    snapshot = configuration.get("profile") if configuration is not None else None
+    return dict(snapshot["switches"]) if snapshot is not None else load(name)
 
 
 def engine_source_summary() -> dict[str, object]:

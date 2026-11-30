@@ -42,6 +42,41 @@ def test_container_flag_is_explicit_and_passed_as_internal_boundary(tmp_path, mo
     assert json.loads(output.out)["exit_code"] == 0
 
 
+@pytest.mark.parametrize("source", ["none", "user", "project", "explicit"])
+def test_config_file_cannot_grant_container_network(tmp_path, monkeypatch, capsys, source):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    monkeypatch.setattr(cli, "safe_home", lambda: home)
+    monkeypatch.setattr(boundary, "detect", lambda **_kwargs: DETECTED)
+    authorize = boundary.authorize
+    monkeypatch.setattr(boundary, "authorize",
+                        lambda *args, **kwargs: authorize(*args, **{**kwargs, "uid": 1}))
+    captured = _capture_run(monkeypatch)
+    operator = tmp_path / "operator.toml"
+    paths = {"user": home / ".config/stateframe/config.toml",
+             "project": repo / "stateframe.toml", "explicit": operator}
+    args = _run_args(repo, "--container-is-sandbox")
+    if source in paths:
+        path = paths[source]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('shell_network = "full"\n', encoding="utf-8")
+        if source == "user":
+            path.chmod(0o600)
+    if source == "explicit":
+        args += ["--config", str(operator)]
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    if source == "project":
+        assert "shell_network: forbidden in project configuration" in output.out
+    else:
+        assert "CONTAINER_NETWORK" in output.err
+    assert "options" not in captured
+    if source != "project":
+        assert cli.main([*args, "--shell-network", "full"]) == 0
+        assert captured["options"].tool_settings.shell_network == "full"
+
+
 @pytest.mark.parametrize(("flags", "code"), [
     (("--shell-sandbox", "off", "--shell", "unrestricted", "--shell-network", "full"),
      "CONTAINER_CONFLICT"),

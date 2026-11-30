@@ -33,6 +33,10 @@ class EndpointError(RuntimeError):
     """The endpoint is unusable for a run (bad URL, unreachable, auth refused)."""
 
 
+class EndpointKeyEnvironmentError(EndpointError):
+    """A fixed validation message or one containing a validated variable name."""
+
+
 class EndpointProbeLimitError(EndpointError):
     """A probe response exceeds its configured JSON byte limit."""
 
@@ -340,9 +344,9 @@ class Endpoint:
             raise EndpointError("--model is required (the name the server serves)")
         if api_key_env is not None:
             if not api_key_env.replace("_", "").isalnum() or api_key_env[0].isdigit():
-                raise EndpointError("--api-key-env must be an environment variable NAME, not a key")
+                raise EndpointKeyEnvironmentError("--api-key-env must be an environment variable NAME, not a key")
             if api_key_env not in os.environ:
-                raise EndpointError(f"--api-key-env {api_key_env} is not set in the environment")
+                raise EndpointKeyEnvironmentError(f"--api-key-env {api_key_env} is not set in the environment")
         return cls(normalize_base_url(endpoint), model.strip(), api_key_env, timeout_s)
 
     @property

@@ -8,7 +8,7 @@
   "cli": [
     {
       "name": "chat",
-      "flags": "--api-key-env= --check= --check-cmd= --edit= --edit-scope= --endpoint= --git-tool --help --hooks= --instructions= --keep-checkpoints --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-shell-ask --no-web --parallel= --parallel-check-permits= --parallel-max= --parallel-max-owned-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-tokens= --powerup= --powerup-set= --profile= --protect-tests= --protected-test-glob= --pytest-plugins= --python= --repo= --route= --routes= --run-env --runner-kind= --session-dir= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --target= --test-cmd= --test-env= --test-python= --timeout= --tools= --trust-skill-tools --web --web-allow= --yolo -h",
+      "flags": "--api-key-env= --check= --check-cmd= --check-command= --config= --edit= --edit-scope= --endpoint= --endpoint-key-environment-variable= --git-tool --help --hooks= --instructions= --keep-checkpoints --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-run-environment --no-shell-ask --no-version-control-tool --no-web --parallel= --parallel-check-concurrency= --parallel-check-permits= --parallel-max= --parallel-max-concurrency= --parallel-max-concurrent-subframes= --parallel-max-owned-bytes= --parallel-max-owned-source-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-parent-reserve-requests= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-request-tokens= --parallel-subframe-tokens= --powerup= --powerup-set= --powerups --profile= --project-hooks --protect-tests= --protected-test-glob= --pytest-plugins= --python= --repo= --route= --routes= --run-env --run-environment --run-timeout-seconds= --runner-kind= --session-dir= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --target= --test-cmd= --test-command= --test-env= --test-plugins= --test-python= --timeout= --tool-servers= --tools= --trust-skill-tools --version-control-tool --web --web-allow= --yolo -h",
       "exit_codes": [
         0,
         2,
@@ -25,7 +25,52 @@
       ]
     },
     {
+      "name": "config check",
+      "flags": "--help --json -h",
+      "exit_codes": [
+        0,
+        2,
+        130
+      ]
+    },
+    {
+      "name": "config diff",
+      "flags": "--config= --help --json --mode= -h",
+      "exit_codes": [
+        0,
+        2,
+        130
+      ]
+    },
+    {
+      "name": "config explain",
+      "flags": "--help -h",
+      "exit_codes": [
+        0,
+        2,
+        130
+      ]
+    },
+    {
       "name": "config init",
+      "flags": "--help --path= --routes -h",
+      "exit_codes": [
+        0,
+        2,
+        130
+      ]
+    },
+    {
+      "name": "config show",
+      "flags": "--config= --help --json --mode= -h",
+      "exit_codes": [
+        0,
+        2,
+        130
+      ]
+    },
+    {
+      "name": "config update",
       "flags": "--help --path= -h",
       "exit_codes": [
         0,
@@ -280,7 +325,7 @@
     },
     {
       "name": "resume",
-      "flags": "--api-key-env= --container-is-sandbox --endpoint= --help --json --keep-checkpoints --keep-run-env --max-turns= --model= --quiet --replay-external --route= --routes= --shell= --shell-sandbox= --timeout= --yolo -h",
+      "flags": "--api-key-env= --container-is-sandbox --endpoint= --endpoint-key-environment-variable= --help --json --keep-checkpoints --keep-run-env --keep-run-environment --max-turns= --model= --quiet --replay-external --route= --routes= --run-timeout-seconds= --shell= --shell-sandbox= --timeout= --yolo -h",
       "exit_codes": [
         0,
         1,
@@ -290,7 +335,7 @@
     },
     {
       "name": "run",
-      "flags": "--allow-source-tree --api-key-env= --check= --check-cmd= --container-is-sandbox --edit= --edit-scope= --endpoint= --git-tool --help --hooks= --in-place --instructions= --json --keep-checkpoints --keep-run-env --log-level= --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-shell-ask --no-web --parallel= --parallel-check-permits= --parallel-max= --parallel-max-owned-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-tokens= --powerup= --powerup-set= --profile= --protect-tests= --protected-test-glob= --pytest-plugins= --python= --quiet --repo= --route= --routes= --run-dir= --run-env --runner-kind= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --target= --task= --test-cmd= --test-env= --test-python= --timeout= --tools= --trust-skill-tools --web --web-allow= --yolo -h",
+      "flags": "--allow-source-tree --api-key-env= --apply-changes --check= --check-cmd= --check-command= --config= --container-is-sandbox --edit= --edit-scope= --endpoint= --endpoint-key-environment-variable= --git-tool --help --hooks= --in-place --instructions= --json --keep-checkpoints --keep-run-env --keep-run-environment --log-level= --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-run-environment --no-shell-ask --no-version-control-tool --no-web --parallel= --parallel-check-concurrency= --parallel-check-permits= --parallel-max= --parallel-max-concurrency= --parallel-max-concurrent-subframes= --parallel-max-owned-bytes= --parallel-max-owned-source-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-parent-reserve-requests= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-request-tokens= --parallel-subframe-tokens= --powerup= --powerup-set= --powerups --profile= --project-hooks --protect-tests= --protected-test-glob= --pytest-plugins= --python= --quiet --repo= --route= --routes= --run-dir= --run-env --run-environment --run-timeout-seconds= --runner-kind= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --target= --task= --test-cmd= --test-command= --test-env= --test-plugins= --test-python= --timeout= --tool-servers= --tools= --trust-skill-tools --version-control-tool --web --web-allow= --yolo -h",
       "exit_codes": [
         0,
         1,

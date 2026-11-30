@@ -41,6 +41,22 @@
   },
   "cells": [
     {
+      "scenario_id": "config_holdout_test_runs_test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults",
+      "nodeid": "tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults",
+      "item_nodeids": [
+        "tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert not mismatches, mismatches"
+    },
+    {
       "scenario_id": "test_working_set_off_parity_base_test_hero_source_evidence_off_matches_public_release_provider_bytes",
       "nodeid": "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes",
       "item_nodeids": [

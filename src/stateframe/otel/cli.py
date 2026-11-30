@@ -11,7 +11,8 @@ from .. import __version__ as VERSION
 from . import DETAIL_FLAGS
 
 
-_SETTINGS = ("config", "traces", "protocol", "compression", "timeout_ms", "sample", "sample_ratio", *DETAIL_FLAGS)
+_SETTINGS = ("config", "stateframe_config", "traces", "protocol", "compression",
+             "timeout_ms", "sample", "sample_ratio", *DETAIL_FLAGS)
 
 
 class _TelemetryParser(argparse.ArgumentParser):
@@ -49,14 +50,16 @@ def _export(args: list[str]) -> int:
         parsed = parser.parse_args(args)
     except SystemExit as error:
         return int(error.code)
-    if os.environ.get("OTEL_SDK_DISABLED", "").lower() != "true" and _explain_source_mode(
+    from .config import sdk_disabled
+
+    if not sdk_disabled(os.environ) and _explain_source_mode(
         parsed.run, operation="export",
     ):
         return 2
     values = _settings(parsed)
     from .companion import export
     return export(parsed.run, settings=tuple(values.items()), stopped=parsed.stopped,
-                  trust_source=parsed.trust_source)
+                  trust_source=parsed.trust_source, load_operator_config=True)
 
 
 def _status(args: list[str]) -> int:
@@ -65,6 +68,7 @@ def _status(args: list[str]) -> int:
     parser.add_argument("--json", action="store_true")
     _add_detail_settings(parser)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--stateframe-config", type=Path)
     try:
         parsed = parser.parse_args(args)
     except SystemExit as error:
@@ -74,9 +78,20 @@ def _status(args: list[str]) -> int:
     from .companion import status
     code, report = status(parsed.run)
     from .levels import describe
-    from .config import Settings, resolve
-    settings = Settings(config=parsed.config, **{name: getattr(parsed, name) for name in DETAIL_FLAGS})
-    config = resolve(settings, os.environ)
+    from ..config.resolver import ConfigError
+    from .config import Settings, operator_settings, resolve
+    from .sources import policy_view
+
+    settings = Settings(config=parsed.config, stateframe_config=parsed.stateframe_config,
+                        **{name: getattr(parsed, name) for name in DETAIL_FLAGS})
+    try:
+        root = Path(os.path.abspath(parsed.run))
+        grants = policy_view(root).grants if settings.stateframe_config is not None else ()
+        operator = operator_settings(os.environ, settings.stateframe_config, root, grants)
+    except ConfigError:
+        _diagnostic("invalid_config")
+        return 2
+    config = resolve(settings, os.environ, operator=operator)
     report["detail"] = describe(config.levels) if config.traces is not None else ()
     if "invalid_config" in config.diagnostics:
         code = 2
@@ -117,6 +132,7 @@ def _purge(args: list[str]) -> int:
 
 def _add_settings(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--stateframe-config", type=Path)
     parser.add_argument("--traces", choices=("otlp", "none"))
     parser.add_argument("--protocol", choices=("http/protobuf", "http/json"))
     parser.add_argument("--compression", choices=("none", "gzip"))

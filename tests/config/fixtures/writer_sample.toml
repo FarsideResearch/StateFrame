@@ -1,0 +1,11 @@
+[model]
+model = "contract-model"
+
+[context]
+context_tokens = 4096
+
+[security]
+allow_remote_endpoint = false
+
+[caching]
+prompt_cache = "on"

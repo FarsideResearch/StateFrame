@@ -1,0 +1,26 @@
+{
+  "reviewer": "independent reader 2026-11-29",
+  "packet_sha256": "78b105dd5a2a82c722023c2c64d6e4e7ea3dbdec548d5bc1fab78e6ece1065e8",
+  "answers": [
+    "endpoint",
+    "endpoint_key_environment_variable",
+    "max_turns",
+    "run_timeout_seconds",
+    "request_timeout_seconds",
+    "context_tokens",
+    "prompt_budget_tokens",
+    "exact_token_count_cache",
+    "shell_ask",
+    "shell_network",
+    "shell_state",
+    "protect_tests",
+    "parallel_max_concurrent_subframes",
+    "parallel_max_subframes",
+    "keep_checkpoints",
+    "checkpoint_interval_steps",
+    "checkpoint_retention_count",
+    "keep_run_environment",
+    "telemetry_endpoint",
+    "telemetry_export_timeout_milliseconds"
+  ]
+}

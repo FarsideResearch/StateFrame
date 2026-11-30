@@ -227,7 +227,7 @@ The engine cannot tell before a reply whether a step will edit, because the tool
 Start from the commented example:
 
 ```bash
-stateframe config init     # writes ~/.stateframe/routes.toml with every line commented out
+stateframe config init --routes  # writes ~/.stateframe/routes.toml with every line commented out
 ```
 
 Uncomment only what you need. Anything you leave out inherits the run's `--endpoint`, `--model` and other settings:

@@ -28,6 +28,7 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults", "all"),
     ("tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes", "requires:host_sandbox"),
     ("tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume", "linux_requires:host_sandbox"),
     ("tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity", "linux_requires:host_sandbox"),
@@ -292,6 +293,8 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults":
+        "assert not mismatches, mismatches",
     "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes":
         "assert current_hashes == release_hashes",
     "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume":

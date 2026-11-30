@@ -13,12 +13,14 @@ import json
 import os
 import shutil
 import tempfile
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from . import outcomes, workcopy
+from .config.resolver import ConfigError
 from .endpoint import EndpointError
 from .runner import HookContainmentRunError, HookRefusedRunError, RunError, RunOptions, run, succeeded
 from .state_dirs import private_directory
@@ -71,6 +73,7 @@ class Session:
     snapshots: list[Path] = field(default_factory=list)
     baseline: dict[str, str] = field(default_factory=dict)  # original's sha256 per file at session start
     attempts: int = 0
+    task_options: Callable[[], AbstractContextManager[RunOptions]] | None = field(default=None, repr=False)
     _project_hooks: HookSet | None = field(default=None, init=False, repr=False)
     _project_hooks_digest: str | None = field(default=None, init=False, repr=False)
     _project_hooks_resolved: bool = field(default=False, init=False, repr=False)
@@ -142,7 +145,6 @@ class Session:
             raise RunError("this chat session stopped after HOOK_CONTAINMENT; start a new session")
         if self.base is None:
             raise RunError("chat run options are required to run a task")
-        self._resolve_project_hooks(printer)
         # Reserve identity before facts/setup can fail. Undo never rewinds this counter.
         self.attempts += 1
         n = self.attempts
@@ -152,12 +154,20 @@ class Session:
         self.history.append(record)
         summary = {}
         try:
-            options = replace(self.base, repo=self.copy, task=self.task_text(text),
-                              run_dir=run_dir, in_place=False, shell_confirm=confirm_shell,
-                              hooks_repo=self.repo.resolve(), project_hooks=self._project_hooks,
-                              project_hooks_digest=self._project_hooks_digest,
-                              project_hooks_resolved=True)
-            summary = run(options, printer=printer)
+            scope = self.task_options() if self.task_options else nullcontext(self.base)
+            with scope as base:
+                self._resolve_project_hooks(printer)
+                same_hook_policy = (base.no_project_hooks == self.base.no_project_hooks
+                                    and base.tool_settings.shell_network == self.base.tool_settings.shell_network)
+                options = replace(base, repo=self.copy, task=self.task_text(text),
+                                  run_dir=run_dir, in_place=False, shell_confirm=confirm_shell,
+                                  hooks_repo=self.repo.resolve(), project_hooks=self._project_hooks,
+                                  project_hooks_digest=self._project_hooks_digest,
+                                  project_hooks_resolved=same_hook_policy)
+                options._supplied_fields = base._supplied_fields
+                options._configuration_checked = base._configuration_checked
+                options._configuration = base._configuration
+                summary = run(options, printer=printer)
             projection = outcomes.project(summary, cancelled=summary.get("runtime_outcome") == "cancelled",
                                           timed_out=summary.get("child_exit_code") == 124)
             record.runtime_outcome = str(projection["runtime_outcome"])
@@ -190,7 +200,7 @@ class Session:
             record.runtime_outcome = "hook_refused"
             record.result = error.result
             record.error = f"task error: {_one_line(error)}"
-        except (KeyboardInterrupt, *EXPECTED_ERRORS) as error:
+        except (KeyboardInterrupt, ConfigError, *EXPECTED_ERRORS) as error:
             cancelled = isinstance(error, KeyboardInterrupt)
             # Preserve check/artifact evidence, but the attempt did not finish successfully.
             failed = outcomes.project({**summary, "child_exit_code": 130 if cancelled else 1},

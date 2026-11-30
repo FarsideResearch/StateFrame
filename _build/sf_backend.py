@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 PACKAGE = SRC / "stateframe"
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
+PACKAGE_DATA = frozenset({"THIRD_PARTY_LICENSES.md", "config/renames.tsv"})
 SDIST_TOP_LEVEL = frozenset({"LICENSE", "NOTICE", "README.md", "install.sh", "pyproject.toml",
                              "requirements.txt", "requirements-repomap.txt", "COMMERCIAL-LICENSE.md",
                              "CONTRIBUTING.md", "CLA.md", "CHANGELOG.md", "ARCHITECTURE.md", "QUICKSTART.md",
@@ -28,7 +29,7 @@ SDIST_TOP_LEVEL = frozenset({"LICENSE", "NOTICE", "README.md", "install.sh", "py
 # Onboarding guide for developers and AI coding assistants (AGENTS.md and llms.txt point here).
 SDIST_DOCS = frozenset({f"docs/guide/{name}.md" for name in (
     "concepts", "request-lifecycle", "code-map", "running", "extending", "troubleshooting",
-    "design", "observability")})
+    "design", "observability", "configuration")})
 SDIST_DOCS = SDIST_DOCS | {
     "docs/assets/stateframe-banner.webp",  # README banner (relative link)
     "docs/assets/observability-dashboard.json",
@@ -147,7 +148,7 @@ SDIST_WHEELHOUSE = frozenset({
     "wheelhouse/tree_sitter_yaml-0.7.2-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
 })
 SDIST_EXAMPLES = frozenset({
-    "examples/discount_bug.script.json", "examples/discount_bug/shop/__init__.py",
+    "examples/stateframe.toml", "examples/discount_bug.script.json", "examples/discount_bug/shop/__init__.py",
     "examples/discount_bug/shop/pricing.py", "examples/discount_bug/tests/test_pricing.py",
     "examples/tiny_site.script.json", "examples/tiny_site/README.md",
     "examples/tiny_site/site/README.md", "examples/tiny_site/tests/test_site.py",
@@ -156,7 +157,7 @@ SDIST_EXAMPLES = frozenset({
     "examples/brief_to_report/report/README.md", "examples/brief_to_report/tests/test_report.py",
 })
 SDIST_FILES = (SDIST_TOP_LEVEL | SDIST_DOCS | SDIST_SCRIPTS | SDIST_TESTS | SDIST_EXAMPLES | SDIST_WHEELHOUSE
-               | {"_build/sf_backend.py", "src/stateframe/THIRD_PARTY_LICENSES.md"})
+               | {"_build/sf_backend.py"} | {f"src/stateframe/{name}" for name in PACKAGE_DATA})
 
 
 def _is_prebuilt_fixture(relative: Path) -> bool:
@@ -218,7 +219,7 @@ def _package_files() -> list[tuple[str, bytes]]:
         relative = path.relative_to(PACKAGE)
         if (path.is_file() and not SKIP_PARTS & set(path.parts)
                 and (path.suffix in {".py", ".json"}
-                     or relative.as_posix() == "THIRD_PARTY_LICENSES.md"
+                     or relative.as_posix() in PACKAGE_DATA
                      or _is_prebuilt_fixture(relative))):
             data = path.read_bytes()
             if relative.as_posix() == "otel/manifest.json":

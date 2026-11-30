@@ -24,6 +24,8 @@ HEADER_MARKER = re.compile(rb"^\s*#\s*(?:SPDX-License-Identifier\s*:|Copyright\b
 # Every non-code package member shipped in the current wheel and source archive has
 # an origin and license record here. Paths are relative to the package directory.
 ASSET_PROVENANCE: dict[str, tuple[str, str]] = {
+    "config/catalog.json": ("Repository-authored configuration catalog", "Root license"),
+    "config/renames.tsv": ("Repository-authored configuration rename table", "Root license"),
     "engine/ENGINE_SOURCE.json": ("Generated source-file manifest", "Root license"),
     "engine/release-manifest.json": ("Generated release manifest", "Root license"),
     "engine/switch-registry.json": ("Generated configuration registry", "Root license"),
@@ -385,6 +387,19 @@ def test_built_wheel_and_sdist_physically_ship_the_legal_files(
     problems = _legal_file_problems(ROOT, broken)
     assert {f"wheel: missing member {member}" for member in wheel_members} <= set(problems)
     assert {f"sdist: missing member {member}" for member in sdist_members} <= set(problems)
+
+
+def test_built_wheel_and_sdist_ship_the_exact_configuration_rename_table(
+    built_artifacts: _BuiltArtifacts,
+) -> None:
+    path = f"{built_artifacts.package}/config/renames.tsv"
+    expected = (ROOT / "src" / path).read_bytes()
+    assert expected
+    with zipfile.ZipFile(built_artifacts.wheel) as wheel:
+        assert wheel.read(path) == expected
+    with tarfile.open(built_artifacts.sdist, "r:gz") as sdist:
+        member = sdist.extractfile(f"{built_artifacts.sdist_root}/src/{path}")
+        assert member is not None and member.read() == expected
 
 
 def test_source_markers_need_inventory_records_and_reject_an_unlisted_header(

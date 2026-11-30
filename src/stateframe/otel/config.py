@@ -12,8 +12,10 @@ from typing import Mapping
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
 
-from . import DETAIL_ENV, DETAIL_FLAGS
+from . import DETAIL_ENV
 from .levels import Levels
+from ..config import catalog
+from ..config.names import TELEMETRY_ENABLED_ENV, legacy_telemetry_veto
 
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:4318"
@@ -41,6 +43,12 @@ _SIGNAL_KEYS = _GENERIC_KEYS | frozenset({"exporter"})
 _TOML_SETTING_ALIASES = {
     "timeout_ms": "max_export_time_milliseconds",
 }
+_PHASE_SPANS_ENV = "OTEL_STATEFRAME_PHASE_SPANS"
+_OPERATOR_SAMPLING = {"sampler": "OTEL_TRACES_SAMPLER", "ratio": "OTEL_TRACES_SAMPLER_ARG"}
+_OPERATOR_TRANSPORT = {
+    "endpoint": "ENDPOINT", "protocol": "PROTOCOL", "compression": "COMPRESSION",
+    "max_export_time_milliseconds": "TIMEOUT",
+}
 _UNSUPPORTED_ENV = frozenset({
     "OTEL_RESOURCE_ATTRIBUTES", "OTEL_RESOURCE_DETECTORS", "TRACEPARENT",
     "OTEL_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT",
@@ -66,6 +74,7 @@ class Settings:
     sample: str | None = None
     sample_ratio: str | None = None
     include_cost: bool | None = None
+    stateframe_config: Path | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -90,7 +99,76 @@ class _InvalidConfig(ValueError):
     pass
 
 
-def resolve(cli: Settings, env: Mapping[str, str], credentials: tuple[str, ...] = ()) -> ConfigResult:
+def _catalog_default(name: str):
+    entry = catalog.by_env(name)
+    if entry is None:
+        raise _InvalidConfig(f"Unknown telemetry setting: {name}")
+    return entry.default
+
+
+def operator_settings(env: Mapping[str, str], path: Path | None, root: Path,
+                      grants: tuple[Path, ...]) -> dict[str, object]:
+    """Load shared configuration at the command boundary, outside the exporter library."""
+    from ..config.names import legacy_carrier_value
+    from ..config.resolver import ConfigError, resolve_for_run
+    from ..engine.kernel_safe_paths import safe_expanduser, safe_home
+    from .authority import config_path_allowed
+
+    if path is not None:
+        try:
+            path = safe_expanduser(path, env).absolute()
+        except RuntimeError as error:
+            raise ConfigError(str(error)) from error
+        if not config_path_allowed(path, root, grants):
+            raise ConfigError("invalid configuration path")
+    # The exporter's environment readers treat empty variables as unset.
+    configured = {name: value for name, value in env.items() if value or not name.startswith("OTEL_")}
+    try:
+        resolved = resolve_for_run({}, configured, Path.cwd(), safe_home(env), path, library=False)
+    except ConfigError:
+        raise
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+    if resolved is None:
+        return {}
+    result = {}
+    for entry in catalog.load():
+        if resolved.sources[entry.key] not in {"config", "user"}:
+            continue
+        if entry.key == "telemetry_export_enabled":
+            result["OTEL_SDK_DISABLED"] = legacy_carrier_value(entry, "OTEL_SDK_DISABLED", resolved.values[entry.key])
+        elif entry.env and entry.env.startswith("OTEL_"):
+            result[entry.env] = resolved.values[entry.key]
+    return result
+
+
+def _with_operator_settings(config: dict, operator: Mapping[str, object]) -> dict:
+    # The exporter's explicitly supplied TOML keeps its existing precedence.
+    detail = {flag: operator[name] for flag, name in DETAIL_ENV.items() if name in operator}
+    sampling = {key: operator[name] for key, name in _OPERATOR_SAMPLING.items() if name in operator}
+    generic = {key: operator[name] for key, suffix in _OPERATOR_TRANSPORT.items()
+               if (name := f"OTEL_EXPORTER_OTLP_{suffix}") in operator}
+    traces = {key: operator[name] for key, suffix in _OPERATOR_TRANSPORT.items()
+              if key not in config.get("otlp", {})
+              and (name := f"OTEL_EXPORTER_OTLP_TRACES_{suffix}") in operator}
+    if "OTEL_TRACES_EXPORTER" in operator:
+        traces["exporter"] = operator["OTEL_TRACES_EXPORTER"]
+    return {**config, **{section: {**fallback, **config.get(section, {})}
+                         for section, fallback in (("detail", detail), ("sampling", sampling),
+                                                   ("otlp", generic), ("traces", traces))}}
+
+
+def operator_carriers() -> set[str]:
+    """Carriers consumed from the shared settings file by the exporter."""
+    transport = {f"{prefix}{suffix}"
+                 for prefix in ("OTEL_EXPORTER_OTLP_", "OTEL_EXPORTER_OTLP_TRACES_")
+                 for suffix in _OPERATOR_TRANSPORT.values()}
+    return {TELEMETRY_ENABLED_ENV, "OTEL_SDK_DISABLED", _PHASE_SPANS_ENV, "OTEL_TRACES_EXPORTER",
+            *DETAIL_ENV.values(), *_OPERATOR_SAMPLING.values(), *transport}
+
+
+def resolve(cli: Settings, env: Mapping[str, str], credentials: tuple[str, ...] = (), *,
+            operator: Mapping[str, object] | None = None) -> ConfigResult:
     """Resolve and validate settings without retaining environment or file text."""
     diagnostics: set[str] = set()
     try:
@@ -99,15 +177,16 @@ def resolve(cli: Settings, env: Mapping[str, str], credentials: tuple[str, ...] 
         for key, value in env.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 raise _InvalidConfig
-        sdk_disabled = _env_true(env.get("OTEL_SDK_DISABLED"))
-        sdk_value = env.get("OTEL_SDK_DISABLED", "")
-        if sdk_value and sdk_value.strip().lower() not in {"true", "false"}:
+        disabled, invalid = _export_control(env, operator)
+        if invalid:
             diagnostics.add("invalid_config")
-        if sdk_disabled:
+        if disabled:
             return ConfigResult(None, "always_on", 1.0,
                                 tuple(sorted(diagnostics)), sdk_disabled=True)
 
         config = _read_config(cli.config) if cli.config is not None else {}
+        if operator:
+            config = _with_operator_settings(config, operator)
         unsupported = any(env.get(name) not in (None, "") for name in _UNSUPPORTED_ENV)
         unsupported = unsupported or _unsupported_standard_settings(env)
         if unsupported:
@@ -126,10 +205,11 @@ def resolve(cli: Settings, env: Mapping[str, str], credentials: tuple[str, ...] 
         traces = _transport_for(cli, env, config, diagnostics) if trace_selector == "otlp" else None
         phase_spans = False
         if traces is not None:
-            phase_value = env.get("OTEL_STATEFRAME_PHASE_SPANS", "").lower()
+            phase_value = env.get(_PHASE_SPANS_ENV, "").lower()
             if phase_value not in {"", "true", "false"}:
                 raise _InvalidConfig
-            phase_spans = phase_value == "true"
+            phase_spans = (phase_value == "true" if phase_value else
+                           (operator or {}).get(_PHASE_SPANS_ENV) is True)
             from .authority import has_application_alias
             if has_application_alias(env, traces, credentials):
                 raise _InvalidConfig
@@ -151,22 +231,23 @@ def _transport_for(cli: Settings, env: Mapping[str, str],
             (env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), True),
             (env.get("OTEL_EXPORTER_OTLP_ENDPOINT"), False),
             (specific.get("endpoint"), True), (generic.get("endpoint"), False),
-            (DEFAULT_ENDPOINT, False),
+            (_catalog_default("OTEL_EXPORTER_OTLP_ENDPOINT"), False),
         ) if candidate not in (None, "")
     )
     endpoint = _normalize_endpoint(endpoint, signal_specific=signal_specific)
     protocol = _choose(cli.protocol,
         env.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"),
         env.get("OTEL_EXPORTER_OTLP_PROTOCOL"), specific.get("protocol"), generic.get("protocol"),
-        "http/protobuf")
+        _catalog_default("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"))
     compression = _choose(cli.compression,
         env.get("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"),
         env.get("OTEL_EXPORTER_OTLP_COMPRESSION"), specific.get("compression"), generic.get("compression"),
-        "none")
+        _catalog_default("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"))
     timeout = _choose(cli.timeout_ms,
         env.get("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"),
         env.get("OTEL_EXPORTER_OTLP_TIMEOUT"),
-        specific.get("max_export_time_milliseconds"), generic.get("max_export_time_milliseconds"), DEFAULT_TIMEOUT_MS)
+        specific.get("max_export_time_milliseconds"), generic.get("max_export_time_milliseconds"),
+        _catalog_default("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"))
 
     if not isinstance(endpoint, str):
         raise _InvalidConfig
@@ -295,7 +376,7 @@ def resolve_detail(cli: Settings, env: Mapping[str, str], table: dict) -> tuple[
                     raise _InvalidConfig
                 value = ambient.lower() == "true"
             else:
-                value = table.get(name, False)
+                value = table.get(name, _catalog_default(env_name))
         if type(value) is not bool:
             raise _InvalidConfig
         flags[name] = value
@@ -318,7 +399,7 @@ def _choose(cli_value, env_specific, env_generic, config_specific, config_generi
 
 
 def _select_selector(cli_value, env_value, config_value) -> str:
-    value = _choose(cli_value, env_value, None, config_value, None, "otlp")
+    value = _choose(cli_value, env_value, None, config_value, None, _catalog_default("OTEL_TRACES_EXPORTER"))
     return value if value in {"otlp", "none"} else "invalid"
 
 
@@ -451,9 +532,9 @@ def _resolve_sampling(cli: Settings, env: Mapping[str, str], config: dict[str, o
     if not isinstance(sampling, dict):
         raise _InvalidConfig
     sampler = _choose(cli.sample, env.get("OTEL_TRACES_SAMPLER"), None,
-                      sampling.get("sampler"), None, "always_on")
+                      sampling.get("sampler"), None, _catalog_default("OTEL_TRACES_SAMPLER"))
     ratio = _choose(cli.sample_ratio, env.get("OTEL_TRACES_SAMPLER_ARG"), None,
-                    sampling.get("ratio"), None, "1")
+                    sampling.get("ratio"), None, _catalog_default("OTEL_TRACES_SAMPLER_ARG"))
     if sampler in {"parentbased_always_on", "parentbased_always_off", "parentbased_traceidratio"}:
         diagnostics.add("unsupported_setting")
         return "always_off", 0.0
@@ -478,8 +559,33 @@ def _unsupported_standard_settings(env: Mapping[str, str]) -> bool:
     return False
 
 
-def _env_true(value: str | None) -> bool:
-    return isinstance(value, str) and value.lower() == "true"
+def _export_control(
+    env: Mapping[str, str], operator: Mapping[str, object] | None = None,
+) -> tuple[bool, bool]:
+    """Return (disabled, invalid), honoring either environment veto before file settings."""
+    legacy = env.get("OTEL_SDK_DISABLED", "")
+    enabled = env.get(TELEMETRY_ENABLED_ENV, "")
+    if not isinstance(enabled, str):
+        raise _InvalidConfig
+    enabled = enabled.strip().lower()
+    if not enabled and not legacy and operator:
+        legacy = operator.get("OTEL_SDK_DISABLED", "")
+    if not isinstance(legacy, str):
+        raise _InvalidConfig
+    disabled, invalid = legacy_telemetry_veto(legacy)
+    if not enabled:
+        return disabled, invalid
+    if enabled in {"true", "1", "yes", "on"}:
+        return disabled, invalid or disabled
+    if enabled in {"false", "0", "no", "off"}:
+        return True, invalid or (bool(legacy) and not disabled)
+    return disabled, True
+
+
+def sdk_disabled(env: Mapping[str, str]) -> bool:
+    """Return the effective SDK veto from either the new or legacy environment name."""
+    disabled, _ = _export_control(env)
+    return disabled
 
 
 def _parse_ascii_int(value: object) -> int:

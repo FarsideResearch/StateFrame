@@ -57,7 +57,9 @@ def launch_host(cli_args):
     from stateframe import cli, runner
 
     runner.datetime = RunDateTime
-    runner.time = RunClock(runner.run, runner.summarize)
+    # Newer releases resolve configuration in run() and start timing in _start_run().
+    start = getattr(runner, "_start_run", runner.run)
+    runner.time = RunClock(start, runner.summarize)
     rng = random.Random(0)
     runner.secrets = SimpleNamespace(token_hex=lambda length: rng.randbytes(length).hex())
 

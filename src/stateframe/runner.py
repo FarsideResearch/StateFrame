@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import builtins
 import codecs
 import hashlib
 import json
@@ -20,14 +21,16 @@ import sys
 import threading
 import tempfile
 import time
-from contextlib import contextmanager
-from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from contextlib import ExitStack, contextmanager
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
+from functools import wraps
 from io import IncrementalNewlineDecoder
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Mapping, Protocol, Sequence, TextIO
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, AbstractSet, Callable, Mapping, Protocol, Sequence, TextIO
 
 from . import (_STARTUP_SPEC_KEY, _STARTUP_SWITCH, _startup_optimization_enabled,
                cache_metrics, outer_checks, outcomes, preflight, profiles, routes,
@@ -52,6 +55,7 @@ from .storage_gc import _fsync_directory, _write_json_atomic
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
 if TYPE_CHECKING:
+    from .config.resolver import Resolved
     from .endpoint import ProviderEpoch
     from .engine.kernel_execution_boundary import Boundary
     from .engine.kernel_hooks import HookSet
@@ -568,6 +572,24 @@ def _wall_deadline(options: RunOptions):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _track_supplied_fields(cls):
+    """Keep explicit host options distinguishable from dataclass defaults."""
+    init = cls.__init__
+    positional = tuple(item.name for item in fields(cls) if item.init and not item.kw_only)
+
+    @wraps(init)
+    def initialize(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        object.__setattr__(self, "_supplied_fields", frozenset(positional[:len(args)]).union(kwargs))
+
+    cls.__init__ = initialize
+    return cls
+
+
+_track_supplied_fields(ToolSettings)
+
+
+@_track_supplied_fields
 @dataclass
 class RunOptions:
     repo: Path
@@ -657,12 +679,18 @@ class RunOptions:
     route_cli: list[str] = field(default_factory=list)
     routes_file: Path | None = None
     _routes: routes.RouteTable | None = field(default=None, init=False, repr=False)
+    _verified_route_models: set[tuple[str, str, str | None]] = field(
+        default_factory=set, init=False, repr=False)
     _route_accounting: dict[str, object] | None = field(default=None, init=False, repr=False)
     _recorded_routes: object = field(default=None, init=False, repr=False)
     _recorded_route_default: dict[str, object] | None = field(default=None, init=False, repr=False)
     _provider_capabilities: dict[str, object] = field(default_factory=dict, init=False, repr=False)
     _provider_route_dialects: dict[str, dict[str, str]] = field(default_factory=dict,
                                                                   init=False, repr=False)
+    config_path: Path | None = None
+    config_user: bool = False
+    _configuration_checked: bool = field(default=False, init=False, repr=False)
+    _configuration: dict | None = field(default=None, init=False, repr=False)
 
 
 TEST_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -741,7 +769,7 @@ def _validate_stateframe_home_paths(run_dir: Path, repo: Path,
 
 
 def _validate_stateframe_home_boundary(options: RunOptions) -> None:
-    profile_environment = profiles.load(options.profile)
+    profile_environment = profiles.recorded_switches(options.profile, options._configuration)
     configured_homes = tuple(
         value for value in (profile_environment.get("STATEFRAME_HOME"),
                             options.extra_env.get("STATEFRAME_HOME"))
@@ -758,7 +786,7 @@ def _stateframe_home_at_start(options: RunOptions) -> Path:
     if ambient:
         home = _resolved_stateframe_home(run_dir)
     else:
-        profile_environment = profiles.load(options.profile)
+        profile_environment = profiles.recorded_switches(options.profile, options._configuration)
         configured = (options.extra_env["STATEFRAME_HOME"]
                       if "STATEFRAME_HOME" in options.extra_env
                       else profile_environment.get("STATEFRAME_HOME"))
@@ -1086,6 +1114,9 @@ HERO_OUTPUT_ENV = "STATEFRAME_HERO_OUTPUT_TOKENS"
 HERO_EXPECTED_OUTPUT_ENV = "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"
 HERO_MIN_OUTPUT_ENV = "STATEFRAME_HERO_MIN_OUTPUT_TOKENS"
 HERO_SIZING_ENV = (HERO_OUTPUT_ENV, HERO_EXPECTED_OUTPUT_ENV, HERO_MIN_OUTPUT_ENV)
+FRAME_CEILING_ENV = "STATEFRAME_CEILING"
+OPERATOR_CONTEXT_SETTINGS = (*CONTEXT_ENV_NAMES, HERO_EXPECTED_OUTPUT_ENV, HERO_OUTPUT_ENV,
+                             HERO_MIN_OUTPUT_ENV, FRAME_CEILING_ENV)
 HERO_SOURCE_EVIDENCE_ENV = "STATEFRAME_HERO_SOURCE_EVIDENCE"
 DEFAULT_HERO_OUTPUT_TOKENS = 48_000
 DEFAULT_HERO_EXPECTED_OUTPUT_TOKENS = 36_000
@@ -1617,13 +1648,19 @@ def _engine_endpoint_size(values: dict[str, str], engine_dir: Path = ENGINE_DIR)
     if not source.is_file():
         return None
     import importlib.util
-    spec = importlib.util.spec_from_file_location("_sf_endpoint_size", source)
+    spec = importlib.util.spec_from_file_location(f"_sf_endpoint_size_{threading.get_ident()}", source)
     module = importlib.util.module_from_spec(spec)
-    saved = {name: os.environ.pop(name) for name in (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV)
-             if name in os.environ}
+    # The engine snapshots os.environ at import. Give only this module the selected
+    # carriers so host validation leaves the process environment untouched.
+    def import_for_resolver(name, *args, **kwargs):
+        if name == "os":
+            return SimpleNamespace(environ=values)
+        return builtins.__import__(name, *args, **kwargs)
+
+    module.__dict__["__builtins__"] = {**vars(builtins), "__import__": import_for_resolver}
     sys.modules[spec.name] = module  # dataclasses resolve their module through sys.modules while loading
     try:
-        spec.loader.exec_module(module)  # its import-time default must not read the user's shell values
+        spec.loader.exec_module(module)
         return module.resolve_endpoint_size(values)
     except ValueError as error:
         raise RunError(str(error)) from None
@@ -1632,21 +1669,21 @@ def _engine_endpoint_size(values: dict[str, str], engine_dir: Path = ENGINE_DIR)
                        f"unset {CONTEXT_TOKENS_ENV} and {PROMPT_BUDGET_ENV} to run with the default sizes") from None
     finally:
         sys.modules.pop(spec.name, None)
-        os.environ.update(saved)
 
 
-def resolve_context(profile_env: dict[str, str] | None = None,
-                    engine_dir: Path = ENGINE_DIR) -> tuple[int, int, str, dict[str, str]]:
+def resolve_context(profile_env: dict[str, str] | None = None, engine_dir: Path = ENGINE_DIR,
+                    *, environment: Mapping[str, str] | None = None) -> tuple[int, int, str, dict[str, str]]:
     """``(slot tokens, prompt budget, how the budget was chosen, env to hand the engine)``.
 
     Pin the output reservation for composed HERO runs before starting the engine."""
     profile_env = profile_env or {}
-    raw = {name: os.environ.get(name, "").strip() or str(profile_env.get(name, "")).strip()
+    ambient = os.environ if environment is None else environment
+    raw = {name: ambient.get(name, "").strip() or str(profile_env.get(name, "")).strip()
            for name in (*CONTEXT_ENV_NAMES, *HERO_SIZING_ENV)}
     supported = engine_switches(engine_dir)
 
     def setting(name, default):
-        return (os.environ.get(name, "").strip() or
+        return (ambient.get(name, "").strip() or
                 str(profile_env.get(name, default)).strip()).lower()
 
     hero_enabled = (
@@ -1680,10 +1717,10 @@ def resolve_context(profile_env: dict[str, str] | None = None,
                        f"({DEFAULT_CONTEXT_TOKENS:,}-token slot, {DEFAULT_PROMPT_BUDGET:,}-token prompt budget); "
                        "unset it to run with those sizes")
     endpoint_values = dict(handed)
-    configured_frame_ceiling = (os.environ.get("STATEFRAME_CEILING", "").strip()
-                                or str(profile_env.get("STATEFRAME_CEILING", "")).strip())
+    configured_frame_ceiling = (ambient.get(FRAME_CEILING_ENV, "").strip()
+                                or str(profile_env.get(FRAME_CEILING_ENV, "")).strip())
     if configured_frame_ceiling and configured_frame_ceiling.lower() != "env":
-        endpoint_values["STATEFRAME_CEILING"] = configured_frame_ceiling
+        endpoint_values[FRAME_CEILING_ENV] = configured_frame_ceiling
     engine_size = _engine_endpoint_size(endpoint_values, engine_dir)
     if engine_size is not None:
         # The engine's own resolver is the one rule (and its refusal text is what the user sees either way).
@@ -1913,7 +1950,8 @@ def _validate_container_launch_options(options: RunOptions) -> None:
     level = (options.mutations if options.mutations is not None else
              options.extra_env.get("STATEFRAME_MUTATIONS",
                  os.environ.get("STATEFRAME_MUTATIONS",
-                                profiles.load(options.profile).get("STATEFRAME_MUTATIONS", "off"))))
+                                profiles.recorded_switches(options.profile, options._configuration)
+                                .get("STATEFRAME_MUTATIONS", "off"))))
     if str(level).strip().lower() != "off" or options.mutation_hooks:
         raise RunError("CONTAINER_MUTATIONS")
     if options._cli_yolo:
@@ -1984,9 +2022,9 @@ def engine_supports_unbounded_steps() -> bool:
         return False
 
 
-def profile_steps(profile: str) -> int:
+def profile_steps(profile: str, configuration: dict | None = None) -> int:
     """The step limit is one switch: the profile's REACT_STEPS."""
-    return int(profiles.load(profile)["REACT_STEPS"])
+    return int(profiles.recorded_switches(profile, configuration)["REACT_STEPS"])
 
 
 def _write_run_spec_atomic(run_dir: Path, spec: dict, *, mode: int | None = None) -> None:
@@ -2143,7 +2181,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if (not isinstance(mode, str) or mode not in {"off", "auto"}
             and (not mode.isascii() or not mode.isdecimal() or int(mode) <= 0)):
         raise RunError("--parallel must be off, auto, or a positive integer")
-    environment = profiles.load(options.profile)
+    environment = _configured_profile(options)
     _apply_operator_reasoning_effort(environment)
     opt_in = resolve_opt_in_switches(parallel_enabled=mode != "off")
     # Byte-wall defaults fill gaps in the profile. EVICTFIX keeps the release's shell opt-in rule.
@@ -2197,7 +2235,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         raise RunError("--protect-tests must be task, all, or off")
     environment.pop("STATEFRAME_PROTECT_TESTS", None)
     if options.max_turns is None:
-        options.max_turns = profile_steps(options.profile)
+        options.max_turns = (profile_steps(options.profile) if options._configuration is None
+                             else int(environment["REACT_STEPS"]))
     if options.max_turns == 0:
         # 0 = no step limit, passed through unchanged as the engine's REACT_STEPS=0. Only an engine that
         # implements it may receive it: on an older engine 0 would mean zero turns, not unlimited.
@@ -2551,6 +2590,16 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
             environment_sources[name] = "ambient:" + name
         elif name in OPT_IN_RUNNER_DEFAULTS:
             environment_sources[name] = "runner:default-" + OPT_IN_RUNNER_DEFAULTS[name]
+    if options._configuration is not None:
+        from .config.catalog import by_env
+
+        for name, value in options._configuration["environment"].items():
+            entry = by_env(name)
+            if entry is None or environment.get(name) != value or name in options.extra_env:
+                continue
+            source = options._configuration["sources"].get(entry.key)
+            if source in ("user", "project", "config"):
+                environment_sources[name] = f"configuration:{source}"
     if options._cache_slot_degraded:
         environment_sources["STATEFRAME_PROMPT_CACHE"] = "runner:optional-pin-degraded"
         environment_sources["SF_PROMPT_CACHE_PIN_DEGRADED_REASON"] = "runner:provider-capability-degradation"
@@ -2561,6 +2610,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if skill_catalog_guidance_omitted:
         environment[WRITE_FIGURES_SENTENCE_SWITCH] = "off"
         environment_sources[WRITE_FIGURES_SENTENCE_SWITCH] = "runner:skill-catalog-admission"
+    from .redaction import redact_url_userinfo
+
     provider_records = _provider_preflight_records(options)
     spec = {
         "schema": "stateframe-run/1",
@@ -2568,12 +2619,13 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "engine_dir": str(ENGINE_DIR),
         "engine_source": profiles.engine_source_summary(),
         "profile": options.profile,
+        **({"configuration": options._configuration} if options._configuration is not None else {}),
         **({"parallel_mode": options.parallel_mode, "parallel_limits": parallel_limits.to_json()}
            if options.parallel_mode != "off" else {}),
         "capabilities": options._capabilities,
         **({"provider_capabilities": provider_records} if provider_records else {}),
-        "chat_url": options.endpoint.chat_url,
-        "model": options.endpoint.model,
+        "chat_url": redact_url_userinfo(options.endpoint.chat_url),
+        "model": redact_url_userinfo(options.endpoint.model),
         "api_key_env": options.endpoint.api_key_env,
         "max_turns": options.max_turns,
         "parent_snapshot": str(run / "parent"),
@@ -2631,7 +2683,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if powerup_selection.active or powerup_selection.skipped:
         spec["powerups"] = powerup_selection.record()
     if options._routes is not None:
-        spec["routes"] = options._routes.public()
+        spec["routes"] = _redacted_route_spec(options._routes, verified_models=options._verified_route_models)
     elif options._route_accounting is not None:
         spec["route_accounting"] = options._route_accounting
     if mcp is not None:
@@ -2891,7 +2943,7 @@ def _select_prompt_cache_slot(
     capabilities = _provider_capabilities_for(
         options.endpoint.chat_url, options.endpoint.api_key(), options,
     )
-    environment = profiles.load(options.profile)
+    environment = _configured_profile(options)
     environment.update(options.extra_env)
     unpinned = options.extra_env.get(
         "STATEFRAME_PROMPT_CACHE_UNPINNED",
@@ -2970,7 +3022,7 @@ def _select_prompt_cache_slot(
     options._cache_slot = slot
     options._cache_slot_selection = selection
     options._cache_slot_reason = reason
-    environment = profiles.load(options.profile)
+    environment = _configured_profile(options)
     environment.update(options.extra_env)
     cache_mode = environment.get("STATEFRAME_PROMPT_CACHE", "off")
     cache_label = "on" if cache_mode == "on" else "off"
@@ -2979,7 +3031,7 @@ def _select_prompt_cache_slot(
 
 def _route_defaults(options: RunOptions) -> dict[str, object]:
     assert options.endpoint is not None
-    switches = profiles.load(options.profile)
+    switches = _configured_profile(options)
     return {
         "endpoint": options.endpoint.base_url, "model": options.endpoint.model,
         "api_key_env": options.endpoint.api_key_env,
@@ -3047,9 +3099,27 @@ def _probe_config_provenance(root: Path, task: str, *,
 
 
 def _resolve_routes(options: RunOptions) -> routes.RouteTable:
+    environment = None
+    if options._configuration is not None and isinstance(options._recorded_routes, dict):
+        # The route table also includes overrides supplied by the original
+        # --route flags, including in records written before they were cataloged.
+        saved_roles = options._recorded_routes.get("roles")
+        if isinstance(saved_roles, dict):
+            environment = dict(os.environ)
+            for name in options._configuration["environment"].keys() & _ROUTE_CARRIERS.keys():
+                role, route_field = _ROUTE_CARRIERS[name]
+                settings = saved_roles.get(role)
+                if isinstance(settings, dict) and route_field in settings:
+                    value = settings[route_field]
+                    if value is None:
+                        environment.pop(name, None)
+                    else:
+                        environment[name] = str(value)
+    snapshot = (options._configuration or {}).get("profile")
+    profile_routes = snapshot["routes"] if snapshot is not None else profiles.load_routes(options.profile)
     table = routes.resolve(_route_defaults(options), cli=options.route_cli, file=options.routes_file,
-                           profile=profiles.load_routes(options.profile), recorded=options._recorded_routes,
-                           recorded_default=options._recorded_route_default)
+                           profile=profile_routes, recorded=options._recorded_routes,
+                           recorded_default=options._recorded_route_default, environ=environment)
     options._route_accounting = routes.accounting_config(table)
     return table
 
@@ -3061,13 +3131,29 @@ def _routed_endpoint(settings: dict[str, object]) -> Endpoint:
                     bool(settings.get("allow_remote")))
 
 
+_QWEN_CODER_ROUTE_ALIAS = re.compile(
+    r"sk-qwen(?:[0-9]{1,2}(?:\.[0-9]{1,2})?-coder-[0-9]{1,3}b|3-coder-30b-a3b-instruct)",
+    re.ASCII | re.IGNORECASE,
+)
+
+
 def _check_routed_model(options: RunOptions, endpoint: Endpoint, role: str, sources: dict,
                         epoch: ProviderEpoch | None) -> bool:
     try:
         probe = _provider_model(options, endpoint, epoch)
     except EndpointError as error:
         raise RunError(f"route {role} {error}; change {role}.endpoint or {role}.model") from None
-    if probe.get("model_found") is not False:
+    model_found = probe.get("model_found")
+    locally_advertised = model_found is True and _is_loopback(endpoint.base_url)
+    # A provider can omit its model listing. Require a whole, recognizable alias
+    # before exempting a key-shaped name from route spec redaction in that case.
+    unlisted_alias = (model_found is None and probe.get("models_listed") is False
+                      and _QWEN_CODER_ROUTE_ALIAS.fullmatch(endpoint.model) is not None)
+    if locally_advertised or unlisted_alias:
+        api_key = endpoint.api_key()
+        if not api_key or api_key not in endpoint.model:
+            options._verified_route_models.add((endpoint.base_url, endpoint.model, endpoint.api_key_env))
+    if model_found is not False:
         return True
     if not (role.partition(" (unit ")[0] == "decide2" and sources.get("model") == "default"):
         raise RunError(f"route {role} endpoint does not serve model {endpoint.model!r}; "
@@ -3078,12 +3164,14 @@ def _check_routed_model(options: RunOptions, endpoint: Endpoint, role: str, sour
 def _probe_routes(options: RunOptions, printer=print, *, resume_roles: dict | None = None,
                   warnings: list[str] | None = None, tokenizer_url: str | None = None) -> None:
     options._provider_route_dialects.clear()
+    options._verified_route_models.clear()
     table = _resolve_routes(options)
     if not table.active:
         options._routes = None
         return
     from .engine.kernel_launch_identity_cost import reasoning_profile
     from .engine.kernel_provider_dialect import origin_of, reasoning_controls_summary
+    from .redaction import redact_url_userinfo
 
     provider_environment = _provider_environment(options)
     selected_profile = reasoning_profile(environ=provider_environment)
@@ -3221,7 +3309,8 @@ def _probe_routes(options: RunOptions, printer=print, *, resume_roles: dict | No
                            f"need {need:,} ({options._prompt_budget:,} prompt + reply). Give {role} a model "
                            f"with a {need:,}-token slot, or run with {CONTEXT_TOKENS_ENV}={size}")
         if not _is_loopback(endpoint.base_url):
-            warning = (f"WARNING: route {role} uses remote endpoint {endpoint.base_url}; "
+            warning = (f"WARNING: route {role} uses remote endpoint "
+                       f"{redact_url_userinfo(endpoint.base_url)}; "
                        "source code will leave the machine")
             if warnings is None:
                 print(warning, file=sys.stderr)
@@ -3256,9 +3345,11 @@ def _probe_routes(options: RunOptions, printer=print, *, resume_roles: dict | No
     table = routes.with_effective_roles(routes.RouteTable(table.roles, table.sources, True, ""))
     options._routes = table
     options._provider_route_dialects.update(provider_routes)
+    from urllib.parse import urlsplit
+
     for role, settings in table.roles.items():
-        from urllib.parse import urlsplit
-        host = urlsplit(str(settings["endpoint"])).netloc
+        safe_endpoint = redact_url_userinfo(str(settings["endpoint"]))
+        host = urlsplit(safe_endpoint).netloc
         locality = "local" if _is_loopback(str(settings["endpoint"])) else "remote"
         slot = f", slot {settings['slot']}" if settings.get("slot") is not None else ""
         inherited = all(source == "default" for source in table.sources[role].values())
@@ -3327,7 +3418,7 @@ def _normalize_pytest_expectations(environment: dict[str, str]) -> None:
 def _provider_environment(options: RunOptions) -> dict[str, str]:
     """Resolve the same operator/profile environment used by the engine."""
     result = dict(os.environ)
-    result.update(profiles.load(options.profile))
+    result.update(_configured_profile(options))
     result.update(resolve_opt_in_switches(
         parallel_enabled=options.parallel_mode != "off"))
     result.update(options.extra_env)
@@ -4845,6 +4936,13 @@ def _time_limit_line(options: RunOptions) -> str:
             "finalization; stop earlier with Ctrl-C")
 
 
+def _resumed_time_allowance(timing: dict) -> float | None:
+    seconds_left = timing.get("seconds_left")
+    if not isinstance(seconds_left, (int, float)) or isinstance(seconds_left, bool):
+        return None
+    return max(float(timing.get("time_allowance_seconds") or seconds_left), float(seconds_left))
+
+
 def _apply_resumed_time_limit(options: RunOptions, resume: dict, started: float,
                               timeout_s: float | None, printer) -> None:
     """Keep the run's own --timeout across a resume.
@@ -4854,17 +4952,16 @@ def _apply_resumed_time_limit(options: RunOptions, resume: dict, started: float,
     the run's whole allowance from now, so a slow replay cannot outlive what the run was given.
     A --timeout passed to resume replaces all of this.
     """
-    seconds_left = resume.get("seconds_left")
     if timeout_s is not None:
         resume.pop("seconds_left", None)
         resume.pop("time_allowance_seconds", None)
         return
-    if not isinstance(seconds_left, (int, float)) or isinstance(seconds_left, bool):
+    allowance = _resumed_time_allowance(resume)
+    if allowance is None:
         return
-    allowance = float(resume.get("time_allowance_seconds") or seconds_left)
-    options.timeout_s = max(allowance, float(seconds_left))
-    options._deadline = started + options.timeout_s
-    printer(f"time limit: this run's --timeout continues with {float(seconds_left):.0f}s left, "
+    options.timeout_s = allowance
+    options._deadline = started + allowance
+    printer(f"time limit: this run's --timeout continues with {resume['seconds_left']:.0f}s left, "
             "counted from the end of replay; stop earlier with Ctrl-C")
 
 
@@ -4879,7 +4976,8 @@ def step_limit_restart_warning(old: int, new: int) -> str:
 
 def _step_limit_line(options: RunOptions) -> str:
     try:
-        steps = options.max_turns if options.max_turns is not None else profile_steps(options.profile)
+        steps = (options.max_turns if options.max_turns is not None else
+                 profile_steps(options.profile, options._configuration))
     except Exception:  # an unreadable profile is reported by the run itself; never fail the banner
         return "step limit: unknown (profile unreadable)"
     source = "--max-turns" if options.max_turns is not None else "profile"
@@ -4888,7 +4986,233 @@ def _step_limit_line(options: RunOptions) -> str:
     return f"step limit: {steps} model turns ({source}); stop any time with Ctrl-C"
 
 
+_ROUTE_CARRIERS = {f"{routes._ENV_PREFIX}{role.upper()}_{route_field.upper()}": (role, route_field)
+                   for role in routes.ROLES for route_field in routes.FIELDS}
+
+
+def _configuration_carriers() -> set[str]:
+    return (set(engine_switches()) | set(SHELL_SETTINGS) | set(USER_ENV)
+            | set(profiles.load(profiles.DEFAULT)) | _ROUTE_CARRIERS.keys()
+            | {"REACT_STEPS", "REACT_SLOT_ID", "REACT_TEMP", "REACT_MAX_OUTPUT_TOKENS",
+               "REACT_REQUEST_TIMEOUT_S", "STATEFRAME_HOME", "STATEFRAME_LOG_LEVEL",
+               REQUIRED_TEST_LEDGER_ENV})
+
+
+def _configuration_record(resolved: Resolved) -> dict:
+    from .config.resolver import run_record
+
+    return run_record(resolved, _configuration_carriers())
+
+
+def _redacted_route_spec(
+    table: routes.RouteTable, *, verified_models: AbstractSet[tuple[str, str, str | None]] = frozenset(),
+) -> dict[str, object]:
+    """Redact embedded credentials from public route values before recording a run."""
+    from .redaction import redact_url_userinfo
+
+    roles = {}
+    for role, settings in table.roles.items():
+        endpoint = settings.get("endpoint")
+        public_settings = dict(settings)
+        for name, value in settings.items():
+            if isinstance(value, str):
+                verified_model = (name == "model" and (endpoint, value, settings.get("api_key_env")) in verified_models)
+                public_settings[name] = redact_url_userinfo(value, verified_model=verified_model)
+        roles[role] = public_settings
+    return {**table.public(), "roles": roles}
+
+
+def _configured_profile(options: RunOptions) -> dict[str, str]:
+    environment = profiles.recorded_switches(options.profile, options._configuration)
+    if options._configuration is not None:
+        supported = engine_switches() | environment.keys()
+        environment.update({name: value for name, value in options._configuration["environment"].items()
+                            if name in supported and name not in HOST_ONLY_SWITCHES})
+    return environment
+
+
+_CONFIG_OPTION_ATTRIBUTES = {
+    "--max-turns": "max_turns", "--timeout": "timeout_s", "--parallel": "parallel_mode",
+    "--parallel-slots": "parallel_slots", "--profile": "profile", "--slot": "slot",
+    "--protect-tests": "protect_tests", "--log-level": "log_level",
+    "--test-cmd": "test_cmd", "--check-cmd": "check_cmd",
+    "--keep-checkpoints": "keep_checkpoints", "--keep-run-env": "keep_run_env",
+    "--check": "checks", "--edit": "edit_paths", "--in-place": "in_place",
+    "--instructions": "instructions", "--runner-kind": "runner_kind",
+    "--protected-test-glob": "protected_test_globs", "--target": "target",
+    "--test-python": "test_python", "--pytest-plugins": "pytest_plugins",
+    "--mutations": "mutations", "--mutation-network": "mutation_network",
+    "--mutation-domain": "mutation_domains", "--mutation-write": "mutation_write",
+    "--mutation-read": "mutation_read", "--mutation-retain": "mutation_retain",
+    "--mutation-audit": "mutation_audit", "--mutation-hook": "mutation_hooks",
+    "--routes": "routes_file", "--hooks": "hooks_files", "--skill": "skills",
+    "--powerup": "powerup_requests", "--powerups": "no_powerups",
+    "--project-hooks": "no_project_hooks",
+}
+_CONFIG_TOOL_ATTRIBUTES = {
+    "--shell": "shell", "--shell-ask": "shell_ask", "--shell-network": "shell_network",
+    "--shell-allow": "shell_allow", "--shell-deny": "shell_deny", "--shell-read": "shell_read",
+    "--run-env": "run_env", "--git-tool": "git_tool", "--web": "web", "--web-allow": "web_allow",
+    "--tools": "tools_files", "--mcp": "mcp_files",
+}
+_INVERTED_OPTIONS = {"--powerups", "--project-hooks"}
+
+
+def _library_flags(options: RunOptions) -> dict[str, object]:
+    defaults = RunOptions(options.repo, options.task, None)
+    flags = {flag: not value if flag in _INVERTED_OPTIONS else value
+             for flag, attr in _CONFIG_OPTION_ATTRIBUTES.items()
+             if (value := getattr(options, attr)) != getattr(defaults, attr) or attr in options._supplied_fields}
+    for flag, attr in _CONFIG_TOOL_ATTRIBUTES.items():
+        value = getattr(options.tool_settings, attr)
+        if (value == getattr(defaults.tool_settings, attr)
+                and attr not in getattr(options.tool_settings, "_supplied_fields", ())):
+            continue
+        if flag in {"--tools", "--mcp"}:
+            value = [item["path"] for item in value]
+        flags[flag] = list(value) if isinstance(value, tuple) else value
+    if "--hooks" in flags:
+        flags["--hooks"] = [os.fspath(path) for path in options.hooks_files]
+    for flag in ("--skill", "--powerup"):
+        if flag in flags:
+            flags[flag] = list(flags[flag])
+    if options.route_cli:
+        flags["--route"] = options.route_cli
+    if options.parallel_cli:
+        from .engine.kernel_parallel_records import PARALLEL_LIMIT_OPTIONS
+
+        flags.update({PARALLEL_LIMIT_OPTIONS.get(flag, {}).get("flag", flag): value
+                      for flag, value in options.parallel_cli.items() if value is not None})
+    if options.endpoint is not None:
+        flags.update({"--endpoint": options.endpoint.base_url, "--model": options.endpoint.model})
+        if options.endpoint.api_key_env is not None:
+            flags["--api-key-env"] = options.endpoint.api_key_env
+    return flags
+
+
+def _apply_library_options(options: RunOptions, resolved: Resolved, flags: Mapping[str, object]) -> None:
+    from .config import catalog
+
+    tool_changes = {}
+    for key, entry in catalog.by_key().items():
+        if resolved.sources[key] not in {"env", "config", "project", "user"}:
+            continue
+        value = resolved.values[key]
+        for flag in (entry.cli, *entry.old_cli):
+            if flag in _CONFIG_OPTION_ATTRIBUTES:
+                if flag in _INVERTED_OPTIONS:
+                    value = not value
+                elif flag == "--routes":
+                    value = safe_expanduser(Path(value))
+                elif flag == "--hooks":
+                    value = tuple(safe_expanduser(Path(path)).resolve() for path in value)
+                elif flag in {"--skill", "--powerup"}:
+                    value = tuple(value)
+                setattr(options, _CONFIG_OPTION_ATTRIBUTES[flag], value)
+                break
+            if flag in _CONFIG_TOOL_ATTRIBUTES:
+                if flag in {"--tools", "--mcp"}:
+                    value = tuple({"path": str(safe_expanduser(Path(path)).resolve()), "digest": "pending"}
+                                  for path in value)
+                elif isinstance(value, list):
+                    value = tuple(value)
+                tool_changes[_CONFIG_TOOL_ATTRIBUTES[flag]] = value
+                break
+    if tool_changes.get("shell") == "off" and "run_env" not in tool_changes and "--run-env" not in flags:
+        tool_changes["run_env"] = False
+    if tool_changes:
+        options.tool_settings = replace(options.tool_settings, **tool_changes)
+
+
+def _with_extra_env_carriers(options: RunOptions, environment: Mapping[str, str]) -> RunOptions:
+    if not options.extra_env:
+        return options
+    from .config import catalog, names
+    from .config.resolver import ConfigError
+
+    aliases = {entry.env: entry.old_env for entry in catalog.load()
+               if entry.old_env and entry.env in options.extra_env}
+    supported = engine_switches() if aliases else frozenset()
+    if aliases and options._configuration is None:
+        names.check_aliases(options.extra_env, {})
+    extra = {}
+    for name, value in options.extra_env.items():
+        carrier = name
+        if name in aliases:
+            carrier = next((candidate for candidate in (name, *aliases[name]) if candidate in supported), None)
+            if carrier is None:
+                raise ConfigError(f"{name} has no supported engine environment variable")
+        extra[carrier] = environment.get(carrier, value)
+    if extra == options.extra_env:
+        return options
+    options = copy(options)
+    options.extra_env = extra
+    return options
+
+
 def run(options: RunOptions, printer=print) -> dict[str, object]:
+    from .config import configuration_lock
+    from .config.resolver import alias_carriers
+
+    if not (options._configuration or options.config_path is not None or options.config_user):
+        with configuration_lock.shared():
+            if not alias_carriers(os.environ, None if options._configuration_checked else {}):
+                return _start_run(_with_extra_env_carriers(options, {}), printer)
+    with configuration_lock:
+        return _run_with_configuration(options, printer)
+
+
+def _run_with_configuration(options: RunOptions, printer) -> dict[str, object]:
+    from .config import names
+    from .config.resolver import alias_carriers, carrier_scope, resolve_for_run
+
+    if options._configuration_checked:
+        record = options._configuration or {}
+        environment = {**alias_carriers(os.environ), **record.get("environment", {})}
+        with carrier_scope(environment):
+            return _start_run(_with_extra_env_carriers(options, record.get("environment", {})), printer)
+
+    if options.config_path is None and not options.config_user:
+        with carrier_scope(alias_carriers(os.environ, {})):
+            return _start_run(_with_extra_env_carriers(options, {}), printer)
+    cli = _library_flags(options)
+    # Library callers supply typed options. The flags above are adapter names,
+    # so only actual environment or command-line aliases should emit warnings.
+    canonical = {names.canonical_cli(flag)[0]: value for flag, value in cli.items()}
+    path = safe_expanduser(options.config_path).absolute() if options.config_path is not None else None
+    resolved = resolve_for_run(canonical, os.environ, options.repo,
+                               safe_home() if options.config_user else None, path,
+                               library=not options.config_user, extra_env=options.extra_env)
+    if resolved is None:
+        with carrier_scope(alias_carriers(os.environ, {})):
+            return _start_run(_with_extra_env_carriers(options, {}), printer)
+
+    from .config import catalog
+
+    options = copy(options)
+    _apply_library_options(options, resolved, cli)
+    options._configuration = _configuration_record(resolved)
+    environment = options._configuration["environment"]
+    options = _with_extra_env_carriers(options, environment)
+    with carrier_scope({**alias_carriers(os.environ), **environment}):
+        endpoint = {entry.cli: resolved.values[key] for key, entry in catalog.by_key().items()
+                    if entry.cli in {"--endpoint", "--model", "--api-key-env",
+                                     "--endpoint-key-environment-variable"}
+                    and (entry.cli in {"--endpoint", "--model"}
+                         or resolved.sources[key] not in {"profile", "default"})}
+        key_env = endpoint.get("--endpoint-key-environment-variable", endpoint.get("--api-key-env"))
+        if options.endpoint is None:
+            url = endpoint.get("--endpoint") or os.environ.get("STATEFRAME_ENDPOINT")
+            model = endpoint.get("--model") or os.environ.get("STATEFRAME_MODEL")
+            options.endpoint = Endpoint.from_args(url, model, key_env)
+        elif key_env is not None and options.endpoint.api_key_env != key_env:
+            if key_env not in os.environ:
+                raise RunError(f"{key_env} is not set in the environment")
+            options.endpoint = replace(options.endpoint, api_key_env=key_env)
+        return _start_run(options, printer)
+
+
+def _start_run(options: RunOptions, printer=print) -> dict[str, object]:
     _validate_container_launch_options(options)
     if options._execution_boundary is not None:
         from .engine import kernel_execution_boundary
@@ -4905,7 +5229,7 @@ def run(options: RunOptions, printer=print) -> dict[str, object]:
         elif "STATEFRAME_MUTATIONS" in os.environ:
             level = os.environ["STATEFRAME_MUTATIONS"]
         else:
-            level = profiles.load(options.profile).get("STATEFRAME_MUTATIONS", "off")
+            level = profiles.recorded_switches(options.profile, options._configuration).get("STATEFRAME_MUTATIONS", "off")
         requested = str(level).strip().lower() != "off" or bool(options.mutation_hooks)
         if requested:
             from .mutate_host import mutation_platform_error
@@ -4920,7 +5244,7 @@ def run(options: RunOptions, printer=print) -> dict[str, object]:
     try:
         with _wall_deadline(options):
             options._context_tokens, options._prompt_budget, how, options._context_env = resolve_context(
-                {**profiles.load(options.profile), **options.extra_env})
+                {**_configured_profile(options), **options.extra_env})
             options._context_display = how
             options._send1_wave4 = _startup_optimization_enabled()
             with _sigterm_as_interrupt():
@@ -5037,23 +5361,53 @@ def _require_resume_host_authorization(run_dir: Path, granted: bool) -> None:
         raise resume_module.ResumeRefused("this run did not record host authorization")
 
 
+def _restore_run_configuration(resume):
+    @wraps(resume)
+    def restore(run_dir: Path, *, endpoint_url: str | None = None, api_key_env: str | None = None, **kwargs):
+        from .config import configuration_lock
+
+        with configuration_lock, ExitStack() as scope:
+            run_dir = Path(run_dir).resolve()
+            try:
+                spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                spec = {}
+            record = spec.get("configuration") if isinstance(spec, dict) else None
+            if record is not None:
+                from .config.resolver import carrier_scope, changed_files, recorded_environment
+
+                try:
+                    environment = recorded_environment(record, _configuration_carriers())
+                except ValueError as error:
+                    raise resume_module.ResumeRefused(str(error)) from error
+                for path in changed_files(record):
+                    print(f"configuration file changed: {path}. Using the recorded settings.", file=sys.stderr)
+                scope.enter_context(carrier_scope(environment))
+
+            if (endpoint_url or api_key_env) and isinstance(spec, dict) and spec.get("chat_url") and spec.get("model"):
+                kwargs["endpoint"] = Endpoint.from_args(
+                    endpoint_url or spec["chat_url"].removesuffix(CHAT_SUFFIX),
+                    kwargs.get("model") or spec["model"], api_key_env or spec.get("api_key_env"))
+            return resume(run_dir, _recorded_spec=spec, **kwargs)
+
+    return restore
+
+
+@_restore_run_configuration
 def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: int | None = None,
                 timeout_s: float | None = None, quiet: bool = False, model: str | None = None,
                 keep_checkpoints: bool = False, keep_run_env: bool = False, replay_external: bool = False,
                 route_cli: list[str] | None = None, routes_file: Path | None = None,
                 _yolo_cli: bool = False, host_authorization: bool = False,
                 _execution_boundary: Boundary | None = None,
+                _recorded_spec: object = None,
                 printer=print) -> dict[str, object]:
     """Continue an interrupted run in place (see ``stateframe.resume``).
 
     ``model`` continues under another model NAME the endpoint serves (the same weights listed differently,
     e.g. after moving servers); without it the run's own model name is required.
     """
-    run_dir = Path(run_dir).resolve()
-    try:
-        recorded_spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        recorded_spec = {}
+    recorded_spec = _recorded_spec
     recorded_boundary = (recorded_spec.get("execution_boundary")
                          if isinstance(recorded_spec, dict) else None)
     if (_execution_boundary is not None
@@ -5103,6 +5457,16 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
     state = resume_module.assess(run_dir, max_turns=max_turns, model=model,
                                  replay_external=replay_external)
     spec: dict = state["spec"]  # type: ignore[assignment]
+    if isinstance(recorded_spec, dict) and spec.get("configuration") != recorded_spec.get("configuration"):
+        raise resume_module.ResumeRefused("the recorded configuration changed during resume")
+    configured_timeout = resume_module.configured_run_timeout(spec)
+    configured_timing = state.get("configured_timing", {})
+    effective_timeout = timeout_s
+    if effective_timeout is None:
+        # An earlier resume can replace the configured allowance before recording more sends.
+        effective_timeout = _resumed_time_allowance(configured_timing)
+        if effective_timeout is None:
+            effective_timeout = configured_timing.get("time_allowance_seconds", configured_timeout)
     if "powerups" in spec:
         from . import powerups
         try:
@@ -5237,7 +5601,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
         in_place=bool(spec.get("in_place")), profile=str(spec.get("profile") or profiles.DEFAULT),
         parallel_mode=str(spec.get("parallel_mode", "off")),
         python=str((spec.get("capabilities") or {}).get("python") or sys.executable),
-        timeout_s=timeout_s, quiet=quiet, test_env={k: environment[k] for k in keys if k in environment},
+        timeout_s=effective_timeout, quiet=quiet, test_env={k: environment[k] for k in keys if k in environment},
          pytest_plugins=environment.get("STATEFRAME_TASK_PYTEST_PLUGINS"),
          keep_checkpoints=keep_checkpoints, keep_run_env=keep_run_env,
          allow_source_tree=bool(spec.get("allow_source_tree", False)))
@@ -5247,16 +5611,17 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
     options._stateframe_home_identity = current_identity
     options._send1_wave4 = spec.get(_STARTUP_SPEC_KEY) is True
     options._resuming = True
+    options._configuration = spec.get("configuration")
     options.route_cli = route_cli or []
     options.routes_file = routes_file
     if "tool_settings" in spec:
         options.tool_settings = settings
-    options._deadline = started + timeout_s if timeout_s is not None else None
+    options._deadline = started + effective_timeout if effective_timeout is not None else None
     try:
         with _wall_deadline(options), _sigterm_as_interrupt():
             # A run that had a --timeout prints the time it has left once its attempt is archived.
-            if timeout_s is not None or resume_module.replay_tape.recorded_countdown_window(
-                    run_dir / "wire") is None:
+            if timeout_s is not None or ("seconds_left" not in configured_timing and
+                    resume_module.replay_tape.recorded_countdown_window(run_dir / "wire") is None):
                 printer(_time_limit_line(options))
             printer(_step_limit_line(options))
             options.endpoint.check_locality()
@@ -5353,7 +5718,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                 printer(step_limit_restart_warning(int(spec["max_turns"]), int(state["max_turns"])))
             previous = resume_module.archive_attempt(
                 state, ENGINE_DIR, use_checkpoint=checkpoint_eligible and not checkpoint_skipped,
-                replay_external=replay_external)
+                replay_external=replay_external, timeout_override_s=timeout_s)
             spec = _resume_spec(run_dir, endpoint)
             if checkpoint_skipped:
                 spec["resume"]["checkpoint"] = {"status": "skipped", "reason": checkpoint_skip_reason}
@@ -5365,7 +5730,10 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             if options._routes is not None:
                 spec["routes"] = options._routes.public()
             _compose_resume_route_changes(spec, route_changes)
-            _apply_resumed_time_limit(options, spec["resume"], started, timeout_s, printer)
+            if configured_timeout is None or timeout_s is None:
+                _apply_resumed_time_limit(options, spec["resume"], started, timeout_s, printer)
+            if effective_timeout is not None and options.timeout_s != effective_timeout:
+                signal.setitimer(signal.ITIMER_REAL, _remaining(options))
             _write_run_spec_atomic(run_dir, spec)
             # The cache slot stays the one the run started with: it is part of the request bytes.
             slot = spec.get("prompt_cache_slot") or {}
@@ -5438,7 +5806,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             printer(f"checkpoint restore refused ({refused}); falling back to replaying the run")
             state["attempt"] = int(state["attempt"]) + 1
             resume_module.archive_attempt(state, ENGINE_DIR, use_checkpoint=False, tape_from=previous,
-                                          replay_external=replay_external)
+                                          replay_external=replay_external, timeout_override_s=timeout_s)
             spec = _resume_spec(run_dir, endpoint)
             if options._routes is not None:
                 spec["routes"] = options._routes.public()
