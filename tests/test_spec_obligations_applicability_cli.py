@@ -344,7 +344,7 @@ def test_author_wire_uses_property_labels(tmp_path):
     )
     assert "property catalog.SchemaCatalog.version: int" in prompt
     assert "property catalog.SchemaCatalog.columns: tuple[str, ...]" in prompt
-    assert "def catalog.SchemaCatalog.set_version(self, version) -> None" in prompt
+    assert "def catalog.SchemaCatalog.set_version(self, version: int) -> None" in prompt
     assert "def catalog.SchemaCatalog.version(" not in prompt
     assert "def catalog.SchemaCatalog.columns(" not in prompt
     assert "private implementation sentinel" not in prompt

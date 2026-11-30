@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.4 (2026-11-30)
+
+- Independent acceptance-test authors receive declared Python input types and the argument order of public functions and methods. This helps generated tests construct valid inputs before exercising project behavior. An ellipsis marks function and method parameter defaults.
+
 ## 0.11.3 (2026-11-30)
 
 - A run that exhausts its wall-clock budget records `DEADLINE_EXCEEDED`. Its CLI message shows how to continue with more time. Tool and decision limits retain their own stop reasons.
