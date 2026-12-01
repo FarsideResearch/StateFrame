@@ -1175,3 +1175,166 @@ def test_collection_error_keeps_failing_submodule_and_exception(tmp_path):
 
     assert module == "stateframe.broken"
     assert "ModuleNotFoundError: No module named 'stateframe.broken'" in summary
+
+
+def test_final_delivery_rechecks_when_engine_deadline_prevented_child_start(
+        tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "run" / "journal.jsonl",
+                            {"entry": {"path": "src/stateframe/__init__.py"}})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, _root, env, **_options: (
+            command, {**env, "HOME": str(home), "STATEFRAME_HOME": isolated_stateframe_home()}))
+    monkeypatch.setattr(
+        final_delivery, "_remaining_check_time",
+        lambda *, terminal: 5.0 if terminal else 0.0)
+    child_runs: list[list[str]] = []
+
+    def complete_child(command, **_options):
+        child_runs.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(final_delivery.subprocess, "run", complete_child)
+
+    failure = final_delivery._run_product_check(runtime)
+
+    assert failure["status"] == "timeout"
+    assert failure.get("retryable_terminal_check") is True
+    assert child_runs == [], "the engine deadline should prevent the first child from starting"
+    state = final_delivery._state(runtime)
+    state["timed_out"] = True
+    state["latest_failure"] = failure
+
+    assert final_delivery.close_before_done(runtime, [], 1) is None
+    assert child_runs == [], "done closure should leave the reserve for final submission"
+
+    final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
+
+    deliveries = [fields for kind, fields in runtime.journal.events
+                  if kind == "final_delivery_import"]
+    assert len(child_runs) == 1, "the terminal import check should use the remaining allowance"
+    assert len(deliveries) == 1
+    assert deliveries[0]["status"] == "passed"
+    assert deliveries[0]["action"] == "deliver_candidate"
+
+
+def test_final_check_imports_modules_below_implicit_namespace_subpackages(
+        tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    namespace_package = package / "engine"
+    namespace_package.mkdir()
+    (package / "permissions.py").write_text("Permission = object\n", encoding="utf-8")
+    (namespace_package / "kernel_test_python.py").write_text(
+        "from ..permissions import Decision\n", encoding="utf-8")
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"}, "test_file_paths": []})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "failed", result
+    assert result["failing_module"] == "stateframe.engine.kernel_test_python", result
+    assert "ImportError" in result["error"]
+
+
+def test_final_check_skips_unselected_tests_inside_product_package(
+        tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    package_tests = package / "tests"
+    package_tests.mkdir()
+    (package_tests / "__init__.py").write_text("\n", encoding="utf-8")
+    (package_tests / "test_private.py").write_text(
+        "import unavailable_test_only_dependency\n", encoding="utf-8")
+    visible_test = root / "tests" / "test_visible.py"
+    visible_test.parent.mkdir()
+    visible_test.write_text("def test_visible():\n    assert True\n", encoding="utf-8")
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"},
+         "public_check_paths": ["tests/test_visible.py"],
+         "test_file_paths": ["tests/test_visible.py"]})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "passed", result
+    assert result["visible_test_paths"] == ["tests/test_visible.py"]
+
+
+def test_final_check_continues_after_package_entrypoint_exits_zero(
+        tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    (package / "__init__.py").write_text(
+        "import sys\nsys.exit(0)\n", encoding="utf-8")
+    (package / "models.py").write_text("VALUE = missing_name\n", encoding="utf-8")
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"}, "test_file_paths": []})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "failed", result
+    assert result["failing_module"] == "stateframe.models", result
+    assert "NameError" in result["error"]
+
+
+def test_nested_pytest_config_is_eligible_and_checkpointed(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _check_tree(root)
+    visible_test = root / "backend" / "tests" / "test_visible.py"
+    visible_test.parent.mkdir(parents=True)
+    visible_test.write_text("def test_visible():\n    assert True\n", encoding="utf-8")
+    nested_config = root / "backend" / "pytest.ini"
+    valid_config = "[pytest]\ntestpaths = tests\n"
+    nested_config.write_text(valid_config, encoding="utf-8")
+    run_root = tmp_path / "run"
+    runtime = _GuardRuntime(
+        root, run_root / "worker" / "measurement" / "attempt" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"},
+         "public_check_paths": ["backend/tests/test_visible.py"],
+         "test_file_paths": ["backend/tests/test_visible.py"],
+         "_bridge_capture": str(run_root / "worker" / "candidates")})
+    record = {"step": 1, "changes": [{"path": "backend/pytest.ini", "role": "harness"}]}
+
+    eligible = final_delivery._eligible_changes(runtime, record)
+    state = final_delivery._state(runtime)
+    state["paths"].update(eligible)
+    checkpoint_id = final_delivery._capture_checkpoint(runtime, state, record)
+
+    assert eligible == {"backend/pytest.ini"}
+    assert checkpoint_id is not None
+    checkpoint = state["store"].get(checkpoint_id)
+    assert checkpoint is not None
+    assert "backend/pytest.ini" in checkpoint.manifest.paths
+
+    nested_config.write_text("[pytest\n", encoding="utf-8")
+    restored_id, restore_status = final_delivery._restore_checkpoint(runtime, state)
+
+    assert restored_id == checkpoint_id
+    assert restore_status == "ACTIVATED"
+    assert nested_config.read_text(encoding="utf-8") == valid_config

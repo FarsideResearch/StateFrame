@@ -86,6 +86,26 @@ def _visible_tests(runtime: object, root: Path) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
+def _pytest_config_paths(root: Path, visible_tests: Sequence[str]) -> set[str]:
+    directories = {Path(".")}
+    for test_path in visible_tests:
+        parent = Path(test_path).parent
+        while parent.parts:
+            directories.add(parent)
+            parent = parent.parent
+    paths: set[str] = set()
+    for directory in directories:
+        for name in _PYTEST_CONFIGS:
+            candidate = directory / name
+            try:
+                if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+                    continue
+            except OSError:
+                continue
+            paths.add(candidate.as_posix())
+    return paths
+
+
 def _target_module(root: Path, runtime: object) -> str | None:
     owner = getattr(runtime, "owner", None)
     row = getattr(owner, "task_row", {})
@@ -263,11 +283,12 @@ def _run_check(
     interpreter = selected_test_python()
     import_paths = [str(path) for path in import_roots]
     import_code = "\n".join((
-        "import builtins, importlib, importlib.util, json, pkgutil, sys",
+        "import builtins, importlib, importlib.util, json, os, pkgutil, sys, types",
         f"sys.path[:0] = {import_paths!r}",
         f"_package_name = {module!r}",
         "_active_module = _package_name",
         "_last_failure_reported = False",
+        "_failures = []",
         "def _report(_event, _module_name, _error=None):",
         "    global _last_failure_reported",
         "    _record = {'stateframe_final_delivery_import': {'event': _event, 'module': _module_name}}",
@@ -284,19 +305,46 @@ def _run_check(
         "            _selected = _candidate",
         "        _traceback = _traceback.tb_next",
         "    return _selected",
+        "def _record_failure(_name, _error):",
+        "    _report('failed', _failure_module(_error, _name), _error)",
+        "    _failures.append((_name, type(_error).__name__))",
+        "def _package_fallback(_name, _spec):",
+        "    if _spec is None or _spec.submodule_search_locations is None: return None",
+        "    _module = types.ModuleType(_name)",
+        "    _module.__package__ = _name",
+        "    _module.__path__ = list(_spec.submodule_search_locations)",
+        "    _module.__spec__ = _spec",
+        "    _module.__loader__ = _spec.loader",
+        "    sys.modules[_name] = _module",
+        "    return _module",
+        "def _is_test_module(_name):",
+        "    _parts = _name.split('.')[1:]",
+        "    return any(_part.lower() in ('test', 'tests', 'testing') or _part.lower().startswith('test_') or _part.lower().endswith('_test') for _part in _parts)",
+        "def _namespace_packages(_root_name, _root_paths):",
+        "    _names = set()",
+        "    for _root_path in _root_paths:",
+        "        for _base, _directories, _files in os.walk(_root_path):",
+        "            _directories[:] = [_directory_name for _directory_name in _directories if not _directory_name.startswith('.') and _directory_name != '__pycache__' and _directory_name.lower() not in ('test', 'tests', 'testing') and not _directory_name.lower().startswith('test_') and not _directory_name.lower().endswith('_test')]",
+        "            if not any(_filename.endswith('.py') and (_filename == '__init__.py' or (not _filename.lower().startswith('test_') and not _filename.lower().endswith('_test.py'))) for _filename in _files): continue",
+        "            _relative = os.path.relpath(_base, _root_path)",
+        "            if _relative == '.': continue",
+        "            _parts = _relative.split(os.sep)",
+        "            for _count in range(1, len(_parts) + 1):",
+        "                _names.add(_root_name + '.' + '.'.join(_parts[:_count]))",
+        "    return _names",
         "_original_import = builtins.__import__",
-        "def _tracked_import(_name, _globals=None, _locals=None, _fromlist=(), _level=0):",
+        "def _tracked_import(name, globals=None, locals=None, fromlist=(), level=0):",
         "    global _active_module",
-        "    _candidate = _name",
-        "    if _level and isinstance(_globals, dict):",
-        "        _package = _globals.get('__package__')",
+        "    _candidate = name",
+        "    if level and isinstance(globals, dict):",
+        "        _package = globals.get('__package__')",
         "        if isinstance(_package, str) and _package:",
-        "            try: _candidate = importlib.util.resolve_name('.' * _level + _name, _package)",
+        "            try: _candidate = importlib.util.resolve_name('.' * level + name, _package)",
         "            except (ImportError, ValueError): pass",
         "    if _candidate == _package_name or _candidate.startswith(_package_name + '.'):",
         "        _active_module = _candidate",
         "        _report('starting', _candidate)",
-        "    return _original_import(_name, _globals, _locals, _fromlist, _level)",
+        "    return _original_import(name, globals, locals, fromlist, level)",
         "builtins.__import__ = _tracked_import",
         "def _import_one(_name):",
         "    global _active_module",
@@ -304,13 +352,36 @@ def _run_check(
         "    _report('starting', _name)",
         "    try: return importlib.import_module(_name)",
         "    except BaseException as _error:",
-        "        _report('failed', _failure_module(_error, _name), _error)",
-        "        raise",
+        "        _record_failure(_name, _error)",
+        "        try: _spec = importlib.util.find_spec(_name)",
+        "        except (ImportError, ValueError, AttributeError): _spec = None",
+        "        return _package_fallback(_name, _spec)",
+        "def _walk_package(_root_name, _root_package):",
+        "    _pending = []",
+        "    _root_path = getattr(_root_package, '__path__', ())",
+        "    if _root_path: _pending.append((_root_name, list(_root_path)))",
+        "    # walk_packages imports a package before callers can exclude tests; supplement iter_modules for implicit namespaces.",
+        "    _namespace_names = _namespace_packages(_root_name, list(_root_path)) if _root_path else set()",
+        "    _visited = set()",
+        "    while _pending:",
+        "        _parent_name, _paths = _pending.pop(0)",
+        "        try: _entries = {_entry.name: (_entry.ispkg, _entry) for _entry in pkgutil.iter_modules(_paths, _parent_name + '.')}",
+        "        except BaseException as _error:",
+        "            _record_failure(_parent_name, _error)",
+        "            continue",
+        "        for _name in _namespace_names:",
+        "            if _name.rpartition('.')[0] == _parent_name: _entries.setdefault(_name, (True, None))",
+        "        for _name, (_is_package, _info) in sorted(_entries.items()):",
+        "            if _name in _visited or _is_test_module(_name): continue",
+        "            _visited.add(_name)",
+        "            _child = _import_one(_name)",
+        "            if _is_package:",
+        "                _child_path = getattr(_child, '__path__', ())",
+        "                if _child_path: _pending.append((_name, list(_child_path)))",
         "try:",
         "    _package = _import_one(_package_name)",
-        "    if hasattr(_package, '__path__'):",
-        "        for _info in pkgutil.walk_packages(_package.__path__, _package_name + '.'):",
-        "            _import_one(_info.name)",
+        "    _walk_package(_package_name, _package)",
+        "    if _failures: raise RuntimeError('one or more package modules failed to import')",
         "    _report('passed', _package_name)",
         "except BaseException as _error:",
         "    if not _last_failure_reported: _report('failed', _failure_module(_error, _active_module), _error)",
@@ -323,6 +394,7 @@ def _run_check(
                     + "; import pytest; raise SystemExit(pytest.main(" + repr(collect_args) + "))")
     collect_command = [interpreter, "-c", collect_code]
     results: dict[str, object] = {"import": None, "collect": None}
+    child_timed_out = False
     check_deadline = monotonic() + timeout_budget
     run_remaining = _remaining_check_time(terminal=terminal)
     if run_remaining is not None:
@@ -363,6 +435,7 @@ def _run_check(
         if timeout <= 0:
             results[phase] = {
                 "status": "timeout", "module": module if phase == "import" else "pytest_collection",
+                "child_started": False,
                 "summary": f"{phase} check timed out before a bounded check could start",
             }
             break
@@ -375,6 +448,7 @@ def _run_check(
             if timeout <= 0:
                 results[phase] = {
                     "status": "timeout", "module": module if phase == "import" else "pytest_collection",
+                    "child_started": False,
                     "summary": f"{phase} check timed out while preparing its restricted child",
                 }
                 break
@@ -383,14 +457,15 @@ def _run_check(
                 text=True, timeout=timeout, check=False,
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
-            passed = completed.returncode == 0
             protocol = _protocol(completed.stdout)
             failure_record = next((row for row in reversed(protocol)
                                    if row.get("event") == "failed"), None)
             progress_record = next((row for row in reversed(protocol)
                                     if row.get("event") == "starting"), None)
+            passed = completed.returncode == 0 and failure_record is None
             results[phase] = {
                 "status": "passed" if passed else "failed",
+                "child_started": True,
                 "module": (None if passed else
                            failure_record.get("module") if failure_record is not None else
                            _module_from_output(output, root, import_roots,
@@ -400,11 +475,13 @@ def _run_check(
                             if failure_record is not None else _last_error(output, phase=phase)),
             }
         except subprocess.TimeoutExpired as error:
+            child_timed_out = True
             protocol = _protocol(error.stdout)
             progress_record = next((row for row in reversed(protocol)
                                     if row.get("event") == "starting"), None)
             results[phase] = {
                 "status": "timeout",
+                "child_started": True,
                 "module": (str(progress_record.get("module"))
                            if phase == "import" and progress_record is not None
                            and progress_record.get("module") else
@@ -417,6 +494,7 @@ def _run_check(
         except (OSError, RuntimeError) as error:
             results[phase] = {
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
+                "child_started": False,
                 "summary": f"{phase} check sandbox could not start: {type(error).__name__}",
             }
     if (isinstance(results.get("import"), Mapping)
@@ -432,6 +510,7 @@ def _run_check(
     primary_failure = timed_out or (failures[0] if failures else None)
     return {
         "status": "timeout" if timed_out is not None else "failed" if failures else "passed",
+        "retryable_terminal_check": timed_out is not None and not child_timed_out,
         "failing_module": primary_failure.get("module") if primary_failure else None,
         "error": primary_failure.get("summary") if primary_failure else "",
         "checks": results,
@@ -461,7 +540,7 @@ def _eligible_changes(runtime: object, record: Mapping[str, object]) -> set[str]
         path = relative.as_posix()
         parts = {part.lower() for part in relative.parts}
         role = item.get("role")
-        is_pytest_config = len(relative.parts) == 1 and relative.name in _PYTEST_CONFIGS
+        is_pytest_config = relative.name in _PYTEST_CONFIGS
         if role not in {"product", "test"} and not is_pytest_config:
             continue
         is_test_path = bool(parts & _TEST_DIRS) or relative.name.startswith("test_")
@@ -513,14 +592,7 @@ def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mappi
     paths = state.get("paths")
     paths = set(paths) if isinstance(paths, set) else set()
     paths.update(_visible_tests(runtime, root))
-    for name in _PYTEST_CONFIGS:
-        config_path = root / name
-        try:
-            if config_path.is_symlink() or (config_path.exists() and not config_path.is_file()):
-                continue
-        except OSError:
-            continue
-        paths.add(name)
+    paths.update(_pytest_config_paths(root, _visible_tests(runtime, root)))
     binding = getattr(runtime, "binding", lambda: {})()
     if isinstance(binding, Mapping):
         product_files = binding.get("product_files")
@@ -607,6 +679,32 @@ def _run_product_check(runtime: object, *, terminal: bool = False,
                       terminal=terminal)
 
 
+def _retry_deferred_terminal_check(
+        runtime: object,
+        state: dict[str, object],
+        *,
+        workspace_root: Path | None = None,
+) -> Mapping[str, object] | None:
+    """Use terminal allowance once when the engine deadline stopped checks pre-launch."""
+    failure = state.get("latest_failure")
+    if (not isinstance(failure, Mapping) or failure.get("status") != "timeout"
+            or failure.get("retryable_terminal_check") is not True):
+        return failure if isinstance(failure, Mapping) else None
+    if state.get("terminal_recheck_attempted"):
+        return failure
+    state["terminal_recheck_attempted"] = True
+    outcome = _run_product_check(runtime, terminal=True, workspace_root=workspace_root)
+    state["latest_check"] = outcome
+    if outcome.get("status") in {"passed", "skipped"}:
+        state["latest_failure"] = None
+        state["timed_out"] = False
+        state.pop("terminal_restore", None)
+    else:
+        state["latest_failure"] = outcome
+        state["timed_out"] = outcome.get("status") == "timeout"
+    return outcome
+
+
 def _notice(result: Mapping[str, object]) -> str:
     module = str(result.get("failing_module") or "unknown module")
     error = str(result.get("error") or "The bounded package check failed.")
@@ -627,6 +725,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if not is_edit_tool(tool) and tool not in {"shell", "shell_effect"}:
         return
     state = _state(runtime)
+    state.pop("terminal_recheck_attempted", None)
     if state.get("timed_out"):
         state["timed_out"] = False
         state["latest_failure"] = None
@@ -746,22 +845,32 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
     if not isinstance(failure, Mapping):
         return None
     if failure.get("status") == "timeout" or state.get("timed_out"):
-        state["timed_out"] = True
-        checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
-        state["terminal_restore"] = {
-            "checkpoint_used": checkpoint_used,
-            "restore_status": restore_status,
-            "failing_module": failure.get("failing_module"),
-            "error": failure.get("error") or "import check timed out",
-            "status": "timeout",
-        }
-        runtime.journal.emit(
-            "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
-            status="timeout_before_done", checkpoint_id=checkpoint_used,
-            restore_status=restore_status, failing_module=failure.get("failing_module"),
-            step=current_step, dispatch=False,
-        )
-        return None
+        if (failure.get("retryable_terminal_check") is True
+                and not state.get("terminal_recheck_attempted")):
+            # Submission/finalization owns the reserved window and gets one bounded check.
+            return None
+        failure = _retry_deferred_terminal_check(runtime, state)
+        if not isinstance(failure, Mapping):
+            return None
+        if failure.get("status") in {"passed", "skipped"}:
+            return None
+        if failure.get("status") == "timeout" or state.get("timed_out"):
+            state["timed_out"] = True
+            checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
+            state["terminal_restore"] = {
+                "checkpoint_used": checkpoint_used,
+                "restore_status": restore_status,
+                "failing_module": failure.get("failing_module"),
+                "error": failure.get("error") or "import check timed out",
+                "status": "timeout",
+            }
+            runtime.journal.emit(
+                "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
+                status="timeout_before_done", checkpoint_id=checkpoint_used,
+                restore_status=restore_status, failing_module=failure.get("failing_module"),
+                step=current_step, dispatch=False,
+            )
+            return None
     if (not state.get("repair_used") and not state.get("notice_delivered")
             and state.get("repair_step") == current_step + 1):
         state["notice_delivered"] = True
@@ -847,13 +956,23 @@ def prepare_submission(runtime: object, *, workspace_root: Path | None = None) -
     if not enabled():
         return False
     state = _state(runtime)
-    outcome = state.get("latest_failure") if state.get("timed_out") else None
-    if not isinstance(outcome, Mapping):
+    failure = state.get("latest_failure")
+    if state.get("timed_out") and isinstance(failure, Mapping):
+        outcome = _retry_deferred_terminal_check(
+            runtime, state, workspace_root=workspace_root)
+    else:
         outcome = _run_product_check(runtime, terminal=True, workspace_root=workspace_root)
         state["latest_check"] = outcome
+    if not isinstance(outcome, Mapping):
+        latest = state.get("latest_check")
+        if not isinstance(latest, Mapping):
+            return False
+        outcome = latest
     if outcome.get("status") == "timeout":
         state["timed_out"] = True
     if outcome.get("status") in {"passed", "skipped"}:
+        state["timed_out"] = False
+        state["latest_failure"] = None
         return False
     state["latest_failure"] = outcome
     state["failure_step"] = getattr(runtime, "current_step", None)
@@ -961,6 +1080,17 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
     failure = state.get("latest_failure")
     timed_out = bool(state.get("timed_out")) or (
         isinstance(failure, Mapping) and failure.get("status") == "timeout")
+    terminal_outcome: Mapping[str, object] | None = None
+    if (timed_out and isinstance(failure, Mapping)
+            and failure.get("retryable_terminal_check") is True):
+        retried = _retry_deferred_terminal_check(runtime, state)
+        terminal_outcome = retried if isinstance(retried, Mapping) else None
+        if terminal_outcome is None:
+            latest = state.get("latest_check")
+            terminal_outcome = latest if isinstance(latest, Mapping) else None
+        failure = state.get("latest_failure")
+        timed_out = bool(state.get("timed_out")) or (
+            isinstance(failure, Mapping) and failure.get("status") == "timeout")
     if timed_out:
         state["timed_out"] = True
         if isinstance(terminal_restore, Mapping):
@@ -991,7 +1121,7 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
             terminal_result=str(result.get("result", "unknown")), dispatch=False,
         )
         return
-    outcome = _run_product_check(runtime, terminal=True)
+    outcome = terminal_outcome or _run_product_check(runtime, terminal=True)
     if outcome.get("status") == "timeout":
         state["timed_out"] = True
         state["latest_failure"] = outcome
