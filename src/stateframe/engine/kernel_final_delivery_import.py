@@ -550,9 +550,12 @@ def _run_check(
         except subprocess.TimeoutExpired as error:
             child_timed_out = True
             protocol = _protocol(error.stdout)
+            failure_record = next((row for row in reversed(protocol)
+                                   if row.get("event") == "failed"), None)
             progress_record = next((row for row in reversed(protocol)
                                     if row.get("event") == "starting"), None)
-            import_passed = any(row.get("event") == "passed" for row in protocol)
+            import_passed = (failure_record is None
+                             and any(row.get("event") == "passed" for row in protocol))
             if phase == "import" and static_enabled and import_passed:
                 results["import"] = {
                     "status": "passed", "child_started": True, "module": None,
@@ -573,17 +576,27 @@ def _run_check(
                         "status": "timeout", "findings": [],
                         "summary": "static delivery check timed out before it completed",
                     }
+                fallback_module = module if phase == "import" else "pytest_collection"
+                if failure_record is not None:
+                    failing_module = str(failure_record.get("module") or fallback_module)
+                    failure_summary = str(failure_record.get("error") or _last_error(
+                        _text(error.stdout), phase=phase))
+                    status = "failed"
+                else:
+                    failing_module = (
+                        str(progress_record.get("module"))
+                        if phase == "import" and progress_record is not None
+                        and progress_record.get("module") else fallback_module)
+                    failure_summary = (
+                        f"{phase} check timed out while importing {progress_record.get('module')}"
+                        if phase == "import" and progress_record is not None
+                        and progress_record.get("module") else f"{phase} check timed out")
+                    status = "timeout"
                 results[phase] = {
-                    "status": "timeout",
+                    "status": status,
                     "child_started": True,
-                    "module": (str(progress_record.get("module"))
-                               if phase == "import" and progress_record is not None
-                               and progress_record.get("module") else
-                               module if phase == "import" else "pytest_collection"),
-                    "summary": (f"{phase} check timed out while importing "
-                                f"{progress_record.get('module')}" if phase == "import"
-                                and progress_record is not None and progress_record.get("module")
-                                else f"{phase} check timed out"),
+                    "module": failing_module,
+                    "summary": failure_summary,
                 }
         except (OSError, RuntimeError) as error:
             results[phase] = {
@@ -875,6 +888,26 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
         )
         return
     if outcome.get("status") == "skipped":
+        checks = outcome.get("checks")
+        import_check = checks.get("import") if isinstance(checks, Mapping) else None
+        collect_check = checks.get("collect") if isinstance(checks, Mapping) else None
+        static_check = checks.get("static") if isinstance(checks, Mapping) else None
+        imports_passed = (isinstance(static_check, Mapping)
+                          and static_check.get("status") == "timeout"
+                          and isinstance(import_check, Mapping)
+                          and import_check.get("status") == "passed"
+                          and isinstance(collect_check, Mapping)
+                          and collect_check.get("status") in {
+                              "passed", "skipped_no_visible_tests",
+                          })
+        if imports_passed:
+            state["latest_failure"] = None
+            state["timed_out"] = False
+            state["notice_pending"] = None
+            state["notice_delivered"] = False
+            state.pop("terminal_restore", None)
+            _capture_checkpoint(runtime, state, record)
+            return
         runtime.journal.emit(
             "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
             status="check_skipped", reason=str(outcome.get("error", ""))[:300],

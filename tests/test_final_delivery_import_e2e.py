@@ -866,6 +866,114 @@ def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch)
     assert 0 < timeouts[0] <= 4.9
 
 
+def test_static_timeout_does_not_hide_a_reported_import_failure(tmp_path, monkeypatch):
+    import kernel_test_python
+
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    monkeypatch.delenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC", raising=False)
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, _root, environment, **_options: (command, environment))
+    failure = json.dumps({"stateframe_final_delivery_import": {
+        "event": "failed", "module": "fixture.broken",
+        "error": "ModuleNotFoundError: No module named 'fixture.missing'"}})
+    passed = json.dumps({"stateframe_final_delivery_import": {
+        "event": "passed", "module": "fixture"}})
+    static_started = json.dumps({"stateframe_static_delivery_check": {
+        "status": "running", "findings": []}})
+    observed_timeouts: list[float] = []
+
+    def timed_out(command, **options):
+        observed_timeouts.append(options["timeout"])
+        raise subprocess.TimeoutExpired(
+            command, options["timeout"], output="\n".join(
+                (failure, passed, static_started)).encode())
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    outcome = final_delivery._run_check(
+        object(), tmp_path, "fixture", (tmp_path,), ())
+
+    assert observed_timeouts and 9.0 < observed_timeouts[0] <= 10.0
+    assert outcome["status"] == "failed", outcome
+    assert outcome["failing_module"] == "fixture.broken", outcome
+    assert outcome["checks"]["import"]["status"] == "failed", outcome
+    assert "ModuleNotFoundError" in outcome["checks"]["import"]["summary"]
+    assert outcome["checks"]["static"]["status"] == "timeout", outcome
+
+
+def test_static_timeout_after_repair_clears_the_previous_import_failure(
+        tmp_path, monkeypatch):
+    import kernel_test_python
+
+    root = tmp_path / "repo"
+    _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "run" / "journal.jsonl")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "10")
+    monkeypatch.delenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC", raising=False)
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, _root, environment, **_options: (command, environment))
+    passed = json.dumps({"stateframe_final_delivery_import": {
+        "event": "passed", "module": "stateframe"}})
+    static_started = json.dumps({"stateframe_static_delivery_check": {
+        "status": "running", "findings": []}})
+    child_calls: list[list[str]] = []
+
+    def run_child(command, **_options):
+        child_calls.append(command)
+        if len(child_calls) == 1:
+            raise subprocess.TimeoutExpired(command, 10, output=(
+                passed + "\n" + static_started).encode())
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run_child)
+    monkeypatch.setattr(
+        final_delivery, "_run_product_check",
+        lambda _runtime, **_kwargs: final_delivery._run_check(
+            runtime, root, "stateframe", (root / "src",),
+            ("tests/test_visible.py",)))
+    state = final_delivery._state(runtime)
+    state.update({
+        "latest_failure": {"status": "failed", "failing_module": "stateframe.old",
+                           "error": "previous import failure"},
+        "repair_used": True,
+        "notice_delivered": True,
+    })
+    checkpoint_steps: list[int] = []
+    restores: list[str] = []
+    monkeypatch.setattr(
+        final_delivery, "_capture_checkpoint",
+        lambda _runtime, _state, record: checkpoint_steps.append(int(record["step"]))
+        or "checkpoint-repaired")
+    monkeypatch.setattr(
+        final_delivery, "_restore_checkpoint",
+        lambda *_args, **_kwargs: restores.append("restore") or ("old-checkpoint", "ACTIVATED"))
+
+    final_delivery.observe_closed_action(runtime, {
+        "step": 2, "tool": "str_replace", "result": "APPLIED",
+        "changes": [{"path": "src/stateframe/__init__.py", "role": "product"}],
+    }, [])
+
+    outcome = state["latest_check"]
+    assert outcome["checks"]["import"]["status"] == "passed", outcome
+    assert outcome["checks"]["collect"]["status"] == "passed", outcome
+    assert outcome["checks"]["static"]["status"] == "timeout", outcome
+    assert state["latest_failure"] is None, state
+    assert checkpoint_steps == [2]
+    assert final_delivery.close_before_done(runtime, [], 3) is None
+    assert restores == [], "done restored an older checkpoint after import and collection passed"
+    assert len(child_calls) == 2
+
+
 def test_checkpoint_covers_existing_product_files_not_edited_yet(tmp_path):
     root = tmp_path / "repo"
     _check_tree(root)

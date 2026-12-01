@@ -663,6 +663,25 @@ def test_checker_does_not_treat_type_checking_import_as_runtime_binding(tmp_path
     ]
 
 
+def test_checker_resolves_alias_inside_type_checking_block(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "models.py": "class Request:\n    pass\n",
+        "authorization.py": (
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from .models import Request\n"
+            "    RequestOrNone = Request | None\n"
+            "def authorize(request: RequestOrNone):\n"
+            "    return request\n"
+        ),
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert findings == ()
+
+
 def test_checker_resolves_public_init_reexports_for_constructor_annotations(tmp_path: Path) -> None:
     package = _package(tmp_path, {
         "api.py": "class DocumentAPI:\n    pass\n",
@@ -679,6 +698,30 @@ def test_checker_resolves_public_init_reexports_for_constructor_annotations(tmp_
     assert [(row.path, row.name, row.kind) for row in findings] == [
         ("consumer.py", "get_folder", "unknown_method"),
     ]
+
+
+def test_checker_skips_class_resolution_for_conditional_public_reexport(
+        tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "windows.py": "class EmailMessage:\n    pass\n",
+        "__init__.py": (
+            "import os\n"
+            "if os.name == 'nt':\n"
+            "    from .windows import EmailMessage\n"
+            "else:\n"
+            "    from email.message import EmailMessage\n"
+        ),
+        "consumer.py": (
+            "from fixture import EmailMessage\n\n"
+            "def content_type():\n"
+            "    message = EmailMessage()\n"
+            "    return message.get_content_type()\n"
+        ),
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert findings == ()
 
 
 def test_checker_respects_local_factory_shadowing_of_package_class(tmp_path: Path) -> None:
@@ -702,6 +745,42 @@ def test_checker_resolves_generic_function_type_parameter_scope(tmp_path: Path) 
     })
 
     assert static_check.check_package("fixture", [package]) == ()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 generic syntax requires Python 3.12")
+def test_checker_visits_generic_body_with_python_312_scope_label(
+        monkeypatch, tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "generic.py": (
+            "def identity[T](value: T) -> T:\n"
+            "    return normalize(value)\n"
+        ),
+    })
+    original_child_table = static_check._child_table
+
+    class _Python312TypeParameterScope:
+        def __init__(self, table) -> None:
+            self.table = table
+
+        def get_type(self) -> str:
+            return "type parameter"
+
+        def __getattr__(self, name: str):
+            return getattr(self.table, name)
+
+    def python312_child_table(parent, name, line, used):
+        child = original_child_table(parent, name, line, used)
+        if child is not None and child.get_type() == "type parameters":
+            return _Python312TypeParameterScope(child)
+        return child
+
+    monkeypatch.setattr(static_check, "_child_table", python312_child_table)
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert [(row.path, row.name, row.kind) for row in findings] == [
+        ("generic.py", "normalize", "undefined_name"),
+    ]
 
 
 def test_fourth_done_submits_with_static_report(tmp_path: Path) -> None:

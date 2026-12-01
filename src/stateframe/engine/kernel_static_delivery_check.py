@@ -44,6 +44,7 @@ class _Module:
     module_aliases: dict[str, str] = field(default_factory=dict)
     class_aliases: dict[str, str] = field(default_factory=dict)
     imported_names: dict[str, tuple[str, str]] = field(default_factory=dict)
+    ambiguous_imports: set[str] = field(default_factory=set)
     star_import: bool = False
     unknown_globals: bool = False
     exports: set[str] = field(default_factory=set)
@@ -477,6 +478,8 @@ def _resolve_imported_class(module_name: str, name: str,
     module = modules.get(module_name)
     if module is None:
         return None
+    if name in module.ambiguous_imports:
+        return None
     target = module.class_aliases.get(name)
     if target in classes:
         return target
@@ -488,11 +491,13 @@ def _resolve_imported_class(module_name: str, name: str,
 
 def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, _Class]) -> None:
     for module in modules.values():
+        import_sources: dict[str, set[tuple[str, str]]] = {}
         for node in _module_statements(module.tree.body):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     bound = alias.asname or alias.name.split(".", 1)[0]
                     target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                    import_sources.setdefault(bound, set()).add((alias.name, ""))
                     resolved = _resolve_local_module(module, target, modules)
                     if resolved is not None:
                         module.module_aliases[bound] = resolved
@@ -504,6 +509,7 @@ def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, 
                         continue
                     bound = alias.asname or alias.name
                     target_module = base
+                    import_sources.setdefault(bound, set()).add((target_module, alias.name))
                     class_key = target_module + "." + alias.name
                     if class_key in classes:
                         module.class_aliases[bound] = class_key
@@ -514,6 +520,10 @@ def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, 
                         if resolved is not None:
                             module.module_aliases[bound] = resolved
                     module.imported_names[bound] = (target_module, alias.name)
+        module.ambiguous_imports.update(
+            name for name, sources in import_sources.items() if len(sources) > 1)
+        for name in module.ambiguous_imports:
+            module.class_aliases.pop(name, None)
 
     for _ in range(len(modules)):
         changed = False
@@ -526,6 +536,8 @@ def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, 
                     if alias.name == "*":
                         continue
                     bound = alias.asname or alias.name
+                    if bound in module.ambiguous_imports:
+                        continue
                     target = _resolve_imported_class(base, alias.name, modules, classes)
                     if target is not None and module.class_aliases.get(bound) != target:
                         module.class_aliases[bound] = target
@@ -542,7 +554,8 @@ def _resolve_class_expr(node: ast.AST | None, module: _Module,
     if not parts:
         return None
     first, *tail = parts
-    direct = module.class_aliases.get(first)
+    direct = (None if first in module.ambiguous_imports
+              else module.class_aliases.get(first))
     if direct is None:
         local = module.name + "." + first
         if local in classes:
@@ -834,7 +847,8 @@ def _definition_child_table(parent: symtable.SymbolTable, node: ast.AST, name: s
     type_parameters = getattr(node, "type_params", ())
     if type_parameters:
         parameter_scope = _child_table(parent, name, line, used)
-        if parameter_scope is not None and parameter_scope.get_type() == "type parameters":
+        if parameter_scope is not None and parameter_scope.get_type() in {
+                "type parameter", "type parameters"}:
             return _child_table(parameter_scope, name, line, used)
         return None
     return _child_table(parent, name, line, used)
@@ -850,6 +864,7 @@ class _UndefinedNames(ast.NodeVisitor):
         self.findings: set[Finding] = set()
         self.annotation_depth = 0
         self.annotation_type_parameters: set[str] = set()
+        self.type_checking_depth = 0
 
     def _is_defined(self, name: str) -> bool:
         if name in self.builtins or name in _IMPLICIT_MODULE_NAMES:
@@ -857,7 +872,7 @@ class _UndefinedNames(ast.NodeVisitor):
         if self.annotation_depth and name in self.annotation_type_parameters:
             return True
         if name in self.module.type_only_bindings:
-            if self.annotation_depth:
+            if self.annotation_depth or self.type_checking_depth:
                 return True
             try:
                 symbol = self.table.lookup(name)
@@ -890,6 +905,25 @@ class _UndefinedNames(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         self._check_name(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        branch = _type_checking_branch(node.test)
+        self.visit(node.test)
+        if branch is None:
+            for statement in (*node.body, *node.orelse):
+                self.visit(statement)
+            return
+
+        type_only_body = node.body if branch == "body" else node.orelse
+        runtime_body = node.orelse if branch == "body" else node.body
+        self.type_checking_depth += 1
+        try:
+            for statement in type_only_body:
+                self.visit(statement)
+        finally:
+            self.type_checking_depth -= 1
+        for statement in runtime_body:
+            self.visit(statement)
 
     def _annotation(self, node: ast.AST | None, *, parse_strings: bool = True) -> None:
         self.annotation_depth += 1
