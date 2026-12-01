@@ -31,8 +31,14 @@ def _product_check(
         "STATEFRAME_HOME": isolated_stateframe_home(),
         "PYTHONPATH": os.pathsep.join((str(repo / "src"), str(repo))),
     }
+    import_code = (
+        "import importlib, pkgutil, stateframe; "
+        "modules = sorted(item.name for item in pkgutil.walk_packages("
+        "stateframe.__path__, stateframe.__name__ + '.')); "
+        "tuple(map(importlib.import_module, modules))"
+    )
     imported = subprocess.run(
-        [sys.executable, "-c", "import stateframe"], cwd=repo, env=environment,
+        [sys.executable, "-c", import_code], cwd=repo, env=environment,
         capture_output=True, text=True, timeout=scaled(20), check=False)
     collected = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
@@ -112,6 +118,158 @@ def test_final_budget_stop_restores_latest_importable_checkpoint(tmp_path: Path)
         assert delivery[0].get("failing_module") == "stateframe.models", delivery[0]
         assert delivery[0].get("action") == "restored_checkpoint", delivery[0]
         assert delivery[0].get("checkpoint_used") == checkpoints[-1].get("checkpoint_id"), delivery[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_final_budget_stop_restores_when_unloaded_submodule_import_breaks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    package = repo / "src" / "stateframe"
+    tests = repo / "tests"
+    package.mkdir(parents=True)
+    tests.mkdir()
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'stateframe-distribution'\nversion = '0.1'\n"
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\npython_files = ['test_*.py']\n",
+        encoding="utf-8")
+    (package / "__init__.py").write_text("VISIBLE = True\n", encoding="utf-8")
+    (package / "permissions.py").write_text(
+        "Decision = type('Decision', (), {})\n", encoding="utf-8")
+    (package / "authorized_api.py").write_text(
+        "from .permissions import Decision\n", encoding="utf-8")
+    (tests / "test_visible.py").write_text(
+        "import stateframe\n\n"
+        "def test_package_is_visible():\n"
+        "    assert stateframe.VISIBLE\n", encoding="utf-8")
+
+    script = Script({
+        "model": "scripted", "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/permissions.py",
+                "old_str": "Decision = type('Decision', (), {})",
+                "new_str": "Decision = type('Decision', (), {'allowed': True})",
+                "why": "Apply a passing permissions update"}},
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/permissions.py",
+                "old_str": "Decision = type('Decision', (), {'allowed': True})",
+                "new_str": "PermissionDecision = type('Decision', (), {'allowed': True})",
+                "why": "Remove the export used by the unloaded API module"}},
+        ],
+    })
+    server = serve(script)
+    run_dir = tmp_path / "run"
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
+    }
+    command = [
+        sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+        "--task", "Update permissions, then stop at the two-turn limit.",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--run-dir", str(run_dir), "--max-turns", "2", "--test-python", sys.executable,
+        "--in-place", "--quiet",
+    ]
+    try:
+        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, timeout=scaled(240), check=False)
+        assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
+        script.assert_consumed()
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary.get("runtime_outcome") == "budget_stop", summary
+
+        imported, collected = _product_check(run_dir / "workspace", user_home)
+        assert imported.returncode == 0, imported.stdout + imported.stderr
+        assert collected.returncode == 0, collected.stdout + collected.stderr
+
+        events = measurement_events(run_dir)
+        checkpoints = [row for row in events
+                       if row.get("kind") == "final_delivery_import_checkpoint"
+                       and row.get("status") == "passed"]
+        delivery = [row for row in events if row.get("kind") == "final_delivery_import"]
+        assert checkpoints, events
+        assert len(delivery) == 1, delivery
+        assert delivery[0].get("failing_module") == "stateframe.authorized_api", delivery[0]
+        assert delivery[0].get("action") == "restored_checkpoint", delivery[0]
+        assert delivery[0].get("checkpoint_used") == checkpoints[-1].get("checkpoint_id"), delivery[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    package = repo / "src" / "stateframe"
+    tests = repo / "tests"
+    package.mkdir(parents=True)
+    tests.mkdir()
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'stateframe-distribution'\nversion = '0.1'\n"
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\npython_files = ['test_*.py']\n",
+        encoding="utf-8")
+    (package / "__init__.py").write_text("VISIBLE = True\n", encoding="utf-8")
+    (package / "sleeping.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tests / "test_visible.py").write_text(
+        "import stateframe\n\n"
+        "def test_package_is_visible():\n"
+        "    assert stateframe.VISIBLE\n", encoding="utf-8")
+
+    script = Script({
+        "model": "scripted", "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/sleeping.py", "old_str": "VALUE = 1",
+                "new_str": "VALUE = 2", "why": "Apply a passing edit before the timeout row"}},
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/sleeping.py", "old_str": "VALUE = 2",
+                "new_str": "import time\ntime.sleep(30)\nVALUE = 2",
+                "why": "Exercise the bounded submodule import timeout"}},
+        ],
+    })
+    server = serve(script)
+    run_dir = tmp_path / "run"
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
+        encoding="utf-8"))
+    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "0.5"
+    profile["sources"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "env"
+    profile_path = tmp_path / "timeout-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
+    }
+    command = [
+        sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+        "--task", "Update the module, then stop at the two-turn limit.",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--run-dir", str(run_dir), "--max-turns", "2", "--test-python", sys.executable,
+        "--profile", str(profile_path), "--in-place", "--quiet",
+    ]
+    try:
+        started = time.monotonic()
+        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, timeout=scaled(240), check=False)
+        elapsed = time.monotonic() - started
+        assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
+        script.assert_consumed()
+        assert elapsed < scaled(90), f"timeout delivery took {elapsed:.2f}s"
+        events = measurement_events(run_dir)
+        delivery = [row for row in events if row.get("kind") == "final_delivery_import"]
+        repairs = [row for row in events if row.get("kind") == "final_delivery_import_repair_turn"]
+        assert len(delivery) == 1, delivery
+        assert delivery[0].get("status") == "timeout", delivery[0]
+        assert delivery[0].get("failing_module") == "stateframe.sleeping", delivery[0]
+        assert "import check timed out" in str(delivery[0].get("error", "")), delivery[0]
+        assert not repairs, repairs
     finally:
         server.shutdown()
         server.server_close()
@@ -473,9 +631,84 @@ def test_final_check_runs_through_restricted_check_sandbox(tmp_path, monkeypatch
 
     assert result["status"] == "passed"
     assert captured and captured[0][0][0] == "sandbox-wrapper"
+    assert captured[0][0][1] == sys.executable
+    assert captured[0][2]["cwd"] == root
     assert "AWS_ACCESS_KEY_ID" not in captured[0][1]
     assert "HTTP_PROXY" not in captured[0][1]
     assert captured[0][2]["timeout"] > 0
+
+
+def test_final_check_imports_unloaded_submodules_in_child_process(tmp_path):
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    (package / "permissions.py").write_text("Permission = object\n", encoding="utf-8")
+    (package / "authorized_api.py").write_text(
+        "from .permissions import Decision\n", encoding="utf-8")
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"},
+         "test_file_paths": [],
+    })
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "failed"
+    assert result["failing_module"] == "stateframe.authorized_api"
+    assert "ImportError" in result["error"]
+
+    (package / "permissions.py").write_text("Decision = object\n", encoding="utf-8")
+    (package / "models.py").write_text("VALUE = missing_name\n", encoding="utf-8")
+    (package / "__init__.py").write_text("from .models import VALUE\n", encoding="utf-8")
+    root_import_result = final_delivery._run_product_check(runtime)
+
+    assert root_import_result["status"] == "failed"
+    assert root_import_result["failing_module"] == "stateframe.models"
+    assert "NameError" in root_import_result["error"]
+
+
+def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    slow_module = package / "sleeping.py"
+    slow_module.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl",
+        {"entry": {"path": "src/stateframe/sleeping.py"},
+         "test_file_paths": [],
+    })
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.4")
+    original_check = final_delivery._run_product_check
+    check_calls = 0
+
+    def counted_check(*args, **kwargs):
+        nonlocal check_calls
+        check_calls += 1
+        return original_check(*args, **kwargs)
+
+    monkeypatch.setattr(final_delivery, "_run_product_check", counted_check)
+    started = time.monotonic()
+    record = {"step": 1, "tool": "str_replace", "result": "APPLIED",
+              "changes": [{"path": "src/stateframe/sleeping.py", "role": "product"}]}
+    final_delivery.observe_closed_action(runtime, record, [])
+    elapsed = time.monotonic() - started
+
+    state = final_delivery._state(runtime)
+    assert elapsed < 2.0, f"import timeout was not bounded: {elapsed:.2f}s"
+    assert state["timed_out"] is True
+    assert state["latest_failure"]["failing_module"] == "stateframe.sleeping"
+    assert state["notice_pending"] is None
+    assert state["repair_step"] is None
+
+    final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
+
+    deliveries = [fields for kind, fields in runtime.journal.events
+                  if kind == "final_delivery_import"]
+    assert check_calls == 1
+    assert len(deliveries) == 1
+    assert deliveries[0]["status"] == "timeout"
+    assert deliveries[0]["failing_module"] == "stateframe.sleeping"
+    assert "import check timed out" in deliveries[0]["error"]
 
 
 def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch):

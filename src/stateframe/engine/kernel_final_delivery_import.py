@@ -12,8 +12,6 @@ from typing import Mapping, Sequence
 
 
 _SWITCH = "STATEFRAME_FINAL_DELIVERY_IMPORT"
-_IMPORT_TIMEOUT_S = 12
-_COLLECT_TIMEOUT_S = 24
 _MAX_CHECK_OUTPUT = 4000
 _TEST_DIRS = {"test", "tests", "testing"}
 _PYTEST_CONFIGS = {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
@@ -40,6 +38,7 @@ def _state(runtime: object) -> dict[str, object]:
         "repair_used": False,
         "notice_delivered": False,
         "notice_pending": None,
+        "timed_out": False,
         "store": None,
     }
     setattr(runtime, "_final_delivery_import_state", current)
@@ -224,7 +223,9 @@ def _remaining_check_time(*, terminal: bool) -> float | None:
         engine_deadline = _check_deadline(terminal=False)
         if engine_deadline is not None:
             finalize_window = max(0.0, deadline - engine_deadline)
-            remaining -= min(2.0, finalize_window * 0.2)
+            # Keep at least half of the supervisor's terminal reserve available for
+            # checkpoint activation and durable journal publication after a timeout.
+            remaining -= min(3.0, finalize_window * 0.5)
     return max(0.0, remaining)
 
 
@@ -237,7 +238,8 @@ def _run_check(
         *,
         terminal: bool = False,
 ) -> dict[str, object]:
-    from kernel_test_python import selected_test_python
+    from time import monotonic
+    import sys
     from kernel_test_isolation import isolated_command
 
     environment = os.environ.copy()
@@ -246,10 +248,69 @@ def _run_check(
         "PYTHONDONTWRITEBYTECODE": "1",
     })
     environment.pop("PYTEST_ADDOPTS", None)
-    interpreter = selected_test_python()
+    try:
+        timeout_budget = float(environment.get("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "10"))
+    except (TypeError, ValueError):
+        timeout_budget = 10.0
+    if timeout_budget != timeout_budget:
+        timeout_budget = 10.0
+    timeout_budget = min(30.0, max(0.1, timeout_budget))
+    interpreter = sys.executable
     import_paths = [str(path) for path in import_roots]
-    import_code = ("import importlib, sys; sys.path[:0] = " + repr(import_paths)
-                   + f"; importlib.import_module({module!r})")
+    import_code = "\n".join((
+        "import builtins, importlib, importlib.util, json, pkgutil, sys",
+        f"sys.path[:0] = {import_paths!r}",
+        f"_package_name = {module!r}",
+        "_active_module = _package_name",
+        "_last_failure_reported = False",
+        "def _report(_event, _module_name, _error=None):",
+        "    global _last_failure_reported",
+        "    _record = {'stateframe_final_delivery_import': {'event': _event, 'module': _module_name}}",
+        "    if _error is not None:",
+        "        _record['stateframe_final_delivery_import']['error'] = f'{type(_error).__name__}: {_error}'",
+        "    print(json.dumps(_record, ensure_ascii=False), flush=True)",
+        "    if _event == 'failed': _last_failure_reported = True",
+        "def _failure_module(_error, _fallback):",
+        "    _selected = _fallback",
+        "    _traceback = _error.__traceback__",
+        "    while _traceback is not None:",
+        "        _candidate = _traceback.tb_frame.f_globals.get('__name__')",
+        "        if isinstance(_candidate, str) and (_candidate == _package_name or _candidate.startswith(_package_name + '.')):",
+        "            _selected = _candidate",
+        "        _traceback = _traceback.tb_next",
+        "    return _selected",
+        "_original_import = builtins.__import__",
+        "def _tracked_import(_name, _globals=None, _locals=None, _fromlist=(), _level=0):",
+        "    global _active_module",
+        "    _candidate = _name",
+        "    if _level and isinstance(_globals, dict):",
+        "        _package = _globals.get('__package__')",
+        "        if isinstance(_package, str) and _package:",
+        "            try: _candidate = importlib.util.resolve_name('.' * _level + _name, _package)",
+        "            except (ImportError, ValueError): pass",
+        "    if _candidate == _package_name or _candidate.startswith(_package_name + '.'):",
+        "        _active_module = _candidate",
+        "        _report('starting', _candidate)",
+        "    return _original_import(_name, _globals, _locals, _fromlist, _level)",
+        "builtins.__import__ = _tracked_import",
+        "def _import_one(_name):",
+        "    global _active_module",
+        "    _active_module = _name",
+        "    _report('starting', _name)",
+        "    try: return importlib.import_module(_name)",
+        "    except BaseException as _error:",
+        "        _report('failed', _failure_module(_error, _name), _error)",
+        "        raise",
+        "try:",
+        "    _package = _import_one(_package_name)",
+        "    if hasattr(_package, '__path__'):",
+        "        for _info in pkgutil.walk_packages(_package.__path__, _package_name + '.'):",
+        "            _import_one(_info.name)",
+        "    _report('passed', _package_name)",
+        "except BaseException as _error:",
+        "    if not _last_failure_reported: _report('failed', _failure_module(_error, _active_module), _error)",
+        "    raise",
+    ))
     import_command = [interpreter, "-c", import_code]
     collect_args = ["--collect-only", "-q", "-p", "no:cacheprovider",
                     "-o", "addopts=", *visible_tests]
@@ -257,56 +318,117 @@ def _run_check(
                     + "; import pytest; raise SystemExit(pytest.main(" + repr(collect_args) + "))")
     collect_command = [interpreter, "-c", collect_code]
     results: dict[str, object] = {"import": None, "collect": None}
-    for phase, command, default_timeout in (
-        ("import", import_command, _IMPORT_TIMEOUT_S),
-        ("collect", collect_command, _COLLECT_TIMEOUT_S),
-    ):
+    check_deadline = monotonic() + timeout_budget
+    run_remaining = _remaining_check_time(terminal=terminal)
+    if run_remaining is not None:
+        check_deadline = min(check_deadline, monotonic() + run_remaining)
+
+    def _remaining() -> float:
+        budget = check_deadline - monotonic()
+        remaining_run = _remaining_check_time(terminal=terminal)
+        if remaining_run is not None:
+            budget = min(budget, remaining_run)
+        return max(0.0, budget)
+
+    def _text(value: object) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value if isinstance(value, str) else ""
+
+    def _protocol(output: object) -> list[dict[str, object]]:
+        records: list[dict[str, object]] = []
+        for line in _text(output).splitlines():
+            try:
+                decoded = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(decoded, Mapping):
+                continue
+            record = decoded.get("stateframe_final_delivery_import")
+            if isinstance(record, Mapping):
+                records.append(dict(record))
+        return records
+
+    for phase, command in (("import", import_command), ("collect", collect_command)):
         if phase == "collect" and not visible_tests:
             results[phase] = {"status": "skipped_no_visible_tests", "module": None,
                               "summary": "no visible test paths were declared"}
             continue
-        remaining = _remaining_check_time(terminal=terminal)
-        timeout = default_timeout if remaining is None else min(default_timeout, remaining)
+        timeout = _remaining()
         if timeout <= 0:
             results[phase] = {
-                "status": "failed", "module": module if phase == "import" else "pytest_collection",
-                "summary": f"run deadline left no time for {phase} check",
+                "status": "timeout", "module": module if phase == "import" else "pytest_collection",
+                "summary": f"{phase} check timed out before a bounded check could start",
             }
-            continue
+            break
         try:
             sandboxed_command, sandboxed_environment = isolated_command(
                 command, root, environment, readonly_workspace=True,
                 selected_python=interpreter, private_pid_check=True,
             )
+            timeout = _remaining()
+            if timeout <= 0:
+                results[phase] = {
+                    "status": "timeout", "module": module if phase == "import" else "pytest_collection",
+                    "summary": f"{phase} check timed out while preparing its restricted child",
+                }
+                break
             completed = subprocess.run(
                 sandboxed_command, cwd=root, env=sandboxed_environment, capture_output=True,
                 text=True, timeout=timeout, check=False,
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
             passed = completed.returncode == 0
+            protocol = _protocol(completed.stdout)
+            failure_record = next((row for row in reversed(protocol)
+                                   if row.get("event") == "failed"), None)
+            progress_record = next((row for row in reversed(protocol)
+                                    if row.get("event") == "starting"), None)
             results[phase] = {
                 "status": "passed" if passed else "failed",
-                "module": None if passed else _module_from_output(
-                    output, root, import_roots, "pytest_collection" if phase == "collect" else module),
-                "summary": "" if passed else _last_error(output, phase=phase),
+                "module": (None if passed else
+                           failure_record.get("module") if failure_record is not None else
+                           _module_from_output(output, root, import_roots,
+                                               "pytest_collection" if phase == "collect" else module)),
+                "summary": ("" if passed else
+                            str(failure_record.get("error") or _last_error(output, phase=phase))
+                            if failure_record is not None else _last_error(output, phase=phase)),
             }
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
+            protocol = _protocol(error.stdout)
+            progress_record = next((row for row in reversed(protocol)
+                                    if row.get("event") == "starting"), None)
             results[phase] = {
-                "status": "failed", "module": module if phase == "import" else "pytest_collection",
-                "summary": _last_error("", phase=phase, timed_out=True),
+                "status": "timeout",
+                "module": (str(progress_record.get("module"))
+                           if phase == "import" and progress_record is not None
+                           and progress_record.get("module") else
+                           module if phase == "import" else "pytest_collection"),
+                "summary": (f"{phase} check timed out while importing "
+                            f"{progress_record.get('module')}" if phase == "import"
+                            and progress_record is not None and progress_record.get("module")
+                            else f"{phase} check timed out"),
             }
         except (OSError, RuntimeError) as error:
             results[phase] = {
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
                 "summary": f"{phase} check sandbox could not start: {type(error).__name__}",
             }
+    if (isinstance(results.get("import"), Mapping)
+            and results["import"].get("status") == "timeout"):
+        results["collect"] = {
+            "status": "skipped_import_timeout", "module": None,
+            "summary": "collection was skipped after the import check timed out",
+        }
     failures = [results[key] for key in ("import", "collect")
                 if isinstance(results.get(key), Mapping)
-                and results[key].get("status") == "failed"]
+                and results[key].get("status") in {"failed", "timeout"}]
+    timed_out = next((result for result in failures if result.get("status") == "timeout"), None)
+    primary_failure = timed_out or (failures[0] if failures else None)
     return {
-        "status": "failed" if failures else "passed",
-        "failing_module": failures[0].get("module") if failures else None,
-        "error": failures[0].get("summary") if failures else "",
+        "status": "timeout" if timed_out is not None else "failed" if failures else "passed",
+        "failing_module": primary_failure.get("module") if primary_failure else None,
+        "error": primary_failure.get("summary") if primary_failure else "",
         "checks": results,
         "module": module,
         "visible_test_paths": list(visible_tests),
@@ -492,6 +614,8 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
         paths = set()
         state["paths"] = paths
     paths.update(_eligible_changes(runtime, record))
+    if state.get("timed_out"):
+        return
     try:
         if state.get("repair_step") == int(record.get("step")):
             state["repair_used"] = True
@@ -505,6 +629,20 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
         state["notice_delivered"] = False
         state.pop("terminal_restore", None)
         _capture_checkpoint(runtime, state, record)
+        return
+    if outcome.get("status") == "timeout":
+        state["latest_failure"] = outcome
+        state["failure_step"] = step
+        state["timed_out"] = True
+        state["notice_delivered"] = True
+        state["notice_pending"] = None
+        state["repair_step"] = None
+        runtime.journal.emit(
+            "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
+            status="timeout", failing_module=outcome.get("failing_module"),
+            error=str(outcome.get("error", "import check timed out"))[:_MAX_CHECK_OUTPUT],
+            step=step, dispatch=False,
+        )
         return
     if outcome.get("status") == "skipped":
         runtime.journal.emit(
@@ -583,6 +721,23 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
     state = _state(runtime)
     failure = state.get("latest_failure")
     if not isinstance(failure, Mapping):
+        return None
+    if failure.get("status") == "timeout" or state.get("timed_out"):
+        state["timed_out"] = True
+        checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
+        state["terminal_restore"] = {
+            "checkpoint_used": checkpoint_used,
+            "restore_status": restore_status,
+            "failing_module": failure.get("failing_module"),
+            "error": failure.get("error") or "import check timed out",
+            "status": "timeout",
+        }
+        runtime.journal.emit(
+            "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
+            status="timeout_before_done", checkpoint_id=checkpoint_used,
+            restore_status=restore_status, failing_module=failure.get("failing_module"),
+            step=current_step, dispatch=False,
+        )
         return None
     if (not state.get("repair_used") and not state.get("notice_delivered")
             and state.get("repair_step") == current_step + 1):
@@ -669,8 +824,12 @@ def prepare_submission(runtime: object, *, workspace_root: Path | None = None) -
     if not enabled():
         return False
     state = _state(runtime)
-    outcome = _run_product_check(runtime, terminal=True, workspace_root=workspace_root)
-    state["latest_check"] = outcome
+    outcome = state.get("latest_failure") if state.get("timed_out") else None
+    if not isinstance(outcome, Mapping):
+        outcome = _run_product_check(runtime, terminal=True, workspace_root=workspace_root)
+        state["latest_check"] = outcome
+    if outcome.get("status") == "timeout":
+        state["timed_out"] = True
     if outcome.get("status") in {"passed", "skipped"}:
         return False
     state["latest_failure"] = outcome
@@ -685,6 +844,7 @@ def prepare_submission(runtime: object, *, workspace_root: Path | None = None) -
         "restore_status": terminal_status,
         "failing_module": outcome.get("failing_module"),
         "error": outcome.get("error"),
+        "status": "timeout" if outcome.get("status") == "timeout" else "failed",
     }
     runtime.journal.emit(
         "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
@@ -764,6 +924,27 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
         runtime.close_step(messages)
     state = _state(runtime)
     terminal_restore = state.get("terminal_restore")
+    failure = state.get("latest_failure")
+    timed_out = bool(state.get("timed_out")) or (
+        isinstance(failure, Mapping) and failure.get("status") == "timeout")
+    if timed_out:
+        state["timed_out"] = True
+        if isinstance(terminal_restore, Mapping):
+            checkpoint_used = terminal_restore.get("checkpoint_used")
+            restore_status = str(terminal_restore.get("restore_status") or "not_attempted")
+        else:
+            checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
+        restored = restore_status == "ACTIVATED"
+        failure = failure if isinstance(failure, Mapping) else {}
+        runtime.journal.emit(
+            "final_delivery_import", producer="kernel_final_delivery_import",
+            status="timeout", failing_module=failure.get("failing_module"),
+            action="restored_checkpoint" if restored else "deliver_as_is",
+            checkpoint_used=checkpoint_used, restore_status=restore_status,
+            error=str(failure.get("error") or "import check timed out")[:_MAX_CHECK_OUTPUT],
+            terminal_result=str(result.get("result", "unknown")), dispatch=False,
+        )
+        return
     if (isinstance(terminal_restore, Mapping)
             and terminal_restore.get("restore_status") == "ACTIVATED"
             and isinstance(terminal_restore.get("checkpoint_used"), str)):
@@ -777,6 +958,20 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
         )
         return
     outcome = _run_product_check(runtime, terminal=True)
+    if outcome.get("status") == "timeout":
+        state["timed_out"] = True
+        state["latest_failure"] = outcome
+        checkpoint_used, action = _restore_checkpoint(runtime, state)
+        restored = action == "ACTIVATED"
+        runtime.journal.emit(
+            "final_delivery_import", producer="kernel_final_delivery_import",
+            status="timeout", failing_module=outcome.get("failing_module"),
+            action="restored_checkpoint" if restored else "deliver_as_is",
+            checkpoint_used=checkpoint_used, restore_status=action,
+            error=str(outcome.get("error") or "import check timed out")[:_MAX_CHECK_OUTPUT],
+            terminal_result=str(result.get("result", "unknown")), dispatch=False,
+        )
+        return
     if outcome.get("status") == "skipped":
         runtime.journal.emit(
             "final_delivery_import", producer="kernel_final_delivery_import",
