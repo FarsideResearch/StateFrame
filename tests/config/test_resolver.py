@@ -392,12 +392,16 @@ def base_environment_alias_matrix():
 
 
 def _current_profile_outcome(key, old):
-    """The 0.10.10 shipped profile changed these two limits independently of aliases."""
+    """The 0.10.10 shipped profile changed these two limits independently of aliases.
+
+    0.11.12 ships the best clean HERO profile (expected output 16000, was 36000), which
+    leaves more of the slot for the prompt, so the derived default prompt budget rises again.
+    """
     if not old["accepted"]:
         return old
     if key == "prompt_budget_tokens" and old["source"] == "default":
         assert old["value"] == 33344
-        return {**old, "value": 28512}
+        return {**old, "value": 40000}
     if key == "request_timeout_seconds":
         # Ambient request caps are not forwarded by the public 0.10.11 runner.
         return {**old, "source": "profile", "value": 5400.0}
