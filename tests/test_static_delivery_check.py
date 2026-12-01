@@ -186,6 +186,7 @@ def test_done_refuses_importable_but_statically_broken_package(tmp_path: Path) -
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_STATIC_DELIVERY_CHECK": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"),
                                          str(ROOT / "src" / "stateframe" / "engine"))),
     }
@@ -408,12 +409,12 @@ def test_import_walk_timeout_during_static_check_is_nonblocking(monkeypatch, tmp
     assert outcome["checks"]["collect"]["status"] == "skipped_no_visible_tests", outcome
 
 
-def test_r2hc3_registers_and_enables_static_delivery_check() -> None:
+def test_r2hc3_registers_static_delivery_check_default_off() -> None:
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text(
         encoding="utf-8"))
     registry = json.loads((ROOT / "src/stateframe/engine/switch-registry.json").read_text(
         encoding="utf-8"))
-    assert profile["switches"]["STATEFRAME_STATIC_DELIVERY_CHECK"] == "on"
+    assert profile["switches"]["STATEFRAME_STATIC_DELIVERY_CHECK"] == "off"
     assert "STATEFRAME_STATIC_DELIVERY_CHECK" in registry["switches"]
 
 
@@ -923,7 +924,8 @@ def test_fourth_done_submits_with_static_report(tmp_path: Path) -> None:
 
 def test_static_off_matches_base_requests_and_submission(tmp_path: Path,
                                                          tmp_path_factory) -> None:
-    base = pinned_tree("6b795422a9ea069ad496d4db91a8541dffb6206b", tmp_path_factory)
+    # Pre-feature engine on this branch (hero-push base); 6b795422 is on a divergent line.
+    base = pinned_tree("46467d2f", tmp_path_factory)
     current_repo = tmp_path / "current-repo"
     base_repo = tmp_path / "base-repo"
     _single_method_repo(current_repo)

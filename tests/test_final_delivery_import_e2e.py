@@ -85,6 +85,7 @@ def test_final_budget_stop_restores_latest_importable_checkpoint(tmp_path: Path)
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -166,6 +167,7 @@ def test_final_budget_stop_restores_when_unloaded_submodule_import_breaks(tmp_pa
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -245,6 +247,7 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -322,6 +325,7 @@ def test_intermediate_timeout_is_rechecked_after_corrective_edit(tmp_path: Path)
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -391,6 +395,7 @@ def test_import_failure_is_shown_for_one_available_repair_turn(tmp_path: Path) -
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -461,6 +466,7 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
         **os.environ,
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
+        "STATEFRAME_FINAL_DELIVERY_IMPORT": "on",
         "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
     }
     command = [
@@ -493,10 +499,10 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
         server.server_close()
 
 
-def test_r2hc3_enables_final_delivery_import_guard() -> None:
+def test_r2hc3_registers_final_delivery_import_guard_default_off() -> None:
     profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
         encoding="utf-8"))
-    assert profile["switches"].get("STATEFRAME_FINAL_DELIVERY_IMPORT") == "on"
+    assert profile["switches"].get("STATEFRAME_FINAL_DELIVERY_IMPORT") == "off"
 
 
 def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) -> None:
@@ -573,7 +579,8 @@ def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) ->
 
 def test_import_guard_off_matches_release_head_request_bytes(
         tmp_path: Path, tmp_path_factory) -> None:
-    baseline = pinned_tree("c37ddf28", tmp_path_factory)
+    # Pre-feature engine on this branch (hero-push base); c37ddf28 is on a divergent line.
+    baseline = pinned_tree("46467d2f", tmp_path_factory)
     repo = tmp_path / "repo"
     package = repo / "src" / "stateframe"
     tests = repo / "tests"
