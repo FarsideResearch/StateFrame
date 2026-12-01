@@ -386,7 +386,6 @@ def _run_check(
         "try:",
         "    _package = _import_one(_package_name)",
         "    _walk_package(_package_name, _package)",
-        "    if _failures: raise RuntimeError('one or more package modules failed to import')",
     ]
     if static_enabled:
         checker_path = Path(__file__).with_name("kernel_static_delivery_check.py")
@@ -406,7 +405,17 @@ def _run_check(
             "        _checker_module.__file__ = _checker_path",
             "        sys.modules[_checker_module.__name__] = _checker_module",
             "        exec(compile(_checker_source, _checker_path, 'exec'), _checker_module.__dict__)",
-            f"        _static_findings = _checker_module.check_package(_package_name, list(getattr(_package, '__path__', ())), workspace_root={str(root)!r})",
+            "        _static_roots = list(getattr(_package, '__path__', ()))",
+            "        _package_file = getattr(_package, '__file__', None)",
+            "        if not _static_roots and isinstance(_package_file, str) and os.path.isfile(_package_file): _static_roots = [_package_file]",
+            f"        for _import_root in {import_paths!r}:",
+            "            if _static_roots: break",
+            "            _module_parts = _package_name.split('.')",
+            "            _candidate_package = os.path.join(_import_root, *_module_parts)",
+            "            _candidate_file = _candidate_package + '.py'",
+            "            if os.path.isdir(_candidate_package): _static_roots = [_candidate_package]",
+            "            elif os.path.isfile(_candidate_file): _static_roots = [_candidate_file]",
+            f"        _static_findings = _checker_module.check_package(_package_name, _static_roots, workspace_root={str(root)!r})",
             "        _static_record = {'status': 'findings' if _static_findings else 'passed', 'findings': [item.as_dict() for item in _static_findings[:256]], 'finding_count': len(_static_findings)}",
             "    except BaseException as _static_error:",
             "        _static_record = {'status': 'error', 'findings': [], 'error': type(_static_error).__name__}",
@@ -415,6 +424,7 @@ def _run_check(
     else:
         import_lines.append("    _report('passed', _package_name)")
     import_lines.extend((
+        "    if _failures: raise RuntimeError('one or more package modules failed to import')",
         "except BaseException as _error:",
         "    if not _last_failure_reported: _report('failed', _failure_module(_error, _active_module), _error)",
         "    raise",
@@ -552,28 +562,29 @@ def _run_check(
                     "status": "timeout", "findings": [],
                     "summary": "static delivery child exceeded its bounded timeout",
                 }
-                results["collect"] = {
-                    "status": "skipped_static_timeout", "module": None,
-                    "summary": "collection was skipped after static analysis exhausted the check budget",
+                if visible_tests:
+                    check_deadline = monotonic() + timeout_budget
+                    run_remaining = _remaining_check_time(terminal=terminal)
+                    if run_remaining is not None:
+                        check_deadline = min(check_deadline, monotonic() + run_remaining)
+            else:
+                if phase == "import" and static_enabled:
+                    results["static"] = {
+                        "status": "timeout", "findings": [],
+                        "summary": "static delivery check timed out before it completed",
+                    }
+                results[phase] = {
+                    "status": "timeout",
+                    "child_started": True,
+                    "module": (str(progress_record.get("module"))
+                               if phase == "import" and progress_record is not None
+                               and progress_record.get("module") else
+                               module if phase == "import" else "pytest_collection"),
+                    "summary": (f"{phase} check timed out while importing "
+                                f"{progress_record.get('module')}" if phase == "import"
+                                and progress_record is not None and progress_record.get("module")
+                                else f"{phase} check timed out"),
                 }
-                break
-            if phase == "import" and static_enabled:
-                results["static"] = {
-                    "status": "timeout", "findings": [],
-                    "summary": "static delivery check timed out before it completed",
-                }
-            results[phase] = {
-                "status": "timeout",
-                "child_started": True,
-                "module": (str(progress_record.get("module"))
-                           if phase == "import" and progress_record is not None
-                           and progress_record.get("module") else
-                           module if phase == "import" else "pytest_collection"),
-                "summary": (f"{phase} check timed out while importing "
-                            f"{progress_record.get('module')}" if phase == "import"
-                            and progress_record is not None and progress_record.get("module")
-                            else f"{phase} check timed out"),
-            }
         except (OSError, RuntimeError) as error:
             results[phase] = {
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
@@ -592,17 +603,11 @@ def _run_check(
     timed_out = next((result for result in failures if result.get("status") == "timeout"), None)
     primary_failure = timed_out or (failures[0] if failures else None)
     static_record = results.get("static")
-    import_record = results.get("import")
-    collect_record = results.get("collect")
-    static_timeout_skipped_collection = (
-        isinstance(static_record, Mapping) and static_record.get("status") == "timeout"
-        and isinstance(import_record, Mapping) and import_record.get("status") == "passed"
-        and isinstance(collect_record, Mapping)
-        and collect_record.get("status") == "skipped_static_timeout"
-    )
+    static_timed_out = (isinstance(static_record, Mapping)
+                        and static_record.get("status") == "timeout")
     return {
         "status": ("timeout" if timed_out is not None else "failed" if failures
-                   else "skipped" if static_timeout_skipped_collection else "passed"),
+                   else "skipped" if static_timed_out else "passed"),
         "retryable_terminal_check": timed_out is not None and not child_timed_out,
         "failing_module": primary_failure.get("module") if primary_failure else None,
         "error": primary_failure.get("summary") if primary_failure else "",
@@ -934,6 +939,65 @@ def deliver_notice(
     return message_rows, uncapped_rows
 
 
+def _static_delivery_verdict(runtime: object, state: dict[str, object],
+                             current_step: int) -> str | None:
+    static_check = state.get("latest_static")
+    if not isinstance(static_check, Mapping):
+        checked = _run_product_check(runtime)
+        state["latest_check"] = checked
+        checks = checked.get("checks")
+        candidate = checks.get("static") if isinstance(checks, Mapping) else None
+        if isinstance(candidate, Mapping):
+            static_check = dict(candidate)
+            state["latest_static"] = static_check
+        else:
+            static_check = {"status": "skipped", "findings": []}
+    raw_findings = static_check.get("findings", ())
+    findings = [dict(row) for row in raw_findings[:256] if isinstance(row, Mapping)] \
+        if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)) else []
+    check_status = str(static_check.get("status") or "skipped")
+    try:
+        refusal_count = max(0, int(state.get("static_refusal_count", 0)))
+    except (TypeError, ValueError):
+        refusal_count = 0
+    accepted_with_report = False
+    refusal_message: str | None = None
+    if check_status == "findings" and findings:
+        if refusal_count < 3:
+            refusal_count += 1
+            state["static_refusal_count"] = refusal_count
+            shown = [f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
+                     f"{row.get('name', 'unknown')}" for row in findings[:20]]
+            omitted = max(0, len(raw_findings) - len(shown)) if isinstance(
+                raw_findings, Sequence) else 0
+            detail = "; ".join(shown)
+            if omitted:
+                detail += f"; and {omitted} more finding(s)"
+            refusal_message = (
+                "REFUSED STATIC_DELIVERY_CHECK: static package analysis found unresolved "
+                f"delivery defects: {detail}. Repair these findings, then submit again."
+            )
+            check_status = "refused"
+        else:
+            accepted_with_report = True
+            refusal_count = 3
+            check_status = "accepted_with_report"
+            detail = "; ".join(
+                f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
+                f"{row.get('name', 'unknown')}" for row in findings[:20])
+    else:
+        detail = str(static_check.get("summary") or static_check.get("error") or "")[:1000]
+    runtime.journal.emit(
+        "static_delivery_check", producer="kernel_final_delivery_import",
+        status=check_status, reason_code=("STATIC_DELIVERY_CHECK_FAILED"
+                                           if check_status == "refused" else None),
+        findings=findings, refusal_count=refusal_count,
+        accepted_with_report=accepted_with_report,
+        report=detail[:3000], step=current_step, dispatch=False,
+    )
+    return refusal_message
+
+
 def close_before_done(runtime: object, messages: Sequence[dict], current_step: int) -> str | None:
     """Close a same-response edit before accepting done; offer one repair turn if available."""
     static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
@@ -950,60 +1014,7 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
             setattr(runtime, "_final_delivery_suppress_notice", False)
     state = _state(runtime)
     if static_enabled:
-        static_check = state.get("latest_static")
-        if not isinstance(static_check, Mapping):
-            checked = _run_product_check(runtime)
-            state["latest_check"] = checked
-            checks = checked.get("checks")
-            candidate = checks.get("static") if isinstance(checks, Mapping) else None
-            if isinstance(candidate, Mapping):
-                static_check = dict(candidate)
-                state["latest_static"] = static_check
-            else:
-                static_check = {"status": "skipped", "findings": []}
-        raw_findings = static_check.get("findings", ())
-        findings = [dict(row) for row in raw_findings[:256] if isinstance(row, Mapping)] \
-            if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)) else []
-        check_status = str(static_check.get("status") or "skipped")
-        try:
-            refusal_count = max(0, int(state.get("static_refusal_count", 0)))
-        except (TypeError, ValueError):
-            refusal_count = 0
-        accepted_with_report = False
-        refusal_message: str | None = None
-        if check_status == "findings" and findings:
-            if refusal_count < 3:
-                refusal_count += 1
-                state["static_refusal_count"] = refusal_count
-                shown = [f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
-                         f"{row.get('name', 'unknown')}" for row in findings[:20]]
-                omitted = max(0, len(raw_findings) - len(shown)) if isinstance(
-                    raw_findings, Sequence) else 0
-                detail = "; ".join(shown)
-                if omitted:
-                    detail += f"; and {omitted} more finding(s)"
-                refusal_message = (
-                    "REFUSED STATIC_DELIVERY_CHECK: static package analysis found unresolved "
-                    f"delivery defects: {detail}. Repair these findings, then submit again."
-                )
-                check_status = "refused"
-            else:
-                accepted_with_report = True
-                refusal_count = 3
-                check_status = "accepted_with_report"
-                detail = "; ".join(
-                    f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
-                    f"{row.get('name', 'unknown')}" for row in findings[:20])
-        else:
-            detail = str(static_check.get("summary") or static_check.get("error") or "")[:1000]
-        runtime.journal.emit(
-            "static_delivery_check", producer="kernel_final_delivery_import",
-            status=check_status, reason_code=("STATIC_DELIVERY_CHECK_FAILED"
-                                               if check_status == "refused" else None),
-            findings=findings, refusal_count=refusal_count,
-            accepted_with_report=accepted_with_report,
-            report=detail[:3000], step=current_step, dispatch=False,
-        )
+        refusal_message = _static_delivery_verdict(runtime, state, current_step)
         if refusal_message is not None:
             return refusal_message
     if not import_enabled:
@@ -1053,6 +1064,11 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
     if restore_status == "ACTIVATED":
         state["notice_delivered"] = True
         state["notice_pending"] = None
+        if static_enabled:
+            state.pop("latest_static", None)
+            refusal_message = _static_delivery_verdict(runtime, state, current_step)
+            if refusal_message is not None:
+                return refusal_message
     state["terminal_restore"] = {
         "checkpoint_used": checkpoint_used,
         "restore_status": restore_status,

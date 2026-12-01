@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 from stateframe.scripted_endpoint import Script, serve
+from tools.pinned_tree import pinned_tree
 import kernel_final_delivery_import as final_delivery
 import kernel_static_delivery_check as static_check
 
@@ -75,6 +77,76 @@ def _broken_permissions_repo(repo: Path) -> None:
         "def test_visible_package_imports():\n"
         "    assert VISIBLE\n",
         encoding="utf-8")
+
+
+def _single_method_repo(repo: Path) -> None:
+    package = repo / "src" / "permissions_app"
+    package.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'permissions-app'\nversion = '0.1'\n"
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\npythonpath = ['src']\n",
+        encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "document_api.py").write_text(
+        "class DocumentAPI:\n    pass\n", encoding="utf-8")
+    (package / "permissions.py").write_text(
+        "from .document_api import DocumentAPI\n\n"
+        "def folder(api: DocumentAPI):\n"
+        "    return api.get_folder('folder')\n",
+        encoding="utf-8")
+
+
+def _run_scripted_engine(
+        tmp_path: Path,
+        engine_root: Path,
+        repo: Path,
+        script: Script,
+        *,
+        label: str,
+        max_turns: int,
+        switch_values: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str], list[bytes], list[dict[str, object]], Path]:
+    run_dir = tmp_path / f"run-{label}"
+    user_home = tmp_path / f"home-{label}"
+    user_home.mkdir()
+    profile = json.loads((engine_root / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
+        encoding="utf-8"))
+    registry = json.loads((engine_root / "src" / "stateframe" / "engine" /
+                           "switch-registry.json").read_text(encoding="utf-8"))
+    for name, value in switch_values.items():
+        if name in registry.get("switches", {}):
+            profile.setdefault("switches", {})[name] = value
+            profile.setdefault("sources", {})[name] = "env"
+    profile_path = tmp_path / f"profile-{label}.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("STATEFRAME_")
+    }
+    environment.update({
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "PYTHONPATH": os.pathsep.join((str(engine_root / "src"),
+                                        str(engine_root / "src" / "stateframe" / "engine"))),
+    })
+    server = serve(script)
+    command = [
+        sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+        "--task", "Review the package and finish when the requested change is sound.",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--run-dir", str(run_dir), "--max-turns", str(max_turns), "--test-python", sys.executable,
+        "--profile", str(profile_path), "--quiet",
+    ]
+    try:
+        try:
+            result = subprocess.run(command, cwd=engine_root, env=environment, capture_output=True,
+                                    text=True, timeout=scaled(240), check=False)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"scripted {label} run did not reach its terminal response", pytrace=False)
+        script.assert_consumed()
+        return result, list(script.request_bytes), measurement_events(run_dir), run_dir
+    finally:
+        _shutdown_server(server)
 
 
 def test_done_refuses_importable_but_statically_broken_package(tmp_path: Path) -> None:
@@ -333,7 +405,7 @@ def test_import_walk_timeout_during_static_check_is_nonblocking(monkeypatch, tmp
     assert outcome["status"] == "skipped", outcome
     assert outcome["checks"]["import"]["status"] == "passed", outcome
     assert outcome["checks"]["static"]["status"] == "timeout", outcome
-    assert outcome["checks"]["collect"]["status"] == "skipped_static_timeout", outcome
+    assert outcome["checks"]["collect"]["status"] == "skipped_no_visible_tests", outcome
 
 
 def test_r2hc3_registers_and_enables_static_delivery_check() -> None:
@@ -411,3 +483,292 @@ def test_static_checker_reports_no_findings_in_stateframe_sources() -> None:
     findings = static_check.check_package(
         "stateframe", [ROOT / "src" / "stateframe"], workspace_root=ROOT)
     assert findings == ()
+
+
+def test_static_timeout_still_collects_a_deleted_visible_test(monkeypatch, tmp_path: Path) -> None:
+    import kernel_test_isolation
+    import kernel_test_python
+
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    monkeypatch.delenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC", raising=False)
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, root, environment, **kwargs: (command, environment))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    imported = json.dumps({"stateframe_final_delivery_import": {
+        "event": "passed", "module": "fixture"}})
+    checker_started = json.dumps({"stateframe_static_delivery_check": {
+        "status": "running", "findings": []}})
+    calls: list[list[str]] = []
+
+    def run_child(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            clock["now"] = 10.0
+            raise subprocess.TimeoutExpired(
+                command, kwargs["timeout"], output=(imported + "\n" + checker_started).encode())
+        return subprocess.CompletedProcess(
+            command, 4, stdout="",
+            stderr="FileNotFoundError: tests/test_deleted.py\nno tests collected\n")
+
+    monkeypatch.setattr(subprocess, "run", run_child)
+    outcome = final_delivery._run_check(
+        object(), tmp_path, "fixture", (tmp_path,), ("tests/test_deleted.py",), terminal=False)
+
+    assert len(calls) == 2, "visible-test collection did not run after static timeout"
+    assert outcome["checks"]["static"]["status"] == "timeout"
+    assert outcome["checks"]["collect"]["status"] == "failed"
+    assert "tests/test_deleted.py" in outcome["checks"]["collect"]["summary"]
+    assert outcome["status"] == "failed"
+
+
+def test_static_only_successful_edit_invalidates_cached_findings(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _single_method_repo(repo)
+    script = Script({
+        "model": "scripted", "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "done", "required": True,
+             "arguments": {"summary": "The folder API is complete."}},
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/permissions_app/document_api.py",
+                "old_str": "class DocumentAPI:\n    pass\n",
+                "new_str": ("class DocumentAPI:\n"
+                            "    def get_folder(self, folder_id):\n"
+                            "        return folder_id\n"),
+                "why": "Define the folder lookup used by permissions"}},
+            {"tool": "done", "required": True,
+             "arguments": {"summary": "The folder lookup is defined."}},
+        ],
+    })
+    result, _, events, run_dir = _run_scripted_engine(
+        tmp_path, ROOT, repo, script, label="static-cache-invalidation", max_turns=4,
+        switch_values={"STATEFRAME_STATIC_DELIVERY_CHECK": "on",
+                       "STATEFRAME_FINAL_DELIVERY_IMPORT": "off"})
+
+    assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
+    checks = [row for row in events if row.get("kind") == "static_delivery_check"]
+    assert [row.get("status") for row in checks] == ["refused", "passed"], checks
+    assert "permissions.py:4 get_folder" in checks[0].get("report", "")
+    assert (run_dir / "final.diff").is_file(), "repaired done did not submit the candidate"
+
+
+def test_done_rechecks_restored_candidate_after_import_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    events: list[tuple[str, dict[str, object]]] = []
+    order: list[str] = []
+
+    class Journal:
+        def emit(self, kind: str, **fields: object) -> None:
+            events.append((kind, fields))
+
+    runtime = SimpleNamespace(close_step=lambda messages: None, journal=Journal())
+    state = final_delivery._state(runtime)
+    state.update({
+        "latest_static": {"status": "skipped_import_failed", "findings": []},
+        "latest_failure": {"status": "failed", "failing_module": "fixture.api",
+                            "error": "the candidate failed to import"},
+        "repair_used": True,
+        "notice_delivered": True,
+    })
+
+    def restore(*args, **kwargs):
+        order.append("restored")
+        return "checkpoint-1", "ACTIVATED"
+
+    def check(*args, **kwargs):
+        assert order == ["restored"], "static check ran before checkpoint restoration"
+        order.append("checked")
+        return {"status": "failed", "checks": {"static": {
+            "status": "findings", "findings": [{
+                "path": "permissions.py", "line": 12, "name": "get_folder",
+                "kind": "unknown_method",
+            }],
+        }}}
+
+    monkeypatch.setattr(final_delivery, "_restore_checkpoint", restore)
+    monkeypatch.setattr(final_delivery, "_run_product_check", check)
+    reply = final_delivery.close_before_done(runtime, (), 4)
+
+    assert order == ["restored", "checked"]
+    assert isinstance(reply, str) and "REFUSED STATIC_DELIVERY_CHECK" in reply
+    reports = [fields for kind, fields in events if kind == "static_delivery_check"]
+    assert [row["status"] for row in reports] == ["skipped_import_failed", "refused"]
+    assert "permissions.py:12 get_folder" in reports[-1]["report"]
+
+
+def test_standalone_module_static_child_checks_function_bodies(monkeypatch, tmp_path: Path) -> None:
+    import kernel_test_isolation
+    import kernel_test_python
+
+    module = tmp_path / "pricing.py"
+    module.write_text(
+        "import missing_dependency\n"
+        "def price(rows):\n    return [normalize(row) for row in rows]\n",
+        encoding="utf-8")
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "off")
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, root, environment, **kwargs: (command, environment))
+
+    outcome = final_delivery._run_check(
+        object(), tmp_path, "pricing", (tmp_path,), (), terminal=False)
+
+    assert outcome["checks"]["static"]["status"] == "findings", outcome
+    assert any(row["path"] == "pricing.py" and row["name"] == "normalize"
+               and row["kind"] == "undefined_name"
+               for row in outcome["checks"]["static"]["findings"])
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="comprehensions are not inlined before Python 3.12")
+@pytest.mark.parametrize("expression", [
+    "[normalize(row) for row in rows]",
+    "{normalize(row) for row in rows}",
+    "{row: normalize(row) for row in rows}",
+])
+def test_checker_visits_inlined_comprehension_bodies(tmp_path: Path, expression: str) -> None:
+    package = _package(tmp_path, {
+        "comprehensions.py": f"def checked(rows):\n    return {expression}\n",
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert [(row.name, row.kind) for row in findings] == [("normalize", "undefined_name")]
+
+
+def test_checker_does_not_treat_type_checking_import_as_runtime_binding(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "models.py": "class AccessRequest:\n    pass\n",
+        "authorization.py": (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n    from .models import AccessRequest\n\n"
+            "def authorize(request):\n"
+            "    return isinstance(request, AccessRequest)\n"
+        ),
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert [(row.path, row.line, row.name, row.kind) for row in findings] == [
+        ("authorization.py", 6, "AccessRequest", "undefined_name"),
+    ]
+
+
+def test_checker_resolves_public_init_reexports_for_constructor_annotations(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "api.py": "class DocumentAPI:\n    pass\n",
+        "__init__.py": "from .api import DocumentAPI\n",
+        "consumer.py": (
+            "from fixture import DocumentAPI\n\n"
+            "def check(value: DocumentAPI):\n"
+            "    return value.get_folder('folder')\n"
+        ),
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert [(row.path, row.name, row.kind) for row in findings] == [
+        ("consumer.py", "get_folder", "unknown_method"),
+    ]
+
+
+def test_checker_respects_local_factory_shadowing_of_package_class(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "api.py": "class API:\n    pass\n",
+        "client.py": (
+            "from .api import API\n\n"
+            "def send(API):\n"
+            "    client = API()\n"
+            "    return client.send()\n"
+        ),
+    })
+
+    assert static_check.check_package("fixture", [package]) == ()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 generic syntax requires Python 3.12")
+def test_checker_resolves_generic_function_type_parameter_scope(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "generic.py": "def identity[T](value: T) -> T:\n    return value\n",
+    })
+
+    assert static_check.check_package("fixture", [package]) == ()
+
+
+def test_fourth_done_submits_with_static_report(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _broken_permissions_repo(repo)
+    metadata = repo / "src" / "permissions_app" / "metadata.py"
+    metadata.write_text("LABEL = 'permissions'\n", encoding="utf-8")
+    script = Script({
+        "model": "scripted", "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/permissions_app/metadata.py",
+                "old_str": "LABEL = 'permissions'\n",
+                "new_str": "LABEL = 'permissions service'\n",
+                "why": "Update the package label"}},
+        ] + [
+            {"tool": "done", "required": True,
+             "arguments": {"summary": "The package is complete."}},
+        ] * 4,
+    })
+    result, _, events, run_dir = _run_scripted_engine(
+        tmp_path, ROOT, repo, script, label="fourth-done", max_turns=5,
+        switch_values={"STATEFRAME_STATIC_DELIVERY_CHECK": "on",
+                       "STATEFRAME_FINAL_DELIVERY_IMPORT": "on"})
+
+    assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
+    checks = [row for row in events if row.get("kind") == "static_delivery_check"]
+    assert [row.get("status") for row in checks] == [
+        "refused", "refused", "refused", "accepted_with_report",
+    ], checks
+    assert [row.get("refusal_count") for row in checks] == [1, 2, 3, 3]
+    assert checks[-1].get("accepted_with_report") is True
+    assert "permissions.py:8 get_folder" in checks[-1].get("report", "")
+    assert (run_dir / "final.diff").is_file(), "accepted fourth done did not submit the candidate"
+
+
+def test_static_off_matches_base_requests_and_submission(tmp_path: Path,
+                                                         tmp_path_factory) -> None:
+    base = pinned_tree("6b795422a9ea069ad496d4db91a8541dffb6206b", tmp_path_factory)
+    current_repo = tmp_path / "current-repo"
+    base_repo = tmp_path / "base-repo"
+    _single_method_repo(current_repo)
+    _single_method_repo(base_repo)
+
+    captured: list[tuple[list[bytes], bytes, bytes]] = []
+    for label, engine_root, repo in (
+            ("off-current", ROOT, current_repo), ("off-base", base, base_repo)):
+        script = Script({
+            "model": "scripted", "tokenize": {"mode": "ok"},
+            "steps": [
+                {"tool": "str_replace", "required": True, "arguments": {
+                    "path": "src/permissions_app/document_api.py",
+                    "old_str": "class DocumentAPI:\n    pass\n",
+                    "new_str": "class DocumentAPI:\n    value = 1\n",
+                    "why": "Update the document API"}},
+                {"tool": "done", "required": True,
+                 "arguments": {"summary": "The API update is complete."}},
+            ],
+        })
+        result, requests, _, run_dir = _run_scripted_engine(
+            tmp_path, engine_root, repo, script, label=label, max_turns=3,
+            switch_values={"STATEFRAME_STATIC_DELIVERY_CHECK": "off",
+                           "STATEFRAME_FINAL_DELIVERY_IMPORT": "off"})
+        assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
+        final_diff = run_dir / "final.diff"
+        assert final_diff.is_file(), f"{label} run did not submit its candidate"
+        submitted = repo / "src" / "permissions_app" / "document_api.py"
+        captured.append((requests, final_diff.read_bytes(), submitted.read_bytes()))
+
+    assert captured[0] == captured[1]

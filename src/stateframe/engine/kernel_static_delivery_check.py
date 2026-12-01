@@ -40,6 +40,7 @@ class _Module:
     tree: ast.Module
     table: symtable.SymbolTable
     bindings: set[str]
+    type_only_bindings: set[str] = field(default_factory=set)
     module_aliases: dict[str, str] = field(default_factory=dict)
     class_aliases: dict[str, str] = field(default_factory=dict)
     imported_names: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -77,7 +78,17 @@ def _is_test_path(path: Path) -> bool:
 def _source_files(roots: Sequence[Path]) -> tuple[Path, ...]:
     files: set[Path] = set()
     for raw_root in roots:
+        raw_path = Path(raw_root)
+        if raw_path.is_symlink():
+            continue
         root = Path(raw_root).resolve(strict=True)
+        if root.is_file():
+            if (root.suffix == ".py" and not _is_test_path(Path(root.name))
+                    and root.stat().st_size <= _MAX_FILE_BYTES):
+                files.add(root)
+            if len(files) > _MAX_FILES:
+                raise ValueError("package exceeds the static-check file limit")
+            continue
         if not root.is_dir():
             continue
         for current, directories, names in os.walk(root, followlinks=False):
@@ -103,6 +114,8 @@ def _source_files(roots: Sequence[Path]) -> tuple[Path, ...]:
 
 
 def _module_name(package_name: str, root: Path, path: Path) -> str:
+    if root.is_file():
+        return package_name
     relative = path.relative_to(root)
     parts = list(relative.with_suffix("").parts)
     if parts and parts[-1] == "__init__":
@@ -183,6 +196,158 @@ def _nested_global_assignments(table: symtable.SymbolTable) -> set[str]:
     return assigned
 
 
+def _type_checking_branch(test: ast.AST) -> str | None:
+    negated = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+    candidate = test.operand if negated else test
+    is_type_checking = isinstance(candidate, ast.Name) and candidate.id == "TYPE_CHECKING"
+    is_type_checking = is_type_checking or (
+        isinstance(candidate, ast.Attribute) and candidate.attr == "TYPE_CHECKING"
+        and isinstance(candidate.value, ast.Name) and candidate.value.id == "typing")
+    if not is_type_checking:
+        return None
+    return "orelse" if negated else "body"
+
+
+def _type_checking_import_names(body: Sequence[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+
+    def visit(statements: Sequence[ast.stmt], *, type_only: bool = False) -> None:
+        for node in statements:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(node, ast.If):
+                branch = _type_checking_branch(node.test)
+                if branch == "body":
+                    visit(node.body, type_only=True)
+                    visit(node.orelse, type_only=type_only)
+                elif branch == "orelse":
+                    visit(node.body, type_only=type_only)
+                    visit(node.orelse, type_only=True)
+                else:
+                    visit(node.body, type_only=type_only)
+                    visit(node.orelse, type_only=type_only)
+                continue
+            if type_only and isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    names.add(alias.asname or (
+                        alias.name.split(".", 1)[0] if isinstance(node, ast.Import)
+                        else alias.name))
+            for field_name in ("body", "orelse", "finalbody"):
+                nested = getattr(node, field_name, ())
+                if isinstance(nested, list):
+                    visit(nested, type_only=type_only)
+            for handler in getattr(node, "handlers", ()):
+                visit(handler.body, type_only=type_only)
+            for case in getattr(node, "cases", ()):
+                visit(case.body, type_only=type_only)
+
+    visit(body)
+    return names
+
+
+def _module_runtime_bindings(tree: ast.Module) -> set[str]:
+    class BindingCollector(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.names: set[str] = set()
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, ast.Store):
+                self.names.add(node.id)
+
+        def visit_Import(self, node: ast.Import) -> None:
+            self.names.update(alias.asname or alias.name.split(".", 1)[0]
+                              for alias in node.names)
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            self.names.update(alias.asname or alias.name for alias in node.names
+                              if alias.name != "*")
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.names.add(node.name)
+            self._visit_definition_expressions(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.names.add(node.name)
+            self._visit_definition_expressions(node)
+
+        def _visit_definition_expressions(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            for value in (*node.args.defaults,
+                          *[item for item in node.args.kw_defaults if item is not None]):
+                self.visit(value)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.names.add(node.name)
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+            for base in node.bases:
+                self.visit(base)
+            for keyword in node.keywords:
+                self.visit(keyword.value)
+
+        def visit_If(self, node: ast.If) -> None:
+            branch = _type_checking_branch(node.test)
+            self.visit(node.test)
+            if branch == "body":
+                for statement in node.orelse:
+                    self.visit(statement)
+            elif branch == "orelse":
+                for statement in node.body:
+                    self.visit(statement)
+            else:
+                for statement in (*node.body, *node.orelse):
+                    self.visit(statement)
+
+        def _visit_comprehension(self, generators: Sequence[ast.comprehension],
+                                 values: Sequence[ast.AST]) -> None:
+            if generators:
+                self.visit(generators[0].iter)
+            for index, generator in enumerate(generators):
+                if index:
+                    self.visit(generator.iter)
+                for condition in generator.ifs:
+                    self.visit(condition)
+            for value in values:
+                self.visit(value)
+
+        def visit_ListComp(self, node: ast.ListComp) -> None:
+            self._visit_comprehension(node.generators, (node.elt,))
+
+        def visit_SetComp(self, node: ast.SetComp) -> None:
+            self._visit_comprehension(node.generators, (node.elt,))
+
+        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+            self._visit_comprehension(node.generators, (node.elt,))
+
+        def visit_DictComp(self, node: ast.DictComp) -> None:
+            self._visit_comprehension(node.generators, (node.key, node.value))
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            if node.name:
+                self.names.add(node.name)
+            if node.type is not None:
+                self.visit(node.type)
+            for statement in node.body:
+                self.visit(statement)
+
+        def visit_MatchAs(self, node: ast.MatchAs) -> None:
+            if node.name:
+                self.names.add(node.name)
+            if node.pattern is not None:
+                self.visit(node.pattern)
+
+        def visit_MatchStar(self, node: ast.MatchStar) -> None:
+            if node.name:
+                self.names.add(node.name)
+
+    collector = BindingCollector()
+    collector.visit(tree)
+    return collector.names
+
+
 def _load_modules(package_name: str, roots: Sequence[Path], workspace_root: Path | None) -> dict[str, _Module]:
     files = _source_files(roots)
     modules: dict[str, _Module] = {}
@@ -213,15 +378,22 @@ def _load_modules(package_name: str, roots: Sequence[Path], workspace_root: Path
             except (OSError, ValueError):
                 relative = path.name
         else:
-            relative = path.relative_to(root).as_posix()
+            relative = path.name if root.is_file() else path.relative_to(root).as_posix()
         bindings = {
             symbol.get_name() for symbol in table.get_symbols()
             if symbol.is_assigned() or symbol.is_imported()
         }
+        runtime_bindings = _module_runtime_bindings(tree)
+        bindings.update(runtime_bindings)
         bindings.update(_nested_global_assignments(table))
         bindings.update(_IMPLICIT_MODULE_NAMES)
+        type_only_bindings = _type_checking_import_names(tree.body)
+        type_only_bindings.difference_update(runtime_bindings)
+        type_only_bindings.difference_update(_nested_global_assignments(table))
+        bindings.difference_update(type_only_bindings)
         exports, exports_unknown, exports_line = _module_exports(tree)
         module_row = _Module(module, path, relative, source, tree, table, bindings,
+                             type_only_bindings=type_only_bindings,
                              exports=exports, exports_unknown=exports_unknown,
                              exports_line=exports_line)
         module_row.star_import = any(
@@ -289,6 +461,31 @@ def _resolve_local_module(module: _Module, name: str, modules: Mapping[str, _Mod
     return next((candidate for candidate in candidates if candidate in modules), None)
 
 
+def _resolve_imported_class(module_name: str, name: str,
+                            modules: Mapping[str, _Module],
+                            classes: Mapping[str, _Class],
+                            seen: set[tuple[str, str]] | None = None) -> str | None:
+    key = module_name + "." + name
+    if key in classes:
+        return key
+    if seen is None:
+        seen = set()
+    pair = (module_name, name)
+    if pair in seen:
+        return None
+    seen.add(pair)
+    module = modules.get(module_name)
+    if module is None:
+        return None
+    target = module.class_aliases.get(name)
+    if target in classes:
+        return target
+    imported = module.imported_names.get(name)
+    if imported is None or not imported[1]:
+        return None
+    return _resolve_imported_class(imported[0], imported[1], modules, classes, seen)
+
+
 def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, _Class]) -> None:
     for module in modules.values():
         for node in _module_statements(module.tree.body):
@@ -317,6 +514,24 @@ def _build_import_aliases(modules: Mapping[str, _Module], classes: Mapping[str, 
                         if resolved is not None:
                             module.module_aliases[bound] = resolved
                     module.imported_names[bound] = (target_module, alias.name)
+
+    for _ in range(len(modules)):
+        changed = False
+        for module in modules.values():
+            for node in _module_statements(module.tree.body):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                base = _relative_import(module, node)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    target = _resolve_imported_class(base, alias.name, modules, classes)
+                    if target is not None and module.class_aliases.get(bound) != target:
+                        module.class_aliases[bound] = target
+                        changed = True
+        if not changed:
+            break
 
 
 def _resolve_class_expr(node: ast.AST | None, module: _Module,
@@ -516,6 +731,84 @@ def _constructor_fields(classes: Mapping[str, _Class]) -> None:
                     cls.ambiguous_fields.add(field_name)
 
 
+def _function_local_bindings(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    class LocalBindings(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.names: set[str] = set()
+
+        def visit_Name(self, item: ast.Name) -> None:
+            if isinstance(item.ctx, ast.Store):
+                self.names.add(item.id)
+
+        def visit_Import(self, item: ast.Import) -> None:
+            self.names.update(alias.asname or alias.name.split(".", 1)[0]
+                              for alias in item.names)
+
+        def visit_ImportFrom(self, item: ast.ImportFrom) -> None:
+            self.names.update(alias.asname or alias.name for alias in item.names
+                              if alias.name != "*")
+
+        def visit_Global(self, item: ast.Global) -> None:
+            self.names.update(item.names)
+
+        def visit_Nonlocal(self, item: ast.Nonlocal) -> None:
+            self.names.update(item.names)
+
+        def visit_FunctionDef(self, item: ast.FunctionDef) -> None:
+            self.names.add(item.name)
+            self._visit_header(item)
+
+        def visit_AsyncFunctionDef(self, item: ast.AsyncFunctionDef) -> None:
+            self.names.add(item.name)
+            self._visit_header(item)
+
+        def _visit_header(self, item: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            for decorator in item.decorator_list:
+                self.visit(decorator)
+            for value in (*item.args.defaults,
+                          *[part for part in item.args.kw_defaults if part is not None]):
+                self.visit(value)
+
+        def visit_ClassDef(self, item: ast.ClassDef) -> None:
+            self.names.add(item.name)
+            for expression in (*item.decorator_list, *item.bases):
+                self.visit(expression)
+            for keyword in item.keywords:
+                self.visit(keyword.value)
+
+        def visit_Lambda(self, item: ast.Lambda) -> None:
+            return
+
+        def visit_ExceptHandler(self, item: ast.ExceptHandler) -> None:
+            if item.name:
+                self.names.add(item.name)
+            if item.type is not None:
+                self.visit(item.type)
+            for statement in item.body:
+                self.visit(statement)
+
+        def visit_MatchAs(self, item: ast.MatchAs) -> None:
+            if item.name:
+                self.names.add(item.name)
+            if item.pattern is not None:
+                self.visit(item.pattern)
+
+        def visit_MatchStar(self, item: ast.MatchStar) -> None:
+            if item.name:
+                self.names.add(item.name)
+
+    visitor = LocalBindings()
+    for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        visitor.names.add(argument.arg)
+    if node.args.vararg is not None:
+        visitor.names.add(node.args.vararg.arg)
+    if node.args.kwarg is not None:
+        visitor.names.add(node.args.kwarg.arg)
+    for statement in node.body:
+        visitor.visit(statement)
+    return visitor.names
+
+
 def _child_table(parent: symtable.SymbolTable, name: str, line: int,
                  used: dict[tuple[str, int, str, str, int, str], int]) -> symtable.SymbolTable | None:
     children = parent.get_children()
@@ -534,6 +827,19 @@ def _child_table(parent: symtable.SymbolTable, name: str, line: int,
     return chosen
 
 
+def _definition_child_table(parent: symtable.SymbolTable, node: ast.AST, name: str,
+                            line: int,
+                            used: dict[tuple[str, int, str, str, int, str], int]
+                            ) -> symtable.SymbolTable | None:
+    type_parameters = getattr(node, "type_params", ())
+    if type_parameters:
+        parameter_scope = _child_table(parent, name, line, used)
+        if parameter_scope is not None and parameter_scope.get_type() == "type parameters":
+            return _child_table(parameter_scope, name, line, used)
+        return None
+    return _child_table(parent, name, line, used)
+
+
 class _UndefinedNames(ast.NodeVisitor):
     def __init__(self, module: _Module, builtins_set: set[str]) -> None:
         self.module = module
@@ -542,10 +848,25 @@ class _UndefinedNames(ast.NodeVisitor):
         self.used_tables: dict[tuple[str, int, str, str, int, str], int] = {}
         self.name_cache: dict[tuple[int, str], bool] = {}
         self.findings: set[Finding] = set()
+        self.annotation_depth = 0
+        self.annotation_type_parameters: set[str] = set()
 
     def _is_defined(self, name: str) -> bool:
         if name in self.builtins or name in _IMPLICIT_MODULE_NAMES:
             return True
+        if self.annotation_depth and name in self.annotation_type_parameters:
+            return True
+        if name in self.module.type_only_bindings:
+            if self.annotation_depth:
+                return True
+            try:
+                symbol = self.table.lookup(name)
+            except KeyError:
+                return False
+            return (self.table.get_type() != "module"
+                    and not symbol.is_global()
+                    and (symbol.is_local() or symbol.is_parameter() or symbol.is_imported()
+                         or symbol.is_free() or symbol.is_nonlocal()))
         cache_key = (id(self.table), name)
         cached = self.name_cache.get(cache_key)
         if cached is not None:
@@ -571,38 +892,42 @@ class _UndefinedNames(ast.NodeVisitor):
         self._check_name(node)
 
     def _annotation(self, node: ast.AST | None, *, parse_strings: bool = True) -> None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if not parse_strings:
-                return
-            try:
-                parsed = ast.parse(node.value, mode="eval").body
-            except SyntaxError:
-                return
-            ast.increment_lineno(parsed, node.lineno - 1)
-            self._annotation(parsed, parse_strings=parse_strings)
-        elif isinstance(node, ast.Subscript):
-            self._annotation(node.value, parse_strings=parse_strings)
-            base = _base_name(node.value)
-            if base == "Literal":
-                self._annotation(node.slice, parse_strings=False)
-            elif base == "Annotated" and isinstance(node.slice, ast.Tuple):
-                if node.slice.elts:
-                    self._annotation(node.slice.elts[0], parse_strings=parse_strings)
-                for item in node.slice.elts[1:]:
-                    self._annotation(item, parse_strings=False)
-            else:
-                self._annotation(node.slice, parse_strings=parse_strings)
-        elif isinstance(node, ast.AST) and not isinstance(node, (ast.Load, ast.Store, ast.Del)):
-            if isinstance(node, ast.Name):
-                self.visit(node)
-            else:
-                for _, value in ast.iter_fields(node):
-                    if isinstance(value, ast.AST):
-                        self._annotation(value, parse_strings=parse_strings)
-                    elif isinstance(value, list):
-                        for item in value:
-                            if isinstance(item, ast.AST):
-                                self._annotation(item, parse_strings=parse_strings)
+        self.annotation_depth += 1
+        try:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if not parse_strings:
+                    return
+                try:
+                    parsed = ast.parse(node.value, mode="eval").body
+                except SyntaxError:
+                    return
+                ast.increment_lineno(parsed, node.lineno - 1)
+                self._annotation(parsed, parse_strings=parse_strings)
+            elif isinstance(node, ast.Subscript):
+                self._annotation(node.value, parse_strings=parse_strings)
+                base = _base_name(node.value)
+                if base == "Literal":
+                    self._annotation(node.slice, parse_strings=False)
+                elif base == "Annotated" and isinstance(node.slice, ast.Tuple):
+                    if node.slice.elts:
+                        self._annotation(node.slice.elts[0], parse_strings=parse_strings)
+                    for item in node.slice.elts[1:]:
+                        self._annotation(item, parse_strings=False)
+                else:
+                    self._annotation(node.slice, parse_strings=parse_strings)
+            elif isinstance(node, ast.AST) and not isinstance(node, (ast.Load, ast.Store, ast.Del)):
+                if isinstance(node, ast.Name):
+                    self.visit(node)
+                else:
+                    for _, value in ast.iter_fields(node):
+                        if isinstance(value, ast.AST):
+                            self._annotation(value, parse_strings=parse_strings)
+                        elif isinstance(value, list):
+                            for item in value:
+                                if isinstance(item, ast.AST):
+                                    self._annotation(item, parse_strings=parse_strings)
+        finally:
+            self.annotation_depth -= 1
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._annotation(node.annotation)
@@ -622,7 +947,8 @@ class _UndefinedNames(ast.NodeVisitor):
 
     def _enter_scope(self, node: ast.AST, name: str, body: Sequence[ast.stmt]) -> None:
         parent = self.table
-        child = _child_table(parent, name, getattr(node, "lineno", 0), self.used_tables)
+        child = _definition_child_table(
+            parent, node, name, getattr(node, "lineno", 0), self.used_tables)
         if child is None:
             return
         self.table = child
@@ -633,8 +959,19 @@ class _UndefinedNames(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
-        self._visit_arguments_in_parent(node.args)
-        self._annotation(node.returns)
+        previous_type_parameters = self.annotation_type_parameters
+        self.annotation_type_parameters = previous_type_parameters | {
+            parameter.name for parameter in getattr(node, "type_params", ())
+            if isinstance(getattr(parameter, "name", None), str)
+        }
+        try:
+            for parameter in getattr(node, "type_params", ()):
+                self._annotation(getattr(parameter, "bound", None))
+                self._annotation(getattr(parameter, "default_value", None))
+            self._visit_arguments_in_parent(node.args)
+            self._annotation(node.returns)
+        finally:
+            self.annotation_type_parameters = previous_type_parameters
         self._enter_scope(node, node.name, node.body)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
@@ -643,10 +980,21 @@ class _UndefinedNames(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for decorator in node.decorator_list:
             self.visit(decorator)
-        for base in node.bases:
-            self.visit(base)
-        for keyword in node.keywords:
-            self.visit(keyword.value)
+        previous_type_parameters = self.annotation_type_parameters
+        self.annotation_type_parameters = previous_type_parameters | {
+            parameter.name for parameter in getattr(node, "type_params", ())
+            if isinstance(getattr(parameter, "name", None), str)
+        }
+        try:
+            for parameter in getattr(node, "type_params", ()):
+                self._annotation(getattr(parameter, "bound", None))
+                self._annotation(getattr(parameter, "default_value", None))
+            for base in node.bases:
+                self.visit(base)
+            for keyword in node.keywords:
+                self.visit(keyword.value)
+        finally:
+            self.annotation_type_parameters = previous_type_parameters
         self._enter_scope(node, node.name, node.body)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
@@ -666,9 +1014,8 @@ class _UndefinedNames(ast.NodeVisitor):
             self.visit(generators[0].iter)
         parent = self.table
         child = _child_table(parent, name, getattr(node, "lineno", 0), self.used_tables)
-        if child is None:
-            return
-        self.table = child
+        if child is not None:
+            self.table = child
         for index, generator in enumerate(generators):
             if index:
                 self.visit(generator.iter)
@@ -710,11 +1057,12 @@ def _check_undefined(module: _Module) -> set[Finding]:
 
 class _LocalTypes(ast.NodeVisitor):
     def __init__(self, module: _Module, classes: Mapping[str, _Class],
-                 initial: Mapping[str, set[str]]) -> None:
+                 initial: Mapping[str, set[str]], shadowed_names: set[str]) -> None:
         self.module = module
         self.classes = classes
         self.types = {name: set(values) for name, values in initial.items()}
         self.ambiguous: set[str] = set()
+        self.shadowed_names = set(shadowed_names)
         self._root: ast.AST | None = None
 
     def _assign_target(self, target: ast.AST, value: ast.AST | None,
@@ -726,8 +1074,12 @@ class _LocalTypes(ast.NodeVisitor):
         if not isinstance(target, ast.Name):
             return
         name = target.id
-        inferred = _resolve_class_expr(value.func, self.module, self.classes) \
-            if isinstance(value, ast.Call) else _annotation_class(annotation, self.module, self.classes)
+        callee = _dotted(value.func) if isinstance(value, ast.Call) else None
+        shadowed_constructor = bool(callee and callee[0] in self.shadowed_names)
+        inferred = (None if shadowed_constructor else
+                    _resolve_class_expr(value.func, self.module, self.classes)
+                    if isinstance(value, ast.Call) else
+                    _annotation_class(annotation, self.module, self.classes))
         if inferred is None:
             self.types.pop(name, None)
             self.ambiguous.add(name)
@@ -855,7 +1207,8 @@ class _AttributeCalls(ast.NodeVisitor):
                 initial.setdefault(arg.arg, set()).add(resolved)
             else:
                 ambiguous.add(arg.arg)
-        visitor = _LocalTypes(self.module, self.classes, initial)
+        visitor = _LocalTypes(self.module, self.classes, initial,
+                              _function_local_bindings(node))
         visitor._root = node
         for statement in node.body:
             visitor.visit(statement)

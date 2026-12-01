@@ -17405,8 +17405,13 @@ class StateFrameRuntime:
                     for call in native_batch.pending)):
                 self._auto_verify_pending_edit = None
                 self._run_auto_verify(pending)
-        if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
-                "on", "1", "true", "yes"}:
+        final_delivery_import_enabled = os.environ.get(
+            "STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                "on", "1", "true", "yes"}
+        static_delivery_check_enabled = os.environ.get(
+            "STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+                "on", "1", "true", "yes"}
+        if final_delivery_import_enabled or static_delivery_check_enabled:
             try:
                 from kernel_final_delivery_import import observe_closed_action
                 observe_closed_action(self, record, messages)
