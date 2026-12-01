@@ -21112,6 +21112,10 @@ def work(d, *, resume=None):
             target = root / _target_relative
             measurement.journal.emit("continuation_grading_isolated",
                                      execution_root=str(_execution_root), grading_root=str(root))
+        from kernel_done_is_submit_authority import submission_pending
+        if submission_pending(measurement):
+            from kernel_final_delivery_import import prepare_submission
+            prepare_submission(measurement, workspace_root=root)
         if multifile:
             # The initial FileSet remains the public contract, but the final
             # candidate is the product tree as it exists now.  This registers
@@ -21186,7 +21190,6 @@ def work(d, *, resume=None):
                 dispatch=False,
             )
 
-        from kernel_done_is_submit_authority import submission_pending
         if submission_pending(measurement):
             from kernel_done_is_submit_authority import submit_done
             try:

@@ -32,6 +32,7 @@ def _state(runtime: object) -> dict[str, object]:
     current = {
         "paths": set(),
         "checkpoint_count": 0,
+        "restore_count": 0,
         "latest_checkpoint_id": None,
         "latest_failure": None,
         "failure_step": None,
@@ -76,9 +77,50 @@ def _visible_tests(runtime: object, root: Path) -> tuple[str, ...]:
             (root / normalized).resolve(strict=False).relative_to(root)
         except (OSError, ValueError):
             continue
-        if (root / normalized).is_file():
-            paths.add(normalized)
+        # Keep deleted declarations so pytest reports the missing visible path.
+        paths.add(normalized)
     return tuple(sorted(paths))
+
+
+def _target_module(root: Path, runtime: object) -> str | None:
+    owner = getattr(runtime, "owner", None)
+    row = getattr(owner, "task_row", {})
+    if not isinstance(row, Mapping):
+        return None
+    entry = row.get("entry")
+    raw_path = entry.get("path") if isinstance(entry, Mapping) else None
+    if not isinstance(raw_path, str):
+        raw_path = row.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    relative = Path(raw_path)
+    if relative.is_absolute() or any(part in {".", ".."} for part in relative.parts):
+        return None
+    target = root / relative
+    for import_root in (root / "src", root):
+        try:
+            relative_target = target.relative_to(import_root)
+        except ValueError:
+            continue
+        if relative_target.suffix == ".py":
+            parts = list(relative_target.with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts.pop()
+        elif target.is_dir():
+            parts = list(relative_target.parts)
+        else:
+            continue
+        package_parts: list[str] = []
+        for part in parts:
+            package_parts.append(part)
+            if not (import_root.joinpath(*package_parts) / "__init__.py").is_file():
+                package_parts.pop()
+                break
+        candidate_parts = package_parts or parts
+        candidate = ".".join(candidate_parts[:1])
+        if candidate and candidate.isidentifier():
+            return candidate
+    return None
 
 
 def _project_module(root: Path, runtime: object) -> tuple[str, tuple[Path, ...]] | None:
@@ -96,34 +138,30 @@ def _project_module(root: Path, runtime: object) -> tuple[str, tuple[Path, ...]]
                     name = poetry["name"]
     except (OSError, UnicodeError, ValueError, tomllib.TOMLDecodeError):
         name = None
-    if not name:
-        owner = getattr(runtime, "owner", None)
-        row = getattr(owner, "task_row", {})
-        entry = row.get("entry") if isinstance(row, Mapping) else None
-        raw_path = entry.get("path") if isinstance(entry, Mapping) else None
-        if not isinstance(raw_path, str):
-            raw_path = row.get("path") if isinstance(row, Mapping) else None
-        if isinstance(raw_path, str):
-            candidate = Path(raw_path)
-            for parent in candidate.parents:
-                if parent.name and (root / parent / "__init__.py").is_file():
-                    name = parent.name
-                    break
-            if not name and candidate.suffix == ".py":
-                name = candidate.stem
-    if not isinstance(name, str) or not name.strip():
-        return None
-    module = re.sub(r"[-_.]+", "_", name.strip()).lower()
-    if not module.isidentifier():
-        return None
-    roots = tuple(path for path in (root / "src", root)
-                  if ((path / module).is_dir() or (path / f"{module}.py").is_file()))
-    if not roots:
-        return None
-    return module, roots
+    candidates: list[str] = []
+    target_module = _target_module(root, runtime)
+    if target_module:
+        candidates.append(target_module)
+    if isinstance(name, str) and name.strip():
+        candidates.append(re.sub(r"[-_.]+", "_", name.strip()).lower())
+    for module in dict.fromkeys(candidates):
+        if not module.isidentifier():
+            continue
+        roots = tuple(path for path in (root / "src", root)
+                      if ((path / module).is_dir() or (path / f"{module}.py").is_file()))
+        if roots:
+            return module, roots
+    return None
 
 
 def _module_from_output(output: str, root: Path, import_roots: Sequence[Path], fallback: str) -> str:
+    missing = re.search(r"No module named ['\"]([^'\"]+)['\"]", output)
+    if missing:
+        return missing.group(1)
+    missing_attribute = re.search(
+        r"cannot import name ['\"][^'\"]+['\"] from ['\"]([^'\"]+)['\"]", output)
+    if missing_attribute:
+        return missing_attribute.group(1)
     for match in reversed(list(re.finditer(r'File ["\']([^"\']+\.py)["\']', output))):
         try:
             path = Path(match.group(1)).resolve(strict=False)
@@ -139,9 +177,6 @@ def _module_from_output(output: str, root: Path, import_roots: Sequence[Path], f
                 pieces.pop()
             if pieces:
                 return ".".join(pieces)
-    missing = re.search(r"No module named ['\"]([^'\"]+)['\"]", output)
-    if missing:
-        return missing.group(1)
     return fallback
 
 
@@ -149,8 +184,48 @@ def _last_error(output: str, *, phase: str, timed_out: bool = False) -> str:
     if timed_out:
         return f"{phase} check exceeded its bounded timeout"
     rows = [line.strip() for line in output.splitlines() if line.strip()]
-    useful = rows[-1:] or [f"{phase} check failed without diagnostic output"]
+    exception_rows = [row for row in rows if re.search(
+        r"(?:^|\s)(?:[A-Za-z_][\w.]*Error|[A-Za-z_][\w.]*Exception|SystemExit):(?:\s|$)",
+        row.removeprefix("E "),
+    )]
+    useful = exception_rows[-1:] or rows[-1:] or [
+        f"{phase} check failed without diagnostic output"]
     return " ".join(useful)[-_MAX_CHECK_OUTPUT:]
+
+
+def _check_deadline(*, terminal: bool) -> float | None:
+    raw_deadline = os.environ.get("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC")
+    if not raw_deadline:
+        return None
+    try:
+        deadline = float(raw_deadline)
+        if not terminal:
+            return deadline
+        raw_wall = os.environ.get("STATEFRAME_RUN_WALL_SECONDS")
+        wall = float(raw_wall) if raw_wall is not None else None
+        if wall is not None and wall >= 0:
+            reserve = min(120.0, wall / 9.0)
+        else:
+            allowance = float(os.environ.get("STATEFRAME_RUN_TIME_ALLOWANCE_S", "nan"))
+            reserve = min(120.0, max(0.0, allowance * 0.1))
+        return deadline + reserve
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _remaining_check_time(*, terminal: bool) -> float | None:
+    deadline = _check_deadline(terminal=terminal)
+    if deadline is None:
+        return None
+    from time import monotonic
+
+    remaining = deadline - monotonic()
+    if terminal:
+        engine_deadline = _check_deadline(terminal=False)
+        if engine_deadline is not None:
+            finalize_window = max(0.0, deadline - engine_deadline)
+            remaining -= min(2.0, finalize_window * 0.2)
+    return max(0.0, remaining)
 
 
 def _run_check(
@@ -159,37 +234,30 @@ def _run_check(
         module: str,
         import_roots: Sequence[Path],
         visible_tests: Sequence[str],
+        *,
+        terminal: bool = False,
 ) -> dict[str, object]:
     from kernel_test_python import selected_test_python
+    from kernel_test_isolation import isolated_command
 
-    journal = getattr(runtime, "journal", None)
-    journal_path = getattr(journal, "path", None)
-    try:
-        home = Path(journal_path).parent / "final-delivery-import-home"
-        home.mkdir(parents=True, exist_ok=True)
-    except (OSError, TypeError, ValueError):
-        home = root / ".stateframe-final-delivery-home"
-        home.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
-    existing_pythonpath = environment.get("PYTHONPATH", "")
-    pythonpath = [str(path) for path in import_roots]
-    if existing_pythonpath:
-        pythonpath.append(existing_pythonpath)
     environment.update({
-        "HOME": str(home),
-        "STATEFRAME_HOME": str(home / "stateframe"),
         "STATEFRAME_FINAL_DELIVERY_IMPORT": "off",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": os.pathsep.join(pythonpath),
     })
+    environment.pop("PYTEST_ADDOPTS", None)
     interpreter = selected_test_python()
-    import_command = [interpreter, "-c", f"import importlib; importlib.import_module({module!r})"]
-    collect_command = [
-        interpreter, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-        *visible_tests,
-    ]
+    import_paths = [str(path) for path in import_roots]
+    import_code = ("import importlib, sys; sys.path[:0] = " + repr(import_paths)
+                   + f"; importlib.import_module({module!r})")
+    import_command = [interpreter, "-c", import_code]
+    collect_args = ["--collect-only", "-q", "-p", "no:cacheprovider",
+                    "-o", "addopts=", *visible_tests]
+    collect_code = ("import sys; sys.path[:0] = " + repr(import_paths)
+                    + "; import pytest; raise SystemExit(pytest.main(" + repr(collect_args) + "))")
+    collect_command = [interpreter, "-c", collect_code]
     results: dict[str, object] = {"import": None, "collect": None}
-    for phase, command, timeout in (
+    for phase, command, default_timeout in (
         ("import", import_command, _IMPORT_TIMEOUT_S),
         ("collect", collect_command, _COLLECT_TIMEOUT_S),
     ):
@@ -197,9 +265,21 @@ def _run_check(
             results[phase] = {"status": "skipped_no_visible_tests", "module": None,
                               "summary": "no visible test paths were declared"}
             continue
+        remaining = _remaining_check_time(terminal=terminal)
+        timeout = default_timeout if remaining is None else min(default_timeout, remaining)
+        if timeout <= 0:
+            results[phase] = {
+                "status": "failed", "module": module if phase == "import" else "pytest_collection",
+                "summary": f"run deadline left no time for {phase} check",
+            }
+            continue
         try:
+            sandboxed_command, sandboxed_environment = isolated_command(
+                command, root, environment, readonly_workspace=True,
+                selected_python=interpreter, private_pid_check=True,
+            )
             completed = subprocess.run(
-                command, cwd=root, env=environment, capture_output=True,
+                sandboxed_command, cwd=root, env=sandboxed_environment, capture_output=True,
                 text=True, timeout=timeout, check=False,
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
@@ -215,10 +295,10 @@ def _run_check(
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
                 "summary": _last_error("", phase=phase, timed_out=True),
             }
-        except OSError as error:
+        except (OSError, RuntimeError) as error:
             results[phase] = {
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
-                "summary": f"{phase} check could not start: {type(error).__name__}",
+                "summary": f"{phase} check sandbox could not start: {type(error).__name__}",
             }
     failures = [results[key] for key in ("import", "collect")
                 if isinstance(results.get(key), Mapping)
@@ -299,8 +379,35 @@ def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mappi
     if store is None:
         return None
     paths = state.get("paths")
-    if not isinstance(paths, set) or not paths:
-        return None
+    paths = set(paths) if isinstance(paths, set) else set()
+    paths.update(_visible_tests(runtime, root))
+    binding = getattr(runtime, "binding", lambda: {})()
+    if isinstance(binding, Mapping):
+        product_files = binding.get("product_files")
+        if isinstance(product_files, Mapping):
+            for raw_path in product_files:
+                if not isinstance(raw_path, str) or not raw_path:
+                    continue
+                relative = Path(raw_path)
+                if relative.is_absolute() or any(part in {".", ".."} for part in relative.parts):
+                    continue
+                try:
+                    (root / relative).resolve(strict=False).relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                paths.add(relative.as_posix())
+    owner = getattr(runtime, "owner", None)
+    row = getattr(owner, "task_row", {})
+    if isinstance(row, Mapping):
+        entry = row.get("entry")
+        target = entry.get("path") if isinstance(entry, Mapping) else None
+        if not isinstance(target, str):
+            target = row.get("path")
+        if isinstance(target, str) and target.strip():
+            relative = Path(target)
+            if (not relative.is_absolute()
+                    and not any(part in {".", ".."} for part in relative.parts)):
+                paths.add(relative.as_posix())
     from kernel_candidate_checkpoint_store import ProductManifest
 
     try:
@@ -337,8 +444,17 @@ def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mappi
     return checkpoint.checkpoint_id
 
 
-def _run_product_check(runtime: object) -> dict[str, object]:
-    root = _workspace(runtime)
+def _run_product_check(runtime: object, *, terminal: bool = False,
+                       workspace_root: Path | None = None) -> dict[str, object]:
+    if workspace_root is None:
+        root = _workspace(runtime)
+    else:
+        try:
+            root = Path(workspace_root).resolve(strict=True)
+        except (OSError, TypeError, ValueError):
+            root = None
+        if root is not None and not root.is_dir():
+            root = None
     if root is None:
         return {"status": "skipped", "failing_module": None,
                 "error": "workspace root is unavailable", "checks": {}}
@@ -347,7 +463,8 @@ def _run_product_check(runtime: object) -> dict[str, object]:
         return {"status": "skipped", "failing_module": None,
                 "error": "local Python package could not be identified", "checks": {}}
     module, import_roots = project
-    return _run_check(runtime, root, module, import_roots, _visible_tests(runtime, root))
+    return _run_check(runtime, root, module, import_roots, _visible_tests(runtime, root),
+                      terminal=terminal)
 
 
 def _notice(result: Mapping[str, object]) -> str:
@@ -399,8 +516,12 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     previous = state.get("latest_failure")
     state["latest_failure"] = outcome
     state["failure_step"] = step
-    state["notice_delivered"] = False
-    state["notice_pending"] = _notice(outcome)
+    if state.get("repair_used"):
+        state["notice_delivered"] = True
+        state["notice_pending"] = None
+    else:
+        state["notice_delivered"] = False
+        state["notice_pending"] = _notice(outcome)
     if previous is None and not state.get("repair_used") and state.get("repair_step") is None:
         try:
             current_step = int(step)
@@ -463,7 +584,7 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
     failure = state.get("latest_failure")
     if not isinstance(failure, Mapping):
         return None
-    if (not state.get("notice_delivered")
+    if (not state.get("repair_used") and not state.get("notice_delivered")
             and state.get("repair_step") == current_step + 1):
         state["notice_delivered"] = True
         state["notice_pending"] = None
@@ -501,9 +622,18 @@ def begin_turn(runtime: object, current_step: int) -> None:
         state["repair_used"] = True
 
 
-def _restore_checkpoint(runtime: object, state: dict[str, object]) -> tuple[str | None, str]:
+def _restore_checkpoint(runtime: object, state: dict[str, object],
+                        workspace_root: Path | None = None) -> tuple[str | None, str]:
     checkpoint_id = state.get("latest_checkpoint_id")
-    root = _workspace(runtime)
+    if workspace_root is None:
+        root = _workspace(runtime)
+    else:
+        try:
+            root = Path(workspace_root).resolve(strict=True)
+        except (OSError, TypeError, ValueError):
+            root = None
+        if root is not None and not root.is_dir():
+            root = None
     store = _store(runtime, state)
     if not isinstance(checkpoint_id, str) or root is None or store is None:
         return None, "no passing checkpoint is available"
@@ -520,15 +650,49 @@ def _restore_checkpoint(runtime: object, state: dict[str, object]) -> tuple[str 
         manifest = ProductManifest.from_mapping(values, modes=modes)
         checkpoint = replace(checkpoint, manifest=manifest)
         current = store.current_manifest(root, checkpoint)
+        restore_count = int(state.get("restore_count", 0)) + 1
+        state["restore_count"] = restore_count
         receipt = store.activate(
             checkpoint, root, expected_current_digest=current.digest,
-            generation_id=f"final-delivery-restore-{checkpoint.created_index:06d}",
+            generation_id=(f"final-delivery-restore-{checkpoint.created_index:06d}-"
+                           f"{restore_count:04d}"),
         )
         if not _publish_restored_candidate(runtime, store, checkpoint, root):
             return checkpoint.checkpoint_id, "ACTIVATED_CANDIDATE_CAPTURE_FAILED"
         return checkpoint.checkpoint_id, receipt.status
     except Exception as error:  # noqa: BLE001 - failure falls through to journaled candidate delivery
         return checkpoint_id, f"restore_failed:{type(error).__name__}"
+
+
+def prepare_submission(runtime: object, *, workspace_root: Path | None = None) -> bool:
+    """Recheck after pending mutations settle and before the candidate is sealed."""
+    if not enabled():
+        return False
+    state = _state(runtime)
+    outcome = _run_product_check(runtime, terminal=True, workspace_root=workspace_root)
+    state["latest_check"] = outcome
+    if outcome.get("status") in {"passed", "skipped"}:
+        return False
+    state["latest_failure"] = outcome
+    state["failure_step"] = getattr(runtime, "current_step", None)
+    state["notice_pending"] = None
+    state["notice_delivered"] = True
+    checkpoint_used, restore_status = _restore_checkpoint(runtime, state, workspace_root)
+    restored = restore_status == "ACTIVATED"
+    terminal_status = "ACTIVATED" if restored else restore_status
+    state["terminal_restore"] = {
+        "checkpoint_used": checkpoint_used,
+        "restore_status": terminal_status,
+        "failing_module": outcome.get("failing_module"),
+        "error": outcome.get("error"),
+    }
+    runtime.journal.emit(
+        "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
+        status="restored_before_submission" if restored else "restore_before_submission_failed",
+        checkpoint_id=checkpoint_used, restore_status=terminal_status,
+        failing_module=outcome.get("failing_module"), dispatch=False,
+    )
+    return restored
 
 
 def _publish_restored_candidate(runtime: object, store: object, checkpoint: object,
@@ -599,7 +763,20 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
     if messages is not None:
         runtime.close_step(messages)
     state = _state(runtime)
-    outcome = _run_product_check(runtime)
+    terminal_restore = state.get("terminal_restore")
+    if (isinstance(terminal_restore, Mapping)
+            and terminal_restore.get("restore_status") == "ACTIVATED"
+            and isinstance(terminal_restore.get("checkpoint_used"), str)):
+        runtime.journal.emit(
+            "final_delivery_import", producer="kernel_final_delivery_import",
+            status="restored", failing_module=terminal_restore.get("failing_module"),
+            action="restored_checkpoint", checkpoint_used=terminal_restore.get("checkpoint_used"),
+            restore_status="ACTIVATED",
+            error=str(terminal_restore.get("error") or "")[:_MAX_CHECK_OUTPUT],
+            terminal_result=str(result.get("result", "unknown")), dispatch=False,
+        )
+        return
+    outcome = _run_product_check(runtime, terminal=True)
     if outcome.get("status") == "skipped":
         runtime.journal.emit(
             "final_delivery_import", producer="kernel_final_delivery_import",
@@ -639,4 +816,4 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
 
 
 __all__ = ["begin_turn", "close_before_done", "deliver_notice", "enabled", "finalize_delivery",
-           "observe_closed_action"]
+           "observe_closed_action", "prepare_submission"]

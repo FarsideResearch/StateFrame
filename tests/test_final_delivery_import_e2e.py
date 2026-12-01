@@ -5,11 +5,15 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+import kernel_final_delivery_import as final_delivery
+import kernel_test_isolation
 from stateframe.scripted_endpoint import Script, serve
 from tools.pinned_tree import pinned_tree
 
@@ -405,3 +409,303 @@ def test_import_guard_off_matches_release_head_request_bytes(
             server.server_close()
 
     assert captured[0] == captured[1]
+
+
+class _GuardJournal:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.run_id = "guard-test"
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def emit(self, kind: str, **fields: object) -> None:
+        self.events.append((kind, fields))
+
+
+class _GuardRuntime:
+    def __init__(self, root: Path, journal_path: Path,
+                 task_row: dict[str, object] | None = None) -> None:
+        self.owner = SimpleNamespace(root=root, task_id="guard-task",
+                                     task_row=task_row or {})
+        self.journal = _GuardJournal(journal_path)
+        self.step_limit = 6
+        self._binding = {
+            "product_revision": "revision",
+            "branch_id": "branch",
+            "product_files": {},
+        }
+
+    def binding(self) -> dict[str, object]:
+        return self._binding
+
+    def close_step(self, _messages: object) -> None:
+        return None
+
+
+def _check_tree(root: Path, *, module: str = "stateframe") -> tuple[Path, Path]:
+    package = root / "src" / module
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    return package, root / "src"
+
+
+def test_final_check_runs_through_restricted_check_sandbox(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _package, import_root = _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl")
+    captured: list[tuple[list[str], dict[str, str], dict[str, object]]] = []
+
+    def isolated(command, _root, env, **_options):
+        clean = {key: env[key] for key in ("PATH", "LANG", "LC_ALL") if key in env}
+        clean.update(HOME=str(tmp_path / "sandbox-home"),
+                     PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+        return ["sandbox-wrapper", *command], clean
+
+    def run(command, **options):
+        captured.append((command, options["env"], options))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
+    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-secret")
+    monkeypatch.setenv("HTTP_PROXY", "http://host-proxy.invalid")
+
+    result = final_delivery._run_check(runtime, root, "stateframe", (import_root,), ())
+
+    assert result["status"] == "passed"
+    assert captured and captured[0][0][0] == "sandbox-wrapper"
+    assert "AWS_ACCESS_KEY_ID" not in captured[0][1]
+    assert "HTTP_PROXY" not in captured[0][1]
+    assert captured[0][2]["timeout"] > 0
+
+
+def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _package, import_root = _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl")
+    monkeypatch.setenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC",
+                       str(time.monotonic()))
+    monkeypatch.setenv("STATEFRAME_RUN_WALL_SECONDS", "54")
+    timeouts: list[float] = []
+
+    def isolated(command, _root, env, **_options):
+        return ["sandbox-wrapper", *command], {"PATH": env.get("PATH", "")}
+
+    def run(command, **options):
+        timeouts.append(options["timeout"])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
+    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+
+    result = final_delivery._run_check(
+        runtime, root, "stateframe", (import_root,), (), terminal=True)
+
+    assert result["status"] == "passed"
+    assert len(timeouts) == 1
+    assert 0 < timeouts[0] <= 4.9
+
+
+def test_checkpoint_covers_existing_product_files_not_edited_yet(tmp_path):
+    root = tmp_path / "repo"
+    _check_tree(root)
+    runner = root / "runner.py"
+    runner.write_text("VALUE = 'before edit'\n", encoding="utf-8")
+    run_root = tmp_path / "run"
+    runtime = _GuardRuntime(
+        root, run_root / "worker" / "measurement" / "a" / "j.jsonl",
+        {"_bridge_capture": str(run_root / "worker" / "candidates")},
+    )
+    runtime._binding["product_files"] = {
+        "src/stateframe/__init__.py": "digest-a",
+        "runner.py": "digest-runner",
+    }
+    state = final_delivery._state(runtime)
+    state["paths"].add("src/stateframe/__init__.py")
+
+    checkpoint_id = final_delivery._capture_checkpoint(runtime, state, {"step": 1})
+
+    assert checkpoint_id is not None
+    checkpoint = state["store"].get(checkpoint_id)
+    assert checkpoint is not None
+    assert "runner.py" in checkpoint.manifest.paths
+    runner.write_text("VALUE = 'edited after checkpoint'\n", encoding="utf-8")
+    state["paths"].add("runner.py")
+
+    restored_id, status = final_delivery._restore_checkpoint(runtime, state)
+
+    assert restored_id == checkpoint_id
+    assert status == "ACTIVATED"
+    assert runner.read_text(encoding="utf-8") == "VALUE = 'before edit'\n"
+
+
+def test_target_path_selects_import_package_when_distribution_name_differs(tmp_path):
+    root = tmp_path / "repo"
+    _check_tree(root)
+    (root / "pyproject.toml").write_text(
+        "[project]\nname = 'different-distribution'\nversion = '1.0'\n", encoding="utf-8")
+    runtime = _GuardRuntime(root, tmp_path / "run" / "journal.jsonl", {
+        "entry": {"path": "src/stateframe/models.py"},
+        "test_file_paths": ["tests/test_visible.py"],
+    })
+
+    project = final_delivery._project_module(root, runtime)
+
+    assert project == ("stateframe", (root / "src",))
+
+
+def test_visible_collection_clears_pytest_addopts_and_config_addopts(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _package, import_root = _check_tree(root)
+    declared = root / "tests" / "test_visible.py"
+    declared.parent.mkdir()
+    declared.write_text("def test_visible(): pass\n", encoding="utf-8")
+    runtime = _GuardRuntime(root, tmp_path / "run" / "journal.jsonl")
+    commands: list[list[str]] = []
+    environments: list[dict[str, str]] = []
+
+    def isolated(command, _root, env, **_options):
+        assert "PYTEST_ADDOPTS" not in env
+        return ["sandbox-wrapper", *command], {"PATH": env.get("PATH", "")}
+
+    def run(command, **options):
+        commands.append(command)
+        environments.append(options["env"])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", "tests/test_undeclared.py")
+    monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
+    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+
+    result = final_delivery._run_check(
+        runtime, root, "stateframe", (import_root,), ("tests/test_visible.py",))
+
+    assert result["status"] == "passed"
+    assert len(commands) == 2
+    assert "PYTEST_ADDOPTS" not in environments[-1]
+    assert "'-o', 'addopts='" in commands[-1][-1]
+    assert "tests/test_visible.py" in commands[-1][-1]
+    assert "tests/test_undeclared.py" not in commands[-1]
+
+
+def test_deleted_declared_visible_test_stays_in_collection_paths(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    runtime = _GuardRuntime(root, tmp_path / "journal.jsonl", {
+        "test_file_paths": ["tests/test_only_visible.py"],
+    })
+
+    assert final_delivery._visible_tests(runtime, root) == ("tests/test_only_visible.py",)
+
+
+def test_failed_repair_edit_does_not_rearm_import_diagnostic(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "journal.jsonl")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setattr(final_delivery, "_run_product_check", lambda _runtime: {
+        "status": "failed", "failing_module": "stateframe.models", "error": "NameError",
+    })
+    messages: list[dict] = []
+    first = {"step": 1, "tool": "str_replace", "result": "APPLIED", "changes": []}
+    repair = {"step": 2, "tool": "str_replace", "result": "APPLIED", "changes": []}
+
+    final_delivery.observe_closed_action(runtime, first, messages)
+    final_delivery.deliver_notice(runtime, messages, messages)
+    final_delivery.begin_turn(runtime, 2)
+    final_delivery.observe_closed_action(runtime, repair, messages)
+
+    state = final_delivery._state(runtime)
+    assert state["repair_used"] is True
+    assert state["notice_pending"] is None
+    assert state["notice_delivered"] is True
+
+
+def test_submission_rechecks_and_restores_mutation_after_done_close(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    models = package / "models.py"
+    models.write_text("VALUE = 'passing checkpoint'\n", encoding="utf-8")
+    tests = root / "tests"
+    tests.mkdir()
+    visible = tests / "test_visible.py"
+    visible.write_text("def test_visible(): pass\n", encoding="utf-8")
+    run_root = tmp_path / "run"
+    candidate_dir = run_root / "worker" / "candidates"
+    runtime = _GuardRuntime(
+        root, run_root / "worker" / "measurement" / "attempt" / "journal.jsonl",
+        {"test_file_paths": ["tests/test_visible.py"],
+         "_bridge_capture": str(candidate_dir)},
+    )
+    runtime._binding["product_files"] = {
+        "src/stateframe/__init__.py": "digest-init",
+        "src/stateframe/models.py": "digest-models",
+    }
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setattr(final_delivery, "_run_product_check", lambda _runtime, **_options: {
+        "status": "passed", "failing_module": None, "error": "",
+    })
+    state = final_delivery._state(runtime)
+    state["paths"].update({"src/stateframe/__init__.py", "src/stateframe/models.py"})
+    final_delivery._capture_checkpoint(runtime, state, {"step": 1})
+    assert final_delivery.close_before_done(runtime, [], 1) is None
+
+    submission_root = tmp_path / "submission-workspace"
+    submission_package = submission_root / "src" / "stateframe"
+    submission_package.mkdir(parents=True)
+    submission_models = submission_package / "models.py"
+    submission_models.write_text("raise NameError('pending mutation')\n", encoding="utf-8")
+
+    def check_after_mutation(_runtime, **options):
+        workspace = options.get("workspace_root") or root
+        checked_models = Path(workspace) / "src" / "stateframe" / "models.py"
+        if checked_models.exists() and "pending mutation" in checked_models.read_text(encoding="utf-8"):
+            return {"status": "failed", "failing_module": "stateframe.models",
+                    "error": "NameError: pending mutation"}
+        return {"status": "passed", "failing_module": None, "error": ""}
+
+    monkeypatch.setattr(final_delivery, "_run_product_check", check_after_mutation)
+    prepare = getattr(final_delivery, "prepare_submission", None)
+    assert callable(prepare), "submission needs a guard check after pending mutations settle"
+    assert prepare(runtime, workspace_root=submission_root) is True
+
+    from kernel_done_is_submit_authority import artifact_digest, submit_done
+
+    source = submission_models.read_text(encoding="utf-8")
+    seal = submit_done(
+        runtime, source="model", destination=tmp_path / "submissions", task_id="guard-task",
+        sources={"src/stateframe/models.py": source},
+        parent_sources={"src/stateframe/models.py": "VALUE = 'parent'\n"},
+    )
+    assert source == "VALUE = 'passing checkpoint'\n"
+    assert seal.artifact_digest == artifact_digest(
+        {"src/stateframe/models.py": "VALUE = 'passing checkpoint'\n"})
+    assert state["terminal_restore"]["restore_status"] == "ACTIVATED"
+
+    def unexpected_recheck(_runtime, **_options):
+        raise AssertionError("the known passing checkpoint should not consume the finalize reserve")
+
+    monkeypatch.setattr(final_delivery, "_run_product_check", unexpected_recheck)
+    final_delivery.finalize_delivery(runtime, {"result": "DONE"}, None)
+    deliveries = [fields for kind, fields in runtime.journal.events
+                  if kind == "final_delivery_import"]
+    assert len(deliveries) == 1
+    assert deliveries[0]["action"] == "restored_checkpoint"
+
+
+def test_collection_error_keeps_failing_submodule_and_exception(tmp_path):
+    root = tmp_path / "repo"
+    import_roots = (root / "src",)
+    output = (
+        "ERROR collecting tests/test_visible.py\n"
+        "Traceback (most recent call last):\n"
+        f'  File "{root}/tests/test_visible.py", line 1, in <module>\n'
+        "    import stateframe.broken\n"
+        "ModuleNotFoundError: No module named 'stateframe.broken'\n"
+        "no tests collected, 1 error in 0.02s\n"
+    )
+
+    module = final_delivery._module_from_output(output, root, import_roots, "pytest_collection")
+    summary = final_delivery._last_error(output, phase="collect")
+
+    assert module == "stateframe.broken"
+    assert "ModuleNotFoundError: No module named 'stateframe.broken'" in summary
