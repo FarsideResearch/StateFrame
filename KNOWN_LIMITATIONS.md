@@ -450,3 +450,4 @@ The per-line CPU guard covers repository and unit-policy regex matching on the m
 ## License
 
 StateFrame is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only), or under a separate commercial license from Farside Research LLC (see COMMERCIAL-LICENSE.md). Third-party dependencies keep their own licenses; see THIRD_PARTY_LICENSES.md.
+- Best-checkpoint delivery scores captures by parse and import only; it does not rerun the test suite per capture, and parallel runs still deliver their sealed submission.
