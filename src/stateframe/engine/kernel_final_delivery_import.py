@@ -60,8 +60,13 @@ def _visible_tests(runtime: object, root: Path) -> tuple[str, ...]:
     row = getattr(owner, "task_row", {})
     if not isinstance(row, Mapping):
         return ()
-    raw_paths = row.get("test_file_paths")
+    if "public_check_paths" in row:
+        raw_paths = row.get("public_check_paths")
+    else:
+        raw_paths = row.get("test_file_paths")
     if not isinstance(raw_paths, (list, tuple, set, frozenset)):
+        if "public_check_paths" in row:
+            return ()
         public_tests = row.get("public_tests")
         raw_paths = tuple(public_tests) if isinstance(public_tests, Mapping) else ()
     paths: set[str] = set()
@@ -239,8 +244,8 @@ def _run_check(
         terminal: bool = False,
 ) -> dict[str, object]:
     from time import monotonic
-    import sys
     from kernel_test_isolation import isolated_command
+    from kernel_test_python import selected_test_python
 
     environment = os.environ.copy()
     environment.update({
@@ -255,7 +260,7 @@ def _run_check(
     if timeout_budget != timeout_budget:
         timeout_budget = 10.0
     timeout_budget = min(30.0, max(0.1, timeout_budget))
-    interpreter = sys.executable
+    interpreter = selected_test_python()
     import_paths = [str(path) for path in import_roots]
     import_code = "\n".join((
         "import builtins, importlib, importlib.util, json, pkgutil, sys",
@@ -445,7 +450,7 @@ def _eligible_changes(runtime: object, record: Mapping[str, object]) -> set[str]
         return set()
     allowed: set[str] = set()
     for item in changes:
-        if not isinstance(item, Mapping) or item.get("role") not in {"product", "test"}:
+        if not isinstance(item, Mapping):
             continue
         raw = item.get("path")
         if not isinstance(raw, str) or not raw:
@@ -455,8 +460,13 @@ def _eligible_changes(runtime: object, record: Mapping[str, object]) -> set[str]
             continue
         path = relative.as_posix()
         parts = {part.lower() for part in relative.parts}
+        role = item.get("role")
+        is_pytest_config = len(relative.parts) == 1 and relative.name in _PYTEST_CONFIGS
+        if role not in {"product", "test"} and not is_pytest_config:
+            continue
         is_test_path = bool(parts & _TEST_DIRS) or relative.name.startswith("test_")
-        if item.get("role") == "test" and path not in visible and relative.name != "conftest.py":
+        if (role == "test" and path not in visible and relative.name != "conftest.py"
+                and not is_pytest_config):
             continue
         if is_test_path and path not in visible and relative.name != "conftest.py":
             continue
@@ -465,7 +475,7 @@ def _eligible_changes(runtime: object, record: Mapping[str, object]) -> set[str]
                        or test.startswith(path.rpartition("/")[0] + "/")
                        for test in visible):
                 continue
-        if item.get("role") == "test" and relative.name not in _PYTEST_CONFIGS:
+        if role == "test" and not is_pytest_config:
             try:
                 if not (root / path).resolve(strict=False).relative_to(root):
                     continue
@@ -503,6 +513,14 @@ def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mappi
     paths = state.get("paths")
     paths = set(paths) if isinstance(paths, set) else set()
     paths.update(_visible_tests(runtime, root))
+    for name in _PYTEST_CONFIGS:
+        config_path = root / name
+        try:
+            if config_path.is_symlink() or (config_path.exists() and not config_path.is_file()):
+                continue
+        except OSError:
+            continue
+        paths.add(name)
     binding = getattr(runtime, "binding", lambda: {})()
     if isinstance(binding, Mapping):
         product_files = binding.get("product_files")
@@ -609,13 +627,18 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if not is_edit_tool(tool) and tool not in {"shell", "shell_effect"}:
         return
     state = _state(runtime)
+    if state.get("timed_out"):
+        state["timed_out"] = False
+        state["latest_failure"] = None
+        state["notice_pending"] = None
+        state["notice_delivered"] = False
+        state["failure_step"] = None
+        state.pop("terminal_restore", None)
     paths = state.get("paths")
     if not isinstance(paths, set):
         paths = set()
         state["paths"] = paths
     paths.update(_eligible_changes(runtime, record))
-    if state.get("timed_out"):
-        return
     try:
         if state.get("repair_step") == int(record.get("step")):
             state["repair_used"] = True
@@ -889,7 +912,7 @@ def _publish_restored_candidate(runtime: object, store: object, checkpoint: obje
             return False
         folder.mkdir(parents=True, exist_ok=True)
         names = [int(match.group(1)) for path in folder.iterdir()
-                 if (match := re.fullmatch(r"(\d{4,})\.json", path.name))]
+                 if (match := re.fullmatch(r"(\d{4,})(?:\.final-import)?\.json", path.name))]
         proposal = max(names, default=-1) + 1
         files: dict[str, str] = {}
         deleted: list[str] = []
@@ -901,6 +924,17 @@ def _publish_restored_candidate(runtime: object, store: object, checkpoint: obje
                 continue
             files[path] = base64.b64encode(content).decode("ascii")
             hashes[path] = hashlib.sha256(content).hexdigest()
+        marker = {
+            "schema": "stateframe-final-delivery-import-checkpoint/1",
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "file_hashes": hashes,
+            "deleted_files": deleted,
+        }
+        marker_path = folder / f"{proposal:04d}.final-import.json"
+        with marker_path.open("x", encoding="utf-8") as output:
+            output.write(json.dumps(marker, sort_keys=True, indent=1) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
         record = {
             "proposals": proposal,
             "target": str(row.get("path") or ""),

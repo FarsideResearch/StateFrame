@@ -283,6 +283,58 @@ def _committed_mutation_effects(run_dir: Path) -> dict[str, tuple[set[str | None
     return effects
 
 
+def _final_delivery_import_checkpoint_paths(
+        run_dir: Path, candidate: dict[str, bytes | None]) -> set[str]:
+    """Paths still carrying the exact bytes of the latest import-checkpoint restore."""
+    folder = run_dir / "worker" / "candidates"
+    if not folder.is_dir() or folder.is_symlink():
+        return set()
+    captures = sorted(
+        (path for path in folder.glob("*.json")
+         if re.fullmatch(r"\d{4,}\.json", path.name)),
+        key=lambda path: int(path.stem),
+    )
+    if not captures:
+        return set()
+    marker = captures[-1].with_name(f"{captures[-1].stem}.final-import.json")
+    try:
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > (1 << 20):
+            return set()
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return set()
+    if (not isinstance(record, Mapping)
+            or record.get("schema") != "stateframe-final-delivery-import-checkpoint/1"
+            or not isinstance(record.get("checkpoint_id"), str)):
+        return set()
+    protected: set[str] = set()
+    file_hashes = record.get("file_hashes")
+    if isinstance(file_hashes, Mapping):
+        for raw_path, expected in file_hashes.items():
+            if not isinstance(raw_path, str) or not isinstance(expected, str):
+                continue
+            relative = Path(raw_path)
+            if (relative.is_absolute() or relative.as_posix() != raw_path
+                    or any(part in {".", ".."} for part in relative.parts)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected) is None):
+                continue
+            current = candidate.get(raw_path)
+            if isinstance(current, bytes) and hashlib.sha256(current).hexdigest() == expected:
+                protected.add(raw_path)
+    deleted = record.get("deleted_files")
+    if isinstance(deleted, list):
+        for raw_path in deleted:
+            if not isinstance(raw_path, str):
+                continue
+            relative = Path(raw_path)
+            if (relative.is_absolute() or relative.as_posix() != raw_path
+                    or any(part in {".", ".."} for part in relative.parts)):
+                continue
+            if raw_path in candidate and candidate[raw_path] is None:
+                protected.add(raw_path)
+    return protected
+
+
 def _keep_committed_mutation_effects(run_dir: Path, candidate: dict[str, bytes | None]
                                      ) -> tuple[dict[str, bytes | None], set[str]]:
     """Stop the sealed candidate from reverting committed mutation edits at finish.
@@ -300,8 +352,11 @@ def _keep_committed_mutation_effects(run_dir: Path, candidate: dict[str, bytes |
 
     result = dict(candidate)
     kept: set[str] = set()
+    restored_checkpoint_paths = _final_delivery_import_checkpoint_paths(run_dir, candidate)
     for path, (prior, post, post_digest) in sorted(effects.items()):
         if path not in candidate:
+            continue
+        if path in restored_checkpoint_paths:
             continue
         data = candidate[path]
         digest = None if data is None else hashlib.sha256(data).hexdigest()

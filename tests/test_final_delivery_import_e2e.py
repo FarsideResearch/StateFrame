@@ -275,6 +275,82 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
         server.server_close()
 
 
+def test_intermediate_timeout_is_rechecked_after_corrective_edit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    package = repo / "src" / "stateframe"
+    tests = repo / "tests"
+    package.mkdir(parents=True)
+    tests.mkdir()
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'stateframe'\nversion = '0.1'\n"
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\npython_files = ['test_*.py']\n",
+        encoding="utf-8")
+    (package / "__init__.py").write_text("from .sleeping import VALUE\n", encoding="utf-8")
+    (package / "sleeping.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tests / "test_visible.py").write_text(
+        "from stateframe import VALUE\n\n"
+        "def test_value_is_corrected():\n"
+        "    assert VALUE == 3\n", encoding="utf-8")
+
+    script = Script({
+        "model": "scripted", "tokenize": {"mode": "ok"},
+        "steps": [
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/sleeping.py", "old_str": "VALUE = 1",
+                "new_str": "VALUE = 2", "why": "Save a passing import checkpoint"}},
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/sleeping.py", "old_str": "VALUE = 2",
+                "new_str": "import time\ntime.sleep(30)\nVALUE = 2",
+                "why": "Exercise an intermediate import timeout"}},
+            {"tool": "str_replace", "required": True, "arguments": {
+                "path": "src/stateframe/sleeping.py",
+                "old_str": "import time\ntime.sleep(30)\nVALUE = 2",
+                "new_str": "VALUE = 3", "why": "Correct the timed-out module"}},
+        ],
+    })
+    server = serve(script)
+    run_dir = tmp_path / "run"
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
+        encoding="utf-8"))
+    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "4"
+    profile["sources"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "env"
+    profile_path = tmp_path / "timeout-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+        "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT / "src" / "stateframe" / "engine"))),
+    }
+    command = [
+        sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+        "--task", "Set VALUE to 3, repairing the temporary import timeout.",
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--run-dir", str(run_dir), "--max-turns", "3", "--test-python", sys.executable,
+        "--profile", str(profile_path), "--in-place", "--quiet",
+    ]
+    try:
+        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, timeout=scaled(240), check=False)
+        assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
+        script.assert_consumed()
+        workspace = run_dir / "workspace"
+        imported, collected = _product_check(workspace, user_home)
+        assert imported.returncode == 0, imported.stdout + imported.stderr
+        assert collected.returncode == 0, collected.stdout + collected.stderr
+        assert (workspace / "src/stateframe/sleeping.py").read_text(encoding="utf-8") == "VALUE = 3\n"
+        events = measurement_events(run_dir)
+        passed_steps = [row.get("step") for row in events
+                        if row.get("kind") == "final_delivery_import_checkpoint"
+                        and row.get("status") == "passed"]
+        assert 0 in passed_steps and 2 in passed_steps, events
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_import_failure_is_shown_for_one_available_repair_turn(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     package = repo / "src" / "stateframe"
@@ -638,6 +714,22 @@ def test_final_check_runs_through_restricted_check_sandbox(tmp_path, monkeypatch
     assert captured[0][2]["timeout"] > 0
 
 
+def test_final_check_imports_stateframe_without_running_cli(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "30")
+    runtime = _GuardRuntime(
+        ROOT, tmp_path / "run" / "worker" / "measurement" / "attempt" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"}, "test_file_paths": []})
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "passed", result
+
+
 def test_final_check_imports_unloaded_submodules_in_child_process(tmp_path):
     root = tmp_path / "repo"
     package, _import_root = _check_tree(root)
@@ -664,6 +756,42 @@ def test_final_check_imports_unloaded_submodules_in_child_process(tmp_path):
     assert root_import_result["status"] == "failed"
     assert root_import_result["failing_module"] == "stateframe.models"
     assert "NameError" in root_import_result["error"]
+
+
+def test_final_check_uses_selected_project_interpreter(tmp_path, monkeypatch):
+    import shlex
+
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    project_site = tmp_path / "project-site"
+    project_site.mkdir()
+    (project_site / "project_only_dependency.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (package / "models.py").write_text(
+        "import project_only_dependency\nVALUE = project_only_dependency.VALUE\n", encoding="utf-8")
+    (package / "__init__.py").write_text("from .models import VALUE\n", encoding="utf-8")
+    project_python = tmp_path / "project-python"
+    project_python.write_text(
+        "#!/bin/sh\n"
+        f"export PYTHONPATH={shlex.quote(str(project_site))}\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+    project_python.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", str(project_python))
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, _root, _env, **_options: (
+            command, {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+                      "STATEFRAME_HOME": isolated_stateframe_home()}))
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "worker" / "measurement" / "attempt" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"}, "test_file_paths": []})
+
+    result = final_delivery._run_product_check(runtime)
+
+    assert result["status"] == "passed", result
 
 
 def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path, monkeypatch):
@@ -830,6 +958,66 @@ def test_deleted_declared_visible_test_stays_in_collection_paths(tmp_path):
     assert final_delivery._visible_tests(runtime, root) == ("tests/test_only_visible.py",)
 
 
+def test_visible_collection_honors_explicit_check_selection(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    runtime = _GuardRuntime(root, tmp_path / "journal.jsonl", {
+        "public_check_paths": ["tests/test_selected.py"],
+        "test_file_paths": ["tests/test_selected.py", "tests/test_undeclared.py",
+                             "tests/fixtures/input.json"],
+        "public_tests": {"tests/test_selected.py": "", "tests/test_undeclared.py": ""},
+    })
+
+    assert final_delivery._visible_tests(runtime, root) == ("tests/test_selected.py",)
+
+
+def test_checkpoint_restores_pytest_config_after_collection_break(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    package.joinpath("models.py").write_text("VALUE = 1\n", encoding="utf-8")
+    package.joinpath("__init__.py").write_text("from .models import VALUE\n", encoding="utf-8")
+    tests = root / "tests"
+    tests.mkdir()
+    (tests / "test_visible.py").write_text("def test_visible(): assert True\n", encoding="utf-8")
+    config = root / "pytest.ini"
+    valid_config = "[pytest]\ntestpaths = tests\npython_files = test_*.py\n"
+    config.write_text(valid_config, encoding="utf-8")
+    run_root = tmp_path / "run"
+    runtime = _GuardRuntime(
+        root, run_root / "worker" / "measurement" / "attempt" / "journal.jsonl",
+        {"entry": {"path": "src/stateframe/__init__.py"},
+         "public_check_paths": ["tests/test_visible.py"],
+         "test_file_paths": ["tests/test_visible.py"],
+         "_bridge_capture": str(run_root / "worker" / "candidates")})
+    runtime._binding["product_files"] = {
+        "src/stateframe/__init__.py": "digest-init",
+        "src/stateframe/models.py": "digest-models",
+    }
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    final_delivery.observe_closed_action(runtime, {
+        "step": 1, "tool": "str_replace", "result": "APPLIED",
+        "changes": [{"path": "src/stateframe/models.py", "role": "product"}],
+    }, [])
+    state = final_delivery._state(runtime)
+    assert state["latest_checkpoint_id"] is not None
+
+    config.write_text("[pytest\n", encoding="utf-8")
+    final_delivery.observe_closed_action(runtime, {
+        "step": 2, "tool": "str_replace", "result": "APPLIED",
+        "changes": [{"path": "pytest.ini", "role": "harness"}],
+    }, [])
+    assert state["latest_failure"] is not None
+
+    final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
+
+    assert config.read_text(encoding="utf-8") == valid_config
+
+
 def test_failed_repair_edit_does_not_rearm_import_diagnostic(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     _check_tree(root)
@@ -851,6 +1039,44 @@ def test_failed_repair_edit_does_not_rearm_import_diagnostic(tmp_path, monkeypat
     assert state["repair_used"] is True
     assert state["notice_pending"] is None
     assert state["notice_delivered"] is True
+
+
+def test_intermediate_timeout_does_not_skip_a_later_corrective_edit(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _check_tree(root)
+    runtime = _GuardRuntime(root, tmp_path / "journal.jsonl")
+    outcomes = iter((
+        {"status": "passed", "failing_module": None, "error": ""},
+        {"status": "timeout", "failing_module": "stateframe.slow", "error": "import timeout"},
+        {"status": "passed", "failing_module": None, "error": ""},
+    ))
+    check_calls = 0
+    checkpoint_steps: list[int] = []
+
+    def check(_runtime, **_options):
+        nonlocal check_calls
+        check_calls += 1
+        return next(outcomes)
+
+    def capture(_runtime, _state, record):
+        checkpoint_steps.append(int(record["step"]))
+        return f"checkpoint-{record['step']}"
+
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setattr(final_delivery, "_run_product_check", check)
+    monkeypatch.setattr(final_delivery, "_capture_checkpoint", capture)
+    for step in (1, 2, 3):
+        final_delivery.observe_closed_action(runtime, {
+            "step": step, "tool": "str_replace", "result": "APPLIED",
+            "changes": [{"path": "src/stateframe/__init__.py", "role": "product"}],
+        }, [])
+
+    state = final_delivery._state(runtime)
+    assert check_calls == 3
+    assert state["timed_out"] is False
+    assert state["latest_check"]["status"] == "passed"
+    assert state["latest_failure"] is None
+    assert checkpoint_steps == [1, 3]
 
 
 def test_submission_rechecks_and_restores_mutation_after_done_close(tmp_path, monkeypatch):
@@ -900,6 +1126,13 @@ def test_submission_rechecks_and_restores_mutation_after_done_close(tmp_path, mo
     prepare = getattr(final_delivery, "prepare_submission", None)
     assert callable(prepare), "submission needs a guard check after pending mutations settle"
     assert prepare(runtime, workspace_root=submission_root) is True
+    checkpoint_capture = sorted(candidate_dir.glob("[0-9][0-9][0-9][0-9].json"))[-1]
+    checkpoint_marker = checkpoint_capture.with_name(
+        f"{checkpoint_capture.stem}.final-import.json")
+    marker_record = json.loads(checkpoint_marker.read_text(encoding="utf-8"))
+    assert marker_record["schema"] == "stateframe-final-delivery-import-checkpoint/1"
+    assert marker_record["checkpoint_id"] == state["latest_checkpoint_id"]
+    assert "src/stateframe/models.py" in marker_record["file_hashes"]
 
     from kernel_done_is_submit_authority import artifact_digest, submit_done
 
