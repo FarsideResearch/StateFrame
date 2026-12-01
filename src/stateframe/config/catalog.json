@@ -192,6 +192,31 @@
     "cost_note": ""
   },
   {
+    "key": "answer_room_reserve",
+    "env": "STATEFRAME_ANSWER_RESERVE",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "bool",
+    "choices": [
+      true,
+      false
+    ],
+    "default": false,
+    "meaning": "Keep answer room under the thinking budget on llama.cpp requests",
+    "help": "Enable to cap an unbounded or oversized thinking budget at max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise) so the model cannot think past the whole output window and return an empty answer. Finite budgets that already fit are unchanged.",
+    "class": "experimental",
+    "status": "opt-in",
+    "reason": "Default off until recorded-wire runs confirm non-empty answers; enable selectively and compare run evidence.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "apply_changes",
     "env": null,
     "cli": "--apply-changes",

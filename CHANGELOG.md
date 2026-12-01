@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New opt-in `STATEFRAME_ANSWER_RESERVE` keeps answer room under the thinking budget on llama.cpp requests: an unbounded or oversized thinking budget becomes max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise), so a turn can no longer think through its whole output window and return an empty answer.
+
 ## 0.11.11 (2026-11-30)
 
 - Fixed Linux public review probes exiting before pytest started when the runner supplied a lower open-file limit.
