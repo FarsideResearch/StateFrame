@@ -2,13 +2,12 @@
 
 ## Unreleased
 
-- New opt-in `STATEFRAME_ANSWER_RESERVE` keeps answer room under the thinking budget on llama.cpp requests: an unbounded or oversized thinking budget becomes max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise), so a turn can no longer think through its whole output window and return an empty answer.
+- New `STATEFRAME_ANSWER_RESERVE` (on by default) keeps answer room under the thinking budget on llama.cpp requests: an unbounded or oversized thinking budget becomes max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise), so a turn can no longer think through its whole output window and return an empty answer.
 - Final delivery now checks that every changed Python package still imports and repairs the tree before submit (STATEFRAME_FINAL_DELIVERY_IMPORT, on by default).
 - Done is refused while changed files reference undefined names, missing call targets or missing exports (STATEFRAME_STATIC_DELIVERY_CHECK, on by default).
 - Tool calls from a reply cut off by the output limit are no longer applied; the model is asked to resend smaller edits (STATEFRAME_LENGTH_CUT_TOOL_REFUSAL, on by default).
 - A run that ends without a submission (turn or time limit) now delivers its best capture, where every changed file parses and imports, instead of the last one (STATEFRAME_BEST_CHECKPOINT, on by default; the choice is logged in best-checkpoint.json). That state goes to final.diff and the work copy; a run that never calls done still leaves your repository untouched. Blind witnesses whose author call fails no longer block done; each is journaled as WITNESS_AUTHOR_FAILED.
 - Shipped r2hc3 profile now uses the best clean HERO configuration: thinking budget 4096 (was unlimited), HERO output ceiling 24000 (was 48000) and expected output 16000 (was 36000). These values are tuned for Qwen3.6-35B-A3B; set `reasoning_budget_tokens`, `maximum_output_tokens` and `expected_output_tokens` in config.toml to tune them for another model (stronger models may want a higher thinking budget). Recommended HERO launch: `--protect-tests all --shell-network none --max-turns 80 --timeout 3600 --keep-checkpoints`, no `--parallel`, and a clean environment.
-- `STATEFRAME_ANSWER_RESERVE` stays off in this release; it ships on once its working-set certification fix lands.
 
 ## 0.11.11 (2026-11-30)
 

@@ -196,8 +196,8 @@
 # Reference line hashes: cf948b791ca188966416252f 6d4fa8370312fb593bafa54f 8d5a22df3b4521c2d05eb0e4 9855386df2330c858738f4dc d7312772dc02d23da8957b31 24d7eef9068e9267b0a2c357 cf948b791ca188966416252f 6b7f4bfac0f21de7b65f2ef3
 # Reference line hashes: 532dfb77478d4fef272bf260 9855386df2330c858738f4dc 285cf635641a69f95e07ab90 5351ab5683eb071d940aa438 cf948b791ca188966416252f aa91b55206641ddb0277dcb7 049019f8b4cec4c98a3611b8 9855386df2330c858738f4dc
 # Reference line hashes: c5a8518d068a71f99d993240 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 7f852994fcd38284f1667bee a8f0bf10af7e847268d7ec34 9855386df2330c858738f4dc cbe64f3235d6019bbe667c03 24d7eef9068e9267b0a2c357
-# Reference line hashes: cf948b791ca188966416252f 8715ea85f8af265c31988953 8fe142ec4b99144a046749da 9855386df2330c858738f4dc 2ffff4cc877f181ee0dbb064 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad 5f3fb27d91b54377a339e200
-# Reference line hashes: f52b59990ddf6296942b301a 9855386df2330c858738f4dc 9211e1f35521dc7dfd0690cf 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad a13a50d62ad51074cceb1866 068ba4c37875fcf51e1b9466 9855386df2330c858738f4dc
+# Reference line hashes: cf948b791ca188966416252f 8715ea85f8af265c31988953 8fe142ec4b99144a046749da 9855386df2330c858738f4dc 2ffff4cc877f181ee0dbb064 2fb31ea40bc5d3d748e267f7 b70b74517b2ead66cd3eec74 79bf02c2076b5493fa7b296a
+# Reference line hashes: 8737f7e230f1720e9cbba852 9855386df2330c858738f4dc 9211e1f35521dc7dfd0690cf 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad a13a50d62ad51074cceb1866 068ba4c37875fcf51e1b9466 9855386df2330c858738f4dc
 # Reference line hashes: 058229519c32302a9f031337 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad 7bb66ca5c7897b6dbe697acf f9e8f1d0d498dacc25210c1c 9855386df2330c858738f4dc 634c56abe5cfafa477cf987c 2fb31ea40bc5d3d748e267f7
 # Reference line hashes: 31631331d88e51fe68323cad 1ad5bb61fb116be904a598fe 12fa7079ed5bd4c00ef59955 9855386df2330c858738f4dc c71ae69ce8ad11f51af9e219 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad 41bf0effc90c7eba58d82649
 # Reference line hashes: 753528c439ac306db09dc885 9855386df2330c858738f4dc 89ee44cbb8d046742a89720a 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad bc6b0f5ff8374c1debc7eed1 2331f225c137690f0b484bf7 9855386df2330c858738f4dc
@@ -1832,9 +1832,9 @@
 # |
 # | Keep answer room under the thinking budget on llama.cpp requests Experimental.
 # | Choices: true, false
-# | Default: false
-# | When to change: Caps an unbounded or oversized thinking budget at max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise) so the model cannot think past the whole output window and return an empty answer. Finite budgets that already fit are unchanged. Default off until its working-set certification fix ships; enable selectively and compare run evidence. Compare task results, elapsed time, and model use before keeping this setting.
-# answer_room_reserve = false # Reference example
+# | Default: true
+# | When to change: Caps an unbounded or oversized thinking budget at max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise) so the model cannot think past the whole output window and return an empty answer. Finite budgets that already fit are unchanged. Shipped on in r2hc3; set off to restore uncapped thinking budgets. Compare task results, elapsed time, and model use before keeping this setting.
+# answer_room_reserve = true # Reference example
 # |
 # | Collect continuation anchors in one pass Experimental.
 # | Choices: true, false
