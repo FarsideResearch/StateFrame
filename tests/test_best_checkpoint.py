@@ -13,6 +13,10 @@ import pytest
 from stateframe import best_checkpoint as bc
 from stateframe.best_checkpoint import SWITCH
 
+ROOT = Path(__file__).resolve().parents[1]
+import sys as _sys  # noqa: E402
+_sys.path.insert(0, str(ROOT / "src/stateframe/engine"))
+
 BASE_INIT = "from .models import AccountState\n"
 BASE_MODELS = "class AccountState:\n    balance = 0\n"
 CLEAN_MODELS = "class AccountState:\n    balance = 5\n"
@@ -237,3 +241,56 @@ def test_hook_falls_back_to_last_capture_when_baseline_unclean(tmp_path):
     files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, {}, lines.append)
     assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
     assert any("baseline" in line and "fall" in line for line in lines)
+
+
+def _e2e_profile(tmp_path):
+    document = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
+    document["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
+    document["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "off"
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(document))
+    return path
+
+
+@pytest.mark.host_sandbox
+def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_path):
+    """Live wiring: the shipped default (on) at a turn limit with no done must not crash _execute
+    (12-01 smoke: UnboundLocalError 'original') and must record its choice."""
+    import os
+    import sys
+    from engine_run import run_monitored
+    from stateframe.scripted_endpoint import Script, serve
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "pkg/__init__.py").write_text("from .value import VALUE\n")
+    (repo / "pkg/value.py").write_text("VALUE = 1\n")
+    (repo / "tests/test_value.py").write_text("from pkg.value import VALUE\ndef test_value():\n    assert VALUE == 3\n")
+    step = lambda tool, **arguments: {"tool": tool, "required": True, "arguments": arguments}  # noqa: E731
+    steps = [step("str_replace", path="pkg/value.py", old_str="VALUE = 1", new_str="VALUE = 3"),
+             step("run_tests", target="tests/test_value.py"),
+             step("str_replace", path="pkg/value.py", old_str="VALUE = 3", new_str="VALUE = THREE")]
+    script = Script({"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}})
+    server = serve(script)
+    run = tmp_path / "run"
+    try:
+        result = run_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
+             "--task", "Set VALUE to three in pkg/value.py. Keep the package importable.",
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "3",
+             # --protect-tests all skips the test-wrong block that used to bind `original`.
+             "--protect-tests", "all",
+             "--profile", str(_e2e_profile(tmp_path)), "--quiet"],
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, capture_output=True, text=True,
+            expected_seconds=240)
+    finally:
+        server.shutdown()
+        server.server_close()
+    output = result.stdout + result.stderr
+    assert "Traceback" not in output and "UnboundLocalError" not in output, output
+    assert json.loads((run / "spec.json").read_text())["best_checkpoint"] == "on"
+    report = json.loads((run / "best-checkpoint.json").read_text())
+    assert report, output
+    assert "VALUE = THREE" not in (run / "final.diff").read_text(), output

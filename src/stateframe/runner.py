@@ -6383,7 +6383,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     dropped_paths: list[str] = []
     artifact_digest = None
     try:
-        candidate = _best_checkpoint_candidate(run_dir, original, spec, terminal, printer)
+        # The pristine source tree is checkpoint 0 (work.original is always bound; `original` above is
+        # only set on the test-wrong path).
+        candidate = _best_checkpoint_candidate(run_dir, work.snapshot or work.original, spec, terminal, printer)
         if candidate is not None:
             if (outcomes.sealed_artifact_digest(terminal) is None
                     and all(spec["environment"].get(name, "off").strip().lower() == "on"
