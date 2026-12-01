@@ -197,7 +197,7 @@ def test_switch_is_host_only_and_resolves_when_set(monkeypatch):
 
     monkeypatch.setenv(SWITCH, "on")
     assert SWITCH in runner.HOST_ONLY_SWITCHES
-    assert runner.OPT_IN_SWITCHES[SWITCH] == ("off", "on")
+    assert runner.OPT_IN_SWITCHES[SWITCH] == ("on", "off")
     assert runner.resolve_opt_in_switches()[SWITCH] == "on"
 
 

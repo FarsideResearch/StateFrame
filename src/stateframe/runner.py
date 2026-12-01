@@ -1237,7 +1237,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
-    "STATEFRAME_BEST_CHECKPOINT": ("off", "on"),  # unsealed runs deliver the best clean capture, not the last
+    "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
     "STATEFRAME_KEEP_RUN_ENV": ("on", "off"),  # host-side finished-run retention policy
@@ -2735,7 +2735,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "environment": environment,
         "environment_sources": environment_sources,
         **({"schedule_witness": host_schedule_witness} if host_schedule_witness is not None else {}),
-        **({"best_checkpoint": host_best_checkpoint} if host_best_checkpoint is not None else {}),
+        # Recorded on every new spec (default on); specs without the key (older runs) keep last-capture delivery.
+        "best_checkpoint": host_best_checkpoint if host_best_checkpoint is not None else BEST_CHECKPOINT_DEFAULT,
         "prompt_cache_slot": {
             "slot": selected_slot,
             "selection": (options._cache_slot_selection or
@@ -4401,6 +4402,9 @@ def final_candidate(run: Path) -> dict[str, bytes | None] | None:
         return best_checkpoint.export_capture(run, captures[-1])
     except best_checkpoint.CaptureError as error:
         raise RunError(str(error)) from error
+
+
+BEST_CHECKPOINT_DEFAULT = OPT_IN_SWITCHES["STATEFRAME_BEST_CHECKPOINT"][0]
 
 
 def _pop_best_checkpoint(environment: dict[str, str]) -> str | None:
