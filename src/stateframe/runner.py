@@ -1315,6 +1315,8 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_STRICT_DRIFT": ("off", "on"),  # on forces today's SOURCE_CHANGED refusal even with COLLAB_DRIFT on
     "STATEFRAME_GUIDE_TASK_PACK": ("off", "neither", "ordering", "result_check", "both"),
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": ("on", "off"),
+    "STATEFRAME_FINAL_DELIVERY_IMPORT": ("off", "on"),
+    "STATEFRAME_STATIC_DELIVERY_CHECK": ("off", "on"),
 }
 PARALLEL_CONTROL_SWITCHES = frozenset({
     "STATEFRAME_PARALLEL_DROP_TOOL_AFTER_TERMINAL",
