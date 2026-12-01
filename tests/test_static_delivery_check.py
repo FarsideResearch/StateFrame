@@ -524,6 +524,90 @@ def test_static_timeout_still_collects_a_deleted_visible_test(monkeypatch, tmp_p
     assert outcome["status"] == "failed"
 
 
+def test_import_failure_and_visible_collection_survive_static_child_timeout(
+        monkeypatch, tmp_path: Path) -> None:
+    import kernel_test_isolation
+    import kernel_test_python
+
+    package = tmp_path / "src" / "fixture"
+    tests = tmp_path / "tests"
+    package.mkdir(parents=True)
+    tests.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "broken.py").write_text(
+        "import missing_fixture_dependency\n", encoding="utf-8")
+    (tests / "test_visible.py").write_text(
+        "def test_visible_collection_runs():\n    assert True\n", encoding="utf-8")
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_STATIC_DELIVERY_CHECK", "on")
+    monkeypatch.delenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC", raising=False)
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, root, environment, **kwargs: (command, environment))
+
+    original_read_text = Path.read_text
+
+    def slow_static_child(path: Path, *args, **kwargs) -> str:
+        source = original_read_text(path, *args, **kwargs)
+        if path.name == "kernel_static_delivery_check.py":
+            return source + "\nimport time; time.sleep(15)\n"
+        return source
+
+    monkeypatch.setattr(Path, "read_text", slow_static_child)
+
+    real_monotonic = time.monotonic
+    clock = {"exhausted": False}
+
+    def logical_monotonic() -> float:
+        return real_monotonic() + (11.0 if clock["exhausted"] else 0.0)
+
+    monkeypatch.setattr(time, "monotonic", logical_monotonic)
+    real_run = subprocess.run
+    calls: list[list[str]] = []
+    requested_timeouts: list[float] = []
+    timed_out_output: list[bytes | str] = []
+
+    def run_real_child(command: list[str], *args, **kwargs):
+        calls.append(command)
+        run_kwargs = dict(kwargs)
+        requested_timeout = run_kwargs.pop("timeout")
+        requested_timeouts.append(requested_timeout)
+        actual_timeout = min(requested_timeout, 5.0) if len(calls) == 1 else requested_timeout
+        monkeypatch.setattr(time, "monotonic", real_monotonic)
+        try:
+            return real_run(command, *args, timeout=actual_timeout, **run_kwargs)
+        except subprocess.TimeoutExpired as error:
+            if len(calls) == 1:
+                output = error.stdout if error.stdout is not None else error.output
+                timed_out_output.append(output or b"")
+                clock["exhausted"] = True
+            raise
+        finally:
+            monkeypatch.setattr(time, "monotonic", logical_monotonic)
+
+    monkeypatch.setattr(subprocess, "run", run_real_child)
+    outcome = final_delivery._run_check(
+        object(), tmp_path, "fixture", (tmp_path / "src",),
+        ("tests/test_visible.py",), terminal=False)
+
+    assert 9.9 <= requested_timeouts[0] <= 10.0, requested_timeouts
+    output = timed_out_output[0]
+    output_bytes = output.encode() if isinstance(output, str) else output
+    assert b"fixture.broken" in output_bytes, timed_out_output
+    assert b"ModuleNotFoundError" in output_bytes, timed_out_output
+    assert len(calls) == 2, "visible-test collection did not start after static timeout"
+    assert outcome["status"] == "failed", outcome
+    assert outcome["failing_module"] == "fixture.broken", outcome
+    assert "ModuleNotFoundError" in outcome["error"], outcome
+    assert outcome["checks"]["static"]["status"] == "timeout", outcome
+    assert outcome["checks"]["collect"]["status"] == "passed", outcome
+
+
 def test_static_only_successful_edit_invalidates_cached_findings(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _single_method_repo(repo)
@@ -715,6 +799,26 @@ def test_checker_skips_class_resolution_for_conditional_public_reexport(
             "from fixture import EmailMessage\n\n"
             "def content_type():\n"
             "    message = EmailMessage()\n"
+            "    return message.get_content_type()\n"
+        ),
+    })
+
+    findings = static_check.check_package("fixture", [package])
+
+    assert findings == ()
+
+
+def test_checker_skips_inactive_platform_module_alias(tmp_path: Path) -> None:
+    package = _package(tmp_path, {
+        "windows.py": "class EmailMessage:\n    pass\n",
+        "consumer.py": (
+            "import sys\n"
+            "if sys.platform == 'win32':\n"
+            "    from . import windows as backend\n"
+            "else:\n"
+            "    import email.message as backend\n\n"
+            "def content_type():\n"
+            "    message = backend.EmailMessage()\n"
             "    return message.get_content_type()\n"
         ),
     })

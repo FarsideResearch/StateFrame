@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from _stateframe_home import isolated_stateframe_home
+from _timeouts import scaled
 
 ENGINE = Path(__file__).resolve().parents[1] / "src" / "stateframe" / "engine"
 
@@ -26,6 +27,18 @@ def test_engine_source_records_the_product_release_manifest():
     assert json.loads(manifest)["format"] == "stateframe-product-engine/1"
 
 
+def _run_switch_registry_check(environment):
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(ENGINE / "kernel_release_switch_registry.py"), "--check"],
+            env=environment, capture_output=True, text=True, timeout=scaled(90), check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("switch registry generator did not finish its shipped-engine check",
+                    pytrace=False)
+    return result
+
+
 def test_switch_registry_generator_accepts_shipped_engine(tmp_path):
     user_home = tmp_path / "home"
     user_home.mkdir()
@@ -34,15 +47,28 @@ def test_switch_registry_generator_accepts_shipped_engine(tmp_path):
         "HOME": str(user_home),
         "STATEFRAME_HOME": isolated_stateframe_home(),
     }
-    try:
-        result = subprocess.run(
-            [sys.executable, "-I", str(ENGINE / "kernel_release_switch_registry.py"), "--check"],
-            env=environment, capture_output=True, text=True, timeout=30, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("switch registry generator did not finish its shipped-engine check",
-                    pytrace=False)
+    result = _run_switch_registry_check(environment)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_switch_registry_check_allows_parallel_cpu_contention(tmp_path, monkeypatch):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+    }
+
+    def complete_after_contention(command, **kwargs):
+        if kwargs["timeout"] < scaled(39.4):
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", complete_after_contention)
+    result = _run_switch_registry_check(environment)
+
+    assert result.returncode == 0
 
 
 def manifest_drift(engine: Path) -> dict[str, list[str]]:

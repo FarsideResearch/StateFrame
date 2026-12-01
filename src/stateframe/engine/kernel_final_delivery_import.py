@@ -556,11 +556,20 @@ def _run_check(
                                     if row.get("event") == "starting"), None)
             import_passed = (failure_record is None
                              and any(row.get("event") == "passed" for row in protocol))
-            if phase == "import" and static_enabled and import_passed:
-                results["import"] = {
-                    "status": "passed", "child_started": True, "module": None,
-                    "summary": "",
-                }
+            if (phase == "import" and static_enabled
+                    and (import_passed or failure_record is not None)):
+                if failure_record is None:
+                    results["import"] = {
+                        "status": "passed", "child_started": True, "module": None,
+                        "summary": "",
+                    }
+                else:
+                    results["import"] = {
+                        "status": "failed", "child_started": True,
+                        "module": str(failure_record.get("module") or module),
+                        "summary": str(failure_record.get("error") or _last_error(
+                            _text(error.stdout), phase=phase)),
+                    }
                 results["static"] = {
                     "status": "timeout", "findings": [],
                     "summary": "static delivery child exceeded its bounded timeout",

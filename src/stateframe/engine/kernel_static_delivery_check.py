@@ -563,7 +563,8 @@ def _resolve_class_expr(node: ast.AST | None, module: _Module,
     if direct is not None:
         candidate = direct + ("." + ".".join(tail) if tail else "")
         return candidate if candidate in classes else None
-    target_module = module.module_aliases.get(first)
+    target_module = (None if first in module.ambiguous_imports
+                     else module.module_aliases.get(first))
     if target_module is None:
         root = module.name.split(".", 1)[0]
         if first == root:
