@@ -1,0 +1,239 @@
+"""Best-checkpoint selection for runs that end without a submission seal.
+
+Synthetic run dirs with legacy files_base64 captures and tiny packages. No model calls.
+"""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+from stateframe import best_checkpoint as bc
+from stateframe.best_checkpoint import SWITCH
+
+BASE_INIT = "from .models import AccountState\n"
+BASE_MODELS = "class AccountState:\n    balance = 0\n"
+CLEAN_MODELS = "class AccountState:\n    balance = 5\n"
+# Truncated model: drops AccountState and references an undefined name at import time.
+TRUNCATED_MODELS = "class Ledger:\n    total = missing_name\n"
+SYNTAX_MODELS = "class AccountState(:\n    balance = 0\n"
+
+
+def _baseline(tmp_path: Path) -> Path:
+    root = tmp_path / "baseline"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text(BASE_INIT, encoding="utf-8")
+    (root / "pkg" / "models.py").write_text(BASE_MODELS, encoding="utf-8")
+    return root
+
+
+def _run(tmp_path: Path, captures: list[dict[str, str]]) -> Path:
+    """One legacy capture per entry, numbered 0001.. in order; each capture is a cumulative state."""
+    run = tmp_path / "run"
+    folder = run / "worker" / "candidates"
+    folder.mkdir(parents=True)
+    for number, files in enumerate(captures, start=1):
+        record = {"files_base64": {name: base64.b64encode(src.encode()).decode() for name, src in files.items()},
+                  "deleted_files": []}
+        (folder / f"{number:04d}.json").write_text(json.dumps(record), encoding="utf-8")
+    return run
+
+
+def _capture_models(source: str) -> dict[str, str]:
+    return {"pkg/models.py": source}
+
+
+@pytest.fixture
+def switch_on(monkeypatch):
+    monkeypatch.setenv(SWITCH, "on")
+
+
+# (a) RED case mirroring the real failure: last capture truncates models.py and breaks `import pkg`.
+def test_truncated_last_capture_loses_to_earlier_clean_capture(tmp_path):
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    assert bc.enabled("on", sealed=False)
+    index, files, report = bc.choose(run, baseline)
+    assert index == 1
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    assert report["chosen"] == 1
+    assert report["candidates"][2]["import_error"] is not None
+
+
+# (b) Switch off: the predicate is false, and final_candidate still delivers the last capture as today.
+def test_switch_off_delivers_last_capture(tmp_path):
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    assert not bc.enabled(None, sealed=False)
+    assert not bc.enabled("off", sealed=False)
+    from stateframe.runner import final_candidate
+
+    assert final_candidate(run) == {"pkg/models.py": TRUNCATED_MODELS.encode()}
+
+
+# (c) Every capture broken: the baseline (index 0) is delivered, as no changes.
+def test_all_captures_broken_selects_baseline(tmp_path):
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(TRUNCATED_MODELS), _capture_models(SYNTAX_MODELS)])
+    index, files, report = bc.choose(run, baseline)
+    assert index == 0
+    assert files == {}
+    assert report["chosen"] == 0
+
+
+# (d) Two clean captures tie on score: the newer one wins.
+def test_tied_clean_captures_prefer_newest(tmp_path):
+    baseline = _baseline(tmp_path)
+    older = "class AccountState:\n    balance = 1\n"
+    newer = "class AccountState:\n    balance = 2\n"
+    run = _run(tmp_path, [_capture_models(older), _capture_models(newer)])
+    index, files, _ = bc.choose(run, baseline)
+    assert index == 2
+    assert files == {"pkg/models.py": newer.encode()}
+
+
+# (e) A sealed run is never redirected, whatever the switch says.
+def test_seal_disables_best_checkpoint_even_when_switch_on():
+    assert not bc.enabled("on", sealed=True)
+    assert not bc.enabled("on", sealed=True)
+
+
+# (f) best-checkpoint.json records the chosen index, every score, and the reason.
+def test_report_file_lists_chosen_index_and_reason(tmp_path):
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    index, _, report = bc.choose(run, baseline)
+    bc.write_report(run, report)
+    data = json.loads((run / "best-checkpoint.json").read_text(encoding="utf-8"))
+    assert data["chosen"] == index == 1
+    assert isinstance(data["reason"], str) and data["reason"]
+    assert [row["index"] for row in data["candidates"]] == [0, 1, 2]
+    assert all("score" in row for row in data["candidates"])
+
+
+# (g) A syntax-error capture loses to a clean one, even when it is the newest.
+def test_syntax_error_capture_loses_to_clean_capture(tmp_path):
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(SYNTAX_MODELS)])
+    index, files, report = bc.choose(run, baseline)
+    assert index == 1
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    assert report["candidates"][2]["parse_ok"] is False
+
+
+def test_score_tree_reports_parse_failure_without_importing(tmp_path):
+    root = _baseline(tmp_path)
+    (root / "pkg" / "models.py").write_text(SYNTAX_MODELS, encoding="utf-8")
+    parse_ok, import_error = bc.score_tree(root, ["pkg/models.py"], ("",))
+    assert parse_ok is False
+    assert import_error is None
+
+
+def test_score_tree_reports_import_failure_text(tmp_path):
+    root = _baseline(tmp_path)
+    (root / "pkg" / "models.py").write_text(TRUNCATED_MODELS, encoding="utf-8")
+    parse_ok, import_error = bc.score_tree(root, ["pkg/models.py"], ("",))
+    assert parse_ok is True
+    assert import_error and "missing_name" in import_error
+
+
+def test_score_tree_clean_tree_passes(tmp_path):
+    root = _baseline(tmp_path)
+    assert bc.score_tree(root, ["pkg/models.py"], ("",)) == (True, None)
+
+
+def test_test_runner_prefers_capture_keeping_every_baseline_test(tmp_path):
+    """Newest-first test order: the newer capture loses test_b, so the older full keeper is chosen."""
+    baseline = _baseline(tmp_path)
+    keeps = "class AccountState:\n    balance = 3\n"
+    breaks = "class AccountState:\n    balance = 4\n"
+    run = _run(tmp_path, [_capture_models(keeps), _capture_models(breaks)])
+
+    def runner(root: Path) -> frozenset[str]:
+        source = (root / "pkg" / "models.py").read_text(encoding="utf-8")
+        passing = {"test_a", "test_b"}
+        if "balance = 4" in source:
+            passing.discard("test_b")
+        return frozenset(passing)
+
+    index, files, report = bc.choose(run, baseline, test_runner=runner)
+    assert index == 1
+    assert files == {"pkg/models.py": keeps.encode()}
+    assert report["candidates"][1]["tests_kept"] == 2
+    assert report["candidates"][2]["tests_kept"] == 1
+
+
+# (e, at the runner call site) A stored submission keeps the untouched seal path: no selection, no report.
+def test_helper_keeps_sealed_path_even_when_switch_on(tmp_path):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    lines: list[str] = []
+    terminal = {"submission": {"stored": True}}
+    files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, terminal, lines.append)
+    assert files == runner.final_candidate(run)
+    assert files == {"pkg/models.py": TRUNCATED_MODELS.encode()}
+    assert lines == []
+    assert not (run / bc.REPORT_NAME).exists()
+
+
+def test_helper_switch_on_unsealed_writes_report_and_prints(tmp_path):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    lines: list[str] = []
+    files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, {}, lines.append)
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    data = json.loads((run / bc.REPORT_NAME).read_text(encoding="utf-8"))
+    assert data["chosen"] == 1
+    assert len(lines) == 1 and lines[0].startswith("best checkpoint: delivering capture 1 of 2")
+
+
+def test_switch_is_host_only_and_resolves_when_set(monkeypatch):
+    from stateframe import runner
+
+    monkeypatch.setenv(SWITCH, "on")
+    assert SWITCH in runner.HOST_ONLY_SWITCHES
+    assert runner.OPT_IN_SWITCHES[SWITCH] == ("off", "on")
+    assert runner.resolve_opt_in_switches()[SWITCH] == "on"
+
+
+# Profile route (measurement runs): the switch comes from the in-tree profile only, not the shell.
+def test_profile_switch_is_recorded_on_spec_and_kept_from_engine(tmp_path):
+    from types import SimpleNamespace
+
+    from stateframe import runner
+
+    profile = tmp_path / "bc-profile.json"
+    profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": {SWITCH: "on"}}),
+                       encoding="utf-8")
+    options = SimpleNamespace(profile=str(profile), _configuration=None)
+    environment = runner._configured_profile(options)
+    assert environment[SWITCH] == "on"
+    recorded = runner._pop_best_checkpoint(environment)
+    assert recorded == "on"  # becomes spec["best_checkpoint"]
+    assert SWITCH not in environment  # the engine environment never carries it
+
+
+# Baseline (checkpoint 0) gets the same import check as captures. A broken baseline is refused, not assumed clean.
+def test_broken_baseline_is_refused_not_assumed_clean(tmp_path):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg" / "models.py").write_text(TRUNCATED_MODELS, encoding="utf-8")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    with pytest.raises(bc.BaselineUnclean, match="missing_name"):
+        bc.choose(run, baseline)
+
+
+def test_hook_falls_back_to_last_capture_when_baseline_unclean(tmp_path):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg" / "models.py").write_text(TRUNCATED_MODELS, encoding="utf-8")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    lines: list[str] = []
+    files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, {}, lines.append)
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    assert any("baseline" in line and "fall" in line for line in lines)

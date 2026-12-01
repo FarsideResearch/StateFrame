@@ -3024,6 +3024,8 @@ class ParallelSupervisor:
         terminal = outcomes.terminal_receipt(worker.run_dir)
         if terminal.get("result") != "SUBMITTED" or outcomes.sealed_artifact_digest(terminal) is None:
             raise ParallelHostError("subframe has no verified submitted candidate seal")
+        # Sealed-only: the check above refuses any run without a sealed digest, so STATEFRAME_BEST_CHECKPOINT
+        # (unsealed runs only) never applies here. Parallel delivery keeps the sealed artifact.
         from .runner import RunError, final_candidate_with_file_digests
 
         try:
