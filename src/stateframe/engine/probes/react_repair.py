@@ -14167,6 +14167,10 @@ def work(d, *, resume=None):
                             else:
                                 measurement._boundary_live_recovery_frame_pending = (
                                     previous_recovery_context)
+                    if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                            "on", "1", "true", "yes"}:
+                        from kernel_final_delivery_import import begin_turn as _begin_import_repair_turn
+                        _begin_import_repair_turn(measurement, step)
                     if (provider_request and (_repeat_retained_wires or _repeat_repair_pending(
                             _repeat_active, _repeat_rewrite_applied))):
                         prepared = _reattach_repeat_prepared_replies(
@@ -17645,6 +17649,16 @@ def work(d, *, resume=None):
                         break
                     continue
             if line.startswith("done"):
+                if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                        "on", "1", "true", "yes"}:
+                    from kernel_final_delivery_import import close_before_done
+                    _import_repair_notice = close_before_done(measurement, msgs, step)
+                    if _import_repair_notice is not None:
+                        measurement.observe("done", _import_repair_notice)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, _import_repair_notice, no_id_role="user",
+                        ))
+                        continue
                 if isinstance(locals().get("_done_test_wrong"), Mapping):
                     evidence = dict(_done_test_wrong)
                     from test_wrong_evidence import validate_test_wrong
