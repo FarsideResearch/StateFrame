@@ -202,8 +202,8 @@ def test_production_request_bound_uses_wire_bytes_and_rebinds_trim(
         assert measurement.prompt_tokens == tokens
         return trimmed
 
-    def finalize_provider(cap, fitted, capabilities):
-        selected = provider_body(cap, fitted, capabilities)
+    def finalize_provider(cap, fitted, capabilities, **kwargs):
+        selected = provider_body(cap, fitted, capabilities, **kwargs)
         # Inject growth after the last fit to exercise the final proof's byte ceiling.
         selected["messages"][0]["content"] += "z" * late_growth
         return selected

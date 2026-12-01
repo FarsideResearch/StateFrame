@@ -205,3 +205,16 @@ def test_wiring_real_finalize_seam_off_emits_nothing(monkeypatch):
     result = _finalize_provider_request_body(capture, make_body(), ProviderCapabilities(dialect=LLAMA_CPP))
     assert result["reasoning_budget_tokens"] == -1
     assert capture.journal.events == []
+
+
+def test_certified_seam_seals_reserved_body_unchanged(on):
+    """The reserve lives in the certified body. Sealing must not edit it again (validator would refuse)."""
+    journal = Journal()
+    certified = ar.apply_answer_reserve(make_body(), journal=journal, request_id="cert-1")
+    certified_bytes = json.dumps(certified).encode()
+    capture = SimpleNamespace(journal=journal, request_id="cert-1", frame_route=None, call_purpose="hero_react")
+    sealed = _finalize_provider_request_body(capture, copy.deepcopy(certified),
+                                             ProviderCapabilities(dialect=LLAMA_CPP),
+                                             answer_reserve_certified=True)
+    assert json.dumps(sealed).encode() == certified_bytes
+    assert journal.kinds().count("answer_reserve_applied") == 1

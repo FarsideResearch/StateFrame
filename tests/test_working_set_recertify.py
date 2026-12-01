@@ -147,8 +147,8 @@ def _send_request(tmp_path, monkeypatch, *, coverage_ids: tuple[str, ...], tampe
 
         original_finalize = final_wire._finalize_provider_request_body
 
-        def tamper_after_certification(validator_capture, validator_body, capabilities):
-            result = original_finalize(validator_capture, validator_body, capabilities)
+        def tamper_after_certification(validator_capture, validator_body, capabilities, **kwargs):
+            result = original_finalize(validator_capture, validator_body, capabilities, **kwargs)
             result["messages"][0]["content"] += " tampered after final certification"
             return result
 

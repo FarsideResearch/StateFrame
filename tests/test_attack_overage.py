@@ -218,10 +218,10 @@ def test_tokenizer_recovers_after_fit(overage, monkeypatch, recovered_count):
     original_measure = meter.measure
     original_finalize = kernel_final_wire_allocation._finalize_provider_request_body
 
-    def provider_body(*args):
+    def provider_body(*args, **kwargs):
         nonlocal ready
         ready = True
-        return original_finalize(*args)
+        return original_finalize(*args, **kwargs)
 
     monkeypatch.setattr(kernel_final_wire_allocation, "_finalize_provider_request_body",
                         provider_body)

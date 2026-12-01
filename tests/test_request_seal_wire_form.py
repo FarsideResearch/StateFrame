@@ -168,9 +168,9 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             # ON validators are read-only after certification. Inject the same
             # private classification before the provider normalizer certifies it.
             "original = allocation._finalize_provider_request_body",
-            "def tagged(capture, body, capabilities):",
+            "def tagged(capture, body, capabilities, **kwargs):",
             "    mark(body, capture.request_id)",
-            "    return original(capture, body, capabilities)",
+            "    return original(capture, body, capabilities, **kwargs)",
             "allocation._finalize_provider_request_body = tagged",
         ) if allocator == "on" else (
             "original = allocation._prepare_qualified_hook_body",
