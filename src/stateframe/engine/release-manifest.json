@@ -111,7 +111,7 @@
   "kernel_behavior_witness.py": "aff1ff478f1f6ec27e78d74892a8c034f58e60877cf9e117b89bc6521a698af4",
   "kernel_bestofn.py": "42c84ad8086caae8821e816e7fdd058af8b3dcc1359d3ca4dff12b50baf64a85",
   "kernel_bind_quantity.py": "af9725ed2acf546439fd693fba981d37a7f9c0560bcc51a1937d6b36d3a03ddd",
-  "kernel_blind_witness.py": "2f2a5dbd2de23837a2e60940140b8eb66b11e67ea846fe7bf854d4d61803308c",
+  "kernel_blind_witness.py": "26ff44e145d163a96b242c74ec0e311df6872217027f289c2ee7ce4a05346ca7",
   "kernel_body_serialization_memo.py": "0921e161be9820d24747c380af63476cc72ce7b0cd5276fceefde5b224be94e5",
   "kernel_bolt.py": "3148f4ece79a39ff1e28b9bb10440ae522a0bf3c845cb9e4c4b37d8ec4dea129",
   "kernel_boot_cards.py": "6e747e3a44c96428949c90155fc7abfda7c5d9ffb5e11866fb0379307092229e",
