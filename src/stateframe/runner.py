@@ -1187,6 +1187,7 @@ WRITE_FIGURES_SENTENCE_SWITCH = "STATEFRAME_R200_F094_WRITE_FIGURES_SENTENCE"
 # Engine switches a user may set in the shell: exactly these names and values,
 # ambient over the profile. Never a blanket STATEFRAME_* passthrough.
 OPT_IN_SWITCHES = {
+    "STATEFRAME_ANSWER_RESERVE": ("off", "on"),
     "STATEFRAME_EFFECT_CONSUMER_MEMORY": ("off", "on"),
     "STATEFRAME_REPORT_CHRONOLOGY": ("off", "on"),
     "STATEFRAME_R200_F060_READ_ONLY_VIEW": ("off", "on"),

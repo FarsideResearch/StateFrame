@@ -295,6 +295,13 @@ def _finalize_provider_request_body(capture, body, capabilities):
     )
     if capabilities.dialect == "openai-strict":
         assert_openai_chat_body(selected)
+    elif capabilities.dialect == "llama.cpp":
+        # Answer-room reserve (STATEFRAME_ANSWER_RESERVE): last mutable scalar edit before the seal binds the wire copy.
+        from kernel_answer_reserve import apply_answer_reserve
+        selected = apply_answer_reserve(
+            selected, journal=getattr(capture, "journal", None),
+            request_id=getattr(capture, "request_id", None),
+        )
     return selected
 
 
