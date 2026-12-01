@@ -17649,8 +17649,10 @@ def work(d, *, resume=None):
                         break
                     continue
             if line.startswith("done"):
-                if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
-                        "on", "1", "true", "yes"}:
+                if (os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                        "on", "1", "true", "yes"}
+                        or os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+                            "on", "1", "true", "yes"}):
                     from kernel_final_delivery_import import close_before_done
                     _import_repair_notice = close_before_done(measurement, msgs, step)
                     if _import_repair_notice is not None:

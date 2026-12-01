@@ -38,6 +38,8 @@ def _state(runtime: object) -> dict[str, object]:
         "repair_used": False,
         "notice_delivered": False,
         "notice_pending": None,
+        "latest_static": None,
+        "static_refusal_count": 0,
         "timed_out": False,
         "store": None,
     }
@@ -268,6 +270,9 @@ def _run_check(
     from kernel_test_python import selected_test_python
 
     environment = os.environ.copy()
+    static_enabled = environment.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+        "on", "1", "true", "yes",
+    }
     environment.update({
         "STATEFRAME_FINAL_DELIVERY_IMPORT": "off",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -282,7 +287,7 @@ def _run_check(
     timeout_budget = min(30.0, max(0.1, timeout_budget))
     interpreter = selected_test_python()
     import_paths = [str(path) for path in import_roots]
-    import_code = "\n".join((
+    import_lines = [
         "import builtins, importlib, importlib.util, json, os, pkgutil, sys, types",
         f"sys.path[:0] = {import_paths!r}",
         f"_package_name = {module!r}",
@@ -382,11 +387,39 @@ def _run_check(
         "    _package = _import_one(_package_name)",
         "    _walk_package(_package_name, _package)",
         "    if _failures: raise RuntimeError('one or more package modules failed to import')",
-        "    _report('passed', _package_name)",
+    ]
+    if static_enabled:
+        checker_path = Path(__file__).with_name("kernel_static_delivery_check.py")
+        try:
+            checker_source = checker_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            checker_source = ""
+        import_lines.extend((
+            "    _report('passed', _package_name)",
+            "    _static_record = {'status': 'running', 'findings': []}",
+            "    print(json.dumps({'stateframe_static_delivery_check': _static_record}, ensure_ascii=False), flush=True)",
+            f"    _checker_source = {checker_source!r}",
+            f"    _checker_path = {str(checker_path)!r}",
+            "    try:",
+            "        if not _checker_source: raise RuntimeError('static checker source is unavailable')",
+            "        _checker_module = types.ModuleType('_stateframe_static_delivery_check')",
+            "        _checker_module.__file__ = _checker_path",
+            "        sys.modules[_checker_module.__name__] = _checker_module",
+            "        exec(compile(_checker_source, _checker_path, 'exec'), _checker_module.__dict__)",
+            f"        _static_findings = _checker_module.check_package(_package_name, list(getattr(_package, '__path__', ())), workspace_root={str(root)!r})",
+            "        _static_record = {'status': 'findings' if _static_findings else 'passed', 'findings': [item.as_dict() for item in _static_findings[:256]], 'finding_count': len(_static_findings)}",
+            "    except BaseException as _static_error:",
+            "        _static_record = {'status': 'error', 'findings': [], 'error': type(_static_error).__name__}",
+            "    print(json.dumps({'stateframe_static_delivery_check': _static_record}, ensure_ascii=False), flush=True)",
+        ))
+    else:
+        import_lines.append("    _report('passed', _package_name)")
+    import_lines.extend((
         "except BaseException as _error:",
         "    if not _last_failure_reported: _report('failed', _failure_module(_error, _active_module), _error)",
         "    raise",
     ))
+    import_code = "\n".join(import_lines)
     import_command = [interpreter, "-c", import_code]
     collect_args = ["--collect-only", "-q", "-p", "no:cacheprovider",
                     "-o", "addopts=", *visible_tests]
@@ -426,6 +459,20 @@ def _run_check(
                 records.append(dict(record))
         return records
 
+    def _static_protocol(output: object) -> list[dict[str, object]]:
+        records: list[dict[str, object]] = []
+        for line in _text(output).splitlines():
+            try:
+                decoded = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(decoded, Mapping):
+                continue
+            record = decoded.get("stateframe_static_delivery_check")
+            if isinstance(record, Mapping):
+                records.append(dict(record))
+        return records
+
     for phase, command in (("import", import_command), ("collect", collect_command)):
         if phase == "collect" and not visible_tests:
             results[phase] = {"status": "skipped_no_visible_tests", "module": None,
@@ -438,6 +485,11 @@ def _run_check(
                 "child_started": False,
                 "summary": f"{phase} check timed out before a bounded check could start",
             }
+            if phase == "import" and static_enabled:
+                results["static"] = {
+                    "status": "timeout", "findings": [],
+                    "summary": "static delivery check timed out before its child could start",
+                }
             break
         try:
             sandboxed_command, sandboxed_environment = isolated_command(
@@ -451,6 +503,11 @@ def _run_check(
                     "child_started": False,
                     "summary": f"{phase} check timed out while preparing its restricted child",
                 }
+                if phase == "import" and static_enabled:
+                    results["static"] = {
+                        "status": "timeout", "findings": [],
+                        "summary": "static delivery check timed out before its child could start",
+                    }
                 break
             completed = subprocess.run(
                 sandboxed_command, cwd=root, env=sandboxed_environment, capture_output=True,
@@ -458,6 +515,7 @@ def _run_check(
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
             protocol = _protocol(completed.stdout)
+            static_protocol = _static_protocol(completed.stdout)
             failure_record = next((row for row in reversed(protocol)
                                    if row.get("event") == "failed"), None)
             progress_record = next((row for row in reversed(protocol)
@@ -474,11 +532,36 @@ def _run_check(
                             str(failure_record.get("error") or _last_error(output, phase=phase))
                             if failure_record is not None else _last_error(output, phase=phase)),
             }
+            if phase == "import" and static_enabled:
+                static_record = static_protocol[-1] if static_protocol else {
+                    "status": "skipped_import_failed", "findings": [],
+                }
+                results["static"] = static_record
         except subprocess.TimeoutExpired as error:
             child_timed_out = True
             protocol = _protocol(error.stdout)
             progress_record = next((row for row in reversed(protocol)
                                     if row.get("event") == "starting"), None)
+            import_passed = any(row.get("event") == "passed" for row in protocol)
+            if phase == "import" and static_enabled and import_passed:
+                results["import"] = {
+                    "status": "passed", "child_started": True, "module": None,
+                    "summary": "",
+                }
+                results["static"] = {
+                    "status": "timeout", "findings": [],
+                    "summary": "static delivery child exceeded its bounded timeout",
+                }
+                results["collect"] = {
+                    "status": "skipped_static_timeout", "module": None,
+                    "summary": "collection was skipped after static analysis exhausted the check budget",
+                }
+                break
+            if phase == "import" and static_enabled:
+                results["static"] = {
+                    "status": "timeout", "findings": [],
+                    "summary": "static delivery check timed out before it completed",
+                }
             results[phase] = {
                 "status": "timeout",
                 "child_started": True,
@@ -508,8 +591,18 @@ def _run_check(
                 and results[key].get("status") in {"failed", "timeout"}]
     timed_out = next((result for result in failures if result.get("status") == "timeout"), None)
     primary_failure = timed_out or (failures[0] if failures else None)
+    static_record = results.get("static")
+    import_record = results.get("import")
+    collect_record = results.get("collect")
+    static_timeout_skipped_collection = (
+        isinstance(static_record, Mapping) and static_record.get("status") == "timeout"
+        and isinstance(import_record, Mapping) and import_record.get("status") == "passed"
+        and isinstance(collect_record, Mapping)
+        and collect_record.get("status") == "skipped_static_timeout"
+    )
     return {
-        "status": "timeout" if timed_out is not None else "failed" if failures else "passed",
+        "status": ("timeout" if timed_out is not None else "failed" if failures
+                   else "skipped" if static_timeout_skipped_collection else "passed"),
         "retryable_terminal_check": timed_out is not None and not child_timed_out,
         "failing_module": primary_failure.get("module") if primary_failure else None,
         "error": primary_failure.get("summary") if primary_failure else "",
@@ -716,7 +809,10 @@ def _notice(result: Mapping[str, object]) -> str:
 
 
 def observe_closed_action(runtime: object, record: Mapping[str, object], messages: Sequence[dict]) -> None:
-    if not enabled() or str(record.get("result", "")).upper() not in {
+    static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+        "on", "1", "true", "yes",
+    }
+    if (not enabled() and not static_enabled) or str(record.get("result", "")).upper() not in {
             "APPLIED", "PASS", "SUCCESS", "OK"}:
         return
     tool = str(record.get("tool", "")).strip().lower()
@@ -725,6 +821,9 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if not is_edit_tool(tool) and tool not in {"shell", "shell_effect"}:
         return
     state = _state(runtime)
+    if not enabled():
+        state.pop("latest_static", None)
+        return
     state.pop("terminal_recheck_attempted", None)
     if state.get("timed_out"):
         state["timed_out"] = False
@@ -745,6 +844,10 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
         pass
     outcome = _run_product_check(runtime)
     state["latest_check"] = outcome
+    checks = outcome.get("checks")
+    static_check = checks.get("static") if isinstance(checks, Mapping) else None
+    if isinstance(static_check, Mapping):
+        state["latest_static"] = dict(static_check)
     step = record.get("step")
     if outcome.get("status") == "passed":
         state["latest_failure"] = None
@@ -833,14 +936,78 @@ def deliver_notice(
 
 def close_before_done(runtime: object, messages: Sequence[dict], current_step: int) -> str | None:
     """Close a same-response edit before accepting done; offer one repair turn if available."""
-    if not enabled():
+    static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+        "on", "1", "true", "yes",
+    }
+    import_enabled = enabled()
+    if not import_enabled and not static_enabled:
         return None
-    setattr(runtime, "_final_delivery_suppress_notice", True)
-    try:
-        runtime.close_step(messages)
-    finally:
-        setattr(runtime, "_final_delivery_suppress_notice", False)
+    if import_enabled:
+        setattr(runtime, "_final_delivery_suppress_notice", True)
+        try:
+            runtime.close_step(messages)
+        finally:
+            setattr(runtime, "_final_delivery_suppress_notice", False)
     state = _state(runtime)
+    if static_enabled:
+        static_check = state.get("latest_static")
+        if not isinstance(static_check, Mapping):
+            checked = _run_product_check(runtime)
+            state["latest_check"] = checked
+            checks = checked.get("checks")
+            candidate = checks.get("static") if isinstance(checks, Mapping) else None
+            if isinstance(candidate, Mapping):
+                static_check = dict(candidate)
+                state["latest_static"] = static_check
+            else:
+                static_check = {"status": "skipped", "findings": []}
+        raw_findings = static_check.get("findings", ())
+        findings = [dict(row) for row in raw_findings[:256] if isinstance(row, Mapping)] \
+            if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)) else []
+        check_status = str(static_check.get("status") or "skipped")
+        try:
+            refusal_count = max(0, int(state.get("static_refusal_count", 0)))
+        except (TypeError, ValueError):
+            refusal_count = 0
+        accepted_with_report = False
+        refusal_message: str | None = None
+        if check_status == "findings" and findings:
+            if refusal_count < 3:
+                refusal_count += 1
+                state["static_refusal_count"] = refusal_count
+                shown = [f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
+                         f"{row.get('name', 'unknown')}" for row in findings[:20]]
+                omitted = max(0, len(raw_findings) - len(shown)) if isinstance(
+                    raw_findings, Sequence) else 0
+                detail = "; ".join(shown)
+                if omitted:
+                    detail += f"; and {omitted} more finding(s)"
+                refusal_message = (
+                    "REFUSED STATIC_DELIVERY_CHECK: static package analysis found unresolved "
+                    f"delivery defects: {detail}. Repair these findings, then submit again."
+                )
+                check_status = "refused"
+            else:
+                accepted_with_report = True
+                refusal_count = 3
+                check_status = "accepted_with_report"
+                detail = "; ".join(
+                    f"{row.get('path', 'unknown')}:{row.get('line', 0)} "
+                    f"{row.get('name', 'unknown')}" for row in findings[:20])
+        else:
+            detail = str(static_check.get("summary") or static_check.get("error") or "")[:1000]
+        runtime.journal.emit(
+            "static_delivery_check", producer="kernel_final_delivery_import",
+            status=check_status, reason_code=("STATIC_DELIVERY_CHECK_FAILED"
+                                               if check_status == "refused" else None),
+            findings=findings, refusal_count=refusal_count,
+            accepted_with_report=accepted_with_report,
+            report=detail[:3000], step=current_step, dispatch=False,
+        )
+        if refusal_message is not None:
+            return refusal_message
+    if not import_enabled:
+        return None
     failure = state.get("latest_failure")
     if not isinstance(failure, Mapping):
         return None

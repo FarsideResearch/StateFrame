@@ -7,9 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+
+from _stateframe_home import isolated_stateframe_home
 
 ENGINE = Path(__file__).resolve().parents[1] / "src" / "stateframe" / "engine"
 
@@ -21,11 +26,22 @@ def test_engine_source_records_the_product_release_manifest():
     assert json.loads(manifest)["format"] == "stateframe-product-engine/1"
 
 
-def test_switch_registry_generator_accepts_shipped_engine():
-    result = subprocess.run(
-        [sys.executable, "-I", str(ENGINE / "kernel_release_switch_registry.py"), "--check"],
-        capture_output=True, text=True, check=False,
-    )
+def test_switch_registry_generator_accepts_shipped_engine(tmp_path):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "STATEFRAME_HOME": isolated_stateframe_home(),
+    }
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(ENGINE / "kernel_release_switch_registry.py"), "--check"],
+            env=environment, capture_output=True, text=True, timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("switch registry generator did not finish its shipped-engine check",
+                    pytrace=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

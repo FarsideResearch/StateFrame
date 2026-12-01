@@ -45,6 +45,7 @@ PROFILE_ONLY = {
     "STATEFRAME_PIN_DEDUP",
     "STATEFRAME_FINAL_DELIVERY_IMPORT",
     "STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S",
+    "STATEFRAME_STATIC_DELIVERY_CHECK",
 }
 # Placeholders in the extension guide and prefixes of per-role variables, not settings.
 EXAMPLES = {"STATEFRAME_MY_SWITCH"}
