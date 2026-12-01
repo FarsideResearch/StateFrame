@@ -14924,6 +14924,24 @@ def work(d, *, resume=None):
                             _prepared.capture, "_spec_response_ended_length_without_tool", False)),
                         has_tool_call=bool(calls),
                     )
+                    # STATEFRAME_LENGTH_CUT_TOOL_REFUSAL (default off): calls from a length-cut reply never run.
+                    from kernel_length_cutoff import (
+                        LENGTH_CUT_TOOL_REFUSAL_ACTION,
+                        LENGTH_CUT_TOOL_REFUSAL_RESULT,
+                        refuse_length_cut_tool_calls,
+                    )
+                    _length_refused = refuse_length_cut_tool_calls(
+                        msgs, calls=calls,
+                        finish_reason=getattr(getattr(_prepared, "capture", None), "finish_reason", None),
+                        content=content, turn=step, journal=measurement.journal,
+                        request_id=getattr(getattr(_prepared, "capture", None), "request_id", None),
+                    )
+                    if _length_refused is not None:
+                        if _edit_nturn_request_active:
+                            _finish_edit_nturn()
+                        measurement.start_action(LENGTH_CUT_TOOL_REFUSAL_ACTION, {}, charge_dispatch=False)
+                        measurement.observe(LENGTH_CUT_TOOL_REFUSAL_ACTION, LENGTH_CUT_TOOL_REFUSAL_RESULT)
+                        continue
                     if calls:
                         # ONE tool per turn: record only the call we answer — every
                         # tool_call in an assistant message MUST get a tool reply

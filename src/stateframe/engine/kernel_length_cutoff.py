@@ -1,6 +1,7 @@
 """Bounded continuation context for a large model turn without a tool action."""
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping, MutableSequence
 from typing import Any
 
@@ -8,6 +9,16 @@ from kernel_stateframe_message_layout import is_working_note
 
 
 MAX_WORKING_NOTE_BYTES = 16 * 1024
+# Default-off: on, tool calls from a reply cut at the output limit are never applied.
+LENGTH_CUT_TOOL_REFUSAL_ENV = "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL"
+LENGTH_CUT_TOOL_REFUSAL_EVENT = "length_cut_tool_refusal"
+LENGTH_CUT_TOOL_REFUSAL_ACTION = "length_cut_tool_refused"
+LENGTH_CUT_TOOL_REFUSAL_RESULT = "LENGTH_CUT_TOOL_REFUSED"
+LENGTH_CUT_TOOL_REFUSAL_NOTE = (
+    "your last reply was cut off by the output limit before its tool call was complete, "
+    "so none of those calls ran. Resend smaller edits: one short file, or one small "
+    "str_replace per call."
+)
 MIN_COMPLETION_TOKENS = 8_000
 WORKING_NOTE_HEADER = "[Model-authored working notes from the prior no-action turn]\n"
 LENGTH_CUTOFF_FACT = (
@@ -383,8 +394,61 @@ def append_length_cutoff_recovery(
     return True
 
 
+def length_cut_tool_refusal_mode() -> str:
+    value = str(os.environ.get(LENGTH_CUT_TOOL_REFUSAL_ENV, "off") or "off").strip().lower()
+    if value not in {"off", "on"}:
+        raise ValueError(f"{LENGTH_CUT_TOOL_REFUSAL_ENV} must be off or on")
+    return value
+
+
+def length_cut_tool_refusal_enabled() -> bool:
+    return length_cut_tool_refusal_mode() == "on"
+
+
+def _call_name(call: object) -> str:
+    function = call.get("function") if isinstance(call, Mapping) else None
+    name = function.get("name") if isinstance(function, Mapping) else None
+    return name if isinstance(name, str) else ""
+
+
+def refuse_length_cut_tool_calls(
+    messages: MutableSequence[dict[str, Any]],
+    *,
+    calls: object,
+    finish_reason: object,
+    content: object = None,
+    turn: object = None,
+    journal: object = None,
+    request_id: object = None,
+) -> tuple[str, ...] | None:
+    """Refuse the tool calls of a length-cut reply when the switch is on.
+
+    Returns the refused tool names, or None when the reply proceeds unchanged.
+    The cut calls never enter the wire history: only the reply text and a
+    user-voice note are appended, so no tool_call is left without a reply.
+    The caller must not dispatch anything when this returns a tuple.
+    """
+    if not length_cut_tool_refusal_enabled() or finish_reason != "length":
+        return None
+    if not isinstance(calls, (list, tuple)) or not calls:
+        return None
+    names = tuple(_call_name(call) for call in calls)
+    messages.append({"role": "assistant", "content": content if isinstance(content, str) else ""})
+    messages.append({"role": "user", "content": LENGTH_CUT_TOOL_REFUSAL_NOTE})
+    emit = getattr(journal, "emit", None)
+    if callable(emit):
+        emit(LENGTH_CUT_TOOL_REFUSAL_EVENT, request_id=request_id, step=turn,
+             finish_reason=finish_reason, refused_calls=list(names), dispatch=False)
+    return names
+
+
 __all__ = [
     "LENGTH_CUTOFF_FACT",
+    "LENGTH_CUT_TOOL_REFUSAL_ACTION",
+    "LENGTH_CUT_TOOL_REFUSAL_ENV",
+    "LENGTH_CUT_TOOL_REFUSAL_EVENT",
+    "LENGTH_CUT_TOOL_REFUSAL_NOTE",
+    "LENGTH_CUT_TOOL_REFUSAL_RESULT",
     "MAX_WORKING_NOTE_BYTES",
     "MIN_COMPLETION_TOKENS",
     "NO_ACTION_FACT",
@@ -393,6 +457,9 @@ __all__ = [
     "append_length_cutoff_recovery",
     "fit_working_note_tail",
     "is_working_note",
+    "length_cut_tool_refusal_enabled",
+    "length_cut_tool_refusal_mode",
+    "refuse_length_cut_tool_calls",
     "settle_empty_turn_recovery",
     "working_note_with_tail_bytes",
 ]
