@@ -612,6 +612,8 @@ def _missing(journal: object, obligation_id: str, reason: str, *, measured: int 
     if measured is not None:
         fields.update({"measured_tokens": measured, "max_input_tokens": MAX_INPUT_TOKENS})
     _event(journal, "blind_witness_missing", **fields)
+    # Typed, non-blocking warning: done is not refused for this obligation.
+    _event(journal, "blind_witness_warning", code="WITNESS_AUTHOR_FAILED", **fields)
     emit_refusal("blind_witness", what=f"could not author witness for {obligation_id}",
                  why=reason, measured=measured, limit=MAX_INPUT_TOKENS, journal=False)
 
@@ -1629,10 +1631,15 @@ def author_witnesses(
         prepared[group_key] = (jobs, prompt, max_tokens)
 
     def request_group(prompt: str, max_tokens: int) -> tuple[object | None, str | None]:
-        try:
-            return call(prompt, max_tokens), None
-        except Exception as error:
-            return None, type(error).__name__
+        # One retry on a raised author call (transient endpoint errors); a
+        # second failure degrades to WITNESS_AUTHOR_FAILED instead of blocking.
+        error_type = "Exception"
+        for _attempt in range(2):
+            try:
+                return call(prompt, max_tokens), None
+            except Exception as error:
+                error_type = type(error).__name__
+        return None, error_type
 
     responses: dict[tuple[str, str], tuple[object | None, str | None]] = {}
     if len(prepared) == 1:
@@ -2332,8 +2339,16 @@ def witness_gate(state: object, receipts: object) -> tuple[bool, tuple[str, ...]
         return True, (), ""
     results = _witness_results(state, receipts)
     exempt = _exempt_ids(state)
+    # Liveness: an obligation whose witness could not be authored (author call
+    # failed, truncated, unparseable, over budget) was already journaled as
+    # WITNESS_AUTHOR_FAILED. It stays unwitnessed but never blocks done; only an
+    # authored witness that is red or not yet run green blocks.
+    records = _witness_records(state)
+    author_failed = {obligation_id for obligation_id, raw in records.items()
+                     if isinstance(raw, Mapping) and raw.get("status") == "missing"}
     open_ids = tuple(obligation_id for obligation_id, (status, _) in results.items()
-                     if status not in {"green", _DROPPED_SETUP} and obligation_id not in exempt)
+                     if status not in {"green", _DROPPED_SETUP} and obligation_id not in exempt
+                     and not (status == "missing" and obligation_id in author_failed))
     tails = [results[obligation_id][1] for obligation_id in open_ids if results[obligation_id][0] == "red"]
     return not open_ids, open_ids, "\n".join(tails)[-2400:]
 

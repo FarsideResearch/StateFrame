@@ -325,3 +325,77 @@ def test_overlapping_snapshot_waits_for_active_claim_then_reuses_owned_file(
     )
     assert retry["authored_paths"] == {"O1": "tests/_witness/test_W_O1.py"}
     assert request_count == 1
+
+
+# Liveness (12-01 P1): a witness that could not be AUTHORED never blocks done.
+
+def _gate_state(journal: dict[str, object], ids: list[str]) -> dict[str, object]:
+    return {**journal, "spec_obligations": {"obligations": [_obligation(i, "clause-a") for i in ids]}}
+
+
+def test_failed_author_call_degrades_to_warning_and_does_not_block_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    attempts: list[int] = []
+
+    def failed_call(_prompt: str, _limit: int) -> str:
+        attempts.append(1)
+        raise RuntimeError("provider unavailable")
+
+    witness.author_witness_wave(
+        schedule, spec_text="The public function returns 7.", repo_root=root,
+        call=failed_call, window=4096, cap=1024, journal=journal,
+    )
+    assert len(attempts) == 2, "author call is retried exactly once"
+    assert journal["blind_witnesses"]["O1"]["status"] == "missing"
+    assert "WITNESS_AUTHOR_FAILED" in json.dumps(journal["blind_witness_events"])
+    assert witness.witness_gate(_gate_state(journal, ["O1"]), {}) == (True, (), "")
+
+
+def test_truncated_author_response_does_not_block_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    monkeypatch.setattr(witness, "_response_source_and_finish", lambda _response: ("", "length"))
+    witness.author_witness_wave(
+        schedule, spec_text="The public function returns 7.", repo_root=root,
+        call=lambda _p, _m: "", window=4096, cap=1024, journal=journal,
+    )
+    assert journal["blind_witnesses"]["O1"]["status"] == "missing"
+    assert witness.witness_gate(_gate_state(journal, ["O1"]), {})[0] is True
+
+
+def test_transient_author_failure_is_retried_once_and_authors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    attempts: list[int] = []
+
+    def flaky(_prompt: str, _limit: int) -> str:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient")
+        return _response(["O1"])
+
+    result = witness.author_witness_wave(
+        schedule, spec_text="The public function returns 7.", repo_root=root,
+        call=flaky, window=4096, cap=1024, journal=journal,
+    )
+    assert result["authored_paths"] == {"O1": "tests/_witness/test_W_O1.py"}
+    assert journal["blind_witnesses"]["O1"]["status"] == "authored"
+
+
+def test_unattempted_and_authored_unrun_witnesses_still_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    journal: dict[str, object] = {"blind_witnesses": {
+        "O1": {"path": "tests/_witness/test_W_O1.py", "sha256": "a" * 64, "status": "authored"},
+    }, "blind_witness_events": []}
+    ok, open_ids, _ = witness.witness_gate(_gate_state(journal, ["O1", "O2"]), {})
+    assert ok is False
+    assert open_ids == ("O1", "O2")
