@@ -326,3 +326,25 @@ def test_scoring_budget_skips_remaining_captures(tmp_path, monkeypatch):
     index, _, report = bc.choose(run, baseline)
     assert index == 0
     assert all(row["skipped"] for row in report["candidates"][1:])
+
+
+def test_witness_tests_importing_unbuilt_names_do_not_make_the_product_broken(tmp_path):
+    """0.11.12 perms r12a: model-written tests/_witness/*.py imported names the product did not
+    define yet, every capture scored broken, and a near-starter tree was delivered (2/31)."""
+    baseline = _baseline(tmp_path)
+    witness = "from pkg.models import NotBuiltYet\n\ndef test_w():\n    assert NotBuiltYet\n"
+    # Importable test packages, as in the real run (tests/__init__.py exists in the task repos).
+    newest = {**_capture_models(CLEAN_MODELS), "tests/__init__.py": "", "tests/_witness/__init__.py": "",
+              "tests/_witness/test_W_O1.py": witness,
+              "tests/test_extra.py": "import pkg.missing_module\n"}
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), newest])
+    index, files, _ = bc.choose(run, baseline)
+    assert index == 2
+    assert "tests/_witness/test_W_O1.py" in files
+
+
+def test_is_test_path():
+    assert bc._is_test_path("tests/_witness/test_W_O1.py")
+    assert bc._is_test_path("pkg/tests/helpers.py")
+    assert bc._is_test_path("conftest.py") and bc._is_test_path("pkg/foo_test.py")
+    assert not bc._is_test_path("pkg/models.py") and not bc._is_test_path("pkg/testament.py")

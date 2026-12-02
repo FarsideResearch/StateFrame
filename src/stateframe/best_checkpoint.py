@@ -117,10 +117,20 @@ def score_tree(root: Path, changed: Sequence[str],
     return parse_error is None, import_error
 
 
+def _is_test_path(rel: str) -> bool:
+    parts = Path(rel).parts
+    name = parts[-1] if parts else rel
+    return (any(part in {"tests", "test", "testing"} for part in parts[:-1])
+            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py")
+
+
 def _score(root: Path, changed: Sequence[str],
            package_roots: Sequence[str]) -> tuple[str | None, str | None]:
     root = root.resolve()
-    py = sorted({rel for rel in changed if rel.endswith(".py")})
+    # Only the product is scored. Test files (the visible suite and the model's own witness tests,
+    # e.g. tests/_witness/) may import names the product does not define yet; counting them made
+    # every capture "broken" on a 0.11.12 perms run and delivered a near-starter tree.
+    py = sorted({rel for rel in changed if rel.endswith(".py") and not _is_test_path(rel)})
     for rel in py:
         path = root / rel
         if not path.is_file():
