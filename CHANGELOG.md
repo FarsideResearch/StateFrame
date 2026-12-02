@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.12 (2026-12-01)
 
 - New `STATEFRAME_ANSWER_RESERVE` (on by default) keeps answer room under the thinking budget on llama.cpp requests: an unbounded or oversized thinking budget becomes max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise), so a turn can no longer think through its whole output window and return an empty answer.
 - Final delivery now checks that every changed Python package still imports and repairs the tree before submit (STATEFRAME_FINAL_DELIVERY_IMPORT, on by default).
