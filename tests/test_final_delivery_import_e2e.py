@@ -499,10 +499,10 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
         server.server_close()
 
 
-def test_r2hc3_registers_final_delivery_import_guard_default_off() -> None:
+def test_r2hc3_ships_final_delivery_import_guard_on() -> None:
     profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
         encoding="utf-8"))
-    assert profile["switches"].get("STATEFRAME_FINAL_DELIVERY_IMPORT") == "off"
+    assert profile["switches"].get("STATEFRAME_FINAL_DELIVERY_IMPORT") == "on"
 
 
 def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) -> None:

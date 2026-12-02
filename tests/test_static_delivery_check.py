@@ -409,12 +409,12 @@ def test_import_walk_timeout_during_static_check_is_nonblocking(monkeypatch, tmp
     assert outcome["checks"]["collect"]["status"] == "skipped_no_visible_tests", outcome
 
 
-def test_r2hc3_registers_static_delivery_check_default_off() -> None:
+def test_r2hc3_ships_static_delivery_check_on() -> None:
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text(
         encoding="utf-8"))
     registry = json.loads((ROOT / "src/stateframe/engine/switch-registry.json").read_text(
         encoding="utf-8"))
-    assert profile["switches"]["STATEFRAME_STATIC_DELIVERY_CHECK"] == "off"
+    assert profile["switches"]["STATEFRAME_STATIC_DELIVERY_CHECK"] == "on"
     assert "STATEFRAME_STATIC_DELIVERY_CHECK" in registry["switches"]
 
 

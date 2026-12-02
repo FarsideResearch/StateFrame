@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,8 @@ SWITCH = "STATEFRAME_BEST_CHECKPOINT"
 REPORT_NAME = "best-checkpoint.json"
 DEFAULT_PACKAGE_ROOTS: tuple[str, ...] = ("", "src")
 IMPORT_TIMEOUT_S = 120
+# Wall budget for scoring captures (the baseline is always scored); two hung imports at most.
+SCORE_BUDGET_S = 2 * IMPORT_TIMEOUT_S
 IMPORT_ERROR_CHARS = 1200
 _IGNORED_NAMES = (".git", "__pycache__", ".pytest_cache")
 _ENGINE_DIR = Path(__file__).resolve().parent / "engine"
@@ -216,13 +219,14 @@ class _Candidate:
     name: str | None
     files: dict[str, bytes | None] | None = None
     export_error: str | None = None
+    skipped: str | None = None
     parse_error: str | None = None
     import_error: str | None = None
     tests_kept: int | None = None
 
     @property
     def clean(self) -> bool:
-        return (self.files is not None and self.export_error is None
+        return (self.files is not None and self.export_error is None and self.skipped is None
                 and self.parse_error is None and self.import_error is None)
 
     def score(self) -> tuple[bool, int]:
@@ -231,7 +235,7 @@ class _Candidate:
     def row(self) -> dict[str, object]:
         return {"index": self.index, "capture": self.name, "parse_ok": self.parse_error is None,
                 "parse_error": self.parse_error, "import_error": self.import_error,
-                "export_error": self.export_error, "tests_kept": self.tests_kept,
+                "export_error": self.export_error, "skipped": self.skipped, "tests_kept": self.tests_kept,
                 "score": [self.clean, self.tests_kept or 0]}
 
 
@@ -277,8 +281,24 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
     with tempfile.TemporaryDirectory(prefix=".best-checkpoint-", dir=run) as scratch_name:
         scratch = Path(scratch_name)
         baseline_changed = _baseline_python(baseline_dir)
-        for candidate in candidates:
+        # Without a test runner the score is binary (clean or not) and ties go to the newest capture,
+        # so the newest clean capture wins: score the baseline, then captures newest first, and stop
+        # at the first clean one. A hanging import costs one IMPORT_TIMEOUT_S per capture scored, so
+        # the walk also stops once SCORE_BUDGET_S is spent; unscored captures are reported as skipped.
+        # The baseline (checkpoint 0) is scored last and only when no capture came out clean: it is
+        # chosen only then, and skipping it saves one import walk on every ordinary run.
+        order = [*reversed(candidates[1:]), candidates[0]] if test_runner is None else candidates
+        deadline = time.monotonic() + SCORE_BUDGET_S
+        found_clean_capture = False
+        for candidate in order:
             if candidate.files is None:
+                continue
+            if test_runner is None and found_clean_capture:
+                candidate.skipped = ("baseline not needed: a capture is clean" if candidate.index == 0
+                                     else "newer clean capture already chosen")
+                continue
+            if candidate.index and time.monotonic() > deadline:
+                candidate.skipped = f"score budget {SCORE_BUDGET_S}s spent"
                 continue
             tree = scratch / f"c{candidate.index}"
             try:
@@ -291,7 +311,8 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
                 candidate.parse_error, candidate.import_error = _score(tree, changed, package_roots)
             finally:
                 shutil.rmtree(tree, ignore_errors=True)
-        if not candidates[0].clean:
+            found_clean_capture = found_clean_capture or (candidate.index > 0 and candidate.clean)
+        if (test_runner is not None or not found_clean_capture) and not candidates[0].clean:
             raise BaselineUnclean(candidates[0].parse_error or candidates[0].import_error or "baseline unusable")
         if test_runner is not None:
             baseline_tree = scratch / "baseline"

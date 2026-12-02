@@ -226,7 +226,8 @@ def test_profile_switch_is_recorded_on_spec_and_kept_from_engine(tmp_path):
 def test_broken_baseline_is_refused_not_assumed_clean(tmp_path):
     baseline = _baseline(tmp_path)
     (baseline / "pkg" / "models.py").write_text(TRUNCATED_MODELS, encoding="utf-8")
-    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    # The baseline is scored only when no capture is clean (it is chosen only then).
+    run = _run(tmp_path, [_capture_models(SYNTAX_MODELS)])
     with pytest.raises(bc.BaselineUnclean, match="missing_name"):
         bc.choose(run, baseline)
 
@@ -236,10 +237,11 @@ def test_hook_falls_back_to_last_capture_when_baseline_unclean(tmp_path):
 
     baseline = _baseline(tmp_path)
     (baseline / "pkg" / "models.py").write_text(TRUNCATED_MODELS, encoding="utf-8")
-    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    # Every capture is broken, so the (broken) baseline would be chosen: refuse it and keep the last capture.
+    run = _run(tmp_path, [_capture_models(SYNTAX_MODELS)])
     lines: list[str] = []
     files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, {}, lines.append)
-    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    assert files == {"pkg/models.py": SYNTAX_MODELS.encode()}
     assert any("baseline" in line and "fall" in line for line in lines)
 
 
@@ -294,3 +296,33 @@ def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_
     report = json.loads((run / "best-checkpoint.json").read_text())
     assert report, output
     assert "VALUE = THREE" not in (run / "final.diff").read_text(), output
+
+
+def test_scoring_stops_at_newest_clean_capture(tmp_path, monkeypatch):
+    """0.11.12 e2e: scoring every capture serially doubled a hung-import run's delivery time.
+    Without a test runner only the baseline and captures down to the newest clean one are scored."""
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)] * 4 + [_capture_models(TRUNCATED_MODELS)])
+    scored: list[str] = []
+    real = bc._score
+
+    def counting(tree, changed, roots):
+        scored.append(tree.name)
+        return real(tree, changed, roots)
+
+    monkeypatch.setattr(bc, "_score", counting)
+    index, _, report = bc.choose(run, baseline)
+    assert index == 4
+    assert scored == ["c5", "c4"]
+    skipped = {row["index"]: row["skipped"] for row in report["candidates"]}
+    assert skipped[1] == skipped[2] == skipped[3] == "newer clean capture already chosen"
+    assert skipped[0] == "baseline not needed: a capture is clean"
+
+
+def test_scoring_budget_skips_remaining_captures(tmp_path, monkeypatch):
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(TRUNCATED_MODELS)] * 3)
+    monkeypatch.setattr(bc, "SCORE_BUDGET_S", -1)
+    index, _, report = bc.choose(run, baseline)
+    assert index == 0
+    assert all(row["skipped"] for row in report["candidates"][1:])
