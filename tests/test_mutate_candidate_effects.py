@@ -129,6 +129,35 @@ def test_no_mutation_journal_is_inert_and_creates_nothing(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_restored_import_checkpoint_is_not_overlaid_by_committed_mutation(tmp_path):
+    path = "src/stateframe/models.py"
+    restored = b"VALUE = 1\n"
+    mutation = b"VALUE = missing_name\n"
+    _commit(tmp_path, path, restored, mutation)
+    candidates = tmp_path / "worker" / "candidates"
+    candidates.mkdir(parents=True)
+    (candidates / "9999.json").write_text("{}\n", encoding="utf-8")
+    (candidates / "9999.final-import.json").write_text(json.dumps({
+        "schema": "stateframe-final-delivery-import-checkpoint/1",
+        "checkpoint_id": "final-import-009999",
+        "file_hashes": {},
+        "deleted_files": [],
+    }), encoding="utf-8")
+    (candidates / "10000.json").write_text("{}\n", encoding="utf-8")
+    (candidates / "10000.final-import.json").write_text(json.dumps({
+        "schema": "stateframe-final-delivery-import-checkpoint/1",
+        "checkpoint_id": "final-import-010000",
+        "file_hashes": {path: _sha(restored)},
+        "deleted_files": [],
+    }), encoding="utf-8")
+
+    applied, kept = runner._keep_committed_mutation_effects(
+        tmp_path, {path: restored})
+
+    assert applied[path] == restored
+    assert kept == set()
+
+
 # --- End to end: a scripted writer replaces an existing file, then the run calls done. -----------
 
 WRITER_MANIFEST = {

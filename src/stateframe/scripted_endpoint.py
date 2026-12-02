@@ -346,6 +346,7 @@ class Script:
         self._states = ["pending"] * len(self.steps)
         self.lock = threading.Lock()
         self.requests: list[dict] = []
+        self.request_bytes: list[bytes] = []
         self.request_log = Path(document["request_log"]) if isinstance(document.get("request_log"), str) else None
         chat = document.get("chat")
         if chat is None:
@@ -558,6 +559,7 @@ def make_handler(script: Script):
                 self._send(400, {"error": {"message": "invalid JSON"}})
                 return
             script.requests.append(body)
+            script.request_bytes.append(bytes(raw))
             if script.strict_openai:
                 schema_error = _strict_openai_error(body)
                 if schema_error:

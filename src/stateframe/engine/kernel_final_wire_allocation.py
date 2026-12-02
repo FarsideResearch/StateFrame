@@ -269,8 +269,12 @@ def _recover_post_fit_growth(candidate, context, body, fitted_body, fitted_count
     return recovered, True
 
 
-def _finalize_provider_request_body(capture, body, capabilities):
-    """Apply feature refusals and dialect filtering at the final serialization seam."""
+def _finalize_provider_request_body(capture, body, capabilities, *, answer_reserve_certified=False):
+    """Apply feature refusals and dialect filtering at the final serialization seam.
+
+    answer_reserve_certified: the body was certified after _prepare_live applied the answer
+    reserve (kernel_working_set_live). Reapplying it here would edit certified bytes.
+    """
     from kernel_launch_identity_cost import (
         assert_openai_chat_body, enforce_provider_body, reasoning_profile,
     )
@@ -295,6 +299,15 @@ def _finalize_provider_request_body(capture, body, capabilities):
     )
     if capabilities.dialect == "openai-strict":
         assert_openai_chat_body(selected)
+    elif capabilities.dialect == "llama.cpp":
+        # Uncertified bodies only: certified bodies already carry the answer reserve
+        # (kernel_working_set_live._prepare_live), so this seam must not edit them.
+        if not answer_reserve_certified:
+            from kernel_answer_reserve import apply_answer_reserve
+            selected = apply_answer_reserve(
+                selected, journal=getattr(capture, "journal", None),
+                request_id=getattr(capture, "request_id", None),
+            )
     return selected
 
 
@@ -697,7 +710,8 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                                           journal=candidate.journal, request_id=candidate.request_id)
         # Keep classification metadata on the candidate for allocation readers, but
         # prove capacity and bind the seal against the exact provider wire copy.
-        wire_body = _finalize_provider_request_body(capture, body, provider_capabilities)
+        wire_body = _finalize_provider_request_body(
+            capture, body, provider_capabilities, answer_reserve_certified=allocated is not None)
         if recovery_trial:
             assert_certified_body(wire_body, allocated)
         frozen_inputs = snapshot_revalidation_inputs(candidate, context, wire_body)

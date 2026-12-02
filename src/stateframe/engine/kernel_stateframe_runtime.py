@@ -17405,6 +17405,22 @@ class StateFrameRuntime:
                     for call in native_batch.pending)):
                 self._auto_verify_pending_edit = None
                 self._run_auto_verify(pending)
+        final_delivery_import_enabled = os.environ.get(
+            "STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                "on", "1", "true", "yes"}
+        static_delivery_check_enabled = os.environ.get(
+            "STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+                "on", "1", "true", "yes"}
+        if final_delivery_import_enabled or static_delivery_check_enabled:
+            try:
+                from kernel_final_delivery_import import observe_closed_action
+                observe_closed_action(self, record, messages)
+            except Exception as error:  # noqa: BLE001 - delivery guard failures are journaled, never dispatch errors
+                self.journal.emit(
+                    "final_delivery_import_error", producer="kernel_final_delivery_import",
+                    phase="edit_checkpoint", error_type=type(error).__name__,
+                    reason="edit_checkpoint_check_failed", dispatch=False,
+                )
 
     @property
     def replaces_legacy_trim(self) -> bool:
@@ -23921,6 +23937,10 @@ class StateFrameRuntime:
                 self._last_capture.unified_cap_noted = True
         self._deliver_auto_verify(messages, uncapped)
         self.close_step(uncapped)
+        if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                "on", "1", "true", "yes"}:
+            from kernel_final_delivery_import import deliver_notice
+            messages, uncapped = deliver_notice(self, messages, uncapped)
         self._deliver_auto_verify(messages, uncapped)
         if self.projector_kind == "rich":
             from kernel_live_projection import LiveProjection
@@ -24135,6 +24155,10 @@ class StateFrameRuntime:
             # result, while rich frames receive the same fact through receipts.
             self._deliver_auto_verify(messages, uncapped)
             self.close_step(uncapped)
+            if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                    "on", "1", "true", "yes"}:
+                from kernel_final_delivery_import import deliver_notice
+                messages, uncapped = deliver_notice(self, messages, uncapped)
         else:
             if not lean_on and frozen_route_capture is None:
                 self._record_passive_retention_capture(self._active_capture)
@@ -24161,6 +24185,10 @@ class StateFrameRuntime:
             if frozen_route_capture is None:
                 self._deliver_auto_verify(messages, uncapped)
                 self.close_step(uncapped)
+                if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                        "on", "1", "true", "yes"}:
+                    from kernel_final_delivery_import import deliver_notice
+                    messages, uncapped = deliver_notice(self, messages, uncapped)
         _tool_call_loop_notice = None
         _tool_call_loop_breaker = getattr(self, "_tool_call_loop_breaker", None)
         if not lean_on and provider_request and _tool_call_loop_breaker is not None:
@@ -27468,6 +27496,17 @@ class StateFrameRuntime:
     def finish(self, result: Mapping[str, object], *, messages: Sequence[dict] | None = None) -> None:
         if self._finished:
             return
+        if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                "on", "1", "true", "yes"}:
+            try:
+                from kernel_final_delivery_import import finalize_delivery
+                finalize_delivery(self, result, messages)
+            except Exception as error:  # noqa: BLE001 - terminal guard failures must be visible
+                self.journal.emit(
+                    "final_delivery_import_error", producer="kernel_final_delivery_import",
+                    phase="final_delivery", error_type=type(error).__name__,
+                    reason="final_delivery_check_failed", dispatch=False,
+                )
         boundary_terminated = str(result.get("result", "")).upper() in {
             "HOOK_BLOCKED", "HOOK_CONTAINMENT", "CONTINUATION_BLOCKED"}
         from kernel_working_set_stop import is_suspended_result

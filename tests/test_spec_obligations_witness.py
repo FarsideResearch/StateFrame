@@ -1430,9 +1430,11 @@ def test_O1_discount():
     )
     assert authored == {}
     assert journal["blind_witnesses"]["O1"]["status"] == "missing"
-    assert witness.witness_gate(journal, {})[0] is False, (
-        "discarded ThreadPoolExecutor.map() results let the full-price implementation pass the witness gate"
-    )
+    # 12-01 liveness policy: a rejected (never-authored) witness is never trusted
+    # as green; the obligation stays unwitnessed with a typed warning, and does
+    # not refuse done forever.
+    assert "WITNESS_AUTHOR_FAILED" in json.dumps(journal.get("blind_witness_events", journal))
+    assert witness.witness_status(journal, {})["O1"] == "missing"
 
 
 def test_annotated_thread_pool_assignment_is_checked_for_unconsumed_results() -> None:

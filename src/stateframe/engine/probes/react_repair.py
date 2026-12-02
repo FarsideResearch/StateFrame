@@ -14167,6 +14167,10 @@ def work(d, *, resume=None):
                             else:
                                 measurement._boundary_live_recovery_frame_pending = (
                                     previous_recovery_context)
+                    if os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                            "on", "1", "true", "yes"}:
+                        from kernel_final_delivery_import import begin_turn as _begin_import_repair_turn
+                        _begin_import_repair_turn(measurement, step)
                     if (provider_request and (_repeat_retained_wires or _repeat_repair_pending(
                             _repeat_active, _repeat_rewrite_applied))):
                         prepared = _reattach_repeat_prepared_replies(
@@ -14920,6 +14924,24 @@ def work(d, *, resume=None):
                             _prepared.capture, "_spec_response_ended_length_without_tool", False)),
                         has_tool_call=bool(calls),
                     )
+                    # STATEFRAME_LENGTH_CUT_TOOL_REFUSAL (default off): calls from a length-cut reply never run.
+                    from kernel_length_cutoff import (
+                        LENGTH_CUT_TOOL_REFUSAL_ACTION,
+                        LENGTH_CUT_TOOL_REFUSAL_RESULT,
+                        refuse_length_cut_tool_calls,
+                    )
+                    _length_refused = refuse_length_cut_tool_calls(
+                        msgs, calls=calls,
+                        finish_reason=getattr(getattr(_prepared, "capture", None), "finish_reason", None),
+                        content=content, turn=step, journal=measurement.journal,
+                        request_id=getattr(getattr(_prepared, "capture", None), "request_id", None),
+                    )
+                    if _length_refused is not None:
+                        if _edit_nturn_request_active:
+                            _finish_edit_nturn()
+                        measurement.start_action(LENGTH_CUT_TOOL_REFUSAL_ACTION, {}, charge_dispatch=False)
+                        measurement.observe(LENGTH_CUT_TOOL_REFUSAL_ACTION, LENGTH_CUT_TOOL_REFUSAL_RESULT)
+                        continue
                     if calls:
                         # ONE tool per turn: record only the call we answer — every
                         # tool_call in an assistant message MUST get a tool reply
@@ -17645,6 +17667,18 @@ def work(d, *, resume=None):
                         break
                     continue
             if line.startswith("done"):
+                if (os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
+                        "on", "1", "true", "yes"}
+                        or os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
+                            "on", "1", "true", "yes"}):
+                    from kernel_final_delivery_import import close_before_done
+                    _import_repair_notice = close_before_done(measurement, msgs, step)
+                    if _import_repair_notice is not None:
+                        measurement.observe("done", _import_repair_notice)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, _import_repair_notice, no_id_role="user",
+                        ))
+                        continue
                 if isinstance(locals().get("_done_test_wrong"), Mapping):
                     evidence = dict(_done_test_wrong)
                     from test_wrong_evidence import validate_test_wrong
@@ -21098,6 +21132,10 @@ def work(d, *, resume=None):
             target = root / _target_relative
             measurement.journal.emit("continuation_grading_isolated",
                                      execution_root=str(_execution_root), grading_root=str(root))
+        from kernel_done_is_submit_authority import submission_pending
+        if submission_pending(measurement):
+            from kernel_final_delivery_import import prepare_submission
+            prepare_submission(measurement, workspace_root=root)
         if multifile:
             # The initial FileSet remains the public contract, but the final
             # candidate is the product tree as it exists now.  This registers
@@ -21172,7 +21210,6 @@ def work(d, *, resume=None):
                 dispatch=False,
             )
 
-        from kernel_done_is_submit_authority import submission_pending
         if submission_pending(measurement):
             from kernel_done_is_submit_authority import submit_done
             try:

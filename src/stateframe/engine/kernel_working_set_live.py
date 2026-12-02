@@ -654,6 +654,17 @@ def _coverage_refit_snapshot(snapshot, updated_body, capture):
     return replace(snapshot, fixed_body=json.dumps(fixed).encode())
 
 
+def _answer_reserve_in_certified_wire(capture, dialect) -> bool:
+    """True when the answer reserve belongs in the certified body (llama.cpp, reasoning not off)."""
+    from kernel_answer_reserve import answer_reserve_on
+    from kernel_launch_identity_cost import reasoning_profile
+
+    if dialect != "llama.cpp" or not answer_reserve_on():
+        return False
+    profile = reasoning_profile(manifest=getattr(getattr(capture, "journal", None), "manifest", None))
+    return not profile.off
+
+
 def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=None,
                  detected_context_tokens=None, recover_capacity=False, final_check=None,
                  _fit_output_for_seal=False,
@@ -708,6 +719,13 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     chain_recovery = recovery_enabled()
     capture._hero_output_reserve_reduced = None
     body = normalize_framefit5_candidate_body(body, capture=capture, runtime=runtime)
+    if _fitted_snapshot is None and _answer_reserve_in_certified_wire(capture, dialect):
+        # The reserve is part of the certified bytes. Applying it at the seal would
+        # change them after fingerprinting (validator refusal, see assert_certified_body).
+        from kernel_answer_reserve import apply_answer_reserve
+
+        body = apply_answer_reserve(dict(body), journal=getattr(capture, "journal", None),
+                                      request_id=getattr(capture, "request_id", None))
 
     output = body.get("max_completion_tokens", body.get("max_tokens"))
     source_first, context_tokens = source_request_context(body, runtime, detected_context_tokens)
@@ -945,8 +963,18 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         if _context_fit_passes >= 2:
             window, margin = context_window_and_margin(capture)
             assert_context_fit(prompt, proposed_body[key], window, margin, capture=capture)
+        if _answer_reserve_in_certified_wire(capture, dialect):
+            # A smaller output limit shrinks the reserve-capped thinking budget. Re-cap
+            # the refit body without a second journal event (one applied event per request).
+            from kernel_answer_reserve import apply_answer_reserve
+
+            fitted = dict(apply_answer_reserve(fitted))
         fixed = json.loads(snapshot.fixed_body)
         fixed[key] = fitted[key]
+        if _answer_reserve_in_certified_wire(capture, dialect):
+            from kernel_answer_reserve import apply_answer_reserve
+
+            fixed = dict(apply_answer_reserve(fixed))
         raise _OutputRefit(fitted, replace(snapshot, fixed_body=json.dumps(fixed).encode()), plan, original_plan)
 
     def passes_final_check(prepared, proof):

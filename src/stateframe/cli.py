@@ -654,6 +654,7 @@ def _configure_run(args: argparse.Namespace, parser: argparse.ArgumentParser, sc
 @contextmanager
 def _chat_task_options(startup_args: argparse.Namespace, parser: argparse.ArgumentParser):
     from .config import configuration_lock
+    from .runner import RunError
 
     with configuration_lock, ExitStack() as scope:
         args = argparse.Namespace(**vars(startup_args))

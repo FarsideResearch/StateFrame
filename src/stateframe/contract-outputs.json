@@ -1163,6 +1163,44 @@
       "condition": "Written when the engine records a structured event."
     },
     {
+      "file": "best-checkpoint.json",
+      "format": "json",
+      "since": "0.11.12",
+      "optional": true,
+      "fields": [
+        {
+          "name": "chosen",
+          "type": "integer",
+          "since": "0.11.12",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "last_capture",
+          "type": "integer",
+          "since": "0.11.12",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "since": "0.11.12",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "candidates",
+          "type": "array",
+          "since": "0.11.12",
+          "stable": false,
+          "optional": false
+        }
+      ],
+      "condition": "Written when a run ends without a submission and best-checkpoint delivery chooses a capture.",
+      "stability": "internal"
+    },
+    {
       "file": "tests-after.txt",
       "format": "text",
       "since": "unknown",

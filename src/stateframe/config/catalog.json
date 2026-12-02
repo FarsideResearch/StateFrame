@@ -192,6 +192,31 @@
     "cost_note": ""
   },
   {
+    "key": "answer_room_reserve",
+    "env": "STATEFRAME_ANSWER_RESERVE",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "bool",
+    "choices": [
+      true,
+      false
+    ],
+    "default": true,
+    "meaning": "Keep answer room under the thinking budget on llama.cpp requests",
+    "help": "Caps an unbounded or oversized thinking budget at max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise) so the model cannot think past the whole output window and return an empty answer. Finite budgets that already fit are unchanged.",
+    "class": "experimental",
+    "status": "on",
+    "reason": "Shipped on in r2hc3; set off to restore uncapped thinking budgets.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "apply_changes",
     "env": null,
     "cli": "--apply-changes",
@@ -364,6 +389,31 @@
     "since": "0.9.9",
     "needs": [],
     "section": 7,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "best_checkpoint",
+    "env": "STATEFRAME_BEST_CHECKPOINT",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "on",
+      "off"
+    ],
+    "default": null,
+    "meaning": "Deliver the best unsealed capture",
+    "help": "For runs that end without a submission seal, deliver the best clean capture instead of the newest one. Captures are scored on parse and import, then on baseline tests that still pass. Unset means on: the host records the setting on each new run spec, and older specs without the key keep last-capture delivery. Host-only switch.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
     "project_safe": false,
     "cost_note": ""
   },
@@ -4229,7 +4279,7 @@
     "choices": {
       "min": 1
     },
-    "default": 36000,
+    "default": 16000,
     "meaning": "Expected output tokens reserved while sizing the input",
     "help": "Set this to the typical full response length for the selected provider and workload.",
     "class": "advanced",
@@ -4627,6 +4677,56 @@
     "since": "0.9.9",
     "needs": [],
     "section": 14,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "final_delivery_import",
+    "env": "STATEFRAME_FINAL_DELIVERY_IMPORT",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "off",
+      "on"
+    ],
+    "default": "on",
+    "meaning": "Import-check the final delivery",
+    "help": "Imports every submodule of the selected local package and collects the task's visible pytest files in a bounded child process before terminal delivery. A failure gets one repair turn; otherwise the latest passing checkpoint is restored. Set off to keep pre-guard behavior.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "final_delivery_import_timeout_seconds",
+    "env": "STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "float",
+    "choices": {
+      "min": 0.1,
+      "max": 30.0
+    },
+    "default": 10.0,
+    "meaning": "Time budget for one delivery import check",
+    "help": "Total wall-clock seconds for one import and collection check, clamped to 0.1 through 30. A timeout is journaled and does not trigger a retry.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Custom profile only. Adjust for slow import graphs.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
     "project_safe": false,
     "cost_note": ""
   },
@@ -8308,6 +8408,31 @@
     "cost_note": ""
   },
   {
+    "key": "length_cut_tool_refusal",
+    "env": "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "off",
+      "on"
+    ],
+    "default": "on",
+    "meaning": "Refuse tool calls cut off by the output limit",
+    "help": "When a reply hits the output limit mid tool call, the cut calls are not applied. The model is asked to resend smaller edits. Set off to keep the previous behavior.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "lifecycle_table",
     "env": "STATEFRAME_LIFECYCLE_TABLE",
     "cli": null,
@@ -8589,7 +8714,7 @@
     "choices": {
       "min": 1
     },
-    "default": 48000,
+    "default": 24000,
     "meaning": "Maximum output tokens requested from the provider",
     "help": "Set the largest useful response length. The actual limit can be lower when the input needs room.",
     "class": "advanced",
@@ -12485,7 +12610,7 @@
     "replaced_by": "prompt_budget_tokens",
     "type": "int",
     "choices": [],
-    "default": 28512,
+    "default": 40000,
     "meaning": "Prompt token limit",
     "help": "Maximum input tokens for an assembled request. When only the context changes, the prompt limit is derived at the default ratio.",
     "class": "advanced",
@@ -14357,7 +14482,7 @@
     "choices": {
       "min": -1
     },
-    "default": -1,
+    "default": 4096,
     "meaning": "Reasoning token budget sent to a compatible provider",
     "help": "Use -1 for the provider default or set a nonnegative budget when the provider supports it.",
     "class": "advanced",
@@ -20265,6 +20390,31 @@
     "since": "0.9.9",
     "needs": [],
     "section": 14,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "static_delivery_check",
+    "env": "STATEFRAME_STATIC_DELIVERY_CHECK",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "off",
+      "on"
+    ],
+    "default": "on",
+    "meaning": "Static check before a done request",
+    "help": "Runs a standard-library static package check in the same bounded child walk as the import check. A done request is refused, up to three times per run, when it finds unresolved free names or calls to missing methods on in-package classes. Set off to disable.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.11.12",
+    "needs": [],
+    "section": 10,
     "project_safe": false,
     "cost_note": ""
   },

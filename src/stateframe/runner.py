@@ -51,6 +51,9 @@ from .skills import (Skill, SkillError, bundled_comparison_caption_selection, me
 from .state_dirs import private_directory
 from .request_records import RequestRecordsError, list_request_records
 from .storage_gc import _fsync_directory, _write_json_atomic
+from . import best_checkpoint
+# The candidate/checkpoint codecs are also loaded by the standalone engine.
+from .best_checkpoint import workspace_engine_imports as _workspace_engine_imports
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -283,6 +286,58 @@ def _committed_mutation_effects(run_dir: Path) -> dict[str, tuple[set[str | None
     return effects
 
 
+def _final_delivery_import_checkpoint_paths(
+        run_dir: Path, candidate: dict[str, bytes | None]) -> set[str]:
+    """Paths still carrying the exact bytes of the latest import-checkpoint restore."""
+    folder = run_dir / "worker" / "candidates"
+    if not folder.is_dir() or folder.is_symlink():
+        return set()
+    captures = sorted(
+        (path for path in folder.glob("*.json")
+         if re.fullmatch(r"\d{4,}\.json", path.name)),
+        key=lambda path: int(path.stem),
+    )
+    if not captures:
+        return set()
+    marker = captures[-1].with_name(f"{captures[-1].stem}.final-import.json")
+    try:
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > (1 << 20):
+            return set()
+        record = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return set()
+    if (not isinstance(record, Mapping)
+            or record.get("schema") != "stateframe-final-delivery-import-checkpoint/1"
+            or not isinstance(record.get("checkpoint_id"), str)):
+        return set()
+    protected: set[str] = set()
+    file_hashes = record.get("file_hashes")
+    if isinstance(file_hashes, Mapping):
+        for raw_path, expected in file_hashes.items():
+            if not isinstance(raw_path, str) or not isinstance(expected, str):
+                continue
+            relative = Path(raw_path)
+            if (relative.is_absolute() or relative.as_posix() != raw_path
+                    or any(part in {".", ".."} for part in relative.parts)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected) is None):
+                continue
+            current = candidate.get(raw_path)
+            if isinstance(current, bytes) and hashlib.sha256(current).hexdigest() == expected:
+                protected.add(raw_path)
+    deleted = record.get("deleted_files")
+    if isinstance(deleted, list):
+        for raw_path in deleted:
+            if not isinstance(raw_path, str):
+                continue
+            relative = Path(raw_path)
+            if (relative.is_absolute() or relative.as_posix() != raw_path
+                    or any(part in {".", ".."} for part in relative.parts)):
+                continue
+            if raw_path in candidate and candidate[raw_path] is None:
+                protected.add(raw_path)
+    return protected
+
+
 def _keep_committed_mutation_effects(run_dir: Path, candidate: dict[str, bytes | None]
                                      ) -> tuple[dict[str, bytes | None], set[str]]:
     """Stop the sealed candidate from reverting committed mutation edits at finish.
@@ -300,8 +355,11 @@ def _keep_committed_mutation_effects(run_dir: Path, candidate: dict[str, bytes |
 
     result = dict(candidate)
     kept: set[str] = set()
+    restored_checkpoint_paths = _final_delivery_import_checkpoint_paths(run_dir, candidate)
     for path, (prior, post, post_digest) in sorted(effects.items()):
         if path not in candidate:
+            continue
+        if path in restored_checkpoint_paths:
             continue
         data = candidate[path]
         digest = None if data is None else hashlib.sha256(data).hexdigest()
@@ -1129,6 +1187,7 @@ WRITE_FIGURES_SENTENCE_SWITCH = "STATEFRAME_R200_F094_WRITE_FIGURES_SENTENCE"
 # Engine switches a user may set in the shell: exactly these names and values,
 # ambient over the profile. Never a blanket STATEFRAME_* passthrough.
 OPT_IN_SWITCHES = {
+    "STATEFRAME_ANSWER_RESERVE": ("off", "on"),
     "STATEFRAME_EFFECT_CONSUMER_MEMORY": ("off", "on"),
     "STATEFRAME_REPORT_CHRONOLOGY": ("off", "on"),
     "STATEFRAME_R200_F060_READ_ONLY_VIEW": ("off", "on"),
@@ -1177,6 +1236,8 @@ OPT_IN_SWITCHES = {
     WRITE_FIGURES_SENTENCE_SWITCH: ("off", "on"),  # draft source-bound comparison captions before renderer choice
     "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
+    "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
+    "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
     "STATEFRAME_KEEP_RUN_ENV": ("on", "off"),  # host-side finished-run retention policy
@@ -1260,6 +1321,8 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_STRICT_DRIFT": ("off", "on"),  # on forces today's SOURCE_CHANGED refusal even with COLLAB_DRIFT on
     "STATEFRAME_GUIDE_TASK_PACK": ("off", "neither", "ordering", "result_check", "both"),
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": ("on", "off"),
+    "STATEFRAME_FINAL_DELIVERY_IMPORT": ("off", "on"),
+    "STATEFRAME_STATIC_DELIVERY_CHECK": ("off", "on"),
 }
 PARALLEL_CONTROL_SWITCHES = frozenset({
     "STATEFRAME_PARALLEL_DROP_TOOL_AFTER_TERMINAL",
@@ -1327,6 +1390,7 @@ OPT_IN_ALIASES = {
 # cross the child boundary as typed spec records. Schedule witness can also have an engine reader.
 HOST_ONLY_SWITCHES = frozenset({
     SCHEDULE_WITNESS_ENV,
+    best_checkpoint.SWITCH,
     "STATEFRAME_ENV_SEED",
     "STATEFRAME_KEEP_RUN_ENV",
     "STATEFRAME_REQUIRED_TEST_LEDGER",
@@ -1507,7 +1571,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
         if value not in allowed:
             raise RunError(f"{name}={raw!r} must be {' or '.join(allowed)}; unset it to keep the default")
         if name in HOST_ONLY_SWITCHES:
-            if name == SCHEDULE_WITNESS_ENV:
+            if name in {SCHEDULE_WITNESS_ENV, best_checkpoint.SWITCH}:
                 chosen[name] = value
             continue
         if name not in engine_switches(engine_dir):
@@ -2520,6 +2584,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     host_schedule_witness = None
     if SCHEDULE_WITNESS_ENV in environment and SCHEDULE_WITNESS_ENV not in engine_switches():
         host_schedule_witness = environment.pop(SCHEDULE_WITNESS_ENV)
+    # Host-only: the engine has no reader for it, so it is recorded beside the environment, not in it.
+    host_best_checkpoint = _pop_best_checkpoint(environment)
     launch_switch = "STATEFRAME_TURN_MINIMAL_LAUNCH"
     configured_launch = environment.pop(launch_switch, None)
     ambient_launch = os.environ.get(launch_switch, "").strip()
@@ -2669,6 +2735,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "environment": environment,
         "environment_sources": environment_sources,
         **({"schedule_witness": host_schedule_witness} if host_schedule_witness is not None else {}),
+        # Recorded on every new spec (default on); specs without the key (older runs) keep last-capture delivery.
+        "best_checkpoint": host_best_checkpoint if host_best_checkpoint is not None else BEST_CHECKPOINT_DEFAULT,
         "prompt_cache_slot": {
             "slot": selected_slot,
             "selection": (options._cache_slot_selection or
@@ -4267,24 +4335,9 @@ def _artifact_digest(files: dict[str, bytes | None]) -> str | None:
         return None
 
 
-@contextmanager
-def _workspace_engine_imports():
-    # The candidate/checkpoint codecs are also loaded by the standalone engine.
-    path = str(ENGINE_DIR)
-    add = path not in sys.path
-    if add:
-        sys.path.insert(0, path)
-    try:
-        yield
-    finally:
-        if add:
-            sys.path.remove(path)
-
-
 def final_candidate(run: Path) -> dict[str, bytes | None] | None:
     """Export the immutable DoneSeal artifact; unsealed captures are partial only."""
-    folder = run / "worker" / "candidates"
-    captures = sorted(folder.glob("[0-9][0-9][0-9][0-9].json")) if folder.is_dir() else []
+    captures = best_checkpoint.capture_paths(run)
     terminal = outcomes.terminal_receipt(run)
     submission = terminal.get("submission")
     digest = outcomes.sealed_artifact_digest(terminal)
@@ -4345,27 +4398,37 @@ def final_candidate(run: Path) -> dict[str, bytes | None] | None:
         return files
     if not captures:
         return None
-    boundary = captures[-1]
-    record = json.loads(boundary.read_text())
-    if isinstance(record, dict) and "schema" in record:
-        try:
-            with _workspace_engine_imports():
-                from .engine.kernel_workspace_candidate import export_candidate
+    try:
+        return best_checkpoint.export_capture(run, captures[-1])
+    except best_checkpoint.CaptureError as error:
+        raise RunError(str(error)) from error
 
-                return export_candidate(run, boundary, parent=run / "parent")
-        except (OSError, TypeError, ValueError) as error:
-            raise RunError("candidate workspace record is unavailable") from error
-    files = record.get("files_base64") if isinstance(record, dict) else None
-    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str)
-                                             for k, v in files.items()):
-        raise RunError("malformed candidate capture")
-    deletes = record.get("deleted_files", [])
-    if not isinstance(deletes, list) or not all(isinstance(path, str) for path in deletes):
-        raise RunError("malformed candidate capture deletions")
-    if set(files) & set(deletes):
-        raise RunError("candidate capture writes and deletes overlap")
-    return {**{name: base64.b64decode(data, validate=True) for name, data in files.items()},
-            **{name: None for name in deletes}}
+
+BEST_CHECKPOINT_DEFAULT = OPT_IN_SWITCHES["STATEFRAME_BEST_CHECKPOINT"][0]
+
+
+def _pop_best_checkpoint(environment: dict[str, str]) -> str | None:
+    """Host-only switch: the engine has no reader for it, so it leaves the engine environment and is recorded on the spec."""
+    return environment.pop(best_checkpoint.SWITCH, None)
+
+
+def _best_checkpoint_candidate(run: Path, baseline: Path, spec: dict, terminal: dict,
+                               printer) -> dict[str, bytes | None] | None:
+    """Unsealed runs with STATEFRAME_BEST_CHECKPOINT=on deliver the best capture, not the last one."""
+    submission = terminal.get("submission")
+    sealed = (outcomes.sealed_artifact_digest(terminal) is not None
+              or (isinstance(submission, dict) and submission.get("stored") is True))
+    if (not best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=sealed)
+            or not best_checkpoint.capture_paths(run)):
+        return final_candidate(run)
+    try:
+        _, files, report = best_checkpoint.choose(run, baseline)
+    except best_checkpoint.BaselineUnclean as error:
+        printer(f"best checkpoint: baseline does not import ({error}); falling back to the last capture as before")
+        return final_candidate(run)
+    best_checkpoint.write_report(run, report)
+    printer(best_checkpoint.summary_line(report))
+    return files
 
 
 def final_candidate_with_file_digests(
@@ -6320,7 +6383,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     dropped_paths: list[str] = []
     artifact_digest = None
     try:
-        candidate = final_candidate(run_dir)
+        # The pristine source tree is checkpoint 0 (work.original is always bound; `original` above is
+        # only set on the test-wrong path).
+        candidate = _best_checkpoint_candidate(run_dir, work.snapshot or work.original, spec, terminal, printer)
         if candidate is not None:
             if (outcomes.sealed_artifact_digest(terminal) is None
                     and all(spec["environment"].get(name, "off").strip().lower() == "on"

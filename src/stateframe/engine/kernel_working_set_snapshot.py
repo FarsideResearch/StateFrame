@@ -603,8 +603,19 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                          if m.get("role") in {"assistant", "tool"}), default_boundary)
     suffix = list(getattr(getattr(runtime, "_active_capture", None),
                           "_framefit5_newest_user_suffix", ()))
-    suffix_start = boundary - len(suffix)
-    if suffix and (suffix_start < 0 or messages[suffix_start:boundary] != suffix):
+    # Visible-check cues are appended after the newest user turn is recorded, so they
+    # sit between that turn and the exchange. They are not part of the suffix.
+    suffix_end = boundary
+    if suffix:
+        if __package__:
+            from .kernel_visible_refresh import is_cue_message
+        else:
+            from kernel_visible_refresh import is_cue_message
+        while (suffix_end > 0 and is_cue_message(messages[suffix_end - 1])
+               and messages[suffix_end - 1] != suffix[-1]):
+            suffix_end -= 1
+    suffix_start = suffix_end - len(suffix)
+    if suffix and (suffix_start < 0 or messages[suffix_start:suffix_end] != suffix):
         raise SnapshotConstructionError("SOURCE_SNAPSHOT_UNSTABLE")
     fixed = []
     truth_indexes = []

@@ -450,3 +450,8 @@ The per-line CPU guard covers repository and unit-policy regex matching on the m
 ## License
 
 StateFrame is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only), or under a separate commercial license from Farside Research LLC (see COMMERCIAL-LICENSE.md). Third-party dependencies keep their own licenses; see THIRD_PARTY_LICENSES.md.
+- Best-checkpoint delivery scores captures by parse and import only; it does not rerun the test suite per capture, and parallel runs still deliver their sealed submission.
+- The shipped thinking budget (4096) and output ceilings (24000/16000) are tuned for Qwen3.6-35B-A3B and are profile defaults, not per-model sections; set them in config.toml when running a different model.
+- A run that ends without calling done (turn or time limit) never changes your repository, even with --in-place. Best-checkpoint delivery picks the best capture for that run's final.diff and work copy, but nothing unsubmitted is applied in place; apply final.diff yourself if you want that state.
+- Best-checkpoint delivery applies when a run stops at its turn limit. A run that hits its time budget (--timeout / run deadline) stops before delivery, so no final.diff is written; its edits remain in the run directory's captures.
+- Final-delivery import checkpoints hold Python sources, visible tests, pytest config and files the model edited. Other bound files (data, binaries) are not copied into checkpoints, so restoring the last importable tree leaves them at their latest bytes.
