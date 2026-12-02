@@ -322,7 +322,7 @@ def test_frame_selection_ceiling_reaches_the_runner_and_engine(consumer, model, 
     assert model.requests
     spec = read_record(run_dir)
     assert spec["environment"][carrier] == str(expected)
-    assert spec["environment"]["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] == "36000"
+    assert spec["environment"]["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] == "16000"
     assert spec["configuration"]["sources"]["frame_selection_ceiling_tokens"] == origin
     events = measurement_events(run_dir)
     ceiling = next(event["ceiling_tokens"] for event in events if event.get("kind") == "f4_budget_fit")

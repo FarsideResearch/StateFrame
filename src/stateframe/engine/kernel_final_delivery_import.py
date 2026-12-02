@@ -702,6 +702,9 @@ def _store(runtime: object, state: dict[str, object]):
     return current
 
 
+_CHECKPOINT_SOURCE_SUFFIXES = frozenset({".py", ".pyi"})
+
+
 def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mapping[str, object]) -> str | None:
     root = _workspace(runtime)
     if root is None:
@@ -722,6 +725,12 @@ def _capture_checkpoint(runtime: object, state: dict[str, object], record: Mappi
                     continue
                 relative = Path(raw_path)
                 if relative.is_absolute() or any(part in {".", ".."} for part in relative.parts):
+                    continue
+                # The import check reads Python sources only. Copying every bound
+                # product file (data, binaries) into each of up to 256 checkpoints
+                # duplicates bytes the workspace store already holds. Files the model
+                # edited are still captured through the changed-path set above.
+                if relative.suffix not in _CHECKPOINT_SOURCE_SUFFIXES:
                     continue
                 try:
                     (root / relative).resolve(strict=False).relative_to(root)
@@ -1040,6 +1049,18 @@ def _static_delivery_verdict(runtime: object, state: dict[str, object],
     return refusal_message
 
 
+def _pending_step_edits(runtime: object) -> bool:
+    """True when the open step is an edit (or shell effect) that close_before_done must settle."""
+    ledger = getattr(runtime, "step_ledger", None)
+    pending = getattr(ledger, "pending", None)
+    if not isinstance(pending, Mapping):
+        return False
+    tool = str(pending.get("tool", "")).strip().lower()
+    from kernel_edit_tool_names import is_edit_tool
+
+    return is_edit_tool(tool) or tool in {"shell", "shell_effect"}
+
+
 def close_before_done(runtime: object, messages: Sequence[dict], current_step: int) -> str | None:
     """Close a same-response edit before accepting done; offer one repair turn if available."""
     static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
@@ -1048,7 +1069,10 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
     import_enabled = enabled()
     if not import_enabled and not static_enabled:
         return None
-    if import_enabled:
+    if import_enabled and _pending_step_edits(runtime):
+        # Only a same-response edit needs closing here. Closing any other pending
+        # step (a repeated done, a read) adds a loop boundary and moves the
+        # unbounded no-progress stall off its request boundary.
         setattr(runtime, "_final_delivery_suppress_notice", True)
         try:
             runtime.close_step(messages)

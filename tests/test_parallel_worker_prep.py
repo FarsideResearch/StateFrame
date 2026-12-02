@@ -1609,6 +1609,7 @@ def test_parallel_off_keeps_main_run_spec_keys_and_child_env(tmp_path, monkeypat
         "custom_executables", "environment", "environment_sources", "prompt_cache_slot", "test_cmd",
         "run_identity_seed", "repo", "in_place", "skills", "skills_digest",
         "check_cmd", "check_source", "runner_kind", "protected_test_globs", "protect_tests",
+        "best_checkpoint",
     }
 
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "USER", "LOGNAME", "SHELL",

@@ -2167,8 +2167,11 @@ def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp
         monkeypatch, "discount_bug", EXAMPLES["discount_bug"], tmp_path / "run", profile=profile)
     assert failed_probes, "the provider discovery timeout was not injected"
     assert requests
-    expected = -1 if override is None else override
-    assert all(request.get("reasoning_budget_tokens") == expected for request in requests)
+    # The shipped profile carries a finite thinking budget (0.11.12: 4096); the probe timeout must keep it.
+    expected = (int(profiles.load(profiles.DEFAULT)["REACT_REASONING_BUDGET_TOKENS"])
+                if override is None else override)
+    assert all(request.get("reasoning_budget_tokens") == expected for request in requests), \
+        [request.get("reasoning_budget_tokens") for request in requests]
 
 
 @pytest.mark.host_sandbox

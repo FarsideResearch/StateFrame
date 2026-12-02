@@ -17,6 +17,7 @@ import pytest
 # maintainer task driver and are deliberately absent from both release artifacts.
 ALLOWLIST = {
     "scripts/build_wheelhouse.py": "sdist installer dependency build tool",
+    "stateframe/__main__.py": "python -m stateframe command (guarded so package import checks can load it)",
     "stateframe/_child.py": "isolated engine child process",
     "stateframe/cli.py": "registered stateframe command",
     "stateframe/engine/blame_channel.py": "diagnostic command",

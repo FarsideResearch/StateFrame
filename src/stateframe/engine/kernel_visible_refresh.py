@@ -1417,6 +1417,18 @@ def _pending_cues(runtime: object, current_revision: str) -> dict[str, str]:
     return cues
 
 
+_CUE_MESSAGE = re.compile(
+    r"Visible test \S+ failed\. Observed .*; expected .*\. Product owner: .*\. "
+    r"Repair this product behavior, then rerun the visible checks\.", re.DOTALL)
+
+
+def is_cue_message(message: object) -> bool:
+    """True for a rendered cue row exactly as append_pending_cues writes it."""
+    return (isinstance(message, Mapping) and set(message) == {"role", "content"}
+            and message.get("role") == "user" and isinstance(message.get("content"), str)
+            and _CUE_MESSAGE.fullmatch(message["content"]) is not None)
+
+
 def append_pending_cues(
         messages: object, runtime: object, *, request_id: str | None = None,
 ) -> bool:
@@ -1570,5 +1582,5 @@ def after_product_edit(
 __all__ = [
     "MODE_ENV", "ProductFrame", "VisibleFailure", "VisibleRefreshResult",
     "enabled", "cached_result", "deepest_product_frame", "failure_from_output",
-    "append_pending_cues", "refresh", "before_done", "after_product_edit",
+    "append_pending_cues", "is_cue_message", "refresh", "before_done", "after_product_edit",
 ]

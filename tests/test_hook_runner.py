@@ -147,6 +147,8 @@ def test_no_hooks_prepare_has_no_hook_spec_or_files(tmp_path):
         "skills", "skills_digest",
         # Since 0.2.7 every run pins its resolved check and test-protection settings for resume.
         "check_cmd", "check_source", "runner_kind", "protected_test_globs", "protect_tests",
+        # Since 0.11.12 every new run records its best-checkpoint delivery setting.
+        "best_checkpoint",
     }
     assert "provider_capabilities" not in spec
     assert json.loads((run / "tool-settings.json").read_text(encoding="utf-8")) == spec["tool_settings"]
