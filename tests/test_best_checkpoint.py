@@ -257,7 +257,7 @@ def _e2e_profile(tmp_path):
 @pytest.mark.host_sandbox
 def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_path):
     """Live wiring: the shipped default (on) at a turn limit with no done must not crash _execute
-    (12-01 smoke: UnboundLocalError 'original') and must record its choice."""
+    (regression: UnboundLocalError 'original') and must record its choice."""
     import os
     import sys
     from engine_run import run_monitored
@@ -329,8 +329,8 @@ def test_scoring_budget_skips_remaining_captures(tmp_path, monkeypatch):
 
 
 def test_witness_tests_importing_unbuilt_names_do_not_make_the_product_broken(tmp_path):
-    """0.11.12 perms r12a: model-written tests/_witness/*.py imported names the product did not
-    define yet, every capture scored broken, and a near-starter tree was delivered (2/31)."""
+    """Model-written tests/_witness/*.py may import names the product does not define yet; they
+    must not mark a capture broken (that delivered a near-starter tree on a real run)."""
     baseline = _baseline(tmp_path)
     witness = "from pkg.models import NotBuiltYet\n\ndef test_w():\n    assert NotBuiltYet\n"
     # Importable test packages, as in the real run (tests/__init__.py exists in the task repos).
