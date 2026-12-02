@@ -84,7 +84,7 @@ _ALLOWLIST = {
 _CANDIDATE_HINTS = (
     "mission" + " control",
     "a" + "ha", "m" + "c", "rule #", "crew-", "su" + "san", "mi" + "ke", "found" + "ry",
-    "mari" + "da", "farsi" + "de", "team" + " opus", "sf-" + "work",
+    "mari" + "da", "farsi" + "de", "team" + " op" + "us", "sf-" + "work",
     "sf-test" + "-runners", "host_tok" + "28", "item28" + "[bc]",
     "chi" + "ef", "ry" + "zen", "fa" + "ble_", "as" + "tra_", "lu" + "na_",
     "ldev_", "frame" + "lab", "operator" + "2",
