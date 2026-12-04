@@ -122,6 +122,10 @@ _SWITCH_REFS = (
         ("off", "on"), "off", "seal and submit a captured candidate when done is invoked", "MODE_ENV",
     ),
     SwitchRef(
+        "STATEFRAME_HONEST_SUBMIT_REGRESSION", "kernel_honest_submit_regression_gate", "enabled",
+        ("off", "on"), "off", "refuse submission while base-passing tests regress", "MODE_ENV",
+    ),
+    SwitchRef(
         "STATEFRAME_DONE_ADVISORY", "kernel_done_is_submit_authority", "advisory_mode",
         ("off", "on"), "off",
         "report clause-coverage and unresolved-gating blockers as advisories on accepted done",
@@ -185,8 +189,8 @@ _SWITCH_REFS = (
         "MODE_ENV",
     ),
     SwitchRef(
-        "STATEFRAME_REMAINING_SITES", "kernel_remaining_sites", "enabled",
-        ("off", "on"), "off", "live executable ticket-literal site panel", "MODE_ENV",
+        "STATEFRAME_REMAINING_SITES", "kernel_remaining_sites", "mode",
+        ("off", "on", "wire"), "off", "live executable ticket-literal site panel", "MODE_ENV",
     ),
     SwitchRef(
         "STATEFRAME_GREEN_NAG_SITES", "kernel_remaining_sites", "green_nag_enabled",
@@ -556,6 +560,14 @@ def _event_rows() -> list[dict[str, object]]:
     for kind in restart.KEYED_DONE_TAIL:
         roles.setdefault(kind, set()).add("keyed_done_tail")
     explicit = {
+        "honest_submit_base_pass_set_recorded": EventRef(
+            "honest_submit_base_pass_set_recorded", "HOST_AUTHORITY", "immutable_run_start_test_baseline",
+            "kernel_honest_submit_regression.record_base_pass_set",
+        ),
+        "honest_submit_regression": EventRef(
+            "honest_submit_regression", "HOST_AUTHORITY", "base_pass_regression_submission_gate",
+            "kernel_honest_submit_regression_gate.assess_submission",
+        ),
         "done_advisory_downgraded": EventRef(
             "done_advisory_downgraded", "HOST_OBSERVED", "done_gate_downgraded_to_advisory",
             "kernel_done_is_submit_authority.capture_advisory_downgrades",

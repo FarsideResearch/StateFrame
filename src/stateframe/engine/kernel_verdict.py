@@ -1259,6 +1259,7 @@ def evaluate_required_tests(
     identity: object = None,
     wire_seed: object = None,
     wire_step: object = 0,
+    reject_prior_failures: bool = True,
 ) -> Verdict:
     """Evaluate the newest trusted, current result for every required selector.
 
@@ -1360,6 +1361,17 @@ def evaluate_required_tests(
             supporting.append(wire_event_refs[position])
             winning_rows.append((position, row))
         distinct = {state for state, _reason in winner_states}
+        if reject_prior_failures and distinct == {SATISFIED} and len(covered) > len(winners):
+            # Sequencing resolves freshness, but a pass cannot erase a real failure
+            # for the same selector at the same stable binding.
+            winning_positions = {position for position, _row in winners}
+            current_failure = next((position for position, row in reversed(covered)
+                                    if position not in winning_positions
+                                    and _binding_is_current(row, current)
+                                    and _exit_state(row)[0] == VIOLATED), None)
+            if current_failure is not None:
+                distinct.add(VIOLATED)
+                supporting.append(wire_event_refs[current_failure])
         if len(distinct) > 1:
             selector_states.append(CONFLICT)
             reasons.append("CONFLICTING_RESULTS:" + required_selector)

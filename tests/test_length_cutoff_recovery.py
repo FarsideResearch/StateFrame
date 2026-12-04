@@ -477,7 +477,7 @@ def test_recorded_length_fixture_loads_with_no_machine_paths(monkeypatch):
 def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkeypatch, capsys):
     from _journal import measurement_events
 
-    from stateframe import cli
+    from stateframe import cli, profiles
     from stateframe.scripted_endpoint import Script, make_handler
 
     root = Path(__file__).resolve().parents[1]
@@ -512,6 +512,11 @@ def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkey
     monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "-1")
     monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
+    profile = json.loads(profiles.profile_path(profiles.DEFAULT).read_bytes())
+    # Exercise cutoff recovery with an unbounded request before the reserve can cap it.
+    profile["switches"]["STATEFRAME_ANSWER_RESERVE"] = "off"
+    profile_path = tmp_path / "unbounded-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
     run = tmp_path / "run"
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -520,7 +525,8 @@ def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkey
         cli.main([
             "run", "--repo", str(workspace), "--task", "Fix the discount calculation in shop/pricing.py.",
             "--check", "tests/test_pricing.py", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
-            "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
+            "--model", "scripted", "--profile", str(profile_path), "--run-dir", str(run),
+            "--test-python", sys.executable,
             "--max-turns", "4", "--run-timeout-seconds", str(scaled(180)), "--no-run-environment", "--quiet",
         ])
     finally:

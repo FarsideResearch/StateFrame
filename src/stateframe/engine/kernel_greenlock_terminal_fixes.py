@@ -97,8 +97,11 @@ def _norm(action: object) -> str:
 def public_verdict(runtime: object) -> str:
     """Return GREEN, RED, or UNKNOWN from current host-bound public receipts."""
     try:
+        from kernel_original_tests import runtime_original_test_refusal
         from kernel_green_lock import _current_binding, _declared_selectors
         from kernel_verdict import SATISFIED, VIOLATED, evaluate_required_tests
+        if runtime_original_test_refusal(runtime):
+            return "UNKNOWN"
         current = _current_binding(runtime)
         task = getattr(getattr(runtime, "owner", None), "task_row", None)
         # A declared whole-command check has no pytest selector. The runtime

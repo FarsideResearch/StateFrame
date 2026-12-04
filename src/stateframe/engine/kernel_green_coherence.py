@@ -678,6 +678,14 @@ def terminal_status(runtime: object | None = None, frame: Mapping[str, object] |
                     completion: object = None, _frame_binding: object = _READ_BINDING) -> TerminalStatus:
     source = frame if isinstance(frame, Mapping) else {}
     required = _required(runtime, source)
+    from kernel_original_tests import ORIGINAL_TESTS_CHANGED, runtime_original_test_refusal
+
+    if runtime_original_test_refusal(runtime):
+        return TerminalStatus(
+            green=False, public_check_status="UNAVAILABLE", verdict_state=ORIGINAL_TESTS_CHANGED,
+            current_revision=None, selectors=tuple(required), open_ids=(), blocking=(),
+            submission_state="BLOCKED", next_feasible_action=None,
+        )
     rows = list(receipts) if receipts is not None else _receipt_rows(runtime, source)
     # Only a detached, frame-only projection can supply this observation.
     # Live callers continue to read their own authority at this boundary.

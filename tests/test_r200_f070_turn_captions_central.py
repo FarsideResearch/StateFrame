@@ -256,7 +256,8 @@ def _launcher(tmp_path):
     return path
 
 
-def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch, *, reference, allocator=None):
+def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch, *,
+                     reference, allocator=None, profile_override=None):
     script, requests, waiting, release = _capture(server, [
         _step("str_replace", path="render.py", old_str="size = (64, 32)",
               new_str="size = (64, 32)  # Fixed chart viewport"),
@@ -271,7 +272,8 @@ def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch
     if allocator is not None:
         env["STATEFRAME_WORKING_SET_ALLOCATOR"] = allocator
     command = _run_command(launcher, repo, run, endpoint, bundle)
-    command.extend(historical_profile_args(tree, reference, env))
+    profile_flag, historical_profile = historical_profile_args(tree, reference, env)
+    command.extend([profile_flag, str(profile_override or historical_profile)])
     if bundle is None:
         result = run_monitored(command, env=env, run_dir=run, capture_output=True, text=True,
                                expected_seconds=scaled(240))
@@ -318,21 +320,29 @@ def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch
 
 def _pinned_off_requests(tmp_path, tmp_path_factory, repo, bundle, *, allocator=None):
     base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
+    _, historical_profile = historical_profile_args(base, base, {})
+    profile = json.loads(Path(historical_profile).read_bytes())
+    # The release now delivers this default-on guidance through the final wire.
+    # Isolate it in the current checkout to retain exact F070 parity with the pinned run.
+    profile["switches"]["STATEFRAME_JIT_CLEARING_LINES"] = "off"
+    parity_profile = tmp_path / "captions-parity-profile.json"
+    parity_profile.write_text(json.dumps(profile), encoding="utf-8")
     launcher = _launcher(tmp_path)
     run = tmp_path / "run"
     pinned_run = tmp_path / "pinned-run"
     default_run = tmp_path / "default-run"
     explicit_off_run = tmp_path / "explicit-off-run"
     with _provider() as (server, endpoint):
-        def run_case(tree, flag):
+        def run_case(tree, flag, *, profile_override=None):
             return _parity_requests(server, endpoint, launcher, repo, run,
-                                    bundle, tree, flag, reference=base, allocator=allocator)
+                                    bundle, tree, flag, reference=base, allocator=allocator,
+                                    profile_override=profile_override)
 
         expected = run_case(base, None)
         run.rename(pinned_run)
-        default = run_case(ROOT, None)
+        default = run_case(ROOT, None, profile_override=parity_profile)
         run.rename(default_run)
-        explicit_off = run_case(ROOT, "off")
+        explicit_off = run_case(ROOT, "off", profile_override=parity_profile)
         run.rename(explicit_off_run)
     assert expected == default == explicit_off
     return expected, (pinned_run, default_run, explicit_off_run)
@@ -369,6 +379,21 @@ def test_f070_off_request_bytes_match_base_with_ordinary_hook_output(
     for run in runs:
         records = [json.loads(line) for line in (run / "hooks/records.jsonl").read_text().splitlines()]
         assert any(record["hook"] == "observe-render" and record["replayed"] for record in records)
+
+
+@pytest.mark.host_sandbox
+def test_f070_off_preserves_default_clearing_lines(tmp_path, tmp_path_factory):
+    assert profiles.load(profiles.DEFAULT)["STATEFRAME_JIT_CLEARING_LINES"] == "on"
+    repo, _ = _fixture(tmp_path)
+    base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
+    run = tmp_path / "run"
+    with _provider() as (server, endpoint):
+        requests = _parity_requests(server, endpoint, _launcher(tmp_path), repo, run,
+                                    None, ROOT, "off", reference=base)
+    assert requests[0].count(b"[host] Available now: done().") == 1
+    assert any(event["kind"] == "jit_clearing_lines_delivered"
+               and event.get("line_kind") == "completion_route"
+               for event in measurement_events(run))
 
 
 def test_f070_turn_captions_central_switch_defaults_off(tmp_path, monkeypatch):

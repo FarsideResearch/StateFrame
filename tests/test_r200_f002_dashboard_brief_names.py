@@ -21,6 +21,7 @@ from tools.pinned_tree import pinned_tree
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe"
 SWITCH = "STATEFRAME_TASK_HIERARCHY"
+CLEARING_LINES_SWITCH = "STATEFRAME_JIT_CLEARING_LINES"
 PATH = "dashboard.html"
 CONTROL = "Review incidents"
 DESTINATION = "/incidents"
@@ -105,7 +106,7 @@ LAUNCH = dedent("""\
 """)
 
 
-def _provider_requests(tree, work, setting=None, *, brief=BRIEF, reference=None):
+def _provider_requests(tree, work, setting=None, *, brief=BRIEF, reference=None, profile=None):
     repo = work / "repo"
     repo.mkdir(parents=True)
     (repo / PATH).write_text(SOURCE, encoding="utf-8")
@@ -143,6 +144,8 @@ def _provider_requests(tree, work, setting=None, *, brief=BRIEF, reference=None)
     if setting is not None:
         env[SWITCH] = setting
     profile_args = historical_profile_args(tree, reference, env) if reference is not None else []
+    if profile is not None:
+        profile_args = ["--profile", str(profile)]
 
     with ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -182,8 +185,30 @@ def _user_messages(raw):
 def test_f002_dashboard_brief_names_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
     expected = _provider_requests(base, tmp_path / "base", reference=base)
-    assert _provider_requests(ROOT, tmp_path / "unset", reference=base) == expected
-    assert _provider_requests(ROOT, tmp_path / "false", "false", reference=base) == expected
+    # The historical profile enabled clearing lines, but they never reached this wire
+    # until 0.12.1. Isolate dashboard parity from that independent delivery fix.
+    profile = json.loads((base / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    profile["switches"][CLEARING_LINES_SWITCH] = "off"
+    parity_profile = tmp_path / "parity-profile.json"
+    parity_profile.write_text(json.dumps(profile), encoding="utf-8")
+    assert _provider_requests(ROOT, tmp_path / "unset", reference=base, profile=parity_profile) == expected
+    assert _provider_requests(ROOT, tmp_path / "false", "false",
+                              reference=base, profile=parity_profile) == expected
+
+
+def test_f002_dashboard_brief_names_default_clearing_notice_reaches_wire(tmp_path):
+    first, second = _provider_requests(ROOT, tmp_path / "clearing-default", "on")
+    notice = (
+        "[host] Available now: done().\n"
+        "[host] Calling done now captures and submits the current candidate, then ends the run. "
+        "Readiness, certification, evidence currency, open items, counterexamples, coverage, "
+        "and catalog status are recorded as labels for the grader."
+    )
+    messages = _user_messages(first)
+    cue, = [message for message in messages if message.startswith(CUE_LABEL + "\n")]
+    assert messages.count(notice) == 1
+    assert messages.index(notice) < messages.index(cue)
+    assert notice not in _user_messages(second)
 
 
 def test_f002_dashboard_brief_names_switch_defaults_off(tmp_path):

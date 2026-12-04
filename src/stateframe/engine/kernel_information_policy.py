@@ -174,6 +174,8 @@ class InformationPolicy:
             # arbitrary dataset tier labels remain private controller metadata.
             if row.get("tier") == "USER-REPO":
                 projected["tier"] = "USER-REPO"
+                if "original_test_hashes" in row:
+                    projected["original_test_hashes"] = copy.deepcopy(row["original_test_hashes"])
             # ``entry`` is a public controller orientation hint, not an oracle.
             # Keep only its path/function identity; nested annotations are not
             # allowed to smuggle a reference implementation across the boundary.

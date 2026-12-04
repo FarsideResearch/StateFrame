@@ -28,6 +28,7 @@ import re
 import threading
 import time
 
+from stateframe.config.resolver import reasoning_budget_tokens
 from kernel_plain_contracts import PlainContractError, validate_pairing
 from kernel_shell_tool import SHELL_SCHEMA
 from kernel_stateframe_marker import escape_state_marker_data
@@ -129,7 +130,8 @@ class Limits:
     request_timeout_s: float = 600.0
     temperature: float = 1.0
     max_tokens: int = 24000
-    reasoning_budget: int = 0
+    reasoning_budget: int = field(
+        default_factory=lambda: reasoning_budget_tokens(key="plain_reasoning_budget_tokens"))
     sampler: Mapping[str, object] = field(default_factory=dict)
     # Retry budget is per CONSECUTIVE failure streak (reset by any good response): a relay that
     # drops three connections in a row mid-run must not end a run that is otherwise healthy.

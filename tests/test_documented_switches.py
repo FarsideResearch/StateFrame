@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DOCS = ("README.md", "CHANGELOG.md", "KNOWN_LIMITATIONS.md", "AGENTS.md", "docs/guide/*.md")
 # Engine switches documented as profile-only: the docs must say "profile" in the same sentence.
 PROFILE_ONLY = {
+    "STATEFRAME_PROVIDER_PROBE_TIMEOUT_S",
     "STATEFRAME_BACKGROUND_REPOSITORY_ANALYSIS",
     "STATEFRAME_ROUTING_SCHEMA",
     "STATEFRAME_DECIDE2_MODEL",
@@ -46,6 +47,22 @@ PROFILE_ONLY = {
     "STATEFRAME_FINAL_DELIVERY_IMPORT",
     "STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S",
     "STATEFRAME_STATIC_DELIVERY_CHECK",
+    "STATEFRAME_DESIGN_CALL",
+    "STATEFRAME_DESIGN_CALL_PROMPT",
+    "STATEFRAME_READ_FIRST_PHASE",
+    "STATEFRAME_READ_FIRST_FORM",
+    "STATEFRAME_READ_FIRST_BYTES",
+    "STATEFRAME_READ_FIRST_REQUEST_SHARE",
+    "STATEFRAME_JIT_CLAUSES",
+    "STATEFRAME_JIT_CLAUSES_BYTES",
+    "STATEFRAME_JIT_CLAUSES_TIMING",
+    "STATEFRAME_MG_BYTES",
+    "STATEFRAME_MG_CALLER",
+    "STATEFRAME_MG_INVARIANT",
+    "STATEFRAME_MG_PROBE_MAX",
+    "STATEFRAME_MG_RED_OWNER",
+    "STATEFRAME_MG_RUNNABLE_PROBE",
+    "STATEFRAME_REASONING_PROFILE",
 }
 # Placeholders in the extension guide and prefixes of per-role variables, not settings.
 EXAMPLES = {"STATEFRAME_MY_SWITCH"}
@@ -77,9 +94,11 @@ def _documented(root: Path = ROOT) -> dict[str, list[str]]:
 
 
 def _product_reads(root: Path = ROOT) -> set[str]:
-    """Setting literals read by the CLI and the optional exporter package."""
+    """Setting literals read by the CLI, the settings resolver and the optional exporter package."""
     found: set[str] = set()
-    paths = (*root.glob("src/stateframe/*.py"), *root.glob("src/stateframe/otel/*.py"))
+    # config/ holds the settings resolver, the single reader of user-facing settings and their legacy spellings.
+    paths = (*root.glob("src/stateframe/*.py"), *root.glob("src/stateframe/config/*.py"),
+             *root.glob("src/stateframe/otel/*.py"))
     for path in paths:
         found.update(NAME.findall(path.read_text(encoding="utf-8")))
     return found
@@ -218,6 +237,25 @@ def test_lossless_obligation_seed_is_registered_and_off_in_shipped_profile(monke
     assert any("defaults off" in sentence.lower() for sentence in _documented()[name])
 
 
+def test_first_green_disclosure_wire_is_registered_and_off_in_shipped_profile(monkeypatch):
+    from stateframe.engine import kernel_first_green_disclosure as fgd
+
+    name = "STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE"
+    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text(encoding="utf-8"))
+    assert runner.OPT_IN_SWITCHES[name] == ("off", "on")
+    assert name in runner.engine_switches()
+    assert profile["switches"].get(name, "off") == "off"
+    for switch in runner.OPT_IN_SWITCHES:
+        monkeypatch.delenv(switch, raising=False)
+    assert not fgd.wire_enabled()
+    monkeypatch.setenv(name, "on")
+    assert runner.resolve_opt_in_switches()[name] == "on"
+    assert fgd.wire_enabled()
+    assert any("defaults off" in sentence.lower() for sentence in _documented()[name])
+    assert '# first_green_disclosure_wire = "off" # Reference example' in (
+        ROOT / "examples/stateframe.toml").read_text(encoding="utf-8")
+
+
 def test_forced_manifest_switch_is_internal_benchmark_only_and_not_user_documented():
     name = "STATEFRAME_PARALLEL_FORCE_MANIFEST"
     assert runner.OPT_IN_SWITCHES[name] == ()
@@ -346,8 +384,14 @@ def test_parallel_shell_settings_are_recorded_in_run_spec(tmp_path, monkeypatch)
         option["switch"] for option in PARALLEL_LIMIT_OPTIONS.values())
 
 
-@pytest.mark.parametrize("name", ["STATEFRAME_BOUNDARY_CHECKS", "STATEFRAME_HOST_CLOSURE", "STATEFRAME_RESULTS_DIR"])
+@pytest.mark.parametrize("name", [
+    "STATEFRAME_BOUNDARY_CHECKS",
+    "STATEFRAME_HOST_CLOSURE",
+    "STATEFRAME_MG_PROBE_MAX",
+    "STATEFRAME_RESULTS_DIR",
+])
 def test_engine_only_settings_require_profile_guidance(name):
+    assert name in _documented(), f"{name} is missing from the public docs"
     assert unsupported({name: [f"Set {name}=on in the shell."]}, {}, set()) == [
         f"{name}: profile-only switch, but no doc sentence says to set it in a profile"]
     assert unsupported({name: [f"Set {name}=on in a custom profile."]}, {}, set()) == []

@@ -1609,7 +1609,10 @@ def test_parallel_off_keeps_main_run_spec_keys_and_child_env(tmp_path, monkeypat
         "custom_executables", "environment", "environment_sources", "prompt_cache_slot", "test_cmd",
         "run_identity_seed", "repo", "in_place", "skills", "skills_digest",
         "check_cmd", "check_source", "runner_kind", "protected_test_globs", "protect_tests",
-        "best_checkpoint",
+        "best_checkpoint", "original_test_hashes", "reasoning_budget", "reasoning_budgets",
+    }
+    assert spec["original_test_hashes"] == {
+        "test_sample.py": hashlib.sha256((run / "parent/test_sample.py").read_bytes()).hexdigest()
     }
 
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "USER", "LOGNAME", "SHELL",
@@ -1628,6 +1631,39 @@ def test_parallel_off_keeps_main_run_spec_keys_and_child_env(tmp_path, monkeypat
             options._stateframe_home_identity, sort_keys=True, separators=(",", ":")),
     }
     assert "parallel" not in summarize(run, 0.0)
+
+
+def test_parallel_off_seals_reasoning_budget_provenance(tmp_path, monkeypatch):
+    solver_env = "REACT_REASONING_BUDGET_TOKENS"
+    decision_env = "REACT_DECIDE2_MICRO_REASONING_BUDGET_TOKENS"
+    monkeypatch.setenv(solver_env, "512")
+    monkeypatch.delenv(decision_env, raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "sample.py").write_text("VALUE = 1\n")
+    (repo / "test_sample.py").write_text("from sample import VALUE\n\ndef test_sample():\n    assert VALUE == 1\n")
+    options = RunOptions(repo=repo, task="inspect sample",
+                         endpoint=Endpoint.from_args("http://127.0.0.1:8080/v1", "local-model", None),
+                         run_dir=tmp_path / "run", max_turns=1, parallel_mode="off",
+                         reasoning_budget_tokens=1024)
+
+    run, _, _ = prepare(options)
+    spec = json.loads((run / "spec.json").read_text())
+
+    budgets = spec["reasoning_budgets"]
+    assert spec["reasoning_budget"] == budgets["reasoning_budget_tokens"] == {
+        "source": "cli", "value": 1024, "conflicts": [
+            {"source": "env", "value": 512}, {"source": "profile", "value": 4096},
+        ],
+    }
+    assert budgets["decision_micro_reasoning_budget_tokens"] == {
+        "source": "default", "value": 0, "conflicts": [],
+    }
+    assert spec["environment"][solver_env] == "1024"
+    assert spec["environment"][decision_env] == "0"
+    assert spec["environment_sources"][solver_env] == "configuration:cli"
+    assert spec["environment_sources"][decision_env] == "configuration:default"
+    assert {solver_env, decision_env}.isdisjoint(_child_env(options))
 
 
 def test_parallel_off_ignores_ambient_limits_and_slots_before_prepare(tmp_path, monkeypatch):

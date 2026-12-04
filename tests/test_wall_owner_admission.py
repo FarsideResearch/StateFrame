@@ -109,7 +109,8 @@ def _represented_paths(request: dict[str, object]) -> set[str]:
     if any(tool["function"]["name"] == "read" for tool in request.get("tools", ())):
         skipped = {msg.get("tool_call_id") for msg in request["messages"]
                    if msg.get("role") == "tool" and msg.get("content") ==
-                   "NOT EXECUTED: skipped because request capacity is needed for the selected read; re-issue it."}
+                   "NOT EXECUTED: skipped because request capacity is needed for the selected read. "
+                   "Use the latest results and current menu to choose the next action."}
         for message in request["messages"]:
             for call in message.get("tool_calls", ()) if message.get("role") == "assistant" else ():
                 if call["id"] in skipped and call["function"]["name"] == "read":
@@ -122,7 +123,8 @@ def _represented_paths(request: dict[str, object]) -> set[str]:
 def test_skipped_read_requires_a_matching_call_and_a_callable_tool():
     call = {"id": "r2", "function": {"name": "read", "arguments": '{"path":"module_2.py"}'}}
     reply = {"role": "tool", "tool_call_id": "r2", "content":
-             "NOT EXECUTED: skipped because request capacity is needed for the selected read; re-issue it."}
+             "NOT EXECUTED: skipped because request capacity is needed for the selected read. "
+             "Use the latest results and current menu to choose the next action."}
     request = {"tools": [{"function": {"name": "read"}}],
                "messages": [{"role": "assistant", "tool_calls": [call]}, reply]}
     assert _represented_paths(request) == {"module_2.py"}

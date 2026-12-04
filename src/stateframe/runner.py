@@ -25,7 +25,7 @@ from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
 from io import IncrementalNewlineDecoder
 from itertools import chain
 from pathlib import Path
@@ -36,7 +36,11 @@ from . import (_STARTUP_SPEC_KEY, _STARTUP_SWITCH, _startup_optimization_enabled
                cache_metrics, outer_checks, outcomes, preflight, profiles, routes,
                storage_gc, test_interpreter, workcopy)
 from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discover_check,
-                            lock_initial_failing_tests, parse_command, validate_patterns)
+                            lock_initial_failing_tests, original_test_paths, parse_command,
+                            validate_patterns)
+from .engine.kernel_original_tests import (ORIGINAL_TESTS_CHANGED, changed_capture_tests,
+                                          original_test_refusal)
+from .engine.kernel_mutate_records import Journal
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
 from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, _is_loopback
@@ -747,8 +751,11 @@ class RunOptions:
                                                                   init=False, repr=False)
     config_path: Path | None = None
     config_user: bool = False
+    reasoning_budget_tokens: int | None = None
     _configuration_checked: bool = field(default=False, init=False, repr=False)
     _configuration: dict | None = field(default=None, init=False, repr=False)
+    _reasoning_budget_flags: dict[str, int] = field(default_factory=dict, repr=False)
+    _reasoning_budgets: dict[str, dict] | None = field(default=None, init=False, repr=False)
 
 
 TEST_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -894,6 +901,7 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                  check_settings: dict[str, str] | None = None,
                  required_test_ledger: bool = False,
                  protected_test_hashes: dict[str, str] | None = None,
+                 original_test_parent: Path | None = None,
                  execution_boundary: dict[str, object] | None = None,
                  check_tool_root: str | None = None) -> dict[str, object]:
     """Check a throwaway copy through the engine policy in a fresh interpreter.
@@ -908,6 +916,8 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                                 required_test_ledger=required_test_ledger,
                                 **({"protected_test_hashes": protected_test_hashes}
                                    if protected_test_hashes is not None else {}),
+                                **({"original_test_parent": original_test_parent}
+                                   if original_test_parent is not None else {}),
                                 **({"check_settings": check_settings} if check_settings is not None else {}),
                                 **({"execution_boundary": execution_boundary}
                                    if execution_boundary is not None else {}),
@@ -1206,11 +1216,13 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_FL_WRITER_ANCHOR": ("off", "on"),
     "STATEFRAME_R200_R082_MINIMIZE_REMAINING_SITES": ("off", "on"),
     "STATEFRAME_PUBLIC_IDENTIFIER_SLOT": ("off", "on"),
+    "STATEFRAME_SPEC_FIRST_RED": ("off", "on"),
     "STATEFRAME_CONFIG_PROVENANCE": ("off", "on"),
     "STATEFRAME_WORKSPACE_OBJECTS": ("on", "off"),  # object-backed workspace snapshots
     "STATEFRAME_PROMPT_CACHE_UNPINNED": ("off", "on"),  # let llama.cpp choose a slot; default off
     "STATEFRAME_EXACT_TOKEN_COUNT_CACHE": ("off", "on"),
     "STATEFRAME_EXCEPTION_CAUSE_EXCERPT": ("off", "on"),
+    "STATEFRAME_IMPACTED_SUITE": ("off", "on"),
     SCHEDULE_WITNESS_ENV: ("off", "on"),
     "STATEFRAME_EXAMPLE_SLOTS": ("off", "on"),
     "STATEFRAME_TURN_REPO_INTEL": ("off", "on"),
@@ -1227,6 +1239,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
     "STATEFRAME_SPEC_OBLIGATIONS": ("off", "on"),  # task spec ledger and in-world done gate
     "STATEFRAME_SPEC_WITNESSES": ("off", "on"),  # independent, host-authored spec acceptance witnesses
+    "STATEFRAME_WITNESS_EXECUTION": ("on", "off"),
     "STATEFRAME_SPEC_WITNESS_PARALLEL": (),  # concurrent per-clause witness author calls; positive integer, default 3
     "STATEFRAME_UNIT_COALESCE": ("off", "on"),
     "STATEFRAME_UNIT_POLICY_VISIBLE_ASSERTS": ("off", "on"),
@@ -1260,9 +1273,17 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_SCAN_STAT_MEMO": ("off", "on"),  # memoize scan stat results within one snapshot epoch; default off
     "STATEFRAME_GIT_COMMIT": ("on", "off"),  # git_commit/git_branch tools; patch series per branch after the run
     "STATEFRAME_EDIT_SCOPE_WIDEN": ("on", "off"),  # scoped runs admit an edited product file outside the scope
-    "STATEFRAME_REQUIREMENT_RECHECK": ("on", "off"),  # first done answered once with the task's requirement checklist
+    "STATEFRAME_REQUIREMENT_RECHECK": ("on", "off", "clauses", "clauses_diff"),  # once per run: task requirement check (clause modes: issue clauses, own diff, first green)
+    "STATEFRAME_JIT_UNTOUCHED": ("off", "on"),  # design clauses for untouched modules at green or done
+    "STATEFRAME_JIT_COVERAGE": ("off", "on"),
+    "STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE": ("off", "on"),
+    "STATEFRAME_REMAINING_SITES": ("off", "on", "wire"),  # wire: ticket-site panel via the final-wire carrier
+    "STATEFRAME_REQUIREMENT_RECHECK_MIN_REMAINING_SHARE": (),  # fraction validated by the engine reader
+    "STATEFRAME_BOUNDED_EDITS": ("off", "on"),  # str_replace on .py: refuse oversized rewrites (small per-function edits)
+    "STATEFRAME_FRESH_EYES": ("off", "on"),  # first done: one advisory no-history review of the work against the request
     "STATEFRAME_TASK_HIERARCHY": ("off", "on"),
     "STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE": ("on", "off"),
+    "STATEFRAME_HONEST_SUBMIT_REGRESSION": ("off", "on"),
     "STATEFRAME_VISIBLE_REFRESH": ("off", "on"),  # interim HERO stack: herob visible-failure refresh
     "STATEFRAME_GREEN_PARTIAL_DONE": ("on", "off"),  # public file-operation coverage before submission
     "STATEFRAME_QGATES": ("off", "on"),  # typed intake and first-edit question gates; off by default
@@ -1367,6 +1388,8 @@ OPT_IN_ALIASES = {
         "1": "on", "true": "on", "yes": "on",
     },
     "STATEFRAME_EXCEPTION_CAUSE_EXCERPT": {"false": "off"},
+    "STATEFRAME_IMPACTED_SUITE": {"false": "off"},
+    "STATEFRAME_HONEST_SUBMIT_REGRESSION": {"false": "off"},
     "STATEFRAME_REPORT_CHRONOLOGY": {"false": "off", "0": "off", "no": "off"},
     "STATEFRAME_REPORT_DENOMINATORS": {"false": "off", "0": "off"},
     "STATEFRAME_R200_F060_READ_ONLY_VIEW": {"false": "off"},
@@ -1568,7 +1591,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
                 raise RunError(str(error)) from error
             chosen[name] = raw
             continue
-        if value not in allowed:
+        if name != "STATEFRAME_REQUIREMENT_RECHECK_MIN_REMAINING_SHARE" and value not in allowed:
             raise RunError(f"{name}={raw!r} must be {' or '.join(allowed)}; unset it to keep the default")
         if name in HOST_ONLY_SWITCHES:
             if name in {SCHEDULE_WITNESS_ENV, best_checkpoint.SWITCH}:
@@ -1710,9 +1733,11 @@ SHELL_SETTINGS = frozenset({
 
 
 def ignored_shell_settings(environ=None) -> list[str]:
+    from .config.resolver import LEGACY_PLAIN_BUDGET_ENV
+
     environ = os.environ if environ is None else environ
     return sorted(name for name in environ if name.startswith("STATEFRAME_") and name not in SHELL_SETTINGS
-                  and not (name.startswith("STATEFRAME_ROUTE_") and name not in
+                  and name != LEGACY_PLAIN_BUDGET_ENV and not (name.startswith("STATEFRAME_ROUTE_") and name not in
                            {"STATEFRAME_ROUTE_SCOPE", "STATEFRAME_ROUTE_UNIT_CLASS", "STATEFRAME_ROUTE_SLOT"}))
 
 
@@ -2272,6 +2297,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
             and (not mode.isascii() or not mode.isdecimal() or int(mode) <= 0)):
         raise RunError("--parallel must be off, auto, or a positive integer")
     environment = _configured_profile(options)
+    reasoning_budgets = _run_reasoning_budgets(options, environment)
     _apply_operator_reasoning_effort(environment)
     opt_in = resolve_opt_in_switches(parallel_enabled=mode != "off")
     # Byte-wall defaults fill gaps in the profile. EVICTFIX keeps the release's shell opt-in rule.
@@ -2499,6 +2525,13 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
                      test_command=test_argv, protected_test_globs=protected_globs,
                      protect_tests=options.protect_tests,
                      preserve_utf8_bytes=HERO_OUTPUT_ENV in options._context_env)
+    original_tests = original_test_paths(
+        work.snapshot, work.baseline, kind=options.runner_kind, extra_patterns=protected_globs,
+        checks=(*row.get("public_check_paths", ()), *row.get("declared_check_files", ())),
+        command=test_argv,
+    )
+    if options.protect_tests == "all":
+        original_tests.update(row.get("protected_test_paths", ()))
     if HERO_OUTPUT_ENV in options._context_env:
         large_source_paths = editable_large_files(work, row)
         if large_source_paths:
@@ -2556,11 +2589,11 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     for name in HERO_SIZING_ENV:
         environment.pop(name, None)
     environment.update(options._context_env)
-    if (HERO_OUTPUT_ENV not in environment
-            and options.profile == profiles.DEFAULT
-            and environment.get("REACT_REASONING_BUDGET_TOKENS") == "-1"
-            and "REACT_REASONING_BUDGET_TOKENS" not in options.extra_env):
-        environment.pop("REACT_REASONING_BUDGET_TOKENS")
+    from .config.resolver import (
+        REASONING_BUDGET_KEY, REASONING_BUDGET_SETTINGS, reasoning_budget_environment,
+    )
+
+    reasoning_budget_environment(reasoning_budgets, environment)
     visible_gate_enabled = (environment.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off")
                             .strip().lower() == "on")
     _bind_visible_gate_task_metadata(row, enabled=visible_gate_enabled,
@@ -2695,6 +2728,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if options._cache_slot_degraded:
         environment_sources["STATEFRAME_PROMPT_CACHE"] = "runner:optional-pin-degraded"
         environment_sources["SF_PROMPT_CACHE_PIN_DEGRADED_REASON"] = "runner:provider-capability-degradation"
+    for key, budget in reasoning_budgets.items():
+        carrier, _ = REASONING_BUDGET_SETTINGS[key]
+        if carrier in environment:
+            environment_sources[carrier] = f"configuration:{budget['source']}"
     if selected_slot is not None:
         environment_sources["REACT_SLOT_ID"] = "runner:" + (options._cache_slot_selection or "explicit")
     for name, _value in optional_recoveries:
@@ -2712,6 +2749,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "engine_source": profiles.engine_source_summary(),
         "profile": options.profile,
         **({"configuration": options._configuration} if options._configuration is not None else {}),
+        "reasoning_budget": reasoning_budgets[REASONING_BUDGET_KEY],
+        "reasoning_budgets": reasoning_budgets,
         **({"parallel_mode": options.parallel_mode, "parallel_limits": parallel_limits.to_json()}
            if options.parallel_mode != "off" else {}),
         "capabilities": options._capabilities,
@@ -2722,6 +2761,7 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "max_turns": options.max_turns,
         "parent_snapshot": str(run / "parent"),
         "public_row": row,
+        "original_test_hashes": {path: work.baseline[path] for path in sorted(original_tests)},
         "tool_settings": settings.as_dict(),
         **({"yolo": True} if options._cli_yolo else {}),
         **({"execution_boundary": options._execution_boundary.record()}
@@ -3636,6 +3676,19 @@ def _print_run_banner(options: RunOptions, printer=print) -> None:
     if ignored:
         printer(f"note: {', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} set in your shell but "
                 "not passed to the engine (engine settings come from the profile; see docs/guide/running.md)")
+    from .config.resolver import REASONING_BUDGET_SETTINGS
+
+    for key, budget in (options._reasoning_budgets or {}).items():
+        carrier, _ = REASONING_BUDGET_SETTINGS[key]
+        for conflict in budget["conflicts"]:
+            value = conflict.get("value", "invalid value")
+            winner = f"using {key}={budget['value']} from {budget['source']}"
+            if conflict["source"] == "env":
+                printer(f"note: {carrier} is set in your shell ({value}) "
+                        f"but not passed to the engine ({winner})")
+            else:
+                printer(f"note: {key} from {conflict['source']} ({value}) "
+                        f"was not passed to the engine ({winner})")
     printer(f"prompt budget: {options._prompt_budget:,} tokens; {options._context_tokens:,}-token server slot required"
             + ("" if options._context_display == "default" else f" ({options._context_display})"))
     printer("endpoint policy: local-only by default; a loopback URL can still forward elsewhere")
@@ -4080,6 +4133,7 @@ def _journal_advisories(run: Path, *, pytest_expectations: bool = False) -> dict
 
     longest = 0.0
     mismatches = []
+    contested = {}
     # A finished run seals each journal as events.jsonl.xz; journal_paths/open_journal read both layouts.
     for path in journal_paths(run / "worker" / "measurement-runs"):
         try:
@@ -4094,6 +4148,9 @@ def _journal_advisories(run: Path, *, pytest_expectations: bool = False) -> dict
                         fields = ("execution_id", "nodeid", "expected", "observed")
                         if all(isinstance(record.get(key), str) for key in fields):
                             mismatches.append({key: record[key] for key in fields})
+                    elif (record.get("kind") == "contested_original"
+                          and isinstance(record.get("path"), str) and isinstance(record.get("note"), str)):
+                        contested[record["path"]] = record["note"]
         except (OSError, UnicodeError, ValueError):
             continue
     result: dict[str, object] = {}
@@ -4103,6 +4160,8 @@ def _journal_advisories(run: Path, *, pytest_expectations: bool = False) -> dict
             "consider fewer parallel runs")
     if mismatches:
         result["pytest_expectation_mismatches"] = mismatches
+    if contested:
+        result["contested_originals"] = [contested[path] for path in sorted(contested)]
     return result
 
 
@@ -4413,7 +4472,8 @@ def _pop_best_checkpoint(environment: dict[str, str]) -> str | None:
 
 
 def _best_checkpoint_candidate(run: Path, baseline: Path, spec: dict, terminal: dict,
-                               printer) -> dict[str, bytes | None] | None:
+                               printer, *, test_runner: best_checkpoint.TestRunner | None = None
+                               ) -> dict[str, bytes | None] | None:
     """Unsealed runs with STATEFRAME_BEST_CHECKPOINT=on deliver the best capture, not the last one."""
     submission = terminal.get("submission")
     sealed = (outcomes.sealed_artifact_digest(terminal) is not None
@@ -4422,13 +4482,68 @@ def _best_checkpoint_candidate(run: Path, baseline: Path, spec: dict, terminal: 
             or not best_checkpoint.capture_paths(run)):
         return final_candidate(run)
     try:
-        _, files, report = best_checkpoint.choose(run, baseline)
+        _, files, report = best_checkpoint.choose(
+            run, baseline, test_runner, original_tests=spec.get("original_test_hashes"),
+            protect_tests=spec.get("protect_tests", "all"))
     except best_checkpoint.BaselineUnclean as error:
-        printer(f"best checkpoint: baseline does not import ({error}); falling back to the last capture as before")
+        printer(f"best checkpoint: baseline could not be scored ({error}); falling back to the last capture")
         return final_candidate(run)
     best_checkpoint.write_report(run, report)
     printer(best_checkpoint.summary_line(report))
+    if report.get("delivery") == "latest_unscorable_error":
+        _reason_log.emit_reason(
+            "invariant", "checkpoint_all_unscorable", "best_checkpoint",
+            "every edited capture failed test collection",
+            "unscorable captures carry no executed score; delivering the newest edited tree, not the starter",
+            level="ERROR", chosen=report["chosen"], last_capture=report["last_capture"])
     return files
+
+
+def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dict,
+                            execution_boundary: dict | None) -> best_checkpoint.TestRunner | None:
+    pytest = options.runner_kind == "pytest"
+    python = _tests_python(options)
+    command = shlex.join([python, "-m", "pytest", "-q", "."]) if pytest else options.test_cmd
+    if not command:
+        return None
+    # Score only the pinned original test files. A collection-wide run would also collect files the
+    # model wrote (generated checks, scratch tests), and one unimportable file among them fails the
+    # whole collection, which would zero a capture whose product passes every original test.
+    original_paths = sorted(spec.get("original_test_hashes") or ())
+
+    def scoring_command(root: Path) -> str:
+        if not pytest or not original_paths:
+            return command
+        present = [path for path in original_paths if (root / path).is_file()]
+        return shlex.join([python, "-m", "pytest", "-q", *present]) if present else command
+
+    def passing_tests(root: Path) -> frozenset[str] | None:
+        deadline = time.monotonic() + best_checkpoint.IMPORT_TIMEOUT_S
+        if options._deadline is not None:
+            deadline = min(deadline, options._deadline)
+        try:
+            result = run_test_cmd(
+                scoring_command(root), root, python=python, deadline=deadline, test_env=options.test_env,
+                test_python=_outer_test_python(options), pytest_plugins=options.pytest_plugins,
+                runner_kind=options.runner_kind, check_settings=check_settings,
+                required_test_ledger=pytest, protected_test_hashes=spec.get("original_test_hashes"),
+                execution_boundary=execution_boundary, **_check_tool_option(spec))
+        except RunError:
+            return None
+        if result.get("execution_complete") is False or result.get("protected_test_tampered"):
+            return None
+        if not pytest:
+            return frozenset({"@check"}) if result.get("passed") else frozenset()
+        # Collection/import failure (2) or nothing collected (5): no test executed, so this is "no
+        # evidence" (unscorable), never an executed 0/N.
+        if result.get("exit_code") in {2, 5}:
+            return best_checkpoint.UNSCORABLE
+        report = result.get("required_test_report") or {}
+        if not report.get("complete"):
+            return None
+        return frozenset(node for node, verdict in report["outcomes"].items() if verdict == "passed")
+
+    return passing_tests
 
 
 def final_candidate_with_file_digests(
@@ -5080,7 +5195,9 @@ _ROUTE_CARRIERS = {f"{routes._ENV_PREFIX}{role.upper()}_{route_field.upper()}": 
 
 
 def _configuration_carriers() -> set[str]:
-    return (set(engine_switches()) | set(SHELL_SETTINGS) | set(USER_ENV)
+    from .config.resolver import REASONING_BUDGET_CARRIERS
+
+    return (set(engine_switches()) | REASONING_BUDGET_CARRIERS | set(SHELL_SETTINGS) | set(USER_ENV)
             | set(profiles.load(profiles.DEFAULT)) | _ROUTE_CARRIERS.keys()
             | {"REACT_STEPS", "REACT_SLOT_ID", "REACT_TEMP", "REACT_MAX_OUTPUT_TOKENS",
                "REACT_REQUEST_TIMEOUT_S", "STATEFRAME_HOME", "STATEFRAME_LOG_LEVEL",
@@ -5114,10 +5231,24 @@ def _redacted_route_spec(
 def _configured_profile(options: RunOptions) -> dict[str, str]:
     environment = profiles.recorded_switches(options.profile, options._configuration)
     if options._configuration is not None:
-        supported = engine_switches() | environment.keys()
+        from .config.resolver import REASONING_BUDGET_CARRIERS
+
+        supported = engine_switches() | REASONING_BUDGET_CARRIERS | environment.keys()
         environment.update({name: value for name, value in options._configuration["environment"].items()
                             if name in supported and name not in HOST_ONLY_SWITCHES})
     return environment
+
+
+def _run_reasoning_budgets(options: RunOptions, profile: Mapping[str, str]) -> dict[str, dict]:
+    from .config.resolver import REASONING_BUDGET_FLAG, resolve_reasoning_budgets
+
+    if options._reasoning_budgets is None:
+        configuration = options._configuration or {}
+        options._reasoning_budgets = configuration.get("reasoning_budgets")
+        if options._reasoning_budgets is None:
+            flags = {**options._reasoning_budget_flags, REASONING_BUDGET_FLAG: options.reasoning_budget_tokens}
+            options._reasoning_budgets = resolve_reasoning_budgets(flags, os.environ, options.extra_env, profile)
+    return options._reasoning_budgets
 
 
 _CONFIG_OPTION_ATTRIBUTES = {
@@ -5130,6 +5261,7 @@ _CONFIG_OPTION_ATTRIBUTES = {
     "--instructions": "instructions", "--runner-kind": "runner_kind",
     "--protected-test-glob": "protected_test_globs", "--target": "target",
     "--test-python": "test_python", "--pytest-plugins": "pytest_plugins",
+    "--reasoning-budget-tokens": "reasoning_budget_tokens",
     "--mutations": "mutations", "--mutation-network": "mutation_network",
     "--mutation-domain": "mutation_domains", "--mutation-write": "mutation_write",
     "--mutation-read": "mutation_read", "--mutation-retain": "mutation_retain",
@@ -5217,10 +5349,10 @@ def _with_extra_env_carriers(options: RunOptions, environment: Mapping[str, str]
     if not options.extra_env:
         return options
     from .config import catalog, names
-    from .config.resolver import ConfigError
+    from .config.resolver import ConfigError, REASONING_BUDGET_SETTINGS
 
     aliases = {entry.env: entry.old_env for entry in catalog.load()
-               if entry.old_env and entry.env in options.extra_env}
+               if entry.key not in REASONING_BUDGET_SETTINGS and entry.old_env and entry.env in options.extra_env}
     supported = engine_switches() if aliases else frozenset()
     if aliases and options._configuration is None:
         names.check_aliases(options.extra_env, {})
@@ -5332,8 +5464,11 @@ def _start_run(options: RunOptions, printer=print) -> dict[str, object]:
     options._deadline = started + options.timeout_s if options.timeout_s is not None else None
     try:
         with _wall_deadline(options):
+            profile = _configured_profile(options)
+            options._reasoning_budgets = None
+            _run_reasoning_budgets(options, profile)
             options._context_tokens, options._prompt_budget, how, options._context_env = resolve_context(
-                {**_configured_profile(options), **options.extra_env})
+                {**profile, **options.extra_env})
             options._context_display = how
             options._send1_wave4 = _startup_optimization_enabled()
             with _sigterm_as_interrupt():
@@ -6208,11 +6343,211 @@ def _export_final_diff(work: workcopy.WorkCopy, run_dir: Path,
     return None
 
 
+def _delivery_exit_reason(terminal: dict, child_exit: int | None, error: BaseException | None,
+                          max_turns: int | None) -> str:
+    result = terminal.get("result")
+    stop = terminal.get("stop_reason")
+    if not isinstance(stop, str):
+        stop = None
+    if isinstance(error, RunDeadlineExceeded) or child_exit == 124 or result in {
+        "DEADLINE_EXCEEDED", "TIME_LIMIT", "SANDBOX_DEADLINE",
+    } or stop in {"sandbox_deadline", "deadline", "DEADLINE_EXCEEDED"}:
+        return "deadline"
+    if error is not None:
+        return "crash"
+    if child_exit in {130, -2} or result in {"CANCELLED", "CANCELED"}:
+        return "blocked"
+    steps = terminal.get("steps")
+    reached_turn_cap = type(max_turns) is int and max_turns > 0 and type(steps) is int and steps >= max_turns
+    if (result in {"USER_LIMIT_REACHED", "TURN_LIMIT", "STEP_BUDGET_EXHAUSTED"} or stop == "step_budget"
+            or (reached_turn_cap and (stop == "response_budget" or result in {
+                "RESPONSE_BUDGET_EXHAUSTED", "REQUEST_CAP", "INCOMPLETE", "NOT_COMPLETED", "RUN_INCOMPLETE",
+            }))):
+        return "turn_limit"
+    if (result in outcomes.BUDGET_STOPS | {"REQUEST_CAP", "TOOL_CALL_CAP"}
+            or stop in {"response_budget", "tool_call_cap"}):
+        return "budget_exhausted"
+    if outcomes.sealed_artifact_digest(terminal) or result in {"PASS", "SUBMITTED", "DONE"}:
+        return "accepted"
+    if result is None or result.startswith("ERR:") or result in outcomes.SEAL_FAILURES | {
+        "ENGINE_ERROR", "ERROR", "HARNESS_ERROR", "HOST_ERROR", "HOST_CRASH", "HOST_CRASHED",
+        "WORKER_EXCEPTION", "MUTATION_CONTAINMENT", "HARNESS_TRANSPORT",
+    }:
+        return "crash"
+    return "blocked"
+
+
+def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, terminal: dict,
+                               exit_reason: str, printer, *, test_runner: best_checkpoint.TestRunner | None,
+                               score_captures: bool
+                               ) -> tuple[dict[str, bytes | None] | None, str | None, str, str | None]:
+    from .best_checkpoint import select_delivery
+
+    seal = outcomes.sealed_artifact_digest(terminal)
+    submission = terminal.get("submission")
+    if seal is not None:
+        seal_id = submission["seal_id"]
+        # A sealed submission is the accepted product: index 1 marks it as an edited capture, so the
+        # shared rule names it (it is never mistaken for the starter at index 0).
+        revision, reason = select_delivery([{"index": 1, "revision": seal, "receipt_id": seal_id,
+                                             "edited": True, "green": True}], exit_reason)
+        reason = "accepted"
+        if revision != seal:
+            raise RunError("delivery selection did not identify the submitted artifact")
+        return final_candidate(run), revision, reason, seal_id
+    if isinstance(submission, dict) and submission.get("stored") is True:
+        raise RunError("malformed submission seal; candidate remains partial")
+
+    paths = {path.name: path for path in best_checkpoint.capture_paths(run)}
+    if not paths:
+        revision, reason = select_delivery([], exit_reason)
+        return final_candidate(run), revision, reason, None
+
+    report = None
+    if score_captures and best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=False):
+        try:
+            _, _, report = best_checkpoint.choose(
+                run, work.snapshot or work.original, test_runner,
+                original_tests=spec.get("original_test_hashes"), protect_tests=spec.get("protect_tests", "all"))
+        except Exception as error:  # noqa: BLE001 - scoring is advisory; delivery must still select a tree
+            # Any scoring failure falls back to unscored selection below, which never picks the starter
+            # once an edit was captured. A crash here used to escape and ship an empty final.diff.
+            printer(f"best checkpoint: captures could not be scored ({type(error).__name__})")
+    rows = {row["capture"]: row for row in report["candidates"]} if report is not None else {}
+    green_revision, green_receipt = None, None
+    if report is not None and report.get("delivery") == "last_green" and report.get("receipt_id"):
+        # choose() already bound the retained full-public pass to a capture; reuse that host fact.
+        green_revision = next((name for name, row in rows.items() if row.get("index") == report["chosen"]), None)
+        green_receipt = report["receipt_id"] if green_revision is not None else None
+    with _workspace_engine_imports():
+        from kernel_bridge_evidence import retained_green_receipt
+
+        for name, path in (() if green_revision is not None else reversed(paths.items())):
+            try:
+                proof = best_checkpoint._public_green_delivery(path)
+                receipt = proof[0] if proof is not None else retained_green_receipt(path)
+            except Exception as error:  # noqa: BLE001 - one unreadable receipt must not abort delivery
+                printer(f"best checkpoint: skipped an invalid public check receipt ({type(error).__name__})")
+                continue
+            if receipt is not None:
+                green_revision, green_receipt = name, receipt
+                break
+    records = []
+    protected = spec.get("original_test_hashes") if spec.get("protect_tests", "all") == "all" else None
+    for position, (name, path) in enumerate(paths.items()):
+        row = rows.get(name, {})
+        if row.get("export_error") or str(row.get("skipped", "")).startswith("original tests changed:"):
+            continue
+        try:
+            files = best_checkpoint.export_capture(run, path)
+        except (OSError, ValueError):
+            continue
+        if protected and changed_capture_tests(files, protected):
+            continue
+        receipt_id = green_receipt if name == green_revision else None
+        changed = bool(_out_of_task_scope_paths(files, set(), work.baseline))
+        # Field names follow best_checkpoint.select_delivery: index orders captures (0 = starter),
+        # green marks a host full-public pass, unscorable marks "no executed evidence".
+        if str(row.get("skipped", "")).startswith("public check receipt selected"):
+            # choose() stops scoring once a retained green is bound; that marker is not a skip of this tree.
+            row = {key: value for key, value in row.items() if key != "skipped"}
+        records.append({**row, "index": row.get("index", position), "revision": name, "receipt_id": receipt_id,
+                        "edited": changed, "green": receipt_id is not None,
+                        # Report rows carry parse/import errors, not a clean flag; select_delivery
+                        # defaults clean to true, so a capture that fails to import must say so here.
+                        "clean": not (row.get("parse_ok") is False or row.get("parse_error")
+                                      or row.get("import_error")),
+                        "unscorable": bool(row.get("unscorable")) or row.get("score") == "unscorable"})
+    revision, reason = select_delivery(records, exit_reason)
+    if report is not None:
+        if reason != "last_green" and revision in rows and report["chosen"] != rows[revision]["index"]:
+            report.update(chosen=rows[revision]["index"], reason=reason)
+        report.update(delivered_revision=revision, selection_reason=reason)
+        best_checkpoint.write_report(run, report)
+        printer(best_checkpoint.summary_line(report))
+    selected = next((record for record in records if record["revision"] == revision), None)
+    if revision is not None and selected is None:
+        raise RunError("delivery selection named an unavailable capture")
+    if selected is not None:
+        return best_checkpoint.export_capture(run, paths[revision]), revision, reason, selected["receipt_id"]
+    return None, revision, reason, None
+
+
+def _append_delivery_receipt(run: Path, **fields: object) -> None:
+    """Append host evidence outside the engine journal, which has already been closed."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(run / "delivery-events.jsonl", flags, 0o600)
+    with os.fdopen(fd, "ab") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RunError("delivery journal is not a private regular file")
+        line = json.dumps({"kind": "delivery_receipt", **fields}, separators=(",", ":"))
+        stream.write((line + "\n").encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    _fsync_directory(run)
+
+
+def _deliver_run_exit(run: Path, work: workcopy.WorkCopy, spec: dict, options: RunOptions, printer, *,
+                      child_exit: int | None, error: BaseException | None,
+                      test_runner: best_checkpoint.TestRunner | None,
+                      settle: Callable[[dict, dict[str, bytes | None] | None, str | None], None]) -> str | None:
+    """Settle the selected capture and publish one host receipt for the resulting diff."""
+    terminal = outcomes.terminal_receipt(run)
+    exit_reason = _delivery_exit_reason(terminal, child_exit, error, spec.get("max_turns"))
+    revision, selection_reason, check_receipt = None, None, None
+    candidate, candidate_error = None, None
+    try:
+        try:
+            try:
+                candidate, revision, selection_reason, check_receipt = _select_run_exit_candidate(
+                    run, work, spec, terminal, exit_reason, printer, test_runner=test_runner,
+                    score_captures=not isinstance(error, RunDeadlineExceeded) and child_exit != 124)
+            except RunDeadlineExceeded:
+                exit_reason = "deadline"
+                candidate, revision, selection_reason, check_receipt = _select_run_exit_candidate(
+                    run, work, spec, terminal, exit_reason, printer, test_runner=None, score_captures=False)
+        except (RunError, OSError, ValueError) as selection_error:
+            if isinstance(selection_error, RunDeadlineExceeded):
+                raise
+            candidate_error = str(selection_error)
+        settle(terminal, candidate, candidate_error)
+    except RunDeadlineExceeded:
+        exit_reason = "deadline"
+        raise
+    finally:
+        diff_error = None
+        diff_bytes = None
+        try:
+            try:
+                diff_error = _export_final_diff(work, run, options._stateframe_home_identity)
+            except RunDeadlineExceeded:
+                diff_error = _export_final_diff(work, run, options._stateframe_home_identity)
+            if diff_error is None and (run / "final.diff").is_file():
+                diff_bytes = (run / "final.diff").stat().st_size
+        except (OSError, workcopy.WorkCopyError) as export_error:
+            diff_error = type(export_error).__name__
+            raise
+        finally:
+            _append_delivery_receipt(
+                run, exit_reason=exit_reason, revision=revision,
+                selection_reason=selection_reason, receipt_id=secrets.token_hex(16),
+                check_receipt_id=check_receipt, diff_bytes=diff_bytes,
+                attempt=(spec.get("resume") or {}).get("attempt", 1),
+                fact_owner="HOST", producer="runner",
+                level=("ERROR" if diff_error or candidate_error or selection_reason == "latest_unscorable_error"
+                       else "INFO"),
+                **({"export_error": diff_error} if diff_error else {}))
+    return diff_error
+
+
 def _check_summary(check: dict[str, object]) -> dict[str, object]:
     result = {key: check[key] for key in
               ("command", "exit_code", "passed", "candidate_sha256", "execution_boundary") if key in check}
     if "protected_test_tampered" in check:
         result["protected_test_tampered"] = check["protected_test_tampered"]
+    if "contested_originals" in check:
+        result["contested_originals"] = check["contested_originals"]
     if check.get("execution_stop") is not None:
         result.update({key: check[key] for key in
                        ("execution_stop", "execution_complete", "termination_reason", "outcome") if key in check})
@@ -6283,25 +6618,26 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     check_settings = _check_settings(spec["environment"])
     execution_boundary = (options._execution_boundary.record()
                          if options._execution_boundary is not None else None)
-    protected_test_hashes = None
-    if options._execution_boundary is not None:
-        protected_test_hashes = {
-            path: work.baseline[path] for path in spec["public_row"].get("protected_test_paths", ())
-            if path in work.baseline
-        }
+    row = spec["public_row"]
+    protected_test_hashes = spec.get("original_test_hashes")
+    if protected_test_hashes is None and options._execution_boundary is not None:
+        protected_test_hashes = {path: work.baseline[path] for path in row.get("protected_test_paths", ())
+                                 if path in work.baseline}
     visible_command = (options.runner_kind == "pytest" and bool(options.test_cmd)
                        and spec["environment"].get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE") == "on")
+    review_contested = options.in_place and options.protect_tests == "off" and options.runner_kind == "pytest"
+    bound_command = (test_cmd.replace("python ", shlex.quote(_tests_python(options)) + " ", 1)
+                     if test_cmd and test_cmd.startswith("python ") else test_cmd)
     before = ({"command": None, "exit_code": None, "passed": None, "tail": "no check available"}
               if test_cmd is None else run_test_cmd(
-                  test_cmd.replace("python ", shlex.quote(_tests_python(options)) + " ", 1)
-                          if test_cmd.startswith("python ") else test_cmd, work.copy,
+                  bound_command, work.copy,
                           test_env=options.test_env, python=_tests_python(options),
                           pytest_plugins=options.pytest_plugins, deadline=options._deadline,
                           check_settings=check_settings, test_python=_outer_test_python(options),
                           runner_kind=options.runner_kind,
                           capture_output=options.protect_tests in {"task", "off"},
-                          required_test_ledger=(visible_command or (required_ledger_enabled and required_ledger is not None
-                                                and options.runner_kind == "pytest")),
+                          required_test_ledger=(visible_command or review_contested or (
+                              required_ledger_enabled and required_ledger is not None and options.runner_kind == "pytest")),
                           protected_test_hashes=protected_test_hashes,
                           execution_boundary=execution_boundary,
                           **_check_tool_option(spec)))
@@ -6360,119 +6696,156 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         }
         _write_run_spec_atomic(run_dir, spec)
     cancelled = False
-    _remaining(options)
-    try:
-        child_exit = drive(run_dir, options, printer)
-    except KeyboardInterrupt:
-        child_exit, cancelled = 130, True
-    except OSError as error:
-        raise RunError(f"could not start engine: {error}") from error
-    checkpoint = (spec.get("resume") or {}).get("checkpoint")
-    if checkpoint and checkpoint.get("status") != "skipped" and not cancelled:
-        refused = _checkpoint_refusal(run_dir, child_exit)
-        if refused is not None:
-            # A refused checkpoint restore sent nothing live and produced no result: hand straight back to the
-            # caller's fall-back-to-replay. Diffing or checking this attempt first could fail (10-28: a missing
-            # start snapshot raised in the diff) and then the fallback never ran.
-            return {"checkpoint_refused": refused, "child_exit_code": child_exit, "run_dir": str(run_dir)}
-    terminal = outcomes.terminal_receipt(run_dir)
-    cancelled = cancelled or child_exit in (130, -2) or terminal.get("result") in ("CANCELLED", "CANCELED")
-    declared = set(spec["public_row"]["files"]) | editable_large_files(work, spec["public_row"])
+    child_exit = None
+    terminal = {}
     task_scope = set(spec["public_row"].get("task_file_scope") or ())
     candidate, written, candidate_error = None, [], None
     dropped_paths: list[str] = []
-    artifact_digest = None
-    try:
-        # The pristine source tree is checkpoint 0 (work.original is always bound; `original` above is
-        # only set on the test-wrong path).
-        candidate = _best_checkpoint_candidate(run_dir, work.snapshot or work.original, spec, terminal, printer)
-        if candidate is not None:
-            if (outcomes.sealed_artifact_digest(terminal) is None
-                    and all(spec["environment"].get(name, "off").strip().lower() == "on"
-                            for name in ("STATEFRAME_GREEN_PARTIAL_DONE", "STATEFRAME_DONE_IS_SUBMIT"))):
-                # Unsealed captures include worker setup overlays. Leave unchanged public
-                # fixtures at their original bytes, as the submit gate does for seals.
-                for path, source in spec["public_row"]["public_tests"].items():
-                    if candidate.get(path) == source.encode("utf-8"):
-                        del candidate[path]
-            artifact_digest = _artifact_digest(candidate)
-            out_of_task_scope = (_out_of_task_scope_paths(candidate, task_scope, work.baseline)
-                                 if task_scope else set())
-            if edit_scope_widened(spec):
-                declared.update(_admitted_candidate_paths(run_dir, spec, work, candidate))
-            # Committed mutation edits are authorized by the mutation write grant, not the edit scope.
-            candidate, mutation_kept = _keep_committed_mutation_effects(run_dir, candidate)
-            if spec["public_row"].get("scope_source") != "discovery":
-                declared.update(mutation_kept)
-            # Preserve detected scope violations even if applying retained files raises.
-            dropped_paths = sorted(set(_dropped_existing_candidate_paths(work, candidate, declared))
-                                   | set(_dropped_discovery_candidate_paths(
-                                       work, spec["public_row"], candidate, declared)))
-            if task_scope:
-                out_of_task_scope.update(workcopy.changed_files(work).keys() - task_scope)
-                if mutation_kept:
-                    out_of_task_scope.update(_out_of_task_scope_paths(candidate, task_scope, work.baseline))
-                # Outside entries matching the baseline are context and must not overwrite retry work.
-                candidate = {path: data for path, data in candidate.items() if path in task_scope}
-                dropped_paths = sorted(out_of_task_scope.union(dropped_paths))
-            written, _, candidate_error = _apply_sealed_candidate(
-                work, candidate, declared, printer, dropped_paths=dropped_paths,
-                discovery_scope=spec["public_row"].get("scope_source") == "discovery")
-            if out_of_task_scope:
-                candidate_error = TASK_SCOPE_ERROR
-    except RunDeadlineExceeded:
-        raise
-    except (RunError, workcopy.WorkCopyError, OSError, ValueError) as error:
-        candidate_error = str(error)
-    environment = spec.get("environment")
-    schedule_witness_enabled = spec.get("schedule_witness") == "on" or (
-        isinstance(environment, Mapping) and environment.get(SCHEDULE_WITNESS_ENV) == "on")
-    candidate_file_digests: dict[str, str] | None = {} if options.in_place or task_scope else None
-    digest = (candidate_digest(work.copy, file_digests=candidate_file_digests)
-              if candidate is not None and not candidate_error else None)
-    promotion_changes = None
-    if digest and candidate_file_digests is not None:
-        promotion_changes = _promotion_changes_for_summary(
-            work.baseline, candidate_file_digests,
-            schedule_witness_enabled=schedule_witness_enabled)
+    artifact_digest, digest, promotion_changes = None, None, None
+    candidate_file_digests = None
+    authored_tests = {}
     after = {"command": test_cmd, "exit_code": None, "passed": None, "tail": "checks not run"}
-    if (digest and not cancelled and test_cmd is not None
-            and terminal.get("result") != "TEST_REPORTED_WRONG"):
+
+    def settle(engine_terminal: dict, selected: dict[str, bytes | None] | None,
+               selection_error: str | None) -> None:
+        nonlocal terminal, candidate, written, candidate_error, dropped_paths, artifact_digest
+        nonlocal digest, promotion_changes, candidate_file_digests, authored_tests, after, cancelled
+        terminal, candidate, candidate_error = engine_terminal, selected, selection_error
+        cancelled = (cancelled or child_exit in (130, -2)
+                     or terminal.get("result") in ("CANCELLED", "CANCELED"))
+        declared = set(spec["public_row"]["files"]) | editable_large_files(work, spec["public_row"])
         try:
-            after = run_test_cmd(test_cmd.replace("python ", shlex.quote(_tests_python(options)) + " ", 1)
-                                 if test_cmd.startswith("python ") else test_cmd, work.copy,
-                                 test_env=options.test_env, python=_tests_python(options),
-                                 pytest_plugins=options.pytest_plugins, deadline=options._deadline,
-                                 check_settings=check_settings, test_python=_outer_test_python(options),
-                                 runner_kind=options.runner_kind, capture_output=True,
-                                 required_test_ledger=(required_ledger_enabled and required_ledger is not None
-                                                       and options.runner_kind == "pytest"),
-                                 protected_test_hashes=protected_test_hashes,
-                                 execution_boundary=execution_boundary,
-                                 **_check_tool_option(spec))
-            observe_required_run("current", after)
-            post_check_digests = {} if candidate_file_digests is not None else None
-            post_check_digest = candidate_digest(work.copy, file_digests=post_check_digests)
-            post_check_outside = (
-                workcopy.changes_from_digests(candidate_file_digests, post_check_digests).keys() - task_scope
-                if task_scope and candidate_file_digests is not None and post_check_digests is not None else set())
-            if post_check_outside:
-                dropped_paths = sorted(set(dropped_paths).union(post_check_outside))
-                candidate_error = TASK_SCOPE_ERROR
-            if (not candidate_error and post_check_digest == digest
-                    and (post_check_digests is None or post_check_digests == candidate_file_digests)):
-                after["candidate_sha256"] = digest
-                if candidate_file_digests is not None:
-                    promotion_changes = _promotion_changes_for_summary(
-                        work.baseline, candidate_file_digests,
-                        schedule_witness_enabled=schedule_witness_enabled)
-            elif not candidate_error:
-                candidate_error = CANDIDATE_CHECKS_STALE_ERROR
-        except KeyboardInterrupt:
-            cancelled = True
-    diff_export_error, test_changes = None, None
+            if candidate is not None:
+                if (outcomes.sealed_artifact_digest(terminal) is None
+                        and all(spec["environment"].get(name, "off").strip().lower() == "on"
+                                for name in ("STATEFRAME_GREEN_PARTIAL_DONE", "STATEFRAME_DONE_IS_SUBMIT"))):
+                    # Unsealed captures include worker setup overlays. Leave unchanged public
+                    # fixtures at their original bytes, as the submit gate does for seals.
+                    editable_originals = (protected_test_hashes or {}) if options.protect_tests != "all" else {}
+                    for path, source in spec["public_row"]["public_tests"].items():
+                        if path not in editable_originals and candidate.get(path) == source.encode("utf-8"):
+                            del candidate[path]
+                artifact_digest = _artifact_digest(candidate)
+                out_of_task_scope = (_out_of_task_scope_paths(candidate, task_scope, work.baseline)
+                                     if task_scope else set())
+                if edit_scope_widened(spec):
+                    declared.update(_admitted_candidate_paths(run_dir, spec, work, candidate))
+                if review_contested:
+                    authored_tests = {path: None if (data := candidate[path]) is None else hashlib.sha256(data).hexdigest()
+                                      for path in changed_capture_tests(candidate, protected_test_hashes or {})}
+                # Committed mutation edits are authorized by the mutation write grant, not the edit scope.
+                candidate, mutation_kept = _keep_committed_mutation_effects(run_dir, candidate)
+                changed_tests = (changed_capture_tests(candidate, protected_test_hashes or {})
+                                 if options.protect_tests == "all" else [])
+                if changed_tests:
+                    Journal(run_dir).append("original_tests_refused", paths=changed_tests)
+                    raise RunError(f"{ORIGINAL_TESTS_CHANGED}: candidate changed original tests: "
+                                   + ", ".join(changed_tests))
+                if spec["public_row"].get("scope_source") != "discovery":
+                    declared.update(mutation_kept)
+                # Preserve detected scope violations even if applying retained files raises.
+                dropped_paths = sorted(set(_dropped_existing_candidate_paths(work, candidate, declared))
+                                       | set(_dropped_discovery_candidate_paths(
+                                           work, spec["public_row"], candidate, declared)))
+                if task_scope:
+                    out_of_task_scope.update(workcopy.changed_files(work).keys() - task_scope)
+                    if mutation_kept:
+                        out_of_task_scope.update(_out_of_task_scope_paths(candidate, task_scope, work.baseline))
+                    # Outside entries matching the baseline are context and must not overwrite retry work.
+                    candidate = {path: data for path, data in candidate.items() if path in task_scope}
+                    dropped_paths = sorted(out_of_task_scope.union(dropped_paths))
+                written, _, candidate_error = _apply_sealed_candidate(
+                    work, candidate, declared, printer, dropped_paths=dropped_paths,
+                    discovery_scope=spec["public_row"].get("scope_source") == "discovery")
+                if out_of_task_scope:
+                    candidate_error = TASK_SCOPE_ERROR
+                if refusal := original_test_refusal(work.copy, spec):
+                    Journal(run_dir).append("original_tests_refused", detail=refusal)
+                    candidate_error = refusal
+        except RunDeadlineExceeded:
+            raise
+        except (RunError, workcopy.WorkCopyError, OSError, ValueError) as error:
+            candidate_error = str(error)
+        environment = spec.get("environment")
+        schedule_witness_enabled = spec.get("schedule_witness") == "on" or (
+            isinstance(environment, Mapping) and environment.get(SCHEDULE_WITNESS_ENV) == "on")
+        candidate_file_digests = {} if options.in_place or task_scope else None
+        digest = (candidate_digest(work.copy, file_digests=candidate_file_digests)
+                  if candidate is not None and not candidate_error else None)
+        if digest and candidate_file_digests is not None:
+            promotion_changes = _promotion_changes_for_summary(
+                work.baseline, candidate_file_digests,
+                schedule_witness_enabled=schedule_witness_enabled)
+        if (digest and not cancelled and child_exit not in {None, 124} and test_cmd is not None
+                and terminal.get("result") != "TEST_REPORTED_WRONG"):
+            try:
+                after = run_test_cmd(bound_command, work.copy,
+                                     test_env=options.test_env, python=_tests_python(options),
+                                     pytest_plugins=options.pytest_plugins, deadline=options._deadline,
+                                     check_settings=check_settings, test_python=_outer_test_python(options),
+                                     runner_kind=options.runner_kind, capture_output=True,
+                                     required_test_ledger=(review_contested or (
+                                         required_ledger_enabled and required_ledger is not None
+                                         and options.runner_kind == "pytest")),
+                                     protected_test_hashes=protected_test_hashes,
+                                     original_test_parent=(work.snapshot if options.protect_tests != "all" else None),
+                                     execution_boundary=execution_boundary,
+                                     **_check_tool_option(spec))
+                observe_required_run("current", after)
+                post_check_digests = {} if candidate_file_digests is not None else None
+                post_check_digest = candidate_digest(work.copy, file_digests=post_check_digests)
+                post_check_outside = (
+                    workcopy.changes_from_digests(candidate_file_digests, post_check_digests).keys() - task_scope
+                    if task_scope and candidate_file_digests is not None and post_check_digests is not None else set())
+                if post_check_outside:
+                    dropped_paths = sorted(set(dropped_paths).union(post_check_outside))
+                    candidate_error = TASK_SCOPE_ERROR
+                if (not candidate_error and post_check_digest == digest
+                        and (post_check_digests is None or post_check_digests == candidate_file_digests)):
+                    after["candidate_sha256"] = digest
+                    if candidate_file_digests is not None:
+                        promotion_changes = _promotion_changes_for_summary(
+                            work.baseline, candidate_file_digests,
+                            schedule_witness_enabled=schedule_witness_enabled)
+                elif not candidate_error:
+                    candidate_error = CANDIDATE_CHECKS_STALE_ERROR
+            except KeyboardInterrupt:
+                cancelled = True
+
+    refused = None
+    diff_export_error = None
     try:
-        diff_export_error = _export_final_diff(work, run_dir, options._stateframe_home_identity)
+        _remaining(options)
+        try:
+            child_exit = drive(run_dir, options, printer)
+        except KeyboardInterrupt:
+            child_exit, cancelled = 130, True
+        except OSError as error:
+            raise RunError(f"could not start engine: {error}") from error
+        checkpoint = (spec.get("resume") or {}).get("checkpoint")
+        if checkpoint and checkpoint.get("status") != "skipped" and not cancelled:
+            refused = _checkpoint_refusal(run_dir, child_exit)
+            if refused is not None:
+                # No live request was sent. The caller archives this attempt and replays it.
+                return {"checkpoint_refused": refused, "child_exit_code": child_exit, "run_dir": str(run_dir)}
+    finally:
+        if refused is None:
+            active_error = sys.exc_info()[1]
+            try:
+                diff_export_error = _deliver_run_exit(
+                    run_dir, work, spec, options, printer, child_exit=child_exit, error=active_error,
+                    test_runner=(_checkpoint_test_runner(options, spec, check_settings, execution_boundary)
+                                 if test_cmd else None), settle=settle)
+            except Exception as delivery_error:
+                if active_error is not None:
+                    printer(f"warning: run delivery failed during unwind ({type(delivery_error).__name__})")
+                elif (isinstance(delivery_error, (OSError, workcopy.WorkCopyScanError))
+                      and promotion_changes is not None):
+                    printer(f"working copy report incomplete: {delivery_error}")
+                else:
+                    raise
+    test_changes = None
+    try:
         changed_files = workcopy.changed_files(work)
         if options.protect_tests in {"task", "off"}:
             test_changes = inspect_test_changes(work)
@@ -6503,6 +6876,11 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         printer(candidate_error)
     summary.update(_journal_advisories(
         run_dir, pytest_expectations=spec["environment"].get("STATEFRAME_PYTEST_EXPECTATIONS") == "on"))
+    contested = {}
+    for note in (*summary.get("contested_originals", ()), *after.get("contested_originals", ())):
+        contested[note.rpartition(": modified; pinned version fails ")[0]] = note
+    if contested:
+        summary["contested_originals"] = [contested[path] for path in sorted(contested)]
     printer(str(summary["cached_share_display"]))
     summary["problems"] = _problems_summary(run_dir, options)
     _print_problems(summary["problems"], printer, str(summary["problems"]["log_level"]))
@@ -6583,12 +6961,46 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         printer(f"delivery refused: {summary['delivery_refusal']['reason_code']}: "
                 f"{summary['delivery_refusal']['detail']}")
     if options.in_place and (changed_files or promotion_changes):
-        if summary["succeeded"]:
+        contested_headers = []
+        contested_refusal = None
+        if (options.protect_tests == "off" and after.get("contested_originals")
+                and summary["check_outcome"] == "fail"):
+            from . import contested_apply
+
+            try:
+                if (not review_contested or work.snapshot is None or candidate_file_digests is None
+                        or not bound_command):
+                    raise contested_apply.GuardFailed("G1", "contested originals lack complete pytest evidence")
+                if (summary["runtime_outcome"] != "completed" or summary["artifact"] != "saved"
+                        or candidate_error or diff_export_error):
+                    raise contested_apply.GuardFailed("G4", "candidate delivery did not pass")
+                run_check = partial(run_test_cmd, python=_tests_python(options),
+                                    pytest_plugins=options.pytest_plugins, deadline=options._deadline,
+                                    check_settings=check_settings, test_python=_outer_test_python(options),
+                                    required_test_ledger=True, execution_boundary=execution_boundary,
+                                    **_check_tool_option(spec))
+                headers = contested_apply.review(
+                    parent=work.snapshot, candidate=work.copy, original_hashes=protected_test_hashes or {},
+                    candidate_hashes=candidate_file_digests,
+                    edited={path for path, sha in authored_tests.items() if candidate_file_digests.get(path) == sha},
+                    before=before, after=after,
+                    checks=tuple((*row["public_check_paths"], *row.get("declared_check_files", ()))),
+                    python=_tests_python(options), command=bound_command, test_env=options.test_env,
+                    run_check=run_check)
+                if candidate_digest(work.copy) != digest:
+                    raise contested_apply.GuardFailed("G4", CANDIDATE_CHECKS_STALE_ERROR)
+                contested_headers = headers
+            except contested_apply.GuardFailed as error:
+                contested_refusal = str(error)
+            except (RunError, OSError, ValueError, SyntaxError, RecursionError, workcopy.WorkCopyError) as error:
+                contested_refusal = f"not applied: additional checks could not be verified (G4): {error}"
+        if summary["succeeded"] or contested_headers:
             try:
                 merged_in_place: list[str] = []
                 summary["applied_in_place"] = workcopy.apply_in_place(
                     work, merged=merged_in_place, changed=promotion_changes,
-                    candidate_file_digests=candidate_file_digests)
+                    candidate_file_digests=candidate_file_digests,
+                    **({"allow_drift_merge": False} if contested_headers else {}))
                 if merged_in_place:
                     summary["merged_in_place"] = merged_in_place
             except RunDeadlineExceeded as error:
@@ -6603,15 +7015,24 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                     _write_json_atomic(run_dir / "apply-receipt.json", {
                         "applied_files": summary["applied_in_place"],
                     })
+                    if contested_headers and summary["applied_in_place"]:
+                        summary = {"applied_with_contested_originals": contested_headers, **summary}
+                        summary["verification"] = "edited checks verified for contested-original apply"
+                        summary["exit_code"] = outcomes.exit_code(summary)
+                        summary["succeeded"] = succeeded(summary)
+                        notes = "\n".join([*contested_headers, after["tail"]])
+                        atomic_bytes(run_dir / "tests-after.txt", notes.encode("utf-8"))
                 except OSError as error:
                     raise RunError(
                         f"in-place changes were applied, but the durable receipt could not be published: "
                         f"{error}") from error
         else:
             summary["applied_in_place"] = []
-            summary["in_place_skipped"] = (
+            summary["in_place_skipped"] = contested_refusal or (
                 f"candidate not promoted: runtime={summary['runtime_outcome']}, "
                 f"checks={summary['check_outcome']}, artifact={summary['artifact']}")
+            if contested_refusal:
+                atomic_bytes(run_dir / "tests-after.txt", (contested_refusal + "\n" + after["tail"]).encode("utf-8"))
     if "hooks" in spec:
         from . import __version__, hook_host
         containment_error = None
@@ -6668,7 +7089,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         summary["hooks"] = hook_summary
         printer(f"hooks: {hook_summary['runs']} runs, {hook_summary['denied']} denied, "
                 f"{hook_summary['vetoes']} vetoes, {hook_summary['errors']} errors")
-    _write_json_atomic(run_dir / "summary.json", summary)
+    _write_json_atomic(run_dir / "summary.json", summary, sort_keys="applied_with_contested_originals" not in summary)
     removed = finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
                                  keep_run_env=options.keep_run_env, printer=printer,
                                  startup_home_identity=options._stateframe_home_identity)

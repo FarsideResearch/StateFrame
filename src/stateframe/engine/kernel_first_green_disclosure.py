@@ -1,9 +1,8 @@
 """First-green disclosure and bounded progress bookkeeping for the earlier run frame.
 
-The feature is intentionally separate from the older green-lock text and the
-older done arbiter.  With ``STATEFRAME_FIRST_GREEN_DISCLOSURE=off`` every
-public helper returns its input unchanged and the existing policies retain
-their old behavior.
+The first-green policy is separate from the older green-lock text and done
+arbiter. Witness execution uses the same volatile disclosure surface with its
+own switch.
 """
 from __future__ import annotations
 
@@ -11,8 +10,14 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
+
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 
+if TYPE_CHECKING:
+    from kernel_witness_execution import WitnessVerdict
+
+_WitnessRed = tuple["WitnessVerdict", str]
 
 MODE_ENV = "STATEFRAME_FIRST_GREEN_DISCLOSURE"
 DISCLOSURE_PREFIX = "GREEN LOCK / open counterexamples disclosure:"
@@ -49,6 +54,10 @@ def mode(environ: Mapping[str, str] | None = None) -> str:
 def enabled(runtime: object | None = None) -> bool:
     configured = getattr(runtime, "stateframe_first_green_disclosure_mode", None)
     return (configured == "on") if configured is not None else mode() == "on"
+
+
+def wire_enabled() -> bool:
+    return os.environ.get("STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE", "off").strip().lower() == "on"
 
 
 def _product_changed_from_parent(runtime: object, *, reason: str,
@@ -222,6 +231,13 @@ def decorate_test_result(runtime: object, observation: object,
     if post_green_notice:
         # re-rendered live by current_disclosure(): the open-clause count must stay current
         runtime._fgd_last_disclosure["tail"] = f"; {body}. If one remains, {ACTION_HINT}."
+    if wire_enabled():
+        from kernel_wire_delivery import carry
+
+        # Match the whole GREEN LOCK disclosure. Other notices share the prefix,
+        # and a truncated line or another revision must not settle this receipt.
+        carry("first_green_disclosure", line, marker=line, revision=key)
+        line = ""
     if live_ce:
         runtime._fgd_disclosed_open = {"revision": key, "ids": list(identifiers),
                                        "rows": rows, "capture_error": error}
@@ -232,8 +248,8 @@ def decorate_test_result(runtime: object, observation: object,
             notice = None
         if notice:
             # proactive UNVERIFIED notice in the tool reply the window opens on
-            line = line + "\n" + notice
-    return text + ("\n" if text else "") + line
+            line = f"{line}\n{notice}" if line else notice
+    return text + ("\n" if text and line else "") + line
 
 
 def _disclosure_body(identifiers: Sequence[str], rows: Sequence[Mapping[str, object]]) -> str | None:
@@ -298,6 +314,90 @@ def current_disclosure(runtime: object, frame: Mapping[str, object] | None = Non
         return (f"{DISCLOSURE_PREFIX} {green_notice_head(runtime)} at revision "
                 f"{json.dumps(str(record.get('revision')))}{tail}")
     return text if isinstance(text, str) and text else None
+
+
+def carry_witness_reds(runtime: object, messages: object, *,
+                       call_purpose: object) -> tuple[_WitnessRed, ...]:
+    """Project pending behavioral failures into this solver's volatile USER tail."""
+    from kernel_wire_delivery import SOLVER_PURPOSES
+
+    if runtime is None or not isinstance(messages, list) or call_purpose not in SOLVER_PURPOSES:
+        return ()
+    try:
+        import kernel_witness_execution as producer
+    except ModuleNotFoundError as error:
+        if error.name != "kernel_witness_execution":
+            raise
+        return ()
+    if producer.mode() != "on":
+        return ()
+
+    from kernel_wire_string_hygiene import sanitize_text
+
+    reds = tuple(
+        (verdict, sanitize_text(
+            f"[{_red_label(producer, runtime, verdict)}] obligation={verdict.obligation_id} "
+            f"node={verdict.node_id} revision={verdict.revision}\n"
+            f"This check fails on the current tree: {verdict.observation}"
+        )[0])
+        for verdict in producer.pending_product_reds(runtime) if verdict.outcome == "product_red"
+    )
+    if not reds:
+        return ()
+
+    from kernel_stateframe_framefit5 import (
+        _is_volatile_tail_message,
+        _split_host_greenfact,
+        _split_volatile_tail_content,
+        _volatile_tail_content,
+    )
+
+    tail = next((row for row in reversed(messages) if _is_volatile_tail_message(row)), None)
+    if tail is None:
+        messages.append({"role": "user", "content": "\n\n".join(text for _, text in reds)})
+    else:
+        payload, greenfact = _split_host_greenfact(_split_volatile_tail_content(tail["content"]))
+        existing = _text_parts(payload)
+        blocks = [text for _, text in reds if not any(text in part for part in existing)]
+        if blocks:
+            tail["content"] = _volatile_tail_content(payload, blocks, greenfact)
+    return reds
+
+
+def _red_label(producer: object, runtime: object, verdict: object) -> str:
+    """Generated-check label; a producer without regression tracking uses the plain one."""
+    label = getattr(producer, "red_label", None)
+    return label(runtime, verdict) if callable(label) else "generated check, failing"
+
+
+def _text_parts(content: object) -> tuple[str, ...]:
+    parts = content if isinstance(content, list) else (content,)
+    texts = (part.get("text") if isinstance(part, Mapping) else part for part in parts)
+    return tuple(text for text in texts if isinstance(text, str))
+
+
+def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRed, ...],
+                        wire: bytes, final_body: Mapping[str, object], wire_request_id: str) -> None:
+    """Settle whole red blocks only against their exact serialized USER bytes."""
+    from kernel_witness_execution import mark_delivered
+
+    user_text = tuple(text for row in final_body["messages"] if row.get("role") == "user"
+                      for text in _text_parts(row.get("content")))
+    delivered = []
+    for verdict, block in reds:
+        encoded = json.dumps(block)[1:-1].encode("ascii")
+        fields = {
+            "obligation_id": verdict.obligation_id, "node_id": verdict.node_id,
+            "receipt_id": verdict.receipt_id, "wire_request_id": wire_request_id, "bytes": len(encoded),
+        }
+        if encoded in wire and any(block in text for text in user_text):
+            delivered.append((verdict, fields))
+        else:
+            _emit_to(journal, "witness_red_shed", level="ERROR", wire_bytes=len(wire), **fields)
+    if delivered:
+        mark_delivered(runtime, tuple(verdict for verdict, _ in delivered), wire_request_id)
+        for _, fields in delivered:
+            _emit_to(journal, "witness_red_delivered", **fields)
 
 
 def identical_rerun_refused_next(runtime: object) -> bool:
@@ -506,7 +606,10 @@ def _ids(value: object) -> list[str]:
 
 
 def _emit(runtime: object, event: str, **fields: object) -> None:
-    journal = getattr(runtime, "journal", None)
+    _emit_to(getattr(runtime, "journal", None), event, **fields)
+
+
+def _emit_to(journal: object, event: str, **fields: object) -> None:
     emit = getattr(journal, "emit", None)
     if callable(emit):
         emit(event, producer="kernel_first_green_disclosure", dispatch=False, **fields)

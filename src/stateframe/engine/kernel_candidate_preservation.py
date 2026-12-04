@@ -317,19 +317,21 @@ def _receipt_rows(receipts: object) -> tuple[CheckReceipt, ...]:
                  for item in _sequence(receipts))
 
 
-def _best_receipt(rows: Iterable[CheckReceipt], definition: CheckDefinition, candidate_digest: str) -> CheckReceipt | None:
-    matches = [row for row in rows if (
-        row.check_id == definition.check_id
-        and row.candidate_digest == candidate_digest
-        and row.definition_hash == definition.definition_hash
-        and row.environment_id == definition.environment_id
-    )]
-    if not matches:
-        return None
-    return max(matches, key=lambda row: (
-        int(row.observed), int(row.result == PASS), int(row.result in PUBLIC_FAILURE_RESULTS),
-        int(bool(row.execution_id)), row.receipt_id,
-    ))
+def _receipt_key(receipt: CheckReceipt) -> tuple[str, str, str, str, str, str]:
+    # Repeated references to an execution can disagree. Deduplicate only the same outcome.
+    result = _normal_result(receipt.result) if receipt.observed else UNKNOWN
+    return (*receipt.binding, receipt.execution_id, result)
+
+
+def _check_result(rows: Iterable[CheckReceipt], definition: CheckDefinition, candidate_digest: str) -> str:
+    binding = (definition.check_id, definition.definition_hash, definition.environment_id, candidate_digest)
+    results = {_normal_result(row.result) for row in rows if row.binding == binding and row.observed}
+    # A current failure remains disqualifying even if the same check also passed.
+    if "COUNTEREXAMPLE" in results:
+        return "COUNTEREXAMPLE"
+    if FAIL in results:
+        return FAIL
+    return PASS if PASS in results else UNKNOWN
 
 
 def recoverable(
@@ -350,9 +352,7 @@ def recoverable(
     if not inventory.definitions:
         return False
     return all(
-        (receipt := _best_receipt(rows, definition, candidate.revision)) is not None
-        and receipt.result == PASS
-        and receipt.observed
+        _check_result(rows, definition, candidate.revision) == PASS
         for definition in inventory.definitions
     )
 
@@ -361,11 +361,8 @@ def evidence_vector(candidate: Candidate, receipts: object, inventory: object) -
     rows = tuple(item for item in _receipt_rows(receipts)
                  if item.run_id == candidate.run_id and item.task_id == candidate.task_id)
     definitions = CheckInventory.from_value(inventory).definitions
-    result: list[tuple[str, str]] = []
-    for definition in definitions:
-        receipt = _best_receipt(rows, definition, candidate.revision)
-        result.append((definition.check_id, receipt.result if receipt is not None else UNKNOWN))
-    return tuple(result)
+    return tuple((definition.check_id, _check_result(rows, definition, candidate.revision))
+                 for definition in definitions)
 
 
 def evidence_dominates(left: Candidate, right: Candidate, receipts: object, inventory: object) -> bool | None:
@@ -481,7 +478,7 @@ class PreservationReducer:
             raise ValueError("candidate preservation requires run_id and task_id")
         self.store = store or CheckpointStore()
         self._state = PreservationState(self.run_id, self.task_id)
-        self._receipt_keys: set[tuple[str, str, str, str, str]] = set()
+        self._receipt_keys: set[tuple[str, str, str, str, str, str]] = set()
 
     @property
     def state(self) -> PreservationState:
@@ -571,7 +568,7 @@ class PreservationReducer:
             ))
         receipts = tuple(CheckReceipt.from_value(row) for row in snapshot.get("receipts", ()) or ()
                          if isinstance(row, Mapping))
-        reducer._receipt_keys = {(*item.binding, item.execution_id) for item in receipts}
+        reducer._receipt_keys = {_receipt_key(item) for item in receipts}
         reducer._state = PreservationState(
             reducer.run_id, reducer.task_id,
             str(snapshot.get("current_revision", "")),
@@ -596,7 +593,7 @@ class PreservationReducer:
 
     def record_check(self, executed_receipt: object) -> CheckReceipt:
         receipt = executed_receipt if isinstance(executed_receipt, CheckReceipt) else CheckReceipt.from_value(executed_receipt)
-        key = (*receipt.binding, receipt.execution_id)
+        key = _receipt_key(receipt)
         if key not in self._receipt_keys:
             self._receipt_keys.add(key)
             self._state = PreservationState(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -80,10 +81,29 @@ class CompactCarrier:
     suffix: str
 
 
+@dataclass(slots=True)
+class _WireOffer:
+    sent: bool = False
+    shed: bool = False
+
+    def mark_sent(self) -> None:
+        self.sent = True
+
+
+# The first preparation freezes the decision, including an empty offer. The
+# carrier holds the panel bytes for any later preparation of the same request.
+_WIRE_REQUESTS: dict[str, _WireOffer | None] = {}
+
+
+def mode(environ: Mapping[str, object] | None = None) -> str:
+    values = os.environ if environ is None else environ
+    value = str(values.get(MODE_ENV, "off")).strip().lower()
+    return value if value in {"on", "wire"} else "off"
+
+
 def enabled(environ: Mapping[str, object] | None = None) -> bool:
     """Enable the optional panel only by explicit opt-in."""
-    values = os.environ if environ is None else environ
-    return str(values.get(MODE_ENV, "off")).strip().lower() == "on"
+    return mode(environ) != "off"
 
 
 def compact_enabled(environ: Mapping[str, object] | None = None) -> bool:
@@ -519,99 +539,106 @@ def _changed_descriptions(
 def render_remaining_sites(runtime: object, *, compact: bool = False) -> str:
     """Render current executable literal sites; return empty on uncertainty/error."""
     try:
-        owner = getattr(runtime, "owner", None)
-        root_value = getattr(owner, "root", None)
-        if root_value is None:
-            return ""
-        root = Path(root_value).resolve()
-        from kernel_obligation_assess import UnavailableEvidence
-        editable = source_window.editable_product_paths(runtime)
-        if isinstance(editable, UnavailableEvidence):
-            return ""
-        paths = tuple(
-            path for path in editable
-            if all(character.isprintable() for character in path)
-        )
-        if not paths:
-            return ""
-        parents = _parent_sources(runtime, paths)
-        patterns = _ticket_patterns(runtime, parents, paths)
-        if not patterns:
-            return ""
-
-        # Inventory each literal separately and keep only sites whose line holds the literal
-        # verbatim. On earlier run c10 the fuzzy "HTTP/1.1" pattern matched 39 unrelated lines,
-        # hit the shared site cap and blanked the panel, http2=True included. A noisy literal now drops
-        # only itself.
-        grouped: dict[str, list[source_window.Site]] = {}
-        for literal in patterns:
-            literal_sites = source_window.literal_site_inventory(
-                root, paths, (literal,), journal=getattr(runtime, "journal", None))
-            if isinstance(literal_sites, UnavailableEvidence):
-                return ""
-            if len(literal_sites) >= source_window._MAX_SITES:
-                continue
-            grouped[literal] = [
-                site for site in literal_sites
-                if site.role == "executable" and literal in str(site.text)
-            ]
-        patterns = tuple(literal for literal in patterns if literal in grouped)
-
-        current_sources = {path: _read_source(root, path) for path in parents}
-        if compact and (len(paths) < 2 or any(
-                path not in parents or current_sources.get(path) is None for path in paths)):
-            return ""
-        candidate_paths = {site.path for sites in grouped.values() for site in sites}
-        changed_lines_by_path: dict[str, frozenset[int]] = {}
-        for path in candidate_paths:
-            parent = parents.get(path)
-            current = current_sources.get(path)
-            if parent is not None and current is not None:
-                changed_lines_by_path[path] = source_window.changed_lines(parent, current)
-        grouped = {
-            literal: [
-                site for site in sites
-                if site.path in changed_lines_by_path
-                and site.line not in changed_lines_by_path[site.path]
-            ]
-            for literal, sites in grouped.items()
-        }
-        panels: list[str] = []
-        for literal in patterns:
-            sites = grouped[literal]
-            if not sites:
-                continue
-
-            parent_pattern = source_window._literal_pattern(literal)
-            parent_site_lines = _parent_matches(parents, paths, parent_pattern)
-            parent_counts = {path: len(lines) for path, lines in parent_site_lines.items()}
-            current_counts: dict[str, int] = {}
-            for site in sites:
-                current_counts[site.path] = current_counts.get(site.path, 0) + 1
-            if compact:
-                # Count executable matches on edited lines too; the compact hint
-                # is useful only when another literal site made real progress.
-                if not any(
-                        (parents[path] == "" and bool(current_sources[path]))
-                        or len(_source_matches(path, current_sources[path], parent_pattern))
-                        < parent_counts.get(path, 0)
-                        for path in paths):
-                    continue
-                site = sites[0]
-                current = current_sources.get(site.path)
-                if current is None or site.revision != source_window._digest(current):
-                    return ""
-                return f"{_COMPACT_PREFIX}{site.path}:{site.line}"
-            locations = ", ".join(f"{site.path}:{site.line}" for site in sites)
-            changed = _changed_descriptions(
-                parents, paths, parent_counts, current_counts, current_sources)
-            panels.append(
-                f"\n[host] Ticket sites still containing {literal}: {locations}. "
-                f"Sites already changed: {changed}."
-            )
-        return "".join(panels)
+        return _render_remaining_sites(runtime, compact=compact)[0]
     except Exception:
         return ""
+
+
+def _render_remaining_sites(runtime: object, *, compact: bool = False) -> tuple[str, int]:
+    """Render the panel and count its sites in the same workspace scan."""
+    owner = getattr(runtime, "owner", None)
+    root_value = getattr(owner, "root", None)
+    if root_value is None:
+        return "", 0
+    root = Path(root_value).resolve()
+    from kernel_obligation_assess import UnavailableEvidence
+    editable = source_window.editable_product_paths(runtime)
+    if isinstance(editable, UnavailableEvidence):
+        return "", 0
+    paths = tuple(
+        path for path in editable
+        if all(character.isprintable() for character in path)
+    )
+    if not paths:
+        return "", 0
+    parents = _parent_sources(runtime, paths)
+    patterns = _ticket_patterns(runtime, parents, paths)
+    if not patterns:
+        return "", 0
+
+    # Inventory each literal separately and keep only sites whose line holds the literal
+    # verbatim. On earlier run c10 the fuzzy "HTTP/1.1" pattern matched 39 unrelated lines,
+    # hit the shared site cap and blanked the panel, http2=True included. A noisy literal now drops
+    # only itself.
+    grouped: dict[str, list[source_window.Site]] = {}
+    for literal in patterns:
+        literal_sites = source_window.literal_site_inventory(
+            root, paths, (literal,), journal=getattr(runtime, "journal", None))
+        if isinstance(literal_sites, UnavailableEvidence):
+            return "", 0
+        if len(literal_sites) >= source_window._MAX_SITES:
+            continue
+        grouped[literal] = [
+            site for site in literal_sites
+            if site.role == "executable" and literal in str(site.text)
+        ]
+    patterns = tuple(literal for literal in patterns if literal in grouped)
+
+    current_sources = {path: _read_source(root, path) for path in parents}
+    if compact and (len(paths) < 2 or any(
+            path not in parents or current_sources.get(path) is None for path in paths)):
+        return "", 0
+    candidate_paths = {site.path for sites in grouped.values() for site in sites}
+    changed_lines_by_path: dict[str, frozenset[int]] = {}
+    for path in candidate_paths:
+        parent = parents.get(path)
+        current = current_sources.get(path)
+        if parent is not None and current is not None:
+            changed_lines_by_path[path] = source_window.changed_lines(parent, current)
+    grouped = {
+        literal: [
+            site for site in sites
+            if site.path in changed_lines_by_path
+            and site.line not in changed_lines_by_path[site.path]
+        ]
+        for literal, sites in grouped.items()
+    }
+    panels: list[str] = []
+    site_count = 0
+    for literal in patterns:
+        sites = grouped[literal]
+        if not sites:
+            continue
+
+        parent_pattern = source_window._literal_pattern(literal)
+        parent_site_lines = _parent_matches(parents, paths, parent_pattern)
+        parent_counts = {path: len(lines) for path, lines in parent_site_lines.items()}
+        current_counts: dict[str, int] = {}
+        for site in sites:
+            current_counts[site.path] = current_counts.get(site.path, 0) + 1
+        if compact:
+            # Count executable matches on edited lines too; the compact hint
+            # is useful only when another literal site made real progress.
+            if not any(
+                    (parents[path] == "" and bool(current_sources[path]))
+                    or len(_source_matches(path, current_sources[path], parent_pattern))
+                    < parent_counts.get(path, 0)
+                    for path in paths):
+                continue
+            site = sites[0]
+            current = current_sources.get(site.path)
+            if current is None or site.revision != source_window._digest(current):
+                return "", 0
+            return f"{_COMPACT_PREFIX}{site.path}:{site.line}", 1
+        site_count += len(sites)
+        locations = ", ".join(f"{site.path}:{site.line}" for site in sites)
+        changed = _changed_descriptions(
+            parents, paths, parent_counts, current_counts, current_sources)
+        panels.append(
+            f"\n[host] Ticket sites still containing {literal}: {locations}. "
+            f"Sites already changed: {changed}."
+        )
+    return "".join(panels), site_count
 
 
 def _strip_panel_suffix(content: str) -> str:
@@ -742,7 +769,7 @@ def maybe_append_remaining_sites(
         environ: Mapping[str, object] | None = None,
 ) -> bool:
     """Replace the prior panel on the last tool result, failing open on all errors."""
-    if not enabled(environ) or not isinstance(messages, list):
+    if mode(environ) != "on" or not isinstance(messages, list):
         return False
     try:
         matching = [
@@ -766,6 +793,96 @@ def maybe_append_remaining_sites(
         return False
 
 
+def _record_wire_failure(journal: object, request_id: str, error: Exception) -> None:
+    # The panel is advisory. Even a failed journal write must leave the solver send intact.
+    error_type = type(error).__name__
+    try:
+        journal.emit("remaining_sites_failed", dispatch=False, request_id=request_id,
+                     error_type=error_type)
+    except Exception:  # noqa: BLE001 - a broken journal falls back to a sanitized log
+        logging.getLogger(__name__).warning(
+            "remaining_sites_failed request_id=%s error_type=%s", request_id, error_type)
+
+
+def _emit_wire_shed(journal: object, request_id: str, reason: str) -> None:
+    journal.emit("remaining_sites_shed", dispatch=False, request_id=request_id, reason=reason)
+
+
+def shed_wire_offer(request_id: str, *, journal: object, reason: str) -> None:
+    """Record an undelivered offer once while keeping its frozen retry bytes."""
+    offer = _WIRE_REQUESTS.get(request_id)
+    if offer is None or offer.sent or offer.shed:
+        return
+    offer.shed = True
+    try:
+        _emit_wire_shed(journal, request_id, reason)
+    except Exception as error:  # noqa: BLE001 - advisory bookkeeping must allow the send to proceed
+        _record_wire_failure(journal, request_id, error)
+
+
+def offer_on_wire(runtime: object, *, request_id: str, call_purpose: object, journal: object) -> None:
+    """Freeze the panel decision for this request and register its delivery receipt."""
+    try:
+        from kernel_requirement_recheck import _green_now
+        from kernel_wire_delivery import SOLVER_PURPOSES, carry
+
+        if (mode() != "wire" or not request_id or call_purpose not in SOLVER_PURPOSES
+                or request_id in _WIRE_REQUESTS):
+            return
+        _WIRE_REQUESTS[request_id] = None
+        if not _green_now(runtime):
+            _emit_wire_shed(journal, request_id, "not_green")
+            return
+        panel, sites = _render_remaining_sites(runtime)
+        panel = panel.strip()
+        if not panel:
+            _emit_wire_shed(journal, request_id, "empty")
+            return
+
+        offer = _WireOffer()
+        receipt = carry(name="remaining_sites", text=panel, request_id=request_id,
+                        on_delivery=offer.mark_sent, sites=sites)
+        if receipt is None:
+            _emit_wire_shed(journal, request_id, "carrier_refused")
+            return
+        previous_id = next(
+            (key for key in reversed(_WIRE_REQUESTS) if _WIRE_REQUESTS[key] is not None),
+            None,
+        )
+        _WIRE_REQUESTS[request_id] = offer
+        if previous_id is not None:
+            shed_wire_offer(previous_id, journal=journal, reason="superseded")
+        journal.emit("remaining_sites_carried", dispatch=False, request_id=request_id,
+                     sites=sites, bytes=receipt.content_bytes)
+    except Exception as error:  # noqa: BLE001 - advisory evidence must allow the solver request to proceed
+        _record_wire_failure(journal, request_id, error)
+
+
+def wire_mode_selected() -> bool:
+    """True when STATEFRAME_REMAINING_SITES selects final-wire delivery."""
+    return mode() == "wire"
+
+
+def offer_on_wire_guarded(runtime: object, *, request_id: str, call_purpose: object, journal: object) -> None:
+    """Run offer_on_wire; any failure, import errors included, is journaled instead of passing silently."""
+    try:
+        offer_on_wire(runtime, request_id=request_id, call_purpose=call_purpose, journal=journal)
+    except Exception as error:  # noqa: BLE001 - advisory evidence must allow the solver request to proceed
+        _record_wire_failure(journal, request_id, error)
+
+
+def append_wire_offer(messages: object, *, request_id: str, call_purpose: object, journal: object) -> None:
+    """Use the same carrier on sends that bypass qualified request allocation."""
+    if _WIRE_REQUESTS.get(request_id) is None:
+        return
+    try:
+        from kernel_wire_delivery import append_carried
+
+        append_carried(messages, request_id=request_id, call_purpose=call_purpose, journal=journal)
+    except Exception as error:  # noqa: BLE001 - the optional panel must allow the send to proceed
+        _record_wire_failure(journal, request_id, error)
+
+
 __all__ = [
     "COMPACT_MODE_ENV",
     "CompactCarrier",
@@ -780,6 +897,8 @@ __all__ = [
     "enabled",
     "fits_working_set",
     "green_nag_enabled",
+    "offer_on_wire_guarded",
+    "wire_mode_selected",
     "inventory_ticket_sites",
     "maybe_append_remaining_sites",
     "record_green_nag_decision",

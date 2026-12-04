@@ -42,6 +42,23 @@ def is_test_file(path: str, *, include_shell_checks: bool = True) -> bool:
                for pattern in TEST_PATTERNS if include_shell_checks or pattern != "check*.sh")
 
 
+def original_test_paths(root: Path, paths: Iterable[str], *, kind: str = "pytest",
+                        checks: Iterable[str] = (), extra_patterns: tuple[str, ...] = (),
+                        command: tuple[str, ...] = ()) -> set[str]:
+    """Identify original tests from the starting tree, independent of the selected checks."""
+    paths = tuple(paths)
+    tests = {path for path in paths if is_test_file(path)}
+    tests.update(checks)
+    if kind == "pytest":
+        tests.update(discover_pytest_paths(paths, repo=root))
+        tests.update(judging_test_paths(paths, command, ()))
+    else:
+        # Generic runner configuration can also be product code, e.g. package.json.
+        tests.update(protected_paths(paths, kind="pytest", extra_patterns=extra_patterns))
+        tests.update(_command_check_paths(command))
+    return tests.intersection(paths)
+
+
 def is_pytest_test_file(path: str) -> bool:
     """Whether the basename matches pytest's conventional test-module patterns."""
     return is_runnable_pytest_file(path, PYTEST_DISCOVERY_PATTERNS)
@@ -668,7 +685,6 @@ def protected_paths(paths: list[str] | tuple[str, ...], *, kind: str,
     """Match original files only; explicit command scripts and test configs stay immutable."""
     patterns = (*(PYTEST_PATTERNS if kind == "pytest" else GENERIC_PATTERNS),
                 *extra_patterns)
-    available = set(paths)
     protected = set()
     for path in paths:
         name = PurePosixPath(path).name
@@ -676,15 +692,17 @@ def protected_paths(paths: list[str] | tuple[str, ...], *, kind: str,
                 else fnmatch.fnmatchcase(name, pattern)) for pattern in patterns):
             protected.add(path)
     if kind == "generic":
-        if command:
-            executable = command[0].removeprefix("./")
-            if executable in available:
-                protected.add(executable)
-            if len(command) > 1 and PurePosixPath(command[0]).name in {"sh", "bash"}:
-                script = command[1].removeprefix("./")
-                if script in available:
-                    protected.add(script)
+        protected.update(set(paths).intersection(_command_check_paths(command)))
     return tuple(sorted(protected))
+
+
+def _command_check_paths(command: tuple[str, ...]) -> tuple[str, ...]:
+    if not command:
+        return ()
+    executable = command[0].removeprefix("./")
+    if len(command) > 1 and PurePosixPath(executable).name in {"sh", "bash"}:
+        return executable, command[1].removeprefix("./")
+    return (executable,)
 
 
 def pytest_plugin_modules(repo: Path, paths: tuple[str, ...] | list[str]) -> tuple[str, ...]:

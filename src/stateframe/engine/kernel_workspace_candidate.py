@@ -138,7 +138,7 @@ def write_mirror(path: Path, raw: bytes) -> None:
         try:
             os.link(temporary, path, follow_symlinks=False)
         except FileExistsError:
-            if read_mirror(path) != raw:
+            if read_mirror(path, limit=len(raw)) != raw:
                 raise ValueError("workspace boundary was captured twice with different contents") from None
         checkpoint._fsync_dir(path.parent)
     finally:
@@ -227,6 +227,17 @@ def read_candidate(run: Path, boundary: Path, *, parent: Path) -> Candidate:
     with store.lease() as lease:
         candidate, _projection = _open_candidate(run, boundary, lease, _namespace(store))
     return candidate
+
+
+def promote_candidate(run: Path, source: Path, destination: Path) -> None:
+    """Publish the retained proposal's authenticated tree pair at the final boundary."""
+    from kernel_workspace_refs import open_run_store
+
+    store = open_run_store(run)
+    with store.lease() as lease:
+        candidate, projection = _open_candidate(run, source, lease, _namespace(store))
+        save_candidate(lease, _key(run, "proposal", destination.stem), candidate,
+                       projection=projection, destination=destination)
 
 
 def relative(name: object) -> tuple[bytes, ...]:

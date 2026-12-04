@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-import hashlib
 import json
 import math
 import os
@@ -134,6 +133,7 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
         check_settings: dict[str, str] | None = None,
         required_test_ledger: bool = False,
         protected_test_hashes: dict[str, str] | None = None,
+        original_test_parent: Path | None = None,
         execution_boundary: dict[str, object] | None = None,
         check_tool_root: str | None = None) -> dict[str, object]:
     """Copy and check with progress supervision and bounded IPC.
@@ -185,8 +185,10 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
                 break
     if boundary_record is not None and boundary_record.get("backend") == "container":
         spec["execution_boundary"] = boundary_record
-        if protected_test_hashes:
-            spec["protected_test_hashes"] = dict(protected_test_hashes)
+    if protected_test_hashes:
+        spec["protected_test_hashes"] = dict(protected_test_hashes)
+        if original_test_parent is not None:
+            spec["original_test_parent"] = str(original_test_parent.resolve())
     env = {key: os.environ[key] for key in PASS_ENV if key in os.environ}
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -504,6 +506,8 @@ def _helper() -> int:
     import kernel_reason_log as _reason_log
     import kernel_execution_policy as policy
     from kernel_check_receipts import sandbox_open_denial
+    from kernel_original_tests import (check_copy_ignore, contested_note, generic_failures,
+                                       overlay_original_tests, pytest_failures, report_failures)
 
     spawned = None
     scratch = None
@@ -549,10 +553,23 @@ def _helper() -> int:
             progress.advance("copy", max(1, os.stat(destination).st_size))
             return copied
 
-        shutil.copytree(spec["cwd"], copy, symlinks=True, copy_function=copy_file)
+        parent = spec.get("original_test_parent")
+        shutil.copytree(spec["cwd"], copy, symlinks=True, copy_function=copy_file,
+                        ignore=check_copy_ignore if parent is not None else None)
         progress.advance("copy")
+        expected = spec.get("protected_test_hashes", {})
+        edited = overlay_original_tests(copy, expected, parent=Path(parent)) if parent is not None else ()
+        tampered = _protected_test_tampering(copy, expected)
+        if tampered:
+            print(json.dumps({"result": {
+                "exit_code": None, "passed": False, "timed_out": False,
+                "execution_complete": False, "reached_observation": False,
+                "protected_test_tampered": tampered,
+                "tail": "ORIGINAL_TESTS_CHANGED: " + ", ".join(tampered),
+            }}), flush=True)
+            return 0
         check_command = shlex.split(spec["command"])
-        if spec.get("required_test_ledger") is True and spec.get("runner_kind") == "pytest":
+        if (spec.get("required_test_ledger") is True or edited) and spec["runner_kind"] == "pytest":
             try:
                 report_directory = copy / ".test-tmp"
                 if report_directory.is_symlink():
@@ -624,6 +641,18 @@ def _helper() -> int:
                 raise OuterCheckError("sandbox unavailable: " + result.completed.stderr[:1000])
         tampered = _protected_test_tampering(copy, spec.get("protected_test_hashes", {}))
         output = (result.completed.stdout + result.completed.stderr).encode("utf-8")
+        notes = []
+        if edited and not tampered and execution_stop is None and not result.timed_out:
+            code = result.completed.returncode
+            combined = result.completed.stdout + "\n" + result.completed.stderr
+            if spec["runner_kind"] == "pytest":
+                failures = (
+                    report_failures(required_report["outcomes"], edited) if required_report["complete"]
+                    else pytest_failures(combined, edited) if code in {1, 2} else {})
+            else:
+                failures = (generic_failures(combined, edited, shlex.split(spec["command"]))
+                            if code not in {0, 126, 127} else {})
+            notes = [contested_note(path, count) for path, count in sorted(failures.items())]
         if tampered:
             output += ("\nDETECTED PROTECTED_TEST_TAMPERED: post-command hash changed for "
                        + ", ".join(tampered)).encode("utf-8")
@@ -636,6 +665,9 @@ def _helper() -> int:
                    "execution_stop": execution_stop}
         if tampered:
             payload["protected_test_tampered"] = tampered
+        if notes:
+            payload["contested_originals"] = notes
+            payload["tail"] += "\n" + "\n".join(notes)
         if execution_stop is not None:
             payload.update(outcome=execution_stop_outcome(execution_stop), termination_reason=execution_stop["cause"],
                            execution_complete=False, reached_observation=False)
@@ -687,26 +719,17 @@ def _helper() -> int:
 
 
 def _protected_test_tampering(root: Path, expected: object) -> list[str]:
+    if __package__:
+        from .engine.kernel_original_tests import changed_original_tests
+    else:
+        from kernel_original_tests import changed_original_tests
+
     if not isinstance(expected, dict):
         raise OuterCheckError("invalid protected test hashes")
-    tampered = []
-    for relative, digest in expected.items():
-        path = Path(relative) if isinstance(relative, str) else Path("/")
-        if (not isinstance(relative, str) or path.is_absolute() or ".." in path.parts
-                or path.as_posix() != relative or not re.fullmatch(r"[0-9a-f]{64}", str(digest))):
-            raise OuterCheckError("invalid protected test hashes")
-        actual = None
-        try:
-            with os.fdopen(os.open(root / path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                                   | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        except OSError:
-            actual = None
-        if actual != digest:
-            tampered.append(relative)
-    return sorted(tampered)
+    try:
+        return changed_original_tests(root.resolve(), expected)
+    except (TypeError, ValueError) as error:
+        raise OuterCheckError("invalid protected test hashes") from error
 
 
 if __name__ == "__main__":

@@ -158,8 +158,6 @@ def sealed_subframe(tmp_path, monkeypatch):
                         lambda *a, **k: {"status": "COMPLETE", "proof_status": "VERIFIED"})
     monkeypatch.setattr("kernel_frame_source_snapshot.verify_source_coverage_claims",
                         lambda *a, **k: None)
-    monkeypatch.setattr("kernel_frame_optional_allocation.selection_from_frame",
-                        lambda *a, **k: ({}, {}))
     monkeypatch.setattr("kernel_final_wire_budget.reconcile_frozen_budget",
                         lambda *a, **k: {"max_request_bytes": 100_000, "max_prompt_tokens": 50_000,
                                          "measure_method": "test"})
@@ -181,8 +179,11 @@ def sealed_subframe(tmp_path, monkeypatch):
 
     monkeypatch.setattr(QualifiedRequest, "validate", validate)
 
-    def run():
-        return build_qualified_request(capture, runtime, copy.deepcopy(body),
+    def run(*, newest_user_suffix=()):
+        request = copy.deepcopy(body)
+        request["messages"][-1:-1] = newest_user_suffix
+        capture._framefit5_newest_user_suffix = newest_user_suffix
+        return build_qualified_request(capture, runtime, request,
                                        endpoint="http://local/v1", key="")
     return run, runtime, capture, spec, validated
 
@@ -199,6 +200,30 @@ def test_live_host_frame_carries_the_sealed_owner_protocol(sealed_subframe):
     live = runtime._framefit_action_context["framefit5"]["owner_protocol"]
     assert live == frame["owner_protocol"]
     _assert_live_authority(runtime, json.loads(record.wire)["messages"], spec)
+
+
+def test_subframe_seals_carried_receipt_without_displacing_newest_user_turn(sealed_subframe):
+    import kernel_wire_delivery as wire_delivery
+    from kernel_cache_layout_view import semantic_messages
+    from kernel_stateframe_framefit5 import _validated_exchange_and_volatile_tail
+
+    run, _, _, _, _ = sealed_subframe
+    suffix = [{"role": "user", "content": "Keep the original pricing rule."}]
+    receipt = {"role": "user", "content": "Cite this receipt for the latest check."}
+    wire_delivery.reset()
+    wire_delivery.reset_carry()
+    try:
+        wire_delivery.carry("jit_clearing_lines", receipt["content"])
+        record = run(newest_user_suffix=suffix)
+    finally:
+        wire_delivery.reset()
+        wire_delivery.reset_carry()
+
+    messages = semantic_messages(json.loads(record.wire)["messages"])
+    _, exchange_start, _ = _validated_exchange_and_volatile_tail(messages)
+    assert messages[exchange_start - len(suffix):exchange_start] == suffix
+    assert messages.index(receipt) < exchange_start - len(suffix)
+    assert messages.count(receipt) == 1
 
 
 def test_schema_only_owner_protocol_recovers_serialized_continuation_limits():

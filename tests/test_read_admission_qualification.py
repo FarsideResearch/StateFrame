@@ -64,7 +64,42 @@ def seal_fixture(tmp_path, monkeypatch, *, identity_content=None, wire_truth=Fal
     return capture, rt, body, plan, journal, tools
 
 
-def seal_case(tmp_path, monkeypatch, scenario):
+def test_jit_carrier_preserves_newest_user_turn_without_micrograph(tmp_path, monkeypatch):
+    import kernel_wire_delivery as wire
+    from kernel_request_evidence_closure import SpanNeed
+    from kernel_request_source_window import source_revision
+
+    capture, runtime, body, plan, _, _ = seal_fixture(tmp_path, monkeypatch)
+    path, source = "sample.py", "VALUE = 1\n"
+    (tmp_path / path).write_text(source)
+    unit = SpanNeed(path, 1, 1, "target", "owned source", 0).as_dict()
+    unit["unit_handle"] = "sample:1"
+    plan.update(paths=[path], units=[unit], source_contents={path: source},
+                revisions={path: source_revision(source)})
+    newest = {"role": "user", "content": "Continue from the completed edit."}
+    body["messages"].insert(-1, newest)
+    capture._framefit5_semantic_messages = [*body["messages"][:2], newest]
+    capture._framefit5_newest_user_suffix = (newest,)
+    clearing = {"role": "user", "content": "[JIT clearing lines] Recheck the affected behavior."}
+    assert getattr(runtime, "_mg_slot_state", None) is None
+
+    wire.reset()
+    wire.reset_carry()
+    try:
+        wire.carry("jit_clearing_lines", clearing["content"])
+        record = build_qualified_request(capture, runtime, body, endpoint="http://local/v1", key="")
+        messages = record.body["messages"]
+        assert messages.count(clearing) == 1
+        assert messages.count(newest) == 1
+        assert messages.index(clearing) < messages.index(newest)
+        assert verify_certificate(record.wire, capture._working_set_certificate)
+        record.validate(capture, runtime)
+    finally:
+        wire.reset()
+        wire.reset_carry()
+
+
+def seal_case(tmp_path, monkeypatch, scenario, *, newest_user_suffix=()):
     capture, rt, body, plan, journal, tools = seal_fixture(tmp_path, monkeypatch)
     contents = {"giant.py": ("# " + "λ" * 100 + "\n") * 100}
     if scenario == "K2":
@@ -107,6 +142,9 @@ def seal_case(tmp_path, monkeypatch, scenario):
         plan["revisions"][path] = identity.revision
         plan["source_contents"][path] = contents[path]
     body["messages"][-1:-1] = [{"role": "assistant", "content": None, "tool_calls": calls}, *replies]
+    if newest_user_suffix:
+        body["messages"][-1:-1] = newest_user_suffix
+        capture._framefit5_newest_user_suffix = tuple(newest_user_suffix)
     record = build_qualified_request(capture, rt, body, endpoint="http://local/v1", key="")
     assert capture.qualified_request is record
     assert record.wire == json.dumps(record.body).encode()
@@ -125,3 +163,27 @@ def seal_case(tmp_path, monkeypatch, scenario):
 @pytest.mark.parametrize("scenario", ["K1", "K2"])
 def test_reads_reach_seal(tmp_path, monkeypatch, scenario):
     seal_case(tmp_path, monkeypatch, scenario)
+
+
+def test_carried_clearing_line_preserves_user_suffix_without_micrograph(tmp_path, monkeypatch):
+    from kernel_wire_delivery import carry, reset, reset_carry
+
+    suffix = {"role": "user", "content": "Keep the latest user instruction intact."}
+    line = "Clearing line from the preceding check."
+    reset()
+    reset_carry()
+    try:
+        carry("jit_clearing_lines", line)
+        record, capture, runtime = seal_case(tmp_path, monkeypatch, "K1", newest_user_suffix=(suffix,))
+    finally:
+        reset()
+        reset_carry()
+
+    messages = json.loads(record.wire)["messages"]
+    carrier = {"role": "user", "content": line}
+    assert not hasattr(runtime, "_mg_slot_state")
+    assert messages.count(carrier) == 1
+    assert messages.index(carrier) < messages.index(suffix)
+    assert verify_certificate(record.wire, capture._working_set_certificate)
+    assert not any(json.loads(row)["kind"] == "guaranteed_floor_recovery"
+                   for row in capture.journal.path.read_bytes().splitlines())

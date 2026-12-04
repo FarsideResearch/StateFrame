@@ -246,6 +246,39 @@ def test_prepare_snapshot_failure_is_a_typed_suspension(tmp_path, monkeypatch, r
     assert getattr(capture, "qualified_request", None) is None
 
 
+def test_clearing_line_preserves_the_captured_user_suffix(tmp_path, monkeypatch):
+    import kernel_wire_delivery as wire
+    from kernel_final_wire_allocation import build_qualified_request
+    from kernel_working_set_snapshot import freeze_preparation
+
+    capture, runtime, body, _, _, _ = seal_fixture(tmp_path, monkeypatch)
+    advisory = {"role": "user", "content": "The product change is ready for review."}
+    capture._framefit5_semantic_messages = [*body["messages"][:2], advisory]
+    capture._framefit5_newest_user_suffix = (advisory,)
+    # The shipped clearing line uses the carrier even with micrograph edges off.
+    notice = {"role": "user", "content": "Public checks are green. Submit the candidate."}
+
+    class FrozenRequest(Exception):
+        pass
+
+    def freeze_candidate(candidate, context, prepared, **_):
+        freeze_preparation(prepared, context, request_id=candidate.request_id, byte_cap=12_000)
+        rows = prepared["messages"]
+        assert rows.index(notice) + 1 == rows.index(advisory)
+        raise FrozenRequest
+
+    monkeypatch.setattr(live, "prepare_live", freeze_candidate)
+    wire.reset()
+    wire.reset_carry()
+    try:
+        wire.carry("jit_clearing_lines", notice["content"], line_kind="completion_route")
+        with pytest.raises(FrozenRequest):
+            build_qualified_request(capture, runtime, body, endpoint="http://local/v1", key="")
+    finally:
+        wire.reset()
+        wire.reset_carry()
+
+
 def test_prepare_contract_failure_is_a_typed_suspension(tmp_path, monkeypatch):
     """A plain ValueError from freeze_preparation is PREPARATION_CONTRACT_FAILURE, not ERR."""
     from kernel_final_wire_allocation import build_qualified_request

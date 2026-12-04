@@ -5,7 +5,7 @@ uses provider-origin health probes during the wait instead of a first-byte timeo
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import datetime as _datetime
 import email.utils
 import errno
@@ -33,7 +33,11 @@ from typing import TypeVar
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_ERROR_BYTES = 8 * 1024
 # The child reads at most 64 KiB of JSON; re-encoding can escape each byte sixfold.
-_MAX_PROBE_RESPONSE_BYTES = 6 * 65536 + 128
+# Per-path JSON body caps for capability probes. A loaded llama.cpp server with many
+# slots answers /slots with a large list; truncating it would read as "not llama.cpp".
+PROBE_JSON_BODY_LIMITS = {"/props": 65536, "/slots": 4 << 20}
+# The child re-serializes the parsed body, so leave room for escaping growth.
+_MAX_PROBE_RESPONSE_BYTES = max(6 * 65536, 2 * max(PROBE_JSON_BODY_LIMITS.values())) + 128
 RELAY_ERROR_LABELS = frozenset({
     "upstream_reset", "upstream_timeout", "upstream_refused", "upstream_error",
     "downstream_disconnect", "relay_wall_cap", "relay_ttft_timeout",
@@ -392,9 +396,10 @@ def _provider_probe_json_response(origin: tuple[str, str, int | None], path: str
         connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         status = response.status
-        raw = response.read(65537)
+        limit = PROBE_JSON_BODY_LIMITS.get(path, 65536)
+        raw = response.read(limit + 1)
         response.close()
-        if len(raw) > 65536:
+        if len(raw) > limit:
             return [status, None]
         if status != 200:
             return [status, None]
@@ -484,8 +489,25 @@ def last_probe_error() -> str | None:
     return getattr(_PROBE_STATE, "error", None)
 
 
+PROBE_TIMEOUT_ENV = "STATEFRAME_PROVIDER_PROBE_TIMEOUT_S"
+# A loaded llama.cpp server can take several seconds to answer /props or /slots.
+# Slow is healthy: only a definite answer (an HTTP status or a malformed body) can
+# prove a capability missing, so one attempt waits this long before it is a timeout.
+DEFAULT_PROBE_TIMEOUT_S = 30.0
+
+
+def probe_timeout_s(environ: Mapping[str, str] | None = None) -> float:
+    """Per-attempt capability probe timeout; an invalid or out-of-range value uses the default."""
+    raw = str((os.environ if environ is None else environ).get(PROBE_TIMEOUT_ENV, "")).strip()
+    try:
+        value = float(raw) if raw else DEFAULT_PROBE_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_PROBE_TIMEOUT_S
+    return value if 0 < value <= 600 else DEFAULT_PROBE_TIMEOUT_S
+
+
 def bounded_json_probe(endpoint: str, key: str, path: str, *,
-                       timeout: float = 2.0,
+                       timeout: float | None = None,
                        deadline: float | None = None) -> tuple[int, object] | None:
     """Probe the request origin in the existing killable child with a hard deadline.
 
@@ -496,7 +518,7 @@ def bounded_json_probe(endpoint: str, key: str, path: str, *,
     origin = _provider_probe_origin(endpoint)
     if origin is None or path not in {"/props", "/slots"}:
         return None
-    stop_at = time.monotonic() + timeout
+    stop_at = time.monotonic() + (probe_timeout_s() if timeout is None else timeout)
     if deadline is not None:
         stop_at = min(stop_at, deadline)
     if stop_at <= time.monotonic():

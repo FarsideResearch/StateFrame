@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 MODE_ENV = "STATEFRAME_BIND_QUANTITY"
 OPERATOR = "BIND_QUANTITY"
-MAX_REASONING_BUDGET = 1024
+MAX_OUTPUT_TOKENS = 1024
 FINDINGS_TOKEN_CAP = 400
 _STATUS_VALUES = {
     "ANSWERED", "UNKNOWN", "NEEDS_EVIDENCE", "NEEDS_JOINT_CONTEXT",
@@ -247,7 +247,7 @@ def compile_packet(*, brief: str, source: str, symbol: str, path: str = "",
         "contradictions": [],
         "resources": {
             "request_count_ceiling": 2,
-            "reasoning_tokens_per_request_ceiling": MAX_REASONING_BUDGET,
+            "reasoning_tokens_per_request_ceiling": MAX_OUTPUT_TOKENS,
             "format_repair_ceiling": 1,
         },
         "output_contract": OUTPUT_CONTRACT,
@@ -277,33 +277,19 @@ def _packet_messages(packet: Mapping[str, object], malformed: str | None = None)
     return messages
 
 
-def configure_operator_request(body: dict) -> dict:
-    """Use the existing budget configurator, then enforce this request's hard cap."""
-    try:
-        from kernel_step_contract import configure_reasoning_budget
-    except ImportError:
-        configure_reasoning_budget = None
-    if configure_reasoning_budget is not None:
-        configure_reasoning_budget(body)
-    raw = body.get("reasoning_budget_tokens")
-    if type(raw) is not int or raw < 0 or raw > MAX_REASONING_BUDGET:
-        body["reasoning_budget_tokens"] = MAX_REASONING_BUDGET
-    body["reasoning_budget_tokens"] = min(
-        MAX_REASONING_BUDGET, int(body["reasoning_budget_tokens"]))
-    return body
-
-
 def build_request_body(packet: Mapping[str, object], *, model: str,
                        temperature: float = 0.0, malformed: str | None = None) -> dict:
     """Build the no-tools JSON-object provider request."""
+    from kernel_step_contract import configure_reasoning_budget
+
     body = {
         "model": model,
         "messages": _packet_messages(packet, malformed),
-        "max_tokens": MAX_REASONING_BUDGET,
+        "max_tokens": MAX_OUTPUT_TOKENS,
         "temperature": temperature,
         "response_format": {"type": "json_object"},
     }
-    configure_operator_request(body)
+    configure_reasoning_budget(body, key="bind_quantity_reasoning_budget_tokens")
     body.pop("tools", None)
     body.pop("tool_choice", None)
     body.pop("parallel_tool_calls", None)
@@ -893,7 +879,7 @@ def _usage(result: object, body: Mapping[str, object], meta: Mapping[str, object
     else:
         prompt_basis = "backend"
     if type(completion) is not int or completion < 0:
-        completion = MAX_REASONING_BUDGET
+        completion = MAX_OUTPUT_TOKENS
         completion_basis = "reserved_ceiling"
     else:
         completion_basis = "backend"
@@ -1153,7 +1139,7 @@ def _format_units(units: object) -> str:
 
 __all__ = [
     "BindQuantityError", "BindQuantityParseError", "FINDINGS_TOKEN_CAP",
-    "MAX_REASONING_BUDGET", "MODE_ENV", "OPERATOR", "OUTPUT_CONTRACT",
+    "MAX_OUTPUT_TOKENS", "MODE_ENV", "OPERATOR", "OUTPUT_CONTRACT",
     "bind_quantity_mode", "build_request_body", "check_dimensional_consistency",
     "compile_packet", "contains_quantity_language", "dimensional_consistency",
     "enabled", "evaluate_expression", "evaluate_units", "extract_quantity_sentences",

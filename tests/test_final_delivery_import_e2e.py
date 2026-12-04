@@ -601,6 +601,14 @@ def test_import_guard_off_matches_release_head_request_bytes(
     for label, source_root in (("head", baseline), ("guard-off", ROOT)):
         profile_source = source_root / "src" / "stateframe" / "profiles" / "r2hc3.json"
         profile = json.loads(profile_source.read_text(encoding="utf-8"))
+        # Hold budgets constant and exclude advisory text whose wire delivery changed.
+        profile["switches"].update({
+            "REACT_REASONING_BUDGET_TOKENS": "4096",
+            "STATEFRAME_HERO_OUTPUT_TOKENS": "24000",
+            "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS": "16000",
+            "STATEFRAME_JIT_CLEARING_LINES": "off",
+            "STATEFRAME_REFUSAL_COMPACT": "off",
+        })
         if label == "guard-off":
             profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT"] = "off"
         profile_path = tmp_path / f"{label}-profile.json"

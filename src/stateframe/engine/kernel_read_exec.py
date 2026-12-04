@@ -1464,7 +1464,20 @@ def dispatch_task_page_read(root: Path, task: str | None, path: str, args: objec
     requested = options.get("max_chars", TASK_HEAD_CHARS)
     maximum = min(requested, MAX_READ_CHARS) if type(requested) is int else requested
     options["max_chars"] = maximum
-    request = normalize_read_request(options, default_start_line=1)
+    try:
+        request = normalize_read_request(options, default_start_line=1)
+    except ReadArgumentError as error:
+        # Same repair contract as ordinary reads: the model gets a tool error, the run goes on.
+        repair = error.as_dict(path=path)
+        delivery = {
+            "result_class": "INVALID_ARGUMENT", "host_outcome": "OBSERVED",
+            "delivery_status": "WITHHELD", "requested_bytes_delivered": 0,
+            "failure_class": "read_contract", "clip_reason": "invalid_request",
+            "schema": repair["schema"], "argument_error": repair,
+        }
+        emit_read_receipt(bolt, root, root / path, path, 0, "INVALID_ARGUMENT", delivery)
+        return "INVALID_ARGUMENT", json.dumps(
+            repair, sort_keys=True, ensure_ascii=False, separators=(",", ":")), delivery
     source = deliver_source(raw, path, 0, args=request)
 
     delivery = dict(source.metadata)

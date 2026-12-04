@@ -955,8 +955,14 @@ def run_frozen_check(
     else:
         from kernel_check_permits import active as active_permits, acquire
         from kernel_effects import EffectError, scan
+    from kernel_original_tests import (generic_failures, original_test_refusal, overlay_original_tests,
+                                       pytest_failures, record_contested)
+    from kernel_pilot import ACTIVE_RUNTIME
 
     candidate = Path(candidate)
+    runtime = ACTIVE_RUNTIME.get()
+    row = getattr(getattr(runtime, "owner", None), "task_row", {})
+    originals = row.get("original_test_hashes")
     raw = ""
     observations: list[str] = []
     wrote_paths: tuple[str, ...] = ()
@@ -970,6 +976,7 @@ def run_frozen_check(
     clone: Path | None = None
     before = None
     assertion_source = None
+    contested = ()
     try:
         if (previous_receipt is not None and previous_receipt.status == "PASS"
                 and previous_receipt.invalid_reason is None
@@ -1012,6 +1019,13 @@ def run_frozen_check(
                 invalid_reason = "CHECK_WROTE_FILES"
                 raw = "check clone differs from candidate before execution"
             else:
+                edited = ()
+                if originals and row.get("protect_tests", "all") != "all":
+                    edited = overlay_original_tests(clone, originals)
+                    if edited:
+                        copied = scan(clone, exclude=_check_ignored)
+                elif refusal := original_test_refusal(clone, row):
+                    raise ValueError(refusal)
                 captured_source = (_capture_assertion_source(policy, clone, copied)
                                    if _visible_asserts_enabled() and recipe.command_kind == "pytest"
                                    else None)
@@ -1025,14 +1039,12 @@ def run_frozen_check(
                 stopped = [getattr(value, "execution_stop", None) for value in observations
                            if getattr(value, "execution_stop", None) is not None]
                 after = scan(clone, exclude=_check_ignored)
-                wrote_paths = tuple(sorted(path for path in set(before) | set(after)
-                                         if before.get(path) != after.get(path)))
+                wrote_paths = tuple(sorted(path for path in set(copied) | set(after)
+                                         if copied.get(path) != after.get(path)))
                 if stopped:
                     invalid_reason = "CHECK_" + str(stopped[-1]["cause"]).upper()
                     # The composed wrapper owns a pending receipt context for
                     # both pytest and whole-command frozen checks.
-                    from kernel_pilot import ACTIVE_RUNTIME
-                    runtime = ACTIVE_RUNTIME.get()
                     if runtime is not None and hasattr(runtime, "_unit_check_execution_stop"):
                         runtime._unit_check_execution_stop = dict(stopped[-1])
                         runtime._unit_check_exit_code = getattr(observations[-1], "exit_code", None)
@@ -1043,6 +1055,16 @@ def run_frozen_check(
                     status = ("PASS" if all(re.match(rf"^{prefix} exit 0\b", value)
                                             for value in observations) else "FAIL")
                     assertion_source = captured_source
+                    if edited and status == "FAIL":
+                        visible = set(edited).intersection(policy.spec.visible_paths)
+                        if recipe.command_kind == "pytest":
+                            failures = pytest_failures("\n".join(observations), visible)
+                        else:
+                            failures = {}
+                            for selector, observation in zip(recipe.selectors, observations, strict=True):
+                                if re.match(r"^check exit [1-9]", observation):
+                                    failures.update(generic_failures(observation, visible, shlex.split(selector)))
+                        contested = record_contested(runtime, edited, failures)
     except UnitCheckPermitError as error:
         invalid_reason = "RESOURCES_UNAVAILABLE"
         raw = str(error)
@@ -1066,6 +1088,8 @@ def run_frozen_check(
             selector, observations[index] if index < len(observations) else "")
             for index, selector in enumerate(recipe.selectors)]
         projected = "\n".join([*rows, projected])
+    if contested:
+        projected += "\n" + "\n".join(contested)
     if invalid_reason is not None:
         status = "INVALID"
         projected = (f"INVALID {invalid_reason}: {', '.join(wrote_paths) or 'check refused'}\n"

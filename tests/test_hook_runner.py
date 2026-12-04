@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 from dataclasses import asdict
@@ -149,6 +150,12 @@ def test_no_hooks_prepare_has_no_hook_spec_or_files(tmp_path):
         "check_cmd", "check_source", "runner_kind", "protected_test_globs", "protect_tests",
         # Since 0.11.12 every new run records its best-checkpoint delivery setting.
         "best_checkpoint",
+        # Since 0.12.1 every run records each winning reasoning budget and its source.
+        "reasoning_budget", "reasoning_budgets",
+        "original_test_hashes",
+    }
+    assert spec["original_test_hashes"] == {
+        "tests/test_sample.py": hashlib.sha256((run / "parent/tests/test_sample.py").read_bytes()).hexdigest()
     }
     assert "provider_capabilities" not in spec
     assert json.loads((run / "tool-settings.json").read_text(encoding="utf-8")) == spec["tool_settings"]

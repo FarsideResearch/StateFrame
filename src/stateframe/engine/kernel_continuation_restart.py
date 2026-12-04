@@ -121,6 +121,13 @@ def _valid_worker_state_fields(value: object) -> bool:
         if not valid_snapshot(value["edit_repair_ledger"]):
             return False
         value = {key: child for key, child in value.items() if key != "edit_repair_ledger"}
+    if "candidate_delivery" in value:
+        from kernel_bridge_evidence import CandidateDelivery
+        try:
+            CandidateDelivery.decode_snapshot(value["candidate_delivery"])
+        except (TypeError, ValueError):
+            return False
+        value = {key: child for key, child in value.items() if key != "candidate_delivery"}
     base = set(WORKER_FIELDS)
     extra = set(value) - base
     if not extra:
@@ -427,11 +434,14 @@ SAFE_TAIL = frozenset({
     "route_proposal_preserved", "token_estimate_fallback",
     # Size estimates that let a request go out: audit only, no state depends on them.
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
+    "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
+    "witness_red_shed",  # A missing red stays pending in the witness producer.
     # Request preparation re-renders these omissions and remeasures the cap.
     # They describe an unsent candidate; submission has its own journal record.
     "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
     "read_attempt", "read_result",  # audit only; never source/selection authority
+    "authority_menu_changed_executed",  # derived from an already recorded native closure
     "native_sidecar_refused",  # records an unadmitted field without changing read or decision state
     "workspace_snapshot_changed",  # notice only: the body is proven again on every read
     "read_capture_skipped", "read_capture_failed",  # audit only; delivery is unchanged
@@ -466,6 +476,10 @@ SAFE_TAIL = frozenset({
     "response_received", "transport_error", "parent_budget",
     "parent_attached", "continuation_worker_restored",
     "continuation_resume_authorized", "continuation_owner_restore", "user_request",
+    # The base pass set is immutable evidence from before the first model edit.
+    "honest_submit_base_pass_set_recorded",
+    # Refusal streaks are folded from this run's durable journal on every gate check.
+    "honest_submit_regression",
     "perpetual_soak_prepare", "post_green_menu_restored",
     # Audit-only events emitted while PREPARING a request (no state change; replay re-emits them).
     # Missing from this set made every resume refuse once prompt v2 / router / cards were on (09-25 gate).
@@ -521,6 +535,17 @@ SAFE_TAIL = frozenset({
     # to the unpinned scope. Audit only (dispatch=False), re-derived from the same pinned
     # inputs on replay, so the tail row carries no authority.
     "check_execution_binding_scope_failed",
+    "answer_reserve_applied",  # The cap is recomputed from the request body and tool menu.
+    "answer_reserve_floor",  # The floor is a request-local calculation with no retry accounting.
+    "blind_witness_warning",  # The preceding blind_witness_missing event records the registry change.
+    "mg_slot_dropped",  # Drop diagnostics consume no pending offer or committed slot version.
+    "read_first_outlines_dropped",  # Reports a local fit candidate before the phase is published.
+    "read_first_over_budget",  # Reports planner statistics after read_first_phase records the outcome.
+    "read_first_skipped",  # No phase or ladder is installed and any temporary suite result is discarded.
+    "remaining_sites_carried",  # The panel is derived anew for each request and has no run-wide offer.
+    "remaining_sites_failed",  # Advisory preparation or reporting failed for this request id only.
+    "remaining_sites_shed",  # The flag deduplicates the notice while preserving the request's frozen retry bytes.
+    "spec_first_red_applied",  # The composer reapplies the constant addendum independently of this audit.
 }) | _CAPACITY_SAFE_TAIL
 CHALLENGE_BUDGET_SAFE_TAIL = frozenset({
     "challenge_budget_state", "done_challenge_once", "done_challenge_overridden",
@@ -763,7 +788,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         ps_router_fired public_probe_executed public_probe_quarantined public_probe_rerun_unavailable
         public_probe_reviewed public_probe_validity public_review_admission public_review_advice_selected
         public_review_child public_review_unexposed public_state_final public_state_final_unavailable
-        public_test_verdict_fact_bypass public_test_verdict_fact_normalized
+        public_green_capture_failed public_test_verdict_fact_bypass public_test_verdict_fact_normalized
         public_test_verdict_fact_shadow_checked public_test_verdict_shadow_mismatch qgate_answered
         qgate_belief_falsified qgate_belief_opened qgate_check_observed qgate_check_opened qgate_check_settled
         qgate_cost_report qgate_dodged qgate_drift_reanchored qgate_error qgate_transition
@@ -1045,6 +1070,9 @@ DOCUMENTED_REJECT.update({
     "working_set_virtual_updated": (
         "Virtual working-set state changed after checkpoint and has no restore reconciliation contract."
     ),
+    "witness_red_delivered": (
+        "Delivery clears a pending witness red and changes what the next request carries."
+    ),
 })
 DOCUMENTED_REJECT.update({
     kind: f"{kind}: {reason}"
@@ -1186,6 +1214,12 @@ DOCUMENTED_REJECT.update({
     "blind_witness_workspace_copy_dropped": (
         "A failed triage copy changes witness capacity handling and can change acceptance at completion."
     ),
+    "witness_executed": (
+        "An individual witness execution changes revision-bound evidence and the pending product reds."
+    ),
+    "witness_regressed": (
+        "A passing witness turned red and is delivered to the next request as a regression."
+    ),
     "early_blind_witness_observed": (
         "The witnessed result consumes the early observation attempt and can change the next request."
     ),
@@ -1254,6 +1288,141 @@ DOCUMENTED_REJECT.update({
     "visible_case_receipt": "The check was executed against a specific workspace and its result entered the visible-case gate.",
     "visible_cases_pinned": "The original case set was bound to the workspace; restoring an earlier checkpoint does not re-pin it.",
     "visible_refresh_done_refused": "The refreshed checks refused completion and set the next repair action.",
+})
+
+DOCUMENTED_REJECT.update({
+    "blind_witness_author_salvaged": (
+        "Salvaged provider output is still in memory and may be about to create witness files."
+    ),
+    "bounded_edit_refused": (
+        "The guard consumes an edit-refusal allowance that checkpoint restore does not recover."
+    ),
+    "carried_content_on_wire": (
+        "Request preparation freezes pending blocks, including run-wide offers absent from the checkpoint."
+    ),
+    "content_delivery_lost": (
+        "The marker expectation was removed after reaching its miss limit and cannot be restored from the tail."
+    ),
+    "content_delivery_missed": (
+        "The pending expectation accrued a miss that can change when it expires."
+    ),
+    "contested_original": (
+        "The transition records a new failure count and queues a notice absent from the checkpoint."
+    ),
+    "design_call": (
+        "The selected design note can enter the prompt and feed later clause selection without being restored."
+    ),
+    "design_call_failed": (
+        "The failure can follow an auxiliary dispatch that the resume path does not reconcile."
+    ),
+    "final_delivery_import": (
+        "Terminal verification can activate a saved candidate and publish different delivery bytes."
+    ),
+    "final_delivery_import_checkpoint": (
+        "Import-check handling can capture or activate a product checkpoint and change pending repair state."
+    ),
+    "final_delivery_import_error": (
+        "A delivery check raised after it may already have changed repair state or activated a candidate."
+    ),
+    "final_delivery_import_repair_turn": (
+        "The worker consumes a pending repair notice and may defer completion for another turn."
+    ),
+    "fresh_eyes_answered": (
+        "The one-shot review consumed a model call and its answer may still change the completion decision."
+    ),
+    "fresh_eyes_failed": (
+        "The one-shot review was consumed even though its call or refusal staging failed."
+    ),
+    "fresh_eyes_on_wire": (
+        "Preparing this request consumes one turn of the review notice's remaining delivery window."
+    ),
+    "fresh_eyes_refused": (
+        "The review refuses completion and queues findings in an uncheckpointed delivery window."
+    ),
+    "fresh_eyes_skipped": (
+        "The review is marked used before checking for task text or a work diff."
+    ),
+    "jit_clauses_computed": (
+        "The first-edit path and selected paragraphs are marked seen before the block is queued."
+    ),
+    "jit_clauses_failed": (
+        "Clause computation can fail after marking the first edit for a path as seen."
+    ),
+    "jit_clauses_held": (
+        "The first write is held and the per-path deduplication state lets a later write proceed."
+    ),
+    "jit_coverage_failed": (
+        "A failed coverage check can mark its trigger checked and suppress a later offer."
+    ),
+    "jit_coverage_fired": (
+        "Coverage stages an offer and tracks its paragraph delivery in process-local state."
+    ),
+    "jit_coverage_refused_done": (
+        "Coverage takes the done trigger and defers completion to expose the pending clauses."
+    ),
+    "jit_coverage_skipped": (
+        "The skip still marks the trigger checked, so that boundary cannot offer coverage again."
+    ),
+    "jit_untouched_failed": (
+        "Inspection or delivery can fail after spending the one-shot untouched-module advisory."
+    ),
+    "jit_untouched_fired": (
+        "The worker spends the one-shot advisory and records the offered path and paragraph pairs."
+    ),
+    "jit_untouched_skipped": (
+        "A scan with no matching modules still spends the one-shot advisory."
+    ),
+    "length_cut_tool_refusal": (
+        "The cut reply's calls are suppressed and the next exchange includes a refusal notice."
+    ),
+    "mg_caller_failed": (
+        "The caller-analysis hook can fail after marking the edited path as already considered."
+    ),
+    "mg_caller_offered": (
+        "The hook marks the path considered and can queue caller evidence in the pending slot."
+    ),
+    "mg_invariant_failed": (
+        "The invariant hook can fail after consuming the first-edit opportunity for a path."
+    ),
+    "mg_invariant_offered": (
+        "The hook marks the path considered and can queue an invariant in the pending slot."
+    ),
+    "mg_red_owner_failed": (
+        "A failed offer audit can leave red-owner evidence staged in the process-local slot."
+    ),
+    "mg_red_owner_offered": (
+        "The failure receipt can stage red-owner evidence in a slot absent from the checkpoint."
+    ),
+    "original_tests_refused": (
+        "Original-test integrity can refuse a check or completion and clear a pending submission intent."
+    ),
+    "read_first_failed": (
+        "Startup preparation can fail after partially populating the fitting ladder that resume does not build."
+    ),
+    "read_first_ladder": (
+        "The registered fitting ladder holds process-local request variants that resume does not rebuild."
+    ),
+    "read_first_phase": (
+        "The startup phase supplies initial context or tool turns and resume does not rerun its construction."
+    ),
+    "requirement_recheck_green": (
+        "The green check consumes the one-shot recheck and stages a checklist for later requests."
+    ),
+    "requirement_recheck_green_skipped": (
+        "A budget_low skip suppresses the later done recheck through process-local state."
+    ),
+    "requirement_recheck_on_wire": (
+        "Preparing this request consumes one turn of the checklist's remaining delivery window."
+    ),
+    "spec_obligations_kind_coerced": (
+        "Coercion changes the extracted obligations that will initialize the spec ledger."
+    ),
+    "spec_obligations_salvaged": (
+        "The recovered rows change which obligations initialize the spec ledger and which use fallback."
+    ),
+    "static_delivery_check": (
+        "A static finding can consume a completion refusal and change whether the candidate is admitted."
+    ),
 })
 
 

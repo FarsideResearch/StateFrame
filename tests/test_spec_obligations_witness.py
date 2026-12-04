@@ -38,6 +38,8 @@ from stateframe.engine.kernel_obligation_ledger import Ledger
 @pytest.fixture(autouse=True)
 def _enable_witnesses_for_witness_tests(monkeypatch) -> None:
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    # These tests exercise the switch-off file-level triage and JUnit contract.
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
 
 
 @pytest.mark.parametrize(

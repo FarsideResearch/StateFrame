@@ -12,6 +12,8 @@ from stateframe.engine import kernel_blind_witness as witness
 
 
 def _isolate_worker_home(tmp_path: Path, monkeypatch) -> None:
+    # Exercise the original file-level triage and its capacity receipt format.
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
     home = tmp_path / "home"
     home.mkdir()
     stateframe_home = Path(isolated_stateframe_home()) / tmp_path.name

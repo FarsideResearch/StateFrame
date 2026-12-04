@@ -91,7 +91,7 @@ def declared_public_check_paths(row: dict) -> list[str] | None:
                 'grader', 'graders', 'grading', 'gold', 'oracle', 'private', 'hidden',
         } for part in path_parts):
             raise ValueError('public check paths cannot enter harness/grader data')
-        if not is_harness_path(Path(path)):
+        if not is_harness_path(Path(path)) and path not in row.get("original_test_hashes", ()):
             raise ValueError('public check paths must identify declared test files')
         if isinstance(files, Mapping):
             payload = files.get(path)

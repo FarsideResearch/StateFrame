@@ -171,12 +171,24 @@ def test_overage_seal_binds_body_counter_and_request(overage):
         record.validate(capture, runtime)
 
 
-def test_replacement_after_overage_rebinds_the_counter(overage):
+@pytest.mark.parametrize("with_witness", [False, True], ids=["without-witness", "with-witness"])
+def test_replacement_after_overage_rebinds_the_counter(overage, monkeypatch, with_witness):
     from kernel_completion_owner import establish_lean_request_action_contract
     from kernel_request_reprepare import prepare_replacement
     from kernel_wire_identity import request_wire_id
 
     capture, runtime, body, _meter = overage
+    if with_witness:
+        from fixtures import witness_execution_fake
+
+        monkeypatch.setitem(sys.modules, "kernel_witness_execution", witness_execution_fake)
+        monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "on")
+        verdict = witness_execution_fake.WitnessVerdict(
+            "obligation-1", "tests/test_store.py::test_saved", "current-revision",
+            "product_red", "The save did not persist.", "receipt-1",
+        )
+        runtime._test_witness_verdicts = (verdict,)
+
     capture.request_id = request_wire_id(
         capture.journal, capture.step, body["messages"], purpose="primary", ordinal=1)
     runtime.current_request_id = capture.request_id
@@ -197,6 +209,12 @@ def test_replacement_after_overage_rebinds_the_counter(overage):
     assert second.measurement.logical_request_id == first.lineage
     assert capture._hero_output_reserve_reduced is None
     second.validate(capture, runtime)
+    if with_witness:
+        (pending, block), = capture._expected_witness_reds
+        assert pending == verdict
+        encoded = json.dumps(block)[1:-1].encode()
+        assert first.wire.count(encoded) == second.wire.count(encoded) == 1
+        assert runtime._test_witness_verdicts == (verdict,)
 
 
 def test_exact_over_limit_refuses_before_seal(overage, monkeypatch):

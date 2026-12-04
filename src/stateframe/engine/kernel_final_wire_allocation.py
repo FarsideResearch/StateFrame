@@ -17,6 +17,29 @@ from kernel_request_seal import QualifiedRequest, OwnerPresentation, RequestSeal
 _BuildResult = TypeVar("_BuildResult")
 
 
+class _CarryFloorPressure(Exception):
+    """Retry the guaranteed floor with one fewer optional carrier block."""
+
+
+class _CarryFloorJournal:
+    """Defer a proven capacity stop while the draft still has optional carry."""
+
+    def __init__(self, journal):
+        self._journal = journal
+
+    def __getattr__(self, name):
+        return getattr(self._journal, name)
+
+    def emit(self, kind, **fields):
+        if kind == "working_set_blocked":
+            suspension = fields["suspension"]
+            reason = suspension.get("preparation_reason", suspension.get("reason_code"))
+            if suspension.get("proof") is not None and reason in {
+                    "FLOOR_INFEASIBLE", "MANDATORY_ENVELOPE_OVER_CAP"}:
+                raise _CarryFloorPressure
+        return self._journal.emit(kind, **fields)
+
+
 def _final_cache_message_label(message):
     from kernel_cache_layout_view import FINAL_LAYOUT_NAME
 
@@ -290,6 +313,14 @@ def _finalize_provider_request_body(capture, body, capabilities, *, answer_reser
     require_selected_request_features(
         capabilities, body, route_slot=route_slot, call_purpose=call_purpose,
     )
+    # These auxiliary builders historically delegated a missing budget to the wire.
+    # Install an explicit override before the provider profile and answer reserve.
+    request_kind = getattr(capture, "request_kind", None)
+    if request_kind in {"summary", "turtle", "fresh_eyes", "public_identifier_slot"}:
+        from stateframe.config.resolver import apply_optional_reasoning_budget
+
+        body = dict(body)
+        apply_optional_reasoning_budget(body, key=f"{request_kind}_reasoning_budget_tokens")
     selected = enforce_provider_body(
         body,
         profile=reasoning_profile(
@@ -395,6 +426,19 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
 
     reuse = qualification_reuse_enabled()
 
+    def build_floor():
+        shed = 0
+        # With no carrier left, qualification reports its real capacity stop.
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("request deadline expired before guaranteed floor qualification")
+            try:
+                return _build_qualified_request(
+                    capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                    reuse=reuse, input_digest=input_digest, recovery="floor", shed_carried=shed)
+            except _CarryFloorPressure:
+                shed += 1
+
     def build_candidate():
         from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
         from kernel_guaranteed_floor import FloorRequired
@@ -402,9 +446,7 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
 
         use_floor = working_set_enabled() and getattr(capture, "_qualified_adapter", None) is not None
         if use_floor and getattr(capture, "_guaranteed_floor_requested", False):
-            return _build_qualified_request(
-                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
-                reuse=reuse, input_digest=input_digest, recovery="floor")
+            return build_floor()
         try:
             return _build_qualified_request(
                 capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
@@ -431,9 +473,7 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
                 raise
             capture.journal.emit("guaranteed_floor_recovery", request_id=capture.request_id,
                                  step=capture.step, cause=type(error).__name__, dispatch=False)
-        return _build_qualified_request(
-            capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
-            reuse=reuse, input_digest=input_digest, recovery="floor")
+        return build_floor()
 
     if reuse and working_set_enabled():
         from kernel_working_set_proof import qualification_proof
@@ -452,7 +492,7 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
 
 
 def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline, reuse, input_digest,
-                             recovery=None, recover_capacity=False):
+                             recovery=None, recover_capacity=False, shed_carried=0):
     from kernel_context import token_estimate
     from kernel_context_capacity import enforce_context_capacity
     from kernel_frame_allocation_capture import finalize_frame_candidate, capture_candidate
@@ -605,10 +645,42 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     body = compose_stable_guidance(candidate, body)
     maybe_append_greenfact(body["messages"], context, journal=candidate.journal,
                            turn=candidate.step, request_id=candidate.request_id)
+    from kernel_requirement_recheck import append_on_wire as _requirement_recheck_on_wire
+    _requirement_recheck_on_wire(body["messages"], context, request_id=candidate.request_id,
+                                 journal=candidate.journal)
+    from kernel_fresh_eyes import append_on_wire as _fresh_eyes_on_wire
+    _fresh_eyes_on_wire(body["messages"], context, request_id=candidate.request_id,
+                        journal=candidate.journal)
+    call_purpose = (getattr(candidate, "call_purpose", None)
+                    or getattr(candidate, "model_router_call_purpose", None))
+    from kernel_wire_delivery import SOLVER_PURPOSES, append_carried, carried_fits
+
+    if (call_purpose in SOLVER_PURPOSES
+            and getattr(runtime, "stateframe_refusal_compact_mode", "off") == "on"):
+        from kernel_refusal_compact import queue_on_wire as queue_refusal
+
+        queue_refusal(runtime, body.get("tools"), request_id=candidate.request_id)
+
+    if getattr(runtime, "_mg_slot_state", None) is not None and call_purpose in SOLVER_PURPOSES:
+        from kernel_mg_slot import queue_on_wire
+
+        # The allocator measures the complete request after compacting tool output.
+        # Give it the slot's bounded block so it can price both together.
+        queue_on_wire(runtime, request_id=candidate.request_id, call_purpose=call_purpose)
+    # Every carried block must stay outside the captured newest user turn.
+    carried = append_carried(
+        body["messages"], request_id=candidate.request_id, call_purpose=call_purpose,
+        journal=candidate.journal, newest_suffix=getattr(candidate, "_framefit5_newest_user_suffix", ()),
+        shed=shed_carried)
+    from kernel_original_tests import contested_notices_for_request
+    body["messages"].extend(contested_notices_for_request(context, candidate.request_id))
     if getattr(candidate, "_early_witness_observation", None) is not None:
         from kernel_early_witness_wire import attach_witness
 
         body["messages"] = attach_witness(candidate, context, body["messages"])
+    from kernel_first_green_disclosure import carry_witness_reds
+
+    witness_reds = carry_witness_reds(runtime, body["messages"], call_purpose=call_purpose)
     allocated = None
     from kernel_cache_layout_candidate import pending_publication
     from kernel_cache_layout_view import semantic_messages
@@ -719,6 +791,9 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                                         frozen_inputs=frozen_inputs, allow_estimated_overage=True)
         if budget.get("final_validation_failures"):
             failures = set(budget["final_validation_failures"])
+            if (recovery == "floor" and carried and not recovery_trial
+                    and capacity_failures_only(budget["final_validation_failures"])):
+                raise _CarryFloorPressure
             floor_retry = (recovery == "normal" and failures <= {
                 "request_bytes_exceed_max_request_bytes", "request_tokens_exceed_max_prompt_tokens",
                 "source_delivery_unqualified",
@@ -936,9 +1011,14 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                 }) <= note_fit_ceiling
 
             fit_working_note_tail(body["messages"], working_note_fits)
+        from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
         from kernel_working_set_live import prepare_live
         from kernel_working_set_stop import WorkingSetSuspended
         original_tools = body.get("tools")
+        carry_recovery = carried and recovery in {"normal", "floor"}
+        journal = context.journal
+        if carry_recovery:
+            context.journal = _CarryFloorJournal(journal)
         try:
             body, allocated = prepare_live(candidate, context, body,
                 dialect=provider_capabilities.dialect,
@@ -948,11 +1028,30 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                 recovery=recovery,
                 detected_context_tokens=getattr(provider_capabilities, "context_tokens", None),
                 _fit_output_for_seal=True)
+        except (_CarryFloorPressure, FrameFit5ImpossibleMinimum) as error:
+            if not carry_recovery or (isinstance(error, FrameFit5ImpossibleMinimum)
+                                      and not error.detail.get("allocator_floor")):
+                raise
+            if recovery == "normal":
+                from kernel_guaranteed_floor import FloorRequired
+
+                raise FloorRequired("working-set capacity with carried text") from error
+            if isinstance(error, _CarryFloorPressure):
+                raise
+            raise _CarryFloorPressure from error
         except WorkingSetSuspended:
             # The blocked event is already durable. Preserve its checkpoint
             # authority without publishing any unsent source/layout changes.
             runtime.working_set_state = copy.deepcopy(context.working_set_state)
             raise
+        finally:
+            if carry_recovery:
+                context.journal = journal
+        if (recovery == "floor" and carried
+                and not carried_fits(allocated.wire, request_id=candidate.request_id, shed=shed_carried)):
+            # A fitting omission layout may have dropped the entire optional row.
+            # Reprice with fewer blocks to retain as many as the floor can carry.
+            raise _CarryFloorPressure
         if body.get("tools") != original_tools:
             # Tool prose is part of the owner seal. Rebind it through the same
             # author that owns compact capacity-retry surfaces.
@@ -1029,6 +1128,7 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         "_framefit5_pending_qualification": False, "request_budget_exceeded": False,
         "_wire_truth_context": candidate._wire_truth_context, "_wire_truth_check": check,
         "_wire_truth_runtime": runtime, "_wire_truth_side_call": False,
+        "_expected_witness_reds": witness_reds,
         "read_contract_wire_capsule": getattr(candidate, "read_contract_wire_capsule", None),
         "read_contract_wire_fields": getattr(candidate, "read_contract_wire_fields", None),
         "release_precomposed_host_text": copy.deepcopy(metadata["host_contribution"]),

@@ -1113,6 +1113,35 @@ def test_config_rendering_masks_headers_tokens_keys_secrets_and_passwords(
     assert 'https://model.example.invalid/v1' in output.out
 
 
+@pytest.mark.parametrize("command", ("show", "diff"))
+def test_config_json_masks_credentials_and_reports_resolved_budget(monkeypatch, tmp_path, capsys, command):
+    from stateframe.config.resolver import resolve
+
+    secret = "json-url-secret"
+    budget_env = "REACT_REASONING_BUDGET_TOKENS"
+    endpoint = f"https://config-user:{secret}@model.example.invalid/v1"
+    resolved = resolve(
+        {}, {budget_env: "0", "STATEFRAME_ENDPOINT": endpoint}, tmp_path, tmp_path, None,
+    )
+    resolver_module = ModuleType("stateframe.config.resolver")
+    resolver_module.resolve = lambda *_args, **_kwargs: resolved
+    monkeypatch.setitem(sys.modules, resolver_module.__name__, resolver_module)
+
+    args = SimpleNamespace(config_command=command, config=None, mode="run", json=True)
+    config_cli._inspect(args, tmp_path)
+
+    output = capsys.readouterr()
+    assert secret not in output.out
+    assert secret not in output.err
+    report = json.loads(output.out)
+    endpoint_row = next(row for row in report["settings"] if row["key"] == "endpoint")
+    assert endpoint_row["value"] == "https://***@model.example.invalid/v1"
+    budget = next(row for row in report["switches"] if row["env"] == budget_env)
+    assert type(budget["value"]) is int
+    assert budget["value"] == 0
+    assert budget["source"] == "env"
+
+
 def test_config_explain_redacts_secret_like_catalog_default(capsys):
     entry = _entry("service_token", "STATEFRAME_SERVICE_TOKEN", "str", default="explain-secret")
 

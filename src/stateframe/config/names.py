@@ -142,12 +142,12 @@ def check_aliases(env: Mapping[str, object], cli: Mapping[str, object]) -> None:
     The mappings are read-only here so callers can keep their existing carriers.
     """
     from .catalog import load
-    from .resolver import ConfigError, _validate
+    from .resolver import ConfigError, REASONING_BUDGET_SETTINGS, _validate
 
     notices: dict[str, str] = {}
     environment, _ = _without_blank_env_aliases(env)
     for entry in load():
-        if entry.env and entry.old_env:
+        if entry.env and entry.old_env and entry.key not in REASONING_BUDGET_SETTINGS:
             def normalize(value, name):
                 if entry.key == "telemetry_export_enabled" and name in entry.old_env:
                     return _legacy_telemetry_enabled(value, from_env=True)

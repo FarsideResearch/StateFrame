@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.12.1 (2026-12-03)
+
+- With spec obligations off and spec witnesses on (the shipped profile), the solver is no longer offered an `obligations` tool that answered with an unknown-tool error. Witness extraction had switched the ledger mode on, so the menu advertised the tool without its handler.
+- When a run exits without a green checkpoint, delivery no longer picks a capture whose code fails to import. The exit selector now passes each capture's import and parse errors to the selection rule, which had treated every capture as clean.
+- Intake no longer crashes with `UnboundLocalError` when the world-cache fallback runs before the first request; a late local import had shadowed the module-level `emit_reason`.
+- A run no longer stops with a harness contract error when the request-fitting floor rebuilds a paged task message after an omission recovery.
+- Checkpoints are scored on the original test files only, so a generated check that fails to import can no longer mark good trees unscorable and send delivery back to an older capture.
+- Spec obligations are now off in the shipped profile (`STATEFRAME_SPEC_OBLIGATIONS=off`). With them on, as shipped in 0.11.12 and 0.12.0, a run whose done was refused by the obligations gate and that then ran out of budget could deliver the starting tree instead of the model's edits, while reporting it as modified. Turning them off restores delivery of the edits.
+- Witness execution ships off in this release (`STATEFRAME_WITNESS_EXECUTION=off`); it only acts with spec obligations on. Set both to `on` to opt in.
+- Provider capability probes no longer mistake a slow or busy llama.cpp server for a missing capability. Each `/props` or `/slots` attempt now waits up to 30 seconds (`STATEFRAME_PROVIDER_PROBE_TIMEOUT_S`) before it counts as a timeout, timeouts are retried with backoff, and a large `/slots` list (up to 4 MiB) is read in full. Only a refusal or a malformed answer proves `/slots` missing.
+- Host-authored witnesses now need a passing receipt for their own pytest node on the current tree before they can satisfy an obligation. The engine records product failures and setup errors separately. Set `STATEFRAME_WITNESS_EXECUTION=off` to restore legacy crediting.
+- Failing behavioral witnesses reach the next solver request with their check, revision, and observed failure. The final wire is checked per witness so evidence removed by fitting is logged and retried.
+- A failing generated check reaches the solver only when it is calibrated: it failed in the test body (assertion or a product-code exception, never setup, fixtures or import errors) and its source names the symbol its clause names. The wire label is `generated check, failing`; a check that passed earlier and now fails is labelled `previously passing` and journaled as `witness_regressed`. Uncalibrated reds stay advisory (`witness_red_advisory`).
+- New `STATEFRAME_JIT_UNTOUCHED=on` (opt-in, default off): at the first green, at closing or at the turn limit, design-note paragraphs for up to three owner modules the model has not changed yet are shown once, ranked by ownership.
+- New `STATEFRAME_JIT_COVERAGE=on` (opt-in, default off): every design clause not yet delivered reaches the model at the first green; the first done is refused once while any remain, and remaining clauses are delivered once before a step-limit exit.
+- New opt-in micrograph edges, each default off: `STATEFRAME_MG_INVARIANT=on` offers issue invariants and `STATEFRAME_MG_CALLER=on` offers caller evidence after the first applied Python edit, `STATEFRAME_MG_RED_OWNER=on` offers the owners named in a failing pytest traceback, and `STATEFRAME_MG_RUNNABLE_PROBE=on` runs a first-runnable interruption probe (at most `STATEFRAME_MG_PROBE_MAX` per run, 0 to 2, default 2). All share one final-wire slot capped by `STATEFRAME_MG_BYTES` (default 1200) that shortens blocks instead of dropping them.
+- Checkpoint selection goes through one rule: a tree whose tests fail to collect scores as unscorable instead of 0, and a run whose edits all fail collection delivers the newest edited tree (with an ERROR journaled) instead of the starter.
+- Runs that stop without an accepted candidate deliver the last tree that passed the full public check.
+- First-green requirement rechecks are skipped when less than 25% of the run's provider send budget remains. The skip records the remaining and total sends. Set `STATEFRAME_REQUIREMENT_RECHECK_MIN_REMAINING_SHARE` to change the cutoff.
+- Runs publish the selected candidate's `final.diff` and a host receipt in `delivery-events.jsonl` on completion, limits, blocks, and crashes.
+
+## 0.12.0 (2026-12-02)
+
+- The fresh impacted-suite receipt now reaches the next model request; it was folded away after the host check. The acceptance-test author asks for one short test per obligation and keeps the complete tests of a reply cut at its token limit instead of losing them all.
+- A malformed task-page read (cursor plus start line) now returns an invalid-argument result instead of crashing the run, and a failed cleanup of an in-run advisory probe is recorded instead of ending the run. Startup and doctor checks stay fatal.
+- A spec obligation extraction reply cut off at its token limit now keeps its complete rows instead of being regenerated.
+- Fixed just-in-time clauses and their clearing lines never reaching the model: blocks attached to an edit's tool reply were folded away once a host check became the newest exchange. They now ride the next solver request, and every content-attaching switch journals whether its bytes reached the wire.
+- Fixed a trimmed read page keeping its "complete" header over a partial body; the page is now replaced by an elision notice naming the path and line range.
+- Spec obligation extraction is bounded to 6000 output tokens (3000 on retry) instead of the full output budget, so it can no longer spend many minutes before the first turn. Host side calls are no longer doubled by the decide length retry.
+- Model requests now share the resolved `[model].reasoning_budget_tokens` setting (default 4096), including design and DECIDE2 calls. Use `--reasoning-budget-tokens` to override the setting for a run. Startup records conflicting sources and reports which one won.
+- `[model].reasoning_budget_tokens` controls the main solver turns. Auxiliary calls have independent budgets that preserve their previous defaults. Startup records each winning source and any conflicts in `spec.json`.
+- Checkpoint recovery requires a passing result for every required check. A failure at the same revision disqualifies a checkpoint even when the check also passed.
+- Checkpoint exports report public checks as passed only when current receipts establish a passing verdict for every required check.
+- Completion coverage stays unresolved or blocked when required surfaces lack passing evidence or have a current counterexample. A passing receipt without an evidence ID cannot verify a surface.
+- Clause coverage stays open when a linked check or an authenticated witness records a current counterexample, even if other evidence passed.
+- Required public checks cannot turn green when the same selector has both a pass and a failure on the current revision and binding.
+- New `STATEFRAME_BOUNDED_EDITS=on` (opt-in, default off): refuses a Python `str_replace` that rewrites a large span or several existing definitions at once, naming each definition's line range so the model can make small per-function edits. It refuses at most a few times per run, so a model that insists is never blocked.
+- New `STATEFRAME_FRESH_EYES=on` (opt-in, default off): at the first done, one extra model call with no history and no tools compares the work with the original request; if it names unmet requirements, that done is refused once with them. Any error in the review accepts the done.
+- `--protect-tests all` locks the original test inventory, including pytest suffix and configured test files outside the declared checks. Shell writes to locked tests are restored and recorded.
+- With default test protection, checks grade the exact parent bytes of original tests, including undeclared `test_*.py` and `*_test.py` files. `--in-place` and `--apply-changes` can apply a submitted candidate whose only pinned failures are model-edited originals when the edited suite passes, original test IDs match the parent, all baseline and other checks pass, and every contested file contains an assertion edit. Applied runs lead with `APPLIED WITH CONTESTED ORIGINALS`. A failed guard preserves `final.diff` and names the reason in the summary.
+- Best-checkpoint grades captures with pinned original tests and any new tests in the capture. A winning capture keeps its authored test edits when those edits are permitted.
+- New `STATEFRAME_SPEC_FIRST_RED=on` (opt-in, default off): after a failing test the model first writes the governing spec line, the test's assertion, what the code does, and which side disagrees, then makes its edit.
+- New `STATEFRAME_DESIGN_CALL=on` (opt-in, default off, profile only): asks the model once, with no tools, for a prose design of each numbered task clause before the first request. The answer is cached on disk, so a re-run replays it without a model call.
+- New `STATEFRAME_DESIGN_CALL_PROMPT` (opt-in, unset by default, set in a profile): names a UTF-8 file of up to 64,000 bytes that replaces the built-in design instruction. Containing both `{task}` and `{tests}` makes it a full template.
+- New `STATEFRAME_READ_FIRST_PHASE=on` (opt-in, default off, profile only): before the first request, attaches the product modules, the public tests, and one test run on the unchanged starter.
+- New `STATEFRAME_READ_FIRST_FORM` (opt-in, default `attach`, profile only): chooses how the read-first phase is delivered, as `attach`, `tools` or `instruction`.
+- Turn-1 requests no longer block on host context: when protected sections overflow the request ceiling, the read-first block steps down to smaller sizes and the design note is dropped whole before the request is refused. A decide2 call cut off at its token limit retries once with a doubled budget.
+- New `STATEFRAME_READ_FIRST_BYTES` (opt-in, unset means 64000, profile only): caps the source bytes the read-first phase attaches.
+- Read-first is now budget-aware: it fills the request room by relevance, attaching the largest full-text set that fits under `STATEFRAME_READ_FIRST_REQUEST_SHARE` of the request byte ceiling. In-scope files that do not fit are outlined, and outlines drop largest-first only when the block still overflows.
+- New `STATEFRAME_READ_FIRST_REQUEST_SHARE` (opt-in, default 0.15, profile only): the fraction of the request byte ceiling the read-first attach may use, in (0, 1]. The frame, tool schemas and later turns need the rest.
+- New `STATEFRAME_JIT_CLAUSES=on` (opt-in, default off, profile only): when the model first edits a product module, the design-note paragraphs about that module are appended to that tool result, once per path and once per paragraph per run.
+- New `STATEFRAME_JIT_CLAUSES_BYTES` (opt-in, default 12000, profile only): the byte budget for one JIT clause block.
+- New `STATEFRAME_JIT_CLAUSES_TIMING` (opt-in, default after, profile only): `after` attaches the clauses to the first applied write's result; `before` holds that write, shows the clauses, and asks for the module to be written again.
+- `STATEFRAME_REQUIREMENT_RECHECK` gains `clauses` and `clauses_diff` (opt-in, default still `off`): the one-time check uses the issue's numbered clauses, and `clauses_diff` also shows the model's own product diff.
+- Added `STATEFRAME_IMPACTED_SUITE` (default off): when a broad test run stops at collection (for example a host witness test under `-x`), the engine reruns the repository's own tests without `-x`, witnesses set aside, and appends a bounded pass/fail receipt.
+- Added `STATEFRAME_HONEST_SUBMIT_REGRESSION` (default off, not in any shipped profile): `done` is refused while tests that passed at run start now fail; after three identical refusals the submission is accepted and its final report lists the remaining regression ids.
+
 ## 0.11.12 (2026-12-01)
 
 - New `STATEFRAME_ANSWER_RESERVE` (on by default) keeps answer room under the thinking budget on llama.cpp requests: an unbounded or oversized thinking budget becomes max_tokens minus a reserve (12000 when write tools are offered, 4096 otherwise), so a turn can no longer think through its whole output window and return an empty answer.

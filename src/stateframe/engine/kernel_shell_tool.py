@@ -704,7 +704,8 @@ class ShellTool:
                            "workspace write was restored\n" + observation)
         if tampered:
             observation = _container_test_tamper_notice(tampered) + "\n" + observation
-        elif any(reason.startswith("protected test tree:") for _, reason in effects.restored):
+        elif any(reason == "protected test or inode alias" or reason.startswith("protected test tree:")
+                 for _, reason in effects.restored):
             observation = "REFUSED PROTECTED_TEST: workspace write was restored\n" + observation
         head = observation
         observation = ""

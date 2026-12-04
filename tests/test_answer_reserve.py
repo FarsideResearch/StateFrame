@@ -84,12 +84,14 @@ def test_unbounded_without_write_tools_gets_tool_reserve(on):
     assert journal.events[0][1]["reserve"] == 4_096
 
 
-def test_absent_budget_is_treated_as_unbounded(on):
+def test_absent_budget_is_independent_of_solver_setting(on, monkeypatch):
+    monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "1024")
     body = ar.apply_answer_reserve(make_body(budget=ABSENT))
     assert body["reasoning_budget_tokens"] == 22_000
 
 
-def test_none_budget_is_treated_as_unbounded(on):
+def test_none_budget_is_treated_as_unbounded(on, monkeypatch):
+    monkeypatch.delenv("REACT_REASONING_BUDGET_TOKENS", raising=False)
     body = ar.apply_answer_reserve(make_body(budget=None))
     assert body["reasoning_budget_tokens"] == 22_000
 

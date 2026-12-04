@@ -35,6 +35,7 @@ PROBE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 30.0)
 # No-response outcomes keep the base's short schedule; they cannot identify why
 # the endpoint did not answer.
 PROBE_UNREACHABLE_RETRY_DELAYS = (0.25, 0.5, 1.0)
+
 # Tests replace this module-local seam without changing subprocess polling sleeps.
 _sleep = time.sleep
 PROBE_DEGRADED_EVENT = "provider_probe_degraded"

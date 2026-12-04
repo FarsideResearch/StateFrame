@@ -97,6 +97,7 @@ def test_capacity_dropped_witness_is_retried_on_next_completion(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
 
     real_copytree = witness.shutil.copytree
     copy_attempts = 0

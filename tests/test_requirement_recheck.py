@@ -174,7 +174,7 @@ def test_shell_setting_reaches_the_engine_spec(monkeypatch):
     # The running guide says the switch can be set in the shell: the runner must forward it (it only forwards
     # allowlisted opt-in switches), and the shipped engine must declare it, or the shell setting is silently ignored.
     from stateframe import runner
-    assert runner.OPT_IN_SWITCHES[recheck.SWITCH] == ("on", "off")
+    assert runner.OPT_IN_SWITCHES[recheck.SWITCH] == ("on", "off", "clauses", "clauses_diff")
     assert recheck.SWITCH in runner.engine_switches()
     monkeypatch.setenv(recheck.SWITCH, "on")
     assert runner.resolve_opt_in_switches()[recheck.SWITCH] == "on"

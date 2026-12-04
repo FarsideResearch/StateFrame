@@ -68,13 +68,19 @@ def read_task_page(capture: object, arguments: Mapping[str, object]) -> str | No
     task = certified_floor_task(capture, path)
     if task is None:
         return None
-    from kernel_source_delivery import MAX_READ_CHARS, deliver_source
+    from kernel_source_delivery import MAX_READ_CHARS, ReadArgumentError, deliver_source
 
     requested = arguments.get("max_chars", TASK_HEAD_CHARS)
     # Keep implicit reads small, while honoring bounded sizes for long-ticket paging.
     maximum = min(requested, MAX_READ_CHARS) if type(requested) is int else requested
-    result = deliver_source(task.encode("utf-8"), path, 0,
-                            args={**arguments, "max_chars": maximum})
+    try:
+        result = deliver_source(task.encode("utf-8"), path, 0,
+                                args={**arguments, "max_chars": maximum})
+    except ReadArgumentError as error:
+        # A malformed model read (e.g. cursor + start_line) is a tool error, never a crash;
+        # the task-page dispatch renders the same repair with its receipt.
+        return json.dumps(error.as_dict(path=str(path)), sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":"))
     return result.text.replace("[read page]", "[Task page]", 1)
 
 

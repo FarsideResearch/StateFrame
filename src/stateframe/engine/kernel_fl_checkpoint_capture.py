@@ -598,6 +598,8 @@ def _workspace_files(
 
 
 def _public_state(runtime: object, action: str, observation: str) -> dict[str, object]:
+    from kernel_verdict import CONFLICT, SATISFIED, VIOLATED, evaluate_required_tests
+
     owner = getattr(runtime, "owner", None)
     binding = getattr(runtime, "binding", None)
     binding_value = binding() if callable(binding) else {}
@@ -610,12 +612,6 @@ def _public_state(runtime: object, action: str, observation: str) -> dict[str, o
             target_path = Path(target).resolve().relative_to(root).as_posix()
         except (OSError, ValueError):
             target_path = ""
-    last_exit = getattr(runtime, "last_test_exit", None)
-    if last_exit is None:
-        receipts = getattr(runtime, "test_receipts", ())
-        if receipts and isinstance(receipts[-1], Mapping):
-            last_exit = receipts[-1].get("exit_code")
-    check_state = "PASSED" if last_exit == 0 else "FAILED" if last_exit is not None else "UNKNOWN"
     open_requirement_ids: tuple[str, ...] = ()
     open_requirements: list[dict[str, object]] = []
     try:
@@ -634,14 +630,17 @@ def _public_state(runtime: object, action: str, observation: str) -> dict[str, o
         open_requirement_ids = tuple(str(item) for item in
                                      getattr(runtime, "open_requirement_ids", ()) or ())
     selectors_fn = getattr(runtime, "required_public_selectors", None)
-    selectors = selectors_fn() if callable(selectors_fn) else ()
+    selectors = [str(item) for item in (selectors_fn() or ())] if callable(selectors_fn) else []
+    verdict = evaluate_required_tests(binding_value, selectors, getattr(runtime, "test_receipts", ()))
+    check_state = {SATISFIED: "PASSED", VIOLATED: "FAILED", CONFLICT: "FAILED"}.get(
+        verdict.state, "UNKNOWN")
     return {
         "schema": "stateframe-fl-public-state/1",
         "revision": str(binding_value.get("product_revision") or "live-public"),
         "revision_state": "unknown",
         "public_checks": {
             "state": check_state,
-            "selectors": [str(item) for item in selectors or ()],
+            "selectors": selectors,
         },
         "open_work_completeness": "UNKNOWN",
         "open_requirement_ids": list(open_requirement_ids),

@@ -5,8 +5,7 @@ import json
 
 import pytest
 
-from _journal import journal_bytes
-from stateframe.engine.kernel_journal_store import journal_paths
+from _journal import measurement_root_events
 from kernel_measurement import ACTIVE_REQUEST
 from kernel_request_seal import RequestSealError
 from test_read_admission_qualification import seal_fixture
@@ -164,7 +163,7 @@ def _send_request(tmp_path, monkeypatch, *, coverage_ids: tuple[str, ...], tampe
     finally:
         ACTIVE_REQUEST.reset(request_token)
         kernel_pilot.ACTIVE_RUNTIME.reset(runtime_token)
-    events = [json.loads(line) for line in journal_bytes(journal.path, decompress=True).splitlines()]
+    events = measurement_root_events(tmp_path)
     if on_sealed is not None:
         on_sealed(capture)
     return result, events, sent
@@ -257,8 +256,7 @@ def test_tamper_after_final_working_set_certificate_still_refuses(
         tmp_path, monkeypatch):
     with pytest.raises(RequestSealError, match="changed certified working-set body"):
         _send_request(tmp_path, monkeypatch, coverage_ids=("late-tamper",), tamper=True)
-    journal_path, = journal_paths(tmp_path)
-    events = [json.loads(line) for line in journal_bytes(journal_path, decompress=True).splitlines()]
+    events = measurement_root_events(tmp_path)
     assert any(event.get("kind") == "working_set_prepared" for event in events)
     assert not any(event.get("kind") == "request_submitted" for event in events)
 

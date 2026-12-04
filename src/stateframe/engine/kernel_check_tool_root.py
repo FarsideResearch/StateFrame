@@ -1,4 +1,4 @@
-"""The install root of a package manager named by the user's own test command.
+"""The install root of a Node tool named by the user's own test command.
 
 Only Linux checks use this. A root is returned for a read-only mount when every rule holds;
 anything uncertain is refused with a reason and nothing is mounted.
@@ -19,7 +19,7 @@ else:
     from kernel_safe_paths import safe_home
     from kernel_secret_paths import is_secret_file
 
-PACKAGE_TOOLS = frozenset({"npm", "npx", "pnpm", "yarn"})
+NODE_TOOLS = frozenset({"node", "npm", "npx", "pnpm", "yarn"})
 _SYSTEM = tuple(map(Path, ("/usr", "/bin", "/sbin", "/lib", "/lib64")))
 _PRIVATE_NAMES = frozenset({
     ".config", ".cache", ".ssh", ".gnupg", ".aws", ".azure", ".gcloud", ".kube", ".docker",
@@ -100,7 +100,7 @@ def _root_refusal(root: Path, homes: set[Path]) -> str | None:
 def find_tool_root(program: str, path: str, workspace: Path, *,
                    environ: Mapping[str, str] | None = None) -> tuple[ToolRoot | None, str | None]:
     """Return (root, None), (None, reason) when refused, or (None, None) when not applicable."""
-    if program not in PACKAGE_TOOLS:
+    if program not in NODE_TOOLS:
         return None, None
     entries = path.split(os.pathsep)
     if not all(os.path.isabs(entry) for entry in entries):

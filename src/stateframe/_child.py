@@ -1072,7 +1072,8 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
         root = raw_root.resolve()
         if done and done["root"] != root:
             raise RuntimeError("engine switched sandbox roots mid-run")
-        if not done:
+        initializing = not done
+        if initializing:
             if shared_manifest is not None:
                 shared_root = Path(shared_snapshot)
                 for relative, original_mode in shared_manifest.files.items():
@@ -1149,6 +1150,11 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
         if context is None and admitted_snapshot is not None:
             admitted_snapshot.revoke_startup_observation()
         written = original(root, fileset, row)
+        if initializing and (frozen := row.get("original_test_hashes")):
+            # Text rows normalize line endings and Python encodings. The worker
+            # must start with the original check bytes, including for editable tests.
+            for relative in sorted(frozen.keys() & (fileset.parent.keys() | fileset.public_tests.keys())):
+                shutil.copyfile(parent / relative, root / relative)
         if context is not None:
             admitted_snapshot.finalize_worker(context, written)
         return written
@@ -1195,7 +1201,8 @@ def install_compact_capture(parent: Path) -> None:
             data = path.read_bytes()
             if name in declared or parent_bytes(name) != data:
                 files[name] = data
-        deleted = sorted(name for name in declared if parent_bytes(name) is not None
+        tracked = declared | set(row.get("original_test_hashes", ()))
+        deleted = sorted(name for name in tracked if parent_bytes(name) is not None
                          and not (root / name).exists())
         target = str(row.get("path") or "")
         candidate = files.get(target, b"").decode("utf-8", errors="replace")
@@ -1347,9 +1354,14 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
 
     def check_binding(index, argv, root):
         runtime = ACTIVE_RUNTIME.get()
+        from kernel_original_tests import edited_check_paths
+
         resolved = Path(root).resolve()
         run_root = run.resolve()
-        workspace = str(resolved.relative_to(run_root)) if resolved.is_relative_to(run_root) else str(resolved)
+        if edited_check_paths(resolved):
+            workspace = "<pinned-check>"
+        else:
+            workspace = str(resolved.relative_to(run_root)) if resolved.is_relative_to(run_root) else str(resolved)
         context = {"ordinal": index, "argv": argv, "workspace": workspace,
                    "request_id": getattr(runtime, "current_request_id", None),
                    "execution_id": getattr(runtime, "_pending_check_execution_id", None)}
@@ -1388,13 +1400,25 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
             return result
 
     def record_and_match(command, root, result, previous, comparing):
+        from kernel_original_tests import edited_check_paths
+
         counter["n"] += 1
         index = counter["n"]
         completed = result.completed
-        record = {"check": index, "argv": [str(part) for part in command],
+        resolved = Path(root).resolve()
+        pinned = bool(edited_check_paths(resolved))
+
+        def normalized(value):
+            if not isinstance(value, str):
+                return None
+            return value.replace(str(resolved), "<pinned-check>") if pinned else value
+
+        def actual_output(value):
+            return value.replace("<pinned-check>", str(resolved)) if pinned and isinstance(value, str) else value
+
+        record = {"check": index, "argv": [normalized(str(part)) for part in command],
                   "returncode": completed.returncode,
-                  "stdout": completed.stdout if isinstance(completed.stdout, str) else None,
-                  "stderr": completed.stderr if isinstance(completed.stderr, str) else None}
+                  "stdout": normalized(completed.stdout), "stderr": normalized(completed.stderr)}
         runtime = ACTIVE_RUNTIME.get()
         execution_id = getattr(runtime, "_pending_check_execution_id", None)
         if execution_id is not None:
@@ -1422,7 +1446,8 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
             if output_matches:
                 if (previous.get("stdout"), previous.get("stderr")) != (record["stdout"], record["stderr"]):
                     completed = subprocess.CompletedProcess(completed.args, completed.returncode,
-                                                            previous.get("stdout"), previous.get("stderr"))
+                                                            actual_output(previous.get("stdout")),
+                                                            actual_output(previous.get("stderr")))
                     result = dataclasses.replace(result, completed=completed)
                     record.update(stdout=previous.get("stdout"), stderr=previous.get("stderr"),
                                   recorded_timings=True)
@@ -2107,6 +2132,8 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
         rr.MODEL = spec["model"]
         rr.KEY = key
         rr.REPOS["build"] = Path(spec["parent_snapshot"])
+        from kernel_original_tests import configure_parent
+        configure_parent(rr.REPOS["build"] if unit_spec is None else run.parents[3] / "parent")
         admitted = (spec.get("send1_wave4") is True and resume is None and unit_spec is None
                     and hook_wiring is None and not spec.get("mutations")
                     and spec.get("parallel_mode", "off") == "off")
@@ -2170,6 +2197,12 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
                 if isinstance(name, str) and os.environ.get(name):
                     kernel_checkpoint.register_secret(os.environ[name])
         row = json.loads(json.dumps(spec["public_row"]))
+        if frozen := spec.get("original_test_hashes"):
+            row["original_test_hashes"] = frozen
+            if spec.get("protect_tests", "all") == "all":
+                row["protected_test_paths"] = sorted(frozen)
+            elif unit_spec is not None:
+                row["protect_tests"] = spec["protect_tests"]
         row.update(_skip_db=True, _bridge_ordinary_brief=row["msg"],
                    _bridge_capture=str(output / "candidates"),
                    information_policy={"information_policy_version": "information-policy/1",

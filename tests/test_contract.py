@@ -246,6 +246,26 @@ def test_commands_cover_real_argparse_tree_and_flags(monkeypatch):
     assert snapshot == cli_snapshot()
 
 
+@pytest.mark.parametrize("command", ("chat", "run"))
+def test_reasoning_budget_flags_publish_optional_integer_overrides(command):
+    row = next(row for row in commands(cli.build_parser()) if row["name"] == command)
+    flags = {flag["name"]: flag for flag in row["flags"]}
+    catalog = next(row for row in cli_snapshot() if row["name"] == command)
+    catalog_flags = set(catalog["flags"].split())
+    for name in (
+        "--reasoning-budget-tokens",
+        "--decision-micro-reasoning-budget-tokens",
+        "--decision-work-reasoning-budget-tokens",
+    ):
+        assert f"{name}=" in catalog_flags
+        flag = flags[name]
+        assert flag["commands"] == ["chat", "run"]
+        assert flag["takes_value"] is True
+        assert flag["required"] is False
+        assert flag["type"] == "integer"
+        assert flag["default"] is None
+
+
 @pytest.mark.parametrize(("command", "option", "attribute", "value", "field", "expected"), [
     ("run", "--runner-kind", "choices", ("auto", "pytest", "generic", "custom"),
      "choices", ["auto", "pytest", "generic", "custom"]),

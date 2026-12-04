@@ -573,6 +573,98 @@ def _emit_budget_receipt(
     return detail
 
 
+_DEGRADERS: list[tuple[int, str, Callable[[Mapping[str, object]], object]]] = []
+
+
+def register_degrader(name: str, priority: int,
+                      fn: Callable[[Mapping[str, object]], object]) -> None:
+    """Register a last-resort message degrader (idempotent by name; lowest priority runs first).
+
+    fn(message) returns the same object ("not mine"), a new mapping (the next smaller rung),
+    or None (drop the message). Only consulted when the request exceeds the byte ceiling and
+    no optional section is left to remove."""
+    _DEGRADERS[:] = [row for row in _DEGRADERS if row[1] != name]
+    _DEGRADERS.append((int(priority), str(name), fn))
+    _DEGRADERS.sort(key=lambda row: (row[0], row[1]))
+
+
+def _try_degrade(messages: list[object]) -> tuple[str, int, int] | None:
+    """Apply one rung of the first degrader (by priority) that changes any message; within a
+    degrader the largest changeable message goes first, so the biggest context shrinks first.
+
+    Returns (name, message_bytes_before, message_bytes_after) or None when nothing changed.
+    A degrader that raises is treated as "not mine"."""
+    for _priority, name, fn in list(_DEGRADERS):
+        best: tuple[int, int, object] | None = None
+        for index, message in enumerate(messages):
+            if not isinstance(message, Mapping):
+                continue
+            try:
+                result = fn(message)
+            except Exception:  # noqa: BLE001 - a degrader must never raise into the budget
+                continue
+            if result is message or not (result is None or isinstance(result, Mapping)):
+                continue
+            size = _wire_bytes(message)
+            if best is None or size > best[0]:
+                best = (size, index, result)
+        if best is None:
+            continue
+        before, index, result = best
+        original = messages[index]
+        if result is None:
+            messages.pop(index)
+            _sync_active_capture(original, None)
+            return name, before, 0
+        messages[index] = dict(result)
+        _sync_active_capture(original, messages[index])
+        return name, before, _wire_bytes(result)
+    return None
+
+
+# Request-local copies the framefit5 assembler keeps of the semantic conversation. A degraded
+# message must read the same everywhere, or the working-set snapshot sees the newest user
+# suffix change under it and refuses the request (SOURCE_SNAPSHOT_UNSTABLE, 12-02 smokes).
+_CAPTURE_MESSAGE_COPIES = ("_framefit5_semantic_messages", "_framefit5_newest_user_suffix")
+
+
+def _sync_active_capture(original: Mapping[str, object],
+                         replacement: Mapping[str, object] | None) -> int:
+    """Apply one degrade to the active request's message copies; returns copies changed."""
+    try:
+        from kernel_measurement import ACTIVE_REQUEST
+        capture = ACTIVE_REQUEST.get()
+    except (ImportError, LookupError):
+        return 0
+    return sync_message_copies(capture, original, replacement)
+
+
+def sync_message_copies(capture: object, original: Mapping[str, object],
+                        replacement: Mapping[str, object] | None) -> int:
+    if capture is None:
+        return 0
+    old = original.get("content")
+    changed = 0
+    for attribute in _CAPTURE_MESSAGE_COPIES:
+        rows = getattr(capture, attribute, None)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        updated: list[object] = []
+        for row in rows:
+            if isinstance(row, Mapping) and row.get("role") == original.get("role") and row.get("content") == old:
+                changed += 1
+                if replacement is not None:
+                    updated.append({**row, "content": replacement.get("content")})
+                continue
+            updated.append(row)
+        if updated != list(rows):
+            if isinstance(rows, list):
+                rows[:] = updated
+            else:
+                setattr(capture, attribute, tuple(updated))
+    return changed
+
+
 def apply_budget(
         body: dict[str, object], *, stage: str,
         stage_exit_actions: Sequence[str] | None = None,
@@ -729,6 +821,35 @@ def apply_budget(
             and _section_kind(message) in _OPTIONAL_SECTIONS
         ]
         if not removable:
+            degraded = _try_degrade(after_messages)
+            if degraded is not None:
+                degrader_name, message_before, message_after = degraded
+                dropped_sections.append(f"degraded:{degrader_name}")
+                _emit_budget_receipt(
+                    emit,
+                    kind="request_budget_degraded",
+                    stage=stage,
+                    budget=selected_budget,
+                    action="degrade",
+                    reason=f"degraded:{degrader_name}",
+                    request_bytes_before=before_request_bytes,
+                    request_bytes_after=_wire_bytes({
+                        **body, "messages": after_messages, "tools": selected,
+                    }),
+                    before_tool_count=len(before_tools),
+                    after_tool_count=len(selected),
+                    before_schema_bytes=before_schema,
+                    after_schema_bytes=_schema_bytes(selected),
+                    dropped_tools=dropped_tools,
+                    dropped_sections=dropped_sections,
+                    preserved_tools=sorted(selected_names_set & required),
+                    request_id=request_id,
+                    step=step,
+                    degrader=degrader_name,
+                    message_bytes_before=message_before,
+                    message_bytes_after=message_after,
+                )
+                continue
             request_budget_exceeded = True
             _emit_budget_receipt(
                 emit,

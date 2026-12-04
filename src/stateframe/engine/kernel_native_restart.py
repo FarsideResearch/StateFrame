@@ -185,6 +185,7 @@ def _restore_read_wire(runtime, state: dict, records: list[dict]) -> None:
     # Bind only the resumed owner. An unrelated active request must not acquire
     # this old snapshot; the next physical send replaces it normally.
     runtime._last_wire_messages_for_reads = copy.deepcopy(messages)
+    runtime._resume_native_wire_tools = payload.get("tools")
 
 
 def restore_batch(runtime) -> None:
@@ -194,6 +195,7 @@ def restore_batch(runtime) -> None:
     require(snapshot(batch) == empty(), "holder already used before restoration")
     for key, item in value.items():
         setattr(batch, key, copy.deepcopy(item))
+    batch.bind_origin_menu(getattr(runtime, "_resume_native_wire_tools", None))
     batch.journal = runtime.journal
     basis = batch.expected_binding if batch.pending else runtime.resume_native_binding
     changed = runtime.binding() != basis

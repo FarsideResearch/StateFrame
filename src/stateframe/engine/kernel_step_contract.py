@@ -1097,13 +1097,7 @@ run_tests accepts a pytest path or selector, not shell commands or package insta
 REASONING_EFFORTS = frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
 
 
-# 10-08 CONFIRMED_BUILD (evaluation cohort, pooled 100 bands): a 4k thinking budget matches unbounded on correctness (benchmark 57 vs
-# 57%, benchmark 79 vs 80%, benchmark 94 vs 95%) and caps the runaway tail (max 17.7k tok / 363 s -> 4.7k / 161 s); thinking OFF
-# loses 18 points on benchmark. ONE value: REACT_REASONING_BUDGET_TOKENS overrides it (operator harness's THINK_CAP_LIVE can move it).
-DEFAULT_REASONING_BUDGET_TOKENS = 4096
-
-
-def configure_reasoning_budget(body: dict) -> None:
+def configure_reasoning_budget(body: dict, *, key: str = "reasoning_budget_tokens") -> None:
     """Apply explicit reasoning settings before the final wire guard.
 
      REACT_REASONING_EFFORT is the OpenAI-compatible provider knob (DeepInfra DeepSeek V4
@@ -1116,6 +1110,7 @@ def configure_reasoning_budget(body: dict) -> None:
     budgets, so this helper is construction convenience rather than proof.
     """
     import os
+    from stateframe.config.resolver import reasoning_budget_tokens
     from kernel_launch_identity_cost import enforce_provider_body, reasoning_profile
 
     profile = reasoning_profile()
@@ -1132,18 +1127,7 @@ def configure_reasoning_budget(body: dict) -> None:
         if effort not in REASONING_EFFORTS:
             raise ValueError('REACT_REASONING_EFFORT must be one of none|minimal|low|medium|high|xhigh|max')
         body['reasoning_effort'] = effort
-    raw = os.environ.get('REACT_REASONING_BUDGET_TOKENS')
-    if raw is None:
-        from kernel_endpoint_size import HERO_OUTPUT_ENV
-        from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
-
-        hero = HERO_OUTPUT_ENV in os.environ and source_first_enabled() and hero_source_evidence_enabled()
-        budget = -1 if hero else DEFAULT_REASONING_BUDGET_TOKENS
-    else:
-        budget = int(raw)
-    if budget < -1:
-        raise ValueError('REACT_REASONING_BUDGET_TOKENS must be -1 or nonnegative')
-    body['reasoning_budget_tokens'] = budget
+    body['reasoning_budget_tokens'] = reasoning_budget_tokens(key=key)
 
 
 def live_contract(source: str, symbol: str, path: str, frame: dict,
