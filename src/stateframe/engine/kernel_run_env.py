@@ -46,7 +46,8 @@ def _run(argv: list[str], *, workspace: Path, destination: Path,
         with tempfile.TemporaryDirectory(prefix="stateframe-provision-",
                                          dir=str(Path(destination).parent)) as directory:
             result = run_probe(argv, Path(directory), timeout=120, env=env,
-                               write_roots=(destination,), read_roots=read_roots)
+                               write_roots=(destination,), read_roots=read_roots,
+                               fatal_cleanup=False)
     except (OSError, ExecSessionError) as error:
         raise RunEnvError(f"run environment command failed: {argv[0]}: {error}") from error
     if result.timed_out or result.exit_code or result.output_truncated:

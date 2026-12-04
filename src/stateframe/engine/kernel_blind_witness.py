@@ -91,9 +91,11 @@ _PYTEST_FIXTURE_LOOKUP = re.compile(
 
 _AUTHOR_INSTRUCTIONS = (
     "You are an independent acceptance-test author. You have not seen the product implementation or the agent's "
-    "tests. Cover every listed obligation with a focused pytest test using the public API described in the "
-    "specification and the signatures below. Exercise the real product and assert the promised behavior, including "
+    "tests. Write at most one short test per obligation, in the order listed. Use the public API described in the "
+    "specification and signatures below. Exercise the real product and assert the promised behavior, including "
     "exact boundaries and errors where specified. Do not reproduce or inspect implementation details.\n"
+    "Fit the completion budget. Aim for 10 lines or fewer per test, put minimal shared setup before the tests, "
+    "and finish each test before starting another. If space runs low, end the module after the last complete test.\n"
     "Return exactly one Python module as plain source or one Python code block. Define each test as a top-level "
     "function. Name it with exactly one listed obligation ID using `test_<ID>_behavior`, replacing `<ID>` with "
     "the ID from that row. "
@@ -109,6 +111,13 @@ def enabled() -> bool:
     """Return whether independent spec witnesses are enabled (default off)."""
     value = os.environ.get("STATEFRAME_SPEC_WITNESSES", "off").strip().lower()
     return value in {"on", "1", "true"}
+
+
+def witness_execution_mode() -> str:
+    """Read the host receipt switch at the blind witness boundary."""
+    from kernel_witness_execution import _switch
+
+    return _switch("STATEFRAME_WITNESS_EXECUTION", default="on")
 
 
 def _obligation_mapping(obligation: object) -> Mapping[str, object]:
@@ -911,7 +920,17 @@ _IMPORT_NODE_TYPES = (ast.Import, ast.ImportFrom)
 _FUNCTION_NODE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _tool_call_source(message: Mapping[str, object]) -> str | None:
+def _truncated_tool_source(arguments: str) -> str | None:
+    """Decode the available source string from a cut single-field tool argument."""
+    match = re.fullmatch(
+        r'\s*\{\s*"source"\s*:\s*"((?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)'
+        r'(?:"\s*|\\(?:u[0-9a-fA-F]{0,3})?)?',
+        arguments,
+    )
+    return json.loads('"' + match[1] + '"') if match else None
+
+
+def _tool_call_source(message: Mapping[str, object], *, allow_truncated: bool = False) -> str | None:
     calls = message.get("tool_calls")
     if not isinstance(calls, Sequence) or isinstance(calls, (str, bytes, bytearray)):
         return None
@@ -931,6 +950,8 @@ def _tool_call_source(message: Mapping[str, object]) -> str | None:
             try:
                 arguments = json.loads(arguments)
             except (TypeError, ValueError):
+                if allow_truncated and len(calls) == 1:
+                    return _truncated_tool_source(arguments)
                 return None
         if isinstance(arguments, Mapping):
             source = arguments.get("source")
@@ -941,13 +962,7 @@ def _tool_call_source(message: Mapping[str, object]) -> str | None:
     return sources[0] if len(sources) == 1 else None
 
 
-def _response_source_and_finish(response: object) -> tuple[str | None, str | None]:
-    """Read source and finish metadata from text or a provider-shaped response."""
-    if isinstance(response, str):
-        return response, None
-    if not isinstance(response, Mapping):
-        return None, None
-
+def _response_message_and_finish(response: Mapping[str, object]) -> tuple[object, str | None]:
     finish_reason = response.get("finish_reason")
     message = response.get("message")
     choices = response.get("choices")
@@ -959,31 +974,44 @@ def _response_source_and_finish(response: object) -> tuple[str | None, str | Non
         candidate = choice.get("message")
         if isinstance(candidate, Mapping):
             message = candidate
+    return message, finish_reason if isinstance(finish_reason, str) else None
 
+
+def _response_source_and_finish(response: object) -> tuple[str | None, str | None]:
+    """Read source and finish metadata from text or a provider-shaped response."""
+    if isinstance(response, str):
+        return response, None
+    if not isinstance(response, Mapping):
+        return None, None
+
+    message, finish_reason = _response_message_and_finish(response)
     if isinstance(message, Mapping):
         tool_calls = message.get("tool_calls")
         if tool_calls is not None:
             if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes, bytearray)):
-                return None, finish_reason if isinstance(finish_reason, str) else None
+                return None, finish_reason
             if tool_calls:
-                source = _tool_call_source(message)
-                return source, finish_reason if isinstance(finish_reason, str) else None
+                return _tool_call_source(message), finish_reason
         for field in ("source", "content", "text"):
             source = message.get(field)
             if isinstance(source, str):
-                return source, finish_reason if isinstance(finish_reason, str) else None
+                return source, finish_reason
 
     for field in ("source", "content", "text"):
         source = response.get(field)
         if isinstance(source, str):
-            return source, finish_reason if isinstance(finish_reason, str) else None
-    return None, finish_reason if isinstance(finish_reason, str) else None
+            return source, finish_reason
+    return None, finish_reason
 
 
 def _source_from_python_response(response: object) -> str | None:
     text, finish_reason = _response_source_and_finish(response)
     if not isinstance(text, str) or finish_reason == "length":
         return None
+    return _python_source(text)
+
+
+def _python_source(text: str) -> str | None:
     text = text.strip()
     fence = chr(96) * 3
     blocks = re.findall(
@@ -997,6 +1025,50 @@ def _source_from_python_response(response: object) -> str | None:
     else:
         source = text + "\n"
     return source if source.strip() else None
+
+
+def _compilable_python_module(source: str) -> ast.Module | None:
+    try:
+        tree = ast.parse(source.encode("utf-8"))
+        compile(tree, "<witness>", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    return tree
+
+
+def _salvage_author_source(response: object, text: str | None, finish_reason: str | None) -> str | None:
+    length_limited = finish_reason == "length"
+    complete_tool_reply = False
+    cut_tool_reply = False
+    if isinstance(response, Mapping):
+        message, _ = _response_message_and_finish(response)
+        if isinstance(message, Mapping) and message.get("tool_calls"):
+            complete_tool_reply = text is not None
+            if text is None:
+                text = _tool_call_source(message, allow_truncated=True)
+                cut_tool_reply = text is not None
+    source = _python_source(text) if text is not None else None
+    if source is None:
+        return None
+
+    opening_fence = re.match(r"^```(?:python|py)?[ \t]*\r?\n", source, re.IGNORECASE)
+    if opening_fence:
+        source = source[opening_fence.end():]
+    elif (complete_tool_reply or not (length_limited or cut_tool_reply)) \
+            and _compilable_python_module(source) is not None:
+        # A valid module rejected by witness validation still has to be refused.
+        # Keep the refusal for intact tool replies flagged as length-limited, too.
+        return None
+
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    # A later top-level statement establishes a boundary even if the tail could
+    # parse by itself. Trying whole prefixes keeps decorators and classes atomic.
+    boundaries = [match.start() for match in re.finditer(r"(?m)^[^ \t\f\n#]", source) if match.start()]
+    for boundary in reversed(boundaries):
+        prefix = source[:boundary].rstrip() + "\n"
+        if _compilable_python_module(prefix) is not None:
+            return prefix
+    return None
 
 
 def _literal_constant(node: ast.expr) -> bool:
@@ -1163,9 +1235,8 @@ def _python_response_module(response: object) -> tuple[str, ast.Module, list[_Te
     source = _source_from_python_response(response)
     if source is None:
         return None
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
+    tree = _compilable_python_module(source)
+    if tree is None:
         return None
     try:
         candidates = _python_test_candidates(tree)
@@ -1664,16 +1735,23 @@ def author_witnesses(
             for obligation_id, _record, _relative, _target in jobs:
                 _missing(journal, obligation_id, "author_call_failed")
             continue
-        _response_text, finish_reason = _response_source_and_finish(response)
-        if finish_reason == "length":
-            for obligation_id, _record, _relative, _target in jobs:
-                _missing(journal, obligation_id, "response_truncated_length")
-            continue
-        sources = _parse_python_responses(response, [obligation_id for obligation_id, *_ in jobs])
+        response_text, finish_reason = _response_source_and_finish(response)
+        obligation_ids = [obligation_id for obligation_id, *_ in jobs]
+        missing_reason = (
+            "response_truncated_length" if finish_reason == "length" else "response_not_one_parseable_test"
+        )
+        sources = {} if finish_reason == "length" else _parse_python_responses(response, obligation_ids)
+        if not sources:
+            salvaged = _salvage_author_source(response, response_text, finish_reason)
+            if salvaged is not None:
+                sources = _parse_python_responses(salvaged, obligation_ids)
+                if sources:
+                    _event(journal, "blind_witness_author_salvaged", kept_count=len(sources),
+                           dropped_count=len(obligation_ids) - len(sources), trigger=missing_reason)
         for obligation_id, _record, target_rel, target in jobs:
             source = sources.get(obligation_id)
             if source is None:
-                _missing(journal, obligation_id, "response_not_one_parseable_test")
+                _missing(journal, obligation_id, missing_reason)
                 continue
             if target.exists() or target.is_symlink():
                 _missing(journal, obligation_id, "witness_path_already_exists")
@@ -2299,6 +2377,20 @@ def _receipt_tail(receipt: object, obligation_id: str) -> str:
 
 
 def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, str]]:
+    exact = witness_execution_mode() == "on"
+    verdicts = ()
+    if exact:
+        from kernel_witness_execution import current_verdicts, group_by_obligation
+
+        verdicts = current_verdicts(_state_mapping(state))
+        if isinstance(receipts, tuple):
+            verdicts = tuple(
+                row for group in group_by_obligation(verdicts).values()
+                if all(row in receipts for row in group) for row in group
+            )
+        else:
+            verdicts = ()
+    executed = _executed_witness_statuses(verdicts) if verdicts else {}
     records = _witness_records(state)
     results: dict[str, tuple[str, str]] = {}
     for obligation_id in _obligation_ids(state):
@@ -2315,6 +2407,10 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
         path, digest = raw.get("path"), raw.get("sha256")
         if not isinstance(path, str) or not is_witness_path(path):
             continue
+        if exact:
+            if obligation_id in executed:
+                results[obligation_id] = executed[obligation_id]
+            continue
         statuses: set[str] = set()
         for receipt in _matching_receipts(receipts, path):
             status = _receipt_status(receipt, digest, path)
@@ -2325,6 +2421,27 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
         else:
             if statuses == {"green"}:
                 results[obligation_id] = ("green", "")
+    return results
+
+
+def _executed_witness_statuses(verdicts) -> dict[str, tuple[str, str]]:
+    from kernel_witness_execution import (
+        group_by_obligation,
+        obligation_outcome,
+        workspace_unavailable,
+    )
+
+    results = {}
+    for ident, rows in group_by_obligation(verdicts).items():
+        outcome = obligation_outcome(rows)
+        if outcome == "pass":
+            results[ident] = ("green", "")
+        else:
+            verdict = next(row for row in rows if row.outcome == outcome)
+            status = "red" if outcome == "product_red" else _DROPPED_SETUP
+            if status == _DROPPED_SETUP and any(workspace_unavailable(row) for row in rows):
+                status = "missing"
+            results[ident] = (status, verdict.observation)
     return results
 
 
@@ -3198,6 +3315,47 @@ def _triage_witness_sandbox(
     return status, report, receipt
 
 
+def _triage_exact_witnesses(root: Path, paths: object, state: dict,
+                            journal: object, timeout: float) -> dict[str, object]:
+    from kernel_witness_execution import execute_current
+
+    requested = dict(_ordered_witness_paths(paths))
+    quarantined: dict[str, tuple[str, str]] = {}
+    dropped: set[str] = set()
+    while True:
+        verdicts = tuple(
+            row for row in execute_current(root, state, journal, timeout=timeout)
+            if requested.get(row.obligation_id) == row.node_id.partition("::")[0]
+        )
+        statuses = _executed_witness_statuses(verdicts)
+        setup = {ident: detail for ident, (status, detail) in statuses.items()
+                 if status == _DROPPED_SETUP}
+        if not setup:
+            break
+        for ident, detail in setup.items():
+            path = requested[ident]
+            record = _known_record(journal, ident)
+            digest = str(record.get("sha256") or "") if record is not None else ""
+            _drop_witness_setup(
+                root, journal, ident, path, digest, detail.partition(":")[0],
+                archive=True, quarantined_paths=quarantined,
+            )
+            dropped.add(ident)
+        # Survivors need receipts for the tree after the exact quarantine moves.
+    failing = []
+    for ident, (status, detail) in statuses.items():
+        _record_final_witness_status(journal, ident, "passed" if status == "green" else status, detail)
+        if status == "red":
+            failing.append(ident)
+    result = {
+        "failing": failing, "dropped_invalid": sorted(dropped, key=lambda ident: int(ident[1:])),
+        "receipts": verdicts, "final_report": state.get("final_report", {}),
+    }
+    if quarantined:
+        result["quarantined_paths"] = quarantined
+    return result
+
+
 def triage_witnesses(
     repo_root: str | Path,
     paths: object,
@@ -3217,11 +3375,15 @@ def triage_witnesses(
         return result
     timeout = (timeout_seconds if type(timeout_seconds) in {int, float} and timeout_seconds > 0
                else WITNESS_PROCESS_TIMEOUT_SECONDS)
+    state = _mutable_run_state(journal)
+    if witness_execution_mode() == "on":
+        return (_triage_exact_witnesses(root, paths, state, journal, timeout)
+                if isinstance(state, dict) else result)
+
     failing: set[str] = set()
     dropped: set[str] = set()
     receipts: dict[str, object] = {}
     quarantined_paths: dict[str, tuple[str, str]] = {}
-    state = _mutable_run_state(journal)
     try:
         test_python = _witness_test_python()
     except (OSError, RuntimeError, ValueError) as error:

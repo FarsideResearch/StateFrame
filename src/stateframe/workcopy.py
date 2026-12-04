@@ -1401,11 +1401,12 @@ def _merge_outside_edits(work: WorkCopy, changes: dict[str, bytes | None],
 
 def apply_in_place(work: WorkCopy, *, merged: list[str] | None = None,
                    changed: dict[str, str] | None = None,
-                   candidate_file_digests: Mapping[str, str] | None = None) -> list[str]:
+                   candidate_file_digests: Mapping[str, str] | None = None,
+                   allow_drift_merge: bool = True) -> list[str]:
     """Copy changed files back to the original repository, guarded against concurrent edits.
 
-    With COLLAB-DRIFT on, a file the user edited meanwhile is three-way merged (start snapshot as base) instead of
-    refused. Merged paths are appended to ``merged`` only after the whole apply succeeds.
+    With COLLAB-DRIFT on and ``allow_drift_merge`` set, concurrent edits can be three-way merged using the
+    start snapshot as the base. Merged paths are appended to ``merged`` after the whole apply succeeds.
     If supplied, ``changed`` is the host-approved change list for this promotion.
     """
     if changed is None:
@@ -1442,7 +1443,7 @@ def apply_in_place(work: WorkCopy, *, merged: list[str] | None = None,
         changes[rel] = data
     baseline: dict[str, str] = work.baseline
     merged_paths: list[str] = []
-    if _drift_merge_enabled():
+    if allow_drift_merge and _drift_merge_enabled():
         changes, baseline, merged_paths = _merge_outside_edits(work, changes, baseline)
     _check_apply_space(work.original, changes)
     applied = guarded_apply(work.original, changes, baseline, what="--in-place")

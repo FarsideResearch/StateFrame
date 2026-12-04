@@ -25,17 +25,21 @@ LIVE_MANIFEST_PATH = Path("/stage/live-manifest.json")  # same constant the full
 
 def settle_stage6(*, outcome: Mapping[str, object], row: Mapping[str, object], final_root: Path,
                   parent_root: Path | None, product_files_changed: int, journal,
-                  live_manifest_path: Path | None = None) -> dict[str, object]:
+                  live_manifest_path: Path | None = None,
+                  delivery: Mapping[str, object] | None = None) -> dict[str, object]:
     capture = row.get("_bridge_capture")
     if not capture:
         return {"status": "NO_CAPTURE"}
     changed = max(0, int(product_files_changed))
     end = str(outcome.get("end") or "")
     if end != "done" or changed == 0:
+        fields = dict(delivery or {"delivered": "none", "receipt_id": None})
+        changed = fields.pop("product_files_changed", changed)
         reason = "no_product_edit" if changed == 0 else "not_completed"
         journal.write("final_product_no_candidate", reason=reason, result=end[:200],
-                      product_files_changed=changed, salvage_gradable=changed > 0,
-                      fact_owner="HOST", producer="kernel_plain_settlement", dispatch=False)
+                      product_files_changed=changed,
+                      salvage_gradable=changed > 0 or fields.get("delivered") == "last_green",
+                      fact_owner="HOST", producer="kernel_plain_settlement", dispatch=False, **fields)
         return {"status": "NO_CANDIDATE", "reason": reason}
 
     solver_run_id = "plain-" + uuid.uuid4().hex

@@ -651,7 +651,9 @@ def build_frame(
 
 
 def apply_thinking_off(body: Mapping[str, object]) -> dict[str, object]:
-    """Apply the exact measured no-thinking switch to a request copy."""
+    """Apply the micro call’s template and its independently resolved token budget."""
+    from stateframe.config.resolver import reasoning_budget_tokens
+
     if not isinstance(body, Mapping):
         raise TypeError("provider request must be a mapping")
     result = copy.deepcopy(dict(body))
@@ -665,7 +667,7 @@ def apply_thinking_off(body: Mapping[str, object]) -> dict[str, object]:
     kwargs["enable_thinking"] = False
     result["chat_template_kwargs"] = kwargs
     result["reasoning_effort"] = "none"
-    result["reasoning_budget_tokens"] = 0
+    result["reasoning_budget_tokens"] = reasoning_budget_tokens(key="decision_micro_reasoning_budget_tokens")
     result["reasoning_mode"] = "off"
     return result
 
@@ -792,6 +794,8 @@ def build_work_request(
     max_tokens: int = 512,
 ) -> dict[str, object]:
     """Build a reasoning-on work frame after micro routing is exhausted."""
+    from stateframe.config.resolver import reasoning_budget_tokens
+
     body: dict[str, object] = {
         "model": resolve_model_id("work-frame"),
         "messages": [
@@ -819,7 +823,8 @@ def build_work_request(
         "response_format": {"type": "json_object"},
         "temperature": 0,
         "max_tokens": max_tokens,
-        "reasoning_budget_tokens": max_tokens,
+        "reasoning_budget_tokens": reasoning_budget_tokens(
+            key="decision_work_reasoning_budget_tokens", request_default=max_tokens),
         "reasoning_mode": "work",
         "chat_template_kwargs": {"enable_thinking": True},
     }

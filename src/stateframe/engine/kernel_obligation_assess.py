@@ -3598,7 +3598,7 @@ def run_check(root: str | Path, check: CheckDefinition | Mapping[str, object], *
         process = run_probe(
             [selected_test_python(), "-I", "-B", "-c",
              "import sys; sys.path.insert(0, sys.argv[1]); " + _script_for_check(check), str(root)],
-            Path(root), timeout=timeout)
+            Path(root), timeout=timeout, fatal_cleanup=False)
         if process.timed_out:
             emit_timeout("obligation_assess", what="sandboxed obligation check",
                          why="check exceeded its timeout", deadline_s=timeout,

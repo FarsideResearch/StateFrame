@@ -1,10 +1,9 @@
 """Choose the best unsealed capture instead of the last one.
 
-A run that ends without a submission seal (turn limit, time budget, cut) used to deliver its
-newest capture even when an earlier capture was clean and the newest one had broken the package.
-With STATEFRAME_BEST_CHECKPOINT=on, candidates are the baseline (index 0) plus every capture,
-each materialized on a scratch copy of the baseline and scored as (parse+import clean,
-baseline-passing tests still passing). Best score wins; ties go to the newest index.
+A run that ends without a submission seal delivers the last full public pass if the engine
+published one. Otherwise, with STATEFRAME_BEST_CHECKPOINT=on, candidates are the baseline (index 0) plus every capture,
+each graded in a scratch copy with pinned originals. Rank clean captures by retained baseline
+passes, passing originals, and passing new tests. Ties go to the newest index.
 """
 from __future__ import annotations
 
@@ -21,7 +20,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .engine.kernel_original_tests import changed_capture_tests, changed_original_tests
 from .storage_gc import _write_json_atomic
+from .test_runners import original_test_paths, repository_paths
+from .workcopy import _hash_file
 
 SWITCH = "STATEFRAME_BEST_CHECKPOINT"
 REPORT_NAME = "best-checkpoint.json"
@@ -41,7 +43,12 @@ _IMPORT_SCRIPT = (
     "    importlib.import_module(name)\n"
 )
 
-TestRunner = Callable[[Path], frozenset[str]]
+# A scorer returns this when the tests never executed (collection or import failure). It is "no
+# evidence", distinct from an executed 0/N: comparisons never rank it below an executed score.
+UNSCORABLE = "unscorable"
+TestResult = frozenset[str] | str | None
+TestRunner = Callable[[Path], TestResult]
+DELIVERY_REASONS = ("last_green", "latest_collecting", "latest_unscorable_error", "starter_only")
 
 
 class CaptureError(ValueError):
@@ -76,7 +83,28 @@ def enabled(value: object, *, sealed: bool) -> bool:
 def capture_paths(run: Path) -> list[Path]:
     """Capture files in capture order (NNNN.json, oldest first)."""
     folder = run / "worker" / "candidates"
-    return sorted(folder.glob("[0-9][0-9][0-9][0-9].json")) if folder.is_dir() else []
+    return sorted((path for path in folder.glob("[0-9]*.json")
+                   if 4 <= len(path.stem) <= 16 and path.stem.isascii() and path.stem.isdecimal()),
+                  key=lambda path: int(path.stem))
+
+
+def _public_green_delivery(capture: Path) -> tuple[str, str] | None:
+    with workspace_engine_imports():
+        from kernel_bridge_evidence import delivery_record
+
+    try:
+        record = json.loads(delivery_record(capture).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise CaptureError("cannot read the public green delivery record") from error
+    checksum = _hash_file(capture)
+    if (not isinstance(record, dict) or record.get("capture") != capture.name
+            or record.get("capture_sha256") != checksum
+            or not isinstance(record.get("receipt_id"), str) or not record["receipt_id"]
+            or not isinstance(record.get("retained_capture"), str)):
+        raise CaptureError("public green delivery record does not match the final capture")
+    return record["receipt_id"], record["retained_capture"]
 
 
 def export_capture(run: Path, path: Path) -> dict[str, bytes | None]:
@@ -233,20 +261,91 @@ class _Candidate:
     parse_error: str | None = None
     import_error: str | None = None
     tests_kept: int | None = None
+    originals_passed: int = 0
+    new_tests_passed: int = 0
+    unscorable: bool = False
+    green: bool = False
+
+    @property
+    def revision(self) -> str:
+        return self.name or "starter"
+
+    @property
+    def edited(self) -> bool:
+        return bool(self.files)
 
     @property
     def clean(self) -> bool:
         return (self.files is not None and self.export_error is None and self.skipped is None
                 and self.parse_error is None and self.import_error is None)
 
-    def score(self) -> tuple[bool, int]:
-        return (self.clean, self.tests_kept or 0)
+    def score(self) -> tuple[bool, bool, int, int, int]:
+        # Executed passes first: a capture that keeps more starter passes but passes fewer checks
+        # overall must not outrank a strictly better executed result.
+        return (self.clean, self.tests_kept is not None, self.originals_passed,
+                self.tests_kept or 0, self.new_tests_passed)
 
     def row(self) -> dict[str, object]:
         return {"index": self.index, "capture": self.name, "parse_ok": self.parse_error is None,
                 "parse_error": self.parse_error, "import_error": self.import_error,
-                "export_error": self.export_error, "skipped": self.skipped, "tests_kept": self.tests_kept,
-                "score": [self.clean, self.tests_kept or 0]}
+                "export_error": self.export_error, "skipped": self.skipped, "unscorable": self.unscorable, "tests_kept": self.tests_kept,
+                "originals_passed": self.originals_passed, "new_tests_passed": self.new_tests_passed,
+                "score": list(self.score())}
+
+
+def _field(capture: object, name: str, default: object = None) -> object:
+    if isinstance(capture, Mapping):
+        return capture.get(name, default)
+    return getattr(capture, name, default)
+
+
+def select_delivery(captures: Sequence[object], exit_reason: str) -> tuple[str | None, str]:
+    """The one selection rule: (revision, reason) for every exit path.
+
+    captures are oldest first and may start with the starter (index 0). Each needs index, revision,
+    and (all optional) green, clean, edited, unscorable, skipped, tests_kept, originals_passed,
+    new_tests_passed. Order of preference:
+      1. last_green: the newest capture a full public check passed.
+      2. latest_collecting: among edited captures whose tests executed, the best executed score
+         (ties to the newest). Never older than the newest collecting capture unless a later one is
+         strictly worse on an executed check. Captures with no executed evidence rank last.
+      3. latest_unscorable_error: every edited capture failed collection or import, so deliver the
+         newest edited tree (never the starter) and let the caller journal an ERROR.
+      4. starter_only: no usable edit was ever made.
+    revision is None only when there are no captures at all. exit_reason is carried for the caller's
+    receipt; selection does not depend on it, so every exit delivers identically.
+    """
+    del exit_reason
+    if not captures:
+        return None, "starter_only"
+    ordered = sorted(captures, key=lambda c: int(_field(c, "index", 0)))
+    starter = ordered[0]
+
+    def revision(capture: object) -> str:
+        return str(_field(capture, "revision") or _field(capture, "name") or f"{int(_field(capture, 'index', 0)):04d}")
+
+    edited = [c for c in ordered if int(_field(c, "index", 0)) > 0 and _field(c, "edited", True)
+              and not _field(c, "skipped") and not _field(c, "export_error")]
+    greens = [c for c in edited if _field(c, "green", False)]
+    if greens:
+        return revision(greens[-1]), "last_green"
+    clean = [c for c in edited if _field(c, "clean", True)]
+    executed = [c for c in clean if not _field(c, "unscorable", False)
+                and _field(c, "tests_kept") is not None]
+    if executed:
+        best = max(executed, key=lambda c: (int(_field(c, "originals_passed", 0)),
+                                            int(_field(c, "tests_kept", 0) or 0),
+                                            int(_field(c, "new_tests_passed", 0)),
+                                            int(_field(c, "index", 0))))
+        return revision(best), "latest_collecting"
+    plain = [c for c in clean if not _field(c, "unscorable", False)]
+    if plain:
+        return revision(plain[-1]), "latest_collecting"
+    # After any edit, parse/import failure is "no evidence" too: deliver the newest edited tree.
+    pool = clean or edited
+    if pool:
+        return revision(pool[-1]), "latest_unscorable_error"
+    return revision(starter), "starter_only"
 
 
 def _baseline_python(root: Path) -> list[str]:
@@ -260,33 +359,72 @@ def _baseline_python(root: Path) -> list[str]:
 
 
 def _reason(best: _Candidate, candidates: Sequence[_Candidate], tests_evaluated: bool) -> str:
+    if any(c.skipped and c.skipped.startswith("original tests changed:") for c in candidates[1:]):
+        return f"checkpoint {best.index} selected after excluding captures that changed original tests"
+    if best.index and best.unscorable:
+        return (f"every edited capture failed test collection; delivering the newest edited tree "
+                f"(capture {best.index}), not the starter")
     if best.index == 0:
         if not any(c.clean for c in candidates[1:]):
             return "no capture parses and imports cleanly; delivering the baseline"
         return "clean captures lost to the baseline on baseline-passing tests; delivering the baseline"
     if best.index == candidates[-1].index:
         return f"newest capture {best.index} is clean and scores best"
-    tail = ("later captures fail parse, import, or keep fewer baseline tests" if tests_evaluated
+    tail = ("later captures fail parse, import, or score lower on pinned and new tests" if tests_evaluated
             else "later captures fail parse or import")
     return f"capture {best.index} is the newest best-scoring candidate; {tail}"
 
 
 def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None, *,
            package_roots: Sequence[str] = DEFAULT_PACKAGE_ROOTS,
+           original_tests: Mapping[str, str] | None = None,
+           protect_tests: str = "off",
            ) -> tuple[int, dict[str, bytes | None], dict[str, object]]:
     """Pick the delivered candidate: (index, files to apply on the baseline, report).
 
     test_runner(root) returns the passing test ids of a materialized tree. It runs only on clean
-    captures, newest first, and stops at the first that keeps every baseline-passing test.
+    captures within the scoring budget. Candidate bytes are kept separately for delivery.
     Scratch copies live under the run dir and are removed as each candidate finishes.
     """
+    if original_tests is None:
+        original_tests = {path: _hash_file(baseline_dir / path)
+                          for path in original_test_paths(baseline_dir, repository_paths(baseline_dir))}
+    if changed_original_tests(baseline_dir.resolve(), original_tests):
+        raise BaselineUnclean("pinned original test snapshot is unavailable")
+    captures = capture_paths(run)
+    if captures and (delivered := _public_green_delivery(captures[-1])) is not None:
+        receipt_id, retained_capture = delivered
+        capture = captures[-1]
+        files = export_capture(run, capture)
+        if protect_tests == "all" and changed_capture_tests(files, original_tests):
+            raise CaptureError("public green delivery changed protected original tests")
+        names = [None, *(path.name for path in captures)]
+        index = next((number for number, name in enumerate(names) if name == retained_capture), None)
+        if index is None or index == len(captures):
+            raise CaptureError("public green delivery is missing its retained capture")
+        unscored = "public check receipt selected the delivered capture"
+        # One rule: the retained green capture is picked by select_delivery like any other.
+        revision, code = select_delivery(
+            [_Candidate(number, name, green=name == retained_capture, files={} if name is None else {"x": None})
+             for number, name in enumerate(names)], "accepted")
+        if revision != retained_capture or code != "last_green":
+            raise CaptureError("public green delivery is missing its retained capture")
+        return index, files, {
+            "chosen": index, "last_capture": len(captures), "reason": "last full public check passed",
+            "delivery": code, "receipt_id": receipt_id,
+            "candidates": [_Candidate(number, name, skipped=unscored).row()
+                           for number, name in enumerate(names)],
+        }
     candidates = [_Candidate(0, None, files={})]
-    for number, path in enumerate(capture_paths(run), start=1):
+    for number, path in enumerate(captures, start=1):
         candidate = _Candidate(number, path.name)
         try:
             candidate.files = export_capture(run, path)
         except (OSError, ValueError) as error:
             candidate.export_error = str(error) or type(error).__name__
+        if (protect_tests == "all" and candidate.files is not None
+                and (changed := changed_capture_tests(candidate.files, original_tests))):
+            candidate.skipped = "original tests changed: " + ", ".join(changed)
         candidates.append(candidate)
     with tempfile.TemporaryDirectory(prefix=".best-checkpoint-", dir=run) as scratch_name:
         scratch = Path(scratch_name)
@@ -297,11 +435,12 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
         # the walk also stops once SCORE_BUDGET_S is spent; unscored captures are reported as skipped.
         # The baseline (checkpoint 0) is scored last and only when no capture came out clean: it is
         # chosen only then, and skipping it saves one import walk on every ordinary run.
-        order = [*reversed(candidates[1:]), candidates[0]] if test_runner is None else candidates
+        newest_first = list(reversed(candidates[1:]))
+        order = [*newest_first, candidates[0]] if test_runner is None else [candidates[0], *newest_first]
         deadline = time.monotonic() + SCORE_BUDGET_S
         found_clean_capture = False
         for candidate in order:
-            if candidate.files is None:
+            if candidate.files is None or candidate.skipped:
                 continue
             if test_runner is None and found_clean_capture:
                 candidate.skipped = ("baseline not needed: a capture is clean" if candidate.index == 0
@@ -312,43 +451,49 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
                 continue
             tree = scratch / f"c{candidate.index}"
             try:
-                _materialize(baseline_dir, candidate.files, tree)
+                graded = {path: raw for path, raw in candidate.files.items() if path not in original_tests}
+                _materialize(baseline_dir, graded, tree)
             except CaptureError as error:
                 candidate.export_error = str(error)
                 continue
-            changed = baseline_changed if candidate.index == 0 else list(candidate.files)
+            changed = baseline_changed if candidate.index == 0 else list(graded)
             try:
                 candidate.parse_error, candidate.import_error = _score(tree, changed, package_roots)
+                if (candidate.clean and test_runner is not None
+                        and not changed_original_tests(tree.resolve(), original_tests)):
+                    passing = test_runner(tree)
+                    if passing is None:
+                        candidate.skipped = "checkpoint checks unavailable"
+                    elif passing == UNSCORABLE:
+                        # Tests never executed: no evidence, never an executed 0/N. The baseline
+                        # then contributes no retained passes.
+                        candidate.unscorable = True
+                        if candidate.index == 0:
+                            baseline_passing = frozenset()
+                            candidate.tests_kept = 0
+                    else:
+                        if candidate.index == 0:
+                            baseline_passing = passing
+                        candidate.tests_kept = len(passing & baseline_passing)
+                        candidate.originals_passed = sum(
+                            node.partition("::")[0] in original_tests for node in passing)
+                        candidate.new_tests_passed = len(passing) - candidate.originals_passed
             finally:
                 shutil.rmtree(tree, ignore_errors=True)
             found_clean_capture = found_clean_capture or (candidate.index > 0 and candidate.clean)
+            if (candidate.index == 0 and test_runner is not None and candidate.tests_kept is None
+                    and not candidate.unscorable):
+                raise BaselineUnclean(candidate.parse_error or candidate.import_error
+                                      or candidate.skipped or "baseline unusable")
         if (test_runner is not None or not found_clean_capture) and not candidates[0].clean:
             raise BaselineUnclean(candidates[0].parse_error or candidates[0].import_error or "baseline unusable")
-        if test_runner is not None:
-            baseline_tree = scratch / "baseline"
-            _materialize(baseline_dir, {}, baseline_tree)
-            try:
-                baseline_passing = frozenset(test_runner(baseline_tree))
-            finally:
-                shutil.rmtree(baseline_tree, ignore_errors=True)
-            candidates[0].tests_kept = len(baseline_passing)
-            for candidate in reversed(candidates[1:]):
-                if not candidate.clean:
-                    continue
-                tree = scratch / f"t{candidate.index}"
-                _materialize(baseline_dir, candidate.files or {}, tree)
-                try:
-                    passing = frozenset(test_runner(tree))
-                finally:
-                    shutil.rmtree(tree, ignore_errors=True)
-                candidate.tests_kept = len(passing & baseline_passing)
-                if candidate.tests_kept == len(baseline_passing):
-                    break
-    best = max(candidates, key=lambda c: (c.score(), c.index))
+    revision, code = select_delivery(candidates, "accepted")
+    best = next(c for c in candidates if c.revision == revision)
     report: dict[str, object] = {
         "chosen": best.index,
         "last_capture": candidates[-1].index,
         "reason": _reason(best, candidates, test_runner is not None),
+        "delivery": code,
         "candidates": [c.row() for c in candidates],
     }
     return best.index, dict(best.files or {}), report

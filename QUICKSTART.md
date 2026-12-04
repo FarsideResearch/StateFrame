@@ -86,9 +86,9 @@ StateFrame is licensed under the GNU Affero General Public License v3.0 only (AG
 Run `stateframe config init` to create a commented reference in
 `~/.config/stateframe/config.toml`. Uncomment the section and settings you
 want to use, then run `stateframe config show` to confirm which source wins.
-For tasks with multiple testable requirements, the default profile can make
-extra calls to your model to write acceptance tests. To turn off requirement
-extraction and independent test authoring, set both `spec_obligations` and
-`spec_witnesses` to `false` in the `[checks]` section.
+Requirement extraction and independent test authoring are off by default.
+To have StateFrame make extra calls to your model to write acceptance tests
+for tasks with multiple testable requirements, set both `spec_obligations` and
+`spec_witnesses` to `true` in the `[checks]` section.
 See the [configuration guide](docs/guide/configuration.md) for project files
 and embedded runs.

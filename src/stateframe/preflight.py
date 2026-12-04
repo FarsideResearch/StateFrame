@@ -106,14 +106,14 @@ _SANDBOX_VISIBLE = ("/usr", "/bin", "/lib", "/lib64")
 
 def check_tool_root(command: str, *, test_env: Mapping[str, str] | None, repo: Path,
                     user_test_command: bool):
-    """The package-manager install root a check mounts, and why one was refused."""
+    """The Node install root a check mounts, and why one was refused."""
     if not user_test_command or not sys.platform.startswith("linux"):
         return None, None
     try:
         arguments = shlex.split(command)
     except ValueError:
         return None, None
-    if not arguments or arguments[0] not in {"npm", "npx", "pnpm", "yarn"}:
+    if not arguments or arguments[0] not in {"node", "npm", "npx", "pnpm", "yarn"}:
         return None, None
     from .engine.kernel_check_tool_root import find_tool_root
     path = (test_env or {}).get("PATH", os.environ.get("PATH", os.defpath))

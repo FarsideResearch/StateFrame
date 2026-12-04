@@ -47,7 +47,7 @@ def _primary(capture: object) -> bool:
 
 def _unbounded_primary(body: Mapping[str, object], dialect: object) -> bool:
     from kernel_provider_dialect import LLAMA_CPP
-    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+    from stateframe.config.resolver import DEFAULT_REASONING_BUDGET_TOKENS
 
     maximum = body.get("max_tokens")
     template = body.get("chat_template_kwargs")
@@ -130,7 +130,7 @@ def prepare_reasoning_recovery(
     pending = _pending_reasoning_recovery(capture.journal)
     if pending is None or (pending["origin"], pending["model"]) != (origin, body.get("model")):
         return body
-    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+    from stateframe.config.resolver import DEFAULT_REASONING_BUDGET_TOKENS
 
     capture._reasoning_recovery_source_id = pending["source_response_id"]
     return {**body, "reasoning_budget_tokens": DEFAULT_REASONING_BUDGET_TOKENS}
@@ -145,7 +145,7 @@ def reasoning_recovery_submission(
     pending = _pending_reasoning_recovery(capture.journal)
     if pending is None:
         return None
-    from kernel_step_contract import DEFAULT_REASONING_BUDGET_TOKENS
+    from stateframe.config.resolver import DEFAULT_REASONING_BUDGET_TOKENS
 
     source = pending["source_response_id"]
     budget = body.get("reasoning_budget_tokens")

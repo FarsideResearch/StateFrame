@@ -191,16 +191,32 @@ def _without_private_message_keys(body: Mapping[str, object]) -> dict[str, objec
 
 def _serialize_final_request_body(
         body: Mapping[str, object], runtime: object | None,
-        request_id: str) -> bytes:
-    """Serialize the provider body, omitting private message metadata only for hook runs."""
+        request_id: str, capture: object | None = None) -> bytes:
+    """Serialize the provider body, omitting private message metadata only for hook runs.
+
+    The exact bytes settle every registered content expectation (kernel_wire_delivery)."""
     wiring = getattr(runtime, "_hook_wiring", None) if runtime is not None else None
     if wiring is None:
-        return json.dumps(body).encode()
-
-    wire_body = _without_private_message_keys(body)
-    wire = json.dumps(wire_body).encode()
-    wiring.admit_panel(body, wire, request_id)
+        wire = json.dumps(body).encode()
+    else:
+        wire_body = _without_private_message_keys(body)
+        wire = json.dumps(wire_body).encode()
+        wiring.admit_panel(body, wire, request_id)
+    if capture is not None:
+        _settle_wire_delivery(wire, capture, request_id)
     return wire
+
+
+def _settle_wire_delivery(wire: bytes, capture: object, request_id: str, *, submitted: bool = False) -> None:
+    try:
+        from kernel_wire_delivery import settle
+        purpose = (getattr(capture, "call_purpose", None)
+                   or getattr(capture, "model_router_call_purpose", None))
+        settle(wire, call_purpose=purpose, journal=getattr(capture, "journal", None),
+               request_id=request_id, submitted=submitted)
+    except Exception:  # noqa: BLE001 - a receipt must never stop a send
+        import logging
+        logging.getLogger(__name__).warning("wire delivery receipt failed", exc_info=True)
 
 
 def _remember_last_wire_messages(capture: object, messages: object) -> None:
@@ -3025,6 +3041,7 @@ class RequestCapture:
         self.selected_response_event_id: str | None = None
         self.response_event_id: str | None = None
         self.transport_attempt_id: str | None = None
+        self.native_batch_wire_tools: list[dict] | None = None
         # The response is also persisted in response_received. Keep these exact
         # message fields live so the next StateFrame can carry the prior model
         # statement without changing the history-loop transcript.
@@ -3055,6 +3072,7 @@ class RequestCapture:
         self._one_snapshot_wire_invariant_violated = False
         self._boundary_recovery_attempted = False
         self._boundary_recovery_original_request_id = None
+        self._expected_witness_reds = ()
         self._turn_contract_rebuilt = False
         self._frame_candidate_inputs = None
         self._frame_candidate_measurement = None
@@ -4020,6 +4038,11 @@ class RequestCapture:
                 restate_delivery = restate_submission(self, wire)
             self._guard_retry_submission(attempt, attempt_reasons)
             final_wire_body = json.loads(wire)
+            runtime = getattr(self, "completion_owner_runtime", None)
+            if (getattr(runtime, "native_batch", None) is not None
+                    and getattr(runtime, "stateframe_greenlock_menu_authority_mode", "off") == "on"):
+                tools = final_wire_body.get("tools")
+                self.native_batch_wire_tools = tools if isinstance(tools, list) else None
             if getattr(self, "_early_witness_observation", None) is not None:
                 from kernel_early_witness_wire import attest_witness
 
@@ -4073,6 +4096,19 @@ class RequestCapture:
                 **({REASONING_RECOVERY_SUBMISSION: reasoning_recovery}
                    if reasoning_recovery is not None else {}),
             )
+            _settle_wire_delivery(wire, self, self.request_id, submitted=True)
+            from kernel_remaining_sites import shed_wire_offer
+            shed_wire_offer(self.request_id, journal=self.journal, reason="fitter_cut")
+            witness_reds = getattr(self, "_expected_witness_reds", ())
+            if witness_reds:
+                if __package__:
+                    from .kernel_first_green_disclosure import settle_witness_reds
+                else:
+                    from kernel_first_green_disclosure import settle_witness_reds
+
+                settle_witness_reds(self._wire_truth_runtime, self.journal, witness_reds,
+                                    wire, final_wire_body, self.request_id)
+                self._expected_witness_reds = ()
             if reasoning_recovery is not None:
                 consume_reasoning_recovery(self.journal)
             if attempt == 0:
@@ -5448,7 +5484,7 @@ class RequestCapture:
              _frozen_retry_only: bool = False) -> dict:
         """Run one shared prepare/validate/send boundary with bounded recovery."""
         from kernel_pilot import ACTIVE_RUNTIME
-        from kernel_request_kind import classify
+        from kernel_request_kind import classify, is_auxiliary
         request_runtime = ACTIVE_RUNTIME.get() or getattr(self, "completion_owner_runtime", None)
         if not preview:
             classify(self, request_runtime, body, side_call_contract=side_call_contract)
@@ -5471,6 +5507,7 @@ class RequestCapture:
                     "release_prefix_replan_refused") from error
         # Frozen timeout mode still enters this request once; only retries inside
         # _send_transport_with_retries reuse the finalized bytes without hooks.
+        remaining_sites_wire = False
         if isinstance(body, dict):
             try:
                 from kernel_tool_reply import enabled as tool_reply_constructor_enabled
@@ -5483,14 +5520,26 @@ class RequestCapture:
                 if filled:
                     self.journal.emit("done_reply_filled", producer="kernel_done_reply", count=filled,
                                       request_id=self.request_id, step=self.step, dispatch=False)
-            # REMAINING_SITES (default OFF): refresh literal-site facts at the shared send boundary.
+            # Freeze remaining-sites evidence before request fitting can rebuild the messages.
             try:
-                from kernel_remaining_sites import compact_enabled, maybe_append_remaining_sites
-                from kernel_pilot import ACTIVE_RUNTIME
-                if not compact_enabled():
-                    maybe_append_remaining_sites(body.get("messages"), ACTIVE_RUNTIME.get())
-            except Exception:
-                pass
+                from kernel_remaining_sites import wire_mode_selected
+                remaining_sites_wire = wire_mode_selected()
+            except Exception:  # noqa: BLE001, S110 - an unreadable mode keeps the legacy fail-open path
+                remaining_sites_wire = False
+            if remaining_sites_wire:
+                if not preview and side_call_contract is None and not is_auxiliary(self):
+                    from kernel_remaining_sites import offer_on_wire_guarded
+                    offer_on_wire_guarded(
+                        request_runtime, request_id=self.request_id, journal=self.journal,
+                        call_purpose=getattr(self, "call_purpose", None) or self.model_router_call_purpose,
+                    )
+            else:
+                try:
+                    from kernel_remaining_sites import compact_enabled, maybe_append_remaining_sites
+                    if not compact_enabled():
+                        maybe_append_remaining_sites(body.get("messages"), ACTIVE_RUNTIME.get())
+                except Exception:  # noqa: BLE001, S110 - preserve fail-open legacy panel handling
+                    pass
         _reconcile_frame_journal_gate(self, body)
         host_spans = getattr(self.journal, "host_spans", None)
         if isinstance(host_spans, HostSpanRecorder):
@@ -5561,6 +5610,9 @@ class RequestCapture:
                 )
             return self._handle_boundary_contract_error(error, state, recovery_on)
         finally:
+            if remaining_sites_wire:
+                from kernel_remaining_sites import shed_wire_offer
+                shed_wire_offer(state.original_request_id, journal=self.journal, reason="not_submitted")
             if (getattr(self, "_compact_remaining_site_carriers", ())
                     and (self.response_event_id is not None or self.qualified_request is None)):
                 self._clear_compact_remaining_site(body)
@@ -6792,6 +6844,7 @@ class RequestCapture:
                 self.route_decision.assert_sealed(record.body, endpoint)
             wire, body = record.wire, record.body
             self._emit_host_authorship_manifest(body, wire)
+            _settle_wire_delivery(wire, self, self.request_id)
             sealed_metadata = json.loads(record.metadata)
             request_extensions = sealed_metadata["request_extensions"]
             visibility_receipt = sealed_metadata["visibility_receipt"]
@@ -6837,10 +6890,28 @@ class RequestCapture:
             body, initial_visibility_check = prepare_final_visibility(
                 self, wire_truth_runtime, body, preparation=preparation,
             )
+            if side_call_contract is None and wire_truth_runtime is not None:
+                if __package__:
+                    from .kernel_first_green_disclosure import carry_witness_reds
+                    from .kernel_request_kind import is_auxiliary
+                else:
+                    from kernel_first_green_disclosure import carry_witness_reds
+                    from kernel_request_kind import is_auxiliary
+
+                if not is_auxiliary(self):
+                    purpose = (getattr(self, "call_purpose", None)
+                               or getattr(self, "model_router_call_purpose", None))
+                    self._expected_witness_reds = carry_witness_reds(
+                        wire_truth_runtime, body.get("messages"), call_purpose=purpose)
             # LEAN removes advisory material, while source delivery and final-wire
             # contract proofs remain required at this transport boundary.
             if _boundary_state is not None:
                 _boundary_state.phase = "final_request_budget"
+            from kernel_remaining_sites import append_wire_offer
+            append_wire_offer(
+                body.get("messages"), request_id=self.request_id, journal=self.journal,
+                call_purpose=getattr(self, "call_purpose", None) or self.model_router_call_purpose,
+            )
             body = _apply_request_capture_budget(self, body)
             if (getattr(self, "_boundary_recovery_attempted", False)
                     and wire_truth_runtime is not None and preparation is not None
@@ -7032,7 +7103,7 @@ class RequestCapture:
                 )
                 final_prompt_tokens, _ = final_meter.measure(body)
                 fit_output_to_context(self, body, prompt_tokens=final_prompt_tokens)
-            wire = _serialize_final_request_body(body, wire_truth_runtime, self.request_id)
+            wire = _serialize_final_request_body(body, wire_truth_runtime, self.request_id, self)
             self._emit_host_authorship_manifest(body, wire)
             if _boundary_state is not None:
                 _boundary_state.phase = "final_serialization_validation"
@@ -7531,7 +7602,7 @@ class RequestCapture:
             body = enforce_provider_body(body, profile=final_profile,
                                          dialect=provider_capabilities.dialect,
                                          side_call=side_call_contract is not None)
-            wire = _serialize_final_request_body(body, wire_truth_runtime, self.request_id)
+            wire = _serialize_final_request_body(body, wire_truth_runtime, self.request_id, self)
             self._emit_host_authorship_manifest(body, wire)
             if _boundary_state is not None:
                 _boundary_state.phase = "final_serialization_validation"
@@ -7805,7 +7876,7 @@ class RequestCapture:
                                              dialect=provider_capabilities.dialect,
                                              side_call=side_call_contract is not None)
                 wire = _serialize_final_request_body(
-                    body, wire_truth_runtime, self.request_id,
+                    body, wire_truth_runtime, self.request_id, self,
                 )
                 self._emit_host_authorship_manifest(body, wire)
                 try:

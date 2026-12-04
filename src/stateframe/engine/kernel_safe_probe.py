@@ -69,12 +69,15 @@ def retry_probe(attempt: Callable[[], ExecResult]) -> ExecResult:
             if not eligible:
                 raise
         else:
-            return replace(result, probe_failures=tuple(failures)) if failures else result
+            if not failures:
+                return result
+            return replace(result, probe_failures=(*failures, *result.probe_failures))
     raise AssertionError("probe attempt bound exhausted")
 
 
 def run_probe_session(session: ExecSession, execute: Callable[[], ExecResult], *,
-                      cleanup_error: type[ProbeCleanupError] = ProbeCleanupError) -> ExecResult:
+                      cleanup_error: type[ProbeCleanupError] = ProbeCleanupError,
+                      fatal_cleanup: bool = True) -> ExecResult:
     """Close every attempt while preserving the original execution exception."""
     try:
         result = execute()
@@ -100,28 +103,49 @@ def run_probe_session(session: ExecSession, execute: Callable[[], ExecResult], *
             raise original from close_error
         raise
     else:
+        detail = None
         try:
             session.close()
         except (ExecSessionError, OSError) as error:
-            raise cleanup_error("automatic probe cleanup failed: " + str(error)) from error
-        if not result.cleanup.ok:
-            raise cleanup_error("automatic probe cleanup failed: " + result.cleanup.detail)
-        return result
+            if fatal_cleanup:
+                raise cleanup_error("automatic probe cleanup failed: " + str(error)) from error
+            detail = str(error)
+        if detail is None and not result.cleanup.ok:
+            if fatal_cleanup:
+                raise cleanup_error("automatic probe cleanup failed: " + result.cleanup.detail)
+            detail = result.cleanup.detail
+        if detail is None:
+            return result
+        # Advisory probes (provisioning, post-edit checks, greps) already have their output;
+        # a descendant that outlived SIGKILL under host load must not end the run. Keep a
+        # receipt on the result (journaled through probe_evidence) and carry on.
+        logging.getLogger(__name__).warning("PROBE_CLEANUP_FAILED: %s", detail)
+        receipt = ProbeFailure(len(result.probe_failures) + 1, "PROBE_CLEANUP_FAILED",
+                               "automatic probe cleanup failed: " + detail)
+        return replace(result, probe_failures=(*result.probe_failures, receipt))
 
 
 def run_probe(argv: Sequence[str], workspace: Path, *, timeout: float = 10,
               stdin: bytes | None = None, read_roots: Sequence[Path] = (),
               write_roots: Sequence[Path] = (),
-              env: Mapping[str, str] | None = None) -> ExecResult:
-    """Execute repository-controlled code read-only, offline, with scratch HOME."""
+              env: Mapping[str, str] | None = None,
+              fatal_cleanup: bool = True) -> ExecResult:
+    """Execute repository-controlled code read-only, offline, with scratch HOME.
+
+    Cleanup failure is fatal by default (startup/doctor containment gates). In-run advisory
+    probes pass fatal_cleanup=False: the failure is logged and kept as a PROBE_CLEANUP_FAILED
+    receipt on the result instead of ending the run (12-02: host load 75 voided live runs).
+    """
     return retry_probe(lambda: _run_probe_once(
         argv, workspace, timeout=timeout, stdin=stdin,
-        read_roots=read_roots, write_roots=write_roots, env=env))
+        read_roots=read_roots, write_roots=write_roots, env=env,
+        fatal_cleanup=fatal_cleanup))
 
 
 def _run_probe_once(argv: Sequence[str], workspace: Path, *, timeout: float,
                     stdin: bytes | None, read_roots: Sequence[Path],
-                    write_roots: Sequence[Path], env: Mapping[str, str] | None) -> ExecResult:
+                    write_roots: Sequence[Path], env: Mapping[str, str] | None,
+                    fatal_cleanup: bool = True) -> ExecResult:
     executable = Path(argv[0]).absolute()
     with tempfile.TemporaryDirectory(prefix="stateframe-probe-") as directory:
         scratch = Path(directory)
@@ -144,4 +168,5 @@ def _run_probe_once(argv: Sequence[str], workspace: Path, *, timeout: float,
         session_dir.mkdir()
         session = ExecSession(session_dir)
         return run_probe_session(
-            session, lambda: session.run(argv, cap, stdin=stdin, cwd=workspace))
+            session, lambda: session.run(argv, cap, stdin=stdin, cwd=workspace),
+            fatal_cleanup=fatal_cleanup)

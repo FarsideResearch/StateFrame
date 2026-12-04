@@ -26,11 +26,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 from kernel_liveness import Evidence, OrganCensusSpec, TriState, run_census as _run_liveness_census
 from unit_planner import UnitPlan, derive_unit_plan
+
+if TYPE_CHECKING:
+    from kernel_witness_execution import WitnessVerdict
 
 
 logger = logging.getLogger(__name__)
@@ -3102,6 +3105,7 @@ def discharge_spec(
     test_files: Mapping[str, str],
     receipts: Iterable[object],
     check_outputs: Mapping[str, object] | None = None,
+    witness_verdicts: Sequence[WitnessVerdict] = (),
 ) -> ObligationGraph:
     """Replay in-world test receipts for SPEC obligations only.
 
@@ -3120,7 +3124,21 @@ def discharge_spec(
     if not spec_obligations:
         return graph
 
+    from kernel_witness_execution import (
+        group_by_obligation,
+        obligation_outcome,
+    )
+    from kernel_witness_execution import (
+        mode as witness_execution_mode,
+    )
+
     cases = _spec_test_cases(test_files)
+    exact_witnesses = witness_execution_mode() == "on"
+    if exact_witnesses:
+        from kernel_blind_witness import is_witness_path
+
+        # Suite scope and generic check receipts can never prove these cases.
+        cases = tuple(case for case in cases if not is_witness_path(case[0]))
     spec_ids = {item.key for item in spec_obligations}
     cited_by_case: dict[tuple[str, str, str], tuple[str, ...]] = {}
     for case in cases:
@@ -3262,6 +3280,34 @@ def discharge_spec(
         if edit_context is not None:
             last_edit_turn, last_edit_fingerprint = edit_context
             seen_successful_edit = True
+
+    if exact_witnesses:
+        for identifier, verdicts in group_by_obligation(witness_verdicts).items():
+            if identifier not in spec_ids:
+                continue
+            all_passed = obligation_outcome(verdicts) == "pass"
+            test_results = latest_citing_test_results.setdefault(identifier, {})
+            first_red = None
+            for verdict in verdicts:
+                if verdict.outcome == "product_red":
+                    state = ObligationState.MISSING
+                    first_red = first_red or verdict
+                elif all_passed:
+                    state = ObligationState.SATISFIED
+                else:
+                    state = ObligationState.UNKNOWN
+                test_results[verdict.node_id] = (state, "")
+                if verdict.receipt_id not in receipt_refs:
+                    receipt_refs.append(verdict.receipt_id)
+            if first_red is not None or all_passed:
+                verdict = first_red or verdicts[0]
+                state = ObligationState.MISSING if first_red else ObligationState.SATISFIED
+                latest_test_hints[identifier] = (verdict.node_id, state.value)
+                record = {"kind": "test", "result_class": "FAIL" if first_red else "PASS"}
+                latest[identifier] = (
+                    state, "", verdict.observation, record, len(ordered), verdict.receipt_id,
+                    last_edit_turn, last_edit_fingerprint,
+                )
 
     obligations = {item.key: item for item in graph.obligations}
     transitions = list(graph.transitions)

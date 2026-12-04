@@ -85,6 +85,9 @@ REVIEWED_SHELL_FINDINGS: dict[tuple[str, str, str], str] = {
     ("src/stateframe/engine/unit_gate_evidence.py", scan.RULE_ZERO_IS_PASS,
      "valid = bool(runs) and all(run.complete and run.exit_code in (0, 1, 5) for run in runs)"):
         "marks evidence well-formed, not passed; collected_nodes() returns None for 0 nodes",
+    ("src/stateframe/engine/kernel_honest_submit_regression.py", scan.RULE_ZERO_IS_PASS,
+     "if exit_code not in (0, 1, 2, 3, 4, 5) and not timed_out:"):
+        "the branch marks unreported node ids as error on abnormal exits; exit 0/5 never mark a pass here",
 }
 
 
@@ -112,6 +115,21 @@ def test_release_matrix_cells_name_collected_tests(census):
     )
     assert manifest["cells"], "release matrix has 0 cells"
     assert not dangling, f"release matrix cells select nothing (renamed or removed tests): {dangling}"
+
+
+def test_honest_submit_end_to_end_cases_are_release_selected():
+    selection = scan.release_matrix_selection(ROOT)
+    required = {
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix",
+        "tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn",
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base",
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids",
+        "tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set",
+        "tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base",
+        "tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit",
+    }
+    missing = sorted(required - selection)
+    assert not missing, f"honest-submit end-to-end cases are absent from the release matrix: {missing}"
 
 
 def test_wire_identity_tests_outside_the_release_matrix_are_exactly_the_pending_list(census):

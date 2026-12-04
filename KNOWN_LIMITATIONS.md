@@ -8,6 +8,16 @@ Independent test authors can see declared Python parameter types. Untyped argume
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
+## Clause recheck with bounded edits
+
+Do not enable this pair in 0.12.1. With both switches on, the engine can hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget floor recovery.
+
+On some tasks, `STATEFRAME_REQUIREMENT_RECHECK=clauses_diff` with `STATEFRAME_BOUNDED_EDITS=on` lowers the pass rate, sometimes sharply, so it stays out of the shipped profile. Turning on `STATEFRAME_BOUNDED_EDITS` alone is worse than both together.
+
+## Spec obligations and witness execution (opt-in)
+
+`STATEFRAME_SPEC_OBLIGATIONS=on` can lose work: when the obligations gate refuses done and the run then exhausts its budget, the delivered tree can be the starting tree while the receipt says modified. 0.11.12 and 0.12.0 shipped with it on; it is off by default from this release. `STATEFRAME_WITNESS_EXECUTION` has no effect unless spec obligations are on.
+
 ## Configuration and resume
 
 A started run keeps the configuration and profile it recorded. To apply an edit
@@ -30,6 +40,13 @@ Long runs can stop during request preparation, recovery or submission in the fol
 - If the latest user guidance keeps changing while the engine rebuilds a request, the run stops with `boundary_recovery_suffix_unstable`. The affected request stays local. Inspect the saved run to see the last completed step.
 - If an interruption leaves a request replan after the last checkpoint, resume can stop because that checkpoint lacks the replacement guidance and retry count. Inspect the saved run and start a fresh run from the verified workspace.
 - Setting the expected output to 16,000 tokens can still leave a required frame too large for the endpoint.
+- When the working-set allocator cannot fit a request, the follow-up request can reach final validation without the notice that tells the model which content was left out. This has been present since 0.12.0. If a run stops after an allocator refusal, inspect the saved run for omitted files before resuming.
+- A one-question or pre-mortem notice can be removed when a request is fitted to the endpoint, without a record that it was dropped. The model then continues without that notice.
+- After an authority menu change, the next request may still list a temporarily unavailable tool; calling it returns a not-executed notice. Fixed in 0.12.2.
+- When a witness test is broken at setup, the failure can be reported as a model failure instead of a setup failure; fixed in 0.12.2.
+- Implicit task-page reads are clipped to 512 characters per page, so long tickets need many reads; fixed in the next patch release.
+- Host-side checks (impacted/original suite, read-first, touched-module imports) run workspace code on the host without a sandbox; run StateFrame only on code you trust. Sandboxed in 0.12.2.
+- With a hosted endpoint that does not expose llama.cpp `/slots`, `STATEFRAME_CONTEXT_TOKENS` cannot raise the context cap. The run uses the default cap, and a task whose required source files exceed it stops before the first request.
 - Without a verified token count for the exact whole-source request, final frame validation still uses a conservative byte estimate. A measured request must fit both the frame ceiling and the prompt limit.
 - Reads can span several requests. A delegated edit requires the complete current file to fit one request. The worker can refuse an edit even after it has read every page.
 - A large read can be retained in the journal while only a prefix fits on the next provider request. This occurred both with a working tokenizer and when token measurement was unavailable. Request the missing line range before editing code that depends on it. A run that exhausts its response budget can stop before submission.
@@ -284,6 +301,8 @@ Go and Rust command paths are implemented but their toolchains are not exercised
 
 The `--protect-tests task|all` guard refuses files that would run at test collection, closing the reported route. StateFrame does not yet check whether a shipped artifact was produced only as a side effect of running an unshipped test-tree file during the run; product code executed under the test harness can still create files the result depends on.
 
+The original test inventory includes both `test_*.py` and `*_test.py` files in the parent snapshot, even outside the declared checks. Default protection allows edits while verification runs with the pinned parent bytes. `--in-place` and `--apply-changes` can promote a candidate with only contested pinned failures when complete pytest reports show matching parent and candidate original IDs, passing edited versions, and passing baseline, new and other required checks. Each contested file must also change an assertion according to the test-body AST. Setup and call-site edits alone fail this guard. The pinned result remains visible after apply. Missing pytest evidence, including an opaque whole-command runner, leaves the diff unapplied. `--protect-tests all` still locks original bytes.
+
 When tests exist, the default check uses pytest test files (`--check` names them), and its engine checks support per-test selectors. A non-pytest `--test-cmd` uses one whole-command result by exit code, with no per-test selector or collection evidence. A command that cannot start, exits 126 or 127, or times out cannot pass. Without tests or an explicit command, StateFrame tries a declared build or type check, then an agent-written check. With no check, the result is `unverified: review the diff`; it is not a test pass. Checks run under the existing sandbox. By default on Linux, each check has a private loopback interface; on macOS, checks deny network access. A generic check needs a usable Python interpreter for StateFrame itself, but that interpreter does not need pytest. The check can inspect output files, not only code (see "Tasks whose output is files" in the README). Test weakening detection for JavaScript, TypeScript, Go, Rust and shell is heuristic and can miss changes in meaning.
 
 A test result also says how many of the task's declared checks the run covered. The denominator is the task declaration; coverage counts only selectors that actually executed, and a refused selector never counts. A run that covers only part of the declaration is reported as a partial pass in the result, the receipt and the frame; it records no green fact and `done` is not suggested.
@@ -455,3 +474,14 @@ StateFrame is licensed under the GNU Affero General Public License v3.0 only (AG
 - A run that ends without calling done (turn or time limit) never changes your repository, even with --in-place. Best-checkpoint delivery picks the best capture for that run's final.diff and work copy, but nothing unsubmitted is applied in place; apply final.diff yourself if you want that state.
 - Best-checkpoint delivery applies when a run stops at its turn limit. A run that hits its time budget (--timeout / run deadline) stops before delivery, so no final.diff is written; its edits remain in the run directory's captures.
 - Final-delivery import checkpoints hold Python sources, visible tests, pytest config and files the model edited. Other bound files (data, binaries) are not copied into checkpoints, so restoring the last importable tree leaves them at their latest bytes.
+
+## Opt-in context switches (0.12.0)
+
+- `STATEFRAME_DESIGN_CALL` adds one model call with no tools before the first request. Its note is cached on disk, keyed by the task text, the public tests, the model name and the design prompt; any other change (source files, profile switches) reuses the cached note.
+- `STATEFRAME_READ_FIRST_PHASE` attaches source by relevance within `STATEFRAME_READ_FIRST_REQUEST_SHARE` of the request ceiling. Files that do not fit are outlined, so the model may still need to read a large file itself. Only the `attach` form is safe with the working-set allocator; `tools` and `instruction` remain for experiments.
+- When turn 1 overflows, the read-first block shrinks and the design note is dropped whole before the request is refused; the model then starts without the note.
+- `STATEFRAME_JIT_CLAUSES` matches design-note paragraphs to modules by path and name text. A paragraph that never names the module it governs is not attached.
+- `STATEFRAME_IMPACTED_SUITE` runs only the original tests that import a changed module when the full suite does not fit its budget. Tests reached through dynamic imports or subprocesses can be missed; such runs fall back to all tests and are marked approximate, and a run that hits the budget is reported as PARTIAL, never as a pass.
+- `STATEFRAME_BOUNDED_EDITS` measures only the replaced text of `str_replace` on `.py` files; whole-file writes and shell edits are not bounded.
+- `STATEFRAME_FRESH_EYES` adds one model call at the first done and judges only what the request text and the visible work show; it can refuse a done for a requirement the hidden tests do not check, once per run.
+- `STATEFRAME_JIT_UNTOUCHED` ranks at most three unchanged owner modules and scans at most 2000 files; owners beyond those are not surfaced. `STATEFRAME_JIT_COVERAGE` refuses the first done once while design clauses remain undelivered, which costs one extra turn.

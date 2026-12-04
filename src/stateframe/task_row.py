@@ -20,7 +20,7 @@ from .engine.kernel_secret_paths import is_secret_file
 from .task_file_scope import TaskFileScopeError, parse_task_file_scope
 from .workcopy import WorkCopy, WorkCopyError
 from .test_runners import (discover_pytest_paths, is_test_file, judging_test_paths,
-                           protected_paths, validate_patterns)
+                           original_test_paths, protected_paths, validate_patterns)
 
 TASK_PATH = re.compile(r"(?<![\w./-])(?:(?:[\w.-]+/)+[\w.-]*|[\w.-]+\.[\w-]+)")
 TASK_ACTION = re.compile(r"\b(build|creat(?:e|ing)|write|produce|save|generate|add|read|load|use)\b",
@@ -397,7 +397,8 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     public_tests = {path: texts[path] for path in declared_checks}
     test_files = {path for path in texts if is_test_file(path)}
     if protect_tests == "all":
-        locked_tests = test_files
+        locked_tests = original_test_paths(work.copy, work.baseline, checks=declared_checks,
+                                           command=test_command)
     elif protect_tests == "task":
         command_tests = set(judging_test_paths(tuple(test_files), test_command, ()))
         # A command without an explicit file can select any test via discovery or -k.
@@ -407,8 +408,9 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     else:
         locked_tests = set()
     all_product = {path: text for path, text in texts.items()
-                   if (path not in public_tests and not path.startswith("tests/"))
-                   or (protect_tests != "all" and path in test_files and path not in locked_tests)}
+                   if path not in locked_tests
+                   and ((path not in public_tests and not path.startswith("tests/"))
+                        or (protect_tests != "all" and path in test_files))}
     if target is not None:
         target = target.strip()
         if target not in all_product:

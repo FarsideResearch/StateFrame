@@ -1495,6 +1495,9 @@ def refresh(
     if not enabled():
         return VisibleRefreshResult("OFF", None)
     selectors = _selectors(runtime)
+    from kernel_original_tests import runtime_original_test_refusal
+    if refusal := runtime_original_test_refusal(runtime):
+        return VisibleRefreshResult("UNAVAILABLE", None, selectors, reason=refusal)
     if not selectors:
         return VisibleRefreshResult("NO_CHECKS", None)
     revision = _candidate_revision(runtime)
@@ -1522,6 +1525,8 @@ def refresh(
                 reason=f"visible check runner failed ({type(error).__name__})")
             _store_result(runtime, key, result)
             return result
+        if refusal := runtime_original_test_refusal(runtime):
+            return VisibleRefreshResult("UNAVAILABLE", before_revision, selectors, reason=refusal)
         after_revision = _candidate_revision(runtime)
         if after_revision is None or after_revision != before_revision:
             if (attempt == 0 and after_revision is not None

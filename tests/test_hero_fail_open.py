@@ -529,20 +529,20 @@ def test_harness_card_directs_required_edits():
     assert "Make the code changes the task requires." in HARNESS_CARD
 
 
-def test_hero_profile_reserves_output_in_endpoint_size(monkeypatch):
+def test_hero_profile_reserves_output_in_endpoint_size():
     from kernel_endpoint_size import resolve_endpoint_size
+
     from stateframe import profiles, runner
 
-    for name in (*runner.CONTEXT_ENV_NAMES, runner.HERO_OUTPUT_ENV,
-                 runner.HERO_SOURCE_EVIDENCE_ENV, "STATEFRAME_WORKING_SET_ALLOCATOR"):
-        monkeypatch.delenv(name, raising=False)
     switches = profiles.load(profiles.DEFAULT)
-    assert switches["STATEFRAME_HERO_OUTPUT_TOKENS"] == "48000"
-    context, prompt, _, sizing_env = runner.resolve_context(switches)
+    assert switches["STATEFRAME_HERO_OUTPUT_TOKENS"] == "24000"
+    context, prompt, _, sizing_env = runner.resolve_context(switches, environment={})
     size = resolve_endpoint_size(sizing_env)
     assert context == size.context_tokens == 65_536
-    assert size.output_tokens == 48_000
-    assert prompt == size.prompt_budget == 65_536 - 36_000 - 1_024
+    assert size.output_tokens == 24_000
+    assert size.expected_output_tokens == 16_000
+    assert size.prompt_budget == 65_536 - 16_000 - 1_024
+    assert prompt == min(size.prompt_budget, 40_000)
 
 
 def test_hero_output_remains_pinned_when_capacity_retry_can_fit(replay, monkeypatch):
@@ -558,14 +558,14 @@ def test_hero_output_remains_pinned_when_capacity_retry_can_fit(replay, monkeypa
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize(("switches", "reservation"), [
-    ({}, 48_000),
-    ({"STATEFRAME_HERO_OUTPUT_TOKENS": "40000"}, 40_000),
-    ({"STATEFRAME_PROMPT_BUDGET": "33344"}, 48_000),
+@pytest.mark.parametrize(("switches", "reservation", "prompt_limit"), [
+    ({}, 24_000, 40_000),
+    ({"STATEFRAME_HERO_OUTPUT_TOKENS": "40000"}, 40_000, 40_000),
+    ({"STATEFRAME_PROMPT_BUDGET": "33344"}, 24_000, 33_344),
 ], ids=["default", "explicit-output", "explicit-prompt"])
 @pytest.mark.parametrize("generic", [False, True], ids=["pytest", "generic"])
 def test_hero_wire_and_run_spec_pin_output_and_run_visible_check_at_intake(
-        tmp_path, switches, reservation, generic):
+        tmp_path, switches, reservation, prompt_limit, generic):
     from enginecheck import Scenario, run
 
     product = b"def is_enabled():\r\n    return False\r\n"
@@ -602,10 +602,9 @@ def test_hero_wire_and_run_spec_pin_output_and_run_visible_check_at_intake(
                      if row["kind"] == "test_subprocess_completed"
                      and ("@check" if generic else path) in row["selectors"]]
     assert len(intake_checks) == 1
-    prompt_limit = int(switches.get("STATEFRAME_PROMPT_BUDGET", 65_536 - 36_000 - 1_024))
     assert capacity["prompt_tokens"] <= capacity["prompt_limit"] == prompt_limit
-    assert first["reasoning_budget_tokens"] == -1
-    assert spec["environment"]["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] == "36000"
+    assert first["reasoning_budget_tokens"] == 4096
+    assert spec["environment"]["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] == "16000"
 
 
 def test_public_check_output_retains_verbatim_utf8_tail():

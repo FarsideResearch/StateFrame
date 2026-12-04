@@ -41,7 +41,8 @@ EDIT_B = step("str_replace", path="pkg/b.py", old_str="LIMIT = 1", new_str="LIMI
 
 def _offline_launcher(tmp_path, *, settle_write=False, environment_change=False, deadline_at_done=None,
                       stalled_step=None, force_transport_deadline=False, advance_before_transport=0,
-                      parent_deadline_before_repair=False):
+                      parent_deadline_before_repair=False, honest_suite_mode_marker=None,
+                      honest_suite_count_marker=None):
     """Route the provider's HTTP over AF_UNIX in both CLI and transport children."""
     shim = tmp_path / "sitecustomize.py"
     shim.write_text('''\
@@ -125,6 +126,54 @@ def protect(event, args):
 
 sys.addaudithook(protect)
 ''')
+    if honest_suite_mode_marker is not None:
+        with shim.open("a") as output:
+            output.write('''\
+
+def gate_suite_changes_by_call_count(module):
+    from pathlib import Path
+
+    marker = Path(MARKER_PATH)
+    def run(root, *, per_file_timeouts, test_command=()):
+        try:
+            count = int(marker.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            count = 0
+        count += 1
+        marker.write_text(str(count), encoding="ascii")
+        if count == 1:
+            return {TEST_ID_VALUE: "pass"}
+        if count == 2:
+            return {TEST_ID_VALUE: "fail"}
+        return {TEST_ID_VALUE: "pass"}
+
+    module.run_existing_suite = run
+
+EnginePatches.patches["kernel_honest_submit_regression"] = gate_suite_changes_by_call_count
+'''.replace("MARKER_PATH", repr(str(honest_suite_mode_marker)))
+               .replace("TEST_ID_VALUE", repr("tests/test_value.py::test_value_stays_one")))
+    if honest_suite_count_marker is not None:
+        with shim.open("a") as output:
+            output.write('''\
+
+def count_honest_suite_runs(module):
+    from pathlib import Path
+
+    marker = Path(COUNT_MARKER_PATH)
+    original = module.run_existing_suite
+
+    def run(*args, **kwargs):
+        try:
+            count = int(marker.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            count = 0
+        marker.write_text(str(count + 1), encoding="ascii")
+        return original(*args, **kwargs)
+
+    module.run_existing_suite = run
+
+EnginePatches.patches["kernel_honest_submit_regression"] = count_honest_suite_runs
+'''.replace("COUNT_MARKER_PATH", repr(str(honest_suite_count_marker))))
     if settle_write:
         with shim.open("a") as output:
             output.write('''\
@@ -302,9 +351,11 @@ import os
 from stateframe import cli, runner
 if os.environ.get("SF_TEST_PROVIDER_STALLED"):
     runner.PASS_ENV = (*runner.PASS_ENV, "PYTHONPATH", "SF_TEST_UNIX_PROVIDER",
-                       "SF_TEST_PROVIDER_STALLED", "STATEFRAME_PER_REQUEST_TIMEOUT_S")
+                       "SF_TEST_PROVIDER_STALLED", "SF_TEST_BASE_PASS_EXECUTIONS",
+                       "STATEFRAME_PER_REQUEST_TIMEOUT_S")
 else:
-    runner.PASS_ENV = (*runner.PASS_ENV, "PYTHONPATH", "SF_TEST_UNIX_PROVIDER")
+    runner.PASS_ENV = (*runner.PASS_ENV, "PYTHONPATH", "SF_TEST_UNIX_PROVIDER",
+                       "SF_TEST_BASE_PASS_EXECUTIONS")
 raise SystemExit(cli.main())
 ''')
     return launcher
@@ -315,7 +366,9 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
          source_b=b"LIMIT = 1\n", settle_write=False, environment_change=False, max_turns=16,
          deadline_at_done=None, stall_after_steps=False, force_transport_deadline=False,
          advance_before_transport=0, parent_deadline_before_repair=False,
-         repo=None, flags=("--edit", "pkg/a.py", "--edit", "pkg/b.py", "--edit", "pkg/reference.py")):
+         repo=None, profile_root=None, regression_switch=None,
+         honest_suite_mode_marker=None, honest_suite_count_marker=None,
+         flags=("--edit", "pkg/a.py", "--edit", "pkg/b.py", "--edit", "pkg/reference.py")):
     if repo is None:
         repo = tmp_path / "repo"
         (repo / "pkg").mkdir(parents=True)
@@ -346,7 +399,8 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
                 raise ScriptStepUnavailable("provider stalled after the scripted steps")
 
     script = InterruptedScript({"steps": steps, "tokenize": {"mode": "ok"}})
-    profile = json.loads(((profile_source or source_root) / "stateframe/profiles/r2hc3.json").read_text())
+    profile_base = profile_root or profile_source or source_root
+    profile = json.loads((profile_base / "stateframe/profiles/r2hc3.json").read_text())
     if profile_source is not None and source_root == ROOT / "src":
         # These comparisons predate HERO's default source and sizing behavior.
         # Suppress that independent default in the current engine only; older
@@ -354,6 +408,8 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
         profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     if switch is not None:
         profile["switches"][SWITCH] = switch
+    if regression_switch is not None:
+        profile["switches"]["STATEFRAME_HONEST_SUBMIT_REGRESSION"] = regression_switch
     profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
@@ -363,7 +419,9 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
                                  stalled_step=len(steps) if stall_after_steps else None,
                                  force_transport_deadline=force_transport_deadline,
                                  advance_before_transport=advance_before_transport,
-                                 parent_deadline_before_repair=parent_deadline_before_repair)
+                                 parent_deadline_before_repair=parent_deadline_before_repair,
+                                 honest_suite_mode_marker=honest_suite_mode_marker,
+                                 honest_suite_count_marker=honest_suite_count_marker)
     # Linux abstract address, independent of checkout/pytest path length.
     address = "sf-partial-" + str(os.getpid()) + "-" + str(threading.get_ident())
     release_stall = threading.Event()
@@ -391,6 +449,7 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
     env = {**os.environ, "NO_PROXY": "*", "SF_TEST_UNIX_PROVIDER": address,
            "PYTHONPATH": os.pathsep.join((str(tmp_path), str(source_root))),
            "TMPDIR": str(tmp_path), "STATEFRAME_HOME": isolated_stateframe_home()}
+    env.pop("STATEFRAME_HONEST_SUBMIT_REGRESSION", None)
     if stall_after_steps:
         env["SF_TEST_PROVIDER_STALLED"] = str(provider_stalled_path)
         if not force_transport_deadline:
@@ -1378,6 +1437,34 @@ def test_limit_host_submission_requires_the_noticed_candidate(tmp_path):
     assert not submission_pending(runtime)
     assert not any(row["kind"] == "done_submit_requested" for row in events)
     assert request_submission(runtime, source="model").notice
+
+
+def test_partial_submission_at_limit_runs_the_regression_gate(tmp_path, monkeypatch):
+    import kernel_honest_submit_regression_gate as regression_gate
+    from kernel_done_is_submit_authority import request_submission, submission_pending, submit_partial_at_limit
+
+    runtime, events = _host(tmp_path, {
+        "pkg/a.py": "RATE = 2\n",
+        "pkg/b.py": "LIMIT = 1\n",
+    })
+    runtime.stateframe_honest_submit_regression_mode = "off"
+    request_submission(runtime, source="model")
+    runtime.stateframe_honest_submit_regression_mode = "on"
+    calls = []
+    monkeypatch.setattr(regression_gate, "assess_submission", lambda current: (
+        calls.append(current) or regression_gate.SubmissionGateResult(
+            accepted=False,
+            refusal_code="SUBMIT_REGRESSION",
+            refusal_detail="A base-passing test regressed.",
+        )
+    ))
+
+    submitted = submit_partial_at_limit(runtime, reason="response_budget")
+
+    assert calls == [runtime]
+    assert not submitted
+    assert not submission_pending(runtime)
+    assert not any(row["kind"] == "done_submit_requested" for row in events)
 
 
 def test_worker_submission_compares_against_materialized_declared_sources(tmp_path, monkeypatch):

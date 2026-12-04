@@ -141,7 +141,7 @@ class PublicReview:
                 'cache_prompt': False, 'response_format': {'type': 'json_schema', 'json_schema': {
                     'name': 'public_probe', 'strict': True,
                     'schema': self.contract.schema if self.contract is not None else SCHEMA}}}
-        configure_reasoning_budget(body)
+        configure_reasoning_budget(body, key="public_review_reasoning_budget_tokens")
         for setting, field in [('REACT_SEED', 'seed'), ('REACT_SLOT_ID', 'id_slot')]:
             if setting in os.environ:
                 value = int(os.environ[setting])

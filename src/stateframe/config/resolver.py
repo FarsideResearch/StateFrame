@@ -54,6 +54,7 @@ class Resolved:
     _locations: dict[str, _FileLocation] = field(default_factory=dict, repr=False, compare=False)
     _raw_env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _profile: dict | None = field(default=None, repr=False, compare=False)
+    _reasoning_budgets: dict[str, dict] = field(default_factory=dict, repr=False, compare=False)
 
 
 _SECTIONS = ("model", "limits", "context", "caching", "tools", "editing", "checks",
@@ -104,6 +105,122 @@ _SHELL_BEHAVIOR_CARRIERS = {"STATEFRAME_SHELL_STATE", "STATEFRAME_SHELL_ENV_IDEN
 # The packaged profile enables these checks. Engines using a custom profile
 # without the corresponding setting keep the engine's off fallback.
 _PROFILE_ONLY_SPEC_CHECKS = {"STATEFRAME_SPEC_OBLIGATIONS", "STATEFRAME_SPEC_WITNESSES"}
+
+REASONING_BUDGET_KEY = "reasoning_budget_tokens"
+REASONING_BUDGET_FLAG = "--reasoning-budget-tokens"
+REASONING_BUDGET_ENV = "REACT_REASONING_BUDGET_TOKENS"
+DEFAULT_REASONING_BUDGET_TOKENS = 4096
+LEGACY_PLAIN_BUDGET_ENV = "STATEFRAME_PLAIN_REASONING_BUDGET"
+
+
+# None preserves an omitted field, or lets a request supply its own legacy default.
+REASONING_BUDGET_SETTINGS: dict[str, tuple[str, int | None]] = {
+    REASONING_BUDGET_KEY: (REASONING_BUDGET_ENV, DEFAULT_REASONING_BUDGET_TOKENS),
+    "design_reasoning_budget_tokens": ("REACT_DESIGN_REASONING_BUDGET_TOKENS", 4096),
+    "decision_micro_reasoning_budget_tokens": ("REACT_DECIDE2_MICRO_REASONING_BUDGET_TOKENS", 0),
+    "decision_work_reasoning_budget_tokens": ("REACT_DECIDE2_WORK_REASONING_BUDGET_TOKENS", None),
+    "bind_quantity_reasoning_budget_tokens": ("REACT_BIND_QUANTITY_REASONING_BUDGET_TOKENS", 1024),
+    "spec_reasoning_budget_tokens": ("REACT_SPEC_REASONING_BUDGET_TOKENS", None),
+    "witness_reasoning_budget_tokens": ("REACT_WITNESS_REASONING_BUDGET_TOKENS", None),
+    "public_review_reasoning_budget_tokens": ("REACT_PUBLIC_REVIEW_REASONING_BUDGET_TOKENS", 4096),
+    "plain_reasoning_budget_tokens": ("REACT_PLAIN_REASONING_BUDGET_TOKENS", 0),
+    "self_plan_reasoning_budget_tokens": ("REACT_SELF_PLAN_REASONING_BUDGET_TOKENS", 4096),
+    "plan_observation_reasoning_budget_tokens": ("REACT_PLAN_OBSERVATION_REASONING_BUDGET_TOKENS", None),
+    "summary_reasoning_budget_tokens": ("REACT_SUMMARY_REASONING_BUDGET_TOKENS", None),
+    "turtle_reasoning_budget_tokens": ("REACT_TURTLE_REASONING_BUDGET_TOKENS", None),
+    "fresh_eyes_reasoning_budget_tokens": ("REACT_FRESH_EYES_REASONING_BUDGET_TOKENS", None),
+    "public_identifier_slot_reasoning_budget_tokens": ("REACT_PUBLIC_IDENTIFIER_SLOT_REASONING_BUDGET_TOKENS", None),
+    "long_horizon_reasoning_budget_tokens": ("REACT_LONG_HORIZON_REASONING_BUDGET_TOKENS", -1),
+}
+REASONING_BUDGET_CARRIERS = frozenset(env for env, _ in REASONING_BUDGET_SETTINGS.values())
+_PLAIN_BUDGET_KEY = "plain_reasoning_budget_tokens"
+
+
+def _parse_budget(raw: object, source: str, key: str) -> int:
+    if type(raw) is int or isinstance(raw, str):
+        try:
+            value = int(raw)
+        except ValueError:
+            pass
+        else:
+            if value >= -1:
+                return value
+    raise ConfigError(f"{source}: {key} must be -1 or a nonnegative integer", key=key)
+
+
+def reasoning_budget_tokens(environ: Mapping[str, str] | None = None, *,
+                            key: str = REASONING_BUDGET_KEY,
+                            request_default: int | None = None) -> int | None:
+    """Read the sealed carrier, or use the setting's legacy default."""
+    env, default = REASONING_BUDGET_SETTINGS[key]
+    source = os.environ if environ is None else environ
+    raw = source.get(env)
+    if raw is None and key == _PLAIN_BUDGET_KEY:
+        raw = source.get(LEGACY_PLAIN_BUDGET_ENV)
+    if raw is None:
+        return request_default if default is None else default
+    return _parse_budget(raw, env, key)
+
+
+def apply_optional_reasoning_budget(body: dict, *, key: str) -> None:
+    """Add a configured budget when the call otherwise delegates to the provider."""
+    budget = reasoning_budget_tokens(key=key)
+    if budget is not None:
+        body[REASONING_BUDGET_KEY] = budget
+
+
+def resolve_reasoning_budget(flag: object, ambient: Mapping[str, str],
+                             launcher: Mapping[str, str], profile: Mapping[str, str], *,
+                             files: Mapping[str, int] | None = None,
+                             key: str = REASONING_BUDGET_KEY) -> dict:
+    """Resolve one setting and record disagreeing explicit sources."""
+    env, default = REASONING_BUDGET_SETTINGS[key]
+    files = files or {}
+
+    def environment_layers(source: str, values: Mapping[str, str]):
+        yield source, values.get(env)
+        if key == _PLAIN_BUDGET_KEY:
+            yield f"{source}:{LEGACY_PLAIN_BUDGET_ENV}", values.get(LEGACY_PLAIN_BUDGET_ENV)
+
+    layers = (("cli", flag), *environment_layers("launcher", launcher),
+              *environment_layers("env", ambient), ("config", files.get("config")),
+              ("project", files.get("project")), ("user", files.get("user")),
+              *environment_layers("profile", profile))
+    winner = None
+    conflicts = []
+    for source, raw in layers:
+        if raw is None:
+            continue
+        if winner is None:
+            winner = {"source": source.split(":")[0], "value": _parse_budget(raw, source, key)}
+            if ":" in source:
+                winner["carrier"] = LEGACY_PLAIN_BUDGET_ENV
+            continue
+        try:
+            value = _parse_budget(raw, source, key)
+        except ConfigError:
+            conflicts.append({"source": source, "invalid": True})
+        else:
+            if value != winner["value"]:
+                conflicts.append({"source": source, "value": value})
+    return {**(winner or {"source": "default", "value": default}), "conflicts": conflicts}
+
+
+def resolve_reasoning_budgets(flags: Mapping[str, object], ambient: Mapping[str, str],
+                              launcher: Mapping[str, str], profile: Mapping[str, str], *,
+                              files: Mapping[str, Mapping[str, int]] | None = None) -> dict[str, dict]:
+    return {key: resolve_reasoning_budget(flags.get("--" + key.replace("_", "-")),
+                                          ambient, launcher, profile, files=(files or {}).get(key), key=key)
+            for key in REASONING_BUDGET_SETTINGS}
+
+
+def reasoning_budget_environment(budgets: Mapping[str, dict], environment: dict[str, str]) -> None:
+    """Seal the selected values and keep legacy plain carriers out of new child environments."""
+    environment.pop(LEGACY_PLAIN_BUDGET_ENV, None)
+    for key, budget in budgets.items():
+        env, _ = REASONING_BUDGET_SETTINGS[key]
+        if budget["value"] is not None:
+            environment[env] = str(budget["value"])
 
 
 def _host_grant_carrier(name: str) -> bool:
@@ -542,6 +659,7 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
     entries = catalog.by_key()
     file_entries = {**entries, **catalog.key_aliases()}
     extra_env = extra_env or {}
+    shell_env = env
     env = {**env, **extra_env}
     env, _ = names._without_blank_env_aliases(env)
     named_cli = {key: value for key, value in cli.items() if key != "--route"}
@@ -558,11 +676,15 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
     sources = dict.fromkeys(entries, "default")
     locations: dict[str, _FileLocation] = {}
     raw_env: dict[str, str] = {}
+    budget_files: dict[str, dict[str, int]] = {key: {} for key in REASONING_BUDGET_SETTINGS}
     grant_warnings: dict[str, str] | None = {} if only_with_file else None
     for source, path, data in files:
         if data is not None:
             _apply_file(path, data, source, file_entries, values, sources, locations,
                         checking=checking, grant_warnings=grant_warnings)
+            for key, budget_sources in budget_files.items():
+                if sources.get(key) == source:
+                    budget_sources[source] = values[key]
 
     profile = named_cli.get("--profile")
     profile_where = "--profile"
@@ -597,6 +719,8 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
             # Host sizing trims its input. The child requires a decimal carrier.
             env[FRAME_CEILING_ENV] = frame_ceiling
     for key, entry in entries.items():
+        if key in REASONING_BUDGET_SETTINGS:
+            continue
         if entry.env in _PROFILE_ONLY_SPEC_CHECKS and sources[key] == "default":
             values[key] = False
         env_names = (entry.env, *entry.old_env)
@@ -641,6 +765,16 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
                 sources[key] = source
                 locations.pop(key, None)
                 break
+
+    reasoning_budgets = resolve_reasoning_budgets(named_cli, shell_env, extra_env, profile_values,
+                                                 files=budget_files)
+    for key, budget in reasoning_budgets.items():
+        if key not in entries:
+            continue
+        values[key] = budget["value"]
+        sources[key] = budget["source"]
+        if budget["source"] not in budget_files[key]:
+            locations.pop(key, None)
 
     from ..engine.kernel_model_profile import LARGE_PROFILE, PROFILE_ENV, RELAXATION_ENV
 
@@ -705,7 +839,7 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
     return Resolved(values, sources, {str(path): hashlib.sha256(data).hexdigest() if data is not None
                                       else None for _, path, data in files}, locations, raw_env,
                     {"path": str(profile_path), "sha256": hashlib.sha256(profile_data).hexdigest(),
-                     "switches": profile_values, "routes": profile_routes})
+                     "switches": profile_values, "routes": profile_routes}, reasoning_budgets)
 
 
 def _check_profile_credentials(switches: Mapping[str, str], tables: object) -> None:
@@ -813,7 +947,7 @@ def run_record(resolved: Resolved, carriers: set[str]) -> dict:
                      and not _host_grant_carrier(name)), None)
         if name is None:
             continue
-        if value is None or resolved.sources[key] not in {"cli", "env", "user", "project", "config"}:
+        if value is None or resolved.sources[key] not in {"cli", "launcher", "env", "user", "project", "config"}:
             unset.add(name)
         else:
             if entry.key == "telemetry_export_enabled":
@@ -827,6 +961,9 @@ def run_record(resolved: Resolved, carriers: set[str]) -> dict:
               "environment": environment, "unset": sorted(unset - environment.keys())}
     if resolved._profile is not None:
         record["profile"] = resolved._profile
+    if resolved._reasoning_budgets:
+        record["reasoning_budget"] = resolved._reasoning_budgets[REASONING_BUDGET_KEY]
+        record["reasoning_budgets"] = resolved._reasoning_budgets
     return record
 
 
@@ -844,7 +981,7 @@ def alias_carriers(env: Mapping[str, str], flags: Mapping[str, object] | None = 
     if flags is not None:
         names.check_aliases(env, flags)
     for entry in catalog.load():
-        if entry.old_env and entry.env and entry.env in env:
+        if entry.key not in REASONING_BUDGET_SETTINGS and entry.old_env and entry.env in env:
             carriers[entry.env] = None
             value = env[entry.env]
             if entry.key == "telemetry_export_enabled":
@@ -915,15 +1052,19 @@ def recorded_environment(record: object, carriers: set[str]) -> dict[str, str | 
             or digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest))
             for path, digest in files.items()):
         raise ConfigError("recorded configuration has invalid file receipts")
+    # Old records may list the retired plain-only carrier even on composed runs.
+    recorded_carriers = carriers | {LEGACY_PLAIN_BUDGET_ENV}
     environment = record.get("environment")
     if not isinstance(environment, dict) or any(
-            name not in carriers or _host_grant_carrier(name)
+            name not in recorded_carriers or _host_grant_carrier(name)
             or not isinstance(value, str) or "\0" in value
             for name, value in environment.items()):
         raise ConfigError("recorded configuration has invalid environment settings")
     unset = record.get("unset", [])
     if not isinstance(unset, list) or any(
-            not isinstance(name, str) or name not in carriers or _host_grant_carrier(name)
+            not isinstance(name, str) or name not in recorded_carriers or _host_grant_carrier(name)
             for name in unset):
         raise ConfigError("recorded configuration has invalid unset environment settings")
-    return {**dict.fromkeys(unset), **environment}
+    restored = {**dict.fromkeys(unset), **environment}
+    restored.pop(LEGACY_PLAIN_BUDGET_ENV, None)
+    return restored

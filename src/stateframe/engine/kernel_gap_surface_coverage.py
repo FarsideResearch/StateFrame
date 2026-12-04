@@ -74,6 +74,11 @@ def _binding(value: SurfaceBinding | Mapping[str, object]) -> SurfaceBinding:
     )
 
 
+def _evidence_id(receipt: Mapping[str, object]) -> str:
+    value = str(receipt.get("evidence_id", receipt.get("receipt_id", "")) or "")
+    return value if value.strip() else ""
+
+
 def reduce_coverage(bindings: Sequence[SurfaceBinding | Mapping[str, object]],
                     receipts: Sequence[Mapping[str, object]], *, current_revision: str,
                     journal: object | None = None) -> CoverageReport:
@@ -95,7 +100,8 @@ def reduce_coverage(bindings: Sequence[SurfaceBinding | Mapping[str, object]],
                    if str(receipt.get("product_revision", receipt.get("revision", "")))
                    == str(current_revision)]
         passing = next((receipt for receipt in reversed(current)
-                        if str(receipt.get("status", "")).upper() in {"PASS", "VERIFIED", "SATISFIED"}), None)
+                        if str(receipt.get("status", "")).upper() in {"PASS", "VERIFIED", "SATISFIED"}
+                        and _evidence_id(receipt)), None)
         contradictory = next((receipt for receipt in reversed(current)
                               if str(receipt.get("status", "")).upper()
                               in {"FAIL", "COUNTEREXAMPLE", "VIOLATED"}), None)
@@ -104,17 +110,14 @@ def reduce_coverage(bindings: Sequence[SurfaceBinding | Mapping[str, object]],
         requirement_matches = [receipt for receipt in receipts
                                if str(receipt.get("requirement_id", receipt.get("check_id", "")))
                                == binding.requirement_id]
-        if passing is not None and str(passing.get("evidence_id", passing.get("receipt_id", ""))):
-            row = CoverageRow(binding, "VERIFIED",
-                              str(passing.get("evidence_id", passing.get("receipt_id", ""))),
-                              "same_surface_same_revision")
-        elif contradictory is not None:
-            row = CoverageRow(binding, "CONTRADICTED",
-                              str(contradictory.get("evidence_id", contradictory.get("receipt_id", ""))),
+        if contradictory is not None:
+            row = CoverageRow(binding, "CONTRADICTED", _evidence_id(contradictory),
                               "current_counterexample")
+        elif passing is not None:
+            row = CoverageRow(binding, "VERIFIED", _evidence_id(passing),
+                              "same_surface_same_revision")
         elif unresolved is not None:
-            row = CoverageRow(binding, "UNRESOLVED",
-                              str(unresolved.get("evidence_id", unresolved.get("receipt_id", ""))),
+            row = CoverageRow(binding, "UNRESOLVED", _evidence_id(unresolved),
                               "interpretation_or_observation_unresolved")
         elif matches or requirement_matches:
             row = CoverageRow(binding, "UNVERIFIED", reason="wrong_surface_or_revision")

@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -167,11 +167,29 @@ def _check_tool_option() -> dict[str, str]:
 def check_result(root: Path, row: Mapping[str, object], *,
                  cause_excerpt: list[CheckCauseExcerpt] | None = None) -> tuple[str, int]:
     """Execute the host-declared argv in the existing sandbox and publish its receipt."""
+    from kernel_original_tests import pinned_check_view
+    with ExitStack() as stack:
+        try:
+            view = stack.enter_context(pinned_check_view(root, row))
+        except (OSError, ValueError) as error:
+            return f"check exit 125: pinned check view unavailable: {error}", 125
+        return _check_result(view, row, cause_excerpt=cause_excerpt)
+
+
+def _check_result(root: Path, row: Mapping[str, object], *,
+                  cause_excerpt: list[CheckCauseExcerpt] | None) -> tuple[str, int]:
     raw = row.get("test_command")
     if not isinstance(raw, list) or not raw or any(not isinstance(x, str) or not x for x in raw):
         return "check refused: missing host-declared command", 127
     command = tuple(raw)
     runtime = ACTIVE_RUNTIME.get()
+    from kernel_original_tests import (edited_check_paths, generic_failures, original_test_integrity,
+                                       record_contested)
+
+    if refusal := original_test_integrity(root, row):
+        if runtime is not None:
+            runtime.journal.emit("original_tests_refused", gate="generic", detail=refusal, dispatch=False)
+        return f"check exit 125: {refusal}", 125
     binding = runtime.binding() if runtime is not None else {}
     try:
         before = _protected_state(root, row)
@@ -184,7 +202,8 @@ def check_result(root: Path, row: Mapping[str, object], *,
     changed_paths = ()
     try:
         try:
-            with writes.observe(root) if writes is not None else nullcontext(()) as changed_paths:
+            tracking = writes is not None and root == writes.root
+            with writes.observe(root) if tracking else nullcontext(()) as changed_paths:
                 result = run_sandboxed(
                     command, root, timeout=None, check_watchdog=check_watchdog_config(),
                     cpu_seconds=check_cpu_backstop_seconds(),
@@ -235,7 +254,16 @@ def check_result(root: Path, row: Mapping[str, object], *,
         after = {}
     if before != after and execution_stop is None:
         code, outcome, label = 125, "INVALID_CHECK", "protected test resource changed"
+    if execution_stop is None and (refusal := original_test_integrity(root, row)):
+        code, outcome, label = 125, "INVALID_CHECK", refusal
+        if runtime is not None:
+            runtime.journal.emit("original_tests_refused", gate="generic", detail=refusal, dispatch=False)
     tail = output[-OUTPUT_TAIL:]
+    edited = edited_check_paths(root)
+    failures = generic_failures(output, edited, command) if outcome == "BEHAVIOR_FAIL" else {}
+    passed = edited if outcome == "PASS" else ()
+    notes = record_contested(runtime, edited, failures, passed=passed)
+    tail += "".join("\n" + note for note in notes)
     observation = f"check exit {code}: {label}\n{tail}"
     project_cause = (cause_excerpt is not None and runtime is not None
                      and outcome == "BEHAVIOR_FAIL" and result_class(code) == "RED"

@@ -1,4 +1,5 @@
 import json
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +90,26 @@ def test_explicit_no_change_review_submits_without_partial_done_repair(tmp_path,
 
     intent = request_submission(runtime, source="host", settled_mutations=())
     assert intent.to_dict()["outcome"] == "SUBMIT_PENDING", intent.refusal_detail
+
+
+def test_coverage_keeps_a_byte_edit_that_matches_an_older_text_overlay(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_GREEN_PARTIAL_DONE", "on")
+    parent, worker = tmp_path / "parent", tmp_path / "worker"
+    test = "tests/test_sample.py"
+    authored = b"def test_sample():\n    assert True\n"
+    pinned = authored.replace(b"\n", b"\r\n")
+    for root, source in ((parent, pinned), (worker, authored)):
+        (root / test).parent.mkdir(parents=True)
+        (root / test).write_bytes(source)
+        (root / "sample.py").write_text("value = 1\n")
+    fileset = SimpleNamespace(parent={"sample.py": "value = 1\n"},
+                              public_tests={test: authored.decode()})
+    row = {"_bridge_ordinary_brief": "Update sample.py.", "public_check_paths": [test],
+           "original_test_hashes": {test: hashlib.sha256(pinned).hexdigest()}, "protect_tests": "off"}
+    runtime = SimpleNamespace()
+    _bind_partial_done_coverage(runtime, worker, parent, fileset, row)
+
+    assert runtime._partial_done_coverage.snapshot()[test] == authored
 
 
 @pytest.mark.parametrize(("brief", "read_only"), [

@@ -1,6 +1,7 @@
 """Configuration commands and reproducible public references."""
 from __future__ import annotations
 
+import json
 import sys
 import tomllib
 from dataclasses import replace
@@ -124,6 +125,33 @@ def test_show_and_diff_follow_resolved_values_sources_and_section_order(
     assert capsys.readouterr().out.splitlines() == [
         "[model]", "a_common = 3  (env)", "[limits]", "max_turns = 5  (project)",
     ]
+
+
+def test_config_explain_can_run_without_the_resolver(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "stateframe.config.resolver", None)
+
+    assert cli.main(["config", "explain", "max_turns"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "max_turns (Run limits and stopping)"
+
+
+@pytest.mark.parametrize("command", ["show", "diff"])
+def test_config_reports_the_resolved_reasoning_budget_as_an_engine_switch(
+    monkeypatch, tmp_path, capsys, command,
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    env = "REACT_DESIGN_REASONING_BUDGET_TOKENS"
+    key = "design_reasoning_budget_tokens"
+    monkeypatch.setenv(env, "1536")
+    path = tmp_path / "settings.toml"
+    path.write_text(f"[model]\n{key} = 512\n", encoding="utf-8")
+
+    assert cli.main(["config", command, "--config", str(path), "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    setting = next(row for row in output["settings"] if row["key"] == key)
+    switch = next(row for row in output["switches"] if row["env"] == env)
+    assert (setting["value"], setting["source"]) == (1536, "env")
+    assert (switch["value"], switch["source"]) == (1536, "env")
 
 
 @pytest.mark.parametrize(("legacy_value", "positive_value", "enabled", "source", "warns"), [

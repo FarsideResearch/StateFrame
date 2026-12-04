@@ -469,7 +469,8 @@ def import_status(checkout: Path, path: Path, *, source: str | None = None) -> I
     command = [selected_test_python(), "-I", "-B", "-c", code, str(checkout), module, str(path)]
     try:
         result = run_probe(command, checkout, timeout=10,
-                           stdin=source.encode() if source is not None else None)
+                           stdin=source.encode() if source is not None else None,
+                           fatal_cleanup=False)
     except (OSError, ExecSessionError) as error:
         return ImportStatus(module, False, f"{type(error).__name__}: {error}",
                             outcome="ENGINE_ERROR", probe_evidence=probe_evidence(error))

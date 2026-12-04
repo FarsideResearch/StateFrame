@@ -415,6 +415,7 @@ def test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code(
 def test_decide2_work_request_defers_dialect_filter_to_selected_endpoint(monkeypatch):
     from kernel_decide2 import DecisionRequest, build_work_request
 
+    monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "1024")
     monkeypatch.delenv("REACT_REASONING_EFFORT", raising=False)
     monkeypatch.delenv("STATEFRAME_REASONING_PROFILE", raising=False)
     monkeypatch.delenv("STATEFRAME_REASONING_MODE", raising=False)
@@ -427,7 +428,7 @@ def test_decide2_work_request_defers_dialect_filter_to_selected_endpoint(monkeyp
         max_tokens=64,
     )
 
-    assert body["reasoning_budget_tokens"] == 64
+    assert body["reasoning_budget_tokens"] == body["max_tokens"] == 64
     assert body["reasoning_mode"] == "work"
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
 

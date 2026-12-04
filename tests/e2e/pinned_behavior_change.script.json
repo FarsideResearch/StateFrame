@@ -1,0 +1,11 @@
+{
+ "model": "scripted",
+ "steps": [
+  {"tool": "str_replace", "required": true, "arguments": {"path": "pkg/value.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}},
+  {"tool": "str_replace", "required": true, "arguments": {"path": "tests/test_value.py", "old_str": "assert VALUE == 1", "new_str": "assert VALUE == 2"}},
+  {"tool": "run_tests", "required": true, "arguments": {"target": "tests/test_value.py"}},
+  {"tool": "run_tests", "required": true, "arguments": {"target": "tests/test_value.py"}},
+  {"tool": "done", "required": true, "arguments": {"summary": "Updated VALUE and its assertion. The pinned assertion expects the previous behavior."}}
+ ],
+ "tokenize": {"mode": "ok"}
+}

@@ -199,10 +199,10 @@ def append_lines(runtime: object, prepared: Sequence[Mapping[str, object]]) -> l
                 message for message in outgoing
                 if not str(message.get(OWNER_MESSAGE_BLOCK_KEY, "")).startswith(old_prefix)
             ]
-        outgoing.append({
-            "role": "user", "content": line,
-            OWNER_MESSAGE_BLOCK_KEY: f"jit:{key}:{digest}",
-        })
+        # A user row appended here is folded by framefit5 before the wire (0 bytes delivered in
+        # every engine run through 0.12.0); carry it on the final wire instead.
+        from kernel_wire_delivery import carry
+        carry("jit_clearing_lines", line, line_kind=key)
         rendered.add(key)
         digests[key] = digest
         emit = getattr(getattr(runtime, "journal", None), "emit", None)

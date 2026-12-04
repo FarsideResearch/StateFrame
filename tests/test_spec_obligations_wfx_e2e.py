@@ -237,6 +237,8 @@ def _run_live(
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
         patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+        # This scenario inspects file-level receipts and legacy setup triage.
+        patch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
         if claim_grounding is not None:
             patch.setenv("STATEFRAME_CLAIM_GROUNDING", claim_grounding)
         patch.setenv("STATEFRAME_TEST_PYTHON", sys.executable)

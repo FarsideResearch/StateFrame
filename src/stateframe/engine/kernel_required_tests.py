@@ -821,10 +821,11 @@ def pytest_sessionstart(session):
 
 def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=None,
                        api_sites=None, overlays=None, collection_args=None, pytest_args=(),
-                       ignore_selection_filters=False):
+                       ignore_selection_filters=False, original_tests=None):
     """Run against frozen bytes in a disposable sandbox. Never import project code here."""
     from kernel_check_watchdog import check_watchdog_config
     from kernel_execution_policy import ExecutionPolicyError, run_sandboxed
+    from kernel_original_tests import original_test_integrity, overlay_original_tests, write_check_source
     from kernel_test_python import selected_test_python
     from probes.react_repair import _nearest_pytest_config_args
 
@@ -839,8 +840,10 @@ def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=
             if raw is None:
                 candidate.unlink(missing_ok=True)
             else:
-                candidate.parent.mkdir(parents=True, exist_ok=True)
-                candidate.write_bytes(raw)
+                write_check_source(root, path, raw)
+        original_row = {"original_test_hashes": original_tests}
+        if original_tests:
+            overlay_original_tests(root, original_tests)
         scratch = root / ".test-tmp"
         scratch.mkdir()
         report = scratch / "receipt.json"
@@ -875,6 +878,8 @@ def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=
         except ExecutionPolicyError as error:
             raise ValueError(str(error)) from error
         proc = result.completed
+        if refusal := original_test_integrity(root, original_row):
+            raise ValueError(refusal)
         if (result.execution_stop or result.timed_out or result.cleanup_finding
                 or report.is_symlink() or not report.is_file()
                 or report.stat().st_size > MAX_PYTEST_REPORT_BYTES):
@@ -1487,7 +1492,24 @@ class VisibleCases:
                     hashes.pop(path, None)
                 else:
                     hashes[path] = hashlib.sha256(raw).hexdigest()
-            detail, observed_inputs = self._evaluate(manifest, hashes, overlays)
+            from kernel_original_tests import record_contested
+            row = getattr(getattr(runtime, "owner", None), "task_row", {})
+            originals = row.get("original_test_hashes") if row.get("protect_tests") in {"off", "task"} else None
+            edited = {path for path, digest in (originals or {}).items() if hashes.get(path) != digest}
+            evaluation_hashes = hashes
+            if edited:
+                evaluation_hashes = {**hashes, **{path: originals[path] for path in edited}}
+            contested = {}
+            if originals:
+                detail, observed_inputs = self._evaluate(
+                    manifest, evaluation_hashes, overlays, edited=edited, contested=contested,
+                    original_tests=originals)
+                notes = record_contested(runtime, edited, contested,
+                                         passed=(edited & {node.partition("::")[0] for node in self.nodes}
+                                                 if not detail else ()))
+            else:
+                detail, observed_inputs = self._evaluate(manifest, hashes, overlays)
+                notes = ()
             if not detail and sources is not None:
                 if not self._matches_submission(hashes, sources, self.pinned_paths | observed_inputs):
                     detail = f"unverified — {self.nodes[0]}: checked inputs differ from the submitted candidate"
@@ -1495,10 +1517,11 @@ class VisibleCases:
             journal = getattr(runtime, "journal", None)
             if journal is not None:
                 journal.emit("visible_case_receipt", workspace_digest=key[0], artifact_digest=key[1],
-                             cases=list(self.nodes), detail=detail, dispatch=False)
+                             cases=list(self.nodes), detail=detail, dispatch=False,
+                             **({"contested_originals": list(notes)} if notes else {}))
         return self.receipts[key]
 
-    def _resolve_designation(self, manifest, hashes, overlays):
+    def _resolve_designation(self, manifest, hashes, overlays, **integrity):
         # Discover the original cases with the repaired product and import path.
         # Keep selection controls pinned so discovery cannot lose a required case.
         original = self.retry_sources
@@ -1517,7 +1540,8 @@ class VisibleCases:
             s != parent and _case_matches(s, parent) for parent in self.designated)]
         nodes, _, _, fixtures, accesses = run_visible_pytest(
             self.root, manifest, targets, collect=True, overlays=discovery,
-            pytest_args=self.pytest_args, collection_args=_pytest_selection_options(self.selection_args))
+            pytest_args=self.pytest_args, collection_args=_pytest_selection_options(self.selection_args),
+            **integrity)
         for selector in self.designated:
             if not any(_case_matches(node, selector) for node in nodes):
                 raise ValueError(f"original selection did not collect {selector}")
@@ -1560,12 +1584,13 @@ class VisibleCases:
         except (OSError, ValueError, configparser.Error, AttributeError, TypeError, EffectError, RecursionError):
             return False
 
-    def _evaluate(self, manifest, hashes, overlays):
+    def _evaluate(self, manifest, hashes, overlays, *, edited=(), contested=None, original_tests=None):
+        integrity = {"original_tests": original_tests} if original_tests else {}
         if self.pin_error and not self.inputs:
             return f"unverified — {self.nodes[0]}: {self.pin_error}", set()
         if getattr(self, "retry_sources", None) is not None:
             try:
-                self._resolve_designation(manifest, hashes, overlays)
+                self._resolve_designation(manifest, hashes, overlays, **integrity)
             except (OSError, ValueError) as error:
                 return f"unverified — {self.nodes[0]}: {_stable_visible_detail(error, self.root)}", set()
         for node in self.nodes:
@@ -1591,7 +1616,7 @@ class VisibleCases:
                 result = run_visible_pytest(
                     self.root, manifest, sorted(set(ordinary)), pinned=ordinary,
                     api_sites=self.api, overlays=overlays, pytest_args=self.pytest_args,
-                    collection_args=_pytest_selection_options(self.selection_args))
+                    collection_args=_pytest_selection_options(self.selection_args), **integrity)
                 observed, current_phases, current_calls, _, current_accesses = result
                 collected.extend(observed)
                 phases.update(current_phases)
@@ -1601,7 +1626,8 @@ class VisibleCases:
                 result = run_visible_pytest(
                     self.root, manifest, sorted(set(api_only)), pinned=api_only,
                     api_sites=self.api, overlays=overlays, pytest_args=self.pytest_args,
-                    collection_args=_pytest_selection_options(self.selection_args), ignore_selection_filters=True)
+                    collection_args=_pytest_selection_options(self.selection_args), ignore_selection_filters=True,
+                    **integrity)
                 observed, current_phases, current_calls, _, current_accesses = result
                 collected.extend(observed)
                 phases.update(current_phases)
@@ -1631,6 +1657,8 @@ class VisibleCases:
                             return (f"{node}: pinned input {path} was {change}. "
                                     "Restore the original input and rerun the test before submitting."), observed_inputs
         unverified = ""
+        failed_nodes = set()
+        refusal = ""
         for selector, actual_nodes in by_node.items():
             for node in actual_nodes:
                 outcomes = phases.get(node, {})
@@ -1645,11 +1673,17 @@ class VisibleCases:
                             _case_matches(node, item) for item in self.designated):
                         # An incidental failure before the required lookup is not an API witness.
                         continue
+                    path = node.partition("::")[0]
+                    if path in edited:
+                        if node not in failed_nodes:
+                            failed_nodes.add(node)
+                            contested[path] = contested.get(path, 0) + 1
+                        continue
                     call = calls.get(node)
                     location = f"calling `{call}` at `{site}`" if call and call not in site else f"`{site}`"
-                    return (f"{node} failed at {location}. Observed {detail}. "
-                            "Repair this call and rerun the test before submitting."), observed_inputs
-        return unverified, observed_inputs
+                    refusal = refusal or (f"{node} failed at {location}. Observed {detail}. "
+                                          "Repair this call and rerun the test before submitting.")
+        return refusal or unverified, observed_inputs
 
     def checked(self, runtime, sources=None):
         from kernel_done_is_submit_authority import artifact_digest

@@ -116,6 +116,13 @@ def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = Fal
         command.add_argument("--task", required=True, type=_task_text,
                              help='what to fix: text, or @file to read it from a file')
     command.add_argument("--config", type=Path, help="read settings from this configuration file")
+    from .config.resolver import REASONING_BUDGET_KEY, REASONING_BUDGET_SETTINGS
+
+    for key in REASONING_BUDGET_SETTINGS:
+        purpose = "main solver turns" if key == REASONING_BUDGET_KEY else key.removesuffix(
+            "_reasoning_budget_tokens").replace("_", " ")
+        command.add_argument("--" + key.replace("_", "-"), type=int,
+                             help=f"reasoning token budget for {purpose}")
     # Endpoint and model may come from STATEFRAME_ENDPOINT / STATEFRAME_MODEL so a container
     # (or a shell profile) can set them once; an explicit flag always wins.
     endpoint = command.add_argument("--endpoint", default=os.environ.get("STATEFRAME_ENDPOINT"),
@@ -372,13 +379,20 @@ def _register_config_aliases(*commands: argparse.ArgumentParser) -> None:
 
 
 def build_parser(*, json_errors: bool = False, doctor_only: bool = False,
-                 defer_run_model: bool = False, config_aliases: bool = True) -> argparse.ArgumentParser:
+                 defer_run_model: bool = False, config_aliases: bool = True,
+                 config_only: bool = False) -> argparse.ArgumentParser:
     parser_class = _JSONArgumentParser if json_errors else _SafeArgumentParser
     parser = parser_class(
         prog="stateframe",
         description="Run the StateFrame coding agent on a local repository.")
     parser.add_argument("--version", action="version", version=f"stateframe {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    if config_only:
+        from .config.cli import register as register_config
+
+        register_config(commands)
+        return parser
 
     if not doctor_only:
         run_cmd = commands.add_parser("run", help="fix a task in a repository (works on a safe copy)")
@@ -499,6 +513,7 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False,
 
 def _run_options(args: argparse.Namespace, endpoint: Endpoint | None, *, warn: bool = True,
                  execution_boundary: Boundary | None = None) -> RunOptions:
+    from .config.resolver import REASONING_BUDGET_KEY, REASONING_BUDGET_SETTINGS
     from .runner import RunOptions
 
     if args.shell_sandbox == "off" and args.shell != "unrestricted":
@@ -521,6 +536,11 @@ def _run_options(args: argparse.Namespace, endpoint: Endpoint | None, *, warn: b
                                               for path in args.tools),
                             mcp_files=tuple({"path": str(safe_expanduser(Path(path)).resolve()), "digest": "pending"}
                                             for path in args.mcp))
+    side_budget_flags = {
+        "--" + key.replace("_", "-"): value
+        for key in REASONING_BUDGET_SETTINGS if key != REASONING_BUDGET_KEY
+        if (value := getattr(args, key)) is not None
+    }
     options = RunOptions(repo=args.repo, task=getattr(args, "task", ""), endpoint=endpoint,
                        max_turns=args.max_turns, test_cmd=args.test_cmd, check_cmd=args.check_cmd,
                        checks=args.check,
@@ -536,6 +556,8 @@ def _run_options(args: argparse.Namespace, endpoint: Endpoint | None, *, warn: b
                       run_dir=getattr(args, "run_dir", None),
                       in_place=getattr(args, "in_place", False),
                       profile=args.profile, python=args.python or sys.executable,
+                      reasoning_budget_tokens=args.reasoning_budget_tokens,
+                      _reasoning_budget_flags=side_budget_flags,
                       parallel_mode=args.parallel,
                       parallel_slots=args.parallel_slots,
                       parallel_cli={setting: getattr(args, setting)
@@ -793,6 +815,8 @@ def _mutation_platform_refusal(args: argparse.Namespace, configuration: dict | N
 
 
 def _print_summary(summary: dict) -> None:
+    for note in summary.get("applied_with_contested_originals", ()):
+        print(note)
     diff_error = summary.get("final_diff_error")
     diff = None if diff_error else Path(summary["run_dir"], "final.diff").read_text()
     print()
@@ -852,6 +876,7 @@ def _print_summary(summary: dict) -> None:
         ("outcome", f"runtime={summary['runtime_outcome']} checks={summary['check_outcome']} "
          f"artifact={summary['artifact']}"),
         *([("result", result_line)] if result_line else []),
+        *(("note", note) for note in summary.get("contested_originals", ())),
         *([("test evidence", json.dumps(summary["wrong_test_evidence"], sort_keys=True))]
           if summary.get("wrong_test_evidence") else []),
         *limitation_rows,
@@ -993,7 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
 
             # The parser itself reads ambient endpoint and model defaults.
             config_scope.enter_context(configuration_lock)
-        parser = build_parser(json_errors=args.json, defer_run_model=True)
+        parser = build_parser(json_errors=args.json, defer_run_model=True,
+                              config_only=bool(argv and argv[0] == "config"))
         args = parser.parse_args(argv)
         chat_args = argparse.Namespace(**vars(args)) if args.command == "chat" else None
         configuration = None

@@ -18,6 +18,9 @@ _WORKSPACE_ID = re.compile(r"(?<=continuation-workspaces/)[0-9a-f]{32}(?=/)")
 _ABSOLUTE_WORKSPACE = re.compile(
     r"(?<![\w])/(?:[^/\s\"'\\]+/)*continuation-workspaces/[0-9a-f]{32}/repo/"
 )
+_PINNED_CHECK_WORKSPACE = re.compile(
+    r"(?<![\w])/(?:[^/\s\"'\\]+/)*stateframe-pinned-tests-[a-z0-9_]+/repo(?=/|\b)"
+)
 _PYTEST_DURATION = re.compile(r"\bin\s+\d+(?:\.\d+)?s\b")
 _OBJECT_ADDRESS = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
 
@@ -255,6 +258,8 @@ def public_wire_text(value: str, journal: object) -> str:
 
 def _public_identity_text(value: str, journal: object) -> str:
     """Alias host IDs in arbitrary frame fields without rewriting source text."""
+    if "stateframe-pinned-tests-" in value:
+        value = _PINNED_CHECK_WORKSPACE.sub("<pinned-check>", value)
     if journal is None:
         # DETFIX4b: callers holding only stored output (no journal) still must not leak the
         # random continuation-workspace directory; a fixed placeholder is replay-stable.

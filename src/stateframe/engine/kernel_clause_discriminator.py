@@ -29,6 +29,7 @@ MAX_CASES_PER_REQUEST = 1
 MAX_WITNESS_TURNS_PER_CLAUSE = 1
 _ENTRYPOINT_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
 _PASS = frozenset({"PASS", "PASSED", "SUCCESS", "OK", "COMPLETED"})
+_FAIL = frozenset({"FAIL", "FAILED", "BEHAVIOR_FAIL", "COUNTEREXAMPLE", "VIOLATED"})
 _EXECUTED = frozenset({"EXECUTED", "RUN", "RAN", "COMPLETED"})
 _RELATION_OPERATORS = frozenset({"equals"})
 
@@ -270,6 +271,13 @@ def _receipt_status(receipt: object) -> str:
     return ""
 
 
+def _current_assertion(receipt: object, revisions: frozenset[str]) -> bool:
+    revision = _receipt_revision(receipt)
+    execution = str(_field(receipt, "execution", "EXECUTED")).upper()
+    return (bool(revision) and (not revisions or revision in revisions)
+            and execution in _EXECUTED and _field(receipt, "assertion_reached", None) is not False)
+
+
 def _receipt_passes(receipt: object, revisions: frozenset[str]) -> bool:
     provenance = _field(receipt, "provenance", {})
     if isinstance(provenance, Mapping) and provenance.get("kind") == "AUTHORED_CHECK":
@@ -297,17 +305,7 @@ def _receipt_passes(receipt: object, revisions: frozenset[str]) -> bool:
                 or _field(receipt, "integrity", False) is not True):
             return False
         return True
-    status = _receipt_status(receipt)
-    if status not in _PASS:
-        return False
-    revision = _receipt_revision(receipt)
-    if not revision or (revisions and revision not in revisions):
-        return False
-    execution = str(_field(receipt, "execution", "EXECUTED")).upper()
-    if execution not in _EXECUTED:
-        return False
-    reached = _field(receipt, "assertion_reached", None)
-    return reached is not False
+    return _receipt_status(receipt) in _PASS and _current_assertion(receipt, revisions)
 
 
 def _receipt_id(receipt: object) -> str:
@@ -464,11 +462,21 @@ def covered_requirement_ids(
         if _receipt_passes(receipt, revisions)
         and _receipt_has_reached_consumers(receipt, ledger)
     }
+    failed_checks = {
+        str(_field(receipt, "check_id", ""))
+        for receipt in all_receipts
+        if _receipt_status(receipt) in _FAIL and _current_assertion(receipt, revisions)
+    }
+    blocked_clauses: set[str] = set()
     covered: set[str] = set()
     for requirement in _requirement_rows(ledger):
-        if passed_checks.intersection(_check_ids(requirement)):
-            covered.add(str(requirement["id"]))
         authored_clause = str(requirement["id"])
+        check_ids = _check_ids(requirement)
+        if failed_checks.intersection(check_ids):
+            blocked_clauses.add(authored_clause)
+            continue
+        if passed_checks.intersection(check_ids):
+            covered.add(authored_clause)
         host_span = _ledger_clause_span(ledger, requirement)
         if any(
                 _receipt_passes(receipt, revisions)
@@ -484,17 +492,21 @@ def covered_requirement_ids(
         + tuple(_sequence(witnesses))
         + tuple(
             receipt for receipt in all_receipts
-            if isinstance(receipt, Mapping) and receipt.get("certifies_clause") is True
+            if isinstance(receipt, Mapping) and isinstance(receipt.get("certifies_clause"), bool)
         )
     )
     for witness in all_witnesses:
         if not isinstance(witness, Mapping):
             continue
-        if (str(witness.get("result", "")).upper() in _PASS
+        result = str(witness.get("result", "")).upper()
+        clause_ref = str(witness.get("clause_ref", witness.get("clause_id", "")))
+        if (result in _FAIL and _receipt_revision(witness) in revisions
+                and _immutable_solver_receipt(witness, ledger)):
+            blocked_clauses.add(str(witness["clause_id"]))
+        elif (result in _PASS
                 and witness.get("certifies_clause") is True
                 and _receipt_revision(witness) in revisions
                 and _immutable_solver_receipt(witness, ledger)):
-            clause_ref = str(witness.get("clause_ref", witness.get("clause_id", "")))
             requirement = next((row for row in _requirement_rows(ledger)
                                 if str(row.get("id")) == clause_ref), None)
             if (clause_ref and requirement is not None
@@ -503,7 +515,7 @@ def covered_requirement_ids(
                         witness, clause_ref, requirement.get("exact_clause", ""),
                         _ledger_clause_span(ledger, requirement)))):
                 covered.add(clause_ref)
-    return frozenset(covered)
+    return frozenset(covered - blocked_clauses)
 
 
 def _receipt_has_reached_consumers(receipt: object, ledger: Mapping[str, object]) -> bool:
@@ -596,6 +608,11 @@ def _immutable_solver_receipt(receipt: Mapping[str, object], ledger: Mapping[str
         return False
     host_status = str(host.get("status", host.get("outcome", ""))).upper()
     if host_status not in {"EXECUTED", "PASS", "PASSED", "FAIL", "FAILED"}:
+        return False
+    # A compact record can bind an execution without attesting to the supplied outcome.
+    if (str(receipt.get("result", "")).upper() in _FAIL
+            and host_status not in {"FAIL", "FAILED"}
+            and dict(host) != dict(receipt)):
         return False
     for key in ("check_identity", "oracle_identity", "source_unit_handle", "revision",
                 "parent_identity", "candidate_identity", "clause_id"):

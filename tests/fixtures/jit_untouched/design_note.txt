@@ -1,0 +1,89 @@
+**Clause 1: Idempotency key validation and delivery creation**
+- **Data:** Endpoint identifier, event type, payload, optional idempotency key string.
+- **Invariant:** When an idempotency key is supplied, it must be a non-blank string containing at least one non-whitespace character. The key is treated as an exact byte-for-byte string for comparison. When no key is supplied, every call produces a distinct delivery record.
+- **Failure Seams:** A key consisting solely of whitespace or an empty string triggers immediate rejection. Validation occurs before any storage interaction, so invalid keys never allocate sequence numbers or reserve idempotency slots.
+- **Transaction Boundary:** Validation is purely in-memory. Only after passing does the service initiate a single store transaction that atomically inserts the delivery record and, if a key was provided, registers the idempotency reservation.
+
+**Clause 2: Idempotency uniqueness and conflict handling**
+- **Data:** Endpoint identifier, idempotency key, event type, JSON payload.
+- **Invariant:** Idempotency keys are scoped to a single endpoint. A subsequent call with the same key, event type, and payload returns the original delivery with its original identifier, sequence, acceptance timestamp, and state. A mismatch in event type or payload raises `IdempotencyConflict` without modifying any stored record.
+- **Failure Seams:** Payload comparison must use canonical JSON serialization where object key order is ignored, array order is preserved, and numeric types are distinct (e.g., integer `1` differs from float `1.0`). A conflict must not allocate a new sequence number or create a duplicate delivery.
+- **Transaction Boundary:** A single atomic read-check-write transaction. The store queries the idempotency index, compares the canonical event and payload, and either returns the existing delivery or inserts a new one. The conflict path aborts immediately without committing.
+
+**Clause 3: Validation ordering and idempotency scope**
+- **Data:** Endpoint existence, enabled flag, event type string, payload structure.
+- **Invariant:** Idempotency resolution occurs strictly after endpoint validation, enabled-state checks, event type validation, and JSON payload validation. Invalid inputs fail fast and never trigger idempotency lookups or sequence allocation.
+- **Failure Seams:** Non-JSON payloads, payloads containing NaN, or payloads that are not objects must be rejected before any idempotency index is consulted. Disabled or unknown endpoints must raise their respective errors before idempotency is evaluated.
+- **Transaction Boundary:** All preconditions are validated in-memory. The store transaction begins only after every validation gate passes, ensuring that invalid requests never leave partial state, sequence gaps, or idempotency reservations.
+
+**Clause 4: Strict endpoint-local ordering**
+- **Data:** Endpoint-local sequence numbers, delivery states.
+- **Invariant:** Acceptance sequence is strictly monotonic per endpoint. A delivery becomes eligible for processing only when all lower-sequence deliveries for that endpoint are in `delivered` or `dead_letter` state. Any delivery in `pending`, `retry_wait`, or `in_flight` blocks all subsequent deliveries for that endpoint.
+- **Failure Seams:** Workers must verify the sequence gap before claiming. If a gap exists, the worker must not skip to later items. Enqueue operations may also need to validate eligibility to prevent storing items that would permanently block the queue, though the primary enforcement occurs at claim time.
+- **Transaction Boundary:** The claim transaction atomically verifies the head-of-queue state and the absence of blocking lower-sequence records. If the ordering invariant holds, the claim commits; otherwise, it aborts and returns no eligible delivery.
+
+**Clause 5: Endpoint independence**
+- **Data:** Multiple endpoint registries and store partitions.
+- **Invariant:** State, sequencing, and leasing are strictly scoped to individual endpoints. A blocked delivery on one endpoint never delays, blocks, or interferes with processing on another.
+- **Failure Seams:** Cross-endpoint state leakage must be prevented by scoping all store queries, claims, and outcomes to the target endpoint identifier. Workers must iterate endpoints independently.
+- **Transaction Boundary:** Every store operation is isolated to a single endpoint. No transaction spans multiple endpoints, and no cross-endpoint locks or barriers are introduced.
+
+**Clause 6: Response handling and attempt numbering**
+- **Data:** HTTP status code, transport exception, attempt count, delivery identifier, canonical body.
+- **Invariant:** A 2xx response transitions the delivery to `delivered`. Any non-2xx response or transport exception records a failed attempt. Attempt numbers are durable, start at 1, and increment by exactly one per committed outcome. If a crash occurs before the outcome commits, the attempt count remains unchanged, and the delivery may be retried with the same delivery identifier and the next uncommitted attempt number. Every outbound request includes the delivery identifier in `X-Delivery-Id` and signs the canonical baseline body.
+- **Failure Seams:** Network timeouts, HTTP errors, and process crashes mid-transaction must not corrupt attempt counts. The transport must record the request even on failure. Signature generation must use the deterministic canonical body.
+- **Transaction Boundary:** The outcome update is a single atomic transaction. It increments the attempt count, records the status or exception, and updates the state. If a crash occurs before this transaction commits, the attempt count reverts to its pre-transaction value, and the next claim resumes from that number.
+
+**Clause 7: Retry delay calculation**
+- **Data:** Maximum attempts, base delay, maximum delay, failure instant, current attempt number.
+- **Invariant:** `max_attempts` is a positive integer counting the initial request. After a failure on attempt `n`, if `n < max_attempts`, the state becomes `retry_wait` and `next_attempt_at` is set to the failure instant plus `min(base_delay_seconds * 2^(n - 1), max_delay_seconds)`. Both delay parameters must be positive finite numbers, explicitly rejecting booleans. No request is dispatched before `next_attempt_at`.
+- **Failure Seams:** Type confusion (e.g., Python booleans being accepted as integers) must be guarded. Negative, zero, NaN, or infinite delay values must be rejected. The delay calculation must use the exact observation instant of the failure.
+- **Transaction Boundary:** The outcome transaction computes the delay, transitions the state to `retry_wait`, and persists `next_attempt_at` atomically. The delivery remains locked until the clock advances past this timestamp.
+
+**Clause 8: Dead-lettering**
+- **Data:** Final attempt result, status code or exception details, dead-letter reason string.
+- **Invariant:** A failure on attempt `max_attempts` transitions the delivery to `dead_letter`. The reason is formatted as `HTTP <status_code>` for HTTP failures or the exception type and message for transport errors. Dead-lettered deliveries are terminal for ordering and are returned by `list_dead_letters` in endpoint and acceptance order.
+- **Failure Seams:** The reason string must capture the exact error representation without leaking internal objects. Dead-lettered items must never be re-queued or processed again.
+- **Transaction Boundary:** A single outcome transaction sets the state to `dead_letter`, records the reason, and clears `next_attempt_at` and `lease_until`. The transaction is atomic and irreversible.
+
+**Clause 9: Worker return values and timestamps**
+- **Data:** Eligible head delivery, observation instant, detached delivery state.
+- **Invariant:** If no eligible head delivery exists, the worker returns `None` and sends no request. Otherwise, it returns a detached delivery value. All attempt timestamps use the single observation instant. On success or dead-lettering, both `next_attempt_at` and `lease_until` are cleared.
+- **Failure Seams:** The worker must not dispatch requests for disabled endpoints or empty queues. Returned delivery objects must be detached copies to prevent caller mutation from affecting stored state.
+- **Transaction Boundary:** The claim transaction captures the observation instant and applies it to the attempt record. The outcome transaction clears lease and retry timestamps. All time-sensitive decisions derive from the same injected clock value.
+
+**Clause 10: Concurrent lease protection**
+- **Data:** Lease timestamp, worker claim identity, transport barrier.
+- **Invariant:** Only one worker may hold a valid lease per delivery. A second worker observing the delivery before lease expiry returns `None` without claiming a later item. A test transport barrier can pause execution to assert this without sleeps.
+- **Failure Seams:** Race conditions on concurrent claims must be resolved atomically. The store must reject claims where `now < lease_until`. The barrier seam allows tests to hold a worker mid-send while another attempts to claim.
+- **Transaction Boundary:** The claim transaction atomically checks `lease_until` against the current instant. If expired or free, it sets `lease_until = now + lease_seconds`, transitions state to `in_flight`, and commits. Concurrent claims are serialized by the store's atomic check-and-set.
+
+**Clause 11: Lease expiry and replacement**
+- **Data:** Lease duration, observation instant, claim identity, outcome state.
+- **Invariant:** A claim is valid for `lease_seconds` from its observation instant. At the exact expiry boundary, the delivery can be claimed again if the prior worker did not persist an outcome. Lease expiry does not increment attempt counts. Each claim has a unique identity. Late completions from replaced claims are ignored and cannot mutate state or append attempts.
+- **Failure Seams:** Clock precision at exact boundaries must be handled consistently. Replaced claims must be tracked so that stale outcomes are discarded. The store must validate claim identity or current state before applying outcomes.
+- **Transaction Boundary:** The outcome transaction validates that the delivery is still owned by the submitting claim or that the state matches the expected transition. If the claim was replaced or the state changed, the outcome is discarded. Lease expiry is a logical check performed at claim time, not a background process.
+
+**Clause 12: Enqueue crash semantics**
+- **Data:** Idempotency reservation, delivery record, commit boundary.
+- **Invariant:** A crash before commit leaves no delivery record or idempotency reservation. A crash after commit persists the delivery and reservation; a subsequent retry returns the committed delivery without allocating a second sequence number.
+- **Failure Seams:** Process termination mid-transaction must not leave partial state. The store must support deterministic commit boundaries that align with the `InjectedCrash` seam.
+- **Transaction Boundary:** The enqueue transaction wraps idempotency lookup and delivery insertion. `before_commit` crashes roll back the entire transaction. `after_commit` crashes leave the transaction fully applied, making retries idempotent.
+
+**Clause 13: Claim and outcome crash semantics**
+- **Data:** Claim state, attempt history, outcome state, commit boundary.
+- **Invariant:** A `before_commit` claim crash leaves pre-claim state and attempt history intact, sending no request. An `after_commit` claim crash leaves the delivery in `in_flight` until lease expiry, with no request or attempt added. A `before_commit` outcome crash leaves the claim recoverable and attempt count unchanged. An `after_commit` outcome crash leaves the complete outcome, next-attempt time, and state visible. Worker reconstruction must not skip the head or double-count outcomes.
+- **Failure Seams:** Crashes during claim or outcome must not corrupt state or create phantom attempts. Reconstructed workers must read current state and resume correctly, retrying uncommitted claims or outcomes as needed.
+- **Transaction Boundary:** Claim and outcome operations are each wrapped in atomic store transactions aligned with commit boundaries. `before_commit` crashes abort the transaction. `after_commit` crashes persist the full state. Workers use optimistic checks and idempotent claim/outcome application to recover safely.
+
+**Clause 14: Configuration validation**
+- **Data:** `max_attempts`, delay parameters, lease duration, `worker_id`, clock return values.
+- **Invariant:** `max_attempts` must be a positive integer. Delays and lease duration must be positive finite numbers, explicitly rejecting booleans. `worker_id` must be a non-blank string. Explicit `now` and clock returns must be finite numbers, rejecting booleans. Validation fails before any record is claimed.
+- **Failure Seams:** Python's type system treats booleans as integers, so explicit type guards are required. NaN, infinity, zero, and negative values must be rejected. Invalid configuration must raise immediately without side effects.
+- **Transaction Boundary:** Validation occurs in the constructor or at the entry of `run_one`, prior to any store interaction. Failing validation aborts the operation before any transaction begins.
+
+**Clause 15: Compatibility**
+- **Data:** Existing test suite, signing logic, payload detachment, endpoint validation.
+- **Invariant:** All existing behaviors for signing, endpoint validation, payload detachment, and test execution remain unchanged. The standard-library-only constraint and in-memory test setup continue to function. `python3 -m unittest` passes without modification to unrelated tests.
+- **Failure Seams:** Breaking changes to canonical body encoding, signature verification, payload copying, or endpoint listing order must be avoided. New features must be additive or strictly conform to existing contracts.
+- **Transaction Boundary:** Compatibility is enforced at the integration level. All new state transitions, crash semantics, and lease mechanics must operate transparently alongside existing code paths without altering established test expectations or public signatures.

@@ -329,6 +329,11 @@ def _journal_unexecuted_rows(runtime: object) -> list[dict[str, object]]:
         if not isinstance(calls, Sequence) or isinstance(calls, (str, bytes, bytearray)):
             continue
         origin = _text(event.get("origin_request_id"))
+        menu_change = _text(event.get("menu_change"))
+        reason = _text(event.get("reason")) or "batch stopped before execution"
+        if reason == "authority_menu_changed":
+            # Older receipts only identify the boundary at which the batch stopped.
+            reason = menu_change or "the offered actions changed before execution"
         start = event.get("next_index")
         start = start if type(start) is int and start >= 0 else 0
         for offset, call in enumerate(calls[:_MAX_UNEXECUTED_BATCH_ACTIONS]):
@@ -342,7 +347,7 @@ def _journal_unexecuted_rows(runtime: object) -> list[dict[str, object]]:
                 "batch_index": _batch_index(call, start + offset),
                 "arguments": arguments,
                 "status": "STAGED_NOT_APPLIED",
-                "reason": _text(event.get("reason")) or "batch stopped before execution",
+                "reason": "an earlier queued call stopped the batch" if menu_change and offset else reason,
                 "origin_request_id": origin,
             }
             if isinstance(arguments, Mapping):
@@ -396,15 +401,15 @@ def _unexecuted_batch_panel(runtime: object) -> str:
         return ""
     lines = [
         "[TOKENS row6 unexecuted batch actions]",
-        "The following intended actions were staged but not applied; do not execute them implicitly.",
+        "These actions did not run. Use the stop reasons below to choose from the current menu.",
     ]
     for row in list(rows)[-16:]:
         if not isinstance(row, Mapping):
             continue
         target = next((_text(row.get(key)) for key in ("path", "target", "selector")
                        if _text(row.get(key))), "unspecified target")
-        lines.append(f"- {row.get('tool', 'unknown')} {target}: STAGED_NOT_APPLIED; "
-                     f"reissue only after a fresh decision ({_text(row.get('reason'))})")
+        lines.append(f"- {row.get('tool', 'unknown')} {target}: STAGED_NOT_APPLIED "
+                     f"({_text(row.get('reason'))})")
     lines.append("[/TOKENS row6 unexecuted batch actions]")
     return "\n".join(lines) if len(lines) > 2 else ""
 

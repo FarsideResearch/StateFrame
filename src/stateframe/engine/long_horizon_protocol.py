@@ -19,6 +19,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
+from stateframe.config.resolver import reasoning_budget_tokens
 
 PROTOCOL_VERSION = "long-horizon-comparison/3"
 PROTOCOL_SWITCH = "LONG_HORIZON_PROTOCOL"
@@ -922,7 +923,7 @@ def build_protocol(
             "wall_seconds": wall_seconds,
             "output_per_call": output_per_call,
             "summary_output_tokens": min(4_096, output_per_call),
-            "reasoning_budget_tokens": -1,
+            "reasoning_budget_tokens": reasoning_budget_tokens(key="long_horizon_reasoning_budget_tokens"),
         },
         "runtime": {
             "release_sha256": release,

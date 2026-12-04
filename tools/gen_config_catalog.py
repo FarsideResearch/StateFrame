@@ -517,6 +517,7 @@ REGISTRY_ONLY = {
 def _table_readers(readers, modules):
     """Expand names that the implementation reads through its own tables."""
     from stateframe import routes
+    from stateframe.config.resolver import REASONING_BUDGET_SETTINGS
     from stateframe.engine import kernel_model_profile
 
     def add(module, name, default=UNRESOLVED, choices=(), symbol=None):
@@ -531,6 +532,9 @@ def _table_readers(readers, modules):
         for name in (values.values() if isinstance(values, dict) else values):
             if _env_name(name):
                 add(module, name, default, choices, symbol)
+
+    for env, default in REASONING_BUDGET_SETTINGS.values():
+        add("stateframe.config.resolver", env, default, symbol="REASONING_BUDGET_SETTINGS")
 
     engine = "stateframe.engine."
     for path, symbol in (("kernel_v46_mechanism_wiring", "FLAGS"),
@@ -637,7 +641,7 @@ def _computed_defaults(modules):
         "STATEFRAME_ZERO_PROGRESS_NUDGE_STEP": ("engine.kernel_lean", "DEFAULT_ZERO_PROGRESS_STEP"),
         "STATEFRAME_EDIT_PROTOCOL": ("engine.kernel_edit_protocol_switch", "LEGACY_SAFE"),
         "REACT_REASONING_BUDGET_TOKENS": (
-            "engine.kernel_step_contract", "DEFAULT_REASONING_BUDGET_TOKENS"),
+            "config.resolver", "DEFAULT_REASONING_BUDGET_TOKENS"),
     }
     defaults = {env: modules["stateframe." + module].constants[symbol]
                 for env, (module, symbol) in references.items()}

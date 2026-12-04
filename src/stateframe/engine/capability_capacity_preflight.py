@@ -99,8 +99,8 @@ def install(spec, capture_class):
             require_feature(
                 capabilities, "study capacity preflight", slots=True, slot_id=slot_id,
             )
-        from kernel_bounded_http import bounded_json_probe
-        slot_result = bounded_json_probe(base, key, "/slots", timeout=min(2.0, timeout))
+        from kernel_bounded_http import bounded_json_probe, probe_timeout_s
+        slot_result = bounded_json_probe(base, key, "/slots", timeout=min(probe_timeout_s(), timeout))
         if slot_result is None or slot_result[0] != 200 or not isinstance(slot_result[1], list):
             raise ProviderCapabilityError("study capacity preflight", "/slots")
         slots = slot_result[1]

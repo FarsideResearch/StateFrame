@@ -29,11 +29,11 @@ def _effective(options):
 
 def test_spec_default_profile_and_config_explain(settings, capsys):
     options = runner.RunOptions(settings.parent, "Verify the specification", None)
-    assert _effective(options) == ("on", "on", "3")
+    assert _effective(options) == ("off", "on", "3")  # 0.12.1 ships obligations off
     resolved = resolve({}, {}, settings.parent, settings.parent, settings, library=False)
-    assert tuple(resolved.values[key] for key in KEYS) == (True, True, 3)
+    assert tuple(resolved.values[key] for key in KEYS) == (False, True, 3)
     assert tuple(resolved.sources[key] for key in KEYS) == ("profile",) * 3
-    for key, value in zip(KEYS, ("true", "true", "3")):
+    for key, value in zip(KEYS, ("false", "true", "3")):
         assert cli.main(["config", "explain", key]) == 0
         assert f"Default: {value}\n" in capsys.readouterr().out
 

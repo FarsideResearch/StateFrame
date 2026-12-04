@@ -39,24 +39,26 @@ from tools.immediate_baseline import baseline_checkout as baseline_checkout
 from tools.released_green_recall import released_green_request_with_recall
 
 
+# Kinds a current run may add once when the release baseline did not record them.
+# honest_submit_base_pass_set_recorded appears only with STATEFRAME_HONEST_SUBMIT_REGRESSION=on
+# (default off), so allocator-off parity runs with that switch on still match the release.
+_OPTIONAL_EXTRA_KINDS = (
+    "done_facts_finalized",
+    "provider_dialect",
+    "honest_submit_base_pass_set_recorded",
+)
+
+
 def _assert_journal_kinds_match_release(baseline_kinds, current_kinds):
-    """Allow one extra of each event only when that kind is absent from the baseline."""
+    """Allow one extra of each optional kind only when that kind is absent from the baseline."""
     trimmed = list(current_kinds)
-    done_kind = "done_facts_finalized"
-    baseline_done = baseline_kinds.count(done_kind)
-    current_done = trimmed.count(done_kind)
-    assert current_done == baseline_done or (baseline_done == 0 and current_done == 1), (
-        done_kind, baseline_done, current_done)
-    if current_done > baseline_done:
-        del trimmed[len(trimmed) - 1 - trimmed[::-1].index(done_kind)]
-    dialect_kind = "provider_dialect"
-    baseline_dialect = baseline_kinds.count(dialect_kind)
-    current_dialect = trimmed.count(dialect_kind)
-    assert current_dialect == baseline_dialect or (
-        baseline_dialect == 0 and current_dialect == 1
-    ), (dialect_kind, baseline_dialect, current_dialect)
-    if current_dialect > baseline_dialect:
-        del trimmed[len(trimmed) - 1 - trimmed[::-1].index(dialect_kind)]
+    for kind in _OPTIONAL_EXTRA_KINDS:
+        baseline_count = baseline_kinds.count(kind)
+        current_count = trimmed.count(kind)
+        assert current_count == baseline_count or (baseline_count == 0 and current_count == 1), (
+            kind, baseline_count, current_count)
+        if current_count > baseline_count:
+            del trimmed[len(trimmed) - 1 - trimmed[::-1].index(kind)]
     assert trimmed == baseline_kinds
 
 
@@ -96,6 +98,16 @@ def test_journal_kind_parity_rejects_unexpected_extra_kind():
     with pytest.raises(AssertionError):
         _assert_journal_kinds_match_release(baseline, [kind for kind in allowed
                                                         if kind != "prompt_cache_accounting"])
+    # The base-pass-set event is an optional extra: one allowed, a second or an unexpected one refused.
+    base_pass = "honest_submit_base_pass_set_recorded"
+    _assert_journal_kinds_match_release(baseline, [*allowed[:1], base_pass, *allowed[1:]])
+    with pytest.raises(AssertionError):
+        _assert_journal_kinds_match_release(baseline, [*allowed[:1], base_pass, base_pass, *allowed[1:]])
+    with pytest.raises(AssertionError):
+        _assert_journal_kinds_match_release([*baseline[:1], base_pass, *baseline[1:]],
+                                            [*allowed, base_pass])
+    with pytest.raises(AssertionError):
+        _assert_journal_kinds_match_release([*baseline[:1], base_pass, *baseline[1:]], allowed)
 
 
 def _assert_spec_keys_match_release(baseline_keys, current_keys, *, run_env_created):
@@ -466,7 +478,7 @@ def _assert_only_wire_ids_moved(baseline_requests, current_requests, current_run
 
 CURRENT = Path(__file__).resolve().parents[1]
 RUNNER_SPEC_FIELDS = {"check_cmd", "check_source", "protect_tests",
-                      "protected_test_globs", "runner_kind"}
+                      "protected_test_globs", "runner_kind", "original_test_hashes"}
 pytestmark = pytest.mark.host_sandbox
 
 

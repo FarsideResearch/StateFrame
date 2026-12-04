@@ -20,7 +20,9 @@ from tools.pinned_tree import pinned_tree
 
 from stateframe import cli, config, profiles, routes, runner
 from stateframe.config.catalog import load as load_config_catalog
-from stateframe.config.resolver import ConfigError, alias_carriers, resolve, resolve_for_run, run_record
+from stateframe.config.resolver import (
+    REASONING_BUDGET_SETTINGS, ConfigError, alias_carriers, resolve, resolve_for_run, run_record,
+)
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -156,9 +158,9 @@ _ENV_ALIAS_PAIRS = tuple(
     (entry.key, entry.env, old_env)
     for entry in load_config_catalog()
     if entry.env and entry.old_env
-    # Route aliases are validated by routes._env_blocks, not by the generic
-    # config value resolver exercised by the alias matrix below.
+    # Route and budget aliases have their own resolvers and regression tests.
     and not entry.env.startswith("STATEFRAME_ROUTE_")
+    and entry.key not in REASONING_BUDGET_SETTINGS
     for old_env in entry.old_env
 )
 _LEGACY_ROUTE_ALIASES = tuple(

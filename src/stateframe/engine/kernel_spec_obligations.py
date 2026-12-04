@@ -27,6 +27,10 @@ STATE_KEY = "spec_obligations"
 MAX_INPUT_TOKENS = 48 * 1024
 INPUT_TOKEN_BYTES = 4
 OUTPUT_RESERVE_TOKENS = 512
+# Obligations are short rows; 40000 tokens let one extraction run 1025 s (21,737 tokens) before
+# turn 1 (12-02 perms). The ask fits in a few thousand; a cut array falls back to seeds.
+MAX_OUTPUT_TOKENS = 6_000
+RETRY_OUTPUT_TOKENS = 3_000
 
 # Both prompts describe observable requirements from the supplied task.
 BASE_PROMPT = (
@@ -436,7 +440,8 @@ def _request_rows(
         input_tokens = _input_tokens(attempt_prompt)
         if input_tokens > MAX_INPUT_TOKENS:
             return None, "input_over_budget"
-        max_tokens = min(cap, window - input_tokens - OUTPUT_RESERVE_TOKENS)
+        max_tokens = min(cap, MAX_OUTPUT_TOKENS if attempt == 0 else RETRY_OUTPUT_TOKENS,
+                         window - input_tokens - OUTPUT_RESERVE_TOKENS)
         if max_tokens <= 0:
             return None, "output_budget_exhausted"
         try:
@@ -454,8 +459,23 @@ def _request_rows(
                 break
             continue
         try:
-            return _parse_response(raw), "model"
+            rows, coerced = _parse_response(raw)
+            if coerced:
+                _LOGGER.warning("spec obligation extraction coerced %d unknown kind(s) to behavior", coerced)
+                _journal_extract_diagnostic(journal, "spec_obligations_kind_coerced",
+                                            attempt=attempt + 1, count=coerced)
+            return rows, "model"
         except _ParseError as error:
+            salvaged = _salvage_rows(raw)
+            if salvaged:
+                # A reply cut at max_tokens still holds complete rows; keep them and let the
+                # sentence fallback cover the rest. A retry regenerated the whole answer and was
+                # cut again (rc2 webhook: 6000 + 3000 tokens, 213 s, both discarded).
+                _LOGGER.warning("spec obligation extraction salvaged %d complete row(s) (attempt=%d)",
+                                len(salvaged), attempt + 1)
+                _journal_extract_diagnostic(journal, "spec_obligations_salvaged",
+                                            attempt=attempt + 1, count=len(salvaged), reason=str(error))
+                return salvaged, "model"
             _LOGGER.warning(
                 "spec obligation extraction response parse failed (attempt=%d): %s",
                 attempt + 1, str(error),
@@ -473,7 +493,42 @@ def _request_rows(
     return None, "seed_fallback"
 
 
-def _parse_response(raw: object) -> tuple[SpecObligation, ...]:
+
+def _salvage_rows(raw: object) -> tuple[SpecObligation, ...]:
+    """Complete, valid obligation objects from the front of a cut or malformed JSON array."""
+    if not isinstance(raw, str):
+        return ()
+    start = raw.find("[")
+    if start < 0:
+        return ()
+    decoder = json.JSONDecoder()
+    index, rows, seen = start + 1, [], set()
+    while True:
+        while index < len(raw) and raw[index] in " \t\r\n,":
+            index += 1
+        if index >= len(raw) or raw[index] != "{":
+            break
+        try:
+            item, index = decoder.raw_decode(raw, index)
+        except json.JSONDecodeError:
+            break
+        if not isinstance(item, Mapping):
+            break
+        if "kind" in item and item.get("kind") not in _KINDS:
+            item = {**item, "kind": "behavior"}
+        try:
+            row = SpecObligation.from_dict(item)
+        except _ParseError:
+            continue
+        if row.id in seen:
+            continue
+        seen.add(row.id)
+        rows.append(row)
+    return tuple(rows)
+
+def _parse_response(raw: object) -> tuple[tuple[SpecObligation, ...], int]:
+    """Rows plus the number of unknown kinds mapped to "behavior" (one bad enum value
+    must not discard the whole array and force a full regeneration)."""
     if not isinstance(raw, str):
         raise _ParseError("model response must be text")
     start, end = raw.find("["), raw.rfind("]")
@@ -487,15 +542,19 @@ def _parse_response(raw: object) -> tuple[SpecObligation, ...]:
         raise _ParseError("model response must be a JSON array")
     rows: list[SpecObligation] = []
     seen: set[str] = set()
+    coerced = 0
     for item in value:
         if not isinstance(item, Mapping):
             raise _ParseError("each obligation must be a JSON object")
+        if "kind" in item and item.get("kind") not in _KINDS:
+            item = {**item, "kind": "behavior"}
+            coerced += 1
         row = SpecObligation.from_dict(item)
         if row.id in seen:
             raise _ParseError("obligation IDs must be unique")
         seen.add(row.id)
         rows.append(row)
-    return tuple(rows)
+    return tuple(rows), coerced
 
 
 def _canonicalize(

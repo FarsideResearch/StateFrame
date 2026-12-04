@@ -94,6 +94,42 @@ def test_clean_check_pass_and_planted_failure_control(tmp_path):
     }
 
 
+def test_unit_checks_grade_parent_tests_and_keep_the_authored_workspace(tmp_path, monkeypatch):
+    import hashlib
+
+    import kernel_original_tests
+
+    root = candidate(tmp_path)
+    relative = "tests/test_a.py"
+    authored = (root / relative).read_bytes()
+    raw = b"def test_value():\n    assert False\n"
+    parent = tmp_path / "parent"
+    (parent / "tests").mkdir(parents=True)
+    (parent / relative).write_bytes(raw)
+    monkeypatch.setattr(kernel_original_tests, "_parent", parent)
+    row = {"original_test_hashes": {relative: hashlib.sha256(raw).hexdigest()}, "protect_tests": "off"}
+    events = []
+    runtime = SimpleNamespace(
+        owner=SimpleNamespace(task_row=row),
+        journal=SimpleNamespace(emit=lambda kind, **fields: events.append((kind, fields))),
+    )
+
+    def execute(clone, selector):
+        assert (clone / relative).read_bytes() == raw
+        return f"pytest exit 1\nFAILED {selector}\n1 failed"
+
+    token = ACTIVE_RUNTIME.set(runtime)
+    try:
+        receipt = run_frozen_check(policy(), root, execute=execute, evidence_dir=tmp_path / "evidence")
+    finally:
+        ACTIVE_RUNTIME.reset(token)
+    assert receipt.status == "FAIL" and not receipt.wrote_paths
+    assert (root / relative).read_bytes() == authored
+    note = f"contested original {relative}: modified; pinned version fails 1"
+    assert note in receipt.projected_observation
+    assert [fields["note"] for kind, fields in events if kind == "contested_original"] == [note]
+
+
 def test_frozen_check_reuses_only_an_identical_passing_receipt(tmp_path):
     root = candidate(tmp_path)
     calls = []

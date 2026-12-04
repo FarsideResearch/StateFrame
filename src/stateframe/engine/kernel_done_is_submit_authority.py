@@ -423,6 +423,13 @@ def request_submission(runtime: object, *, source: str, label: str = "submitted"
     existing = done_sealed(runtime)
     if existing is not None:
         return DoneSubmitIntent(source=existing.source, requested_label=existing.label)
+    from kernel_original_tests import ORIGINAL_TESTS_CHANGED, runtime_original_test_refusal
+
+    if detail := runtime_original_test_refusal(runtime):
+        runtime._done_submit_pending = None
+        _emit(runtime, "original_tests_refused", gate="submission", detail=detail)
+        return DoneSubmitIntent(source, _safe_label(label), accepted=False, refusal_detail=detail,
+                                refusal_code=ORIGINAL_TESTS_CHANGED)
     if getattr(runtime, "_visible_cases", None) is not None:
         from kernel_done_acceptance import visible_refusal
 
@@ -495,6 +502,25 @@ def request_submission(runtime: object, *, source: str, label: str = "submitted"
                 source, _safe_label(label), accepted=False, coverage=coverage,
                 refusal_detail=f"NEEDS_WORK {REASON}: {detail}", notice=notice,
             )
+    from kernel_honest_submit_regression_gate import (
+        assess_submission as assess_honest_submit_regression,
+        enabled as honest_submit_regression_enabled,
+    )
+    if honest_submit_regression_enabled(runtime):
+        if settled_mutations is None:
+            settled_mutations = settle_pending_mutations(
+                runtime, timeout_seconds=timeout_seconds)
+        if not settled_mutations:
+            regression = assess_honest_submit_regression(runtime)
+            if regression is not None and not regression.accepted:
+                return DoneSubmitIntent(
+                    source=source,
+                    requested_label=_safe_label(label),
+                    accepted=False,
+                    coverage=coverage,
+                    refusal_detail=regression.refusal_detail,
+                    refusal_code=regression.refusal_code,
+                )
     intent = DoneSubmitIntent(source=source, requested_label=_safe_label(label), coverage=coverage)
     return _arm_submission(runtime, intent, settled_mutations)
 
@@ -518,6 +544,14 @@ def submit_partial_at_limit(runtime: object, *, reason: str) -> bool:
     if getattr(runtime, "_visible_cases", None) is not None:
         from kernel_done_acceptance import visible_refusal
         if visible_refusal(runtime):
+            return False
+    from kernel_honest_submit_regression_gate import (
+        assess_submission as assess_honest_submit_regression,
+        enabled as honest_submit_regression_enabled,
+    )
+    if honest_submit_regression_enabled(runtime):
+        regression = assess_honest_submit_regression(runtime)
+        if regression is not None and not regression.accepted:
             return False
     _emit(runtime, "public_change_notice_limit_reached", reason=reason, **coverage.evidence())
     _arm_submission(runtime, DoneSubmitIntent("host", "partial", coverage=coverage), ())
@@ -755,6 +789,12 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
         intent = request_submission(runtime, source="model")
     if not intent.accepted:
         raise DoneCaptureError(intent.refusal_detail)
+    from kernel_original_tests import runtime_original_test_refusal
+
+    if detail := runtime_original_test_refusal(runtime):
+        runtime._done_submit_pending = None
+        _emit(runtime, "original_tests_refused", gate="capture", detail=detail)
+        raise DoneCaptureError(detail)
     context = getattr(runtime, "_partial_done_coverage", None)
     if intent.coverage is not None and context is None:
         raise DoneCaptureError("public change contract is unavailable during capture")
@@ -950,6 +990,9 @@ def terminal_from_seal(runtime: object) -> dict[str, object] | None:
         },
         "labels": labels,
     }
+    final_report = labels.get("final_report") if isinstance(labels, Mapping) else None
+    if isinstance(final_report, Mapping):
+        terminal["final_report"] = dict(final_report)
     if seal.file_digests_json:
         try:
             file_digests = json.loads(seal.file_digests_json)
@@ -1038,7 +1081,7 @@ def completion_labels(runtime: object, *, certification: object = None) -> dict[
         if code.startswith("CATALOG_UNKNOWN:") and code not in open_item_ids
     )
     mutation_status = "mutation_in_flight" if pending_mutations else "settled"
-    return {
+    labels = {
         "readiness": str(readiness_value or "unknown")[:80],
         "certification": str(certification or verdict_value or "unknown")[:80],
         "evidence_currency": str(getattr(runtime, "evidence_currency", "unknown"))[:80],
@@ -1051,6 +1094,19 @@ def completion_labels(runtime: object, *, certification: object = None) -> dict[
         "pending_mutations": [str(item)[:120] for item in pending_mutations[:32]],
         "mutation_status": mutation_status,
     }
+    try:
+        from kernel_honest_submit_regression_gate import (
+            enabled as honest_submit_regression_enabled,
+            final_report as honest_submit_regression_final_report,
+        )
+        if honest_submit_regression_enabled(runtime):
+            report = honest_submit_regression_final_report(runtime)
+            if report is not None:
+                labels["final_report"] = report
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        # Disclosure enrichment cannot change the existing seal decision.
+        pass
+    return labels
 
 
 def _public_change_labels(runtime: object, coverage: Assessment) -> dict[str, object]:
@@ -1183,6 +1239,11 @@ def _safe_labels(values: Mapping[str, object]) -> dict[str, object]:
         if isinstance(value, Mapping):
             nested = {}
             for child_key, child_value in tuple(value.items())[:16]:
+                if (name == "final_report" and child_key == "honest_submit_regression_ids"
+                        and isinstance(child_value, Sequence)
+                        and not isinstance(child_value, (str, bytes, bytearray))):
+                    nested[child_key] = [item for item in child_value if isinstance(item, str)]
+                    continue
                 if isinstance(child_value, (str, int, float, bool)) or child_value is None:
                     nested[_safe_label(child_key)] = (
                         child_value[:120] if isinstance(child_value, str) else child_value)

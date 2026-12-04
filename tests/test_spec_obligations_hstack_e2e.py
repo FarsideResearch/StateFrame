@@ -358,6 +358,8 @@ def _run_live_case(
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
         patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+        # Keep the completion compatibility scenario on the legacy receipt contract.
+        patch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
         patch.setenv("STATEFRAME_DONE_IS_SUBMIT", done_submit_mode)
         patch.setenv("LIVE_GRADER_FEEDBACK", "DIAGNOSTIC")
         patch.setenv("STATEFRAME_IDEALPATH", "off")

@@ -1092,6 +1092,7 @@ R45_ENV_PLUGGED_KEYS = (
     ("STATEFRAME_POSTGREEN_NO_PROGRESS", "stateframe_postgreen_no_progress"),  # earlier run, off in every arm
     ("STATEFRAME_INTENT_CARRY_F4", "stateframe_intent_carry_f4"),  # earlier run kernel_intent_carry F4 delivery
     ("STATEFRAME_PROMPT_COMPACT", "stateframe_prompt_compact"),  # earlier run kernel_prompt_compact port
+    ("STATEFRAME_SPEC_FIRST_RED", "stateframe_spec_first_red"),  # kernel_spec_first_red (#6 spec-first on red)
     ("STATEFRAME_PROGRESS_LEDGER", "stateframe_progress_ledger"),  # receipt-derived presentation only
     ("STATEFRAME_TOKENLAB_SIDECAR_OFF", "stateframe_tokenlab_sidecar_off"),  # kernel_tool_schema_diet
     ("STATEFRAME_TOKENLAB_CACHE_STABLE", "stateframe_tokenlab_cache_stable"),  # 
@@ -3471,6 +3472,9 @@ class _PlanObservation:
                 {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
             ],
         }
+        from stateframe.config.resolver import apply_optional_reasoning_budget
+
+        apply_optional_reasoning_budget(request, key="plan_observation_reasoning_budget_tokens")
         if type(body.get("id_slot")) is int:
             request["id_slot"] = body["id_slot"]
         if type(body.get("cache_prompt")) is bool:
@@ -5848,7 +5852,9 @@ class StateFrameRuntime:
         manifest["frame_instructions"] = os.environ.get("STATEFRAME_INSTRUCTIONS", "0")
         manifest["step_contract"] = os.environ.get("REACT_STEP_CONTRACT", "0")
         manifest["skip_capped_length_retry"] = skip_capped_length_retry_enabled()
-        manifest["reasoning_budget_tokens"] = os.environ.get("REACT_REASONING_BUDGET_TOKENS", "server_default")
+        from stateframe.config.resolver import reasoning_budget_tokens
+
+        manifest["reasoning_budget_tokens"] = str(reasoning_budget_tokens())
         endpoint_profile = getattr(self, "endpoint_profile", None)
         profile_mapping = getattr(endpoint_profile, "mapping", None)
         manifest["request_timeout_s"] = (
@@ -9786,12 +9792,53 @@ class StateFrameRuntime:
             # selected test paths at the binding checked by this subprocess.
             **self._test_invalidation_receipt_fields(event, owner, self),
         })
+        if event.get("exit_code") == 0:
+            StateFrameRuntime.remember_public_green_for_delivery(self)
         from kernel_readiness_authority import runtime_enabled
         if runtime_enabled(self):
             # A current subprocess result can change BLOCKED to PASS (or FAIL).
             # Refresh the request snapshot immediately so a following `done`
             # decision cannot reuse the pre-test result.
             self._readiness_request_decision = self.readiness_decision()
+
+    def remember_public_green_for_delivery(self) -> None:
+        capture = getattr(self, "_capture_public_green_for_delivery", None)
+        if capture is None:
+            return
+        checks = getattr(self, "_check_output_receipts", {})
+        if not checks:
+            return
+        from kernel_public_evidence import declared_task_selectors
+
+        owner = self.owner
+        required = declared_task_selectors(
+            getattr(owner, "task_row", None), getattr(owner, "f2p_ids", ()),
+            self.required_public_selectors(),
+        )
+        verdict, _ = self._public_test_verdict_fact(required_selectors=required)
+        if verdict.state != SATISFIED:
+            return
+        trusted_events = {receipt.receipt_id for receipt in verdict.trusted_receipts}
+        matched_events = set()
+        receipt_ids: dict[str, None] = {}
+        for event in self.test_receipts:
+            event_id = event.get("event_id") or event.get("receipt_id")
+            if event_id not in trusted_events:
+                continue
+            matched_events.add(event_id)
+            if event.get("replay_green_injected"):
+                return
+            ids = event.get("check_receipt_ids") or event.get("canonical_check_receipt_ids") or ()
+            if not ids:
+                return
+            for receipt_id in ids:
+                check = checks.get(receipt_id, {})
+                if (check.get("outcome") != "PASS" or check.get("status") != "PASS"
+                        or check.get("execution_complete") is not True):
+                    return
+                receipt_ids[receipt_id] = None
+        if receipt_ids and matched_events == trusted_events:
+            capture(tuple(receipt_ids))
 
     def test_observation(
             self, selectors: list, exit_code: int | None, binding: dict,
@@ -12173,6 +12220,16 @@ class StateFrameRuntime:
             record_ownerless_gate_skipped,
         )
         from kernel_gate_switches import visible_refresh_enabled
+        from kernel_original_tests import ORIGINAL_TESTS_CHANGED, runtime_original_test_refusal
+
+        if done_sealed(self) is None and (detail := runtime_original_test_refusal(self)):
+            from kernel_verdict import CompletionDecision as OriginalTestDecision
+
+            self.journal.emit("original_tests_refused", gate="completion", detail=detail, dispatch=False)
+            self._last_completion_decision = OriginalTestDecision(
+                NEEDS_WORK, self._completion_basis(), accepted=False,
+                reason_codes=(ORIGINAL_TESTS_CHANGED,), detail=detail, artifact_preserved=True)
+            return self._last_completion_decision
 
         if visible_refresh_enabled() and not (
                 done_sealed(self) is not None
@@ -15196,7 +15253,8 @@ class StateFrameRuntime:
         # Audits belong to calls, not cache misses. Only the pure body is memoized.
         return self._public_test_verdict_uncached()
 
-    def _public_test_verdict_body(self, mode, required, records, current_binding, *, identity=None):
+    def _public_test_verdict_body(self, mode, required, records, current_binding, *,
+                                  identity=None, reject_prior_failures=True):
         """Normalize/evaluate only; no integrity checks or journal effects."""
         from kernel_test_artifact_policy import normalize_public_test_bindings_for_mode
         current_binding, records, mismatch_fields, fallback_reason = (
@@ -15204,6 +15262,7 @@ class StateFrameRuntime:
         authority = evaluate_required_tests(
             current_binding, required, records,
             identity=identity if identity is not None else getattr(self, "verdict_identity_provider", None),
+            reject_prior_failures=reject_prior_failures,
         )
         return authority, mismatch_fields, fallback_reason
 
@@ -15253,9 +15312,16 @@ class StateFrameRuntime:
             return None, None, None
         return current, (id(provider), before, current) if before is not None else None, None
 
-    def _public_test_verdict_fact(self):
+    def _public_test_verdict_fact(self, *, required_selectors=None):
+        from kernel_original_tests import ORIGINAL_TESTS_CHANGED, runtime_original_test_refusal
+
+        if runtime_original_test_refusal(self):
+            return Verdict(UNRESOLVED, [], [ORIGINAL_TESTS_CHANGED]), None
         mode = public_test_verdict_fact_mode()
-        required = self.required_public_selectors()
+        required = self.required_public_selectors() if required_selectors is None else required_selectors
+        # Delivery remembers the latest green observation even if a prior result
+        # on the same tree still conflicts for completion.
+        reject_prior_failures = required_selectors is None
         provider = getattr(self, "verdict_identity_provider", None)
         state = None
         identity = authority_key = generation = None
@@ -15294,10 +15360,11 @@ class StateFrameRuntime:
                 records = (StateFrameRuntime._records_for_test_identity(self.test_receipts, identity)
                            if identity is not None else list(self.test_receipts))
                 return self._public_test_verdict_body(
-                    mode, required, records, current_binding, identity=identity)
+                    mode, required, records, current_binding, identity=identity,
+                    reject_prior_failures=reject_prior_failures)
 
             key = (os.getpid(), id(self), mode, tuple(required), current_binding,
-                   generation, authority_key, evictfix_enabled())
+                   generation, authority_key, evictfix_enabled(), reject_prior_failures)
             authority, mismatch_fields, fallback_reason, fact = memo_completion_evidence(
                 state, key, compute)
         else:
@@ -15308,7 +15375,8 @@ class StateFrameRuntime:
 
             def compute():
                 return self._public_test_verdict_body(
-                    mode, required, records, current_binding, identity=identity)
+                    mode, required, records, current_binding, identity=identity,
+                    reject_prior_failures=reject_prior_failures)
 
             if provider is not None:
                 authority, mismatch_fields, fallback_reason = compute()
@@ -15316,10 +15384,15 @@ class StateFrameRuntime:
                 from kernel_host_cache import memo_runtime_body
                 authority, mismatch_fields, fallback_reason = memo_runtime_body(
                     self, "public_test_verdict_body", compute,
-                    inputs=lambda: (mode, required, records, current_binding),
+                    inputs=lambda: (mode, required, records, current_binding, reject_prior_failures),
                     cacheable=lambda value: value[2] is None,
                     binding=current_binding,
                 )
+        if required_selectors is not None:
+            # Delivery uses the bound public check. Completion can have additional
+            # requirements, such as resolving changes to the witness harness.
+            return authority, fact
+
         integrity_report = self._audit_test_integrity()
         integrity = getattr(self, "test_integrity", None)
         integrity_reasons = []
@@ -20888,10 +20961,11 @@ class StateFrameRuntime:
                                       revisions=[str(entry.get("revision", "UNKNOWN"))
                                                  for entry in _sig_entries if isinstance(entry, Mapping)])
         if getattr(self, "stateframe_first_green_disclosure_mode", "off") == "on":
-            from kernel_first_green_disclosure import current_disclosure
-            text = current_disclosure(self)  # same revision source as decorate_test_result (frame=None)
-            if text:
-                notices.append(text)
+            from kernel_first_green_disclosure import current_disclosure, wire_enabled
+            if not wire_enabled():
+                text = current_disclosure(self)  # same revision source as decorate_test_result (frame=None)
+                if text:
+                    notices.append(text)
         if getattr(self, "stateframe_live_ce_challenge_mode", "off") == "on":
             if getattr(self, "stateframe_notice_dedup_mode", "off") != "on":
                 from kernel_live_counterexample_challenge import window_notice
@@ -21459,6 +21533,11 @@ class StateFrameRuntime:
             composed = compact_f4_messages(
                 composed, clauses=False, stateframe=epoch is None,
                 protected_source_spans=protected_source_spans)
+        from kernel_spec_first_red import enabled as _spec_first_red_on
+        if _spec_first_red_on():
+            from kernel_spec_first_red import apply as _sfr_apply, emit_applied as _sfr_emit
+            composed = _sfr_apply(composed)
+            _sfr_emit(getattr(self, "journal", None))
         assert_f4_invariants(
             composed,
             allow_framefit5_intermediate=(
@@ -25957,12 +26036,6 @@ class StateFrameRuntime:
                     ] if isinstance(tools, Sequence) else [],
                     dispatch=False,
                 )
-            if (getattr(self, "stateframe_refusal_compact_mode", "off") == "on"
-                    and overflow is None):
-                from kernel_refusal_compact import append_final
-                prepared, compact_panel = append_final(
-                    self, prepared, tools, request_id=capture.request_id)
-                self._v39_refusal_compact_delivered = bool(compact_panel)
             if getattr(self, "stateframe_uncertified_submit_mode", "off") == "on":
                 from kernel_uncertified_submit import append_outcome
                 prepared = append_outcome(self, prepared)

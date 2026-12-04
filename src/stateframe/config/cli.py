@@ -13,7 +13,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -194,7 +194,8 @@ def _switch_value(entry: Entry, value: object, aliases: Mapping[str, str] | None
 
 def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
                         environment: Mapping[str, str], resolved_values: Mapping[str, object],
-                        resolved_sources: Mapping[str, str]) -> list[dict[str, object]]:
+                        resolved_sources: Mapping[str, str],
+                        reasoning_budget_keys: Collection[str]) -> list[dict[str, object]]:
     """Resolve switch values from the profile, configuration, then supported shell overrides."""
     from .. import profiles, runner
     from ..engine import kernel_gap_switches
@@ -256,6 +257,10 @@ def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
             if raw.strip():
                 value = _switch_value(entry, raw, runner.OPT_IN_ALIASES.get(carrier))
                 source = "env"
+
+        if entry.key in reasoning_budget_keys and entry.key in resolved_values:
+            value = resolved_values[entry.key]
+            source = resolved_sources[entry.key]
 
         rows.append({
             "env": name,
@@ -407,6 +412,34 @@ def render_guide(entries: Iterable[Entry] | None = None) -> str:
         "`stateframe.toml`, your `~/.config/stateframe/config.toml`, the model",
         "profile, then the built-in default.",
         "The user config path is fixed. StateFrame does not read `XDG_CONFIG_HOME`.",
+        "",
+        "Set `[model].reasoning_budget_tokens` to change the main solver turns' thinking",
+        "budget (default 4096). The run and chat flag is `--reasoning-budget-tokens`, and",
+        "the environment and switch profile use `REACT_REASONING_BUDGET_TOKENS`.",
+        "Embedded runs can use `RunOptions.reasoning_budget_tokens` or `extra_env`.",
+        "",
+        "Each configurable auxiliary budget has its own `[model]` key, flag and environment variable",
+        "in the reference below. An explicit launcher environment takes precedence",
+        "over the inherited shell at the environment layer. Startup reports conflicts",
+        "and records the winner and conflicting inputs per setting in",
+        "`spec.json` under `reasoning_budgets`.",
+        "",
+        "The design budget defaults to 4096 and participates in the cache key.",
+        "DECIDE2 micro calls default to 0 and keep their thinking-off template.",
+        "DECIDE2 work calls default to their request's `max_tokens`.",
+        "Spec extraction, witness authoring and other auxiliary calls with unset",
+        "defaults defer to the transport, where the answer reserve can add a budget.",
+        "Public review and self-plan prefill previously read the same REACT budget",
+        "as the solver and now start from independent 4096-token defaults.",
+        "BIND_QUANTITY previously capped the shared budget at 1024 and now defaults",
+        "to 1024. A zero plain-loop budget omits the provider field, and the previous",
+        "`STATEFRAME_PLAIN_REASONING_BUDGET` environment spelling still works.",
+        "",
+        "The answer reserve can lower a budget to leave room for the reply. After",
+        "a length cutoff, an unbounded primary request can retry with a fixed bound.",
+        "`STATEFRAME_REASONING_PROFILE=off` in a custom profile uses an explicit zero, as do the scored",
+        "System One and one-token decision protocols. The strict OpenAI-compatible",
+        "transport omits the llama.cpp token field.",
         "",
         "Project files can set the keys marked **Yes** in the **Project file** column.",
         "Keep the user file private to your account. Authentication settings take the",
@@ -718,7 +751,7 @@ def _inspect(args: argparse.Namespace, home: Path | None) -> None:
 
     switch_rows = _engine_switch_rows(
         entries, getattr(resolved, "_profile", None), os.environ,
-        resolved.values, resolved.sources,
+        resolved.values, resolved.sources, getattr(resolved, "_reasoning_budgets", {}),
     )
     if args.config_command == "diff":
         switch_rows = [row for row in switch_rows if row["_changed"]]

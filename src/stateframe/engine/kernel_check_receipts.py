@@ -1191,6 +1191,10 @@ def record_check_output(
         _emit_unchanged_execution(runtime, public)
     setattr(runtime, "_latest_check_receipt", dict(public))
     _refresh_referencing_rows(runtime, public)
+    remember_green = getattr(runtime, "remember_public_green_for_delivery", None)
+    if public.get("outcome") == "PASS" and not suppress_unchanged and callable(remember_green):
+        # The native result can settle after its test-subprocess wrapper.
+        remember_green()
     return dict(public)
 
 

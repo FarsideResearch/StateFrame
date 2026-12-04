@@ -41,7 +41,8 @@ REQUEST_PATH_MODULES = (
 RANDOM_CALL_ALLOWLIST = {
     "src/stateframe/runner.py": {
         "secrets.token_hex": (
-            3, "The persisted wire seed is replayed. The workspace namespace and run ID only bind local storage."
+            4, "The persisted wire seed is replayed. The workspace namespace and run ID only bind local storage. "
+               "The exit delivery receipt ID is written after the engine journal closes."
         ),
     },
     "src/stateframe/engine/kernel_turn_host.py": {
@@ -390,6 +391,9 @@ WIRE_ID_FIELDS_BY_SCOPE = {
     },
 }
 WIRE_ID_SOURCE_ALLOWLIST = {
+    ("src/stateframe/runner.py", "_deliver_run_exit", "receipt_id", "secrets.token_hex"): (
+        1, "Host delivery receipt in delivery-events.jsonl, written after the run ends; never read into a request."
+    ),
     ("src/stateframe/engine/kernel_mutate_exec.py", "MutationExecutor.run",
      "handle", "uuid.uuid4"): (
         2, "Local JobHandle is a supervisor control object; its private nonce never enters a provider wire ID."

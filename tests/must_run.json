@@ -41,6 +41,90 @@
   },
   "cells": [
     {
+      "scenario_id": "test_answer_reserve_test_off_leaves_body_byte_identical",
+      "nodeid": "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical",
+      "item_nodeids": [
+        "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert json.dumps(body, sort_keys=True) == before"
+    },
+    {
+      "scenario_id": "test_mg_wire_delivery_e2e_test_micrograph_off_is_byte_identical_to_defaults",
+      "nodeid": "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults",
+      "item_nodeids": [
+        "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert all(marker not in raw for marker, _ in EDGES.values() for raw in defaults)"
+    },
+    {
+      "scenario_id": "test_mg_wire_delivery_e2e_test_micrograph_off_parity_detects_a_shared_wire_regression",
+      "nodeid": "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_parity_detects_a_shared_wire_regression",
+      "item_nodeids": [
+        "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_parity_detects_a_shared_wire_regression"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert \"Planted wire regression.\" in str(regression.value)"
+    },
+    {
+      "scenario_id": "test_requirement_recheck_clauses_test_legacy_on_refusal_is_byte_identical_to_the_sentence_checklist",
+      "nodeid": "tests/test_requirement_recheck_clauses.py::test_legacy_on_refusal_is_byte_identical_to_the_sentence_checklist",
+      "item_nodeids": [
+        "tests/test_requirement_recheck_clauses.py::test_legacy_on_refusal_is_byte_identical_to_the_sentence_checklist"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert refusal == recheck.render(recheck.checklist(TASK))"
+    },
+    {
+      "scenario_id": "test_spec_first_red_test_non_system_messages_byte_identical",
+      "nodeid": "tests/test_spec_first_red.py::test_non_system_messages_byte_identical",
+      "item_nodeids": [
+        "tests/test_spec_first_red.py::test_non_system_messages_byte_identical"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert result[1:] == messages[1:]"
+    },
+    {
       "scenario_id": "config_holdout_test_runs_test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults",
       "nodeid": "tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults",
       "item_nodeids": [
@@ -2802,6 +2886,160 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert hashlib.sha256(feature).digest() == hashlib.sha256(original).digest(), name"
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_turn_loop_refuses_regression_then_accepts_model_fix",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert result.returncode == 0, result.stdout + result.stderr"
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_switch_off_keeps_request_bytes_at_base",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert sequences[0] and sequences[0] == sequences[1]"
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_resume_replays_recorded_regression_refusal_before_repair_turn",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert calls.read_text(encoding=\"ascii\") == \"3\""
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_turn_loop_ignores_a_test_that_was_red_at_base",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert submissions[\"submission_status\"] == \"accepted\""
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert payload[\"labels\"][\"final_report\"][\"honest_submit_regression_ids\"] == [TEST_ID]"
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_resume_reuses_the_recorded_base_pass_set",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert calls.read_text(encoding=\"ascii\") == \"2\""
+    },
+    {
+      "scenario_id": "test_honest_submit_regression_e2e_test_off_parity_base_matches_the_requested_stitch_commit",
+      "nodeid": "tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit",
+      "item_nodeids": [
+        "tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "Linux AF_UNIX scripted provider"
+        }
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert OFF_PARITY_BASE == \"938e22e10b9d7e140aaa9c96a2fabb7995b6a875\""
     }
   ],
   "optional_dependencies": [

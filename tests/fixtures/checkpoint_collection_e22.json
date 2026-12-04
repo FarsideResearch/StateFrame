@@ -1,0 +1,21 @@
+{
+  "original_tests": 32,
+  "captures": [
+    {"name": "0000.json", "files": {}},
+    {
+      "name": "0001.json",
+      "files": {
+        "product.py": "PASSING = range(32)\nREVISION = 1\n",
+        "tests/_witness/test_first.py": "from product import FIRST_EXPORT\ndef test_first(): assert FIRST_EXPORT\n"
+      }
+    },
+    {
+      "name": "0104.json",
+      "files": {
+        "product.py": "PASSING = range(32)\nREVISION = 104\n",
+        "tests/_witness/test_first.py": "from product import FIRST_EXPORT\ndef test_first(): assert FIRST_EXPORT\n",
+        "tests/_witness/test_second.py": "from product import SECOND_EXPORT\ndef test_second(): assert SECOND_EXPORT\n"
+      }
+    }
+  ]
+}

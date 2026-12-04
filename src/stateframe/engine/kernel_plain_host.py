@@ -95,10 +95,15 @@ class PlainHost:
     SUPPORTED = frozenset({"list_dir", "read_file", "grep", "str_replace", "write_file", "run_tests", "shell"})
 
     def __init__(self, authority: EditAuthority, *, check_runner: CheckRunner, journal, hooks: PlainHooks,
-                 on_product_edit: Callable[[], None] = lambda: None, task_scope: object = None):
+                 on_product_edit: Callable[[], None] = lambda: None, task_scope: object = None,
+                 on_public_green: Callable[[int], None] | None = None,
+                 public_checks: Sequence[str] = ()):
         self.authority, self.check_runner, self.journal, self.hooks = authority, check_runner, journal, hooks
         self.task_scope = tuple(task_scope) if isinstance(task_scope, (list, tuple)) else ()
         self.on_product_edit = on_product_edit
+        self.on_public_green = on_public_green
+        self.public_checks = tuple(public_checks)
+        self.public_check_revisions = self._public_check_revisions()
         self.book = ReceiptBook()
         self._tool_call_id = ""
         validate_schema_agreement(TOOLS, set(self.SUPPORTED))
@@ -190,7 +195,7 @@ class PlainHost:
         from kernel_safe_probe import run_probe
         process = run_probe(["/usr/bin/grep", "-rnE", "--exclude-dir=__pycache__",
                              "--exclude-dir=node_modules", "--", a["pattern"], arg],
-                            self.root, timeout=GREP_TIMEOUT_S)
+                            self.root, timeout=GREP_TIMEOUT_S, fatal_cleanup=False)
         if process.timed_out:
             return f"TIMEOUT after {GREP_TIMEOUT_S}s"
         return self.alias(f"exit={process.exit_code}\n" + process.output.decode("utf-8", "replace"))
@@ -232,6 +237,9 @@ class PlainHost:
         with profile_scope(runtime=self.journal) as profile:
             return self._run_tests_impl(a, profile)
 
+    def _public_check_revisions(self) -> tuple[str, ...]:
+        return tuple(file_revision(self.root / path.partition("::")[0]) for path in self.public_checks)
+
     def _run_tests_impl(self, a: dict, profile) -> str:
         from kernel_wire_identity import public_wire_text
 
@@ -240,7 +248,7 @@ class PlainHost:
 
         selector_span = profile.start_span("selector_resolution") if profile else None
         tokens = [_unalias(token) for token in shlex.split(a.get("args", ""))]
-        selectors = tuple(t for t in tokens if _is_test_selector(self.root, t))
+        selectors = tuple(t for t in tokens if t in self.public_checks or _is_test_selector(self.root, t))
         if profile:
             profile.end_span(selector_span)
         config_span = profile.start_span("config_command_preparation") if profile else None
@@ -251,6 +259,7 @@ class PlainHost:
             profile.end_span(config_span)
         binding_span = profile.start_span("pre_test_binding") if profile else None
         revision = self.authority.product_revision()
+        public_checks_unchanged = self._public_check_revisions() == self.public_check_revisions
         if profile:
             profile.end_span(binding_span)
         try:
@@ -273,16 +282,25 @@ class PlainHost:
                        if outcome.execution_stop is not None else {})
         if profile:
             with profile.span("first_receipt"):
-                self.journal.write("check_receipt", receipt=asdict(receipt), **stop_fields,
-                                   execution_id=profile.execution_id,
-                                   **({"cgroup_leaf_pattern": outcome.cgroup_leaf_pattern}
-                                      if outcome.cgroup_leaf_pattern else {}))
+                sequence = self.journal.write(
+                    "check_receipt", receipt=asdict(receipt), **stop_fields,
+                    execution_id=profile.execution_id,
+                    **({"cgroup_leaf_pattern": outcome.cgroup_leaf_pattern}
+                       if outcome.cgroup_leaf_pattern else {}))
         else:
-            self.journal.receipt(
+            sequence = self.journal.receipt(
                 "check_receipt", receipt, **stop_fields,
                 **({"cgroup_leaf_pattern": outcome.cgroup_leaf_pattern}
                    if outcome.cgroup_leaf_pattern else {}),
             )
+        if (self.on_public_green is not None and self.public_checks and receipt.public_green
+                and outcome.execution_stop is None and public_checks_unchanged
+                and set(self.public_checks).issubset(selectors)
+                and all(token in selectors or token in {"-q", "-qq", "-v", "-vv", "--quiet", "--verbose"}
+                        for token in tokens)
+                and self.authority.product_revision() == revision
+                and self._public_check_revisions() == self.public_check_revisions):
+            self.on_public_green(sequence)
         if profile:
             with profile.span("final_result_enrichment"):
                 if outcome.timed_out:
@@ -643,6 +661,8 @@ def http_provider(url: str, key: str, *, journal=None,
 
 
 def limits_from_env(environ: Mapping[str, str]) -> Limits:
+    from stateframe.config.resolver import reasoning_budget_tokens
+
     def number(key: str, default: str, kind=float):
         raw = str(environ.get(key, default) or default)
         try:
@@ -666,7 +686,7 @@ def limits_from_env(environ: Mapping[str, str]) -> Limits:
                   request_timeout_s=number("REACT_REQUEST_TIMEOUT_S", "600"),
                   temperature=number("REACT_TEMP", "1.0"),
                   max_tokens=number("REACT_MAX_OUTPUT_TOKENS", "24000", int),
-                  reasoning_budget=number("STATEFRAME_PLAIN_REASONING_BUDGET", "0", int),
+                  reasoning_budget=reasoning_budget_tokens(environ, key="plain_reasoning_budget_tokens"),
                   sampler=sampler)
 
 
@@ -750,21 +770,36 @@ def run_plain(row: Mapping[str, object], output: Path, *,
                        new_file_allowed=lambda p: False))
     hooks = PlainHooks(settings, authority.declared, journal, out_cap=OUT_CAP)
     exports = {"count": 0, "failures": 0}
+    from kernel_bridge_evidence import CandidateDelivery
 
-    def export(reason: str) -> None:
-        if not capture_dest:
+    delivery = CandidateDelivery(str(capture_dest), dict(row)) if capture_dest else None
+
+    def changed_files() -> int:
+        return sum(1 for relative, payload in row["files"].items()
+                   if not (root / relative).is_file()
+                   or (root / relative).read_text(encoding="utf-8", errors="replace") != payload["parent_src"])
+
+    def remember_green(sequence: int) -> None:
+        delivery.remember(root, (f"plain-check:{sequence}",), changed_files())
+
+    def export(reason: str, *, accepted: bool = False) -> None:
+        if delivery is None:
             return
-        import kernel_bridge_evidence  # resolved at call time: Stage 6 replaces capture_candidate
         exports["count"] += 1
         try:
-            kernel_bridge_evidence.capture_candidate(str(capture_dest), root, dict(row), exports["count"])
+            index = (delivery.publish(root, exports["count"], accepted=accepted) if reason == "final"
+                     else delivery.capture(root, exports["count"]))
         except Exception as error:
             exports["failures"] += 1
             journal.write("candidate_export_failed", reason=reason, index=exports["count"],
                           error=f"{type(error).__name__}: {error}"[:300])
             raise PlainContractError(f"candidate export failed: {error}") from error
-        journal.write("candidate_exported", reason=reason, index=exports["count"],
-                      product_revision=authority.product_revision())
+        if reason == "final" and delivery.fields.get("delivered") == "last_green":
+            journal.write("candidate_exported", reason=reason, index=index,
+                          delivered="last_green", receipt_id=delivery.fields["receipt_id"])
+        else:
+            journal.write("candidate_exported", reason=reason, index=index,
+                          product_revision=authority.product_revision())
 
     if check_runner is None:
         check_runner = CHECK_RUNNER
@@ -774,7 +809,9 @@ def run_plain(row: Mapping[str, object], output: Path, *,
             lock, output.parent / "test-lock.jsonl", preflight_argv=capability_preflight_argv(root, row),
             on_preflight=lambda receipt: journal.write("capability_preflight", **receipt))
     host = PlainHost(authority, check_runner=check_runner, journal=journal, hooks=hooks,
-                     on_product_edit=lambda: export("product_edit"), task_scope=row.get("task_file_scope"))
+                     on_product_edit=lambda: export("product_edit"), task_scope=row.get("task_file_scope"),
+                     on_public_green=remember_green if delivery is not None else None,
+                     public_checks=tuple(row.get("public_check_paths") or row.get("public_tests") or ()))
     if provider is None:
         url = env.get("DS_URL", "")
         if not url:
@@ -800,7 +837,7 @@ def run_plain(row: Mapping[str, object], output: Path, *,
         journal.write("run_exception", error_type=type(caught).__name__, error_detail=str(caught)[:500])
     finally:
         try:
-            export("final")
+            export("final", accepted=loop is not None and loop.end == "done" and changed_files() > 0)
         except PlainContractError as export_error:
             error = error or export_error
     current = authority.product_revision()
@@ -822,12 +859,10 @@ def run_plain(row: Mapping[str, object], output: Path, *,
     }
     if error is None:  # a host exception settles as a worker exception instead
         from kernel_plain_settlement import settle_stage6
-        changed = sum(1 for relative, payload in row["files"].items()
-                      if not (root / relative).is_file()
-                      or (root / relative).read_text(encoding="utf-8", errors="replace") != payload["parent_src"])
         outcome["settlement"] = settle_stage6(
             outcome=outcome, row=row, final_root=root, parent_root=parent_snapshot_root(workspace_source),
-            product_files_changed=changed, journal=journal)
+            product_files_changed=changed_files(), journal=journal,
+            delivery=delivery.fields if delivery is not None else None)
     journal.save("outcome.json", outcome)
     if error is not None:
         raise error

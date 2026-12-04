@@ -1,4 +1,4 @@
-"""Shared readers for live and sealed StateFrame measurement journals in test runs."""
+"""Shared readers for StateFrame journals in test runs."""
 from __future__ import annotations
 
 import json
@@ -29,8 +29,28 @@ def measurement_journal_paths(run_dir: str | Path) -> list[Path]:
 
 def measurement_events(run_dir: str | Path) -> list[dict[str, object]]:
     """Decode every nonblank event from each live or sealed measurement journal in a run."""
+    return _decode_journals(measurement_journal_paths(run_dir))
+
+
+def measurement_root_events(journal_root: str | Path) -> list[dict[str, object]]:
+    """Decode journals under a measurement-journal root (one child dir per journal), live or sealed."""
+    return _decode_journals(journal_paths(Path(journal_root)))
+
+
+def journal_events(path: str | Path) -> list[dict[str, object]]:
+    """Decode a single live or sealed engine journal at an explicit location."""
+    return _decode_journals([Path(path)])
+
+
+def delivery_events(run_dir: Path) -> list[dict[str, object]]:
+    """Decode the host's unsealed delivery receipt journal."""
+    with (run_dir / "delivery-events.jsonl").open(encoding="utf-8") as source:
+        return [json.loads(line) for line in source]
+
+
+def _decode_journals(paths: list[Path]) -> list[dict[str, object]]:
     events: list[dict[str, object]] = []
-    for path in measurement_journal_paths(run_dir):
+    for path in paths:
         with open_journal(path) as source:
             for line in source:
                 if not line.strip():

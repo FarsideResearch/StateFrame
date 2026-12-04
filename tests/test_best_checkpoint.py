@@ -76,14 +76,15 @@ def test_switch_off_delivers_last_capture(tmp_path):
     assert final_candidate(run) == {"pkg/models.py": TRUNCATED_MODELS.encode()}
 
 
-# (c) Every capture broken: the baseline (index 0) is delivered, as no changes.
-def test_all_captures_broken_selects_baseline(tmp_path):
+# (c) Every capture fails parse/import. Updated contract (collection-failure fix): after any edit a
+# broken capture is "unscorable" (no evidence), so the newest edited tree is delivered, never the starter.
+def test_all_captures_broken_delivers_latest_edit_not_starter(tmp_path):
     baseline = _baseline(tmp_path)
     run = _run(tmp_path, [_capture_models(TRUNCATED_MODELS), _capture_models(SYNTAX_MODELS)])
     index, files, report = bc.choose(run, baseline)
-    assert index == 0
-    assert files == {}
-    assert report["chosen"] == 0
+    assert index == 2
+    assert files == {"pkg/models.py": SYNTAX_MODELS.encode()}
+    assert report["delivery"] == "latest_unscorable_error"
 
 
 # (d) Two clean captures tie on score: the newer one wins.
@@ -95,6 +96,87 @@ def test_tied_clean_captures_prefer_newest(tmp_path):
     index, files, _ = bc.choose(run, baseline)
     assert index == 2
     assert files == {"pkg/models.py": newer.encode()}
+
+
+@pytest.mark.parametrize("change", ["rewrite", "delete"])
+def test_capture_with_changed_original_test_loses_to_pristine_capture(tmp_path, change):
+    baseline = _baseline(tmp_path)
+    path = "pkg/models_test.py"
+    original = "def test_original():\n    assert False\n"
+    (baseline / path).write_text(original)
+    older = {**_capture_models(CLEAN_MODELS), path: original}
+    newest = {**_capture_models(CLEAN_MODELS), path: "def test_original():\n    assert True\n"}
+    run = _run(tmp_path, [older, newest if change == "rewrite" else _capture_models(CLEAN_MODELS)])
+    if change == "delete":
+        capture = bc.capture_paths(run)[-1]
+        record = json.loads(capture.read_text())
+        record["deleted_files"] = [path]
+        capture.write_text(json.dumps(record))
+
+    index, files, report = bc.choose(run, baseline, protect_tests="all")
+
+    assert index == 1
+    assert files[path] == original.encode()
+    assert path in report["candidates"][2]["skipped"]
+
+
+def test_discovered_original_tests_use_streamed_exact_bytes(tmp_path, monkeypatch):
+    baseline = _baseline(tmp_path)
+    name = "pkg/models_test.py"
+    original_path = baseline / name
+    test_text = "def test_original():\n    assert True\n"
+    original_path.write_bytes(test_text.replace("\n", "\r\n").encode("utf-8"))
+    run = _run(tmp_path, [{name: test_text}])
+    read_bytes = Path.read_bytes
+
+    def reject_eager_read(path: Path) -> bytes:
+        assert path != original_path, "hash the original test without reading it all into memory"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_eager_read)
+
+    index, files, report = bc.choose(run, baseline, protect_tests="all")
+
+    assert index == 0
+    assert files == {}
+    assert report["candidates"][1]["skipped"] == f"original tests changed: {name}"
+
+
+@pytest.mark.parametrize("change", ["rewrite", "delete"])
+def test_best_checkpoint_prefers_passing_pinned_original_over_new_tests(tmp_path, change):
+    baseline = _baseline(tmp_path)
+    path = "pkg/models_test.py"
+    original = "def test_original():\n    assert balance == 2\n"
+    (baseline / path).write_text(original)
+    product = _capture_models("class AccountState:\n    balance = 2\n")
+    new_test = "pkg/extra_test.py"
+    old = {**product, path: "# retained rewrite\n"}
+    newest = {**_capture_models(CLEAN_MODELS), new_test: "def test_new():\n    assert True\n"}
+    if change == "rewrite":
+        newest[path] = original.replace("== 2", "== 1")
+    run = _run(tmp_path, [old, newest])
+    if change == "delete":
+        capture = bc.capture_paths(run)[-1]
+        record = json.loads(capture.read_text())
+        record["deleted_files"] = [path]
+        capture.write_text(json.dumps(record))
+
+    def passing(root):
+        assert (root / path).read_text() == original
+        tests = set()
+        if "balance = 2" in (root / "pkg/models.py").read_text():
+            tests.add(path + "::test_original")
+        if (root / new_test).exists():
+            tests.add(new_test + "::test_new")
+        return frozenset(tests)
+
+    index, files, report = bc.choose(run, baseline, test_runner=passing)
+
+    assert index == 1
+    assert files[path] == b"# retained rewrite\n"
+    assert report["candidates"][1]["originals_passed"] == 1
+    assert report["candidates"][2]["new_tests_passed"] == 1
+    assert report["candidates"][2]["skipped"] is None
 
 
 # (e) A sealed run is never redirected, whatever the switch says.
@@ -254,8 +336,36 @@ def _e2e_profile(tmp_path):
     return path
 
 
+def test_green_delivery_uses_a_boundary_after_terminal_import(tmp_path):
+    from kernel_bridge_evidence import CandidateDelivery
+
+    from stateframe.runner import final_candidate
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    product = root / "value.py"
+    candidates = tmp_path / "worker" / "candidates"
+    row = {"path": product.name, "files": {product.name: {}}, "parent_src": "VALUE = 1\n"}
+    delivery = CandidateDelivery(str(candidates), row)
+    product.write_text("VALUE = 3\n")
+    delivery.remember(root, ("passing-receipt",), 1)
+    product.write_text("VALUE = 4\n")
+    delivery.capture_latest(root, 1)
+
+    imported_boundary = candidates / "0002.json"
+    imported = json.loads((candidates / "0001.json").read_text())
+    imported["proposals"] = 2
+    imported_boundary.write_text(json.dumps(imported))
+    (candidates / "0003.final-import.json").write_text("{}")
+
+    assert delivery.publish(root, 0, accepted=False) == 4
+    assert final_candidate(tmp_path)[product.name] == b"VALUE = 3\n"
+    assert json.loads(imported_boundary.read_text()) == imported
+
+
 @pytest.mark.host_sandbox
-def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_path):
+@pytest.mark.parametrize("protection", ["all", "off"])
+def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_path, protection):
     """Live wiring: the shipped default (on) at a turn limit with no done must not crash _execute
     (regression: UnboundLocalError 'original') and must record its choice."""
     import os
@@ -272,7 +382,12 @@ def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_
     step = lambda tool, **arguments: {"tool": tool, "required": True, "arguments": arguments}  # noqa: E731
     steps = [step("str_replace", path="pkg/value.py", old_str="VALUE = 1", new_str="VALUE = 3"),
              step("run_tests", target="tests/test_value.py"),
-             step("str_replace", path="pkg/value.py", old_str="VALUE = 3", new_str="VALUE = THREE")]
+             step("str_replace", path="pkg/value.py", old_str="VALUE = 3", new_str="VALUE = 4")]
+    if protection == "off":
+        steps[1:] = [step("read", path="pkg/value.py"), step(
+            "shell", command=("printf 'VALUE = 4\\n' > pkg/value.py; "
+                              "sed 's/== 3/== 4/' tests/test_value.py > adjusted; "
+                              "cat adjusted > tests/test_value.py; rm adjusted"))]
     script = Script({"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}})
     server = serve(script)
     run = tmp_path / "run"
@@ -283,7 +398,7 @@ def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "3",
              # --protect-tests all skips the test-wrong block that used to bind `original`.
-             "--protect-tests", "all",
+             "--protect-tests", protection,
              "--profile", str(_e2e_profile(tmp_path)), "--quiet"],
             env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, capture_output=True, text=True,
             expected_seconds=240)
@@ -295,7 +410,22 @@ def test_e2e_turn_limit_without_done_delivers_best_capture_without_crashing(tmp_
     assert json.loads((run / "spec.json").read_text())["best_checkpoint"] == "on"
     report = json.loads((run / "best-checkpoint.json").read_text())
     assert report, output
-    assert "VALUE = THREE" not in (run / "final.diff").read_text(), output
+    assert "+VALUE = 4" not in (run / "final.diff").read_text(), output
+    if protection == "off":
+        script.assert_consumed()
+    from _journal import measurement_events
+
+    assert report["chosen"] < report["last_capture"], report
+    events = list(measurement_events(run))
+    terminal, = [event for event in events if event["kind"] == "final_product_no_candidate"]
+    assert terminal["delivered"] == "last_green"
+    assert terminal["receipt_id"] == report["receipt_id"]
+    green = next(event for event in events if event["kind"] == "check_receipt"
+                 and event.get("outcome") == "PASS" and event["receipt_id"] == report["receipt_id"])
+    if protection == "all":
+        assert any(event["kind"] == "check_receipt" and event.get("outcome") == "BEHAVIOR_FAIL"
+                   and green["sequence"] < event["sequence"] < terminal["sequence"] for event in events)
+    assert (run / "workspace/pkg/value.py").read_text() == "VALUE = 3\n"
 
 
 def test_scoring_stops_at_newest_clean_capture(tmp_path, monkeypatch):

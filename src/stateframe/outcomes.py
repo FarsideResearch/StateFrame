@@ -495,6 +495,7 @@ def exit_code(summary: dict[str, object]) -> int:
     if (runtime == "completed" and summary.get("engine_result") == "SUBMITTED"
             and summary.get("artifact") == "saved"
             and (summary.get("check_outcome") == "pass"
+                 or (summary.get("applied_with_contested_originals") and summary.get("applied_in_place"))
                  or (summary.get("runner_kind") == "generic"
                      and summary.get("check_source") == "none"
                      and summary.get("check_outcome") == "not_run"))

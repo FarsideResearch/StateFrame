@@ -138,6 +138,18 @@ def test_every_engine_read_switch_has_a_catalog_row_and_meaning():
         assert entry.meaning.strip(), f"{name} has no one-line catalog meaning"
 
 
+def test_micrograph_probe_limit_is_cataloged_as_profile_only():
+    from stateframe.config.cli import render_template
+
+    entry = catalog.by_env("STATEFRAME_MG_PROBE_MAX")
+
+    assert entry is not None
+    assert entry.class_ == "internal"
+    assert entry.type == "int"
+    assert entry.default == 2
+    assert f"{entry.key} =" not in render_template()
+
+
 def test_catalog_defaults_match_source_and_shipped_profile():
     gen_config_catalog, readers, modules = _source_inventory()
     engine, telemetry = gen_config_catalog._registries()

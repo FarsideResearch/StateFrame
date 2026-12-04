@@ -1425,14 +1425,14 @@ def render(runtime: object, decision: object, tools: object) -> str:
     if not enabled():
         return ""
     finding = _finding(runtime)
+    if not finding and (decision is None or getattr(decision, "accepted", False)):
+        return ""
     reason_codes = tuple(getattr(decision, "reason_codes", ()) or ())
     code = _text(finding.get("code"), 100).upper()
     if not code:
         code = _text(next(iter(reason_codes), "COMPLETION_REFUSED"), 100).upper()
     if "STALE" in code or "STALE" in _text(finding.get("detail"), 240).upper():
         code = "STALE_EVIDENCE"
-    if getattr(decision, "accepted", False) and not finding:
-        return ""
     item = _stale_item(runtime, decision, finding)
     action = _refresh_action(finding, tools)
     text = (f"{START}\ncode={code}; stale item={item}; available refresh action={action}\n{END}")
@@ -1446,46 +1446,27 @@ def render(runtime: object, decision: object, tools: object) -> str:
     return (prefix + item_bytes + suffix).decode("utf-8", "ignore")
 
 
-def append_final(runtime: object, messages: Sequence[dict], tools: object, *,
-                 request_id: str | None = None) -> tuple[list[dict], str]:
-    """Insert the panel after all request projections, before hashing/submission."""
+def queue_on_wire(runtime: object, tools: object, *, request_id: str) -> None:
+    """Queue the explanation once when assembling a solver request."""
+    if getattr(runtime, "_refusal_compact_queued_request_id", None) == request_id:
+        return
     decision = getattr(runtime, "_last_completion_decision", None)
     panel = render(runtime, decision, tools)
     if not panel:
-        return [dict(message) for message in messages], ""
-    result = [dict(message) for message in messages]
-    for message in result:
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        if message.get("role") == "tool":
-            # A tool result is the model's own settled observation.  Stripping
-            # a refusal block out of it left the refused call paired with ""
-            # (live J857 response 57); the observation is carried verbatim.
-            continue
-        while START in content:
-            start = content.find(START)
-            end = content.find(END, start + len(START))
-            if end < 0:
-                break
-            content = (content[:start].rstrip() + "\n" +
-                       content[end + len(END):].lstrip()).strip()
-        message["content"] = content
-    target = next((message for message in reversed(result)
-                   if message.get("role") == "user"), None)
-    if target is None or not isinstance(target.get("content"), str):
-        result.append({"role": "user", "content": panel})
-    else:
-        target["content"] = target["content"] + "\n\n" + panel
-    delivered = any(START in str(message.get("content", "")) for message in result)
+        return
+    from kernel_wire_delivery import carry
+
+    # The shared header can survive without the explanation or occur in old history.
+    # Require the complete bounded panel when the carrier settles the wire bytes.
+    carry("refusal_compact", panel, marker=panel, request_id=request_id)
+    runtime._refusal_compact_queued_request_id = request_id
     runtime.journal.emit("refusal_compact_rendered", producer="kernel_refusal_compact",
                          request_id=request_id, content_bytes=len(panel.encode("utf-8")),
-                         delivered=delivered, marker_present=delivered, dispatch=False)
-    return result, panel if delivered else ""
+                         dispatch=False)
 
 
 __all__ = [
     "END", "EVIDENCE_END", "EVIDENCE_MAX_BYTES", "EVIDENCE_START", "MAX_BYTES",
-    "MODE_ENV", "START", "append_evidence_pin", "append_final", "enabled", "mode",
+    "MODE_ENV", "START", "append_evidence_pin", "enabled", "mode", "queue_on_wire",
     "render", "render_evidence_pin",
 ]

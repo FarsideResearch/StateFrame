@@ -9,9 +9,11 @@ from __future__ import annotations
 import kernel_frame_routes as _frame_routes
 
 import copy
+import json
 import os
 import sys
 from collections import Counter
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 from kernel_read_receipts import refused_calls, finish_pending, enabled as read_audit_enabled
@@ -21,6 +23,16 @@ from kernel_tool_reply import Outcome, tool_reply
 MAX_BATCH_CALLS = 16
 _CHECK_RECEIPT_DETAIL_CHARS = 1024
 RESTORE_CANDIDATE = "restore_candidate"
+_MENU_REPLAN_SIBLING = (
+    "An earlier queued call stopped the batch. Use its refusal and the current menu to choose the next action."
+)
+_SKIP_REASONS = {
+    "binding_changed_before_selection": "the workspace changed outside this batch's action chain",
+    "binding_changed_without_execution": "the workspace changed without a matching execution receipt",
+    "parallel_batch_discarded": "the parallel call handed control to its child tasks",
+    "repeat_query_suppressed": "this query repeats an observation already made",
+    "restart_binding_changed": "the workspace changed since the batch was recorded",
+}
 
 
 def restore_candidate_schema() -> dict[str, object]:
@@ -120,6 +132,45 @@ def closed_receipt_status(tool: str, result: object) -> str:
     return "REJECTED"
 
 
+def _authority_schemas(tools: object) -> dict[str, dict]:
+    """Index the callable argument schemas independently of menu order and tool prose."""
+    schemas = {}
+    for tool in tools if isinstance(tools, (list, tuple)) else ():
+        function = tool.get("function") if isinstance(tool, Mapping) else None
+        if isinstance(function, Mapping) and isinstance(function.get("name"), str):
+            parameters = function.get("parameters")
+            schemas.setdefault(function["name"], parameters if isinstance(parameters, dict) else {})
+    return schemas
+
+
+def _authority_precondition(lock: object, name: str, raw_arguments: str, schema: dict) -> str | None:
+    from kernel_completion_owner import validate_json_schema
+    from kernel_greenlock_menu_authority import decide, refresh
+
+    try:
+        arguments = json.loads(raw_arguments)
+    except (ValueError, RecursionError):
+        arguments = None
+    if not isinstance(arguments, dict):
+        return "the arguments must be a JSON object"
+    if name == "parallel":
+        from kernel_parallel import normalize_goal_aliases
+
+        arguments, _ = normalize_goal_aliases(arguments)
+    errors = validate_json_schema(schema, arguments)
+    if errors:
+        return "the arguments no longer meet the current schema (" + " ".join(errors)[:280] + ")"
+    # Terminal readiness and submission have their own dispatch-time authority.
+    # The queue checks the current offered schema and leaves that verdict to its owner.
+    if name == "done":
+        return None
+    refresh(lock)
+    decision = decide(lock, name, arguments)
+    if not decision.allowed:
+        return decision.message or f"the current policy precondition failed ({decision.rule.replace('_', ' ')})"
+    return None
+
+
 class NativeToolBatch:
     """Never ask the model again while a returned batch still has pending calls."""
 
@@ -136,6 +187,9 @@ class NativeToolBatch:
         self.expected_binding = None
         self.selected_ref = None
         self.frozen_tools: list[dict] | None = None
+        self._live_authority_tools: list[dict] | None = None
+        self._origin_authority_schemas: dict[str, dict] | None = None
+        self._selected_menu_change: tuple[str, str] | None = None
         self._frame_integrity_receipts: list[dict] = []
         self._pending_tool_result_messages: list[dict] = []
 
@@ -143,7 +197,13 @@ class NativeToolBatch:
         return ({"origin_response_event_id": self.origin_response_event_id}
                 if self.origin_response_event_id is not None else {})
 
-    def next(self, ask, messages, **kwargs):
+    def bind_origin_menu(self, tools: object) -> None:
+        """Bind the argument schemas from the request that produced the batch."""
+        self._origin_authority_schemas = (
+            _authority_schemas(tools) if isinstance(tools, (list, tuple)) else None
+        )
+
+    def next(self, ask, messages, *, authority_tools=None, **kwargs):
         before_commit = kwargs.pop("before_commit", None) if _frame_routes.ROUTES_ACTIVE else None
         from kernel_measurement import ACTIVE_REQUEST
         capture = ACTIVE_REQUEST.get()
@@ -188,6 +248,8 @@ class NativeToolBatch:
         self.journal = capture.journal
         from kernel_pilot import ACTIVE_RUNTIME
         runtime = ACTIVE_RUNTIME.get()
+        lock = getattr(runtime, "green_lock", None)
+        self._selected_menu_change = None
         if read_audit_enabled():
             self._read_audit_runtime = (runtime if runtime is not None else
                 getattr(self, "_read_audit_runtime", SimpleNamespace(journal=self.journal)))
@@ -276,6 +338,15 @@ class NativeToolBatch:
             self.frozen_tools = (copy.deepcopy(kwargs.get("tools"))
                                  if os.environ.get("STATEFRAME_EMPIRICAL_FIXES", "off") == "on"
                                  else None)
+            self._live_authority_tools = None
+            self._origin_authority_schemas = None
+            if self.size > 1 and lock is not None:
+                from kernel_greenlock_menu_authority import applies
+
+                if applies(lock):
+                    wire_tools = getattr(capture, "native_batch_wire_tools", None)
+                    self.bind_origin_menu(
+                        kwargs.get("tools") if wire_tools is None else wire_tools)
             for index, item in enumerate(self.pending):
                 item['provider_call_id'] = item.get('id')
                 item['id'] = f'native_{self.origin}_{index}'
@@ -292,20 +363,17 @@ class NativeToolBatch:
                 self.discard_pending("binding_changed_before_selection")
                 return ("Queued proposals discarded because the workspace changed outside "
                         "their recorded action chain. Request a fresh decision.", [])
-        if self.index > 0 and self.pending and runtime is not None:
-            # earlier run one owner (earlier run 368 reviewer event sequence): a QUEUED sibling proposed under an older menu is not
-            # dispatched into a refusal once the greenlock authority no longer permits its tool -- the rest of the
-            # batch is discarded and the model gets a fresh decision under the current menu.
-            lock = getattr(runtime, "green_lock", None)
-            name = (self.pending[0].get("function") or {}).get("name")
-            if lock is not None and isinstance(name, str):
-                from kernel_greenlock_menu_authority import _permitted_on_surface, applies, refresh
-                if applies(lock):
-                    refresh(lock)
-                    if not _permitted_on_surface(lock, name):
-                        self.discard_pending("authority_menu_changed")
-                        return ("Queued proposals discarded because the allowed actions changed after this batch "
-                                "was proposed. Request a fresh decision.", [])
+        if self.index > 0 and lock is not None:
+            from kernel_greenlock_menu_authority import applies
+
+            if applies(lock):
+                current_tools = self._live_authority_tools
+                if current_tools is None:
+                    current_tools = authority_tools if authority_tools is not None else kwargs.get("tools")
+                refusal = self._revalidate_queued_call(lock, current_tools)
+                if refusal is not None:
+                    self.discard_pending("authority_menu_changed", menu_refusal=refusal)
+                    return " ".join(refusal), []
         call = self.pending.pop(0)
         self.inflight = call
         selected = self.journal.emit('native_batch_action_selected', request_id=capture.request_id,
@@ -317,6 +385,42 @@ class NativeToolBatch:
         self.selected_ref = selected.get("event_id") if isinstance(selected, dict) else None
         self.index += 1
         return content, [call]
+
+    def _revalidate_queued_call(
+            self, lock: object, current_tools: object,
+    ) -> tuple[str, str] | None:
+        """Return the stop reason and recovery instruction if the first sibling is blocked."""
+        from kernel_measurement import digest
+
+        offered = self._origin_authority_schemas
+        current = _authority_schemas(current_tools)
+        function = self.pending[0]["function"]
+        name = function["name"]
+        if name == "done" and name not in current and offered is not None and name in offered:
+            from kernel_done_is_submit_authority import project_candidate_tools
+
+            # Queued calls skip final wire preparation, which restores done for a changed candidate.
+            submission = _authority_schemas(project_candidate_tools(lock.runtime, current_tools))
+            if name in submission:
+                current[name] = submission[name]
+        if offered is not None and name not in offered:
+            problem = f"`{name}` was absent from the originating request menu."
+        elif name not in current:
+            problem = f"`{name}` was removed from the current menu."
+        else:
+            precondition = _authority_precondition(lock, name, function["arguments"], current[name])
+            if precondition is None:
+                if offered is not None and offered != current:
+                    self._selected_menu_change = digest(offered), digest(current)
+                return None
+            detail = " ".join(precondition.split())[:300].rstrip(".")
+            problem = f"`{name}` cannot run because {detail}."
+        alternatives = ", ".join(f"`{item}`" for item in current if item != name)
+        if alternatives:
+            return problem, f"Choose a currently offered alternative: {alternatives}."
+        if name in current:
+            return problem, f"Use the current arguments for `{name}` when its precondition is met."
+        return problem, "The current menu has no callable alternatives."
 
     def action_closed(self, record: dict) -> None:
         if self.finalized:
@@ -332,6 +436,17 @@ class NativeToolBatch:
         closed = self.journal.emit('native_batch_action_closed', origin_request_id=self.origin,
                           tool_call_id=self.inflight['id'], batch_index=self.index - 1,
                           step_record_id=record['step_record_id'], result=result, **self._lineage())
+        tool = self.inflight["function"]["name"]
+        if self._selected_menu_change is not None and (
+                record.get("execution_receipt_ids") or closed_receipt_status(tool, result) in {"APPLIED", "RED"}):
+            old_digest, new_digest = self._selected_menu_change
+            self.journal.emit(
+                "authority_menu_changed_executed", origin_request_id=self.origin,
+                batch_index=self.index - 1, tool=tool, tool_call_id=self.inflight["id"],
+                step_record_id=record["step_record_id"], old_digest=old_digest,
+                new_digest=new_digest, dispatch=False, **self._lineage(),
+            )
+        self._selected_menu_change = None
         self._note_same_file_edit(record, result, closed)
         if self._integrity_enabled():
             self._record_closed_receipt(record, result)
@@ -369,7 +484,6 @@ class NativeToolBatch:
         function = self.inflight.get("function", {}) if isinstance(self.inflight, dict) else {}
         if function.get("name") != "str_replace":
             return
-        import json
         try:
             arguments = json.loads(function.get("arguments", "{}"))
         except (TypeError, ValueError):
@@ -487,19 +601,24 @@ class NativeToolBatch:
             refused_call_index: int | None = None,
             refusal_reason: str | None = None,
             unclosed_call_index: int | None = None,
+            menu_refusal: tuple[str, str] | None = None,
     ) -> None:
         if self.pending:
             if self.journal is None:
                 raise RuntimeError("queued native calls lack their journal")
             calls = copy.deepcopy(self.pending)
             self._audit_unexecuted_reads(calls)
-            self.journal.emit("native_batch_discarded", origin_request_id=self.origin,
-                              calls=calls, reason=reason, **self._lineage())
+            menu_change = {"menu_change": menu_refusal[0]} if menu_refusal is not None else {}
+            self.journal.emit("native_batch_discarded", origin_request_id=self.origin, calls=calls,
+                              reason=reason, **menu_change, **self._lineage())
             if self._integrity_enabled():
-                for call in calls:
+                for index, call in enumerate(calls):
+                    detail = reason
+                    if menu_refusal is not None:
+                        detail = " ".join(menu_refusal) if index == 0 else _MENU_REPLAN_SIBLING
                     self._record_receipt(
                         call, receipt_status,
-                        f"NOT EXECUTED: {receipt_prefix}: {reason}",
+                        f"NOT EXECUTED: {receipt_prefix}: {detail}",
                     )
             self._queue_unexecuted_tool_results(
                 calls,
@@ -507,9 +626,11 @@ class NativeToolBatch:
                 refused_call_index=refused_call_index,
                 refusal_reason=refusal_reason,
                 unclosed_call_index=unclosed_call_index,
+                menu_refusal=menu_refusal,
             )
             self.pending = []
             self.frozen_tools = None
+            self._live_authority_tools = None
 
     def _queue_unexecuted_tool_results(
             self,
@@ -519,10 +640,12 @@ class NativeToolBatch:
             refused_call_index: int | None = None,
             refusal_reason: str | None = None,
             unclosed_call_index: int | None = None,
+            menu_refusal: tuple[str, str] | None = None,
     ) -> None:
         self._pending_tool_result_messages.extend(self._unexecuted_tool_results(
             calls, reason=reason, refused_call_index=refused_call_index,
-            refusal_reason=refusal_reason, unclosed_call_index=unclosed_call_index))
+            refusal_reason=refusal_reason, unclosed_call_index=unclosed_call_index,
+            menu_refusal=menu_refusal))
 
     def pending_replan_replies(self, reason: str) -> dict[str, str]:
         """Price the actual unexecuted receipts before changing the queue."""
@@ -537,12 +660,14 @@ class NativeToolBatch:
             refused_call_index: int | None = None,
             refusal_reason: str | None = None,
             unclosed_call_index: int | None = None,
+            menu_refusal: tuple[str, str] | None = None,
     ) -> list[dict]:
         if not calls:
             return []
         assistant_calls = []
         tool_results = []
         safe_reason = " ".join(str(reason or "unspecified").split())[:240] or "unspecified"
+        safe_reason = _SKIP_REASONS.get(safe_reason, safe_reason)
         safe_refusal = " ".join(str(refusal_reason or "").split())[:240]
         for call in calls:
             if not isinstance(call, dict):
@@ -563,21 +688,27 @@ class NativeToolBatch:
                 "type": "function",
                 "function": {"name": name, "arguments": arguments},
             })
-            if refused_call_index is not None and safe_refusal:
+            if menu_refusal is not None:
+                detail = _MENU_REPLAN_SIBLING if tool_results else " ".join(menu_refusal)
+                content = f"NOT EXECUTED: {detail}"
+            elif refused_call_index is not None and safe_refusal:
                 content = (
-                    f"NOT EXECUTED: discarded after call {refused_call_index} was refused "
-                    f"({safe_refusal}); re-issue it."
+                    f"NOT EXECUTED: call {refused_call_index} was refused ({safe_refusal}). "
+                    "Address that refusal before choosing the next action from the current menu."
                 )
             elif unclosed_call_index is not None:
                 content = (
                     f"NOT EXECUTED: skipped after call {unclosed_call_index} had no execution "
-                    f"receipt ({safe_reason}); re-issue it."
+                    f"receipt ({safe_reason}). Inspect the current state before proposing a dependent action."
                 )
             else:
-                content = f"NOT EXECUTED: skipped because {safe_reason}; re-issue it."
+                content = (
+                    f"NOT EXECUTED: skipped because {safe_reason}. "
+                    "Use the latest results and current menu to choose the next action."
+                )
             tool_results.append(tool_reply(
-                call_id, name, Outcome.ERROR, content,
-                receipt={"code": "tool_not_executed"},
+                call_id, name, Outcome.REFUSED if menu_refusal is not None else Outcome.ERROR, content,
+                receipt={"code": "authority_menu_changed" if menu_refusal is not None else "tool_not_executed"},
             ))
         if assistant_calls:
             return [{
@@ -753,6 +884,7 @@ class NativeToolBatch:
             )
             self.pending = []
         self.frozen_tools = None
+        self._live_authority_tools = None
 
     def _integrity_enabled(self) -> bool:
         from kernel_frame_edit_integrity import enabled as integrity_enabled
@@ -887,6 +1019,9 @@ class NativeToolBatch:
             return tools
         if not self.pending or self.frozen_tools is None:
             return tools
+        # Preserve the current policy surface even when preparation keeps the
+        # originating request's schemas for provenance and source grounding.
+        self._live_authority_tools = tools
         current_names = [item.get("function", {}).get("name") for item in tools]
         frozen_names = [item.get("function", {}).get("name") for item in self.frozen_tools]
         if current_names != frozen_names and self.journal is not None:

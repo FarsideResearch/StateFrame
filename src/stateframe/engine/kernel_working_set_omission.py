@@ -145,6 +145,23 @@ def _minimal_owned_tail(row, done_dispatch_outcome):
     return {**row, "content": _volatile_tail_content(None, required, 0)}
 
 
+_READ_PAGE_PREFIX = "[read page] "
+
+
+def _is_read_page(content: object) -> bool:
+    return isinstance(content, str) and content.startswith(_READ_PAGE_PREFIX)
+
+
+def _elided_read_page(content: str) -> str:
+    """Name what was dropped instead of keeping a header for a body that is gone."""
+    import re
+    path = re.search(r" path=(\S+)", content)
+    lines = re.search(r" lines=(\d+-\d+/\d+)", content)
+    return ("[read page elided for request room] path=" + (path.group(1) if path else "?")
+            + " lines=" + (lines.group(1) if lines else "?")
+            + "; the text is not in this message, read again for it")
+
+
 @transaction
 def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
                      strict_prompt_limit=False, offline_byte_limit=None,
@@ -254,6 +271,15 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
 
     def grow_message(index, original, fitting):
         content = original["content"]
+        if _is_read_page(content):
+            # A prefix keeps a "[read page] ... complete=true" header over bytes it no longer
+            # carries (seen live: 182 of 4164 chars). Elide the page honestly or not at all.
+            rows[index] = {**original, "content": _elided_read_page(content)}
+            candidate = render()
+            if candidate is not None:
+                return candidate
+            rows[index] = {**original, "content": ""}
+            return fitting
         low, high = 1, len(content)
         while low <= high:
             middle = (low + high) // 2
@@ -335,7 +361,12 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         if paged is not page_input:
             for index, row in zip(indexes, json.loads(paged.fixed_body)["messages"], strict=True):
                 rows[index] = row
-            base = replace(base, guaranteed_floor=True)
+            # Read retries can take a more compact frame from base. Keep its
+            # task and frame paired at their original message coordinates.
+            paged_base = {**fixed, "messages": [
+                rows.get(index, message) for index, message in enumerate(messages)
+            ]}
+            base = replace(base, guaranteed_floor=True, fixed_body=json.dumps(paged_base).encode())
             prepared = render()
     if prepared is None:
         # History can also occupy the opaque user suffix. Retire it oldest

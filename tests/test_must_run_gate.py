@@ -28,6 +28,19 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    # With answer reserve unset, the serialized request body must not change.
+    ("tests/test_answer_reserve.py::test_off_leaves_body_byte_identical", "all"),
+    # Explicit micrograph OFF matches defaults; defaults also match the pinned pre-stitch wire.
+    ("tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults",
+     "requires:host_sandbox"),
+    # The pinned comparison catches a planted request change shared by both current modes.
+    ("tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_parity_detects_a_shared_wire_regression",
+     "requires:host_sandbox"),
+    # Legacy recheck ON still renders the original sentence checklist refusal.
+    ("tests/test_requirement_recheck_clauses.py::test_legacy_on_refusal_is_byte_identical_to_the_sentence_checklist",
+     "all"),
+    # Adding the spec-first instruction leaves user, assistant and tool messages unchanged.
+    ("tests/test_spec_first_red.py::test_non_system_messages_byte_identical", "all"),
     ("tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults", "all"),
     ("tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes", "requires:host_sandbox"),
     ("tests/test_spec_obligations_e2e.py::test_switch_off_journal_parity_with_fixed_host_timings",
@@ -44,6 +57,13 @@ EXPECTED_ENTRIES = (
     ("tests/acceptance/test_routes_host.py::test_public_cli_routes_first_plan_send_to_second_endpoint", "requires:host_sandbox"),
     ("tests/e2e/test_request_tokenizer_auth_cli.py::test_public_cli_uses_bound_key_for_every_tokenizer_measurement", "requires:host_sandbox"),
     ("tests/e2e/test_request_tokenizer_auth_cli.py::test_public_cli_wrong_key_reports_unauthorized_tokenizer_fallback", "requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base", "linux_requires:host_sandbox"),
+    ("tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit", "linux_requires:host_sandbox"),
     ("tests/test_allocation_replay_corpus.py::test_recorded_allocation_refusal_reaches_submitted", "requires:serial_lane"),
     ("tests/test_allocation_replay_corpus.py::test_planted_broken_deferral_is_reported_as_a_corpus_violation", "requires:serial_lane"),
     ("tests/test_check_sandbox_probe.py::test_probe_accepts_venv_python_without_host_selection", "requires:host_sandbox"),
@@ -280,6 +300,20 @@ _PLATFORM_REASONS = {
         "scripted CLI requires Linux abstract Unix sockets",
     "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity":
         "scripted CLI requires Linux abstract Unix sockets",
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set":
+        "Linux AF_UNIX scripted provider",
+    "tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit":
+        "Linux AF_UNIX scripted provider",
     "tests/test_exec_tracker_darwin.py::test_startup_probe_and_worker_tick_with_root_processes":
         "requires macOS process inspection",
     "tests/test_exec_launch.py::test_macos_launcher_requires_memory_supervision": "macOS only",
@@ -299,6 +333,16 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical":
+        "assert json.dumps(body, sort_keys=True) == before",
+    "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults":
+        "assert all(marker not in raw for marker, _ in EDGES.values() for raw in defaults)",
+    "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_parity_detects_a_shared_wire_regression":
+        'assert "Planted wire regression." in str(regression.value)',
+    "tests/test_requirement_recheck_clauses.py::test_legacy_on_refusal_is_byte_identical_to_the_sentence_checklist":
+        "assert refusal == recheck.render(recheck.checklist(TASK))",
+    "tests/test_spec_first_red.py::test_non_system_messages_byte_identical":
+        "assert result[1:] == messages[1:]",
     "tests/config_holdout/test_runs.py::test_no_file_wire_parity_with_prior_release_empty_file_and_documented_defaults":
         "assert not mismatches, mismatches",
     "tests/test_working_set_off_parity_base.py::test_hero_source_evidence_off_matches_public_release_provider_bytes":
@@ -315,6 +359,20 @@ EXPECTED_ASSERTIONS = {
         "assert sequences[0] and sequences[0] == sequences[1]",
     "tests/test_hero_reduced_reserve_seal.py::test_normal_budget_seal_is_legacy_byte_identical_without_reduction":
         "assert record.wire == before.wire",
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_refuses_regression_then_accepts_model_fix":
+        "assert result.returncode == 0, result.stdout + result.stderr",
+    "tests/test_honest_submit_regression_e2e.py::test_switch_off_keeps_request_bytes_at_base":
+        "assert sequences[0] and sequences[0] == sequences[1]",
+    "tests/test_honest_submit_regression_e2e.py::test_resume_replays_recorded_regression_refusal_before_repair_turn":
+        'assert calls.read_text(encoding="ascii") == "3"',
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_ignores_a_test_that_was_red_at_base":
+        'assert submissions["submission_status"] == "accepted"',
+    "tests/test_honest_submit_regression_e2e.py::test_turn_loop_accepts_fourth_unchanged_regression_and_discloses_ids":
+        'assert payload["labels"]["final_report"]["honest_submit_regression_ids"] == [TEST_ID]',
+    "tests/test_honest_submit_regression_e2e.py::test_resume_reuses_the_recorded_base_pass_set":
+        'assert calls.read_text(encoding="ascii") == "2"',
+    "tests/test_honest_submit_regression_e2e.py::test_off_parity_base_matches_the_requested_stitch_commit":
+        'assert OFF_PARITY_BASE == "938e22e10b9d7e140aaa9c96a2fabb7995b6a875"',
     "tests/test_strict_provider_mock_gate.py::test_strict_provider_six_sends_seal_provider_bytes":
         "assert len(script.requests) >= 6, output",
     "tests/acceptance/test_provider_queue_wait.py::test_first_queued_send_submits_once_and_run_succeeds":

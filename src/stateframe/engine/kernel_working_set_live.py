@@ -94,12 +94,18 @@ def _reconcile_coverage_before_certification(body, runtime, capture) -> bool:
                          if structural_class(messages, index, capture=capture) == "frame"]
     state_rows = []
     for index in state_indexes:
+        # Only the structurally positioned frame row is reconciled; a ledger-kind match elsewhere is never rewritten.
+        if structural_class(messages, index, capture=capture) != "frame":
+            continue
         message = messages[index]
         content = message.get("content") if isinstance(message, Mapping) else None
         if not isinstance(content, str):
             continue
+        _header, separator, serialized = content.partition("\n")
+        if not separator:
+            continue
         try:
-            payload = json.loads(content.split("\n", 1)[1])
+            payload = json.loads(serialized)
         except (TypeError, ValueError, RecursionError):
             continue
         state = payload.get("state") if isinstance(payload, dict) else None
