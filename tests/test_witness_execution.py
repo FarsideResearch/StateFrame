@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -323,7 +324,7 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
     requirement = "Return the public result as 2."
     scenario = enginecheck.Scenario(
         files={
-            "counter.py": b"def result():\n    return 2\n",
+            "counter.py": b"def result():\n    return 1\n",
             "tests/test_public.py": b"from counter import result\ndef test_public():\n    assert result() == 2\n",
         },
         task=requirement + " Preserve the separate public check.",
@@ -336,15 +337,20 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
             {"tool": "decide2_answer", "arguments": {
                 "source": "from counter import result\ndef test_O1_behavior():\n    assert result() == 2\n",
             }},
+            {"tool": "str_replace", "arguments": {
+                "path": "counter.py",
+                "old_str": "return 1",
+                "new_str": "return 2",
+            }},
             {"tool": "run_tests", "arguments": {"target": "tests/"}},
             {"tool": "obligations", "arguments": {"op": "list"}},
-            {"tool": "done", "arguments": {"summary": "Confirmed the current result."}},
+            {"tool": "done", "arguments": {"summary": "Repaired and confirmed the public result."}},
         ],
         switches={
             "STATEFRAME_SPEC_OBLIGATIONS": "on",
             "STATEFRAME_SPEC_WITNESSES": "on",
         },
-        cli_args=("--no-run-environment",),
+        cli_args=("--no-run-environment", "--apply-changes"),
         max_turns=7,
     )
     # a82a296a introduced witness execution. Compare with its immediate parent.
@@ -356,6 +362,9 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
         "STATEFRAME_REFUSAL_COMPACT": "off",
         "STATEFRAME_DETREASON_FRONT_DOOR": "off",
         "STATEFRAME_DETREASON_SUFFICIENCY": "off",
+        # Match the historical edit preflight on both engines.
+        "STATEFRAME_DETREASON_PREMORTEM": "off",
+        "STATEFRAME_DETREASON_WORLD_MODEL": "off",
     })
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
@@ -383,3 +392,10 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
     assert witness_discharges(candidate) == witness_discharges(baseline)
     assert not any(event["kind"] == "witness_executed" for event in candidate.events)
     assert candidate.requests == baseline.requests
+    for trace in (baseline, candidate):
+        summary = json.loads((trace.run_dir / "summary.json").read_bytes())
+        assert summary["engine_result"] == "SUBMITTED"
+        assert runpy.run_path(str(trace.repo / "counter.py"))["result"]() == 2
+        assert (trace.repo / "tests/test_public.py").read_bytes() == scenario.files["tests/test_public.py"]
+        assert b"-    return 1\n+    return 2\n" in (trace.run_dir / "final.diff").read_bytes()
+    assert not list((candidate.repo / "tests/_witness").glob("test_*.py"))

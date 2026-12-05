@@ -800,10 +800,16 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
     if intent.coverage is not None and context is None:
         raise DoneCaptureError("public change contract is unavailable during capture")
     if context is not None:
+        parent_sources = context.parent(sources)
+    if getattr(runtime, "_blind_witness_state", None):
+        from kernel_blind_witness import project_witness_product
+
+        sources = project_witness_product(runtime, sources, parent_sources)
+    if context is not None:
         from kernel_green_partial_done import normalized_sources
 
         sources = normalized_sources(sources)
-        parent_sources = normalized_sources(context.parent(sources))
+        parent_sources = normalized_sources(parent_sources)
         final_coverage = context.assess(sources, parent=parent_sources)
         if final_coverage != intent.coverage:
             _emit(runtime, "public_change_capture_mismatch", source=intent.source,

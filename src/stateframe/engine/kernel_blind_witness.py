@@ -2121,6 +2121,82 @@ def _state_mapping(state: object) -> Mapping[str, object]:
     return {}
 
 
+def witness_product_ownership(runtime: object) -> dict[str, str | None]:
+    """Read host-owned digests, with None for paths vacated by an exact quarantine."""
+    state = getattr(runtime, "_blind_witness_state", None)
+    events = state.get(WITNESS_EVENTS_KEY) if isinstance(state, Mapping) else None
+    if not isinstance(events, list):
+        return {}
+    owned: dict[str, str | None] = {}
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        if event.get("event") == "witness_product_path_released":
+            path = event.get("path")
+            if isinstance(path, str) and path in owned and owned[path] == event.get("sha256"):
+                del owned[path]
+            continue
+        ident, digest = event.get("id"), event.get("sha256")
+        if not isinstance(ident, str) or not _ID.fullmatch(ident):
+            continue
+        path = f"tests/_witness/test_W_{ident}.py"
+        if (event.get("path") != path or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            continue
+        if event.get("event") == "blind_witness_authored":
+            owned[path] = digest
+        elif event.get("event") == "blind_witness_dropped" and owned.get(path) == digest:
+            archive = witness_quarantine_path(path)
+            if archive is not None and event.get("archive_path") == archive:
+                owned[path] = None
+                owned[archive] = digest
+    return owned
+
+
+def release_mutated_witness_paths(runtime: object, paths: Iterable[object]) -> None:
+    """End ownership when the host accepts a separate product effect at the same path."""
+    owned = witness_product_ownership(runtime)
+    if owned:
+        events = runtime._blind_witness_state[WITNESS_EVENTS_KEY]
+        for path in paths:
+            if isinstance(path, str) and path in owned:
+                events.append({"event": "witness_product_path_released", "path": path, "sha256": owned[path]})
+
+
+def witness_product_sources(
+    sources: Mapping[str, str | bytes | None], owned: Mapping[str, str | None],
+    *, parent: Mapping[str, str | bytes | None] | None = None,
+) -> dict[str, str | bytes | None]:
+    """Project out only the exact bytes written by the host's witness author."""
+    product = dict(sources)
+    for path, digest in owned.items():
+        source = product.get(path)
+        raw = source.encode("utf-8") if isinstance(source, str) else source
+        actual = hashlib.sha256(raw).hexdigest() if raw is not None else None
+        if actual == digest:
+            if parent is not None and (original := parent.get(path)) is not None:
+                # A private write cannot imply deletion of a user file the worker omitted.
+                product[path] = original
+            else:
+                product.pop(path, None)
+    return product
+
+
+def project_witness_product(
+    runtime: object, sources: Mapping[str, str | bytes | None],
+    parent: Mapping[str, str | bytes | None] | None = None,
+) -> Mapping[str, str | bytes | None]:
+    """Use only ownership issued by this runtime's host witness author."""
+    owned = witness_product_ownership(runtime)
+    if not owned:
+        return sources
+    if isinstance(parent_root := getattr(runtime, "_witness_product_parent", None), Path):
+        from kernel_green_partial_done import read_sources
+
+        parent = read_sources(parent_root, tuple(owned))
+    return witness_product_sources(sources, owned, parent=parent)
+
+
 def _witness_records(state: object) -> Mapping[str, object]:
     mapped = _state_mapping(state)
     for key in (WITNESS_STATE_KEY, "spec_obligation_witnesses", "witnesses"):

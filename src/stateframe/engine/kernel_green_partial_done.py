@@ -640,12 +640,15 @@ class CoverageContext:
     allow_unchanged: bool = False
     unchanged_if_public_checks_pass: bool = False
     check_writes: CheckWrites | None = None
+    private_paths: Callable[[], Collection[str]] | None = None
 
     def parent(self, candidate: SourceMap) -> SourceMap:
         paths = tuple(sorted(set(self.parent_paths) | candidate.keys()))
         original = read_sources(self.parent_root, paths)
-        return {path: self.materialized_parent.get(path, source) for path, source in original.items()
-                if source is not None or path in self.materialized_parent}
+        private = self.private_paths() if self.private_paths is not None else ()
+        return {path: source if path in private else self.materialized_parent.get(path, source)
+                for path, source in original.items()
+                if source is not None or (path not in private and path in self.materialized_parent)}
 
     def assess(self, candidate: SourceMap | None = None, *, parent: SourceMap | None = None) -> Assessment:
         if self.check_writes is not None and self.check_writes.state.observation_lost:

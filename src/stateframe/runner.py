@@ -6606,24 +6606,6 @@ def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, t
             # once an edit was captured. A crash here used to escape and ship an empty final.diff.
             printer(f"best checkpoint: captures could not be scored ({type(error).__name__})")
     rows = {row["capture"]: row for row in report["candidates"]} if report is not None else {}
-    green_revision, green_receipt = None, None
-    if report is not None and report.get("delivery") == "last_green" and report.get("receipt_id"):
-        # choose() already bound the retained full-public pass to a capture; reuse that host fact.
-        green_revision = next((name for name, row in rows.items() if row.get("index") == report["chosen"]), None)
-        green_receipt = report["receipt_id"] if green_revision is not None else None
-    with _workspace_engine_imports():
-        from kernel_bridge_evidence import retained_green_receipt
-
-        for name, path in (() if green_revision is not None else reversed(paths.items())):
-            try:
-                proof = best_checkpoint._public_green_delivery(path)
-                receipt = proof[0] if proof is not None else retained_green_receipt(path)
-            except Exception as error:  # noqa: BLE001 - one unreadable receipt must not abort delivery
-                printer(f"best checkpoint: skipped an invalid public check receipt ({type(error).__name__})")
-                continue
-            if receipt is not None:
-                green_revision, green_receipt = name, receipt
-                break
     records = []
     protected = spec.get("original_test_hashes") if spec.get("protect_tests", "all") == "all" else None
     for position, (name, path) in enumerate(paths.items()):
@@ -6636,31 +6618,61 @@ def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, t
             continue
         if protected and changed_capture_tests(files, protected):
             continue
-        receipt_id = green_receipt if name == green_revision else None
         changed = bool(_out_of_task_scope_paths(files, set(), work.baseline))
         # Field names follow best_checkpoint.select_delivery: index orders captures (0 = starter),
         # green marks a host full-public pass, unscorable marks "no executed evidence".
         if str(row.get("skipped", "")).startswith("public check receipt selected"):
             # choose() stops scoring once a retained green is bound; that marker is not a skip of this tree.
             row = {key: value for key, value in row.items() if key != "skipped"}
-        records.append({**row, "index": row.get("index", position), "revision": name, "receipt_id": receipt_id,
-                        "edited": changed, "green": receipt_id is not None,
+        records.append({**row, "index": row.get("index", position), "revision": name, "receipt_id": None,
+                        "edited": changed, "green": False,
                         # Report rows carry parse/import errors, not a clean flag; select_delivery
                         # defaults clean to true, so a capture that fails to import must say so here.
                         "clean": not (row.get("parse_ok") is False or row.get("parse_error")
                                       or row.get("import_error")),
                         "unscorable": bool(row.get("unscorable")) or row.get("score") == "unscorable"})
+    with _workspace_engine_imports():
+        from kernel_bridge_evidence import retained_green_receipt
+
+        legacy_pass = None
+        for record in reversed(records):
+            path = paths[record["revision"]]
+            try:
+                receipt = retained_green_receipt(path)
+                # A mirror was written at exit. Its index does not establish
+                # when a return to parent was checked.
+                if receipt is None and legacy_pass is None and record["edited"]:
+                    proof = best_checkpoint._public_green_delivery(path)
+                    if proof is not None:
+                        legacy_pass = (record, proof[0])
+            except Exception as error:  # noqa: BLE001 - one unreadable receipt must not abort delivery
+                printer(f"best checkpoint: skipped an invalid public check receipt ({type(error).__name__})")
+                continue
+            if receipt is not None:
+                record.update(receipt_id=receipt, green=True, skipped=None)
+                break
+        else:
+            if legacy_pass is not None:
+                record, receipt = legacy_pass
+                record.update(receipt_id=receipt, green=True)
     revision, reason = select_delivery(records, exit_reason)
+    selected = next((record for record in records if record["revision"] == revision), None)
     if report is not None:
-        if reason != "last_green" and revision in rows and report["chosen"] != rows[revision]["index"]:
-            report.update(chosen=rows[revision]["index"], reason=reason)
+        if selected is not None and report["chosen"] != selected["index"]:
+            report.update(chosen=selected["index"], reason=reason)
+        report["delivery"] = reason
+        if reason == "last_green" and selected is not None:
+            report["receipt_id"] = selected["receipt_id"]
+        else:
+            report.pop("receipt_id", None)
         report.update(delivered_revision=revision, selection_reason=reason)
         best_checkpoint.write_report(run, report)
         printer(best_checkpoint.summary_line(report))
-    selected = next((record for record in records if record["revision"] == revision), None)
     if revision is not None and selected is None:
         raise RunError("delivery selection named an unavailable capture")
     if selected is not None:
+        if reason == "last_green" and not selected["edited"]:
+            return {}, revision, reason, selected["receipt_id"]
         return best_checkpoint.export_capture(run, paths[revision]), revision, reason, selected["receipt_id"]
     return None, revision, reason, None
 

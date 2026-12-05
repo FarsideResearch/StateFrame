@@ -6972,6 +6972,10 @@ class StateFrameRuntime:
         from kernel_read_reuse_visibility import clear_candidates
         paths = (changed_paths,) if isinstance(changed_paths, str) else changed_paths
         if isinstance(paths, (list, tuple, set, frozenset)):
+            if paths and getattr(self, "_blind_witness_state", None):
+                from kernel_blind_witness import release_mutated_witness_paths
+
+                release_mutated_witness_paths(self, paths)
             writes = getattr(getattr(self, "_partial_done_coverage", None), "check_writes", None)
             if writes is not None:
                 writes.applied(path for path in paths if isinstance(path, str))

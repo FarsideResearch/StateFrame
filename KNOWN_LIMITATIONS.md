@@ -73,6 +73,17 @@ its per-path check. The run stops with an apply error and exit status 2, keeps t
 edit, and leaves earlier replacements in place. The error names the conflict and
 paths already applied. Compare the repository with `final.diff` in the run directory.
 
+StateFrame uses the run's record of a witness file's origin and contents to
+exclude verification-only changes from delivery. A test's path or filename
+alone does not establish its origin. Review project test edits in the patch
+before applying it.
+
+When delivery falls back to a checkpoint, the patch can omit edits outside the
+selected file set. This can include tests added during the run that are outside
+the checkpoint's declared visible checks. A verified return to the starting
+files can produce an empty patch. Check the run outcome and delivery receipt
+when reviewing `final.diff`.
+
 ## OpenTelemetry export
 
 OpenTelemetry export reads traces from finished runs. Live following and metrics are outside

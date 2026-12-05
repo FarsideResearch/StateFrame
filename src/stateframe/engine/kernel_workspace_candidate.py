@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -373,6 +374,26 @@ def _filter_proposal_tree(tree: Directory, excluded: frozenset[bytes]) -> Direct
     return tree
 
 
+def _project_witness_tree(tree: Directory, parent: Directory, owned: Mapping[str, str | None]) -> Directory:
+    from kernel_workspace_tree import Directory, Entry, File, lookup, replace
+
+    def project(directory: Directory, path: tuple[bytes, ...], digest: str | None,
+                original: Entry | None) -> Directory:
+        name, *remaining = path
+        entry = lookup(directory, (name,))
+        if remaining and isinstance(entry, Directory):
+            return replace(directory, name, project(entry, tuple(remaining), digest, original))
+        if not remaining and ((entry is None and digest is None)
+                              or (isinstance(entry, File) and entry.sha256.hex() == digest)):
+            return replace(directory, name, original)
+        return directory
+
+    for path, digest in owned.items():
+        parts = relative(path)
+        tree = project(tree, parts, digest, lookup(parent, parts))
+    return tree
+
+
 class _ProposalLinks:
     def __init__(self) -> None:
         self._tree: Directory | None = None
@@ -443,7 +464,8 @@ class ProposalCapture:
         read_object(lease, projection)
         return candidate
 
-    def __call__(self, destination: str, root: Path, row: dict, proposals: int) -> None:
+    def __call__(self, destination: str, root: Path, row: dict, proposals: int, *,
+                 private_witnesses: Mapping[str, str | None] | None = None) -> None:
         if not destination:
             return
         from contextlib import ExitStack
@@ -527,6 +549,10 @@ class ProposalCapture:
             else:
                 before = parent.persist(lease)
             after = live.persist(lease)
+            if private_witnesses:
+                product = _project_witness_tree(live.tree, parent.tree, private_witnesses)
+                if product is not live.tree:
+                    after = write_tree(lease, product, previous=after)
             if self._projection_key != projection_key:
                 if target:
                     relative(target)

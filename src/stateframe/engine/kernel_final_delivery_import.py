@@ -1286,6 +1286,13 @@ def _publish_restored_candidate(runtime: object, store: object, checkpoint: obje
         deleted: list[str] = []
         hashes: dict[str, str] = {}
         payload = store.bytes_for(checkpoint)
+        if getattr(runtime, "_blind_witness_state", None):
+            from kernel_blind_witness import (
+                witness_product_ownership,
+                witness_product_sources,
+            )
+
+            payload = witness_product_sources(payload, witness_product_ownership(runtime))
         for path, content in sorted(payload.items()):
             if content is None:
                 deleted.append(path)

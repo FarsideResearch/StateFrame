@@ -1914,7 +1914,12 @@ def _visible_submission_sources(runtime, root, fileset, row, target):
         return normalized_sources(context.snapshot())
     paths = (_product_source_paths(root, fileset, row) if fileset is not None
              else (target.relative_to(root).as_posix(),) if target.is_file() else ())
-    return normalized_sources(read_sources(root, paths))
+    sources = read_sources(root, paths)
+    if getattr(runtime, "_blind_witness_state", None):
+        from kernel_blind_witness import project_witness_product
+
+        sources = project_witness_product(runtime, sources, fileset.parent if fileset is not None else None)
+    return normalized_sources(sources)
 
 
 def _bind_partial_done_coverage(runtime, root, parent, fileset, row, *, fresh_worker=False) -> None:
@@ -1985,18 +1990,29 @@ def _bind_partial_done_coverage(runtime, root, parent, fileset, row, *, fresh_wo
 
     editable_originals = row.get("original_test_hashes", ()) if row.get("protect_tests") in {"off", "task"} else ()
 
+    def private_paths():
+        if not getattr(runtime, "_blind_witness_state", None):
+            return ()
+        from kernel_blind_witness import witness_product_ownership
+
+        return witness_product_ownership(runtime).keys()
+
     def snapshot():
         candidate = read_sources(root, tuple(sorted(parent_paths | source_paths(root))))
         # Preserve the parent's bytes for public fixtures written by worker setup.
         for path, overlay in public_overlays.items():
             if path not in editable_originals and candidate[path] == overlay:
                 candidate[path] = original_public_files[path]
+        if getattr(runtime, "_blind_witness_state", None):
+            from kernel_blind_witness import project_witness_product
+
+            return project_witness_product(runtime, candidate, materialized_parent)
         return candidate
 
     runtime._partial_done_coverage = CoverageContext(
         contract, parent, ordered_parent_paths, snapshot, materialized_parent=materialized_parent,
         unchanged_if_public_checks_pass=not contract.changes and unchanged_after_verification(brief, parent_paths),
-        check_writes=track_check_writes(),
+        check_writes=track_check_writes(), private_paths=private_paths,
     )
 
 
@@ -13205,10 +13221,12 @@ def work(d, *, resume=None):
                 return default
 
         _delivery = None
+        if isinstance(src_repo, pathlib.Path):
+            measurement._witness_product_parent = src_repo
         if d.get("_bridge_capture"):
             from kernel_bridge_evidence import CandidateDelivery
 
-            _delivery = CandidateDelivery(d["_bridge_capture"], d)
+            _delivery = CandidateDelivery(d["_bridge_capture"], d, runtime=measurement)
 
             def _remember_public_green(receipts: tuple[str, ...]) -> None:
                 paths = _product_source_paths(root, fileset, d) if multifile else ()
@@ -19040,6 +19058,11 @@ def work(d, *, resume=None):
                                 else (target.relative_to(root).as_posix(),)))
                             _hook_parent_sources = (fileset.parent if multifile else {
                                 target.relative_to(root).as_posix(): str(d.get("parent_src") or "")})
+                            if getattr(measurement, "_blind_witness_state", None):
+                                from kernel_blind_witness import project_witness_product
+
+                                _hook_sources = project_witness_product(
+                                    measurement, _hook_sources, _hook_parent_sources)
                         _hook_candidate_digest = artifact_digest(_hook_sources)
                         _hook_stop, _hook_limit = _hook_wiring_for_run.stop(
                             measurement, source="model", call_id=tool_call_id,

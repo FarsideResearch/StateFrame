@@ -305,7 +305,8 @@ def select_delivery(captures: Sequence[object], exit_reason: str) -> tuple[str |
     captures are oldest first and may start with the starter (index 0). Each needs index, revision,
     and (all optional) green, clean, edited, unscorable, skipped, tests_kept, originals_passed,
     new_tests_passed. Order of preference:
-      1. last_green: the newest capture a full public check passed.
+      1. last_green: the newest capture a full public check passed, including a
+         verified return to the starter after an edit.
       2. latest_collecting: among edited captures whose tests executed, the best executed score
          (ties to the newest). Never older than the newest collecting capture unless a later one is
          strictly worse on an executed check. Captures with no executed evidence rank last.
@@ -326,9 +327,18 @@ def select_delivery(captures: Sequence[object], exit_reason: str) -> tuple[str |
 
     edited = [c for c in ordered if int(_field(c, "index", 0)) > 0 and _field(c, "edited", True)
               and not _field(c, "skipped") and not _field(c, "export_error")]
-    greens = [c for c in edited if _field(c, "green", False)]
-    if greens:
-        return revision(greens[-1]), "last_green"
+    saw_edit = False
+    green = None
+    for capture in ordered:
+        if _field(capture, "export_error"):
+            continue
+        index = int(_field(capture, "index", 0))
+        saw_edit = saw_edit or bool(_field(capture, "edited", index > 0))
+        if (saw_edit and index > 0
+                and _field(capture, "green", False) and not _field(capture, "skipped")):
+            green = capture
+    if green is not None:
+        return revision(green), "last_green"
     clean = [c for c in edited if _field(c, "clean", True)]
     executed = [c for c in clean if not _field(c, "unscorable", False)
                 and _field(c, "tests_kept") is not None]
