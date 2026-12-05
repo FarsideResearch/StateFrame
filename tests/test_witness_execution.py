@@ -160,6 +160,40 @@ def test_setup_defects_do_not_supply_credit_or_product_reds(rail, source, messag
 
 
 @pytest.mark.host_sandbox
+@pytest.mark.parametrize(("imports", "expression", "exception"), [
+    ("from importlib.util import source_from_cache", 'source_from_cache("fixture.py")', "ValueError"),
+    ("from zipimport import zipimporter", 'zipimporter("absent-fixture.zip")', "ZipImportError"),
+], ids=["importlib-cache", "zip-import"])
+@pytest.mark.parametrize("product_call", [False, True], ids=["generated-setup", "product-call"])
+def test_frozen_interpreter_frames_preserve_the_reached_source(
+        rail, monkeypatch, imports, expression, exception, product_call):
+    import kernel_done_deferral
+
+    monkeypatch.setenv("STATEFRAME_DONE_DEFERRAL", "on")
+    if product_call:
+        rail.product.write_text(f"{imports}\ndef result():\n    return {expression}\n", encoding="utf-8")
+        source = "from sample import result\ndef test_O1_behavior():\n    assert result()\n"
+    else:
+        source = f"{imports}\ndef test_O1_behavior():\n    assert {expression}\n"
+    node = rail.add("O1", source)
+    rail.refresh()
+    receipt, = _executions(rail)
+    assert receipt["node_id"] == node
+    assert exception in receipt["observation"]
+    assert "<frozen " not in receipt["observation"]
+    assert len(receipt["observation"]) <= 600
+    assert not _credited(rail, "O1")
+    deferred = kernel_done_deferral.decide(rail.runtime, rail.runtime.journal)
+    if product_call:
+        assert receipt["outcome"] == "product_red"
+        assert "sample/__init__.py:3" in receipt["observation"]
+        assert deferred == {"reds": [receipt["receipt_id"]], "clauses": []}
+    else:
+        assert receipt["outcome"] == "setup_error"
+        assert deferred is None
+
+
+@pytest.mark.host_sandbox
 def test_exact_pass_is_credited_and_rechecked_after_product_change(rail):
     node = rail.add("O1", "from sample import result\n"
                     "def test_O1_behavior():\n    assert result() == 0\n")

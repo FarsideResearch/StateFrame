@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.5 (2026-12-05)
+
+- Preserve pytest witness failure attribution when a traceback passes through a frozen Python standard-library module. Product exceptions retain their project source, and witness setup errors retain their check attribution.
+
 ## 0.12.4 (2026-12-05)
 
 - Exclude StateFrame-generated witness test files from the selected delivery candidate when their recorded origin and contents match. This applies to submitted results, fallback patches, and in-place application. StateFrame still runs witness checks during verification and keeps their results with the run.

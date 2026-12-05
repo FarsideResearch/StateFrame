@@ -78,6 +78,11 @@ exclude verification-only changes from delivery. A test's path or filename
 alone does not establish its origin. Review project test edits in the patch
 before applying it.
 
+Witness failure attribution uses the source reached in the traceback.
+StateFrame skips Python's frozen standard-library frames when their
+interpreter provenance can be verified. Setup and collection errors are
+recorded with the generated check when that is where the exception originates.
+
 When delivery falls back to a checkpoint, the patch can omit edits outside the
 selected file set. This can include tests added during the run that are outside
 the checkpoint's declared visible checks. A verified return to the starting
