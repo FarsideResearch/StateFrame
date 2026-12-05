@@ -118,6 +118,23 @@ _CAP_PROVENANCE_ORDER = ("calibrated", "transport", "provider_retry", "caller")
 
 
 @dataclass(frozen=True)
+class PromptLimitDiagnostic:
+    measured_tokens: int
+    token_limit: int
+    method: str
+
+    def __post_init__(self) -> None:
+        if (type(self.measured_tokens) is not int or type(self.token_limit) is not int
+                or not 0 < self.token_limit < self.measured_tokens <= (1 << 53) - 1
+                or self.method not in ("calibrated_bytes", "tokenize")):
+            raise ValueError("invalid prompt limit diagnostic")
+
+    def document(self) -> dict[str, object]:
+        return {"measured_tokens": self.measured_tokens, "token_limit": self.token_limit,
+                "method": self.method}
+
+
+@dataclass(frozen=True)
 class Suspension:
     reason_code: ReasonCode
     logical_request_id: str
@@ -135,6 +152,7 @@ class Suspension:
     detail: str = ""
     cap_provenance: tuple[str, ...] = ()
     preparation_reason: ReasonCode | None = None
+    prompt_limit_diagnostic: PromptLimitDiagnostic | None = None
 
     def validate(self) -> None:
         if (type(self.floor_bytes) is not int or self.floor_bytes < 0
@@ -171,6 +189,11 @@ class Suspension:
                            for limit in self.violated_limits)
                 or len(set(self.violated_limits)) != len(self.violated_limits)):
             raise ValueError("invalid suspension violated limits")
+        if self.prompt_limit_diagnostic is not None and (
+            not isinstance(self.prompt_limit_diagnostic, PromptLimitDiagnostic)
+            or "prompt_tokens" not in self.violated_limits
+        ):
+            raise ValueError("invalid suspension prompt limit diagnostic")
         for digest in (self.snapshot_digest, self.active_obligation_digest):
             if (not isinstance(digest, str) or len(digest) != 64
                     or any(c not in "0123456789abcdef" for c in digest)):
@@ -198,7 +221,9 @@ class Suspension:
                 "floor_bytes": self.floor_bytes, "cap": self.cap,
                 "section_breakdown": dict(self.section_breakdown), "detail": self.detail,
                 **({"preparation_reason": self.preparation_reason.value} if self.preparation_reason else {}),
-                **({"cap_provenance": list(self.cap_provenance)} if self.cap_provenance else {})}
+                **({"cap_provenance": list(self.cap_provenance)} if self.cap_provenance else {}),
+                **({"prompt_limit_diagnostic": self.prompt_limit_diagnostic.document()}
+                   if self.prompt_limit_diagnostic is not None else {})}
 
     @classmethod
     def from_document(cls, value: Mapping[str, object]) -> Suspension:
@@ -207,6 +232,12 @@ class Suspension:
         if "preparation_reason" in fields:
             fields["preparation_reason"] = ReasonCode(fields["preparation_reason"])
         fields["violated_limits"] = tuple(fields["violated_limits"])
+        diagnostic = fields.pop("prompt_limit_diagnostic", None)
+        if "prompt_tokens" in fields["violated_limits"] and isinstance(diagnostic, dict):
+            try:
+                fields["prompt_limit_diagnostic"] = PromptLimitDiagnostic(**diagnostic)
+            except (TypeError, ValueError):
+                pass  # The optional report cannot invalidate the durable stop.
         fields["section_breakdown"] = tuple(dict(fields.get("section_breakdown", {})).items())
         if "cap_provenance" in fields:
             provenance = fields["cap_provenance"]

@@ -2,6 +2,7 @@
 
 | Message (or symptom) | Meaning | Fix |
 |---|---|---|
+| `request fit` reports too many estimated prompt tokens | Preparation stopped before sending under a calibrated token estimate. | Check the prompt limit and tokenizer configuration. The JSON run summary records the measured limit when available. |
 | `[stateframe] ... failed` or `[stateframe] ... OFF` | An engine component failed or is unavailable; the rest of the line names the component and reason. | Inspect the named error and component settings. Liveness receipt failures say `liveness census receipt` in the diagnostic. |
 | `[stateframe] problems: unknown (problems file unreadable: ...)` | The problems diagnostics file could not be read, so its cause counters are unknown rather than clean zeros. The summary exposes only the exception class, not its message. | Restore access to the run's `problems.jsonl` and inspect the reported exception class. |
 | `[stateframe] problem diagnostics incomplete: reason log reported ... self-errors` | The reason logger reported failures while recording diagnostics. Existing cause counts keep their meanings, but some causes may be missing; this does not change the run outcome. | Check write access to the run's problems diagnostics file and review the available cause rows. |

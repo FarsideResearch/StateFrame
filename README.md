@@ -119,6 +119,9 @@ For a hosted OpenAI-compatible endpoint, explicitly enable remote access with
 For strict endpoints, see [provider settings](docs/guide/running.md#hosted-and-openai-compatible-endpoints)
 for separate solver and side-call reasoning settings and context limits.
 
+If a required-source request stops before sending, the run summary reports the measured
+limit when available. See [troubleshooting](docs/guide/troubleshooting.md#troubleshooting).
+
 Finished runs trim checkpoints and run environments by default; preview older storage with `stateframe gc` and see [run storage](docs/guide/storage.md) for recovery and cleanup options.
 
 This excerpt comes from a local-model run with a 33,344-token prompt budget. Local paths and the startup banner are omitted.

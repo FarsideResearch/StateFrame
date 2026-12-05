@@ -38,7 +38,7 @@ if __package__:
         render_assignment,
     )
     from .kernel_working_set_snapshot import PreparationSnapshot
-    from .kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
+    from .kernel_working_set_stop import MandatoryEnvelopeProof, PromptLimitDiagnostic, ReasonCode
 else:
     from kernel_stateframe_message_layout import TASK_MESSAGE_REFERENCE, is_working_note
     import kernel_working_set_allocator as core
@@ -57,7 +57,7 @@ else:
         render_assignment,
     )
     from kernel_working_set_snapshot import PreparationSnapshot
-    from kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
+    from kernel_working_set_stop import MandatoryEnvelopeProof, PromptLimitDiagnostic, ReasonCode
 
 if TYPE_CHECKING:
     if __package__:
@@ -160,6 +160,7 @@ class Blocked:
     proof: MandatoryEnvelopeProof | None = None
     detail: str = ""
     assignment_digest: str = ""
+    prompt_limit_diagnostic: PromptLimitDiagnostic | None = None
 
 
 Measure = Callable[[bytes], Measurement | tuple[int, int, str]]

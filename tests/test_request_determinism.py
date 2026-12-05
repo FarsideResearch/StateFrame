@@ -2419,35 +2419,42 @@ def test_main_loop_parallel_author_latency_preserves_solver_bytes(tmp_path, monk
     assert runs[0] == runs[1] == runs[2]
 
 
-@pytest.mark.host_sandbox
-def test_bundled_examples_send_identical_bytes_with_fixed_seed(tmp_path, monkeypatch):
+def _assert_bundled_example_determinism(tmp_path, monkeypatch, example):
     monkeypatch.setenv("SF_LAB_DETFIX3", "on")
-    saw_applied_edit = False
-    for example, task in EXAMPLES.items():
-        work = tmp_path / example
-        first_hashes, first_requests, first_capture_events = _run_scripted_example(
-            monkeypatch, example, task, work / "run-a")
-        second_hashes, second_requests, second_capture_events = _run_scripted_example(
-            monkeypatch, example, task, work / "run-b")
-        observer_hashes, observer_requests, observer_capture_events = _run_scripted_example(
-            monkeypatch, example, task, work / "run-o", observer=True)
-        _assert_same_send_hashes(first_hashes, second_hashes)
-        _assert_same_send_hashes(first_hashes, observer_hashes)
-        assert len(first_requests) == len(first_hashes)
-        assert len(second_requests) == len(second_hashes)
-        assert len(observer_requests) == len(observer_hashes)
-        # Two sends of one run share the cacheable prefix: same system message, and a tool
-        # list that only grows. A second send in one step (its own request_id) included.
-        assert len(first_requests) > 1
-        assert _cached_prefix_problems(first_requests) == [], example
-        assert first_capture_events == second_capture_events == 0
-        assert observer_capture_events > 0, (
-            f"{example} did not emit the observer checkpoint journal event"
+    task = EXAMPLES[example]
+    work = tmp_path / example
+    first_hashes, first_requests, first_capture_events = _run_scripted_example(
+        monkeypatch, example, task, work / "run-a")
+    second_hashes, second_requests, second_capture_events = _run_scripted_example(
+        monkeypatch, example, task, work / "run-b")
+    observer_hashes, observer_requests, observer_capture_events = _run_scripted_example(
+        monkeypatch, example, task, work / "run-o", observer=True)
+    _assert_same_send_hashes(first_hashes, second_hashes)
+    _assert_same_send_hashes(first_hashes, observer_hashes)
+    assert len(first_requests) == len(first_hashes)
+    assert len(second_requests) == len(second_hashes)
+    assert len(observer_requests) == len(observer_hashes)
+    # Two sends of one run share the cacheable prefix: same system message, and a tool
+    # list that only grows. A second send in one step (its own request_id) included.
+    assert len(first_requests) > 1
+    assert _cached_prefix_problems(first_requests) == [], example
+    assert first_capture_events == second_capture_events == 0
+    assert observer_capture_events > 0, (
+        f"{example} did not emit the observer checkpoint journal event"
+    )
+    if example == "discount_bug":
+        assert any(_has_applied_edit_in_frame(request) for request in first_requests), (
+            "no send rendered an APPLIED edit receipt in its request frame"
         )
-        saw_applied_edit = saw_applied_edit or any(
-            _has_applied_edit_in_frame(request) for request in first_requests
-        )
-    assert saw_applied_edit, "no send rendered an APPLIED edit receipt in its request frame"
+
+
+# The site and report have independent stock guard modules so xdist can schedule them separately.
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize(
+    "example", [example for example in EXAMPLES if example not in {"tiny_site", "brief_to_report"}],
+)
+def test_bundled_examples_send_identical_bytes_with_fixed_seed(example, tmp_path, monkeypatch):
+    _assert_bundled_example_determinism(tmp_path, monkeypatch, example)
 
 
 @pytest.mark.host_sandbox

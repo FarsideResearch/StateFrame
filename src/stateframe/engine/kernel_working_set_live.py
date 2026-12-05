@@ -281,7 +281,8 @@ def _blocked(runtime, snapshot, result, *, cap_provenance: tuple[str, ...] = ())
                          else recovery[result.reason]), floor_bytes=result.floor_bytes,
         cap=result.cap, section_breakdown=result.section_breakdown, detail=detail,
         cap_provenance=cap_provenance,
-        preparation_reason=result.reason if reason is not result.reason else None)
+        preparation_reason=result.reason if reason is not result.reason else None,
+        prompt_limit_diagnostic=result.prompt_limit_diagnostic if "prompt_tokens" in limits else None)
     suspend(runtime, suspension)
     raise AssertionError("working-set suspension requires an enabled allocator")
 

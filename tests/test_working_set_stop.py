@@ -82,6 +82,59 @@ def test_non_floor_validation_and_roundtrip(reason):
         stop.Suspension.from_document({**document, "reason_code": "UNKNOWN"})
 
 
+def test_prompt_diagnostic_roundtrip_and_legacy_omission():
+    value = replace(suspension(), reason_code=stop.ReasonCode.PREPARATION_CONTRACT_FAILURE,
+                    proof=None, minimum_policy_candidate_ref=None, violated_limits=("prompt_tokens",))
+    assert "prompt_limit_diagnostic" not in value.document()
+    assert stop.Suspension.from_document(value.document()) == value
+    diagnosed = replace(value, prompt_limit_diagnostic=stop.PromptLimitDiagnostic(61_834, 40_000, "calibrated_bytes"))
+    assert stop.Suspension.from_document(json.loads(json.dumps(diagnosed.document()))) == diagnosed
+    malformed = diagnosed.document()
+    malformed["prompt_limit_diagnostic"]["method"] = "private content sentinel"
+    assert stop.Suspension.from_document(malformed) == value
+    with pytest.raises(ValueError, match="prompt limit"):
+        replace(diagnosed, violated_limits=("serialized_bytes",)).validate()
+
+
+@pytest.mark.parametrize("method,label", (("calibrated_bytes", "estimated"), ("tokenize", "tokenizer-counted")))
+def test_cli_formats_prompt_and_byte_limits(method, label):
+    from stateframe.cli import _request_fit_rows
+
+    terminal = {"suspension": {
+        "violated_limits": ["prompt_tokens", "serialized_bytes"],
+        "floor_bytes": 141_237, "cap": 98_400,
+        "prompt_limit_diagnostic": {"measured_tokens": 61_834, "token_limit": 40_000, "method": method},
+        "detail": "private content sentinel",
+    }}
+    assert _request_fit_rows(terminal) == [
+        ("request fit", "141,237 serialized bytes exceed the 98,400-byte limit"),
+        ("request fit", f"61,834 {label} prompt tokens exceed the 40,000-token limit"),
+    ]
+
+
+@pytest.mark.parametrize("prompt", [
+    None, "private content sentinel", {"measured_tokens": 2, "token_limit": 1},
+    {"measured_tokens": True, "token_limit": 1, "method": "tokenize"},
+    {"measured_tokens": 5, "token_limit": "4", "method": "tokenize"},
+    {"measured_tokens": 5, "token_limit": 5, "method": "tokenize"},
+    {"measured_tokens": 5, "token_limit": 3, "method": "private content sentinel"},
+    {"measured_tokens": 5, "token_limit": 3, "method": "verified_byte_bound"},
+    {"measured_tokens": 1 << 54, "token_limit": 3, "method": "tokenize"},
+    {"measured_tokens": 5, "token_limit": 3, "method": "tokenize", "raw": "private content sentinel"},
+])
+def test_cli_ignores_malformed_fit_diagnostics(prompt):
+    from stateframe.cli import _request_fit_rows
+
+    assert _request_fit_rows({"suspension": {
+        "violated_limits": ["prompt_tokens", "serialized_bytes"],
+        "floor_bytes": "private content sentinel", "cap": False,
+        "prompt_limit_diagnostic": prompt,
+    }}) == []
+    assert _request_fit_rows({"suspension": {"violated_limits": "serialized_bytes"}}) == []
+    assert _request_fit_rows({"suspension": {
+        "violated_limits": ["serialized_bytes"], "floor_bytes": 1 << 54, "cap": 10,
+    }}) == []
+
 @pytest.mark.parametrize("reason", (None, *NON_FLOOR_REASONS))
 def test_order_and_failed_durable_emit(tmp_path, monkeypatch, reason):
     value = suspension() if reason is None else replace(suspension(), reason_code=reason,
