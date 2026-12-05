@@ -44,7 +44,8 @@ stateframe run --repo examples/discount_bug \
 
 Open `final.diff` in the run directory to review the result. Add `--apply-changes`
 to apply a passing submission to your repository. The run records the results
-of any witness checks it generated during verification.
+of any witness checks it generated during verification. A witness failure
+can include the file and line reached by the check.
 
 ## Try subframes (optional)
 

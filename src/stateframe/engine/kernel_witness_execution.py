@@ -414,9 +414,14 @@ def obligation_outcome(verdicts: Sequence[WitnessVerdict]) -> str:
 
 def _pytest_child(selector, root, result_prefix, construction_prefix, retain_product_frame=""):
     """Run inside the check sandbox with only pytest and the project's imports."""
+    import _imp
     import json
+    import sys
     import traceback
+    from functools import cache
+    from importlib.machinery import ModuleSpec
     from pathlib import Path
+    from types import CodeType, ModuleType
 
     import pytest
 
@@ -425,6 +430,35 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
     selected = []
     phases = {}
     failures = {}
+    get_frozen_object = getattr(_imp, "get_frozen_object", None)
+
+    @cache
+    def frozen_code_objects(name):
+        if get_frozen_object is None:
+            return frozenset()
+        try:
+            pending = [get_frozen_object(name)]
+        except ImportError:
+            return frozenset()
+        codes = set()
+        while pending:
+            code = pending.pop()
+            codes.add((code.co_filename, code))
+            pending.extend(child for child in code.co_consts if type(child) is CodeType)
+        return codes
+
+    def interpreter_frame(frame):
+        code = frame.f_code
+        if not code.co_filename.startswith("<frozen "):
+            return False
+        spec = frame.f_globals.get("__spec__")
+        if type(spec) is not ModuleSpec or spec.origin != "frozen" or type(spec.name) is not str:
+            return False
+        if spec.name.partition(".")[0] not in sys.stdlib_module_names:
+            return False
+        module = sys.modules.get(spec.name)
+        return (type(module) is ModuleType and module.__dict__ is frame.f_globals
+                and (code.co_filename, code) in frozen_code_objects(spec.name))
 
     class Observation:
         @pytest.hookimpl(trylast=True)
@@ -452,6 +486,9 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
                 if (phase == "call" and frame.f_globals.get("__name__") in {"unittest.case", "unittest.async_case"}
                         and frame.f_code.co_name in {"_callSetUp", "_callTearDown", "_callCleanup"}):
                     phase = "setup" if frame.f_code.co_name == "_callSetUp" else "teardown"
+                # The interpreter's virtual filename has no worktree path.
+                if interpreter_frame(frame):
+                    continue
                 path = Path(frame.f_code.co_filename)
                 path = (root / path).resolve()
                 origin = path
