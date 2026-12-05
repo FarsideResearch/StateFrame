@@ -40,6 +40,12 @@ stateframe run --repo examples/discount_bug \
 
 `authored` also lets a run submit helper units for sandboxed validation. Network and write access need separate `--mutation-network` and `--mutation-write` grants. See the [mutation units guide](docs/guide/mutations.md) for the available controls and limits.
 
+## Review or apply a result
+
+Open `final.diff` in the run directory to review the result. Add `--apply-changes`
+to apply a passing submission to your repository. The run records the results
+of any witness checks it generated during verification.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:

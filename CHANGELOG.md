@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.4 (2026-12-05)
+
+- Exclude StateFrame-generated witness test files from the selected delivery candidate when their recorded origin and contents match. This applies to submitted results, fallback patches, and in-place application. StateFrame still runs witness checks during verification and keeps their results with the run.
+- Preserve an empty `final.diff` when checkpoint fallback selects a verified return to the starting files after an edit.
+
 ## 0.12.3 (2026-12-05)
 
 - Strict OpenAI-compatible providers can use `REACT_SIDE_CALL_REASONING_EFFORT=none` for side calls while the main solver uses its own reasoning effort. When unset, side calls inherit `REACT_REASONING_EFFORT`.

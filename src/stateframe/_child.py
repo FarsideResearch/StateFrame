@@ -1329,7 +1329,7 @@ def install_compact_capture(parent: Path) -> None:
         path = parent / rel
         return path.read_bytes() if path.is_file() and not path.is_symlink() else None
 
-    def capture_candidate(destination, root, row, proposals):
+    def capture_candidate(destination, root, row, proposals, *, private_witnesses=None):
         if not destination:
             return
         folder = Path(destination).resolve()
@@ -1345,9 +1345,14 @@ def install_compact_capture(parent: Path) -> None:
                 continue
             name = rel.as_posix()
             data = path.read_bytes()
+            expected = private_witnesses.get(name) if private_witnesses else None
+            if expected is not None and hashlib.sha256(data).hexdigest() == expected:
+                continue
             if name in declared or parent_bytes(name) != data:
                 files[name] = data
         tracked = declared | set(row.get("original_test_hashes", ()))
+        if private_witnesses:
+            tracked.difference_update(name for name, sha in private_witnesses.items() if sha is None)
         deleted = sorted(name for name in tracked if parent_bytes(name) is not None
                          and not (root / name).exists())
         target = str(row.get("path") or "")

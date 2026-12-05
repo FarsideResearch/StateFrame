@@ -11,11 +11,13 @@ legacy obligation gate and compare solver requests across trees.
 from __future__ import annotations
 
 import json
+import runpy
 from dataclasses import replace
 from pathlib import Path
 
 import enginecheck
 import pytest
+from _journal import delivery_events
 from test_done_deferral import (
     EDIT,
     _base_without_revision,
@@ -40,6 +42,7 @@ DEFERRAL_SWITCH = "STATEFRAME_DONE_DEFERRAL"
 # Integration tip before done deferral counted delivered reds.
 BASE = "f85de6e6"
 SUITE = _step("run_tests", target="tests")
+SIGNED_SUM_BUG = "return abs(a + b)"
 REPAIR = _step("str_replace", path="pkg/core.py",
                old_str='if a < 0:\n        raise ValueError("negative operand")\n    return a + b',
                new_str="return a + b")
@@ -47,25 +50,28 @@ REFUSAL = b"DONE REFUSED: blind acceptance witnesses are incomplete"
 
 
 def _red_then(tmp_path: Path, decoupled: str, *tail: dict,
-              base: Path | None = None) -> enginecheck.Scenario:
+              base: Path | None = None, starter: str = "return a + b",
+              apply_changes: bool = False) -> enginecheck.Scenario:
     """Deliver the O1 red in a full-suite result, then play ``tail``.
 
     Decoupled witnesses author after the first changed public green. The coupled
     path authors after extraction and needs spec obligations on, since decoupled
     witnesses stand down while obligations are on.
     """
+    edit = {**EDIT, "arguments": {**EDIT["arguments"], "old_str": starter}}
     if decoupled == "on":
-        steps = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, SUITE, *tail]
+        steps = [EXTRACTION, PUBLIC_CHECK, edit, AUTHOR, SUITE, *tail]
         obligations = "off"
     else:
-        steps = [EXTRACTION, AUTHOR, PUBLIC_CHECK, EDIT, SUITE, *tail]
+        steps = [EXTRACTION, AUTHOR, PUBLIC_CHECK, edit, SUITE, *tail]
         obligations = "on"
     tmp_path.mkdir(parents=True, exist_ok=True)
-    scenario = _scenario(tmp_path, steps, starter="return a + b", obligations=obligations)
+    scenario = _scenario(tmp_path, steps, starter=starter, obligations=obligations)
     _set_profile_switch(scenario, DEFERRAL_SWITCH, decoupled)
     if base is not None:
         _keep_base_switches(scenario, base)
-    return replace(scenario, switches={WITNESS_SWITCH: decoupled})
+    cli_args = (*scenario.cli_args, "--apply-changes") if apply_changes else scenario.cli_args
+    return replace(scenario, switches={WITNESS_SWITCH: decoupled}, cli_args=cli_args)
 
 
 def _use_base(monkeypatch, tmp_path: Path, tmp_path_factory) -> Path:
@@ -85,6 +91,24 @@ def _decoupled_done(trace: enginecheck.Trace) -> dict:
     return at_done[-1]
 
 
+def _assert_repaired_delivery(trace: enginecheck.Trace, scenario: enginecheck.Scenario) -> None:
+    starter_path = trace.run_dir.parent / "starter-core.py"
+    starter_path.write_bytes(scenario.files["pkg/core.py"])
+    assert runpy.run_path(str(starter_path))["add"](-4, 1) == 3
+    product = trace.repo / "pkg/core.py"
+    assert runpy.run_path(str(product))["add"](-4, 1) == -3
+    assert product.read_bytes() == b"def add(a, b):\n    return a + b\n"
+    authored, = _events(trace, "blind_witness_authored")
+    witness_path = authored["path"]
+    patch = (trace.run_dir / "final.diff").read_bytes()
+    assert b"-    return abs(a + b)\n+    return a + b\n" in patch
+    assert witness_path.encode() not in patch
+    assert not (trace.repo / witness_path).exists()
+    summary = json.loads((trace.run_dir / "summary.json").read_bytes())
+    assert summary["candidate_files_written"] == ["pkg/core.py"]
+    assert summary["applied_in_place"] == ["pkg/core.py"]
+
+
 # --- decoupled on -----------------------------------------------------------------
 
 @pytest.mark.host_sandbox
@@ -102,7 +126,10 @@ def test_on_before_accepts_the_first_done_after_a_delivered_red(tmp_path, tmp_pa
 
 @pytest.mark.host_sandbox
 def test_on_after_defers_the_first_done_then_accepts_the_repair(tmp_path):
-    trace = enginecheck.run(_red_then(tmp_path, "on", DONE, REPAIR, SUITE, DONE), tmp_path / "run")
+    scenario = _red_then(
+        tmp_path, "on", DONE, REPAIR, SUITE, DONE, starter=SIGNED_SUM_BUG, apply_changes=True
+    )
+    trace = enginecheck.run(scenario, tmp_path / "run")
     assert trace.exit_code == 0, trace.output
     delivered, reshown = _events(trace, "witness_red_delivered")
     assert delivered["obligation_id"] == "O1"
@@ -112,13 +139,17 @@ def test_on_after_defers_the_first_done_then_accepts_the_repair(tmp_path):
     at_done = _decoupled_done(trace)
     assert at_done["open_ids"] == []
     assert _result(trace.run_dir) == "SUBMITTED", trace.output
+    _assert_repaired_delivery(trace, scenario)
 
 
 @pytest.mark.host_sandbox
 def test_on_refuses_both_done_calls_until_the_delivered_red_is_repaired(tmp_path):
     # Let an early submit reach the receipt assertions on an older engine.
     after_refusals = [{**step, "required": False} for step in (REPAIR, SUITE, DONE)]
-    trace = enginecheck.run(_red_then(tmp_path, "on", DONE, DONE, *after_refusals), tmp_path / "run")
+    scenario = _red_then(
+        tmp_path, "on", DONE, DONE, *after_refusals, starter=SIGNED_SUM_BUG, apply_changes=True
+    )
+    trace = enginecheck.run(scenario, tmp_path / "run")
     assert trace.exit_code == 0, trace.output
     deferrals = _events(trace, "done_deferred")
     deliveries = _events(trace, "witness_red_delivered")
@@ -135,6 +166,35 @@ def test_on_refuses_both_done_calls_until_the_delivered_red_is_repaired(tmp_path
     assert _decoupled_done(trace)["open_ids"] == []
     assert REFUSAL not in b"".join(trace.requests)
     assert _result(trace.run_dir) == "SUBMITTED", trace.output
+    _assert_repaired_delivery(trace, scenario)
+
+
+@pytest.mark.host_sandbox
+def test_repair_to_parent_does_not_export_the_superseded_witness_red(tmp_path):
+    starter = "return a + b"
+    rewind = _step(
+        "str_replace", path="pkg/core.py", old_str=EDIT["arguments"]["new_str"], new_str=starter,
+    )
+    scenario = _red_then(tmp_path, "on", DONE, rewind, SUITE, DONE, starter=starter, apply_changes=True)
+    trace = enginecheck.run(scenario, tmp_path / "run")
+    deferred, = _events(trace, "done_deferred")
+    assert deferred["reds"]
+    assert _events(trace, "witness_repair_verified")
+    assert _decoupled_done(trace)["open_ids"] == []
+    assert not _events(trace, "done_submission_stored")
+    assert _result(trace.run_dir) != "SUBMITTED"
+    assert any(row["reason"] == "no_product_edit" for row in _events(trace, "final_product_no_candidate"))
+    assert (trace.repo / "pkg/core.py").read_bytes() == scenario.files["pkg/core.py"]
+    authored, = _events(trace, "blind_witness_authored")
+    assert not (trace.repo / authored["path"]).exists()
+    summary = json.loads((trace.run_dir / "summary.json").read_bytes())
+    assert summary.get("applied_in_place", []) == []
+    assert (trace.run_dir / "final.diff").read_bytes() == b""
+    assert summary["candidate_files_written"] == []
+    receipt, = delivery_events(trace.run_dir)
+    assert receipt["selection_reason"] == "last_green"
+    assert receipt["check_receipt_id"]
+    assert receipt["diff_bytes"] == 0
 
 
 # --- decoupled off ----------------------------------------------------------------
@@ -143,7 +203,10 @@ def test_on_refuses_both_done_calls_until_the_delivered_red_is_repaired(tmp_path
 @pytest.mark.parametrize("tree", ["before", "after"])
 def test_off_refuses_while_red_and_accepts_the_repair(tmp_path, tmp_path_factory, monkeypatch, tree):
     base = _use_base(monkeypatch, tmp_path, tmp_path_factory) if tree == "before" else None
-    scenario = _red_then(tmp_path, "off", DONE, REPAIR, SUITE, DONE, base=base)
+    starter = SIGNED_SUM_BUG if tree == "after" else "return a + b"
+    scenario = _red_then(
+        tmp_path, "off", DONE, REPAIR, SUITE, DONE, base=base, starter=starter, apply_changes=tree == "after"
+    )
     trace = enginecheck.run(scenario, tmp_path / "run")
     assert trace.exit_code == 0, trace.output
     assert _events(trace, "witness_red_delivered")
@@ -152,6 +215,8 @@ def test_off_refuses_while_red_and_accepts_the_repair(tmp_path, tmp_path_factory
     assert len(_events(trace, "done_submit_requested")) == 1
     assert _index(trace, "spec_obligation_gate_refused") < _index(trace, "done_submit_requested")
     assert _result(trace.run_dir) == "SUBMITTED", trace.output
+    if tree == "after":
+        _assert_repaired_delivery(trace, scenario)
 
 
 def _with_current_witness_header(request: bytes) -> bytes:

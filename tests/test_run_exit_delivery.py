@@ -171,6 +171,50 @@ def test_retained_public_pass_is_bound_to_candidate_bytes(tmp_path):
         retained_green_receipt(capture)
 
 
+@pytest.mark.parametrize("score_captures", [False, True])
+@pytest.mark.parametrize(
+    ("checked", "expected_revision", "expected_files", "expected_reason", "expected_receipt"),
+    [
+        (("edit", "return"), "0002.json", {}, "last_green", "return"),
+        (("edit",), "0001.json", {"value.py": b"VALUE = 2\n"}, "last_green", "edit"),
+        (("starter",), "0001.json", {"value.py": b"VALUE = 2\n"}, "latest_collecting", None),
+    ],
+)
+def test_run_exit_orders_green_captures_by_when_the_check_ran(
+        tmp_path, monkeypatch, score_captures, checked, expected_revision,
+        expected_files, expected_reason, expected_receipt):
+    monkeypatch.setenv("STATEFRAME_WORKSPACE_OBJECTS", "off")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    value = repo / "value.py"
+    starter = "VALUE = 1\n"
+    value.write_text(starter)
+    run = tmp_path / "run"
+    work = workcopy.create(repo, tmp_path / "workspace")
+    delivery = CandidateDelivery(str(run / "worker" / "candidates"), {
+        "path": value.name, "files": {value.name: {}}, "parent_src": starter,
+    })
+
+    def capture(label, changed):
+        if label in checked:
+            delivery.remember(work.copy, (label,), changed)
+        else:
+            delivery.capture(work.copy, 0)
+
+    capture("starter", 0)
+    candidate_path = work.copy / value.name
+    candidate_path.write_text("VALUE = 2\n")
+    capture("edit", 1)
+    candidate_path.write_text(starter)
+    capture("return", 0)
+    delivery.publish(work.copy, 0, accepted=False)
+
+    assert runner._select_run_exit_candidate(
+        run, work, {"best_checkpoint": "on"}, {}, "budget_exhausted", lambda _: None,
+        test_runner=None, score_captures=score_captures,
+    ) == (expected_files, expected_revision, expected_reason, expected_receipt)
+
+
 @pytest.mark.host_sandbox
 def test_composed_turn_limit_delivers_the_last_applied_edit(tmp_path, monkeypatch):
     from test_best_checkpoint import _e2e_profile

@@ -47,16 +47,23 @@ def retained_green_receipt(capture: Path) -> str | None:
 class CandidateDelivery:
     """Retain passing proposals and publish the selected tree at the normal final index."""
 
-    def __init__(self, destination: str, row: dict):
+    def __init__(self, destination: str, row: dict, *, runtime: object = None):
         self.destination = destination
         self.row = row
+        self.runtime = runtime
         self.next_index = 0
         self.green: tuple[int, tuple[str, ...], int] | None = None
         self.fields: dict[str, object] = {}
 
     def capture(self, root: Path, minimum_index: int) -> int:
         index = max(self.next_index, minimum_index)
-        capture_candidate(self.destination, root, self.row, index)
+        options = {}
+        if getattr(self.runtime, "_blind_witness_state", None):
+            from kernel_blind_witness import witness_product_ownership
+
+            if owned := witness_product_ownership(self.runtime):
+                options["private_witnesses"] = owned
+        capture_candidate(self.destination, root, self.row, index, **options)
         self.next_index = index + 1
         return index
 
@@ -127,7 +134,8 @@ class CandidateDelivery:
         return index
 
 
-def capture_candidate(destination: str, root: Path, row: dict, proposals: int) -> None:
+def capture_candidate(destination: str, root: Path, row: dict, proposals: int, *,
+                      private_witnesses: Mapping[str, str | None] | None = None) -> None:
     if not destination:
         return
     folder = Path(destination).resolve()
@@ -135,7 +143,8 @@ def capture_candidate(destination: str, root: Path, row: dict, proposals: int) -
         from kernel_workspace_candidate import ProposalCapture
 
         run = folder.parent.parent
-        ProposalCapture(run, run / "parent", compact=False)(destination, root, row, proposals)
+        ProposalCapture(run, run / "parent", compact=False)(
+            destination, root, row, proposals, private_witnesses=private_witnesses)
         return
     poc = Path(__file__).parent.resolve()
     if folder.is_relative_to(root.resolve()) or any(
@@ -151,7 +160,11 @@ def capture_candidate(destination: str, root: Path, row: dict, proposals: int) -
         if path.is_symlink():
             raise ValueError("candidate evidence cannot replay symlinks")
         if path.is_file():
-            files[str(relative)] = path.read_bytes()
+            name = relative.as_posix()
+            data = path.read_bytes()
+            expected = private_witnesses.get(name) if private_witnesses else None
+            if expected is None or hashlib.sha256(data).hexdigest() != expected:
+                files[name] = data
     sources = {name: data.decode("utf-8", errors="replace")
                for name, data in files.items() if name.endswith(".py")}
     if row.get("files") is not None:
