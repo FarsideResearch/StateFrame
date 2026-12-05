@@ -2432,7 +2432,7 @@ def _viable_pair_request_fits(
         )
     tokens, method = meter.measure(body)
     byte_limit, prompt_limit = _lean_request_limits(
-        body, FREE_STAGE, exact_tokenizer=method == "tokenize",
+        body, FREE_STAGE, exact_tokenizer=method == "tokenize", meter=meter,
     )
     budget = getattr(capture, "request_budget_final_wire", None) or {}
     limits = getattr(capture, "_capacity_retry_limits", None)
@@ -2452,10 +2452,12 @@ def _viable_pair_working_set_fits(runtime, capture, body, source_plan, meter) ->
     from kernel_cache_layout_candidate import compose_stable_guidance, final_layout_mode
     from kernel_greenfact import GREENFACT_TEXT
     from kernel_launch_identity_cost import reasoning_profile
+    from kernel_request_diet import provider_bytes_per_token
     from kernel_working_set_live import (
         STABLE_FIRST_ENV,
         _source_plan_with_deferred_omissions,
         live_measure,
+        working_set_limits,
     )
     from kernel_working_set_prepare import _layout_candidates, _violations
     from kernel_working_set_render import propose_slots
@@ -2481,6 +2483,10 @@ def _viable_pair_working_set_fits(runtime, capture, body, source_plan, meter) ->
     )
     if not isinstance(snapshot, PreparationSnapshot):
         return False
+    ratio = provider_bytes_per_token(meter, body)
+    if ratio is not None:
+        cap, _, prompt_limit = working_set_limits(body, meter)
+        snapshot = replace(snapshot, byte_cap=cap, prompt_limit=prompt_limit, bytes_per_token=ratio)
     limits = getattr(capture, "_capacity_retry_limits", None)
     layouts = ("plain",)
     if final_layout_mode() == "on":
@@ -3961,6 +3967,9 @@ def _report_denominator_preview_meter(live_meter: object, capture: object):
     meter._namespace = getattr(live_meter, "_namespace", None)
     meter._minimum_bytes_per_token = live_meter._minimum_bytes_per_token
     meter._calibration_samples = live_meter._calibration_samples
+    meter._provider_usage_samples = getattr(live_meter, "_provider_usage_samples", ())
+    meter._provider_usage_scope = getattr(live_meter, "_provider_usage_scope", None)
+    meter._provider_measurement_model = getattr(live_meter, "_provider_measurement_model", None)
     request_id = getattr(capture, "request_id", None)
     logical_request_id = (
         getattr(capture, "_tokenize_logical_request_id", None)
@@ -3994,7 +4003,7 @@ def _report_denominators_fit(
         ENDPOINT_SAFETY_HEADROOM_TOKENS, ENDPOINT_THINKING_BUDGET_TOKENS,
         FREE_STAGE, HARD_MAX_REQUEST_BYTES, _lean_request_limits, _request_token_meter,
     )
-    from kernel_request_diet import request_tokenizer_credentials
+    from kernel_request_diet import provider_bytes_per_token, request_tokenizer_credentials
     from kernel_working_set_exact import collect_byte_ceilings
     from kernel_working_set_live import (
         _source_plan_with_deferred_omissions, source_request_context, with_source_request_budget,
@@ -4016,14 +4025,17 @@ def _report_denominators_fit(
         return False
     capabilities = capabilities_for(endpoint, key or "", cache=RUN_CAPABILITY_CACHE)
     source_first, context = source_request_context(body, runtime, getattr(capabilities, "context_tokens", None))
-    options = {"source_first": source_first, "context_tokens": context}
+    live_meter = _request_token_meter(runtime, capture)
+    ratio = provider_bytes_per_token(live_meter, body)
+    options = {"source_first": source_first, "context_tokens": context, "meter": live_meter}
     offline_bytes, prompt_limit = _lean_request_limits(body, FREE_STAGE, **options)
     ceilings = collect_byte_ceilings(capture, calibrated=offline_bytes)
     if source_first:
         exact_bytes, _ = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **options)
         byte_limit = ceilings.exact_cap(exact_bytes)
     else:
-        byte_limit = min(ceilings.release_cap, HARD_MAX_REQUEST_BYTES)
+        byte_limit = (min(ceilings.release_cap, HARD_MAX_REQUEST_BYTES) if ratio is None
+                      else ceilings.release_cap)
         prompt_limit = min(prompt_limit, ENDPOINT_PROMPT_TOKEN_BUDGET)
     limits = getattr(capture, "_capacity_retry_limits", None)
     if limits is not None:
@@ -4047,7 +4059,6 @@ def _report_denominators_fit(
                                               prompt_limit=prompt_limit, context_tokens=context)
     modes = {slot.key: max(domain(snapshot, slot), key=lambda mode: mode.rank)
              for slot in snapshot.sources}
-    live_meter = _request_token_meter(runtime, capture)
     # An optional preview is not a provider request. Keep its tokenizer errors
     # and fallback state out of the meter that qualifies the ordinary request.
     meter = _report_denominator_preview_meter(live_meter, capture)
@@ -4063,7 +4074,10 @@ def _report_denominators_fit(
         tokens, method = meter.measure(projected)
         if method == "calibrated_bytes" and len(preview.wire) > ceilings.release_cap:
             return False
-        if _violations(snapshot, preview, Measurement(tokens, token_estimate(projected), method)):
+        measurement = Measurement(tokens, token_estimate(projected), method)
+        if method == "calibrated_bytes" and ratio is not None:
+            measurement = replace(measurement, provider_usage_calibrated=True)
+        if _violations(snapshot, preview, measurement):
             return False
     return True
 

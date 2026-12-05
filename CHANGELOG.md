@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.3 (2026-12-05)
+
+- Strict OpenAI-compatible providers can use `REACT_SIDE_CALL_REASONING_EFFORT=none` for side calls while the main solver uses its own reasoning effort. When unset, side calls inherit `REACT_REASONING_EFFORT`.
+- OpenAI-compatible usage now supplies cache and provider spend coverage in run summaries and inspect output. Send records and engine journals retain reasoning tokens and identify auxiliary calls.
+- Tokenizer-less OpenAI-compatible providers use recent prompt usage to size requests and honor the selected model's advertised context up to the operator's limit.
+- `context_tokens` can use a slotless provider's reported model context limit for verification. StateFrame keeps the configured window and journals the evidence as `context_verified`.
+- Removed bounded Python edits (`STATEFRAME_BOUNDED_EDITS`) and the separate first-completion review (`STATEFRAME_FRESH_EYES`). The completion gate for generated checks that fail on the current tree remains active in the shipped profile.
+- Specification extraction has its own initial output budget (`STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS`, 6,000 tokens by default), separate from the main answer budget. A reply cut short retries with a larger budget when room allows. If the reply still cannot fit, complete entries are retained but the extraction is marked incomplete.
+- Requirements and waiting generated checks follow issue clause order rather than text ordering of IDs or the order in which checks finish. Failure summaries sort numbered test names numerically.
+- For long task briefs, the engine bounds how many named requirements it seeds and records unresolved overflow so later checks can discover it.
+- When the task declares a new output, StateFrame can bind an existing public input file and its revision as evidence. Permission to write the output does not grant permission to read it as evidence.
+- Benchmark task planning uses public test evidence. Source reserved for benchmark evaluation is kept out of the evidence available while solving the task, including nested evidence records.
+
+### Generated check behavior carried forward from 0.12.2
+
+- With grounding enabled, a generated check reports a product failure only when its expected result is grounded in the task, clause or visible tests. Unsupported expectations remain prose. Delivered failures omit the witness revision. Verification receipts retain it.
+- Each generated test keeps one decomposition entry and source file across repeated samples and replay. Current failing checks stay open and waiting clauses can use available slots. Parallel authoring applies results in submission order and marks interrupted work missing so a later wave can retry it.
+
 ## 0.12.2 (2026-12-04)
 
 - Generated checks only fail on expectations they can ground (`STATEFRAME_TESTMAKER_GROUNDING`, on by default). Every expected value in a failing assertion must appear in the clause, the issue or the visible tests, or be computed from them; otherwise the check is refused as ungrounded (`testmaker_precision_refused`), sends no red, and the clause stays as prose.

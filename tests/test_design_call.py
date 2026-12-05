@@ -93,6 +93,7 @@ def test_run_calls_provider_once_then_replays_from_cache(tmp_path: Path) -> None
 
     assert note == "  design text with spacing \n"
     assert len(calls) == 1
+    assert calls[0]["model"] == "m1"
     assert "tools" not in calls[0]
     kind, fields = journal.events[-1]
     assert kind == "design_call"

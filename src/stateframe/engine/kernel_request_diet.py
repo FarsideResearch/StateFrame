@@ -42,6 +42,7 @@ from kernel_context import token_estimate
 from kernel_endpoint_size import ENDPOINT_SIZE
 from kernel_measurement import profiled_function_span
 from kernel_obligation_assess import UnavailableEvidence
+from kernel_prompt_accounting import ProviderUsage
 from kernel_request_auth_identity import auth_binding_for_key as _auth_binding_for_key
 
 try:
@@ -58,6 +59,8 @@ INITIAL_BYTES_PER_TOKEN = 2.46
 MAX_CALIBRATED_BYTES_PER_TOKEN = 3.0
 # Calibration calibration send 2 undercounted 515 tokens after one sample.
 MIN_CALIBRATION_SAMPLES = 2
+PROVIDER_USAGE_WINDOW = 16
+PROVIDER_RATIO_CHANGE_FRACTION = 0.05
 # SPEED 2026-10-22: Stage6 relay RTT is 0.14-0.15 s for tiny bodies and
 # 0.68-0.77 s for 90 KB. earlier run's ~211 ms and product benchmark's ~203 ms were
 # the old 0.2 s timeout firing, not successful-tokenization latency.
@@ -1047,6 +1050,10 @@ class RequestTokenMeter:
         self._request_failures: dict[str, tuple[str | None, float | None, int, bool, int | None]] = {}
         self._minimum_bytes_per_token: float | None = None
         self._calibration_samples = 0
+        self._provider_usage_samples: tuple[tuple[int, int], ...] = ()
+        self._provider_usage_scope: tuple[str, str | None] | None = None
+        self._provider_measurement_model: str | None = None
+        self._last_reported_provider_ratio: float | None = None
         self._last_fallback_rejection_bound: int | None = None
         self._pending_bytes: OrderedDict[str, int] = OrderedDict()
         # Keep object identity across checkpoint serialization; id() changes on restore.
@@ -1288,6 +1295,10 @@ class RequestTokenMeter:
         return digest(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode())
 
     def _select_namespace(self, body: Mapping[str, object]) -> None:
+        if getattr(self, "_provider_usage_scope", None) is not None:
+            self._provider_measurement_model = (
+                _provider_model_binding(body) or self._provider_measurement_model
+            )
         namespace = self.tokenizer_identity(body)
         if self._namespace is not None and namespace != self._namespace:
             self.__dict__.pop("_count_cache", None)
@@ -1301,7 +1312,8 @@ class RequestTokenMeter:
     def stage_candidate_counts(self):
         """Stage count authority without cloning availability or the usage observer."""
         names = ("_namespace", "_count_cache", "_count_key_last", "_evictfix_token_pair",
-                 "_minimum_bytes_per_token", "_calibration_samples", "_candidate_count_key")
+                 "_minimum_bytes_per_token", "_calibration_samples", "_provider_measurement_model",
+                 "_candidate_count_key")
         previous = {name: self.__dict__[name] for name in names if name in self.__dict__}
         self._count_cache = OrderedDict(previous.get("_count_cache", ()))
         self._candidate_count_key = None
@@ -1602,6 +1614,9 @@ class RequestTokenMeter:
         return None
 
     def _fallback_ratio(self) -> tuple[float, float]:
+        provider_ratio = provider_bytes_per_token(self)
+        if provider_ratio is not None:
+            return provider_ratio, FALLBACK_SAFETY_MARGIN
         if (self._minimum_bytes_per_token is None
                 or self._calibration_samples < MIN_CALIBRATION_SAMPLES):
             return INITIAL_BYTES_PER_TOKEN, 0.0
@@ -1846,16 +1861,19 @@ class RequestTokenMeter:
         # otherwise even the irreducible 58 KB benchmark request cannot fit.
         size = _wire_bytes(body) if wire_bytes is None else wire_bytes
         ratio, _margin = self._fallback_ratio()
-        estimated = max(
-            math.ceil(size / ratio) + self.template_overhead_tokens,
-            _density_floor_tokens(body, self.template_overhead_tokens),
-        )
+        estimated = self.estimate_fallback(body, ratio, wire_bytes=size)
         self._last_fallback_rejection_bound = (
             FALLBACK_MAX_TOKENS_PER_WIRE_BYTE * size + self.template_overhead_tokens
         )
         self._fallback_pending = True
         self._emit_fallback()
         return estimated, "calibrated_bytes"
+
+    def estimate_fallback(self, body: Mapping[str, object], ratio: float, *,
+                          wire_bytes: int | None = None) -> int:
+        size = _wire_bytes(body) if wire_bytes is None else wire_bytes
+        overhead = self.template_overhead_tokens
+        return max(math.ceil(size / ratio) + overhead, _density_floor_tokens(body, overhead))
 
     def _emit_fallback(self) -> None:
         """Mark fallback without moving the identity-bearing journal position.
@@ -1875,6 +1893,37 @@ class RequestTokenMeter:
                     "request_diet", "tokenizer unavailable, request sized from calibrated bytes",
                     f"tokenizer failure {self._failure_reason or 'unknown'}" if configured else "no tokenizer configured",
                     level="WARN" if configured else "INFO", journal=False)
+
+    def observe_provider_usage(self, request_bytes: int, usage: ProviderUsage | None, *,
+                               body: Mapping[str, object] | None = None,
+                               journal: object | None = None) -> None:
+        """Learn from total prompt usage and the submitted UTF-8 wire size."""
+        if self._availability != "unavailable" or not getattr(self, "usage_feedback_enabled", True):
+            return
+        if usage is None or usage["usage_sources"]["prompt_tokens"] != "provider_usage":
+            return
+        tokens = usage["prompt_tokens"]
+        if request_bytes <= 0 or tokens is None or tokens <= 0:
+            return
+        sample_ratio = request_bytes / tokens
+        if not math.isfinite(sample_ratio) or sample_ratio <= 0:
+            return
+        scope = _provider_usage_binding(self, body)
+        if scope != getattr(self, "_provider_usage_scope", None):
+            self._provider_usage_samples = ()
+            self._last_reported_provider_ratio = None
+        self._provider_usage_scope = scope
+        self._provider_measurement_model = scope[1]
+        samples = self._provider_usage_samples
+        self._provider_usage_samples = (*samples[-(PROVIDER_USAGE_WINDOW - 1):], (request_bytes, tokens))
+        ratio = provider_bytes_per_token(self)
+        previous = getattr(self, "_last_reported_provider_ratio", None) or INITIAL_BYTES_PER_TOKEN
+        emit = getattr(journal, "emit", None)
+        if (callable(emit) and ratio is not None
+                and abs(ratio - previous) >= previous * PROVIDER_RATIO_CHANGE_FRACTION):
+            emit("token_calibration_updated", ratio=ratio, n=len(self._provider_usage_samples),
+                 source="provider_usage")
+            self._last_reported_provider_ratio = ratio
 
     def observe_response(self, request_bytes: int, prompt_n: int, cache_n: int) -> None:
         """Compatibility entry point for explicit llama.cpp uncached/cache counts."""
@@ -2024,7 +2073,10 @@ class RequestTokenMeter:
             ),
             "fallback_bytes_per_token": ratio,
             "fallback_safety_margin": margin,
-            "fallback_calibration_samples": self._calibration_samples,
+            "fallback_calibration_samples": (
+                len(self._provider_usage_samples) if provider_bytes_per_token(self) is not None
+                else self._calibration_samples
+            ),
             **({"fallback_rejection_bound": self._last_fallback_rejection_bound}
                if measure_method == "calibrated_bytes" else {}),
             "journal_observer_failures": self._observer_failure_count,
@@ -2033,6 +2085,40 @@ class RequestTokenMeter:
             fields["tokenize_reprobe_status"] = self._reprobe_status
             fields["tokenize_reprobe_attempts"] = self._reprobe_attempts
         return fields
+
+
+def _provider_model_binding(body: Mapping[str, object] | None) -> str | None:
+    model = body.get("model") if body is not None else None
+    if isinstance(model, str) and model:
+        return hashlib.sha256(model.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return None
+
+
+def _provider_usage_binding(meter: RequestTokenMeter, body: Mapping[str, object] | None) -> tuple[str, str | None]:
+    # Tool/schema projections change tokenizer cache identity within one request.
+    # Usage measures the deployed generation model, so preserve it across projections.
+    backend = hashlib.sha256(json.dumps([
+        getattr(meter, "_generation_endpoint", None),
+        _auth_binding_for_key(getattr(meter, "_tokenizer_auth_key", None)),
+    ]).encode()).hexdigest()
+    return backend, _provider_model_binding(body) or getattr(meter, "_provider_measurement_model", None)
+
+
+def provider_bytes_per_token(meter: object, body: Mapping[str, object] | None = None) -> float | None:
+    """Return the discounted lower quartile for the bound tokenizer-less provider."""
+    if not isinstance(meter, RequestTokenMeter) or meter._availability != "unavailable":
+        return None
+    samples = getattr(meter, "_provider_usage_samples", ())
+    if not samples:
+        return None
+    observed_backend, observed_model = meter._provider_usage_scope
+    backend, model = _provider_usage_binding(meter, body)
+    if observed_backend != backend or (observed_model is not None and model != observed_model):
+        return None
+    ratios = sorted(size / tokens for size, tokens in samples)
+    return ratios[(len(ratios) - 1) // 4] * (1.0 - FALLBACK_SAFETY_MARGIN)
+
+
 SECTION_NAMES = (
     "system_prompt",
     "task",
@@ -4337,7 +4423,8 @@ def apply_diet(
     if max_request_bytes <= 0:
         raise ValueError("request diet budget must be positive")
     if token_budget is None:
-        token_budget = max(1, round(max_request_bytes / INITIAL_BYTES_PER_TOKEN))
+        ratio = provider_bytes_per_token(token_meter, body) or INITIAL_BYTES_PER_TOKEN
+        token_budget = max(1, round(max_request_bytes / ratio))
     if type(token_budget) is not int or token_budget <= 0:
         raise ValueError("request diet token budget must be a positive integer")
     messages = body.get("messages", [])

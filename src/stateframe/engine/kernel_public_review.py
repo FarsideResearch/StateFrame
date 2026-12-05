@@ -7,8 +7,10 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from build_test_path import mark_legacy_build_test_source
 from kernel_effect_boundary import Mode
 from kernel_measurement import RequestCapture, digest
+from kernel_public_evidence import public_test_source, public_test_sources
 from kernel_public_probe import DESIGN, REVIEW, SCHEMA, public_bundle
 from kernel_public_contract import PublicContract, configured_profile
 from kernel_public_probe_execution import execute_probe
@@ -63,16 +65,13 @@ class PublicReview:
             return {}
         sources: dict[str, str] = {}
         try:
-            from kernel_public_evidence import public_test_sources
-            sources.update(public_test_sources(dict(row)))
-        except (ImportError, TypeError, ValueError):
-            # A legacy single-file row may have no declared test path.  The
-            # explicit test_src is still public material, never an oracle.
+            row = mark_legacy_build_test_source(dict(row))
+            sources.update(public_test_sources(row))
+        except (TypeError, ValueError):
             pass
-        for key in ('public_test_source', 'public_test_src', 'test_source', 'test_src'):
-            value = row.get(key)
-            if isinstance(value, str) and value.strip() and value not in sources.values():
-                sources[key] = value
+        source = public_test_source(row)
+        if isinstance(source, str) and source.strip() and source not in sources.values():
+            sources['public_test_source'] = source
         return sources
 
     def _assess_validity(self, *, validation_error: object = None):

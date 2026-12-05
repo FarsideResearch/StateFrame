@@ -6,6 +6,8 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 
+from kernel_public_evidence import public_test_source
+
 
 FINDINGS_TOKEN_CAP = 400
 _UNKNOWN = "UNKNOWN"
@@ -30,7 +32,7 @@ def lexical_token_count(value: object) -> int:
 def _mapping_values(value: object) -> list[object]:
     if isinstance(value, Mapping):
         if any(key in value for key in (
-                "source", "test_src", "public_test_source", "content")):
+                "source", "public_test_source", "content", "parent_src")):
             return [value]
         return list(value.values())
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
@@ -39,27 +41,23 @@ def _mapping_values(value: object) -> list[object]:
 
 
 def _source_texts(frame: Mapping[str, object]) -> list[str]:
+    containers = [frame, *(frame.get(key) for key in (
+        "kernel_findings", "findings_input", "row", "task_row"))]
     values: list[object] = []
-    for key in ("public_test_source", "public_test_src", "test_source", "test_src"):
-        if key in frame:
-            values.append(frame[key])
-    for key in ("kernel_findings", "findings_input", "public_tests", "public_test",
-                "row", "task_row"):
-        container = frame.get(key)
-        if isinstance(container, Mapping):
-            for name in ("public_test_source", "public_test_src", "test_source", "test_src", "source",
-                         "public_tests", "public_test"):
-                if name in container:
-                    values.extend(_mapping_values(container[name]) or [container[name]])
-        elif key in {"public_tests", "public_test"}:
-            values.extend(_mapping_values(container))
+    for container in containers:
+        if not isinstance(container, Mapping):
+            continue
+        source = public_test_source(container)
+        values.extend(_mapping_values(source) or [source])
+        for key in ("public_tests", "public_test_files", "public_test"):
+            declared = container.get(key)
+            values.extend(_mapping_values(declared) or [declared])
     result: list[str] = []
     seen: set[str] = set()
     for value in values:
         if isinstance(value, Mapping):
-            nested = next((value[key] for key in ("source", "public_test_src", "test_src", "content")
-                           if isinstance(value.get(key), str)), None)
-            value = nested
+            value = next((value[key] for key in ("source", "content", "parent_src")
+                          if isinstance(value.get(key), str)), public_test_source(value))
         if isinstance(value, str) and value.strip() and value not in seen:
             seen.add(value)
             result.append(value)

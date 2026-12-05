@@ -108,5 +108,6 @@ def build_public_row(spec: UnitSpec, start_files: Mapping[str, bytes]) -> dict:
     if check_paths:
         row["test_path"] = check_paths[0]
         row["test_src"] = public_tests[check_paths[0]]
+        row["test_src_public"] = True
         row["public_check_paths"] = list(check_paths)
     return row

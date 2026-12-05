@@ -113,6 +113,12 @@ export STATEFRAME_MODEL=my-local-model
 stateframe run --repo examples/discount_bug --task "Discounts are charged wrong at checkout: a 25% discount on an 80.00 order should cost 60.00, and a 100% discount should be free. Fix the pricing code so the tests pass."
 ```
 
+For a hosted OpenAI-compatible endpoint, explicitly enable remote access with
+`STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, select its endpoint and model, and use
+`--api-key-env` to name an environment variable if it requires an API key.
+For strict endpoints, see [provider settings](docs/guide/running.md#hosted-and-openai-compatible-endpoints)
+for separate solver and side-call reasoning settings and context limits.
+
 Finished runs trim checkpoints and run environments by default; preview older storage with `stateframe gc` and see [run storage](docs/guide/storage.md) for recovery and cleanup options.
 
 This excerpt comes from a local-model run with a 33,344-token prompt budget. Local paths and the startup banner are omitted.
@@ -155,7 +161,7 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
-Requirement tracking is off by default in 0.12.2. When you turn it on for a coding task that has several requirements and uses pytest, StateFrame keeps a ledger that links each requirement to its source in the brief. A model can call `obligations` with an empty object to read the first page of open requirements. The runner records a successful lookup as applied. StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, those signatures show declared input types so a generated test can construct the objects the project expects. To turn it on, set `spec_obligations` and `spec_witnesses` to `true` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
+Requirement tracking is off in the shipped profile. When you turn it on for a coding task that has several requirements and uses pytest, StateFrame keeps a ledger that links each requirement to its source in the brief. A model can call `obligations` with an empty object to read the first page of open requirements. The runner records a successful lookup as applied. StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, those signatures show declared input types so a generated test can construct the objects the project expects. To turn it on, set `spec_obligations` and `spec_witnesses` to `true` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.
 
@@ -299,6 +305,8 @@ stateframe run --repo ~/code/shop --task "Discounts above 50% are rejected; allo
 ## Tasks whose output is files
 
 StateFrame handles file-based tasks whose check can inspect the output. The output does not have to be code: a report, a JSON or CSV summary, or documents in a folder all work the same way, as long as a test command can check them. On the build just before this release, 11 of 11 short live runs of report, data-file and plan-document tasks passed their acceptance tests (see "Why StateFrame"); one file-creation demo also passes (`examples/tiny_site`). `examples/brief_to_report` shows the pytest recipe for a written report: the agent reads `input/brief.md` and `input/tickets.csv` and writes `report/summary.json` and `report/report.md`. `tests/test_report.py` recomputes every number from the CSV and checks the headings.
+
+When the task declares a new output, StateFrame can bind an existing public input file and its revision as evidence. Permission to write the output does not grant permission to read it as evidence.
 
 Recipe:
 

@@ -79,7 +79,7 @@ SPEC = "Implement class Page, def fetch_all and def consume across the pkg packa
 
 
 def row(test_src=PKG_TESTS, msg=SPEC, **extra):
-    return dict(msg=msg, test_src=test_src, sha="t-v2", **extra)
+    return dict(msg=msg, public_tests={"tests/test_contract.py": test_src}, sha="t-v2", **extra)
 
 
 def plan_for(files=PKG, **kw):
@@ -112,6 +112,68 @@ def test_a(): assert consume() == [] and Page([], False)
 def test_b(): assert consume() == []
 def test_c(): assert consume() == []
 '''
+
+ORACLE_TEST = "test_oracle_9c04ee0a5e594fcaac48fbb78d23805c"
+ORACLE_SOURCE = f"from pkg.models import Page\ndef {ORACLE_TEST}(): assert Page([], False)\n"
+
+
+@pytest.fixture(params=("single-file", "indexed"))
+def derive_plan(request):
+    if request.param == "single-file":
+        return v1.derive_unit_plan
+    index = RefIndex.from_sources(PKG)
+    return lambda task: v2.derive_unit_plan_v2(task, index, sorted(PKG))
+
+
+def test_planner_uses_declared_public_sources_only(derive_plan):
+    tests = {
+        "tests/test_page.py": (
+            "from pkg.models import Page as subject\n"
+            "def make_subject(): return subject([], False)\n"
+            "def test_public_page(): assert make_subject()\n"
+        ),
+        "tests/test_consumer.py": (
+            "from pkg.consumer import consume as subject\n"
+            "def make_subject(): return subject()\n"
+            "def test_public_consumer(): assert make_subject() == []\n"
+        ),
+    }
+    task = dict(msg=SPEC, fn="pkg/models.py", public_tests=tests)
+
+    actual = derive_plan(dict(task, test_src=ORACLE_SOURCE, oracle_test_src=ORACLE_SOURCE))
+
+    assert ORACLE_TEST not in v1.render_plan_block(actual)
+    assert actual.to_dict() == derive_plan(task).to_dict()
+    assert {unit.symbol: unit.gate_tests for unit in actual.units if unit.gate_tests} == {
+        "Page": ("test_public_page",),
+        "consume": ("test_public_consumer",),
+    }
+
+
+def test_planner_declines_undeclared_test_source(derive_plan):
+    task = dict(msg=SPEC, fn="pkg/models.py", test_src=ORACLE_SOURCE, oracle_test_src=ORACLE_SOURCE)
+
+    with pytest.raises(ValueError, match="requires public test source"):
+        derive_plan(task)
+
+
+def test_unbound_task_id_ignores_undeclared_test_source():
+    task = {"msg": SPEC}
+    expected = v1.derive_unit_plan(task)
+    actual = v1.derive_unit_plan(dict(task, test_src=ORACLE_SOURCE, oracle_test_src=ORACLE_SOURCE))
+
+    assert actual.to_dict() == expected.to_dict()
+
+
+def test_planner_declines_ambiguous_cross_file_gate_names(derive_plan):
+    source = "from pkg.models import Page\ndef test_page(): assert Page([], False)\n"
+    task = dict(msg=SPEC, fn="pkg/models.py", public_tests={
+        "tests/test_page_a.py": source,
+        "tests/test_page_b.py": source,
+    })
+
+    with pytest.raises(ValueError, match="distinct public test names"):
+        derive_plan(task)
 
 
 def test_provider_before_consumer_even_when_consumer_has_more_tests():
@@ -268,7 +330,8 @@ def test_pointer_advances_only_on_passing_gate(tmp_path, monkeypatch, recall_on)
 V1_ROW = dict(
     fn="pager.py", sha="t1", path="pager.py",
     msg="Implement class Page (items, has_more), class Client (pages()), def consume_all(client), class Orphan.",
-    test_src='''
+    public_test_path="tests/test_pager.py",
+    public_test_source='''
 from pager import Page, Client, consume_all, Orphan
 
 def _mk():

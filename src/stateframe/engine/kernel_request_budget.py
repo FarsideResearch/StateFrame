@@ -219,9 +219,15 @@ def stage_budget(stage: str) -> StageRequestBudget:
 def _lean_request_limits(
         body: Mapping[str, object], stage: str, *, exact_tokenizer: bool = False,
         source_first: bool = False, context_tokens: int | None = None,
+        meter: RequestTokenMeter | None = None,
 ) -> tuple[int, int]:
     """Use serialized output allocation to reserve matching prompt room."""
     stage_limit = min(stage_budget(stage).max_request_bytes, HARD_MAX_REQUEST_BYTES)
+    calibrated = None
+    if not exact_tokenizer and meter is not None:
+        from kernel_request_diet import provider_bytes_per_token
+
+        calibrated = provider_bytes_per_token(meter, body)
     output_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
     expected = ENDPOINT_SIZE.expected_output_tokens
     if source_first and expected is not None:
@@ -230,6 +236,8 @@ def _lean_request_limits(
         if not ENDPOINT_SIZE.budget_explicit:
             reserve += hero_expected_output_for_context(expected, context)
         prompt_tokens = max(0, min(ENDPOINT_SIZE.prompt_budget, context - reserve))
+        if calibrated is not None:
+            return provider_byte_limit(prompt_tokens, calibrated), prompt_tokens
         byte_limit = (min(ENDPOINT_VERIFIED_MAX_REQUEST_BYTES,
                           prompt_tokens * ENDPOINT_VERIFIED_BYTES_PER_TOKEN) if exact_tokenizer else
                       int(prompt_tokens * ENDPOINT_REQUEST_BYTES_PER_TOKEN))
@@ -255,6 +263,10 @@ def _lean_request_limits(
         )
         if ENDPOINT_SIZE.configured and (not source_first or ENDPOINT_SIZE.budget_explicit):
             prompt_tokens = min(prompt_tokens, ENDPOINT_PROMPT_TOKEN_BUDGET)
+    if calibrated is not None:
+        if not source_first:
+            prompt_tokens = min(prompt_tokens, ENDPOINT_PROMPT_TOKEN_BUDGET)
+        return provider_byte_limit(prompt_tokens, calibrated), prompt_tokens
     if exact_tokenizer:
         # JSON's default ensure_ascii encoding can multiply Unicode source bytes.
         # Exact token admission below is authoritative; keep a finite wire bound
@@ -278,6 +290,14 @@ def _lean_request_limits(
             endpoint_prompt_bytes = min(endpoint_prompt_bytes, HARD_MAX_REQUEST_BYTES)
         return endpoint_prompt_bytes, prompt_tokens
     return max(0, min(stage_adjusted_limit, endpoint_prompt_bytes)), prompt_tokens
+
+
+def provider_byte_limit(prompt_tokens: int, ratio: float) -> int:
+    """Apply the learned conversion inside the finite wire envelope."""
+    cap = min(ENDPOINT_VERIFIED_MAX_REQUEST_BYTES, int(prompt_tokens * ratio))
+    if HARD_MAX_REQUEST_BYTES < ENDPOINT_MAX_REQUEST_BYTES:
+        cap = min(cap, HARD_MAX_REQUEST_BYTES)
+    return cap
 
 
 def _wire_bytes(value: object) -> int:
@@ -677,6 +697,7 @@ def apply_budget(
         request_id: str | None = None,
         step: int | None = None,
         protected_messages: Sequence[Mapping[str, object]] = (),
+        preserve_omitted_tools: bool = False,
 ) -> BudgetDecision:
     """Trim typed optional surface while preserving required action schemas."""
     if not isinstance(body, dict):
@@ -709,6 +730,9 @@ def apply_budget(
         )
 
     before_request_bytes = _wire_bytes(body)
+    omit_tools = preserve_omitted_tools and not before_tools
+    if omit_tools:
+        body.pop("tools", None)
     before_schema = _schema_bytes(before_tools)
     stage_required = set(
         DEFAULT_STAGE_EXIT_ACTIONS[stage]
@@ -805,6 +829,7 @@ def apply_budget(
     selected_names_set = {_tool_name(tool) for tool in selected}
     selected = [copy.deepcopy(tool) for tool in before_tools
                 if _tool_name(tool) in selected_names_set]
+    tool_surface = {} if omit_tools else {"tools": selected}
     dropped_tools = [name for name in (_tool_name(tool) for tool in before_tools)
                      if name and name not in selected_names_set]
     after_messages = list(before_messages)
@@ -812,7 +837,7 @@ def apply_budget(
     # A protected completion surface may exceed ordinary tool/schema caps by
     # contract.  Only an actual request-byte/hard-ceiling failure is blocking.
     request_budget_exceeded = protected_over_cap and not protected_completion_surface
-    while _wire_bytes({**body, "messages": after_messages, "tools": selected}) > selected_budget.max_request_bytes:
+    while _wire_bytes({**body, "messages": after_messages, **tool_surface}) > selected_budget.max_request_bytes:
         removable = [
             (index, _section_kind(message), _wire_bytes(message))
             for index, message in enumerate(after_messages)
@@ -834,7 +859,7 @@ def apply_budget(
                     reason=f"degraded:{degrader_name}",
                     request_bytes_before=before_request_bytes,
                     request_bytes_after=_wire_bytes({
-                        **body, "messages": after_messages, "tools": selected,
+                        **body, "messages": after_messages, **tool_surface,
                     }),
                     before_tool_count=len(before_tools),
                     after_tool_count=len(selected),
@@ -860,7 +885,7 @@ def apply_budget(
                 reason="required_request_sections_exceed_max_request_bytes",
                 request_bytes_before=before_request_bytes,
                 request_bytes_after=_wire_bytes({
-                    **body, "messages": after_messages, "tools": selected,
+                    **body, "messages": after_messages, **tool_surface,
                 }),
                 before_tool_count=len(before_tools),
                 after_tool_count=len(selected),
@@ -880,7 +905,7 @@ def apply_budget(
         if section == "skill_bodies":
             from kernel_skills import note_budget_omission
             note_budget_omission(after_messages, removed)
-    body["tools"] = selected
+    body.update(tool_surface)
     body["messages"] = after_messages
     after_request_bytes = _wire_bytes(body)
     after_schema = _schema_bytes(selected)
@@ -2199,7 +2224,7 @@ def _apply_budget_with_diet(
 
         return bound_runtime_sources(
             body["messages"], runtime, max_request_bytes=max_request_bytes,
-            tools=body["tools"], **fit_options,
+            tools=body.get("tools", []), **fit_options,
         )
 
     destination_body = body
@@ -2332,6 +2357,10 @@ def _apply_budget_with_diet(
         max_schema_bytes=selected_budget.max_schema_bytes,
         max_request_bytes=16 * 1024 * 1024,
     )
+    # A strict TestMaker envelope omits its empty tool surface on the wire.
+    preserve_omitted_tools = (
+        getattr(capture, "_strict_testmaker_wire", False) is True and "tools" not in body
+    )
     apply_budget(
         body,
         stage=stage,
@@ -2345,6 +2374,7 @@ def _apply_budget_with_diet(
         request_id=request_id,
         step=step,
         protected_messages=protected_messages,
+        preserve_omitted_tools=preserve_omitted_tools,
     )
     provisional_tools = copy.deepcopy(body.get("tools", []))
     owner_first_plan: dict[str, object] | None = None
@@ -2363,6 +2393,16 @@ def _apply_budget_with_diet(
         tokenizer_endpoint=tokenizer_endpoint,
         request_id=request_id,
     )
+    from kernel_request_diet import provider_bytes_per_token
+
+    ratio = provider_bytes_per_token(token_meter, body)
+    hard_byte_limit = HARD_MAX_REQUEST_BYTES
+    if ratio is not None:
+        hard_byte_limit = provider_byte_limit(ENDPOINT_PROMPT_TOKEN_BUDGET, ratio)
+        selected_budget = StageRequestBudget(
+            stage=stage, max_tools=selected_budget.max_tools,
+            max_schema_bytes=selected_budget.max_schema_bytes, max_request_bytes=hard_byte_limit,
+        )
     from kernel_owner_first import allocation_enabled
     if allocation_enabled():
         from kernel_owner_first import build_priority_plan, protected_priority_messages
@@ -2435,14 +2475,14 @@ def _apply_budget_with_diet(
         def _run_hard_budget_diet() -> dict[str, object]:
             nonlocal request_source_plan, request_source_plan_before
             nonlocal required_source_paths, required_source_order
-            audit = _run_diet(max_request_bytes=HARD_MAX_REQUEST_BYTES)
+            audit = _run_diet(max_request_bytes=hard_byte_limit)
             _reexpanded = _reexpand_owner_messages(
-                body, owner_messages, max_request_bytes=HARD_MAX_REQUEST_BYTES,
+                body, owner_messages, max_request_bytes=hard_byte_limit,
             )
             if capture is not None:
                 setattr(capture, "request_budget_owner_reexpanded", _reexpanded)
             if runtime is not None:
-                rebound = bind_sources(HARD_MAX_REQUEST_BYTES)
+                rebound = bind_sources(hard_byte_limit)
                 if isinstance(rebound, UnavailableEvidence):
                     if capture is not None:
                         _mark_budget_unavailable(capture, rebound)
@@ -2460,9 +2500,9 @@ def _apply_budget_with_diet(
                     source_plan=request_source_plan,
                 )
                 if isinstance(rebound, Mapping) and rebound.get("changed"):
-                    audit = _run_diet(max_request_bytes=HARD_MAX_REQUEST_BYTES)
+                    audit = _run_diet(max_request_bytes=hard_byte_limit)
                     _reexpanded = _reexpand_owner_messages(
-                        body, owner_messages, max_request_bytes=HARD_MAX_REQUEST_BYTES,
+                        body, owner_messages, max_request_bytes=hard_byte_limit,
                     )
                     if capture is not None:
                         setattr(capture, "request_budget_owner_reexpanded", _reexpanded)
@@ -2537,10 +2577,10 @@ def _apply_budget_with_diet(
             stage=stage,
             max_tools=selected_budget.max_tools,
             max_schema_bytes=selected_budget.max_schema_bytes,
-            max_request_bytes=HARD_MAX_REQUEST_BYTES,
+            max_request_bytes=hard_byte_limit,
         )
         if runtime is not None:
-            source_result = bind_sources(HARD_MAX_REQUEST_BYTES)
+            source_result = bind_sources(hard_byte_limit)
             if isinstance(source_result, UnavailableEvidence):
                 if capture is not None:
                     _mark_budget_unavailable(capture, source_result)
@@ -2613,9 +2653,9 @@ def _apply_budget_with_diet(
                     if isinstance(hard_tools, list) else (),
                     request_id=request_id,
                     step=step,
-                    hard_max_request_bytes=HARD_MAX_REQUEST_BYTES,
+                    hard_max_request_bytes=hard_byte_limit,
                     hard_max_unachievable=(
-                        _wire_bytes(body) > HARD_MAX_REQUEST_BYTES
+                        _wire_bytes(body) > hard_byte_limit
                         or (
                             type(hard_detail.get("request_tokens_after")) is int
                             and hard_detail["request_tokens_after"] > ENDPOINT_PROMPT_TOKEN_BUDGET
@@ -2626,7 +2666,7 @@ def _apply_budget_with_diet(
         else:
             if capture is not None:
                 setattr(capture, "request_budget_exceeded", True)
-                setattr(capture, "request_budget_hard_max", HARD_MAX_REQUEST_BYTES)
+                setattr(capture, "request_budget_hard_max", hard_byte_limit)
             hard_tools = body.get("tools", [])
             hard_tool_count = len(hard_tools) if isinstance(hard_tools, list) else 0
             hard_schema = _schema_bytes(hard_tools) if isinstance(hard_tools, list) else 0
@@ -2650,7 +2690,7 @@ def _apply_budget_with_diet(
                 request_id=request_id,
                 step=step,
                 stage_max_request_bytes=selected_budget.max_request_bytes,
-                hard_max_request_bytes=HARD_MAX_REQUEST_BYTES,
+                hard_max_request_bytes=hard_byte_limit,
             )
         selected_budget = hard_budget
     apply_budget(
@@ -2666,6 +2706,7 @@ def _apply_budget_with_diet(
         request_id=request_id,
         step=step,
         protected_messages=protected_messages,
+        preserve_omitted_tools=preserve_omitted_tools,
     )
     final_tools = body.get("tools") if isinstance(body.get("tools"), list) else []
     listed_paths: list[str] = []
@@ -3260,9 +3301,8 @@ def _apply_budget_with_diet(
                 "error_frames": [f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}"
                                  for frame in frames],
             }
-    final_wire["status"] = (
-        "READY" if final_wire["messages"] and final_wire["tools"]
-        else "HOST_BLOCKED")
+    tool_surface_valid = final_wire["tools"] or (preserve_omitted_tools and "tools" not in body)
+    final_wire["status"] = "READY" if final_wire["messages"] and tool_surface_valid else "HOST_BLOCKED"
     if (isinstance(final_wire.get("source_delivery"), Mapping)
             and not source_delivery_satisfied(final_wire["source_delivery"])):
         final_wire["status"] = "HOST_BLOCKED"
@@ -3300,7 +3340,8 @@ def _apply_budget_with_diet(
     if capture is not None:
         setattr(capture, "request_budget_final_wire", dict(final_wire))
         published_delivery = source_delivery
-        if frame_candidate and final_wire["status"] != "READY":
+        if (frame_candidate and final_wire["status"] != "READY"
+                and isinstance(source_plan, Mapping) and verify_final_source_delivery is not None):
             # The failed draft remains only in the budget receipt. Its source
             # proof cannot certify the untouched body returned to the caller.
             published_delivery = verify_final_source_delivery(
@@ -3594,6 +3635,8 @@ def _owner_first_transport_check(capture: object, runtime: object,
     )
     if not allocation_enabled():
         return None
+    from kernel_request_diet import provider_bytes_per_token
+
     plan = getattr(capture, "request_owner_first_allocation_plan", None)
     if not isinstance(plan, dict):
         plan = build_priority_plan(body, runtime)
@@ -3609,9 +3652,9 @@ def _owner_first_transport_check(capture: object, runtime: object,
         isinstance(request_action_contract, Mapping)
         and request_action_contract.get("contract_kind") == "lean_stable_surface"
     )
-    if lean_contract:
+    if lean_contract or provider_bytes_per_token(meter, body) is not None:
         max_request_bytes, max_prompt_tokens = _lean_request_limits(
-            body, stage, exact_tokenizer=method == "tokenize",
+            body, stage, exact_tokenizer=method == "tokenize", meter=meter,
         )
     else:
         selected_budget = stage_budget(stage)
@@ -3743,11 +3786,10 @@ def apply_capture_budget(
             _mark_budget_unavailable(capture, gap)
             return body
         if lean_contract:
-            measured_prompt_tokens, measure_method = _request_token_meter(
-                runtime, capture,
-            ).measure(body)
+            meter = _request_token_meter(runtime, capture)
+            measured_prompt_tokens, measure_method = meter.measure(body)
             request_limit, prompt_limit = _lean_request_limits(
-                body, stage, exact_tokenizer=measure_method == "tokenize",
+                body, stage, exact_tokenizer=measure_method == "tokenize", meter=meter,
             )
             final_wire = dict(getattr(capture, "request_budget_final_wire", {}) or {})
             final_wire.update({

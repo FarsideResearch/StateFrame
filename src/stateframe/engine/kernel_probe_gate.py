@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from kernel_findings import extract_unit_clauses, lexical_token_count, normalize_test_oracle
+from kernel_public_evidence import public_test_source
 
 
 MODE_ENV = "STATEFRAME_PROBE_GATE"
@@ -133,11 +134,13 @@ def _source_value(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
         return value
     if isinstance(value, Mapping):
-        for key in ("source", "test_source", "test_src", "public_test_source",
-                    "public_test_src", "content"):
+        for key in ("source", "test_source", "content"):
             item = value.get(key)
             if isinstance(item, str) and item.strip():
                 return item
+        item = public_test_source(value)
+        if isinstance(item, str) and item.strip():
+            return item
     return None
 
 
@@ -151,10 +154,7 @@ def _source_for_selector(source: object, selector: str) -> str | None:
                 value = _source_value(source[key])
                 if value is not None:
                     return value
-        for key in ("default", "source", "test_source", "test_src"):
-            value = _source_value(source.get(key))
-            if value is not None:
-                return value
+        return _source_value(source.get("default")) or _source_value(source)
     values = _as_list(source)
     for value in values:
         text = _source_value(value)
@@ -324,6 +324,22 @@ def _frame_value(frame: Mapping[str, object], names: Sequence[str]) -> object:
     return None
 
 
+def _frame_test_source(frame: Mapping[str, object], current: object) -> object:
+    for container in (frame, *(frame.get(key) for key in (
+            "kernel_findings", "findings_input", "task_row", "row"))):
+        if isinstance(container, Mapping):
+            source = public_test_source(container)
+            if source is not None:
+                return source
+            for key in ("public_tests", "public_test_files", "public_test"):
+                if container.get(key) is not None:
+                    return container[key]
+    if isinstance(current, Mapping):
+        source = public_test_source(current)
+        return source if source is not None else current.get("test_source")
+    return None
+
+
 def _grounding_context_from_frame(frame: Mapping[str, object], brief: object = None) -> dict[str, object]:
     """Collect the public binding material carried by a serialized frame."""
     contract = frame.get("completion_contract")
@@ -340,17 +356,11 @@ def _grounding_context_from_frame(frame: Mapping[str, object], brief: object = N
         frame, ("public_sources", "sources", "public_material"))
     ledger = _frame_value(
         frame, ("requirements_ledger", "coverage_dispositions"))
-    public_test_source = _frame_value(
-        frame, ("public_test_source", "public_test_src", "test_source",
-                "test_src", "public_tests", "public_test"))
-    if public_test_source is None and isinstance(current, Mapping):
-        public_test_source = current.get(
-            "public_test_source", current.get("public_test_src", current.get(
-                "test_source", current.get("test_src"))))
+    test_source = _frame_test_source(frame, current)
     if public_sources is None:
-        public_sources = public_test_source
-    elif public_test_source is not None:
-        public_sources = (public_sources, public_test_source)
+        public_sources = test_source
+    elif test_source is not None:
+        public_sources = (public_sources, test_source)
     return {
         "ticket": ticket if isinstance(ticket, str) else "",
         "ledger": ledger,
@@ -381,11 +391,7 @@ def obligations_from_frame(frame: Mapping[str, object], *, brief: str | None = N
         selectors = contract.get("required_public_checks")
     if selectors is None and isinstance(current, Mapping):
         selectors = current.get("selectors", current.get("selector"))
-    source = _frame_value(frame, ("public_test_source", "public_test_src", "test_source",
-                                  "test_src", "public_tests", "public_test"))
-    if source is None and isinstance(current, Mapping):
-        source = current.get("public_test_source", current.get(
-            "public_test_src", current.get("test_source", current.get("test_src"))))
+    source = _frame_test_source(frame, current)
     coverage = _frame_value(frame, ("public_check_coverage", "covered_clauses",
                                     "clause_coverage", "covered_obligations",
                                     "exercised_clauses"))
@@ -469,10 +475,7 @@ class ProbeGate:
             "public_check_selectors", "f2p_ids", "required_public_checks"))
         if selectors is None and isinstance(current, Mapping):
             selectors = current.get("selectors", current.get("selector"))
-        source = _frame_value(frame, (
-            "public_test_source", "public_test_src", "test_source", "test_src"))
-        if source is None and isinstance(current, Mapping):
-            source = current.get("public_test_source", current.get("test_source"))
+        source = _frame_test_source(frame, current)
         coverage = _frame_value(frame, (
             "public_check_coverage", "covered_clauses", "clause_coverage",
             "covered_obligations"))

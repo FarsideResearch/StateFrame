@@ -249,6 +249,33 @@ def test_pageable_source_reports_capacity_for_the_certified_wire(hook, monkeypat
     assert capacity["byte_limit"] == prepared.cap >= len(prepared.wire)
 
 
+@pytest.mark.parametrize(("repetitions", "admitted"), [(6100, True), (8500, False)])
+def test_live_working_set_binds_provider_usage_capacity(hook, monkeypatch, repetitions, admitted):
+    from kernel_prompt_accounting import normalize_provider_usage
+    from kernel_request_diet import RequestTokenMeter
+    from kernel_working_set_live import prepare_live
+    from kernel_working_set_stop import WorkingSetSuspended
+
+    _, capture, runtime, envelope = hook
+    monkeypatch.setenv("STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
+    envelope["max_completion_tokens"] = 24_000
+    envelope.pop("max_tokens")
+    envelope["messages"][0]["content"] = "ordinary words " * repetitions
+    assert len(json.dumps(envelope).encode()) > 82_026
+    meter = RequestTokenMeter(disabled=True)
+    usage = normalize_provider_usage({"usage": {"prompt_tokens": 20_000}})
+    meter.observe_provider_usage(70_000, usage)
+    monkeypatch.setattr("kernel_request_budget._request_token_meter", lambda *_a, **_kw: meter)
+    if not admitted:
+        with pytest.raises(WorkingSetSuspended, match="SYSTEM_TOOL_SURFACE_OVER_CAP"):
+            prepare_live(capture, runtime, envelope, dialect="openai-strict", reasoning_mode="on")
+        return
+    _, prepared = prepare_live(capture, runtime, envelope, dialect="openai-strict", reasoning_mode="on")
+    assert len(prepared.wire) > 82_026
+    assert prepared.measurement.provider_usage_calibrated
+    assert prepared.rendered.certificate.snapshot.bytes_per_token == pytest.approx(3.15)
+
+
 def test_validator_mutation_is_rejected_before_seal(hook):
     from kernel_request_seal import RequestSealError
     run, capture, _, _ = hook
@@ -284,7 +311,13 @@ def test_allocator_exhaustion_reaches_final_validation_with_a_notice(hook, monke
     from kernel_working_set_omission import NOTICE
     from kernel_working_set_prepare import Blocked
 
-    run, _, runtime, _ = hook
+    run, _, runtime, body = hook
+    # Fallback can preserve a small envelope in full. Give it real optional
+    # context to omit while the system, task, frame, and volatile tail fit.
+    byte_cap = 4_096
+    history = {"role": "user", "content": "Earlier context. " * 512}
+    body["messages"].insert(2, history)
+    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", byte_cap)
     monkeypatch.setattr("kernel_working_set_prepare.prepare_candidate",
                         lambda snapshot, **kwargs: Blocked(reason, 0, 0, snapshot.byte_cap, ()))
 
@@ -293,6 +326,7 @@ def test_allocator_exhaustion_reaches_final_validation_with_a_notice(hook, monke
 
     def inspect(body, *args, **kwargs):
         assert any(row.get("content") == NOTICE for row in body["messages"])
+        assert history not in body["messages"]
         raise ReachedValidators
 
     with pytest.raises(ReachedValidators):
@@ -300,6 +334,39 @@ def test_allocator_exhaustion_reaches_final_validation_with_a_notice(hook, monke
     rows = [json.loads(line) for line in journal_bytes(runtime.journal.path).splitlines()]
     omission, = [row for row in rows if row["kind"] == "working_set_omission"]
     assert reason.value in omission["reasons"]
+    assert omission["total"] <= omission["cap"] <= byte_cap
+    assert any(slot["kind"] == "message" and slot["role"] == "user"
+               and slot["original_bytes"] == len(json.dumps(history).encode())
+               and slot["retained_bytes"] == 0 for slot in omission["slots"])
+    assert not any(row["kind"] == "working_set_blocked" for row in rows)
+
+
+def test_allocator_fallback_can_preserve_all_optional_context(hook, monkeypatch):
+    from kernel_working_set_omission import NOTICE
+    from kernel_working_set_prepare import Blocked
+
+    run, _, runtime, body = hook
+    byte_cap = 4_096
+    history = {"role": "user", "content": "Earlier context that still fits."}
+    body["messages"].insert(2, history)
+    monkeypatch.setattr("kernel_request_budget.HARD_MAX_REQUEST_BYTES", byte_cap)
+    monkeypatch.setattr("kernel_working_set_prepare.prepare_candidate",
+                        lambda snapshot, **kwargs: Blocked(
+                            ReasonCode.NO_PROGRESS, 0, 0, snapshot.byte_cap, (),
+                        ))
+
+    class ReachedValidators(Exception):
+        pass
+
+    def inspect(body, *args, **kwargs):
+        assert history in body["messages"]
+        assert all(row.get("content") != NOTICE for row in body["messages"])
+        raise ReachedValidators
+
+    with pytest.raises(ReachedValidators):
+        run(inspect)
+
+    rows = [json.loads(line) for line in journal_bytes(runtime.journal.path).splitlines()]
     assert not any(row["kind"] == "working_set_blocked" for row in rows)
 
 

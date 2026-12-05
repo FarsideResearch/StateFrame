@@ -442,7 +442,8 @@ def test_negative_task_clause_does_not_hide_required_api(tmp_path):
     assert runtime._visible_cases is not None and CASE in runtime._visible_cases.nodes
 
 
-def test_test_path_and_test_src_designate_public_case(tmp_path):
+@pytest.mark.parametrize("is_public", [False, True])
+def test_test_path_and_test_src_designate_public_case(tmp_path, is_public):
     from kernel_required_tests import pin_visible_cases
 
     root = tmp_path / "repo"
@@ -450,10 +451,13 @@ def test_test_path_and_test_src_designate_public_case(tmp_path):
     (root / "ledger.py").write_text(BAD)
     (root / "test_feature.py").write_text(TEST)
     runtime = SimpleNamespace(owner=SimpleNamespace(root=root), stateframe_done_is_submit_mode="on")
-    pin_visible_cases(runtime, root, {"msg": "Fix discount arithmetic", "test_path": "test_feature.py",
-                                      "test_src": TEST})
+    row = {"msg": "Fix discount arithmetic", "test_path": "test_feature.py", "test_src": TEST}
+    if is_public:
+        row["test_src_public"] = True
+    pin_visible_cases(runtime, root, row)
 
-    assert runtime._visible_cases is not None and CASE in runtime._visible_cases.nodes
+    cases = getattr(runtime, "_visible_cases", None)
+    assert (cases is not None and CASE in cases.nodes) is is_public
 
 
 def test_visible_gate_uses_declared_pytest_options(tmp_path):

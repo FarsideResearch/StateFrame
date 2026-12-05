@@ -60,7 +60,7 @@ def _swebench_path(root: pathlib.Path, value, label: str) -> pathlib.Path:
 def _write_swebench_runner(root: pathlib.Path, d) -> None:
     runner = _swebench_path(root, d["test_path"], "runner")
     runner.parent.mkdir(parents=True, exist_ok=True)
-    runner.write_text(d["test_src"], encoding="utf-8")
+    runner.write_text(d["oracle_test_src"], encoding="utf-8")
 
 def _is_multifile_row(d) -> bool:
     """Return whether ``d`` uses the H10 whole-workspace contract."""
@@ -104,11 +104,15 @@ def overlay_fix_tests(root: pathlib.Path, d) -> int:
     if d.get("repo") == "build":
         # E380: the pristine spec IS the oracle — rewriting it is also the anti-weakening
         # restore (an agent that gutted the spec tests gets graded on the real spec).
-        tdir = root / "tests"
-        tdir.mkdir(parents=True, exist_ok=True)
+        from build_test_path import mark_legacy_build_test_source
+        from kernel_public_evidence import public_test_source
+
+        source = public_test_source(mark_legacy_build_test_source(d))
+        if not isinstance(source, str):
+            raise ValueError("build grading requires inline public test source")
         destination = root / _declared_build_test_path(d)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(d["test_src"])
+        destination.write_text(source, encoding="utf-8")
         return 1
     # E387: a REGISTERED corpus fix is the AUTHORITATIVE oracle — the fix commit either
     # shipped no usable test or shipped a dishonest one (inspect.getsource, inverted

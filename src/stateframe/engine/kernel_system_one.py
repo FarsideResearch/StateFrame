@@ -530,21 +530,24 @@ class SystemOne:
             raise ProviderCapabilityError(
                 "sys1/adapter native score transport", "proven llama.cpp native scoring capability",
             )
-        if os.environ.get("REACT_REASONING_EFFORT") != "none":
+        from kernel_launch_identity_cost import (
+            SIDE_CALL_REASONING_EFFORT_ENV,
+            enforce_provider_body,
+            side_call_reasoning_effort,
+        )
+        # Preserve this adapter's exact-value check for the legacy main setting.
+        effort = (side_call_reasoning_effort() if SIDE_CALL_REASONING_EFFORT_ENV in os.environ
+                  else os.environ.get("REACT_REASONING_EFFORT"))
+        if effort != "none":
             raise ProviderCapabilityError(
                 "sys1/adapter reasoning-off score request",
-                "operator-confirmed REACT_REASONING_EFFORT=none support",
+                f"operator-confirmed {SIDE_CALL_REASONING_EFFORT_ENV}=none support",
             )
         openai_body = build_openai_chat_request(score_request)
         openai_body["messages"] = prepared_body["messages"]
-        openai_body["reasoning_effort"] = "none"
-        from kernel_launch_identity_cost import (
-            ReasoningProfile, assert_openai_chat_body, enforce_provider_body,
-        )
         openai_body = enforce_provider_body(
-            openai_body, profile=ReasoningProfile(), dialect="openai-strict",
+            openai_body, dialect="openai-strict", side_call=True,
         )
-        assert_openai_chat_body(openai_body)
         return MappingProxyType(openai_body)
 
     def _budget_reserve(self, budget: object | None, decision_id: str) -> bool:

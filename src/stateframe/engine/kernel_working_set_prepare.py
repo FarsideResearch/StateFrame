@@ -99,6 +99,7 @@ class Measurement:
     tokenizer_identity: str = ""
     contract_valid: bool = True
     protected_capacity_valid: bool = True
+    provider_usage_calibrated: bool = False
 
     def __post_init__(self) -> None:
         if (type(self.prompt_tokens) is not int or self.prompt_tokens < 0
@@ -106,7 +107,8 @@ class Measurement:
                 or not isinstance(self.method, str) or not self.method
                 or not isinstance(self.tokenizer_identity, str)
                 or type(self.contract_valid) is not bool
-                or type(self.protected_capacity_valid) is not bool):
+                or type(self.protected_capacity_valid) is not bool
+                or type(self.provider_usage_calibrated) is not bool):
             raise ValueError("invalid complete-candidate token measurement")
 
 
@@ -1116,7 +1118,8 @@ def _violations(snapshot: PreparationSnapshot, candidate: RenderedCandidate,
     if measured.method == "verified_byte_bound":
         failed.append("token_count_unavailable")
     elif (prompt_capacity_failed(measured.prompt_tokens, snapshot.prompt_limit, measured.method)
-          or (snapshot.source_first and measured.prompt_tokens > snapshot.prompt_limit)):
+          or ((snapshot.source_first or measured.provider_usage_calibrated)
+              and measured.prompt_tokens > snapshot.prompt_limit)):
         failed.append("prompt_tokens")
     if snapshot.frame_limit is not None and measured.frame_tokens > snapshot.frame_limit:
         failed.append("frame_tokens")

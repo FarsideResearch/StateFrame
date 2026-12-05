@@ -73,11 +73,12 @@ def retry_case(tmp_path, monkeypatch, *, refit=None, journal_type=measurement.Au
     return rt, request, full, smaller, wires, owner_calls
 
 
-def transport(request, full):
+def transport(request, full, *, provider_dialect="llama.cpp"):
     return request._send_transport_with_retries(json.loads(full.wire), full.wire,
         "http://127.0.0.1:1/v1/chat/completions", "", admission=None,
         socket_timeout=2, deadline=time.monotonic() + 20, wall_timeout=2,
-        backend_identity={}, request_extensions={}, transport_attempt_limit=2)
+        backend_identity={}, request_extensions={}, transport_attempt_limit=2,
+        provider_dialect=provider_dialect)
 
 
 def test_capacity_retry_adopts_answering_wire_and_replays(tmp_path, monkeypatch):

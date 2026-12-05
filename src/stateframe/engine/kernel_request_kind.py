@@ -15,7 +15,7 @@ from kernel_request_reprepare import RequestPreparationContractError
 
 PRIMARY = "framefit5_primary"
 AUXILIARY = frozenset({"self_plan", "turtle", "summary", "public_review", "bind_quantity",
-                       "decide2", "public_identifier_slot", "design_call", "fresh_eyes", "testmaker"})
+                       "decide2", "public_identifier_slot", "design_call", "testmaker"})
 
 
 @dataclass(frozen=True, slots=True)

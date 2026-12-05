@@ -7,18 +7,34 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+import kernel_wire_truth_facts
 from kernel_wire_truth_facts import (
     FACT_AUX_FIELDS,
     FACT_FIELDS,
     FACT_SCHEMA,
+    UnavailableFactEvidence,
     add_fact_messages,
-    capture_context,
     fact_failures,
     render_fact_messages,
     retrieve_fact_omission,
 )
 
 MODE_ENV = "STATEFRAME_WIRE_TRUTH_GATE"
+
+
+def capture_context(capture: object, runtime: object, body: Mapping[str, object], *,
+                    side_call: bool = False) -> dict[str, object] | UnavailableFactEvidence:
+    """Capture facts and the host-owned contract of a strict TestMaker request."""
+    context = kernel_wire_truth_facts.capture_context(capture, runtime, body, side_call=side_call)
+    if isinstance(context, dict):
+        context.pop("strict_testmaker_wire", None)
+        if runtime is None and getattr(capture, "_strict_testmaker_wire", False) is True:
+            from kernel_request_kind import RequestProtocol
+
+            if (getattr(capture, "request_kind", None) == "testmaker"
+                    and getattr(capture, "_request_protocol", None) == RequestProtocol("testmaker")):
+                context["strict_testmaker_wire"] = True
+    return context
 
 
 class WireTruthBlocked(RuntimeError):
@@ -526,9 +542,14 @@ def evaluate_wire(wire: bytes, context: Mapping[str, object], *,
         failed.append("wire_body_not_object")
     tools = body.get("tools") if isinstance(body, Mapping) else None
     messages = body.get("messages") if isinstance(body, Mapping) else None
-    digest = schema_digest(tools)
-    if not isinstance(tools, list):
+    if context.get("strict_testmaker_wire") is True:
+        if "tools" not in body:
+            tools = []
+        if any(key in body for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call")):
+            failed.append("wire_testmaker_tool_surface_present")
+    elif not isinstance(tools, list):
         failed.append("wire_tools_missing")
+    digest = schema_digest(tools)
     if not isinstance(messages, list):
         failed.append("wire_messages_missing")
     budget = context.get("budget_verdict", context.get("request_budget_final_wire"))

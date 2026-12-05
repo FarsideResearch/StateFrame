@@ -16,14 +16,14 @@ if TYPE_CHECKING:
 try:  # Host runner imports the helper as a package; the engine loads it top-level.
     from .kernel_bounded_http import bounded_json_probe, last_probe_error
     from .kernel_launch_identity_cost import (
-        OPENAI_REASONING_EFFORTS, ProviderBoundaryContractError,
-        require_strict_side_call_reasoning_off,
+        OPENAI_REASONING_EFFORTS, SIDE_CALL_REASONING_EFFORT_ENV,
+        ProviderBoundaryContractError, normalized_reasoning_effort, side_call_reasoning_effort,
     )
 except ImportError:
     from kernel_bounded_http import bounded_json_probe, last_probe_error
     from kernel_launch_identity_cost import (
-        OPENAI_REASONING_EFFORTS, ProviderBoundaryContractError,
-        require_strict_side_call_reasoning_off,
+        OPENAI_REASONING_EFFORTS, SIDE_CALL_REASONING_EFFORT_ENV,
+        ProviderBoundaryContractError, normalized_reasoning_effort, side_call_reasoning_effort,
     )
 
 
@@ -746,31 +746,33 @@ def enforce_selected_endpoint_body(
     return dict(body)
 
 
+def _effort_summary(effort: str | None) -> str:
+    if effort is None:
+        return "reasoning_effort omitted"
+    if effort in OPENAI_REASONING_EFFORTS:
+        return f"reasoning_effort={effort}"
+    return "reasoning_effort invalid"
+
+
 def reasoning_controls_summary(
     dialect: str,
     *,
     reasoning_off: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    source = os.environ if environ is None else environ
     if dialect == LLAMA_CPP:
         return "llama.cpp reasoning controls unchanged"
-    raw_effort = source.get("REACT_REASONING_EFFORT")
-    effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
-    if not effort:
-        effort = None
-    if reasoning_off and effort != "none":
-        return "global reasoning-off refused: no proven reasoning_effort=none support"
+    main_effort = normalized_reasoning_effort(environ)
+    main = f"main {_effort_summary(main_effort)}"
+    if reasoning_off and main_effort != "none":
+        main += " (global reasoning-off refused: require REACT_REASONING_EFFORT=none)"
+    elif main_effort is not None and main_effort not in OPENAI_REASONING_EFFORTS:
+        main += " (unsupported REACT_REASONING_EFFORT)"
     try:
-        require_strict_side_call_reasoning_off(effort)
+        side_effort = side_call_reasoning_effort(environ)
     except ProviderBoundaryContractError:
-        side_calls = (
-            "proposal side-calls refused: require operator-confirmed REACT_REASONING_EFFORT=none support"
-        )
-    else:
-        side_calls = "proposal side-calls reasoning-off operator-confirmed"
-    if effort is not None:
-        if effort not in OPENAI_REASONING_EFFORTS:
-            return "reasoning controls refused: unsupported REACT_REASONING_EFFORT"
-        return f"reasoning controls mapped to reasoning_effort={effort}; {side_calls}"
-    return f"reasoning controls omitted; {side_calls}"
+        return f"{main}; side-call reasoning_effort invalid (unsupported {SIDE_CALL_REASONING_EFFORT_ENV})"
+    side = f"side-call {_effort_summary(side_effort)}"
+    if side_effort == "none":
+        return f"{main}; {side} (operator-confirmed)"
+    return f"{main}; {side} (refused: require operator-confirmed {SIDE_CALL_REASONING_EFFORT_ENV}=none support)"

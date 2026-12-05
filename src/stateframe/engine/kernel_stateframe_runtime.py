@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 from kernel_obligation_assess import UnavailableEvidence
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+from kernel_public_evidence import public_test_source
 
 from kernel_context import (
     FRAME_CEILING_TOKENS, FRAME_TARGET_TOKENS, RenderOverflow, SelectableItem,
@@ -4592,16 +4593,13 @@ class StateFrameRuntime:
                 "_bridge_ordinary_brief", "msg", "brief", "symptom")
                           if isinstance(task_row.get(key), str)
                           and task_row.get(key).strip()), "")
-            public_test_source = next((task_row.get(key) for key in (
-                "public_test_source", "public_test_src", "test_source", "test_src")
-                                       if isinstance(task_row.get(key), (str, Mapping))), None)
             public_coverage = next((task_row.get(key) for key in (
                 "public_check_coverage", "covered_clauses", "clause_coverage")
                                     if task_row.get(key) is not None), None)
             self.probe_gate = ProbeGate(
                 brief, public_selectors=(getattr(owner, "f2p_inworld", ())
                                          or getattr(owner, "f2p_ids", ())),
-                public_test_source=public_test_source,
+                public_test_source=public_test_source(task_row),
                 public_coverage=public_coverage,
                 target_symbol=getattr(owner, "fn", None),
             )
@@ -6443,8 +6441,10 @@ class StateFrameRuntime:
                 self.work_record = WorkRecordStore.from_state(latest_work_state)
             else:
                 self.work_record = WorkRecordStore(brief_for_owner(owner))
+                projection = self.work_record.seed_mention_projection
                 self.journal.emit("work_record_seeded", state=self.work_record.snapshot(),
-                                  step=getattr(owner, "current_step", 0))
+                                  step=getattr(owner, "current_step", 0),
+                                  **({"mention_candidate_projection": projection} if projection else {}))
         from kernel_decision_cache import enabled as decision_cache_enabled
         self.stateframe_decision_cache_mode = "on" if decision_cache_enabled() else "off"
         from kernel_conclusion_cache import enabled as conclusion_cache_enabled
@@ -11541,17 +11541,9 @@ class StateFrameRuntime:
             else:
                 self._host_check_bundle_cache = None
             return None
-        public_source = None
-        for key in ("public_test_source", "public_test_src", "test_source", "test_src"):
-            candidate = row.get(key)
-            if isinstance(candidate, str) and candidate.strip():
-                public_source = candidate
-                break
-            if isinstance(candidate, Mapping):
-                public_source = candidate
-                break
+        public_source = public_test_source(row)
         if public_source is None:
-            for key in ("public_test_path", "public_test_file", "test_path", "test_file"):
+            for key in ("public_test_path", "public_test_file"):
                 candidate = row.get(key)
                 if not isinstance(candidate, str) or not candidate.strip():
                     continue
@@ -11750,12 +11742,18 @@ class StateFrameRuntime:
         public_material = row.get("public_material")
         public_material = public_material if isinstance(public_material, Mapping) else {}
 
-        def first(*names: str) -> object:
+        def first(*names: str, include_test_source: bool = False) -> object:
             for container in (row, public_material, provenance):
+                if not isinstance(container, Mapping):
+                    continue
                 for name in names:
-                    value = container.get(name) if isinstance(container, Mapping) else None
+                    value = container.get(name)
                     if value is not None:
                         return value
+                if include_test_source:
+                    source = public_test_source(container)
+                    if source is not None:
+                        return source
             return None
 
         ticket = self._starter_conflict_ticket()
@@ -11771,7 +11769,7 @@ class StateFrameRuntime:
             "public_api": first("public_api", "repo_public_api", "api"),
             "public_contract": first("public_contract", "repo_contract", "contract"),
             "sources": first("public_sources", "sources", "public_tests",
-                              "public_test_source", "public_test_src", "test_source", "test_src"),
+                             include_test_source=True),
         }
 
     def _requirements_reduce(self, assessments: object, bundle: object,
@@ -13430,11 +13428,8 @@ class StateFrameRuntime:
 
     def _v2_candidate_key(self) -> str:
         row = getattr(self.owner, "task_row", {})
-        public_tests = {}
-        if isinstance(row, Mapping):
-            for key in ("public_test_source", "public_test_src", "test_source", "test_src"):
-                if row.get(key) is not None:
-                    public_tests[key] = row[key]
+        source = public_test_source(row) if isinstance(row, Mapping) else None
+        public_tests = {"public_test_source": source} if source is not None else {}
         return digest({
             "candidate": self.binding(),
             "public_selectors": list(getattr(self.owner, "f2p_ids", ())),
@@ -15683,11 +15678,8 @@ class StateFrameRuntime:
                     'No test subprocess was repeated. Review the requirements and choose done if satisfied, '
                     'or address a specific unmet requirement. Use a different selector for a different check.')
         row = getattr(self.owner, "task_row", {})
-        public_tests = {}
-        if isinstance(row, Mapping):
-            for key in ("public_test_source", "public_test_src", "test_source", "test_src"):
-                if row.get(key) is not None:
-                    public_tests[key] = row[key]
+        source = public_test_source(row) if isinstance(row, Mapping) else None
+        public_tests = {"public_test_source": source} if source is not None else {}
         request_key = digest({"selectors": requested, "binding": current,
                               "public_tests": public_tests})
         repeat_number = 0
@@ -17825,9 +17817,6 @@ class StateFrameRuntime:
             brief = next((row.get(key) for key in (
                 "_bridge_ordinary_brief", "msg", "brief", "symptom")
                           if isinstance(row.get(key), str) and row.get(key).strip()), "")
-        public_test_source = next((row.get(key) for key in (
-            "public_test_source", "public_test_src", "test_source", "test_src")
-                                   if isinstance(row.get(key), (str, Mapping))), None)
         public_coverage = next((row.get(key) for key in (
             "public_check_coverage", "covered_clauses", "clause_coverage")
                                 if row.get(key) is not None), None)
@@ -17840,7 +17829,7 @@ class StateFrameRuntime:
         self.probe_gate.configure(
             brief=brief, public_selectors=(getattr(self.owner, "f2p_inworld", ())
                                            or getattr(self.owner, "f2p_ids", ())),
-            public_test_source=public_test_source, public_coverage=public_coverage,
+            public_test_source=public_test_source(row), public_coverage=public_coverage,
             target_symbol=getattr(self.owner, "fn", None), public_api=public_api,
             public_contract=public_contract, ledger=getattr(self, "requirements_ledger", None),
             public_sources=public_sources)
@@ -19486,6 +19475,19 @@ class StateFrameRuntime:
         frame["micrograph"] = wire.projection()
         return frame
 
+    def _working_view_findings(self, task_row: Mapping[str, object]) -> dict:
+        findings = {}
+        if isinstance(task_row.get("msg"), str):
+            findings["msg"] = task_row["msg"]
+        source = public_test_source(task_row)
+        if source is not None:
+            findings["public_test_source"] = source
+        if self.step_ledger is not None:
+            findings["test_outcomes"] = self.step_ledger.findings_test_outcomes()
+        elif self.test_receipts:
+            findings["test_outcomes"] = list(self.test_receipts)
+        return findings
+
     def _frame(self) -> tuple[dict, str, str] | UnavailableEvidence:
         from kernel_obligation_assess import UnavailableEvidence
         intent_gap = getattr(self, "_intent_carry_unavailable", None)
@@ -19965,13 +19967,7 @@ class StateFrameRuntime:
         if self.working_view_mode == 'findings':
             task_row = getattr(self.owner, 'task_row', {})
             if isinstance(task_row, Mapping):
-                findings = {key: task_row[key] for key in (
-                    'test_src', 'public_test_src', 'msg') if isinstance(task_row.get(key), str)}
-                if self.step_ledger is not None:
-                    findings['test_outcomes'] = self.step_ledger.findings_test_outcomes()
-                elif self.test_receipts:
-                    findings['test_outcomes'] = list(self.test_receipts)
-                frame['kernel_findings'] = findings
+                frame['kernel_findings'] = self._working_view_findings(task_row)
         if self.public_proof_id == 'omit':
             # Verification, the shared verdict, and world.last_test feed the
             # constrained state_id. Keep host proof intact while excluding

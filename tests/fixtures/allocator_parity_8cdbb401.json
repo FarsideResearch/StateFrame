@@ -1,0 +1,25 @@
+{
+  "oracle": {
+    "commit": "8cdbb401bdb2b985822270bd0ec8356e93102d49",
+    "request_diet_blob": "9b3e56b247f231084f3c9e46ad323fc30aa72da7",
+    "harness_commit": "cae67974f6a57f3683956fff95e8ee789894bee7"
+  },
+  "cases": {
+    "tokenizer": {
+      "measurement": [
+        1173,
+        "tokenize"
+      ],
+      "wire": "{\"model\": \"selected\", \"max_tokens\": 24000, \"messages\": [{\"role\": \"system\", \"content\": \"ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words \"}, {\"role\": \"user\", \"content\": \"Task: examine the supplied material\"}, {\"role\": \"user\", \"content\": \"kept 0 selected source windows; about 0 chars of source fit\"}]}",
+      "wire_sha256": "7a5ab0ba1fc5711756b1ffbdb75f99278b1f7957f8f9fde0ef23219cf25fbee7"
+    },
+    "local_allocator": {
+      "measurement": [
+        1262,
+        "calibrated_bytes"
+      ],
+      "wire": "{\"model\": \"selected\", \"max_tokens\": 24000, \"messages\": [{\"role\": \"system\", \"content\": \"ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words ordinary words \"}, {\"role\": \"user\", \"content\": \"Task: examine the supplied material\"}, {\"role\": \"user\", \"content\": \"kept 0 selected source windows; about 0 chars of source fit\"}]}",
+      "wire_sha256": "7a5ab0ba1fc5711756b1ffbdb75f99278b1f7957f8f9fde0ef23219cf25fbee7"
+    }
+  }
+}

@@ -41,9 +41,10 @@ from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discove
 from .engine.kernel_original_tests import (ORIGINAL_TESTS_CHANGED, changed_capture_tests,
                                           original_test_refusal)
 from .engine.kernel_mutate_records import Journal
+from .engine.kernel_prompt_accounting import ProviderCost
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
-from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, _is_loopback
+from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointModelListingError, _is_loopback
 from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, repo_relative, widened_scope_paths
 from .engine import kernel_reason_log as _reason_log
 from .engine.kernel_custom_tools import CustomToolError, load_tool_files
@@ -700,6 +701,7 @@ class RunOptions:
     _prompt_budget: int = field(default=33_344, init=False, repr=False)
     _context_env: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _context_display: str = field(default="default", init=False, repr=False)
+    _provider_context: dict[str, object] | None = field(default=None, init=False, repr=False)
     slot: int | None = None
     timeout_s: float | None = None  # None: no time limit (the product default)
     quiet: bool = False
@@ -1120,7 +1122,7 @@ _ENGINE_SWITCHES: dict[str, frozenset[str]] = {}
 
 
 def engine_switches(engine_dir: Path = ENGINE_DIR) -> frozenset[str]:
-    """The STATEFRAME_* switches the shipped engine reads, from the engine's own switch registry (loaded
+    """The switches the shipped engine reads, from the engine's own switch registry (loaded
     by file path; stdlib only). The engine refuses any STATEFRAME_* setting it has no reader for
     (HARNESS_CONTRACT), so the runner writes an optional key only to an engine that reads it."""
     key = str(engine_dir)
@@ -1290,8 +1292,6 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE": ("off", "on"),
     "STATEFRAME_REMAINING_SITES": ("off", "on", "wire"),  # wire: ticket-site panel via the final-wire carrier
     "STATEFRAME_REQUIREMENT_RECHECK_MIN_REMAINING_SHARE": (),  # fraction validated by the engine reader
-    "STATEFRAME_BOUNDED_EDITS": ("off", "on"),  # str_replace on .py: refuse oversized rewrites (small per-function edits)
-    "STATEFRAME_FRESH_EYES": ("off", "on"),  # first done: one advisory no-history review of the work against the request
     "STATEFRAME_TASK_HIERARCHY": ("off", "on"),
     "STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE": ("on", "off"),
     "STATEFRAME_HONEST_SUBMIT_REGRESSION": ("off", "on"),
@@ -2786,6 +2786,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
            if options.parallel_mode != "off" else {}),
         "capabilities": options._capabilities,
         **({"provider_capabilities": provider_records} if provider_records else {}),
+        **({"provider_context": options._provider_context}
+           if options._provider_context is not None else {}),
         "chat_url": redact_url_userinfo(options.endpoint.chat_url),
         "model": redact_url_userinfo(options.endpoint.model),
         "api_key_env": options.endpoint.api_key_env,
@@ -3597,17 +3599,21 @@ def _provider_environment(options: RunOptions) -> dict[str, str]:
 
 
 def _apply_operator_reasoning_effort(
-    environment: dict[str, str], *, environ=None,
+    environment: dict[str, str], *, environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Preserve the shell's existing reasoning setting in the isolated run spec.
+    """Preserve the shell's reasoning settings in the isolated run spec.
 
     The child purges inherited REACT_* variables before installing that spec.
     Profile values keep precedence; command-specific extra_env is applied later.
     """
+    from .engine.kernel_launch_identity_cost import SIDE_CALL_REASONING_EFFORT_ENV
+
     source = os.environ if environ is None else environ
     value = source.get("REACT_REASONING_EFFORT")
     if "REACT_REASONING_EFFORT" not in environment and isinstance(value, str) and value.strip():
         environment["REACT_REASONING_EFFORT"] = value
+    if SIDE_CALL_REASONING_EFFORT_ENV in source:
+        environment.setdefault(SIDE_CALL_REASONING_EFFORT_ENV, source[SIDE_CALL_REASONING_EFFORT_ENV])
 
 
 def _provider_capabilities_for(endpoint: str, key: str, options: RunOptions, *,
@@ -3678,6 +3684,91 @@ def _provider_slots(options: RunOptions, endpoint: Endpoint, epoch: ProviderEpoc
     if epoch is None:
         return endpoint.get_slots()
     return _provider_probe(options, endpoint.get_slots, epoch=epoch, static=static)
+
+
+def _effective_provider_context(advertised: int, configured: int | None, ceiling: int) -> int:
+    return min(advertised, ceiling if configured is None else configured)
+
+
+def _primary_model_probe(options: RunOptions, endpoint: Endpoint,
+                         epoch: ProviderEpoch | None = None) -> tuple[dict[str, object], EndpointModelListingError | None]:
+    try:
+        facts = _provider_model(options, endpoint, epoch)
+    except EndpointModelListingError as error:
+        return {"provider_context": {"value": None, "source": "models", "status": error.status}}, error
+    _require_provider_model(endpoint, facts)
+    return facts, None
+
+
+def _apply_model_context(options: RunOptions, probe: Mapping[str, object],
+                         failure: EndpointModelListingError | None = None) -> None:
+    """Use model metadata when the provider has no authoritative llama.cpp slot."""
+    from .engine.kernel_provider_dialect import origin_of
+
+    assert options.endpoint is not None
+    capabilities = options._provider_capabilities.get(origin_of(options.endpoint.chat_url))
+    if getattr(capabilities, "dialect", None) == "llama.cpp":
+        if failure is not None:
+            raise failure
+        return
+    row = probe.get("provider_context")
+    options._provider_context = dict(row) if isinstance(row, dict) else {
+        "value": None, "source": "models", "status": "missing",
+    }
+    advertised = options._provider_context["value"]
+    if type(advertised) is not int or advertised <= 0:
+        return
+    original = options._context_env
+    configured = options._context_tokens if CONTEXT_TOKENS_ENV in original else None
+    setting = "STATEFRAME_MAX_CONTEXT"
+    profile = _configured_profile(options)
+    ceiling_setting = options.extra_env.get(setting, profile.get(setting) or os.environ.get(setting, ""))
+    ceiling = _positive_int(setting, ceiling_setting) if not configured and ceiling_setting else DEFAULT_CONTEXT_TOKENS
+    effective = _effective_provider_context(advertised, configured, ceiling)
+    options._provider_context.update(effective=effective, operator_sizing={
+        name: original[name] for name in CONTEXT_ENV_NAMES if name in original
+    })
+    if effective == options._context_tokens:
+        return
+    values = {**original, CONTEXT_TOKENS_ENV: str(effective)}
+    operator_budget = values.pop(PROMPT_BUDGET_ENV, None)
+    frame_ceiling = (os.environ.get(FRAME_CEILING_ENV, "").strip()
+                     or options.extra_env.get(FRAME_CEILING_ENV, profile.get(FRAME_CEILING_ENV, "")))
+    sizing = {**values, **({FRAME_CEILING_ENV: frame_ceiling}
+                          if frame_ceiling and frame_ceiling.lower() != "env" else {})}
+    size = _engine_endpoint_size(sizing)
+    if operator_budget is not None:
+        legacy = _engine_endpoint_size({CONTEXT_TOKENS_ENV: str(effective)})
+        maximum = max(size.prompt_budget, effective - legacy.output_tokens
+                      - legacy.thinking_tokens - legacy.safety_tokens)
+        values[PROMPT_BUDGET_ENV] = str(min(int(operator_budget), maximum))
+        size = _engine_endpoint_size({**sizing, PROMPT_BUDGET_ENV: values[PROMPT_BUDGET_ENV]})
+    options._context_env = values
+    options._context_tokens = effective
+    options._prompt_budget = size.prompt_budget
+    options._context_display = "bounded by provider model context"
+
+
+def _resume_model_context(saved: object, probe: Mapping[str, object], *,
+                          changed: bool, slot_authority: bool = False) -> dict[str, object] | None:
+    """Use fresh capacity evidence without resizing the recorded request window."""
+    if not isinstance(saved, dict):
+        return None
+    if slot_authority:
+        return {"value": None, "source": "models", "status": "missing",
+                "operator_sizing": saved.get("operator_sizing", {})}
+    effective = saved.get("effective")
+    current = probe.get("provider_context")
+    value = current.get("value") if isinstance(current, dict) else None
+    if type(effective) is int and type(value) is int and value > 0:
+        if value < effective:
+            raise RunError(f"cannot resume with the recorded context window of {effective:,} tokens: "
+                           f"the provider now reports a limit of {value:,}")
+        return {**saved, "value": value, "source": "models", "status": "reported"}
+    if changed and type(effective) is int:
+        raise RunError(f"cannot verify the recorded context window of {effective:,} tokens: "
+                       "the resumed endpoint did not report a model context limit")
+    return saved
 
 
 def _provider_preflight_records(options: RunOptions) -> dict[str, dict[str, object]]:
@@ -4605,11 +4696,14 @@ def final_candidate_with_file_digests(
     return files, sealed_digests
 
 
-def _read_send_metrics(run: Path, sends: list[dict]) -> list[dict[str, int | None]]:
-    """Normalize each captured response, with a compatibility path for older runs."""
+def _read_send_metrics(run: Path, sends: list[dict]) -> list[dict[str, object]]:
+    """Use normalized receipts or recover accounting from older response tapes."""
     wire_dir = run / "wire"
     metrics = []
     for fallback_index, send in enumerate(sends, start=1):
+        if isinstance(send.get("usage_sources"), Mapping):
+            metrics.append(cache_metrics.recorded_metrics(send))
+            continue
         send_index = send.get("send")
         if type(send_index) is not int or send_index < 1:
             send_index = fallback_index
@@ -4617,20 +4711,49 @@ def _read_send_metrics(run: Path, sends: list[dict]) -> list[dict[str, int | Non
         if response_path.is_file():
             try:
                 response = json.loads(response_path.read_text())
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                response = {}
-            response = response if isinstance(response, dict) else {}
-            metrics.append(cache_metrics.normalize(response.get("usage"), response.get("timings")))
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                metrics.append(cache_metrics.response_metrics(None))
+            else:
+                metrics.append(cache_metrics.response_metrics(response))
             continue
         # Older run folders kept usage.prompt_tokens (a total) and the cache
         # counter in sends.jsonl, but did not retain raw response timings.
-        metrics.append(cache_metrics.normalize(
-            {"prompt_tokens": send.get("prompt_tokens"),
-             "prompt_tokens_details": {"cached_tokens": send.get("cached_tokens")}}, {}))
+        metrics.append(cache_metrics.recorded_metrics(send))
     return metrics
 
 
-def _known_total(metrics: list[dict[str, int | None]], key: str) -> int | None:
+def _journal_usage_sends(run: Path) -> list[dict[str, object]]:
+    """Recover completed provider sends when the run has no host wire receipts."""
+    from lzma import LZMAError
+
+    from .engine.kernel_journal_store import journal_paths, open_journal
+
+    paths = journal_paths(run / "worker" / "measurement-runs")
+    if len(paths) != 1:
+        return []
+    sends = []
+    try:
+        with open_journal(paths[0]) as stream:
+            for line in stream:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    continue
+                accounting = event.get("accounting")
+                accounting = accounting if isinstance(accounting, dict) else {}
+                if event.get("kind") != "response_received" and not (
+                        event.get("kind") == "degeneration_detected" and "usage_sources" in accounting):
+                    continue
+                response = event.get("response")
+                response = {"usage": accounting.get("raw_usage"), "timings": accounting.get("raw_timings"),
+                            **(response if isinstance(response, dict) else {})}
+                call_kind = accounting.get("call_kind")
+                sends.append(cache_metrics.send_usage(response, call_kind if isinstance(call_kind, str) else "solver"))
+    except (OSError, ValueError, RecursionError, EOFError, LZMAError):
+        return []
+    return sends
+
+
+def _known_total(metrics: Sequence[Mapping[str, object]], key: str) -> int | None:
     values = [item[key] for item in metrics]
     if not values or any(type(value) is not int for value in values):
         return None
@@ -4798,7 +4921,7 @@ def _effective_route_prices(route_spec: dict, role: str, route: dict) -> dict:
 
 
 def _route_costs(run: Path, route_spec: dict, sends: list[dict],
-                 metrics: list[dict[str, int | None]]) -> dict[str, object]:
+                 metrics: list[dict[str, object]]) -> dict[str, object]:
     """Price recorded sends only; missing usage stays unknown rather than becoming zero."""
     rates = route_spec["roles"]
     rows: dict[str, dict[str, object]] = {
@@ -4918,15 +5041,24 @@ def summarize(run: Path, started: float,
         sends = [record for line in path.read_text().splitlines() if line.strip()
                  for record in [json.loads(line)] if isinstance(record, dict)]
     metrics = _read_send_metrics(run, sends)
-    pairs = [(item["total"], item["cached"]) for item in metrics
+    side_sends = cache_metrics.read_side_sends(run)
+    if not sends and not side_sends:
+        side_sends = _journal_usage_sends(run)
+    side_metrics = [cache_metrics.recorded_metrics(send) for send in side_sends]
+    provider_usage = any("usage_sources" in item for item in chain(metrics, side_metrics))
+    all_sends = sends + side_sends if provider_usage else sends
+    all_metrics = metrics + side_metrics if provider_usage else metrics
+    pairs = [(item["total"], item["cached"]) for item in all_metrics
              if type(item["total"]) is int and type(item["cached"]) is int
              and 0 <= item["cached"] <= item["total"]]
-    total_prompt = _known_total(metrics, "total")
-    cached_prompt = _known_total(metrics, "cached")
-    uncached_prompt = _known_total(metrics, "uncached")
+    total_prompt = _known_total(all_metrics, "total")
+    cached_prompt = _known_total(all_metrics, "cached")
+    uncached_prompt = _known_total(all_metrics, "uncached")
     completion_metrics: list[dict[str, int | None]] = []
-    for send in sends:
+    for index, send in enumerate(all_sends):
         count = send.get("completion_tokens")
+        if index < len(all_metrics):
+            count = all_metrics[index].get("completion", count)
         completion_metrics.append({
             "completion": count if type(count) is int and count >= 0 else None,
         })
@@ -4977,24 +5109,29 @@ def summarize(run: Path, started: float,
     paired_cached = sum(cached for _, cached in pairs)
     summary: dict[str, object] = {
         "requests": requests,
-        "provider_sends": len(sends),
+        "provider_sends": len(all_sends),
         # Sends answered from an earlier attempt's records by ``stateframe resume`` (whole-run totals
         # below still count them once: they were sent to the model by that earlier attempt).
         "replayed_sends": sum(1 for s in sends if s.get("replayed") is True),
-        "request_bytes_sent": sum(int(s.get("request_bytes") or 0) for s in sends),
-        "max_request_bytes": max((int(s.get("request_bytes") or 0) for s in sends), default=0),
+        "request_bytes_sent": sum(int(s.get("request_bytes") or 0) for s in all_sends),
+        "max_request_bytes": max((int(s.get("request_bytes") or 0) for s in all_sends), default=0),
         "prompt_tokens_sent": total_prompt,
         "uncached_prompt_tokens": uncached_prompt,
         "completion_tokens": completion_total,
         "cached_tokens": cached_prompt,
         "cached_share": (round(paired_cached / paired_total, 4)
-                         if pairs and len(pairs) == len(sends) and paired_total > 0 else None),
-        "cache_coverage": {"n_sends_with_both": len(pairs), "n_sends": len(sends)},
+                         if pairs and len(pairs) == len(all_sends) and paired_total > 0 else None),
+        "cache_coverage": {"n_sends_with_both": len(pairs), "n_sends": len(all_sends)},
         "capabilities": capabilities,
         "provider_capabilities": provider_capabilities,
         "prompt_cache_slot": slot_info,
         "wall_seconds": round(time.monotonic() - started, 1),
     }
+    if provider_usage:
+        cost = ProviderCost()
+        for item in all_metrics:
+            cost.add(item.get("provider_cost"))
+        summary.update(cost.fields(len(all_sends)))
     if spec.get("yolo") is True:
         summary["yolo"] = True
     if execution_boundary is not None:
@@ -5893,22 +6030,41 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                                       int(started_env.get(PROMPT_BUDGET_ENV)
                                           or derived_prompt_budget(options._context_tokens)))
             options._context_env = sizing_env
+            provider_context = spec.get("provider_context")
+            operator_sizing = (provider_context.get("operator_sizing")
+                               if isinstance(provider_context, dict) else None)
+            started_sizing = operator_sizing if isinstance(operator_sizing, dict) else started_env
             for name in CONTEXT_ENV_NAMES:
                 now = os.environ.get(name, "").strip()
-                if now and now != str(started_env.get(name, "")):
-                    raise RunError(f"{name}={now} differs from the run's start ({started_env.get(name) or 'unset'}); "
+                if now and now != str(started_sizing.get(name, "")):
+                    raise RunError(f"{name}={now} differs from the run's start ({started_sizing.get(name) or 'unset'}); "
                                    "a resumed run keeps the context size it started with. Unset it to resume")
             # Resume keeps the run's recorded test interpreter (older runs: the engine's).
             options._test_python = str(options._capabilities.get("test_python") or options.python)
             current_endpoint = replace(options.endpoint,
                                        timeout_s=min(options.endpoint.timeout_s, _remaining(options)))
-            probe = _provider_model(options, current_endpoint, None)
+            try:
+                probe = _provider_model(options, current_endpoint, None)
+            except EndpointModelListingError:
+                if not isinstance(provider_context, dict):
+                    raise
+                # The recorded effective window stays authoritative during replay.
+                probe = {}
             if probe.get("model_found") is False:
                 raise RunError(f"endpoint does not serve model {options.endpoint.model!r}; it lists: "
                                + ", ".join(probe.get("served_models") or [])
                                + ("" if model else " (if it is the same model under another name, "
                                   "pass --model NAME)"))
             check_slot_context(options, printer)
+            if provider_context is not None:
+                from .engine.kernel_provider_dialect import LLAMA_CPP, origin_of
+
+                capability = options._provider_capabilities.get(origin_of(endpoint.chat_url))
+                provider_context = _resume_model_context(
+                    provider_context, probe,
+                    changed=endpoint.chat_url != spec["chat_url"] or wanted != spec["model"],
+                    slot_authority=getattr(capability, "dialect", None) == LLAMA_CPP,
+                )
             slot = spec.get("prompt_cache_slot") or {}
             if isinstance(slot.get("slot"), int):
                 options._cache_slot, options._cache_slot_selection = slot["slot"], "resumed"
@@ -5977,6 +6133,8 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                 state, ENGINE_DIR, use_checkpoint=checkpoint_eligible and not checkpoint_skipped,
                 replay_external=replay_external, timeout_override_s=timeout_s)
             spec = _resume_spec(run_dir, endpoint)
+            if provider_context is not None:
+                spec["provider_context"] = provider_context
             if checkpoint_skipped:
                 spec["resume"]["checkpoint"] = {"status": "skipped", "reason": checkpoint_skip_reason}
                 events = run_dir / "checkpoints" / "events.jsonl"
@@ -6187,7 +6345,7 @@ def _wave4_provider_preflight(options: RunOptions) -> tuple[list[str], list[str]
 
     def check_model():
         epoch = epoch_probe.result() if epoch_probe is not None else None
-        return _provider_model(provider_options, endpoint, epoch)
+        return _primary_model_probe(provider_options, endpoint, epoch)
 
     def check_context():
         if epoch_probe is not None:
@@ -6198,17 +6356,18 @@ def _wave4_provider_preflight(options: RunOptions) -> tuple[list[str], list[str]
     context_probe = start_probe(copy_context().run, check_context)
     _check_engine_python(options)
     options._capabilities = _probe_capabilities(options)
-    _require_provider_model(endpoint, model_probe.result())
+    model_facts, model_error = model_probe.result()
     observation = context_probe.result()
     options._provider_epoch = provider_options._provider_epoch
     options._provider_capabilities.update(provider_options._provider_capabilities)
     _select_prompt_cache_slot(options, preflight_messages.append, observation)
     if options._provider_epoch is not None and options._provider_epoch.invalidated:
         options._provider_epoch = None
-        _require_provider_model(endpoint, endpoint.probe())
+        model_facts, model_error = _primary_model_probe(options, endpoint)
         preflight_messages.clear()
         observation = check_slot_context(options, preflight_messages.append)
         _select_prompt_cache_slot(options, preflight_messages.append, observation)
+    _apply_model_context(options, model_facts, model_error)
     return preflight_messages, preflight_warnings
 
 
@@ -6252,20 +6411,20 @@ def _run(options: RunOptions, started: float, printer=print) -> dict[str, object
         raise RunError(str(error)) from error
     options._provider_capabilities.clear()
     options._provider_route_dialects.clear()
+    options._provider_context = None
     options._provider_epoch = None
     if options._send1_wave4:
         preflight_messages, preflight_warnings = _wave4_provider_preflight(options)
     else:
         _check_engine_python(options)
         options._capabilities = _probe_capabilities(options)
-        probe = replace(options.endpoint, timeout_s=min(options.endpoint.timeout_s, _remaining(options))).probe()
-        if probe.get("model_found") is False:
-            raise RunError(f"endpoint does not serve model {options.endpoint.model!r}; it lists: "
-                           + ", ".join(probe.get("served_models") or []))
+        endpoint = replace(options.endpoint, timeout_s=min(options.endpoint.timeout_s, _remaining(options)))
+        probe, model_error = _primary_model_probe(options, endpoint)
         preflight_messages: list[str] = []
         preflight_warnings: list[str] = []
         check_slot_context(options, preflight_messages.append)
         _select_prompt_cache_slot(options, preflight_messages.append)
+        _apply_model_context(options, probe, model_error)
     _probe_routes(options, preflight_messages.append, warnings=preflight_warnings)
     printer(f"{options._capabilities['display']}; {_provider_preflight_summary(options)}")
     for warning in _provider_preflight_warnings(options._provider_capabilities):

@@ -2447,6 +2447,22 @@
       "witness_assertion": "assert first_requests == second_requests"
     },
     {
+      "scenario_id": "test_provider_usage_capacity_test_tokenizer_and_local_allocator_wire_parity",
+      "nodeid": "tests/test_provider_usage_capacity.py::test_tokenizer_and_local_allocator_wire_parity",
+      "item_nodeids": [
+        "tests/test_provider_usage_capacity.py::test_tokenizer_and_local_allocator_wire_parity"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert diet.plain_wire(fitted) == expected[\"wire\"].encode(\"ascii\"), case"
+    },
+    {
       "scenario_id": "test_provider_body_test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code",
       "nodeid": "tests/test_provider_body.py::test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code",
       "item_nodeids": [

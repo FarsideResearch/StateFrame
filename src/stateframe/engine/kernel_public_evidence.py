@@ -111,6 +111,18 @@ def declared_public_check_paths(row: dict) -> list[str] | None:
     return result
 
 
+def public_test_source(row: Mapping[str, object]) -> str | Mapping[str, object] | None:
+    """Read inline public test text, including explicitly labeled legacy rows."""
+    source = row.get("public_test_source")
+    if isinstance(source, (str, Mapping)):
+        return source
+    if row.get("test_src_public") is True:
+        legacy = row.get("test_src")
+        if isinstance(legacy, str):
+            return legacy
+    return None
+
+
 def _public_test_source(row: Mapping[str, object], path: str) -> str | None:
     """Return one explicitly public test source without consulting oracle fields.
 
@@ -149,11 +161,18 @@ def _public_test_source(row: Mapping[str, object], path: str) -> str | None:
                 source = item.get("parent_src", item.get("source", item.get("content")))
                 if isinstance(source, str):
                     return source
-    for key in ("public_test_source", "public_test_src", "test_source", "test_src"):
-        source = row.get(key)
-        declared_path = row.get("public_test_path", row.get("test_path"))
-        if isinstance(source, str) and (declared_path == path or declared_path is None):
-            return source
+    source = public_test_source(row)
+    declared_path = row.get("public_test_path", row.get("test_path"))
+    if isinstance(source, str) and (declared_path == path or declared_path is None):
+        return source
+    if isinstance(source, Mapping):
+        item = source.get(path)
+        if isinstance(item, str):
+            return item
+        if source.get("path", declared_path) == path:
+            item = source.get("source", source.get("content"))
+            if isinstance(item, str):
+                return item
     return None
 
 
@@ -170,8 +189,10 @@ def public_test_sources(row: Mapping[str, object]) -> dict[str, str]:
                 declared.extend(str(item.get("path")) for item in value
                                 if isinstance(item, Mapping) and isinstance(item.get("path"), str))
         if not declared:
-            path = row.get("public_test_path", row.get("test_path"))
-            if isinstance(path, str):
+            path = row.get("public_test_path")
+            if path is None and public_test_source(row) is not None:
+                path = row.get("test_path")
+            if isinstance(path, str) and _public_test_source(row, path) is not None:
                 declared.append(path)
         declared = list(dict.fromkeys(declared))
     sources: dict[str, str] = {}

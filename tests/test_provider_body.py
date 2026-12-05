@@ -4,6 +4,7 @@ import ast
 import json
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from types import ModuleType
@@ -21,24 +22,30 @@ from kernel_launch_identity_cost import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_BASELINE = None
 
 
+@lru_cache
 def _baseline_boundary():
-    global _BASELINE
-    if _BASELINE is not None:
-        return _BASELINE
+    ref = "1bbb8ce"
+    path = f"{ref}:src/stateframe/engine/kernel_launch_identity_cost.py"
     source = subprocess.run(
-        ["git", "show", "1bbb8ce:src/stateframe/engine/kernel_launch_identity_cost.py"],
+        ["git", "show", path],
         cwd=ROOT, check=True, capture_output=True, text=True,
     ).stdout
-    name = "_stateframe_parent_provider_boundary"
+    name = f"_stateframe_parent_provider_boundary_{ref}"
     module = ModuleType(name)
-    module.__file__ = "1bbb8ce:src/stateframe/engine/kernel_launch_identity_cost.py"
+    module.__file__ = path
     sys.modules[name] = module
     exec(compile(source, module.__file__, "exec"), module.__dict__)
-    _BASELINE = module
     return module
+
+
+@lru_cache
+def _side_effort_baseline():
+    # Frozen results from 8cdbb401, with wire serialization preserved as text.
+    path = Path(__file__).with_name("fixtures") / "provider_body_8cdbb401.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    return {tuple(case): outcome for case, outcome in fixture["cases"]}
 
 
 def _allowed_body(body):
@@ -516,8 +523,8 @@ def test_empty_reasoning_effort_is_treated_as_unset(monkeypatch):
     assert "reasoning_effort" not in strict
     assert reasoning_controls_summary(
         "openai-strict", environ={"REACT_REASONING_EFFORT": "  "},
-    ) == ("reasoning controls omitted; proposal side-calls refused: require "
-          "operator-confirmed REACT_REASONING_EFFORT=none support")
+    ) == ("main reasoning_effort omitted; side-call reasoning_effort omitted (refused: require "
+          "operator-confirmed REACT_SIDE_CALL_REASONING_EFFORT=none support)")
 
 
 @pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
@@ -535,12 +542,64 @@ def test_reasoning_budget_writer_normalizes_explicit_effort(monkeypatch, effort)
     assert body["reasoning_effort"] == effort
 
 
+def test_strict_main_and_side_reasoning_efforts_are_independent(monkeypatch):
+    from kernel_step_contract import configure_reasoning_budget
+
+    monkeypatch.delenv("STATEFRAME_REASONING_PROFILE", raising=False)
+    monkeypatch.delenv("STATEFRAME_REASONING_MODE", raising=False)
+    monkeypatch.setenv("REACT_REASONING_EFFORT", "low")
+    monkeypatch.setenv("REACT_SIDE_CALL_REASONING_EFFORT", " NONE ")
+    body = {"model": "hosted", "messages": []}
+    configure_reasoning_budget(body)
+
+    assert body["reasoning_effort"] == "low"
+    assert enforce_provider_body(body, dialect="openai-strict")["reasoning_effort"] == "low"
+    assert enforce_provider_body(body, dialect="openai-strict", side_call=True)["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("side", ["invalid", "  "])
+def test_strict_boundary_validates_explicit_side_effort(side):
+    body = {"model": "hosted", "messages": []}
+    environment = {"REACT_REASONING_EFFORT": "none", "REACT_SIDE_CALL_REASONING_EFFORT": side}
+    with pytest.raises(ProviderBoundaryContractError, match="invalid_reasoning_effort") as error:
+        enforce_provider_body(body, dialect="openai-strict", environ=environment, side_call=True)
+    assert "REACT_SIDE_CALL_REASONING_EFFORT" in str(error.value)
+
+
+def test_strict_valid_side_effort_must_still_prove_off():
+    environment = {"REACT_REASONING_EFFORT": "none", "REACT_SIDE_CALL_REASONING_EFFORT": "low"}
+    with pytest.raises(ProviderBoundaryContractError, match="side_call_reasoning_off_unproven"):
+        enforce_provider_body({}, dialect="openai-strict", environ=environment, side_call=True)
+
+
+@pytest.mark.parametrize("dialect", ["llama.cpp", "openai-strict"])
+@pytest.mark.parametrize("side_call", [False, True])
+@pytest.mark.parametrize("mode", ["on", "off", "passthrough"])
+@pytest.mark.parametrize("effort", [None, "  ", " NONE ", "minimal", "low", "medium", "high", "xhigh", "max", "invalid"])
+def test_unset_side_effort_preserves_base_wire(dialect, side_call, mode, effort):
+    expected = _side_effort_baseline()[(dialect, side_call, mode, effort)]
+    environment = {} if effort is None else {"REACT_REASONING_EFFORT": effort}
+    body = {
+        "model": "hosted", "messages": [{"role": "user", "content": "task"}],
+        "chat_template_kwargs": {"enable_thinking": False}, "n_predict": 128,
+        "reasoning_effort": "none", "reasoning_budget_tokens": 0, "reasoning_mode": "off",
+    }
+    kwargs = {"dialect": dialect, "side_call": side_call, "environ": environment}
+    if "error" in expected:
+        with pytest.raises(ProviderBoundaryContractError) as current:
+            enforce_provider_body(body, profile=ReasoningProfile(mode), **kwargs)
+        assert current.value.code == expected["error"]
+    else:
+        actual = enforce_provider_body(body, profile=ReasoningProfile(mode), **kwargs)
+        assert json.dumps(actual).encode() == expected["wire"].encode()
+
+
 def test_unsupported_reasoning_effort_summary_matches_boundary_refusal():
     from kernel_provider_dialect import reasoning_controls_summary
 
     assert reasoning_controls_summary(
         "openai-strict", environ={"REACT_REASONING_EFFORT": "extreme"},
-    ) == "reasoning controls refused: unsupported REACT_REASONING_EFFORT"
+    ).startswith("main reasoning_effort invalid (unsupported REACT_REASONING_EFFORT);")
     with pytest.raises(ProviderBoundaryContractError, match="invalid_reasoning_effort"):
         enforce_provider_body(
             {"model": "hosted", "messages": [], "reasoning_effort": "high"},
@@ -574,6 +633,17 @@ def test_strict_global_reasoning_off_requires_explicit_endpoint_acceptance(monke
     assert strict == {"model": "hosted", "messages": [], "reasoning_effort": "none"}
 
 
+@pytest.mark.parametrize("side_call", [False, True])
+def test_side_effort_cannot_grant_global_reasoning_off(side_call):
+    options = {"profile": ReasoningProfile("off"), "dialect": "openai-strict", "side_call": side_call}
+    environment = {"REACT_REASONING_EFFORT": "low", "REACT_SIDE_CALL_REASONING_EFFORT": "none"}
+    with pytest.raises(ProviderBoundaryContractError, match="reasoning_off_unproven") as error:
+        enforce_provider_body({}, environ=environment, **options)
+    assert error.value.code == "reasoning_off_unproven"
+    environment["REACT_REASONING_EFFORT"] = "none"
+    assert enforce_provider_body({}, environ=environment, **options) == {"reasoning_effort": "none"}
+
+
 def test_sys1_adapter_selects_openai_scoring_or_refuses_unsupported_sampler(monkeypatch):
     from sys1.adapter import build_openai_chat_request
     from sys1.protocol import QualifiedTemplate, ScoreRequest, TokenBinding
@@ -599,7 +669,8 @@ def test_sys1_adapter_selects_openai_scoring_or_refuses_unsupported_sampler(monk
         build_openai_chat_request(unsupported)
 
 
-def test_system_one_uses_strict_chat_wire_and_refuses_unproven_reasoning_off(monkeypatch):
+@pytest.mark.parametrize("side_effort", [None, " NONE "])
+def test_system_one_uses_strict_chat_wire_and_refuses_unproven_reasoning_off(monkeypatch, side_effort):
     from kernel_provider_dialect import ProviderCapabilityError
     from kernel_system_one import SystemOne
     from sys1.protocol import QualifiedTemplate, ScoreRequest, TokenBinding, TransportKind
@@ -622,10 +693,22 @@ def test_system_one_uses_strict_chat_wire_and_refuses_unproven_reasoning_off(mon
     system.provider_capabilities = None
 
     monkeypatch.delenv("REACT_REASONING_EFFORT", raising=False)
-    with pytest.raises(ProviderCapabilityError, match="sys1/adapter reasoning-off.*REACT_REASONING_EFFORT=none"):
+    monkeypatch.delenv("REACT_SIDE_CALL_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("STATEFRAME_REASONING_PROFILE", raising=False)
+    monkeypatch.delenv("STATEFRAME_REASONING_MODE", raising=False)
+    with pytest.raises(
+        ProviderCapabilityError, match="sys1/adapter reasoning-off.*REACT_SIDE_CALL_REASONING_EFFORT=none",
+    ):
         system._wire(preparation, request, TransportKind.CHAT)
 
-    monkeypatch.setenv("REACT_REASONING_EFFORT", "none")
+    if side_effort is None:
+        monkeypatch.setenv("REACT_REASONING_EFFORT", " NONE ")
+        with pytest.raises(ProviderCapabilityError, match="sys1/adapter reasoning-off"):
+            system._wire(preparation, request, TransportKind.CHAT)
+        monkeypatch.setenv("REACT_REASONING_EFFORT", "none")
+    else:
+        monkeypatch.setenv("REACT_REASONING_EFFORT", "low")
+        monkeypatch.setenv("REACT_SIDE_CALL_REASONING_EFFORT", side_effort)
     strict = system._wire(preparation, request, TransportKind.CHAT)
     assert set(strict) <= OPENAI_CHAT_BODY_KEYS
     assert strict["reasoning_effort"] == "none"

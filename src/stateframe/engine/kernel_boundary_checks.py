@@ -251,17 +251,17 @@ def public_material_from_row(row: Mapping[str, object]) -> tuple[str, dict[str, 
     tests_value: object = row.get("public_tests", row.get("public_test_files", ()))
     tests = _public_tests(tests_value)
     if not tests:
-        source = next((row.get(key) for key in (
-            "public_test_source", "public_test_src", "test_source", "test_src")
-                       if ((isinstance(row.get(key), str) and row.get(key).strip())
-                           or (isinstance(row.get(key), Mapping)
-                               and _source_value(row.get(key))))), None)
+        from kernel_public_evidence import public_test_source
+        source = public_test_source(row)
         if isinstance(source, str):
             path = row.get("public_test_path", row.get("test_path", "tests/test_public_boundary.py"))
             tests = _public_tests({str(path): source})
         elif isinstance(source, Mapping):
-            path = source.get("path", row.get("public_test_path", "tests/test_public_boundary.py"))
-            tests = _public_tests({str(path): source})
+            if _source_value(source) is not None:
+                path = source.get("path", row.get("public_test_path", "tests/test_public_boundary.py"))
+                tests = _public_tests({str(path): source})
+            else:
+                tests = _public_tests(source)
     # Some public manifests expose tests in ``files``.  They are accepted only
     # after the explicit public test collection, never from an oracle mapping.
     if not tests:

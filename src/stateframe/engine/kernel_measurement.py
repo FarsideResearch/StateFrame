@@ -46,6 +46,7 @@ from kernel_journal_store import (  # noqa: F401
 
 from kernel_effect_boundary import Mode
 from kernel_frame_request_allocation import FrameRequestAllocation
+from kernel_prompt_accounting import ProviderUsageObservation
 from kernel_reason_log import emit_refusal
 from kernel_launch_identity_cost import (
     ENVIRONMENT,
@@ -412,15 +413,19 @@ RELAY_ERROR_LABELS = frozenset({
 })
 ACTIVE_REQUEST: contextvars.ContextVar[RequestCapture | None] = contextvars.ContextVar(
     "stateframe_request", default=None)
+ACTIVE_PROVIDER_USAGE: contextvars.ContextVar[ProviderUsageObservation | None] = (
+    contextvars.ContextVar("stateframe_provider_usage", default=None))
 
 
 def _request_bytes_for_capture(
-        capture: RequestCapture, wire: bytes, endpoint: str, key: str,
+        capture: RequestCapture, wire: bytes, endpoint: str, key: str, *,
+        provider_usage: ProviderUsageObservation | None = None,
         **kwargs: object) -> bytes:
     """Expose this logical request while its physical send is recorded."""
     from kernel_bounded_http import request_bytes
 
     token = ACTIVE_REQUEST.set(capture)
+    usage_token = ACTIVE_PROVIDER_USAGE.set(provider_usage)
     try:
         return request_bytes(wire, endpoint, key, **kwargs)
     except TimeoutError as error:
@@ -432,6 +437,7 @@ def _request_bytes_for_capture(
                      journal=False)
         raise
     finally:
+        ACTIVE_PROVIDER_USAGE.reset(usage_token)
         ACTIVE_REQUEST.reset(token)
 
 
@@ -2935,14 +2941,21 @@ def _transport_retry_settings(default_attempts: int) -> tuple[int, float | None]
 
 
 def backend_accounting(response: Mapping[str, object], *,
-                       include_prompt_cache: bool = False) -> dict[str, object]:
+                       include_prompt_cache: bool = False,
+                       call_kind: str = "solver",
+                       provider_usage: ProviderUsageObservation | None = None) -> dict[str, object]:
     response = response if isinstance(response, Mapping) else {}
     timings = response.get("timings")
     timings = timings if isinstance(timings, Mapping) else {}
     usage = response.get("usage")
     usage = usage if isinstance(usage, Mapping) else {}
-    from kernel_prompt_accounting import normalize_prompt_tokens, compatibility_fields
-    counts = normalize_prompt_tokens(response)
+    from kernel_prompt_accounting import (
+        compatibility_fields, legacy_prompt_tokens,
+        provider_fields, provider_prompt_tokens,
+    )
+    provider = (provider_usage if provider_usage is not None else ProviderUsageObservation()).read(response)
+    counts = (provider_prompt_tokens(provider) if provider is not None
+              else legacy_prompt_tokens(response))
     accounting = {
         "prompt_tokens": counts,
         "prompt_n": counts["uncached"],
@@ -2951,6 +2964,8 @@ def backend_accounting(response: Mapping[str, object], *,
         "usage_prompt_tokens": _measured(usage.get("prompt_tokens"), integer=True),
         "source": "backend_response", "raw_timings": dict(timings), "raw_usage": dict(usage)}
     accounting.update(compatibility_fields(counts))
+    if provider is not None:
+        accounting.update(provider_fields(provider, call_kind))
     if include_prompt_cache:
         from kernel_prompt_cache import prompt_cache_response_fields
         accounting.update(prompt_cache_response_fields(accounting))
@@ -3451,7 +3466,8 @@ class RequestCapture:
 
     def _v43g_retry_degenerate(self, response: dict[str, object], body: dict[str, object],
                                endpoint: str, key: str, *, deadline: float | None,
-                               side_call_contract: object = None) -> dict | None:
+                               side_call_contract: object = None,
+                               provider_usage: ProviderUsageObservation | None = None) -> dict | None:
         """Discard one provably repetitive response and retry the same request once."""
         from kernel_v43g_guard import (
             detect_response, degeneration_mode, response_journal_fields,
@@ -3487,6 +3503,15 @@ class RequestCapture:
             if retried_body != body:
                 from kernel_request_kind import reject_changed_body_retry
                 reject_changed_body_retry(self)
+        from kernel_prompt_accounting import usage_call_kind
+        accounting = None
+        if not replan:
+            if provider_usage is None:
+                provider_usage = ProviderUsageObservation()
+            if provider_usage.read(response) is not None:
+                accounting = backend_accounting(
+                    response, call_kind=usage_call_kind(self, side_call_contract),
+                    provider_usage=provider_usage)
         discarded = self.journal.emit(
             "degeneration_detected",
             request_id=self.request_id,
@@ -3494,6 +3519,7 @@ class RequestCapture:
             retry_scheduled=not replan,
             discarded_response=True,
             usage=counts,
+            **({"accounting": accounting} if accounting is not None else {}),
             **_journal_safe_fields(response_journal_fields(
                 finding, response,
                 retry_temperature=float(submitted_body.get("temperature", 1.0)),
@@ -3506,6 +3532,11 @@ class RequestCapture:
             # truncation before decoding any tool calls from this choice.
             self.degeneration_replan = True
             return None
+        if accounting is not None:
+            row = _cache_prefill_response_row(self, accounting, response=response, request=submitted_body)
+            if row is not None:
+                from cache_prefill_economics import record_response
+                record_response(self.journal, {**row, "response_event_id": discarded["event_id"]})
         discarded_runtime = (getattr(self, "_wire_truth_runtime", None)
                              or getattr(self, "completion_owner_runtime", None))
         if discarded_runtime is not None:
@@ -3706,12 +3737,15 @@ class RequestCapture:
             boundary_state: _BoundaryRecoveryContext | None = None,
             frozen_retry_only: bool = False,
             provider_dialect: str = "llama.cpp",
+            provider_usage: ProviderUsageObservation | None = None,
     ) -> tuple[dict, dict[str, object], int]:
         """Retry classified transport failures under the shared bounded policy."""
         from kernel_pilot import POLICY, ParentBudgetExhausted
         from kernel_boundary_recovery import enabled as boundary_recovery_enabled
         import kernel_one_snapshot_preparation as _one_snapshot
         one_snapshot_retry_enabled = _one_snapshot.enabled()
+        if provider_usage is None:
+            provider_usage = ProviderUsageObservation()
 
         def _record_retry_disagreement(
                 validator: str, second_verdict: str,
@@ -4518,8 +4552,11 @@ class RequestCapture:
                     run_deadline = None  # no engine cap; the attempt deadline still bounds the send
                 if boundary_state is not None:
                     boundary_state.phase = "provider_transport"
+                # A transport or recording error can occur after usage was seen.
+                # A retry must account for its own reply.
+                provider_usage.reset()
                 raw_response = _request_bytes_for_capture(
-                    self, wire, endpoint, key, deadline=attempt_deadline,
+                    self, wire, endpoint, key, provider_usage=provider_usage, deadline=attempt_deadline,
                     socket_timeout=attempt_timeout,
                     run_deadline=run_deadline,
                     record_queue_wait=lambda seconds, status, origin: self.journal.emit(
@@ -4606,6 +4643,11 @@ class RequestCapture:
                     and is_provider_request_timeout_error(exc))
                 if request_timed_out and not (model_format_failure or tool_call_truncated_by_limit):
                     transient = True
+                if (provider_dialect == "openai-strict" and http_status is None
+                        and error_type == "TimeoutError"
+                        and submission_state not in {"not_sent", "not_submitted"}):
+                    # A timeout before response headers does not prove the POST was unsent.
+                    transient = False
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
                     and transport_class == "contract"
@@ -5255,6 +5297,12 @@ class RequestCapture:
                 else:
                     from kernel_visible_refresh import note_cue_delivery
                 note_cue_delivery(runtime, final_wire_body.get("messages", ()))
+            if provider_dialect == "openai-strict":
+                from kernel_request_budget import _request_token_meter
+
+                meter = _request_token_meter(runtime, self)
+                meter.observe_provider_usage(
+                    len(wire), provider_usage.read(response), body=final_wire_body, journal=self.journal)
             return response, sent, started
 
         raise AssertionError("transport retry loop completed without a result")
@@ -6664,6 +6712,12 @@ class RequestCapture:
         # reaches provider_call, whose strict check closes over this profile.
         final_profile = reasoning_profile(manifest=self.journal.manifest)
         if mark_dialect_journaled(provider_origin):
+            if provider_capabilities.dialect == "openai-strict":
+                from kernel_context_capacity import provider_model_context
+
+                model_context = provider_model_context(endpoint, body.get("model"))
+                if model_context is not None:
+                    self.journal.emit("provider_context_limit", **model_context)
             self.journal.emit(
                 "provider_dialect", producer="kernel_provider_dialect",
                 endpoint_origin=provider_origin, dialect=provider_capabilities.dialect,
@@ -8186,6 +8240,8 @@ class RequestCapture:
         cost_meter = getattr(self.journal, "host_cost_meter", None)
         host_spans = getattr(self.journal, "host_spans", None)
 
+        provider_usage = ProviderUsageObservation()
+
         def provider_call():
             if provider_capabilities.dialect == "openai-strict":
                 from kernel_launch_identity_cost import assert_openai_chat_body
@@ -8239,7 +8295,8 @@ class RequestCapture:
                     journal_timeouts=journal_timeouts,
                     boundary_state=_boundary_state,
                     frozen_retry_only=_frozen_retry_only,
-                    provider_dialect=provider_capabilities.dialect)
+                    provider_dialect=provider_capabilities.dialect,
+                    provider_usage=provider_usage)
             finally:
                 from kernel_completion_owner import finish_request_submission
                 finish_request_submission(wire_truth_runtime, request_id=self.request_id)
@@ -8313,7 +8370,7 @@ class RequestCapture:
             )
             discarded_retry = self._v43g_retry_degenerate(
                 response, retry_input, endpoint, key, deadline=deadline,
-                side_call_contract=side_call_contract)
+                side_call_contract=side_call_contract, provider_usage=provider_usage)
             if discarded_retry is not None:
                 return discarded_retry
             include_prompt_cache = False
@@ -8324,8 +8381,10 @@ class RequestCapture:
                 # Standalone historical utilities may use this capture without
                 # the optional prompt-cache module in their import path.
                 pass
+            from kernel_prompt_accounting import usage_call_kind
             accounting = backend_accounting(
-                response, include_prompt_cache=include_prompt_cache)
+                response, include_prompt_cache=include_prompt_cache,
+                call_kind=usage_call_kind(self, side_call_contract), provider_usage=provider_usage)
             # Keep the shared response-extension seam after accounting so the
             # provider owner composes with r120/r121's generic capture path.
             response_extensions = self._request_capture_response_extensions(

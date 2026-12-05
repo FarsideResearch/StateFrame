@@ -2997,6 +2997,7 @@ def bound_runtime_sources(
         return {"changed": False, "windowed": 0, "paths": ()}
     target_is_file = Path(target).is_file()
     public_source = public_path(path) == path and frame_source_path_allowed(path)
+    mixed_output = False
     if not target_is_file or not public_source:
         owner = getattr(runtime, "owner", None)
         row = getattr(owner, "task_row", {})
@@ -3013,9 +3014,11 @@ def bound_runtime_sources(
             mutations = mutation_service()
         # A newly materialized output can remain outside public source scope.
         # Its output admission does not authorize carrying its bytes as evidence.
-        if (declared_output and (target_is_file or not Path(target).exists())
-                and (not any(relative != path for relative in editable) or mutations is not None)):
-            ticket = _ticket_text(runtime)
+        if not (declared_output and (target_is_file or not Path(target).exists())):
+            return {"changed": False, "windowed": 0, "paths": ()}
+        ticket = _ticket_text(runtime)
+        editable = tuple(relative for relative in editable if relative != path)
+        if not editable or mutations is not None:
             if ticket:
                 plan = build_source_closure(Path(root), (), ticket).as_dict()
                 plan["new_output_target"] = path
@@ -3026,7 +3029,13 @@ def bound_runtime_sources(
                 }
                 plan["deferred_paths"] = []
                 setattr(runtime, "_request_source_closure", plan)
-        return {"changed": False, "windowed": 0, "paths": ()}
+        else:
+            mixed_output = bool(ticket)
+        if not mixed_output:
+            return {"changed": False, "windowed": 0, "paths": ()}
+        # Bind the companion files through the usual closure, without turning
+        # the not-yet-created output into a source revision or a read debt.
+        source_fit = None
     base = Path(root)
     journal = getattr(runtime, "journal", None)
     admission = source_fit.admission if source_fit is not None else None
@@ -3038,7 +3047,8 @@ def bound_runtime_sources(
             watch = admission.watch
         else:
             admission = source_fit.admission = None
-    source = admission.plan["source_contents"].get(path) if admission is not None else None
+    source = ("" if mixed_output else
+              admission.plan["source_contents"].get(path) if admission is not None else None)
     if source is None:
         try:
             from kernel_request_evidence_closure import read_product_source_text
@@ -3046,42 +3056,44 @@ def bound_runtime_sources(
             source = read_product_source_text(Path(target))
         except (OSError, UnicodeError):
             return {"changed": False, "windowed": 0, "paths": ()}
-    source_hash = source_fit.blob(source).revision if source_fit is not None else source_revision(source)
-    non_source_bytes = sum(
-        len(str(item.get("content", "")).encode("utf-8"))
-        for item in messages
-        if isinstance(item, Mapping) and not str(item.get("content", "")).startswith(
-            (f"[Current source: {path}]", f"[Working source: {path}]")
-        )
-    )
-    non_source_bytes += sum(len(str(tool).encode("utf-8")) for tool in tools)
-    non_source_bytes += len(f"[Current source: {path}]\n".encode("utf-8"))
-    resolve_anchors = _anchor_ranges if source_fit is None else source_fit.anchor_ranges
-    anchors = resolve_anchors(source, runtime, _source_ticket_text(runtime), path=path, is_target=True)
-    reservation_key = (source, path, max_request_bytes, non_source_bytes, anchors)
-    reservations = source_fit.reservations if source_fit is not None else {}
-    if reservation_key not in reservations:
-        with profile_active_host_span("request_source_target_reservation"):
-            reservations[reservation_key] = reserve_source_unit(
-                source,
-                path=path,
-                revision=source_hash,
-                max_bytes=max_request_bytes,
-                non_source_bytes=non_source_bytes,
-                required_ranges=tuple(
-                    (start, end) for start, end, label in anchors if label != "module-head"),
-                signature_ranges=tuple(
-                    (start, end) for start, end, label in anchors if label == "entry-symbol"),
+    source_hash = (None if mixed_output else
+                   source_fit.blob(source).revision if source_fit is not None else source_revision(source))
+    reservation = None
+    if source_hash is not None:
+        non_source_bytes = sum(
+            len(str(item.get("content", "")).encode("utf-8"))
+            for item in messages
+            if isinstance(item, Mapping) and not str(item.get("content", "")).startswith(
+                (f"[Current source: {path}]", f"[Working source: {path}]")
             )
-    source_reservation = reservations[reservation_key]
-    reservation = source_reservation.as_dict()
+        )
+        non_source_bytes += sum(len(str(tool).encode("utf-8")) for tool in tools)
+        non_source_bytes += len(f"[Current source: {path}]\n".encode("utf-8"))
+        resolve_anchors = _anchor_ranges if source_fit is None else source_fit.anchor_ranges
+        anchors = resolve_anchors(source, runtime, _source_ticket_text(runtime), path=path, is_target=True)
+        reservation_key = (source, path, max_request_bytes, non_source_bytes, anchors)
+        reservations = source_fit.reservations if source_fit is not None else {}
+        if reservation_key not in reservations:
+            with profile_active_host_span("request_source_target_reservation"):
+                reservations[reservation_key] = reserve_source_unit(
+                    source,
+                    path=path,
+                    revision=source_hash,
+                    max_bytes=max_request_bytes,
+                    non_source_bytes=non_source_bytes,
+                    required_ranges=tuple(
+                        (start, end) for start, end, label in anchors if label != "module-head"),
+                    signature_ranges=tuple(
+                        (start, end) for start, end, label in anchors if label == "entry-symbol"),
+                )
+        reservation = reservations[reservation_key].as_dict()
     setattr(runtime, "_aha11_source_reservation", reservation)
     changed_paths: list[str] = []
     acquired_paths: list[str] = []
     omission_receipts: list[dict[str, object]] = []
     ticket = _source_ticket_text(runtime)
     identity = ticket_identity_for_runtime(runtime)
-    declared_paths = editable_product_paths(runtime)
+    declared_paths = editable if mixed_output else editable_product_paths(runtime)
     if isinstance(declared_paths, UnavailableEvidence):
         return declared_paths
     parent_sources = _parent_sources(runtime)
@@ -3153,13 +3165,15 @@ def bound_runtime_sources(
                 return freshness
             if not freshness:
                 with profile_active_host_span("request_source_closure_build"):
-                    join_options = {"join_revisions": joined} if joined else {}
+                    closure_options = {"join_revisions": joined} if joined else {}
+                    if mixed_output:
+                        closure_options["excluded_source_paths"] = frozenset({path})
                     selection = (TicketIdentity(identity.task_id, ticket)
                                  if identity is not None and ticket != identity.text else identity or ticket)
                     closure = build_source_closure(
-                        base, declared_paths, selection, target_path=path,
+                        base, declared_paths, selection, target_path="" if mixed_output else path,
                         parent_sources=parent_sources, watch=watch,
-                        compact_units=compact_units, **join_options,
+                        compact_units=compact_units, **closure_options,
                     )
                 cached_closure = closure.as_dict()
                 if identity is not None and ticket != identity.text:
@@ -3220,14 +3234,18 @@ def bound_runtime_sources(
             if isinstance(verified_history, Sequence)
             and not isinstance(verified_history, (str, bytes, bytearray)) else []
         )
-    _ensure_target_unit(closure_plan, path, reservation)
+    if mixed_output:
+        closure_plan["new_output_target"] = path
+    elif reservation is not None:
+        _ensure_target_unit(closure_plan, path, reservation)
     # A path deferred on an earlier request may have been emptied by an edit
     # since (or come from an older checkpoint). A zero-byte source is proven by
     # its revision alone and has no unit to read back, so it leaves the
     # deferral set here, before the runtime carries it into another request.
     settled_deferred_paths = [
         candidate for candidate in deferred_paths
-        if not zero_byte_source_path(closure_plan, candidate)
+        if (not mixed_output or candidate != path)
+        and not zero_byte_source_path(closure_plan, candidate)
     ]
     if settled_deferred_paths != deferred_paths:
         deferred_paths = settled_deferred_paths
@@ -3275,7 +3293,7 @@ def bound_runtime_sources(
     closure_plan["units"] = _retain_bound_source_unit_handles(
         closure_plan.get("units", ()), bounded_units,
     )
-    required_paths = {path}
+    required_paths = set() if mixed_output else {path}
     required_paths.update(
         str(item.get("path")) for item in closure_plan.get("lexical_sites", ())
         if isinstance(item, Mapping) and item.get("path")
@@ -3429,15 +3447,16 @@ def bound_runtime_sources(
             closure_plan=closure_plan, runtime=runtime,
         )
 
-    deferred_target = _framefit_deferred_target_present(
-        messages, runtime=runtime, path=path, source=source, tools=tools)
-    if not has_source_message(path, source) and not deferred_target:
-        ensure_source_message(path, source, ahead_of_optional=True)
-    if not deferred_target:
-        _window_path_messages(messages, runtime, path=path, source=source,
-                              max_request_bytes=max_request_bytes, tools=tools,
-                              changed_paths=changed_paths, is_target=True, source_fit=source_fit)
-    if site_facts_mode() == "on":
+    if not mixed_output:
+        deferred_target = _framefit_deferred_target_present(
+            messages, runtime=runtime, path=path, source=source, tools=tools)
+        if not has_source_message(path, source) and not deferred_target:
+            ensure_source_message(path, source, ahead_of_optional=True)
+        if not deferred_target:
+            _window_path_messages(messages, runtime, path=path, source=source,
+                                  max_request_bytes=max_request_bytes, tools=tools,
+                                  changed_paths=changed_paths, is_target=True, source_fit=source_fit)
+    if mixed_output or site_facts_mode() == "on":
         # P2: connected files are selected from lexical sites/imports/
         # construction responsibility, never from message history.
         for other in connected_for_delivery:
@@ -3504,7 +3523,7 @@ def bound_runtime_sources(
         "ticket_sha256": identity.sha256 if identity is not None else None,
         "retrieval_ticket_sha256": identity.sha256 if identity is not None else None,
         "revision": source_hash,
-        "source_reservation": source_reservation.as_dict(),
+        "source_reservation": copy.deepcopy(reservation),
         "deferred_paths": deferred_paths,
         "delivery_phase": "acquisition",
         "final_delivery_status": "UNVERIFIED",

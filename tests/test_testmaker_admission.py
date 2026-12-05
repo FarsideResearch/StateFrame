@@ -865,3 +865,26 @@ def test_resume_replays_ready_queue_and_restores_checkpointed_slots(tmp_path):
     assert resume(after_retirement, 24) == 0
     assert _admission(after_retirement)["retired"] == ["1", "2"]
     assert _pending(after_retirement) == _pending(restored)
+
+
+def test_live_slots_go_to_clauses_in_issue_order_whatever_the_completion_order():
+    runtime = _runtime()
+    worker = Worker()
+    runtime._testmaker_run = producer._Run("limit", ISSUE, worker)
+    for number in (12, 10, 3, 2):
+        worker.ready.put(_completed(number, 1))
+    producer.drain(runtime)
+    assert list(_admission(runtime)["live"]) == ["2", "3"]
+    assert [entry["number"] for entry in _admission(runtime)["held"]] == [10, 12]
+
+
+def test_held_failures_order_obligation_numbers_naturally():
+    runtime = SimpleNamespace(_blind_witness_state={producer.ADMISSION_KEY: {
+        "live": {}, "deferred": [], "retired": [], "atom_clauses": {}, "held": [
+            {"number": number, "refusals": [], "records": [
+                {"atom_id": f"a{number}", "validity": {"kept": True}, "operands": []}],
+             "reds": {f"a{number}": {"node": f"tests/_witness/test_W_O{number}.py::t",
+                                     "failure": "E   AssertionError"}}}
+            for number in (10, 2, 1)]}})
+    nodes = [node for node, _ in producer.held_clause_failures(runtime)]
+    assert nodes == [f"tests/_witness/test_W_O{n}.py::t" for n in (1, 2, 10)]

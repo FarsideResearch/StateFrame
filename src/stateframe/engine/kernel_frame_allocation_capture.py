@@ -41,6 +41,11 @@ def calibrated_estimate(body: Mapping[str, object], meter: object) -> int:
     Endpoint admission still uses the meter's conservative fallback count and
     independent byte envelope.
     """
+    from kernel_request_diet import _density_floor_tokens, provider_bytes_per_token
+
+    ratio = provider_bytes_per_token(meter, body)
+    if ratio is not None:
+        return meter.estimate_fallback(body, ratio)
     chars = len(json.dumps(body, sort_keys=True, ensure_ascii=False))
     overhead = getattr(meter, "template_overhead_tokens", 0)
     overhead = overhead if type(overhead) is int and overhead >= 0 else 0
@@ -49,7 +54,6 @@ def calibrated_estimate(body: Mapping[str, object], meter: object) -> int:
             and all(type(value) is int and value > 0 for value in pair)):
         tokens, measured_chars = pair
         return math.ceil(chars * tokens / measured_chars) + overhead
-    from kernel_request_diet import _density_floor_tokens
     return max(math.ceil(chars / _DEFAULT_CHARS_PER_TOKEN) + overhead,
                _density_floor_tokens(body, overhead))
 
@@ -960,7 +964,7 @@ def _finalize_frame_candidate(
         _request_token_meter,
         _wire_bytes,
     )
-    from kernel_request_diet import RequestTokenMeter
+    from kernel_request_diet import RequestTokenMeter, provider_bytes_per_token
     from kernel_request_measurement import prompt_estimate_over_limit
     from kernel_request_source_window import (
         verify_final_source_delivery,
@@ -1120,6 +1124,8 @@ def _finalize_frame_candidate(
         # measurement authority to relax a later estimate.
         if method in {"tokenize", "verified_byte_bound"}:
             limit = _lean_request_limits(candidate, FREE_STAGE, exact_tokenizer=True)[0]
+        elif provider_bytes_per_token(meter, candidate) is not None:
+            limit = _lean_request_limits(candidate, FREE_STAGE, meter=meter)[0]
         else:
             limit = estimated_byte_limit
         if ceilings is not None:
@@ -1588,7 +1594,8 @@ def _finalize_frame_candidate(
 
     def source_trial_byte_limit(method: str) -> int:
         limit = request_byte_limit(method)
-        if getattr(capture, "_release_prefix_boundary", None) is not None:
+        if (getattr(capture, "_release_prefix_boundary", None) is not None
+                and provider_bytes_per_token(meter, candidate) is None):
             limit = min(limit, HARD_MAX_REQUEST_BYTES)
         return limit
 
@@ -1605,7 +1612,8 @@ def _finalize_frame_candidate(
         serialized_bytes = _wire_bytes(trial)
         measurement = source_measurement(trial, serialized_bytes)
         limit = request_byte_limit(measurement[1])
-        if getattr(capture, "_release_prefix_boundary", None) is not None:
+        if (getattr(capture, "_release_prefix_boundary", None) is not None
+                and provider_bytes_per_token(meter, trial) is None):
             limit = min(limit, HARD_MAX_REQUEST_BYTES)
         nonfit = serialized_bytes > limit
         if nonfit:

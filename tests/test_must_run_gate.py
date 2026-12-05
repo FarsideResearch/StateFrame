@@ -177,6 +177,7 @@ EXPECTED_ENTRIES = (
     ("tests/test_parallel_worker_prep.py::test_wire_parity_reports_first_send_byte_and_component", "all"),
     ("tests/test_powerups_parity.py::test_feature_off_raw_request_parity", "requires:host_sandbox"),
     ("tests/test_public_test_verdict_fact_dedupe.py::test_scripted_session_parity_within_same_build", "requires:host_sandbox"),
+    ("tests/test_provider_usage_capacity.py::test_tokenizer_and_local_allocator_wire_parity", "all"),
     ("tests/test_provider_body.py::test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code", "all"),
     ("tests/test_r200_f026_effective_value_winning.py::test_f026_parity_probe_matches_cli_route_resolution", "all"),
     ("tests/test_r200_f026_effective_value_winning.py::test_f026_parity_result_ignores_user_home_route_config", "all"),
@@ -601,6 +602,8 @@ EXPECTED_ASSERTIONS = {
         "assert b\"1.75\" not in original[0]",
     "tests/test_public_test_verdict_fact_dedupe.py::test_scripted_session_parity_within_same_build":
         "assert first_requests == second_requests",
+    "tests/test_provider_usage_capacity.py::test_tokenizer_and_local_allocator_wire_parity":
+        'assert diet.plain_wire(fitted) == expected["wire"].encode("ascii"), case',
     "tests/test_provider_body.py::test_shipped_profile_llama_body_is_byte_identical_to_unmodified_parent_code":
         "assert json.dumps(llama_body).encode('utf-8') == json.dumps(baseline_body).encode('utf-8')",
     "tests/test_read_receipts_admission.py::test_off_is_byte_identical_and_emits_nothing":

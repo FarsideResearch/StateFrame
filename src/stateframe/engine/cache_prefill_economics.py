@@ -13,6 +13,18 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 
+if __package__:
+    from .kernel_prompt_accounting import (
+        ProviderCost,
+        accounting_tokens,
+        provider_journal_fields,
+    )
+else:
+    from kernel_prompt_accounting import (
+        ProviderCost,
+        accounting_tokens,
+        provider_journal_fields,
+    )
 
 MODE_ENV = "STATEFRAME_CACHE_PREFILL_ECONOMICS"
 TRAILING_PANELS_ENV = "STATEFRAME_TRAILING_PANELS"
@@ -108,6 +120,11 @@ def _counter(
 def _prompt_counter(
     accounting: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[int | None, str | None]:
+    sources = _mapping(accounting.get("usage_sources"))
+    if sources:
+        value = _integer(accounting.get("logical_prompt_tokens"))
+        source = sources.get("prompt_tokens")
+        return value, source if value is not None and isinstance(source, str) else None
     maps = _maps(accounting, response)
     value, source = _counter(maps, ("prompt_n",))
     if value is not None:
@@ -125,6 +142,11 @@ def _prompt_counter(
 def _cache_counter(
     accounting: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[int | None, str | None]:
+    sources = _mapping(accounting.get("usage_sources"))
+    if sources:
+        value = _integer(accounting.get("cached_tokens"))
+        source = sources.get("cached_tokens")
+        return value, source if value is not None and isinstance(source, str) else None
     value, source = _counter(_maps(accounting, response), _CACHE_KEYS)
     if value is None:
         return None, None
@@ -179,7 +201,7 @@ def _cache_reuse_fraction(
     total, cached = counts["total"], counts["cached"]
     if type(total) is not int or type(cached) is not int or total <= 0:
         return None, None
-    if prompt_source in {"usage.prompt_tokens", "usage_prompt_tokens"}:
+    if prompt_source in {"usage.prompt_tokens", "usage_prompt_tokens", "provider_usage"}:
         return cached / total, "cached_tokens_over_total_prompt_tokens"
     if prompt_source == "accounting.prompt_n" and cache_source == "accounting.cache_n":
         return cached / total, "separate_cached_and_uncached_prefill_counters"
@@ -203,7 +225,6 @@ def response_row(
     accounting = _mapping(accounting)
     response = _mapping(response)
     request = _mapping(request)
-    from kernel_prompt_accounting import accounting_tokens
     counts = accounting_tokens(accounting, response)
     prompt_n, prompt_source = _prompt_counter(accounting, response)
     cache_n, cache_source = _cache_counter(accounting, response)
@@ -240,6 +261,7 @@ def response_row(
         if isinstance(request.get("cache_prompt"), bool)
         else None,
         "counter_relation": relation,
+        **provider_journal_fields(accounting),
     }
 
 
@@ -295,6 +317,7 @@ def record_response(journal: object, row: Mapping[str, object]) -> None:
             cache_reuse_fraction=fraction,
             cache_reuse_basis=row.get("cache_reuse_basis"),
             dispatch=False,
+            **provider_journal_fields(row),
         )
     if fraction is not None and fraction < 0.60 and callable(emitter):
         emitter(
@@ -357,12 +380,17 @@ def run_accounting(journal: object) -> dict[str, object]:
         steps.setdefault(step, []).append(row)
     for step, step_rows in sorted(steps.items()):
         per_step[step] = _group(step_rows, "arm")
+    provider_rows = [row for row in clean if "usage_sources" in row]
+    cost = ProviderCost()
+    for row in provider_rows:
+        cost.add(row.get("provider_cost"))
     return {
         "schema": SCHEMA,
         "response_count": len(clean),
         "responses": copy.deepcopy(clean),
         "per_arm": per_arm,
         "per_step": per_step,
+        **(cost.fields(len(clean)) if provider_rows else {}),
     }
 
 

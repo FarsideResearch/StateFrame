@@ -199,6 +199,7 @@ def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
     """Resolve switch values from the profile, configuration, then supported shell overrides."""
     from .. import profiles, runner
     from ..engine import kernel_gap_switches
+    from ..engine.kernel_launch_identity_cost import SIDE_CALL_REASONING_EFFORT_ENV
 
     by_env: dict[str, Entry] = {}
     for entry in entries:
@@ -225,9 +226,8 @@ def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
         set(runner.OPT_IN_SWITCHES) | set(runner.CHECK_SETTINGS) | set(runner.CHECKPOINT_ENV)
         | {"STATEFRAME_EXEC_RPC_SECONDS"}
     )
-    # The runner carries shell reasoning effort only when the profile leaves it unset.
-    if "REACT_REASONING_EFFORT" not in profile_values:
-        permitted_environment.add("REACT_REASONING_EFFORT")
+    # The runner carries shell reasoning settings only when the profile leaves them unset.
+    permitted_environment.update({"REACT_REASONING_EFFORT", SIDE_CALL_REASONING_EFFORT_ENV} - profile_values.keys())
 
     rows = []
     for name in sorted(name for name in names if isinstance(name, str) and _SWITCH_ENV_NAME.fullmatch(name)):
@@ -254,7 +254,7 @@ def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
             raw = environment.get(carrier, "")
             if not raw.strip() and entry.env:
                 raw = environment.get(entry.env, "")
-            if raw.strip():
+            if raw.strip() or (carrier == SIDE_CALL_REASONING_EFFORT_ENV and carrier in environment):
                 value = _switch_value(entry, raw, runner.OPT_IN_ALIASES.get(carrier))
                 source = "env"
 
@@ -400,8 +400,8 @@ def render_guide(entries: Iterable[Entry] | None = None) -> str:
         "",
         "`stateframe config show --json` includes a `switches` array with each engine",
         "switch's effective value, catalog default, and source (`default`, `profile`, `user`,",
-        "`project`, `config`, or `env`). For `REACT_REASONING_EFFORT`, a value set in the",
-        "switch profile takes priority over the shell.",
+        "`project`, `config`, or `env`). For `REACT_REASONING_EFFORT` and",
+        "`REACT_SIDE_CALL_REASONING_EFFORT`, a value set in the switch profile takes priority over the shell.",
         "`stateframe config diff --json` includes only settings and switches that differ from",
         "their catalog defaults.",
         "",

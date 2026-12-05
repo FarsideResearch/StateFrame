@@ -447,6 +447,8 @@ SAFE_TAIL = frozenset({
     # They describe an unsent candidate; submission has its own journal record.
     "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
+    "context_verified",  # Endpoint capacity is checked again on live requests.
+    "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority
     "authority_menu_changed_executed",  # derived from an already recorded native closure
     "native_sidecar_refused",  # records an unadmitted field without changing read or decision state
@@ -1307,6 +1309,9 @@ DOCUMENTED_REJECT.update({
     "obligation_gate_fail_open": (
         "A failed obligation computation can permit completion without a gate result for restore to verify."
     ),
+    "obligations_truncated": (
+        "A length-cut extraction reply grows the next request budget or ends extraction as truncated."
+    ),
     "spec_obligation_gate_refused": (
         "The refusal updates the progress-keyed completion budget and the action response."
     ),
@@ -1352,6 +1357,10 @@ DOCUMENTED_REJECT.update({
     ),
     "check_replay_archive_lookup_failed": "The fallback can re-execute a fixture and change the workspace; this notice is not its result.",
     "context_capacity_refused": "The capture refused an unsafe provider envelope and its terminal handling must be reconciled.",
+    "token_calibration_updated": (
+        "The worker checkpoint omits the token meter, and the reported ratio and sample count "
+        "cannot restore its scoped sample window. Replay the recorded responses or start a new run."
+    ),
     "empty_turn_recovery": "The worker changed the next frame and its empty-turn recovery accounting.",
     "output_reserve_retry": "The worker sealed a new retry and consumed its retry allowance after a provider refusal.",
     "output_reserve_retry_refit_failed": "The attempted reserve reduction failed after a provider response; restore must reconcile the attempt.",
@@ -1368,9 +1377,6 @@ DOCUMENTED_REJECT.update({
 DOCUMENTED_REJECT.update({
     "blind_witness_author_salvaged": (
         "Salvaged provider output is still in memory and may be about to create witness files."
-    ),
-    "bounded_edit_refused": (
-        "The guard consumes an edit-refusal allowance that checkpoint restore does not recover."
     ),
     "carried_content_on_wire": (
         "Request preparation freezes pending blocks, including run-wide offers absent from the checkpoint."
@@ -1401,21 +1407,6 @@ DOCUMENTED_REJECT.update({
     ),
     "final_delivery_import_repair_turn": (
         "The worker consumes a pending repair notice and may defer completion for another turn."
-    ),
-    "fresh_eyes_answered": (
-        "The one-shot review consumed a model call and its answer may still change the completion decision."
-    ),
-    "fresh_eyes_failed": (
-        "The one-shot review was consumed even though its call or refusal staging failed."
-    ),
-    "fresh_eyes_on_wire": (
-        "Preparing this request consumes one turn of the review notice's remaining delivery window."
-    ),
-    "fresh_eyes_refused": (
-        "The review refuses completion and queues findings in an uncheckpointed delivery window."
-    ),
-    "fresh_eyes_skipped": (
-        "The review is marked used before checking for task text or a work diff."
     ),
     "jit_clauses_computed": (
         "The first-edit path and selected paragraphs are marked seen before the block is queued."

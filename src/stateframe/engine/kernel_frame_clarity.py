@@ -704,13 +704,12 @@ def render_working_view(mode_name: str, frame: Mapping[str, object], capture: ob
 def bootstrap_message(task_row: Mapping[str, object], *, path: str, source: str,
                       frame: Mapping[str, object],
                       sent_messages: Sequence[Mapping[str, object]] = ()) -> str:
+    from kernel_public_evidence import public_test_source
     from kernel_read_fixes import plain_source_labels_enabled, source_header
     ticket = next((task_row.get(key) for key in
                    ("msg", "brief", "_bridge_ordinary_brief", "symptom")
                    if isinstance(task_row.get(key), str) and task_row.get(key).strip()), "")
-    public_source = next((task_row.get(key) for key in
-                          ("public_test_source", "public_test_src", "test_source", "test_src")
-                          if isinstance(task_row.get(key), (str, Mapping))), None)
+    public_source = public_test_source(task_row)
     version = "F1"
     current_sources = frame.get("current_sources")
     if _sequence(current_sources):

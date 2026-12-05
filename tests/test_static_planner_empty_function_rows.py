@@ -28,7 +28,8 @@ def test_existing_spec_target_gets_unit_when_tests_do_not_reference_it(
         "path": "pkg/worker.py",
         "sha": "stub-target",
         "msg": "Implement def load_value.",
-        "test_src": (
+        "public_test_path": "tests/test_contract.py",
+        "public_test_source": (
             "from pkg.worker import load_value\n\n"
             "def test_contract():\n"
             "    assert True\n"
@@ -54,7 +55,8 @@ def test_stub_target_in_large_source_file_gets_unit(tmp_path, monkeypatch) -> No
         "path": "pkg/worker.py",
         "sha": "large-stub-target",
         "msg": "Implement def load_value.",
-        "test_src": (
+        "public_test_path": "tests/test_contract.py",
+        "public_test_source": (
             "from pkg.worker import load_value\n\n"
             "def test_contract():\n"
             "    assert True\n"
@@ -78,7 +80,8 @@ def test_missing_spec_target_still_produces_no_unit(tmp_path, monkeypatch) -> No
         "path": "pkg/worker.py",
         "sha": "missing-target",
         "msg": "Implement def load_value.",
-        "test_src": (
+        "public_test_path": "tests/test_contract.py",
+        "public_test_source": (
             "from pkg.worker import load_value\n\n"
             "def test_contract():\n"
             "    assert True\n"
