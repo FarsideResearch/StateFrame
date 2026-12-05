@@ -166,10 +166,10 @@ def carry_forward(spec: dict, tape: list[dict[str, object]], diverged: bool,
             return tape
         if current != recorded and replay_tape.with_recorded_model(current, recorded, swap) != recorded:
             return tape
-    if pending is not None:
+    for in_flight, old in zip(replay_tape.pending_records(pending), previous[len(tape):]):
         try:
-            current = Path(str(pending["request"])).read_bytes()
-            recorded = Path(str(previous[len(tape)]["request"])).read_bytes()
+            current = Path(str(in_flight["request"])).read_bytes()
+            recorded = Path(str(old["request"])).read_bytes()
         except (KeyError, OSError):
             return tape
         if current != recorded and replay_tape.with_recorded_model(current, recorded, swap) != recorded:
@@ -244,6 +244,7 @@ def _attempt_file(run: Path, archive: Path | None, name: str) -> Path:
 
 def _pending_marker_matches(wire_dir: Path, pending: dict[str, object],
                             route_changes: list[dict[str, object]]) -> bool:
+    pending = replay_tape.pending_records(pending)[-1]
     marker = wire_dir.parent / "resume-pending-verified.json"
     try:
         verified = json.loads(marker.read_bytes())
@@ -929,8 +930,10 @@ def select_checkpoint(run: Path, tape: list[dict[str, object]], wire_dir: Path, 
     from .engine import kernel_checkpoint
 
     kernel_checkpoint.configure_product_host()
-    if pending is not None and int(pending["send"]) <= max(recorded, default=0):
-        pending = None  # already verified against a carried-forward recorded exchange
+    last_recorded = max(recorded, default=0)
+    pending = replay_tape.pending_batch([
+        item for item in replay_tape.pending_records(pending) if int(item["send"]) > last_recorded
+    ])
     candidates = []
     for folder in folders:
         try:
@@ -1036,8 +1039,7 @@ def _resumed_time(tape: list[dict[str, object]], pending: dict[str, object] | No
     countdown. Empty when the run had no time limit.
     """
     requests = [Path(str(item["request"])) for item in tape if item.get("request")]
-    if pending is not None and pending.get("request"):
-        requests.append(Path(str(pending["request"])))
+    requests.extend(Path(str(item["request"])) for item in replay_tape.pending_records(pending) if item.get("request"))
     seconds = [value for value in (replay_tape.recorded_time_left(path)
                                    for path in requests if path.is_file()) if value is not None]
     allowances = [value for value in (replay_tape.recorded_time_allowance(path)
@@ -1168,7 +1170,7 @@ def archive_attempt(state: dict[str, object], engine_dir: Path, *, use_checkpoin
         diverged = (source / "resume-divergence.json").exists()
         tape = ([] if restart_live else own_tape if moved_model else carry_forward(spec, own_tape, diverged, pending))
         if len(tape) > len(own_tape):
-            pending = None
+            pending = replay_tape.pending_batch(replay_tape.pending_records(pending)[len(tape) - len(own_tape):])
         carried_pending = prior.get("pending")
         if (not restart_live and not moved_model and not diverged and not tape and pending is None
                 and isinstance(carried_pending, dict) and isinstance(carried_pending.get("request"), str)

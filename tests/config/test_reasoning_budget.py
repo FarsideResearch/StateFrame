@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import subprocess
@@ -98,10 +99,16 @@ def test_reasoning_budget_key_and_only_reader():
     assert not violations, violations
 
 
-def _profile(path: Path, **switches: str) -> Path:
+def _profile(path: Path, *, tree: Path | None = None, **switches: str) -> Path:
+    """Shipped profile plus overrides; ``tree`` reads a pinned tree's own shipped profile."""
+    if tree is None:
+        shipped = profiles.load(profiles.DEFAULT)
+    else:
+        source = tree / profiles.profile_path(profiles.DEFAULT).relative_to(ROOT)
+        shipped = json.loads(source.read_text(encoding="utf-8"))["switches"]
     path.write_text(json.dumps({
         "schema": "stateframe-product-profile/1",
-        "switches": {**profiles.load(profiles.DEFAULT), **switches},
+        "switches": {**shipped, **switches},
     }), encoding="utf-8")
     return path
 
@@ -255,9 +262,14 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
         cli_args=("--profile", str(profile), "--check", "tests/test_retry.py", "--no-run-environment", "--slot", "0"),
     )
     baseline_root = pinned_tree("c1a2161d", tmp_path_factory)
+    # The pinned engine refuses switches it predates, so its run uses its own shipped profile.
+    base_profile = _profile(tmp_path / "design-base.json", tree=baseline_root,
+                            STATEFRAME_DESIGN_CALL="on", STATEFRAME_BIND_QUANTITY="on")
+    base_args = tuple(str(base_profile) if arg == str(profile) else arg for arg in scenario.cli_args)
     with monkeypatch.context() as base:
         base.setattr(enginecheck, "ROOT", baseline_root)
-        baseline = enginecheck.run(scenario, tmp_path / "baseline")
+        baseline = enginecheck.run(dataclasses.replace(scenario, cli_args=base_args),
+                                   tmp_path / "baseline")
 
     if configured != "default":
         config = home / ".config/stateframe/config.toml"
@@ -527,7 +539,9 @@ def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
     assert configured["bind_quantity"][KEY] == 1024
     assert configured["decide2_micro"][KEY] == 0
     assert configured["decide2_micro"]["chat_template_kwargs"]["enable_thinking"] is False
-    assert configured["decide2_work"][KEY] == configured["decide2_work"]["max_tokens"] == 512
+    # L5 keeps a 512-token think budget and reserves answer room past it (cap 768).
+    assert configured["decide2_work"][KEY] == 512
+    assert configured["decide2_work"]["max_tokens"] == 768
     assert configured["work_64"][KEY] == configured["work_64"]["max_tokens"] == 64
     assert KEY not in configured["plain"]
 

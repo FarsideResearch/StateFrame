@@ -401,7 +401,7 @@ def _pytest_console_script(program: str, copy: Path, env: dict[str, str]) -> tup
 
 
 def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
-                          env: dict[str, str]) -> list[str] | None:
+                          env: dict[str, str], *, visible: bool = False) -> list[str] | None:
     """Attach a passive pytest plugin to a known launch without adding pytest flags."""
     from kernel_required_tests import MAX_PYTEST_REPORT_BYTES, PYTEST_LEDGER_SOURCE
 
@@ -448,12 +448,18 @@ def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
         return None
     settings = (str(copy), str(report_path), MAX_PYTEST_REPORT_BYTES, console_script, original_args)
     source = f"repo, report_path, report_limit, console_script, original_args = {settings!r}\n"
-    wrapped = [*arguments[:offset], program, *flags, "-c", source + PYTEST_LEDGER_SOURCE, *pytest_args]
+    ledger = PYTEST_LEDGER_SOURCE
+    if visible:
+        from kernel_required_tests import PYTEST_VISIBLE_LEDGER_SOURCE
+
+        ledger = ledger.replace("\ndef run_with_ledger", PYTEST_VISIBLE_LEDGER_SOURCE + "\ndef run_with_ledger", 1)
+    wrapped = [*arguments[:offset], program, *flags, "-c", source + ledger, *pytest_args]
     # Keep the original check if the optional instrumentation would exceed argv policy.
     return wrapped if len(wrapped) <= 128 and sum(map(len, wrapped)) <= 64 * 1024 else None
 
 
-def _read_required_test_report(path: Path, exit_code: int | None) -> tuple[dict[str, object], str | None]:
+def _read_required_test_report(path: Path, exit_code: int | None, *,
+                               visible: bool = False) -> tuple[dict[str, object], str | None]:
     from kernel_required_tests import (MAX_PYTEST_REPORT_BYTES, PYTEST_REPORT_NOT_PRODUCED,
                                        parse_pytest_report_with_reason)
 
@@ -466,7 +472,8 @@ def _read_required_test_report(path: Path, exit_code: int | None) -> tuple[dict[
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if stat.S_ISREG(metadata.st_mode) and metadata.st_size <= MAX_PYTEST_REPORT_BYTES:
-            return parse_pytest_report_with_reason(stream.read(MAX_PYTEST_REPORT_BYTES + 1), exit_code)
+            return parse_pytest_report_with_reason(
+                stream.read(MAX_PYTEST_REPORT_BYTES + 1), exit_code, visible=visible)
     return {"complete": False, "outcomes": {}}, PYTEST_REPORT_NOT_PRODUCED
 
 

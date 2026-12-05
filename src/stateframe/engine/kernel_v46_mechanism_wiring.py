@@ -61,6 +61,7 @@ FLAGS = {
     "ps_router": "STATEFRAME_PS_ROUTER",
 }
 QGATES_FLAG = "STATEFRAME_QGATES"
+PREFLIGHT_UNKNOWN = "risk=unknown"
 
 
 def enabled(name: str, environ: Mapping[str, str] | None = None) -> bool:
@@ -1028,7 +1029,7 @@ def before_action(runtime: object, kind: str, arguments: Mapping[str, object]) -
     _path, relative, source = action_file
     contract = getattr(runtime, "_v46_working_contract", {})
     payload: dict[str, object] = {"file": relative, "kind": action_kind}
-    risk_line = "risk=unknown"
+    risk_line = PREFLIGHT_UNKNOWN
     premortem_payload: dict[str, object] = {"status": "disabled"}
     prediction_payload: dict[str, object] = {"status": "disabled"}
     if enabled("premortem"):
@@ -1100,13 +1101,40 @@ def _result_class(observation: object) -> str:
     return "OBSERVED"
 
 
-def _diagnosis_row(runtime: object, action: str, observation: str) -> dict[str, object]:
+def _diagnosis_row(runtime: object, action: str, observation: str,
+                   receipt: Mapping[str, object] | None = None) -> dict[str, object]:
+    from kernel_check_receipts import SETUP_FAILURE_PHASES, pytest_text_failure_phases
+
+    result_class = _result_class(observation)
+    phases = []
+    if receipt and receipt.get("kind") == "test":
+        recorded = receipt.get("failure_phases")
+        if isinstance(recorded, (tuple, list)) and recorded:
+            phases = [str(phase).upper() for phase in recorded]
+        else:
+            phase = str(receipt.get("failure_phase") or receipt.get("phase") or "").strip().upper()
+            if phase and phase != "UNKNOWN":
+                phases = ["COLLECTION" if phase == "COLLECT" else phase]
+            else:
+                observed_class = str(receipt.get("result_class") or "").upper()
+                if observed_class in {"SETUP_ERROR", "COLLECTION_ERROR", "IMPORT_ERROR"}:
+                    phases = [observed_class.split("_", 1)[0]]
+                elif observed_class in {"ASSERTION_FAIL", "BEHAVIOR_FAIL"}:
+                    phases = ["CALL"]
+    # Legacy raw observations can carry pytest headers; compact receipts use the fields above.
+    if not phases and action.split(maxsplit=1)[:1] in (["test"], ["run_tests"]):
+        phases = pytest_text_failure_phases(observation)
+    if phases and SETUP_FAILURE_PHASES.issuperset(phases):
+        result_class = "SETUP_ERROR"
+    elif phases:
+        result_class = "RED"
     return {
         "level": getattr(getattr(runtime, "owner", None), "current_step", 0) or 0,
         "func": action[:120],
         "attempts": [{"n": 0, "mode": "live_action", "raw": observation[:240], "gate": "stall"}],
         "score": {"located": 1, "tests_pass": 0, "no_collateral": 1, "extras": []},
-        "result_class": _result_class(observation),
+        "result_class": result_class,
+        **({"failure_phase": phases[0].lower()} if len(phases) == 1 else {}),
     }
 
 
@@ -1143,7 +1171,13 @@ def after_observation(runtime: object, action: str, observation: str) -> None:
 
     if not enabled("diagnosis"):
         return
-    current_class = _result_class(observation)
+    receipt = None
+    action_parts = action.split(maxsplit=1)
+    if action_parts and action_parts[0] in {"test", "run_tests"}:
+        receipts = getattr(getattr(runtime, "owner", None), "_receipts", ())
+        receipt = getattr(runtime, "last_completed_receipt", None) or (receipts[-1] if receipts else None)
+    row = _diagnosis_row(runtime, action, observation, receipt)
+    current_class = row["result_class"]
     if current_class == "APPLIED":
         runtime._v46_stall_cycles = {}
         return
@@ -1158,7 +1192,7 @@ def after_observation(runtime: object, action: str, observation: str) -> None:
     runtime._v46_diagnosis_keys = fired
     try:
         from detreason.diagnosis import CAUSE_METADATA, attribute
-        finding = attribute(_diagnosis_row(runtime, action, observation))
+        finding = attribute(row)
     except Exception as error:  # noqa: BLE001 - enabled mechanisms must fail loudly
         fired.discard(key)
         runtime._v46_diagnosis_keys = fired

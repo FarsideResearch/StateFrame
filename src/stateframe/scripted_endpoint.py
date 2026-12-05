@@ -571,6 +571,9 @@ def make_handler(script: Script):
                     stream.write(json.dumps(body, ensure_ascii=False) + "\n")
             offered = [t.get("function", {}).get("name") for t in body.get("tools") or []
                        if isinstance(t, dict)]
+            if not any(offered):
+                self._send(409, {"error": {"message": "no callable functions offered to the tool script"}})
+                return
             choice = body.get("tool_choice")
             forced_tool = None
             if isinstance(choice, Mapping) and choice.get("type") == "function":

@@ -76,11 +76,12 @@ def _obligation(obligation_id: str = "O1") -> dict[str, object]:
     }
 
 
-def test_shipped_profile_enables_spec_obligation_and_witness_defaults() -> None:
+def test_shipped_profile_opts_out_of_spec_obligations_and_keeps_witness_authoring_enabled() -> None:
     candidate = Path(runner.__file__).parents[2]
     profile = json.loads((candidate / "src/stateframe/profiles/r2hc3.json").read_bytes())
 
-    assert profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] == "on"
+    # 6dfd965a made spec obligations opt-in while retaining the witness author setting.
+    assert profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
     assert profile["switches"]["STATEFRAME_SPEC_WITNESSES"] == "on"
 
 

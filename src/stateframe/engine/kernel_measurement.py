@@ -2755,6 +2755,22 @@ def _wait_interruptibly(capture: object, delay: float) -> None:
         time.sleep(min(0.1, remaining))
 
 
+def _await_witness_retry(capture: object, retry_at: float, deadline: float | None,
+                         http_status: int, blocked_reason: str | None) -> bool:
+    """Apply the transport cooldown when the ordered author retry reaches its turn."""
+    now = time.monotonic()
+    if blocked_reason is None and (deadline is None or max(now, retry_at) < deadline):
+        delay = max(0.0, retry_at - now)
+        if delay > 0 and http_status == 429 and RATE_LIMIT_NOTICE is not None:
+            RATE_LIMIT_NOTICE(http_status=429, retry_delay_seconds=delay)
+        _wait_interruptibly(capture, delay)
+        if deadline is None or time.monotonic() < deadline:
+            return True
+    emit_refusal("blind_witness", what="provider retry", why=blocked_reason or "retry deadline",
+                 cause_key="witness_provider_retry_blocked", journal=False)
+    return False
+
+
 def _transport_metadata(exc: BaseException) -> tuple[str, int | None, str | None]:
     error_type = getattr(exc, "error_type", type(exc).__name__)
     if not isinstance(error_type, str) or not error_type.isidentifier():
@@ -3035,6 +3051,7 @@ class RequestCapture:
                 active_profile.step = step
         self._send_generation = 0
         self._capacity_retry_count = 0
+        self.witness_author_attempt = None
         self.model_router_call_purpose = (
             str(call_purpose) if call_purpose not in (None, "") else None)
         self.model_router_child_purpose = self.model_router_call_purpose
@@ -3440,7 +3457,8 @@ class RequestCapture:
             detect_response, degeneration_mode, response_journal_fields,
         )
         counts = self._v43g_note_usage(response)
-        if degeneration_mode() != "on" or self.v43g_degradation_retry_used:
+        if (self.witness_author_attempt is not None or degeneration_mode() != "on"
+                or self.v43g_degradation_retry_used):
             return None
         finding = detect_response(response)
         if finding is None:
@@ -3754,6 +3772,13 @@ class RequestCapture:
         rate_limit_retry_started = False
         rate_limit_count = 0
         rate_limit_wait_started_at: float | None = None
+        author_attempt = self.witness_author_attempt
+        if author_attempt is not None:
+            rate_limit_count = author_attempt.budget.rate_limits
+            rate_limit_wait_started_at = author_attempt.budget.rate_limit_wait_started_at
+            author_deadline = author_attempt.budget.deadline
+            if author_deadline is not None:
+                deadline = author_deadline if deadline is None else min(deadline, author_deadline)
         capacity_retry_used = self._capacity_retry_count > 0
 
         first_submission_event_id: str | None = None
@@ -4548,6 +4573,10 @@ class RequestCapture:
                     exc, "response_bytes_received", False) is True
                 rate_limit_retry_started = rate_limit_retry_started or rate_limited
                 rate_limit_count += int(rate_limited)  # selects the backoff step only; never a limit
+                if author_attempt is not None and rate_limited:
+                    author_attempt.rate_limited = True
+                    author_attempt.budget.rate_limits = rate_limit_count
+                    author_attempt.budget.deadline = deadline
                 retry_after_s = _retry_after_value(exc)
                 quota_exhausted = rate_limited and _provider_quota_exhausted(server_error_body)
                 submission_state = "rejected" if rejected_429 else getattr(
@@ -4645,6 +4674,8 @@ class RequestCapture:
                                or ordinary_attempt_count + rate_limit_count
                                < explicit_transport_attempt_cap))
                 )
+                if transport_attempt_limit is not None and attempt + 1 >= transport_attempt_limit:
+                    has_attempt = False
                 retry_attempt_failed = timeout_retry_attempt == attempt
                 if request_timed_out and not ttft_retry:
                     has_attempt = has_attempt and not timeout_retry_used
@@ -4677,6 +4708,10 @@ class RequestCapture:
                     if queue_wait_cap is not None:
                         if rate_limit_wait_started_at is None:
                             rate_limit_wait_started_at = time.monotonic()
+                            if author_attempt is not None:
+                                author_attempt.budget.rate_limit_wait_started_at = rate_limit_wait_started_at
+                        # The cumulative cap bounds retry admission. A submitted
+                        # retry gets the usual per-send deadline.
                         rate_limit_queue_deadline = rate_limit_wait_started_at + queue_wait_cap
                         retry_deadline = (
                             rate_limit_queue_deadline if retry_deadline is None else
@@ -4686,6 +4721,26 @@ class RequestCapture:
                     None if retry_deadline is None
                     else retry_deadline - time.monotonic()
                 )
+                if (author_attempt is not None
+                        and (rate_limited or (http_status == 503 and retry_after_s is not None))):
+                    # Each author capture makes one physical send. Carry the provider's
+                    # wait and its budget into the next author round. The ordinary 5xx
+                    # timing cutoff must not change the number of author attempts.
+                    if quota_exhausted:
+                        blocked_reason = "provider quota exhausted"
+                    elif response_already_received or (rate_limited and response_bytes_received):
+                        blocked_reason = "provider response already received"
+                    elif (explicit_transport_attempt_cap is not None
+                          and author_attempt.number >= explicit_transport_attempt_cap):
+                        blocked_reason = "transport attempt limit"
+                    elif remaining_after is not None and remaining_after <= max(delay, retry_after_s or 0.0):
+                        blocked_reason = ("provider queue wait cap" if retry_deadline == rate_limit_queue_deadline
+                                          else "retry deadline")
+                    else:
+                        blocked_reason = None
+                    retry_at = time.monotonic() + max(delay, retry_after_s or 0.0)
+                    author_attempt.retry_ready = functools.partial(
+                        _await_witness_retry, self, retry_at, retry_deadline, http_status, blocked_reason)
                 output_reserve_retry_body: dict[str, object] | None = None
                 output_reserve_retry_wire: bytes | None = None
                 output_reserve_retry_limits = None

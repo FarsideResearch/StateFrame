@@ -34,8 +34,17 @@ MEMORY_LIMIT_MECHANISMS = frozenset({
 })
 FAILURE_PHASES = frozenset({
     "NONE", "HOST", "SETUP", "COLLECTION", "IMPORT", "EXECUTION",
-    "ASSERTION", "OBSERVATION", "TIMEOUT", "UNKNOWN",
+    "ASSERTION", "OBSERVATION", "TEARDOWN", "TIMEOUT", "UNKNOWN",
 })
+SETUP_FAILURE_PHASES = frozenset({"SETUP", "COLLECTION", "IMPORT"})
+_PYTEST_PHASE_HEADERS = (
+    ("SETUP", re.compile(r"(?m)^_+ ERROR at setup of .+ _+$")),
+    ("TEARDOWN", re.compile(r"(?m)^_+ ERROR at teardown of .+ _+$")),
+    ("COLLECTION", re.compile(
+        r"(?m)^(?:_+ ERROR collecting .+ _+|ERROR collecting \S+|"
+        r"ImportError while (?:importing test module|loading conftest)\b)")),
+    ("CALL", re.compile(r"(?m)^FAILED\s+\S+")),
+)
 _IMPORT_FAILURE = re.compile(
     r"(?:ImportError|ModuleNotFoundError|No module named|cannot import name|"
     r"collection error|test collection failed)",
@@ -266,6 +275,60 @@ def _count_map(value: object) -> dict[str, int]:
     }
 
 
+def _failure_phase_list(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return sorted({phase for phase in value if isinstance(phase, str)
+                   and (phase in FAILURE_PHASES or phase == "CALL")})
+
+
+def pytest_text_failure_phases(output: str) -> list[str]:
+    """Recover phase hints from raw pytest output when its child report is missing."""
+    return sorted(phase for phase, pattern in _PYTEST_PHASE_HEADERS if pattern.search(output))
+
+
+def pytest_failure_evidence(
+        report: Mapping[str, object] | None, output: str, exit_code: int,
+) -> dict[str, object]:
+    """Reduce pytest phase evidence to native check receipt facts."""
+    if exit_code not in {1, 2, 4}:
+        return {}
+    child = report if report and report.get("pytest_exit_code") == exit_code else {}
+    counts = _count_map(child.get("counts"))
+    phases = _failure_phase_list(child.get("failure_phases"))
+    phase_ns = _count_map(child.get("phase_ns"))
+    if (not phases and counts.get("errored", 0) > 0 and counts.get("failed") == 0
+            and phase_ns.get("call") == 0 and phase_ns.get("setup", 0) > 0):
+        phases = ["SETUP"]
+    if not phases:
+        phases = pytest_text_failure_phases(output)
+        if phases and not counts:
+            from kernel_vacuity_sentinel import structured_pytest_counts
+            counts = structured_pytest_counts(output) or {}
+    if counts.get("failed", 0) > 0 and "CALL" not in phases:
+        phases = sorted([*phases, "CALL"])
+    if not phases or (phases == ["CALL"] and exit_code != 1):
+        return {}
+    called = "CALL" in phases
+    return {
+        "outcome": "BEHAVIOR_FAIL" if called else "INVALID_CHECK",
+        "failure_phase": "OBSERVATION" if called else phases[0],
+        "reached_observation": called,
+        # Keep the existing summary bytes for an ordinary call-phase failure.
+        **({"failure_phases": phases, "counts": counts} if phases != ["CALL"] else {}),
+    }
+
+
+def check_failure_phases(rows: Sequence[Mapping[str, object]]) -> list[str]:
+    """Summarize exceptional phases and retain every other non-passing child."""
+    failures = [row for row in rows if row.get("outcome") != "PASS"]
+    if not any(row.get("failure_phases") for row in failures):
+        return []
+    return sorted({phase for row in failures for phase in (
+        _failure_phase_list(row.get("failure_phases")) or [str(row.get("failure_phase") or "UNKNOWN")]
+    )})
+
+
 def _selector_scope(selector: str, value: object) -> tuple[str, ...]:
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         selected = tuple(str(item).strip() for item in value if str(item).strip())
@@ -452,6 +515,7 @@ def _capture_metadata(output_truncated: object) -> dict[str, object]:
 def _summary(receipt: Mapping[str, object]) -> str:
     context = str(receipt.get("assertion_context_preview") or "NO ASSERTION CONTEXT")
     environment_error = receipt.get("environment_error")
+    phases = receipt.get("failure_phases")
     return (
         (f"ENVIRONMENT_ERROR {environment_error}\n" if environment_error else "")
         + "CHECK_FAILURE_SUMMARY "
@@ -460,6 +524,7 @@ def _summary(receipt: Mapping[str, object]) -> str:
         f"outcome={receipt.get('outcome', 'UNKNOWN')} "
         f"reached_observation={receipt.get('reached_observation')} "
         f"failure_phase={receipt.get('failure_phase', 'UNKNOWN')} "
+        f"{f'failure_phases={phases!r} ' if phases else ''}"
         f"selector={receipt.get('selector', '')} "
         f"selector_scope={receipt.get('selector_scope', [])!r} "
         f"execution_complete={receipt.get('execution_complete', False)} "
@@ -688,6 +753,7 @@ def _emit(runtime: object, receipt: Mapping[str, object], *,
             outcome=receipt["outcome"],
             reached_observation=receipt["reached_observation"],
             failure_phase=receipt["failure_phase"],
+            **({"failure_phases": receipt["failure_phases"]} if "failure_phases" in receipt else {}),
             selector_scope=receipt.get("selector_scope", ()),
             counts=receipt.get("counts", {}),
             execution_complete=receipt.get("execution_complete", False),
@@ -961,6 +1027,8 @@ def record_check_output(
         or _has_typed_observation(typed_observation)
     )
     classification_status = "UNKNOWN" if wrapper_text and not has_native_observation else status
+    failure_phases = _failure_phase_list(
+        typed_observation.get("failure_phases") if isinstance(typed_observation, Mapping) else None)
     typed_outcome, typed_phase, observation_reached = classify_check_outcome(
         classification_status,
         stdout=stdout_text,
@@ -1031,6 +1099,7 @@ def record_check_output(
         "outcome": typed_outcome,
         "reached_observation": observation_reached,
         "failure_phase": typed_phase,
+        **({"failure_phases": failure_phases} if failure_phases else {}),
         "revision": revision_text,
         "sequence": ordinal,
         "stdout": stdout_text,
@@ -1208,7 +1277,8 @@ def _refresh_referencing_rows(runtime: object, public: Mapping[str, object]) -> 
     outcome = str(public.get("outcome") or "").upper()
     status = str(public.get("status") or "").upper()
     interrupted = outcome in {"NO_PROGRESS", "INCOMPLETE"}
-    if (not interrupted and outcome not in _CANONICAL_STATUS
+    has_failure_phases = bool(public.get("failure_phases"))
+    if (not interrupted and not has_failure_phases and outcome not in _CANONICAL_STATUS
             and (outcome, status) != ("ENVIRONMENT", "HOST_REFUSED")):
         return
     execution = str(public.get("execution_id") or "")
@@ -1224,6 +1294,9 @@ def _refresh_referencing_rows(runtime: object, public: Mapping[str, object]) -> 
                 continue  # aggregate rows are re-derived by canonical_identity
             row["outcome"] = outcome
             row["status"] = _CANONICAL_STATUS.get(outcome, status)
+            if has_failure_phases:
+                for key in ("failure_phase", "failure_phases", "counts", "reached_observation"):
+                    row[key] = public[key]
             if interrupted:
                 for key in ("exit_code", "counts", "collected_tests", "reached_observation",
                             "assertion_reached", "product_observed", "execution_complete",

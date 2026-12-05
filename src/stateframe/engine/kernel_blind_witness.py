@@ -21,8 +21,10 @@ import threading
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
@@ -35,11 +37,13 @@ from stateframe.test_runners import (
 )
 
 try:
+    import kernel_witness_execution as _witness_execution
     from kernel_crossfile_extract import Def, extract_facts
     from kernel_crossfile_index import CrossFileIndex
     from kernel_obligation_ledger import vacuous_reason
     from kernel_reason_log import emit_refusal
 except ImportError:  # package imports outside the engine's normal sys.path wiring
+    from . import kernel_witness_execution as _witness_execution
     from .kernel_crossfile_extract import Def, extract_facts
     from .kernel_crossfile_index import CrossFileIndex
     from .kernel_obligation_ledger import vacuous_reason
@@ -61,7 +65,8 @@ WITNESS_EVENTS_KEY = "blind_witness_events"
 WITNESS_AUTHOR_SCHEDULE_VERSION = 1
 _WITNESS_AUTHOR_SCHEDULE_SCHEMA = "stateframe.blind-witness-author-schedule"
 _WITNESS_AUTHOR_SCHEDULE_LOCK = threading.RLock()
-_ACTIVE_WITNESS_AUTHOR_CLAIMS: set[tuple[str, str, tuple[str, ...]]] = set()
+_WitnessAuthorClaimToken = tuple[str, str, tuple[str, ...]]
+_ACTIVE_WITNESS_AUTHOR_CLAIMS: dict[_WitnessAuthorClaimToken, object] = {}
 
 _ID = re.compile(r"^O[1-9][0-9]*$")
 _WITNESS_FILE = re.compile(r"^test_W_(O[1-9][0-9]*)\.py$")
@@ -115,9 +120,9 @@ def enabled() -> bool:
 
 def witness_execution_mode() -> str:
     """Read the host receipt switch at the blind witness boundary."""
-    from kernel_witness_execution import _switch
-
-    return _switch("STATEFRAME_WITNESS_EXECUTION", default="on")
+    if _witness_execution.decomp_atoms_enabled():
+        return "on"
+    return _witness_execution._switch("STATEFRAME_WITNESS_EXECUTION", default="on")
 
 
 def _obligation_mapping(obligation: object) -> Mapping[str, object]:
@@ -1579,6 +1584,92 @@ def _owned_witness_path(
     return target_rel if digest == known.get("sha256") else None
 
 
+@dataclass
+class _AuthorRound:
+    size: int
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    submitted: int = 0
+    settled: int = 0
+
+
+@dataclass
+class _AuthorRetryBudget:
+    ordinary_failures: int = 0
+    rate_limits: int = 0
+    rate_limit_wait_started_at: float | None = None
+    deadline: float | None = None
+
+
+@dataclass
+class _AuthorAttempt:
+    round: _AuthorRound
+    position: int
+    submission: int
+    number: int
+    budget: _AuthorRetryBudget
+    dispatched: bool = False
+    rate_limited: bool = False
+    retry_ready: Callable[[], bool] | None = None
+    retry_decision: Callable[[Callable[[], bool]], bool] | None = None
+
+    def can_retry(self) -> bool:
+        if self.retry_ready is None:
+            return True
+        if self.retry_decision is not None:
+            return self.retry_decision(self.retry_ready)
+        return self.retry_ready()
+
+    def wait_for_submission(self) -> None:
+        with self.round.condition:
+            self.round.condition.wait_for(lambda: self.round.submitted == self.position)
+
+    def _submitted(self) -> None:
+        self.dispatched = True
+        with self.round.condition:
+            self.round.submitted += 1
+            self.round.condition.notify_all()
+
+    def _wait_for_settlement(self) -> None:
+        with self.round.condition:
+            self.round.condition.wait_for(lambda: self.round.submitted == self.round.size
+                                          and self.round.settled == self.position)
+
+    def transport(self, send, /, *args, **kwargs) -> bytes:
+        """Release preparation at the wire boundary, then regain ordered publication."""
+        queue_wait = kwargs.pop("record_queue_wait", None)
+        waits = []
+        if queue_wait is not None:
+            kwargs["record_queue_wait"] = lambda *values: waits.append(values)
+        self._submitted()
+        try:
+            return send(*args, **kwargs)
+        finally:
+            self._wait_for_settlement()
+            if queue_wait is not None:
+                for values in waits:
+                    queue_wait(*values)
+
+    def finish(self) -> None:
+        if not self.dispatched:
+            # Preparation failures and injected author functions may never reach the wire.
+            self.wait_for_submission()
+            self._submitted()
+            self._wait_for_settlement()
+        with self.round.condition:
+            self.round.settled += 1
+            self.round.condition.notify_all()
+
+
+active_author_attempt: ContextVar[_AuthorAttempt | None] = ContextVar("witness_author_attempt", default=None)
+
+
+@dataclass(frozen=True)
+class _AuthorResult:
+    response: object | None = None
+    error_type: str | None = None
+    retry: Callable[[], bool] | None = None
+
+
 def author_witnesses(
     obligations: Sequence[object],
     *,
@@ -1621,6 +1712,12 @@ def author_witnesses(
                 _missing(journal, obligation_id, "unsafe_witness_directory")
         return authored
     root, witness_dir = output
+    if __package__:
+        from .kernel_witness_execution import _decoupled_active, _freeze_witness
+    else:
+        from kernel_witness_execution import _decoupled_active, _freeze_witness
+
+    freeze_state = _mutable_run_state(journal) if _decoupled_active() else None
     if "kernel_shell_tool" in sys.modules:
         from kernel_edit_source_tool import bind_witness_effect_policy
 
@@ -1701,40 +1798,64 @@ def author_witnesses(
             continue
         prepared[group_key] = (jobs, prompt, max_tokens)
 
-    def request_group(prompt: str, max_tokens: int) -> tuple[object | None, str | None]:
-        # One retry on a raised author call (transient endpoint errors); a
-        # second failure degrades to WITNESS_AUTHOR_FAILED instead of blocking.
-        error_type = "Exception"
-        for _attempt in range(2):
-            try:
-                return call(prompt, max_tokens), None
-            except Exception as error:
-                error_type = type(error).__name__
-        return None, error_type
+    def request_group(key: tuple[str, str], attempt: _AuthorAttempt,
+                      previous: _AuthorResult | None) -> _AuthorResult:
+        _jobs, prompt, max_tokens = prepared[key]
+        token = active_author_attempt.set(attempt)
+        try:
+            if previous is not None and previous.retry is not None:
+                # The cooldown belongs to the next round. First-round responses
+                # can all settle, and retries still take their wire slots in order.
+                attempt.wait_for_submission()
+                if not previous.retry():
+                    return _AuthorResult(error_type=previous.error_type)
+            return _AuthorResult(response=call(prompt, max_tokens))
+        except Exception as error:
+            if not attempt.rate_limited:
+                attempt.budget.ordinary_failures += 1
+            retry = attempt.can_retry if attempt.rate_limited or attempt.budget.ordinary_failures == 1 else None
+            return _AuthorResult(error_type=type(error).__name__, retry=retry)
+        finally:
+            active_author_attempt.reset(token)
+            attempt.finish()
 
-    responses: dict[tuple[str, str], tuple[object | None, str | None]] = {}
-    if len(prepared) == 1:
-        group_key, (_jobs, prompt, max_tokens) = next(iter(prepared.items()))
-        responses[group_key] = request_group(prompt, max_tokens)
-    elif prepared:
-        worker_count = min(_authoring_parallel_limit(), len(prepared))
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="sf-witness-author") as pool:
-            futures = {}
-            for group_key, (_jobs, prompt, max_tokens) in prepared.items():
-                # Context objects cannot be entered by multiple workers, so each
-                # submission gets its own copy of the shared parent/runtime bindings.
-                context = copy_context()
-                futures[pool.submit(context.run, request_group, prompt, max_tokens)] = group_key
-            for future in as_completed(futures):
-                responses[futures[future]] = future.result()
+    responses: dict[tuple[str, str], _AuthorResult] = {}
+    if prepared:
+        keys = list(prepared)
+        worker_count = min(_authoring_parallel_limit(), len(keys))
+        executor = (ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="sf-witness-author")
+                    if worker_count > 1 else nullcontext())
+        with executor as pool:
+            for start in range(0, len(keys), worker_count):
+                pending = list(enumerate(keys[start:start + worker_count], start))
+                budgets = {key: _AuthorRetryBudget() for _, key in pending}
+                number = 1
+                # Each round assigns wire slots only to submitted calls. Rate-limit
+                # rounds use the transport budget independently of the ordinary retry.
+                while pending:
+                    round_state = _AuthorRound(len(pending))
+                    calls = [(key, _AuthorAttempt(round_state, position, submission, number, budgets[key]))
+                             for position, (submission, key) in enumerate(pending)]
+                    if pool is None:
+                        key, attempt = calls[0]
+                        responses[key] = request_group(key, attempt, responses.get(key))
+                    else:
+                        futures = [pool.submit(copy_context().run, request_group, key, attempt, responses.get(key))
+                                   for key, attempt in calls]
+                        for (key, _attempt), future in zip(calls, futures):
+                            responses[key] = future.result()
+                    pending = [(submission, key) for submission, key in pending
+                               if responses[key].retry is not None]
+                    number += 1
 
     for group_key, (jobs, _prompt, _max_tokens) in prepared.items():
-        response, error_type = responses[group_key]
-        if error_type is not None:
-            _LOGGER.debug("blind witness author call failed", extra={"error_type": error_type})
+        result = responses[group_key]
+        if result.error_type is not None:
+            _LOGGER.debug("blind witness author call failed", extra={"error_type": result.error_type})
             for obligation_id, _record, _relative, _target in jobs:
                 _missing(journal, obligation_id, "author_call_failed")
             continue
+        response = result.response
         response_text, finish_reason = _response_source_and_finish(response)
         obligation_ids = [obligation_id for obligation_id, *_ in jobs]
         missing_reason = (
@@ -1759,7 +1880,11 @@ def author_witnesses(
             if not _write_exclusive(target, source):
                 _missing(journal, obligation_id, "witness_write_refused")
                 continue
-            digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            source_bytes = source.encode("utf-8")
+            digest = hashlib.sha256(source_bytes).hexdigest()
+            if freeze_state is not None:
+                _freeze_witness(root, freeze_state, journal, obligation_id, target_rel, digest,
+                                authored=source_bytes)
             _store_record(journal, obligation_id, {"path": target_rel, "sha256": digest, "status": "authored"})
             _event(journal, "blind_witness_authored", id=obligation_id, path=target_rel, sha256=digest)
             authored[obligation_id] = target_rel
@@ -1780,6 +1905,12 @@ def _owned_schedule_record(
     ) is not None
 
 
+def _release_witness_author_claim(claim_token: _WitnessAuthorClaimToken, owner: object) -> None:
+    """Release only this invocation's claim while the schedule lock is held."""
+    if _ACTIVE_WITNESS_AUTHOR_CLAIMS.get(claim_token) is owner:
+        del _ACTIVE_WITNESS_AUTHOR_CLAIMS[claim_token]
+
+
 def author_witness_wave(
     schedule: MutableMapping[str, object],
     *,
@@ -1793,133 +1924,148 @@ def author_witness_wave(
 ) -> dict[str, object]:
     """Author one bounded deterministic wave from frozen enrollment inputs.
 
-    Schedule progress is claimed before provider calls and sealed on every exit.
+    Schedule progress is claimed and sealed before provider calls.
     A restored in-flight claim is resolved from exact-owned files; remaining IDs
     receive an explicit missing record rather than being silently skipped.
     """
     if not isinstance(schedule, MutableMapping):
         raise ValueError("witness authoring schedule must be mutable run state")
-    _validate_witness_authoring_schedule(schedule, spec_text=spec_text)
-    if type(max_groups) is not int or max_groups <= 0:
-        raise ValueError("witness authoring wave group count must be positive")
-    if not enabled():
-        return {
-            "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
-            "missing_reasons": {}, "interrupted_ids": [], "in_flight_ids": [],
-            "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
-            "next_group": schedule["next_group"], "status": "disabled",
-        }
-
-    root = Path(repo_root).resolve(strict=True)
-    if not root.is_dir() or root.is_symlink():
-        raise ValueError("witness authoring requires a safe repository directory")
-
-    with _WITNESS_AUTHOR_SCHEDULE_LOCK:
-        _validate_witness_authoring_schedule(schedule, spec_text=spec_text)
-        groups = schedule["groups"]
-        assert isinstance(groups, list)
-
-        interrupted_ids: list[str] = []
-        recovered_missing_ids: list[str] = []
-        claimed = schedule["claimed_groups"]
-        assert isinstance(claimed, list)
-        if claimed:
-            claim_token = (str(root), str(schedule["content_sha256"]), tuple(claimed))
-            if claim_token in _ACTIVE_WITNESS_AUTHOR_CLAIMS:
-                return {
-                    "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
-                    "missing_reasons": {}, "interrupted_ids": [], "in_flight_ids": [
-                        item for group in groups if isinstance(group, Mapping)
-                        and group.get("key") in claimed for item in _schedule_group_ids(group)
-                    ],
-                    "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
-                    "next_group": schedule["next_group"], "status": "in_flight", "error_type": None,
-                }
-            claimed_set = set(claimed)
-            unresolved_claim = False
-            for group in groups:
-                if not isinstance(group, Mapping) or group.get("key") not in claimed_set:
-                    continue
-                for obligation_id in _schedule_group_ids(group):
-                    known = _known_record(journal, obligation_id)
-                    if _owned_schedule_record(root, obligation_id, journal):
-                        continue
-                    if known is not None and known.get("status") == "missing":
-                        recovered_missing_ids.append(obligation_id)
-                        continue
-                    if known is not None and known.get("status") == "dropped_setup":
-                        continue
-                    unresolved_claim = True
-                    interrupted_ids.append(obligation_id)
-            if unresolved_claim:
-                rollback_to = schedule["next_group"] - len(claimed)
-                group_keys = [str(item["key"]) for item in groups if isinstance(item, Mapping)]
-                schedule["next_group"] = rollback_to
-                schedule["attempted_groups"] = group_keys[:rollback_to]
-                schedule["completed_groups"] = group_keys[:rollback_to]
-                schedule["attempted_ids"] = [item for group in groups[:rollback_to]
-                                              if isinstance(group, Mapping)
-                                              for item in _schedule_group_ids(group)]
-            else:
-                schedule["completed_groups"] = list(schedule["attempted_groups"])
-            schedule["claimed_groups"] = []
-            _seal_schedule_progress(schedule)
-
-        start = schedule["next_group"]
-        assert isinstance(start, int)
-        stop = min(start + max_groups, len(groups))
-        selected_groups = groups[start:stop]
-        selected_ids = [item for group in selected_groups if isinstance(group, Mapping)
-                        for item in _schedule_group_ids(group)]
-        if selected_groups:
-            proposed_token = (
-                str(root), str(schedule["content_sha256"]),
-                tuple(str(group["key"]) for group in selected_groups if isinstance(group, Mapping)),
-            )
-            if proposed_token in _ACTIVE_WITNESS_AUTHOR_CLAIMS:
-                return {
-                    "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
-                    "interrupted_ids": [], "in_flight_ids": selected_ids,
-                    "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
-                    "next_group": schedule["next_group"], "status": "in_flight", "error_type": None,
-                }
-        if selected_groups:
-            schedule["next_group"] = stop
-            schedule["attempted_groups"] = [str(group["key"]) for group in groups[:stop]
-                                             if isinstance(group, Mapping)]
-            schedule["attempted_ids"] = [item for group in groups[:stop] if isinstance(group, Mapping)
-                                          for item in _schedule_group_ids(group)]
-            schedule["claimed_groups"] = [str(group["key"]) for group in selected_groups
-                                           if isinstance(group, Mapping)]
-            _seal_schedule_progress(schedule)
-            claim_token = (str(root), str(schedule["content_sha256"]), tuple(schedule["claimed_groups"]))
-            _ACTIVE_WITNESS_AUTHOR_CLAIMS.add(claim_token)
-
-    authored: dict[str, str] = {}
-    error_type: str | None = None
-    if selected_groups:
-        selected_obligations = [item for group in selected_groups if isinstance(group, Mapping)
-                                for item in group.get("obligations", [])
-                                if isinstance(item, Mapping)]
-        try:
-            authored = author_witnesses(
-                selected_obligations, spec_text=spec_text, repo_root=root, call=call,
-                window=window, cap=cap, journal=journal,
-                api_signatures=str(schedule["api_signatures"]),
-            )
-        except Exception as error:
-            error_type = type(error).__name__
-            _LOGGER.debug("blind witness author wave failed", extra={"error_type": error_type})
-            for obligation_id in selected_ids:
-                if not _owned_schedule_record(root, obligation_id, journal):
-                    _missing(journal, obligation_id, "author_wave_failed")
-
+    claim_token: _WitnessAuthorClaimToken | None = None
+    claim_owner = object()
+    try:
         with _WITNESS_AUTHOR_SCHEDULE_LOCK:
             _validate_witness_authoring_schedule(schedule, spec_text=spec_text)
-            schedule["completed_groups"] = list(schedule["attempted_groups"])
-            schedule["claimed_groups"] = []
-            _seal_schedule_progress(schedule)
-            _ACTIVE_WITNESS_AUTHOR_CLAIMS.discard(claim_token)
+            if type(max_groups) is not int or max_groups <= 0:
+                raise ValueError("witness authoring wave group count must be positive")
+            if not enabled():
+                return {
+                    "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
+                    "missing_reasons": {}, "interrupted_ids": [], "in_flight_ids": [],
+                    "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
+                    "next_group": schedule["next_group"], "status": "disabled",
+                }
+
+            root = Path(repo_root).resolve(strict=True)
+            if not root.is_dir() or root.is_symlink():
+                raise ValueError("witness authoring requires a safe repository directory")
+
+            groups = schedule["groups"]
+            assert isinstance(groups, list)
+
+            interrupted_ids: list[str] = []
+            recovered_missing_ids: list[str] = []
+            claimed = schedule["claimed_groups"]
+            assert isinstance(claimed, list)
+            if claimed:
+                previous_token = (str(root), str(schedule["content_sha256"]), tuple(claimed))
+                if previous_token in _ACTIVE_WITNESS_AUTHOR_CLAIMS:
+                    return {
+                        "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
+                        "missing_reasons": {}, "interrupted_ids": [], "in_flight_ids": [
+                            item for group in groups if isinstance(group, Mapping)
+                            and group.get("key") in claimed for item in _schedule_group_ids(group)
+                        ],
+                        "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
+                        "next_group": schedule["next_group"], "status": "in_flight", "error_type": None,
+                    }
+                claimed_set = set(claimed)
+                unresolved_claim = False
+                for group in groups:
+                    if not isinstance(group, Mapping) or group.get("key") not in claimed_set:
+                        continue
+                    for obligation_id in _schedule_group_ids(group):
+                        known = _known_record(journal, obligation_id)
+                        if _owned_schedule_record(root, obligation_id, journal):
+                            continue
+                        if known is not None and known.get("status") == "missing":
+                            recovered_missing_ids.append(obligation_id)
+                            continue
+                        if known is not None and known.get("status") == "dropped_setup":
+                            continue
+                        unresolved_claim = True
+                        interrupted_ids.append(obligation_id)
+                recovered_progress = _schedule_progress(schedule)
+                if unresolved_claim:
+                    rollback_to = schedule["next_group"] - len(claimed)
+                    group_keys = [str(item["key"]) for item in groups if isinstance(item, Mapping)]
+                    recovered_progress["next_group"] = rollback_to
+                    recovered_progress["attempted_groups"] = group_keys[:rollback_to]
+                    recovered_progress["completed_groups"] = group_keys[:rollback_to]
+                    recovered_progress["attempted_ids"] = [
+                        item for group in groups[:rollback_to] if isinstance(group, Mapping)
+                        for item in _schedule_group_ids(group)
+                    ]
+                else:
+                    recovered_progress["completed_groups"] = list(schedule["attempted_groups"])
+                recovered_progress["claimed_groups"] = []
+                _seal_schedule_progress(recovered_progress)
+                schedule.update(recovered_progress)
+
+            start = schedule["next_group"]
+            assert isinstance(start, int)
+            stop = min(start + max_groups, len(groups))
+            selected_groups = groups[start:stop]
+            selected_ids = [item for group in selected_groups if isinstance(group, Mapping)
+                            for item in _schedule_group_ids(group)]
+            if selected_groups:
+                selected_keys = tuple(str(group["key"]) for group in selected_groups if isinstance(group, Mapping))
+                proposed_token = (str(root), str(schedule["content_sha256"]), selected_keys)
+                if proposed_token in _ACTIVE_WITNESS_AUTHOR_CLAIMS:
+                    return {
+                        "authored_paths": {}, "attempted_ids": [], "missing_ids": [],
+                        "interrupted_ids": [], "in_flight_ids": selected_ids,
+                        "pending_ids": pending_witness_ids(schedule, spec_text=spec_text),
+                        "next_group": schedule["next_group"], "status": "in_flight", "error_type": None,
+                    }
+
+                claimed_progress = _schedule_progress(schedule)
+                claimed_progress["next_group"] = stop
+                claimed_progress["attempted_groups"] = [
+                    str(group["key"]) for group in groups[:stop] if isinstance(group, Mapping)
+                ]
+                claimed_progress["attempted_ids"] = [
+                    item for group in groups[:stop] if isinstance(group, Mapping)
+                    for item in _schedule_group_ids(group)
+                ]
+                claimed_progress["claimed_groups"] = list(selected_keys)
+                _seal_schedule_progress(claimed_progress)
+                claim_token = proposed_token
+                _ACTIVE_WITNESS_AUTHOR_CLAIMS[claim_token] = claim_owner
+                schedule.update(claimed_progress)
+
+        authored: dict[str, str] = {}
+        error_type: str | None = None
+        if claim_token is not None:
+            selected_obligations = [item for group in selected_groups if isinstance(group, Mapping)
+                                    for item in group.get("obligations", [])
+                                    if isinstance(item, Mapping)]
+            try:
+                authored = author_witnesses(
+                    selected_obligations, spec_text=spec_text, repo_root=root, call=call,
+                    window=window, cap=cap, journal=journal,
+                    api_signatures=str(schedule["api_signatures"]),
+                )
+            except Exception as error:
+                error_type = type(error).__name__
+                _LOGGER.debug("blind witness author wave failed", extra={"error_type": error_type})
+                for obligation_id in selected_ids:
+                    if not _owned_schedule_record(root, obligation_id, journal):
+                        _missing(journal, obligation_id, "author_wave_failed")
+
+            with _WITNESS_AUTHOR_SCHEDULE_LOCK:
+                _validate_witness_authoring_schedule(schedule, spec_text=spec_text)
+                completed_progress = _schedule_progress(schedule)
+                completed_progress["completed_groups"] = list(schedule["attempted_groups"])
+                completed_progress["claimed_groups"] = []
+                _seal_schedule_progress(completed_progress)
+                # Keep the sealed claim recoverable if release is interrupted.
+                _release_witness_author_claim(claim_token, claim_owner)
+                claim_token = None
+                schedule.update(completed_progress)
+    finally:
+        if claim_token is not None:
+            with _WITNESS_AUTHOR_SCHEDULE_LOCK:
+                _release_witness_author_claim(claim_token, claim_owner)
 
     missing_ids: list[str] = []
     for obligation_id in selected_ids:
@@ -2033,6 +2179,8 @@ def witness_paths(state: object) -> dict[str, str]:
         if isinstance(raw, str):
             path = raw
         elif isinstance(raw, Mapping):
+            if "decomp_atom" in raw and not _witness_execution.decomp_atoms_enabled():
+                continue
             path = raw.get("path")
             digest = raw.get("sha256")
             # A capacity failure leaves the authored file and digest intact. Keep it
@@ -2062,7 +2210,8 @@ def witnesses_for_separate_collection(
     repo_root: Path, state: Mapping[str, object], targets: Sequence[str],
 ) -> tuple[str, ...]:
     """Find host-owned files swept up by ordinary pytest directory discovery."""
-    if not enabled():
+    bindings = _witness_execution.atom_checks(state)
+    if not enabled() and not bindings:
         return ()
     try:
         root = repo_root.resolve()
@@ -2076,12 +2225,13 @@ def witnesses_for_separate_collection(
         return ()
     if not broad_target:
         return ()
-    found = []
-    for obligation_id, record in _witness_records(state).items():
+    records = _witness_records(state) if enabled() else {}
+    found = {record["path"] for record in bindings.values()}
+    for obligation_id, record in records.items():
         if isinstance(obligation_id, str) and _ID.fullmatch(obligation_id):
             relative = f"tests/_witness/test_W_{obligation_id}.py"
             if _authored_collection_path(root, relative, record):
-                found.append(relative)
+                found.add(relative)
     return tuple(sorted(found))
 
 
@@ -2380,23 +2530,25 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
     exact = witness_execution_mode() == "on"
     verdicts = ()
     if exact:
-        from kernel_witness_execution import current_verdicts, group_by_obligation
-
-        verdicts = current_verdicts(_state_mapping(state))
+        verdicts = _witness_execution.current_verdicts(_state_mapping(state))
         if isinstance(receipts, tuple):
             verdicts = tuple(
-                row for group in group_by_obligation(verdicts).values()
+                row for group in _witness_execution.group_by_obligation(verdicts).values()
                 if all(row in receipts for row in group) for row in group
             )
         else:
             verdicts = ()
-    executed = _executed_witness_statuses(verdicts) if verdicts else {}
+    atom_bindings = _witness_execution.atom_checks(_state_mapping(state))
+    executed = _executed_witness_statuses(verdicts, frozenset(atom_bindings)) if verdicts else {}
+    atom_paths = {row["path"] for row in atom_bindings.values()}
     records = _witness_records(state)
     results: dict[str, tuple[str, str]] = {}
     for obligation_id in _obligation_ids(state):
         raw = records.get(obligation_id)
         results[obligation_id] = ("missing", "")
         if not isinstance(raw, Mapping):
+            continue
+        if "decomp_atom" in raw and not _witness_execution.decomp_atoms_enabled():
             continue
         if raw.get("status") == "dropped_setup":
             results[obligation_id] = (_DROPPED_SETUP, "")
@@ -2410,6 +2562,8 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
         if exact:
             if obligation_id in executed:
                 results[obligation_id] = executed[obligation_id]
+            elif path in atom_paths:
+                results[obligation_id] = ("unresolved", "")
             continue
         statuses: set[str] = set()
         for receipt in _matching_receipts(receipts, path):
@@ -2424,22 +2578,20 @@ def _witness_results(state: object, receipts: object) -> dict[str, tuple[str, st
     return results
 
 
-def _executed_witness_statuses(verdicts) -> dict[str, tuple[str, str]]:
-    from kernel_witness_execution import (
-        group_by_obligation,
-        obligation_outcome,
-        workspace_unavailable,
-    )
-
+def _executed_witness_statuses(verdicts, atom_ids=frozenset()) -> dict[str, tuple[str, str]]:
     results = {}
-    for ident, rows in group_by_obligation(verdicts).items():
-        outcome = obligation_outcome(rows)
+    for ident, rows in _witness_execution.group_by_obligation(verdicts).items():
+        outcome = _witness_execution.obligation_outcome(rows)
         if outcome == "pass":
             results[ident] = ("green", "")
+        elif outcome == "setup_error" and (ident in atom_ids or _witness_execution.decomp_atoms_enabled()):
+            # Construction verdicts stay with the author queue (never a red); product reds
+            # are unaffected here and keep their delivery path.
+            results[ident] = ("unresolved", "")
         else:
             verdict = next(row for row in rows if row.outcome == outcome)
             status = "red" if outcome == "product_red" else _DROPPED_SETUP
-            if status == _DROPPED_SETUP and any(workspace_unavailable(row) for row in rows):
+            if status == _DROPPED_SETUP and any(_witness_execution.workspace_unavailable(row) for row in rows):
                 status = "missing"
             results[ident] = (status, verdict.observation)
     return results
@@ -2464,9 +2616,12 @@ def witness_gate(state: object, receipts: object) -> tuple[bool, tuple[str, ...]
     author_failed = {obligation_id for obligation_id, raw in records.items()
                      if isinstance(raw, Mapping) and raw.get("status") == "missing"}
     open_ids = tuple(obligation_id for obligation_id, (status, _) in results.items()
-                     if status not in {"green", _DROPPED_SETUP} and obligation_id not in exempt
+                     if status not in {"green", _DROPPED_SETUP, "unresolved"} and obligation_id not in exempt
                      and not (status == "missing" and obligation_id in author_failed))
-    tails = [results[obligation_id][1] for obligation_id in open_ids if results[obligation_id][0] == "red"]
+    # Atom-bound reds are delivered by the routing carrier; every other witness keeps its tail.
+    atom_ids = _witness_execution.atom_checks(_state_mapping(state))
+    tails = [results[obligation_id][1] for obligation_id in open_ids
+             if results[obligation_id][0] == "red" and obligation_id not in atom_ids]
     return not open_ids, open_ids, "\n".join(tails)[-2400:]
 
 
@@ -3327,7 +3482,8 @@ def _triage_exact_witnesses(root: Path, paths: object, state: dict,
             row for row in execute_current(root, state, journal, timeout=timeout)
             if requested.get(row.obligation_id) == row.node_id.partition("::")[0]
         )
-        statuses = _executed_witness_statuses(verdicts)
+        statuses = _executed_witness_statuses(
+            verdicts, frozenset(_witness_execution.atom_checks(_state_mapping(state))))
         setup = {ident: detail for ident, (status, detail) in statuses.items()
                  if status == _DROPPED_SETUP}
         if not setup:

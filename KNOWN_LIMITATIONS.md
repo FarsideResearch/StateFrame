@@ -10,7 +10,7 @@ When public checks already pass on an unchanged workspace, the host can suggest 
 
 ## Clause recheck with bounded edits
 
-Do not enable this pair in 0.12.1. With both switches on, the engine can hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget floor recovery.
+Do not enable this pair. With both switches on, the engine can hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget floor recovery.
 
 On some tasks, `STATEFRAME_REQUIREMENT_RECHECK=clauses_diff` with `STATEFRAME_BOUNDED_EDITS=on` lowers the pass rate, sometimes sharply, so it stays out of the shipped profile. Turning on `STATEFRAME_BOUNDED_EDITS` alone is worse than both together.
 

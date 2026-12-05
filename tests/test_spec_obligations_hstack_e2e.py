@@ -43,6 +43,19 @@ _EDIT = {
     "old_str": "    pass",
     "new_str": "    assert answer() == 42",
 }
+# The pinned release predates these switches. Match its menu, guidance, and public check path.
+_SPEC_OFF_PARITY_SWITCHES = {
+    "STATEFRAME_SPEC_OBLIGATIONS": "off",
+    "STATEFRAME_SPEC_WITNESSES": "off",
+    "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
+    "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": "off",
+    "STATEFRAME_VISIBLE_NO_BREAK": "off",
+    # The historical wire predates delivery of these rendering blocks.
+    "STATEFRAME_JIT_CLEARING_LINES": "off",
+    "STATEFRAME_REFUSAL_COMPACT": "off",
+    "STATEFRAME_DETREASON_FRONT_DOOR": "off",
+    "STATEFRAME_DETREASON_SUFFICIENCY": "off",
+}
 
 
 @dataclass
@@ -358,6 +371,8 @@ def _run_live_case(
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
         patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+        # This script places a solver read between successive author calls.
+        patch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "1")
         # Keep the completion compatibility scenario on the legacy receipt contract.
         patch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
         patch.setenv("STATEFRAME_DONE_IS_SUBMIT", done_submit_mode)
@@ -622,7 +637,7 @@ def test_both_spec_switches_off_matches_ledger_off_base_request_bytes(
     wrapper = tmp_path / "child_wrapper.py"
     parity._write_launchers(launcher, wrapper)
 
-    def run_checkout(checkout: Path, label: str):
+    def run_checkout(checkout: Path, label: str, switches: dict[str, str]):
         home = tmp_path / f"home-{label}"
         home.mkdir()
         stateframe_home = Path(isolated_stateframe_home()) / f"hstack-{label}"
@@ -639,15 +654,18 @@ def test_both_spec_switches_off_matches_ledger_off_base_request_bytes(
             stable_tool_head="off",
             final_cache_layout="off",
             profile_reference=baseline,
+            profile_overrides=switches,
         )
 
-    monkeypatch.delenv("STATEFRAME_SPEC_OBLIGATIONS", raising=False)
-    monkeypatch.delenv("STATEFRAME_SPEC_WITNESSES", raising=False)
-    monkeypatch.delenv("STATEFRAME_SPEC_WITNESS_PARALLEL", raising=False)
-    baseline_run = run_checkout(baseline, "ledger-off-base")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
-    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
-    candidate_run = run_checkout(candidate, "both-switches-off")
+    for name in (*_SPEC_OFF_PARITY_SWITCHES, "STATEFRAME_SPEC_WITNESS_PARALLEL"):
+        monkeypatch.delenv(name, raising=False)
+    baseline_run = run_checkout(baseline, "ledger-off-base", {})
+    # The historical discount request predates delivery of the edit preflight notice.
+    candidate_run = run_checkout(candidate, "both-switches-off", {
+        **_SPEC_OFF_PARITY_SWITCHES,
+        "STATEFRAME_DETREASON_PREMORTEM": "off",
+        "STATEFRAME_DETREASON_WORLD_MODEL": "off",
+    })
 
     baseline_requests, candidate_requests = baseline_run[0], candidate_run[0]
     assert len(baseline_requests) == len(candidate_requests) == 4
@@ -732,18 +750,33 @@ def test_both_spec_switches_off_preserve_stable_public_check_request_bytes(
         files=files, task=task, steps=steps, max_turns=len(steps),
         cli_args=("--profile", str(profile)),
     ), tmp_path / "ledger-off-base")
+    candidate_profile = json.loads(profile.read_bytes())
+    # The numbered task triggers generated-check authoring even with spec witnesses off.
+    candidate_profile["switches"].update(_SPEC_OFF_PARITY_SWITCHES)
+    candidate_profile["switches"]["STATEFRAME_TESTMAKER"] = "off"
+    candidate_profile_path = tmp_path / "candidate-profile.json"
+    candidate_profile_path.write_text(json.dumps(candidate_profile), encoding="utf-8")
     monkeypatch.setattr(enginecheck, "ROOT", candidate)
-    candidate_run = enginecheck.run(enginecheck.Scenario(
-        files=files, task=task, steps=steps, max_turns=len(steps),
-        cli_args=("--profile", str(profile)),
-        switches={"STATEFRAME_SPEC_OBLIGATIONS": "off", "STATEFRAME_SPEC_WITNESSES": "off"},
-    ), tmp_path / "both-switches-off")
+
+    def run_current(profile_path: Path, label: str) -> enginecheck.Trace:
+        return enginecheck.run(enginecheck.Scenario(
+            files=files, task=task, steps=steps, max_turns=len(steps),
+            cli_args=("--profile", str(profile_path)),
+        ), tmp_path / label)
+
+    candidate_run = run_current(candidate_profile_path, "both-switches-off")
+    implicit_profile_path = tmp_path / "implicit-off-profile.json"
+    for name in ("STATEFRAME_SPEC_OBLIGATIONS", "STATEFRAME_SPEC_WITNESSES"):
+        del candidate_profile["switches"][name]
+    implicit_profile_path.write_text(json.dumps(candidate_profile), encoding="utf-8")
+    implicit_run = run_current(implicit_profile_path, "both-switches-unset")
 
     # The bounded script observes the real check without changing the repo.
-    assert baseline_run.exit_code == candidate_run.exit_code == 1
-    assert len(baseline_run.requests) == len(candidate_run.requests) == len(steps)
+    assert baseline_run.exit_code == implicit_run.exit_code == candidate_run.exit_code == 1
+    assert len(baseline_run.requests) == len(implicit_run.requests) == len(candidate_run.requests) == len(steps)
+    assert candidate_run.requests == implicit_run.requests
     assert candidate_run.requests == baseline_run.requests
-    for trace in (baseline_run, candidate_run):
+    for trace in (baseline_run, implicit_run, candidate_run):
         assert any(event.get("kind") == "test_subprocess_completed" and event.get("exit_code") == 0
                    and event.get("binding_stable") is True for event in trace.events)
         assert not any(event.get("kind") in {"spec_obligations_extract", "blind_witness_authored"}

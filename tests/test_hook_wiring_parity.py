@@ -548,6 +548,7 @@ def _run_checkout(
     *, stable_tool_head: str | None, final_cache_layout: str | None,
     profile_reference: Path,
     slots: list[int] | None = None,
+    profile_overrides: dict[str, str] | None = None,
 ):
     python = tree_python(checkout / "src",
                          run.parent / f"{run.name}-{checkout.name}-python")
@@ -571,6 +572,13 @@ def _run_checkout(
     try:
         origin = f"http://127.0.0.1:{server.server_port}"
         _assert_parity_endpoint_shape(origin, slots)
+        profile_args = historical_profile_args(checkout, profile_reference, environment)
+        if profile_overrides:
+            profile = json.loads(Path(profile_args[-1]).read_bytes())
+            profile["switches"].update(profile_overrides)
+            profile_path = run.parent / f"{run.name}-profile.json"
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            profile_args = ["--profile", str(profile_path)]
         command = [
             python,
             str(launcher),
@@ -592,7 +600,7 @@ def _run_checkout(
             "--max-turns",
             "16",
             "--quiet",
-            *historical_profile_args(checkout, profile_reference, environment),
+            *profile_args,
         ]
         result = subprocess.run(
             command, env=environment, capture_output=True, text=True, timeout=scaled(240)

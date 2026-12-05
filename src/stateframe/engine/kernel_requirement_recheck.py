@@ -282,38 +282,10 @@ def green_check(measurement: object, task_row: Mapping[str, object], steps_left:
         return None
     _mark(measurement, "requirement_recheck_green", clauses=count, mode=current_mode,
           changed_files=len(changes), diff_bytes=len(diff.encode("utf-8")))
+    from kernel_wire_delivery import RepeatedNotice
+
     try:
-        setattr(measurement, WIRE_TEXT, {"text": message, "left": WIRE_REQUESTS, "requests": []})
-        from kernel_wire_delivery import expect
-        expect("requirement_recheck", message.strip().splitlines()[0][:160] if message.strip() else "",
-               content_bytes=len(message.encode("utf-8")))
+        setattr(measurement, WIRE_TEXT, RepeatedNotice(message, WIRE_REQUESTS))
     except (AttributeError, TypeError):
         pass
     return message
-
-
-def append_on_wire(messages: object, runtime: object, *, request_id: str | None = None,
-                   journal: object | None = None) -> bool:
-    """Carry a fired green check on the next WIRE_REQUESTS provider requests, once per request id.
-
-    StateFrame rebuilds each request from its frame, so a message left in the history does not reach the model;
-    the check rides at the tail of the outgoing request instead, like other host facts.
-    """
-    state = getattr(runtime, WIRE_TEXT, None)
-    if not isinstance(state, dict) or not isinstance(messages, list):
-        return False
-    seen = state.setdefault("requests", [])
-    key = str(request_id or "")
-    if key and key in seen:
-        messages.append({"role": "user", "content": state["text"]})
-        return True
-    if int(state.get("left", 0)) <= 0:
-        return False
-    state["left"] = int(state["left"]) - 1
-    seen.append(key)
-    messages.append({"role": "user", "content": state["text"]})
-    active = journal if journal is not None else getattr(runtime, "journal", None)
-    if active is not None and callable(getattr(active, "emit", None)):
-        active.emit("requirement_recheck_on_wire", dispatch=False, request_id=key,
-                    remaining=int(state["left"]))
-    return True

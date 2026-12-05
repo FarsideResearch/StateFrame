@@ -574,6 +574,38 @@ def test_final_wire_preserves_only_an_equivalent_existing_pin(monkeypatch, statu
         assert restored[1]["content"] == "Host context."
 
 
+@pytest.mark.parametrize("has_exchange", [False, True], ids=["first-request", "after-read"])
+def test_final_wire_keeps_initial_continuation_limits_standalone(monkeypatch, has_exchange):
+    monkeypatch.setenv("STATEFRAME_FRAME_CONTINUITY", "on")
+    runtime = SimpleNamespace()
+    pin = "[EVIDENCEPIN]\ncheck_status=NO_CHECK\n[/EVIDENCEPIN]"
+    limits = "[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining=2"
+    record_owner_block(runtime, "evidence_pin", pin, request_id="current-request")
+    payload = {"state": {"framefit5": {
+        "schema": "stateframe-framefit5/1",
+        "owner_protocol": {"schema": "stateframe-framefit5-owner/1",
+                           "continuation_limits": limits, "evidence_pin": pin},
+    }}}
+    messages = [
+        {"role": "user", "content": "[StateFrame]\n" + json.dumps(payload)},
+        {"role": "user", "content": limits + "\n\n" + pin},
+    ]
+    if has_exchange:
+        messages.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "read-1", "type": "function",
+                "function": {"name": "read", "arguments": '{"path":"sample.py"}'}}]},
+            {"role": "tool", "tool_call_id": "read-1", "content": "VALUE = 1\n"},
+        ])
+
+    restored, changed = ensure_final_evidence_pin(runtime, messages)
+
+    assert changed is not has_exchange
+    assert restored[1]["content"] == (messages[1]["content"] if has_exchange else limits)
+    assert restored[0] == messages[0]
+    assert restored[2:] == messages[2:]
+    assert _wire_evidence_pin(restored) == (pin, 1)
+
+
 def test_cap_selection_keeps_exact_off_rows(monkeypatch):
     first = "keep this exact text " + "x" * 5500
     task = "Task: " + first

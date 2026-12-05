@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src/stateframe/engine"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import kernel_requirement_recheck as recheck  # noqa: E402
+import kernel_wire_delivery as delivery  # noqa: E402
 from _journal import measurement_events  # noqa: E402
 from engine_run import run_monitored  # noqa: E402
 from kernel_pilot import ParentMeter  # noqa: E402
@@ -91,7 +92,7 @@ def test_green_check_gates_on_remaining_provider_sends(tmp_path, used, environ, 
         assert [kind for kind, _ in measurement.journal.events] == ["requirement_recheck_green"]
     else:
         assert message is None
-        assert not recheck.append_on_wire([], measurement, request_id="next")
+        assert not hasattr(measurement, recheck.WIRE_TEXT)
         if expected == "budget_low":
             assert recheck.green_check(measurement, {"msg": ISSUE}, steps_left,
                                        environ=environ, green=True, **kwargs) is None
@@ -311,15 +312,15 @@ def _model_exchanges(run: Path) -> list[tuple[bytes, bytes]]:
     return exchanges
 
 
-# The harness does not reach SUBMITTED on this box: blind-witness author calls get 409 from the scripted endpoint,
-# so the run budget-stops after the done calls (the existing test_requirement_recheck e2e does the same). These tests
-# therefore assert what the recheck controls: journal events and the exact request that carries each message.
-
 @pytest.mark.host_sandbox
 def test_e2e_clauses_diff_green_check_fires_once_right_after_the_green_edit(tmp_path, monkeypatch):
     monkeypatch.setenv(recheck.SWITCH, "clauses_diff")
-    _result, run, wire = _run(tmp_path, [*_EDIT_AND_TEST, _step("done", summary="First."),
-                                         _step("done", summary="Checked every requirement.")], "clauses_diff")
+    # The green notice uses the run's one recheck, so the first done can submit.
+    result, run, wire = _run(
+        tmp_path, [*_EDIT_AND_TEST, _step("done", summary="Checked every requirement.")], "clauses_diff"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((run / "engine-result.json").read_text())["result"]["result"] == "SUBMITTED"
     greens = _kinds(run, "requirement_recheck_green")
     assert len(greens) == 1
     assert greens[0]["mode"] == "clauses_diff"
@@ -330,9 +331,15 @@ def test_e2e_clauses_diff_green_check_fires_once_right_after_the_green_edit(tmp_
     carriers = [index for index, (request, _) in enumerate(exchanges) if GREEN_HEAD.encode() in request]
     assert carriers, "the green check text never reached a model request"
     first = carriers[0]
-    assert all(GREEN_HEAD.encode() not in request for request, _ in exchanges[:first])
-    assert b'"str_replace"' in exchanges[first - 1][1], "the check must follow the green edit's response"
-    assert any(b'"done"' in response for _, response in exchanges[first:]), "the run must reach done after the check"
+    assert first > 0 and b'"str_replace"' in exchanges[first - 1][1], (
+        "the check must follow the green edit's response"
+    )
+    request, _ = exchanges[first]
+    assert b"Your changes so far" in request
+    assert b"-VALUE = 1" in request
+    assert b"+VALUE = 3" in request
+    done_indices = [index for index, (_, response) in enumerate(exchanges) if b'"done"' in response]
+    assert len(done_indices) == 1 and done_indices[0] >= first, "expected exactly one done after the green notice"
 
 
 @pytest.mark.host_sandbox
@@ -376,27 +383,44 @@ def test_clause_modes_are_not_superseded_by_spec_obligations():
     assert '{"clauses", "clauses_diff"}' in source[done:done + 600]
 
 
-def test_fired_green_check_rides_the_next_requests_once_each(tmp_path):
-    # Live r2hc3 runs rebuild each request from the frame, so the check must ride the outgoing request tail.
+def test_fired_green_check_rides_the_next_requests_once_each(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery, "_PENDING", [])
+    monkeypatch.setattr(delivery, "_CARRIED", {})
+    monkeypatch.setattr(delivery, "_CARRY", [])
+    monkeypatch.setattr(delivery, "_REQUEST_CONTENT", {})
     measurement = _Measurement()
     _write(tmp_path, "pkg/a.py", "x = 2\n")
     text = recheck.green_check(measurement, {"msg": ISSUE}, 10, environ=CLAUSES, green=True,
                                root=tmp_path, initial_sources={"pkg/a.py": "x = 1\n"})
     assert text is not None
-    carried = []
-    for request_id in ["r1", "r1", "r2", "r3", "r4", "r5"]:
-        messages: list = []
-        recheck.append_on_wire(messages, measurement, request_id=request_id)
-        carried.append(bool(messages) and messages[-1]["content"] == text)
-    assert carried == [True, True, True, True, True, False]
+    notice = getattr(measurement, recheck.WIRE_TEXT)
+    suffix = {"role": "user", "content": "Newest user turn"}
+
+    def prepare(request_id):
+        messages = [suffix]
+        notice.queue("requirement_recheck", request_id=request_id, journal=measurement.journal)
+        delivery.append_carried(messages, request_id=request_id, call_purpose="ORDINARY",
+                                newest_suffix=[suffix])
+        return messages
+
+    def settle(messages, request_id, *, submitted):
+        return delivery.settle(json.dumps({"messages": messages}).encode(), request_id=request_id,
+                               call_purpose="ORDINARY", journal=measurement.journal, submitted=submitted)
+
+    first = prepare("r1")
+    assert first == [{"role": "user", "content": text}, suffix]
+    assert settle(first, "r1", submitted=False) == 0
+    assert prepare("r1") == first
+    assert notice.remaining == recheck.WIRE_REQUESTS
+    for request_id in ["r1", "r2", "r3", "r4"]:
+        assert settle(prepare(request_id), request_id, submitted=True) == 1
+    assert prepare("r5") == [suffix]
+    assert prepare("r4") == first
+    assert settle(first, "r4", submitted=True) == 0
+    assert notice.remaining == 0
     on_wire = [event for event in measurement.journal.events if event[0] == "requirement_recheck_on_wire"]
     assert [event[1]["request_id"] for event in on_wire] == ["r1", "r2", "r3", "r4"]
-
-
-def test_nothing_rides_the_wire_before_the_check_fires():
-    messages: list = []
-    assert recheck.append_on_wire(messages, _Measurement(), request_id="r1") is False
-    assert messages == []
+    assert [event[1]["remaining"] for event in on_wire] == [3, 2, 1, 0]
 
 
 def test_clause_check_asks_for_surgical_edits_not_regeneration():

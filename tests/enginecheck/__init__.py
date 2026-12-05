@@ -91,12 +91,12 @@ def _git(repo: Path, *args: str) -> None:
         raise HarnessError(f"git {args[0]} failed in scenario repo: {completed.stderr.strip()}")
 
 
-def _engine_environment(switches: dict[str, str]) -> dict[str, str]:
+def _engine_environment(switches: dict[str, str], *, source_root: Path | None = None) -> dict[str, str]:
     """Strip ambient engine switches, pin hash seed and home, then apply this scenario's switches."""
     environment = {name: value for name, value in os.environ.items()
                    if not name.startswith(("STATEFRAME_", "REACT_"))}
     environment.update({
-        "PYTHONPATH": str(ROOT / "src"),
+        "PYTHONPATH": str((source_root or ROOT) / "src"),
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
         "STATEFRAME_HOME": isolated_stateframe_home(),
@@ -138,7 +138,7 @@ def _summary_error(run_dir: Path) -> str:
     return error if isinstance(error, str) else ""
 
 
-def run(scenario: Scenario, tmp_path: Path) -> Trace:
+def run(scenario: Scenario, tmp_path: Path, *, source_root: Path | None = None) -> Trace:
     """Run one scenario model-free and return its wire requests and journal; raise if a need fails."""
     case = tmp_path / "case"
     repo = case / "repo"
@@ -156,7 +156,7 @@ def run(scenario: Scenario, tmp_path: Path) -> Trace:
         *scenario.cli_args,
     ]
     try:
-        environment = _engine_environment(scenario.switches)
+        environment = _engine_environment(scenario.switches, source_root=source_root)
         try:
             completed = run_monitored(arguments, env=environment,
                                       expected_seconds=_ENGINE_TIMEOUT_SECONDS, run_dir=run_dir,

@@ -5,7 +5,6 @@ import ast
 import configparser
 import hashlib
 import json
-import os
 import posixpath
 import re
 import shlex
@@ -136,7 +135,8 @@ def _incomplete_report() -> dict[str, object]:
 
 
 def parse_pytest_report_with_reason(
-        report: bytes, exit_code: int | None) -> tuple[dict[str, object], str | None]:
+        report: bytes, exit_code: int | None, *, visible: bool = False,
+) -> tuple[dict[str, object], str | None]:
     """Accept complete reports or a known bounded reason for an incomplete one."""
     if not isinstance(report, bytes) or len(report) > MAX_PYTEST_REPORT_BYTES:
         return _incomplete_report(), PYTEST_REPORT_NOT_PRODUCED
@@ -149,7 +149,11 @@ def parse_pytest_report_with_reason(
         message = (_PYTEST_REPORT_REASON_MESSAGES.get(code, PYTEST_REPORT_NOT_PRODUCED)
                    if isinstance(code, str) else PYTEST_REPORT_NOT_PRODUCED)
         return _incomplete_report(), message
-    if not isinstance(document, dict) or set(document) != {"exit_code", "outcomes"}:
+    if not isinstance(document, dict):
+        return _incomplete_report(), PYTEST_REPORT_NOT_PRODUCED
+    partial = document.pop("partial", False) if visible else False
+    failures = document.pop("failures", {}) if visible else {}
+    if set(document) != {"exit_code", "outcomes"} or type(partial) is not bool:
         return _incomplete_report(), PYTEST_REPORT_NOT_PRODUCED
     try:
         if type(document["exit_code"]) is not int or document["exit_code"] != exit_code:
@@ -158,9 +162,18 @@ def parse_pytest_report_with_reason(
     except (ValueError, RecursionError):
         return _incomplete_report(), PYTEST_REPORT_NOT_PRODUCED
     expected_exit = (int("failed" in outcomes.values()) if outcomes else 5)
-    if exit_code != expected_exit:
+    if exit_code != expected_exit or (partial and exit_code != 1):
         return _incomplete_report(), PYTEST_REPORT_NOT_PRODUCED
-    return {"complete": True, "outcomes": outcomes}, None
+    result: dict[str, object] = {"complete": not partial, "outcomes": outcomes}
+    if partial:
+        result["partial"] = True
+    if isinstance(failures, dict) and failures:
+        result["failures"] = {
+            node: detail for node, detail in failures.items()
+            if outcomes.get(node) == "failed" and isinstance(detail, list) and len(detail) == 3
+            and isinstance(detail[0], str) and isinstance(detail[1], str) and type(detail[2]) is int
+        }
+    return result, None
 
 
 def parse_pytest_report(report: bytes, exit_code: int | None) -> dict[str, object]:
@@ -334,6 +347,66 @@ if console_script:
     runpy.run_path(console_script, run_name="__main__")
 else:
     sys.exit(run_with_ledger(sys.argv[1:]))
+'''
+
+
+# Injected only for VISIBLE_NO_BREAK. Ordinary required-test and prediction
+# ledgers retain their exact command and continue to require a complete suite.
+PYTEST_VISIBLE_LEDGER_SOURCE = r'''
+class VisibleLedger(Ledger):
+    def __init__(self):
+        super().__init__()
+        self.failures = {}
+
+    def pytest_runtest_logreport(self, report):
+        super().pytest_runtest_logreport(report)
+        try:
+            if report.failed and report.nodeid not in self.failures:
+                crash = getattr(report.longrepr, "reprcrash", None)
+                if crash is not None:
+                    self.failures[report.nodeid] = (crash.message[:1000], str(crash.path), crash.lineno)
+                elif isinstance(report.longrepr, str) and report.longrepr:
+                    self.failures[report.nodeid] = (report.longrepr[:1000], "", 0)
+        except Exception:
+            pass  # Optional failure detail must not interrupt pytest.
+
+    @hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        partial = (
+            exitstatus == 1 and session.shouldfail and not self.incomplete
+            and self.selected is not None and self.finished < self.selected
+            and self.finished <= self.outcomes.keys()
+        )
+        if partial:
+            self.selected = self.finished
+            self.outcomes = {node: self.outcomes[node] for node in self.finished}
+        super().pytest_sessionfinish(session, exitstatus)
+        if self.report_bytes is None:
+            return
+        document = json.loads(self.report_bytes)
+        if partial:
+            document["partial"] = True
+        fallback = json.dumps(document, separators=(",", ":")).encode()
+        if len(fallback) > report_limit:
+            self.report_reason = "report_too_large"
+            return
+        self.report_bytes = fallback
+        failures = {}
+        for node, (message, path, line) in self.failures.items():
+            test_path, separator, suffix = node.partition("::")
+            identity = os.path.relpath(session.config.rootpath / test_path, repo) + separator + suffix
+            if document["outcomes"].get(identity) == "failed":
+                location = os.path.relpath(path, repo) if path else ""
+                if location == ".." or location.startswith("../"):
+                    location, line = "", 0
+                failures[identity] = [message, location, line]
+        if failures:
+            document["failures"] = failures
+        encoded = json.dumps(document, separators=(",", ":")).encode()
+        self.report_bytes = encoded if len(encoded) <= report_limit else fallback
+
+
+Ledger = VisibleLedger
 '''
 
 

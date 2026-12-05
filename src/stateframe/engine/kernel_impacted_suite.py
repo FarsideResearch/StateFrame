@@ -271,13 +271,17 @@ def _fit(text: str, limit: int = _MAX_RECEIPT_CHARS) -> str:
     return text[: limit - 3] + "..."
 
 
+def _as_cached_receipt(text: str) -> str:
+    first, sep, rest = text.partition("\n")
+    return _fit(first + _CACHED_SUFFIX + sep + rest)
+
+
 def _cached_receipt(cache_dir: Path | str, key: str) -> str | None:
     try:
         text = _result_path(cache_dir, key).read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
-    first, sep, rest = text.partition("\n")
-    return _fit(first + _CACHED_SUFFIX + sep + rest)
+    return _as_cached_receipt(text)
 
 
 def _store_receipt(cache_dir: Path | str, key: str, receipt: str) -> None:
@@ -622,6 +626,18 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
         **({"original_tests": row["original_test_hashes"], "protect_tests": row.get("protect_tests", "all")}
            if row.get("original_test_hashes") else {}),
     )
+
+
+def carry_receipt(receipt: str) -> str:
+    """Queue one result even when auto-verify retries before its solver send."""
+    from kernel_wire_delivery import carried_pending, carry
+
+    name = "impacted_suite_receipt"
+    for pending_name, pending in carried_pending():
+        if pending_name == name and receipt in (pending, _as_cached_receipt(pending)):
+            return pending
+    carry(name, receipt)
+    return receipt
 
 
 # ---------------------------------------------------------------------------

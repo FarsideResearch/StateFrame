@@ -110,15 +110,15 @@ else:
 """
 
 
-def _reported_command(command, relative, env, profiled):
+def _reported_command(command, relative, env, profiled, *, visible=False):
     argv = list(command)
     if not profiled:
-        return _pytest_ledger_command(argv, Path("."), relative, env)
+        return _pytest_ledger_command(argv, Path("."), relative, env, visible=visible)
     index = argv.index("-c")
     # profiled_pytest_command preserves the original interpreter flags and
     # inserts a single "pytest" marker between its Python code and pytest args.
     native = [*argv[:index], "-m", "pytest", *argv[index + 3:]]
-    wrapped = _pytest_ledger_command(native, Path("."), relative, env)
+    wrapped = _pytest_ledger_command(native, Path("."), relative, env, visible=visible)
     if wrapped is None:
         return None
     argv[index + 1] = (f"_ledger_source = {wrapped[index + 1]!r}\n" +
@@ -126,7 +126,7 @@ def _reported_command(command, relative, env, profiled):
     return argv if len(argv) <= 128 and sum(map(len, argv)) <= 64 * 1024 else None
 
 
-def run_reported(command, *, root, env, execution_id, profiled, run):
+def run_reported(command, *, root, env, execution_id, profiled, run, visible=False):
     """Run the existing check once. Only the sandboxed child writes the report."""
     # Replay compares argv. Use an execution-derived relative filename and reserve it
     # exclusively; an existing file (including a symlink) can never supply evidence.
@@ -154,12 +154,12 @@ def run_reported(command, *, root, env, execution_id, profiled, run):
                 logging.getLogger(__name__).warning("pytest report cleanup failed: %s", type(error).__name__)
 
         cleanup.callback(remove_report)
-        argv = _reported_command(command, relative, env, profiled)
+        argv = _reported_command(command, relative, env, profiled, visible=visible)
         result = run(argv if argv is not None else command)
         report = None
         if argv is not None and getattr(result, "execution_stop", None) is None:
             try:
-                report, _ = _read_required_test_report(path, result.returncode)
+                report, _ = _read_required_test_report(path, result.returncode, visible=visible)
             except OSError:
                 pass  # An absent or unreadable report has no prediction outcome.
         return result, report

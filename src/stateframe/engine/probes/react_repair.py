@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -31,12 +32,21 @@ from contextlib import ExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import ModuleType, SimpleNamespace
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import kernel_parallel_retirement as parallel_retirement
 from kernel_shell_tool import SHELL_SCHEMA
+from kernel_tool_surface import (
+    SPEC_TASK_OBLIGATIONS as _SPEC_TASK_OBLIGATIONS,
+    composed_dispatchable,
+    spec_obligations_dispatchable,
+    spec_obligations_guidance_enabled,
+)
 from unit_planner_v2 import capture_incomplete_gate_observation
 from kernel_working_set_stop import WorkingSetSuspended
+
+if TYPE_CHECKING:
+    from kernel_witness_execution import VisibleCheckResult
 
 if __package__:
     from .decoy_tools import (
@@ -1455,6 +1465,12 @@ def _auto_finish_checked_subframe(measurement, policy, root, original_sources,
             open_refusal=bool(getattr(measurement, "_unit_open_refusal", False)),
             decline=lambda reason: measurement.journal.emit(
                 "subframe_auto_finish_declined", reason=reason, dispatch=False)):
+        return False
+    from kernel_done_deferral import has_open_reds
+
+    if has_open_reds(measurement):
+        measurement.journal.emit(
+            "subframe_auto_finish_declined", reason="open_witness_reds", dispatch=False)
         return False
     if not request_submission(measurement, source="host").accepted:
         return False
@@ -6513,6 +6529,67 @@ def _host_refusal_observation(runtime, refusal: "_HostExecutionRefused", *, sele
     return text
 
 
+_VISIBLE_CHECK_CAPTURE: ContextVar[tuple[dict[str, str], dict[str, tuple[str, str]]] | None] = ContextVar(
+    "witness_visible_check_capture", default=None)
+_VISIBLE_RECHECK: ContextVar[tuple[tuple[str, ...], float] | None] = ContextVar(
+    "visible_no_break_check", default=None)
+
+
+def _public_node_in_scope(node: str, selectors: Sequence[str]) -> bool:
+    path, separator, suffix = node.partition("::")
+    if not separator:
+        return False
+    for selector in selectors:
+        selected_path, exact, selected_suffix = selector.partition("::")
+        if exact:
+            if path == selected_path and (
+                suffix == selected_suffix or suffix.startswith((selected_suffix + "[", selected_suffix + "::"))
+            ):
+                return True
+        elif selected_path == "." or path == selected_path or path.startswith(selected_path + "/"):
+            return True
+    return False
+
+
+def _record_visible_pytest_outcomes(
+    root: pathlib.Path, runtime: object, row: Mapping[str, object] | None,
+    report: Mapping[str, object] | None, binding: Mapping[str, object],
+    capture: tuple[dict[str, str], dict[str, tuple[str, str]]] | None,
+) -> None:
+    """Harvest public nodes from a normal check or the in-flight repair check."""
+    from kernel_public_evidence import check_selectors, declared_task_selectors
+
+    if not report or not (report.get("complete") is True or report.get("partial") is True):
+        return
+    try:
+        if runtime.binding() != binding:
+            return
+        selectors = check_selectors(root, declared_task_selectors(
+            row, runtime.owner.f2p_ids, runtime.required_public_selectors()))
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return  # Public provenance is unavailable for this check.
+    report_outcomes = report.get("outcomes")
+    if not isinstance(report_outcomes, Mapping):
+        return
+    reported = {node: status for node, status in report_outcomes.items()
+                if _public_node_in_scope(node, selectors)}
+    if capture is not None:
+        from kernel_visible_regression import OUTCOME_RANK, read_failures
+
+        outcomes, failures = capture
+        details = read_failures(report)
+        # Overlapping selectors can observe a node twice. Keep the most adverse result.
+        for node, status in reported.items():
+            if OUTCOME_RANK[status] >= OUTCOME_RANK[outcomes.get(node, "passed")]:
+                outcomes[node] = status
+                if node in details:
+                    failures.setdefault(node, details[node])
+    elif reported:
+        from kernel_witness_execution import arm_visible_nodes
+
+        arm_visible_nodes(root, runtime, binding, reported)
+
+
 @capture_incomplete_gate_observation
 def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                     rel_hint: str | None = None, row=None, *, cause_excerpt=None) -> str:
@@ -6525,6 +6602,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         return check_result(root, row, **check_options)[0]
     from kernel_original_tests import edited_check_paths, original_test_integrity
     from kernel_pilot import ACTIVE_RUNTIME
+    _visible_recheck = _VISIBLE_RECHECK.get()
 
     def original_test_check_refusal():
         detail = original_test_integrity(root, row) if _unit is None and isinstance(row, Mapping) else ""
@@ -6609,7 +6687,9 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     if _profile:
         _profile.end_span(_selector_span)
     _target_span = _profile.start_span("selector_target_resolution") if _profile else None
-    if explicit:
+    if _visible_recheck is not None:
+        targets = _visible_recheck[0]
+    elif explicit:
         targets = [explicit]
     else:
         targets = _discover_test_targets(root, fn)
@@ -6743,6 +6823,17 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         from kernel_test_artifact_policy import prepare_pytest_command, snapshot_workspace
         _runtime = ACTIVE_RUNTIME.get()
         witness_state = getattr(_runtime, "_blind_witness_state", None)
+        _visible_capture = None
+        _visible_observe = False
+        _visible_auto = None
+        if _unit is None and _runtime is not None and _visible_no_break_enabled():
+            _visible_capture = _VISIBLE_CHECK_CAPTURE.get()
+            _visible_auto = (witness_state or {}).get("visible_no_break") if getattr(
+                _runtime, "_auto_verify_running", False) and _visible_capture is None else None
+            _visible_observe = _visible_capture is None
+            if _visible_capture is not None:
+                # Keep every selected outcome even when pytest was configured to stop early.
+                _cmd = add_pytest_options(_cmd, ("--maxfail=0",))
         _separate_witnesses = ()
         if _unit is None and isinstance(witness_state, Mapping):
             from kernel_blind_witness import witnesses_for_separate_collection
@@ -6780,10 +6871,19 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                          else _runtime.binding() if _runtime else {})
         if _runtime is not None and _unit is not None:
             _test_binding = _fresh_unit_check_binding(_runtime, _unit, root, _test_binding)
+        _visible_auto_revision = ""
+        if _visible_auto is not None:
+            from kernel_witness_execution import _tree_revision
+
+            _visible_auto_revision = _tree_revision(root)
         if _profile:
             _profile.end_span(_binding_span)
         _execution_id = None
-        if _runtime is not None:
+        if _visible_recheck is not None:
+            from kernel_measurement import digest
+
+            _execution_id = "visible-no-break:" + digest({"binding": _test_binding, "nodes": targets})
+        elif _runtime is not None:
             from kernel_check_truth_adapter import begin_check_execution
             _execution_id = begin_check_execution(
                 _runtime,
@@ -6799,14 +6899,23 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         if _profile and _execution_id:
             _profile.execution_id = str(_execution_id)
             _profile.mark("canonical_execution_id_bound")
+        # The child phase report also supplies check truth with timing telemetry off.
+        _dispatch_cmd = _cmd
+        if not _profiled_command and _execution_id and _unit is None:
+            from kernel_test_run_spans import profiled_pytest_command
+            _observed_cmd = profiled_pytest_command(_cmd, _execution_id)
+            if _observed_cmd is not None:
+                _dispatch_cmd = _observed_cmd
+                _profiled_command = True
         _snapshot_span = _profile.start_span("pre_test_snapshot") if _profile else None
-        _test_write_snapshot = snapshot_workspace(root)
+        _test_write_snapshot = snapshot_workspace(root) if _visible_recheck is None else {}
         if _profile:
             _profile.end_span(_snapshot_span)
         _check_output_truncated: bool | None = None
         _check_memory_limit_mechanism: str | None = None
         _check_cgroup_leaf_pattern: str | None = None
         _check_memory_limit_killed = False
+        _pytest_child_payload = None
 
         def _timeout_stream(value):
             if isinstance(value, bytes):
@@ -6845,7 +6954,9 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             nonlocal _check_output_truncated, _check_memory_limit_mechanism
             nonlocal _check_cgroup_leaf_pattern
             nonlocal _check_memory_limit_killed
+            nonlocal _pytest_child_payload
             _check_output_truncated = None
+            _pytest_child_payload = None
             _check_termination.clear()
             _check_memory_limit_mechanism = None
             _check_cgroup_leaf_pattern = None
@@ -6863,14 +6974,20 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 from kernel_unit_policy import new_check_token
                 _check_token = new_check_token()
             try:
-                # Checks have no implicit lifetime or CPU budget. Host-selected
-                # CPU resource overrides remain separate from inactivity.
+                # Ordinary checks have no implicit lifetime. A regression check
+                # shares its deadline across all exact node batches.
+                timeout = None
+                if _visible_recheck is not None:
+                    timeout = _visible_recheck[1] - time.monotonic()
+                    if timeout <= 0:
+                        raise subprocess.TimeoutExpired(command, 120)
                 try:
                     result = run_sandboxed(
                         command,
                         root,
                         env=env if check_env is None else check_env,
-                        timeout=None, check_watchdog=check_watchdog_config(),
+                        timeout=timeout, check_watchdog=check_watchdog_config(),
+                        **({"readonly_workspace": True} if _visible_recheck is not None else {}),
                         cpu_seconds=check_cpu_backstop_seconds(),
                         output_limit=256 * 1024,
                         **({"internal_env": {"STATEFRAME_CHECK_TOKEN": _check_token}}
@@ -6904,11 +7021,12 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             _check_output_truncated = (
                 reported_truncation if type(reported_truncation) is bool else None
             )
+            _pytest_child_payload = getattr(result, "profile_payload", None)
             if _profile:
                 try:
                     _profile.record_sandbox_result(
                         getattr(result, "execution_trace", {}),
-                        getattr(result, "profile_payload", None),
+                        _pytest_child_payload,
                         stdout=getattr(result.completed, "stdout", ""),
                         stderr=getattr(result.completed, "stderr", ""),
                         returncode=getattr(result.completed, "returncode", None),
@@ -6922,7 +7040,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 result.completed.execution_stop = execution_stop
                 return result.completed
             if result.timed_out:
-                raise subprocess.TimeoutExpired(command, 300, output=result.completed.stdout,
+                raise subprocess.TimeoutExpired(command, 120 if _visible_recheck is not None else 300,
+                                                output=result.completed.stdout,
                                                 stderr=result.completed.stderr)
             from kernel_check_receipts import sandbox_open_denial
             denial = sandbox_open_denial(
@@ -6965,15 +7084,19 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         _report = None
         _test_runner = _run_check
         if os.environ.get("STATEFRAME_PYTEST_EXPECTATIONS") == "on":
-            from kernel_pytest_expectations import ACTIVE, run_reported
+            from kernel_pytest_expectations import ACTIVE
             _prediction = ACTIVE.get()
-            if _prediction is not None and _prediction.execution_id is None:
-                def _test_runner(command):
-                    nonlocal _report
-                    completed, _report = run_reported(
-                        command, root=root, env=env, execution_id=_execution_id,
-                        profiled=_profiled_command, run=_run_check)
-                    return completed
+        _visible_report = _visible_capture is not None or _visible_observe
+        if ((_prediction is not None and _prediction.execution_id is None)
+                or _visible_report):
+            from kernel_pytest_expectations import run_reported
+
+            def _test_runner(command):
+                nonlocal _report
+                completed, _report = run_reported(
+                    command, root=root, env=env, execution_id=_execution_id,
+                    profiled=_profiled_command, run=_run_check, visible=_visible_report)
+                return completed
 
         _unit_collected = None
         _unit_source_digest = ""
@@ -6985,7 +7108,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             _unit_collected = _collect_unit_inventory(_collection_command)
         _check_output_truncated = None
         p, _shadow = _effect_test_subprocess(
-            _compose_test_command(_cmd, targets), root=root, targets=targets, env=env,
+            _compose_test_command(_dispatch_cmd, targets), root=root, targets=targets, env=env,
             runner=_test_runner)
         if _shadow is not None:
             return _shadow_observation(_shadow)
@@ -6993,7 +7116,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             raise _CheckStopped(p, p.execution_stop)
         _is_oracle = any(str(t).endswith("_oracle.py") or "_oracle.py::" in str(t)
                          for t in targets)
-        if (p.returncode == 4 and _is_oracle
+        if (_visible_recheck is None and p.returncode == 4 and _is_oracle
                 and "ImportError while loading conftest" in (p.stdout + p.stderr)):
             if _unit_collection is not None:
                 # The inventory must use the same conftest fallback as execution.
@@ -7003,13 +7126,15 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             charge("tool_work", "test subprocess conftest retry")
             _check_output_truncated = None
             p, _shadow = _effect_test_subprocess(
-                _compose_test_command((*_cmd, "--noconftest"), targets), root=root,
+                _compose_test_command((*_dispatch_cmd, "--noconftest"), targets), root=root,
                 targets=targets, env=env, runner=_test_runner)
             if _shadow is not None:
                 return _shadow_observation(_shadow)
             if getattr(p, "execution_stop", None) is not None:
                 raise _CheckStopped(p, p.execution_stop)
     except _CheckStopped as stopped:
+        if _visible_recheck is not None:
+            return "pytest exit 124"
         completed = stopped.completed
         stop = stopped.execution_stop
         text = "check incomplete: " + str(stop["cause"]).replace("_", " ")
@@ -7038,6 +7163,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                     exit_code=completed.returncode, counts={"failed": 0})
         return IncompleteCheck(text, stop, exit_code=completed.returncode)
     except _HostExecutionRefused as host_refusal:
+        if _visible_recheck is not None:
+            return HOST_REFUSED_PREFIX + str(host_refusal)
         _refused_result = _host_refusal_observation(
             _runtime, host_refusal,
             selector=explicit or ", ".join(str(target) for target in targets),
@@ -7045,6 +7172,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         from unit_planner_v2 import coalesce_observation
         return coalesce_observation(_refused_result, "", None, complete=False)
     except subprocess.TimeoutExpired as timeout_error:
+        if _visible_recheck is not None:
+            return "pytest exit 124"
         try:
             timeout_s = float(getattr(timeout_error, "timeout", 300) or 300)
         except (TypeError, ValueError):
@@ -7116,6 +7245,11 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             _timeout_stream(timeout_error.output), 124, complete=False)
     if refusal := original_test_check_refusal():
         return f"{HOST_REFUSED_PREFIX}: {refusal}. The check result was discarded."
+    if _visible_recheck is not None:
+        # The exact-node recheck only publishes through the regression receipts.
+        # Keep the ordinary public check and its selector coverage in the frame.
+        _record_visible_pytest_outcomes(root, _runtime, row, _report, _test_binding, _visible_capture)
+        return f"pytest exit {p.returncode}"
     from kernel_original_tests import pytest_failures, record_contested
     edited_originals = edited_check_paths(root)
     contested = ()
@@ -7189,6 +7323,15 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     # verdict. Seen live: the agent got `exit 4` on a node id it guessed, and had no way to
     # know its command was malformed rather than its patch wrong. Telling it which one is
     # true costs nothing and saves the rest of the run.
+    collection_meaning = (
+        "INTERRUPTED / COLLECTION ERROR — a test file or import is broken, usually "
+        "TEST PLUMBING, not your product patch. Read the error, fix the plumbing "
+        "ONCE if it is yours, otherwise pick a selector that collects. Do NOT treat "
+        "this as evidence about your fix (E410)."
+    )
+    assertion_meaning = (
+        "TESTS FAILED — the traceback below names the assertion; your patch is wrong or incomplete."
+    )
     meaning = {
         # Signal exits (128+N / negative) are HOST outcomes, never a verdict on the patch.
         **{code: _model_facing_kill_line(
@@ -7196,12 +7339,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
            for code in (130, 134, 137, 143, 152, 153)},
         124: "CHECK TIMED OUT (host wall limit) — not a test result; re-run or narrow the selector.",
         0: "ALL TESTS PASSED.",
-        1: "TESTS FAILED — the traceback below names the assertion; your patch is wrong or "
-           "incomplete.",
-        2: "INTERRUPTED / COLLECTION ERROR — a test file or import is broken, usually "
-           "TEST PLUMBING, not your product patch. Read the error, fix the plumbing "
-           "ONCE if it is yours, otherwise pick a selector that collects. Do NOT treat "
-           "this as evidence about your fix (E410).",
+        1: assertion_meaning,
+        2: collection_meaning,
         3: "INTERNAL PYTEST ERROR — environment, not your patch. Re-run once; if it "
            "repeats, use a different selector (E410).",
         4: "USAGE ERROR. This says NOTHING about your patch.",
@@ -7238,13 +7377,14 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     _witness_collection = None
     _wit_state_active = _unit is None and isinstance(witness_state, Mapping)
     _local_export = None
-    if (_truthful_imports and (p.returncode in {1, 2} or (p.returncode == 4 and _wit_state_active))
-            and not (_test_tampering or _check_output_truncated)):
+    _inspect_export = p.returncode == 2 or (
+        _truthful_imports and (p.returncode == 1 or (p.returncode == 4 and _wit_state_active)))
+    if _inspect_export and not (_test_tampering or _check_output_truncated):
         from kernel_tokenlab_exit2 import missing_local_export
 
         _import_output = p.stdout + "\n" + p.stderr
         _local_export = missing_local_export(_import_output, root=root)
-        if _local_export is not None:
+        if _truthful_imports and _local_export is not None:
             if _wit_state_active:
                 from kernel_blind_witness import authored_witness_import_collection
 
@@ -7307,12 +7447,13 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     # `File "...", line N` frame is not evidence, it is a rumour.
     # STATEFRAME_IMPACTED_SUITE (default off): a broad run that stopped at collection (often a host-authored
     # witness under -x) never shows the repository's own tests; rerun them without -x, witnesses set aside.
+    _osr = None
     if _unit is None and not _test_tampering:
         from kernel_original_suite_receipt import enabled as _osr_enabled, should_trigger as _osr_trigger
         if _osr_enabled() and _osr_trigger(p.stdout + "\n" + p.stderr, p.returncode):
             # Impacted suite first (import-graph selection, base markers, cache, PARTIAL);
             # the plain original-suite rerun stays as the fallback when it has nothing to say.
-            from kernel_impacted_suite import receipt_for_run as _osr_impacted
+            from kernel_impacted_suite import carry_receipt as _osr_carry, receipt_for_run as _osr_impacted
             try:
                 from kernel_pilot import ACTIVE_RUNTIME as _osr_rt_var
                 _osr_rt = _osr_rt_var.get()
@@ -7326,16 +7467,14 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                                         "protect_tests": row.get("protect_tests", "all")}
                                        if isinstance(row, Mapping) else {}))
             if _osr:
-                from kernel_wire_delivery import carry as _wire_carry
-                _wire_carry("impacted_suite_receipt", _osr)
-                if isinstance(meaning, str) and meaning:
-                    meaning = meaning + "\n" + _osr
-                else:
-                    meaning = _osr
+                _osr = _osr_carry(_osr)
     if _test_tampering:
         meaning = _test_tampering
     elif _report is not None and _prediction is not None:
         _prediction.observe(_execution_id, _report)
+    if _visible_report and not _test_tampering:
+        _record_visible_pytest_outcomes(
+            root, _runtime, row, _report, _test_binding, _visible_capture)
     body = _pytest_failure_excerpt(tail)
     if _unit is not None:
         # The unit receipt is built after the disposable clone is scanned. Raw
@@ -7353,7 +7492,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             body = source_fact + "\n" + body
     receipt = None
     if _runtime is not None:
-        from kernel_check_receipts import compact_observation
+        from kernel_check_receipts import compact_observation, pytest_failure_evidence
         from kernel_check_truth_adapter import record_native_observation
         receipt_status = "INVALID_CHECK" if _test_tampering else {
             0: "PASS",
@@ -7379,6 +7518,21 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         if _witness_collection is not None:
             receipt_status = "INVALID_CHECK"
             receipt_phase, receipt_reached = "COLLECTION", False
+        # A missing product export can fail during collection. Preserve the import lane's verdict.
+        _product_import = _missing_export is not None or (p.returncode == 2 and _local_export is not None)
+        pytest_evidence = {}
+        if p.returncode in {1, 2, 4} and not (_test_tampering or _product_import or _witness_collection):
+            from kernel_test_run_spans import parse_child_report
+            child_report = parse_child_report(_pytest_child_payload)
+            if child_report and child_report.get("execution_id") != _execution_id:
+                child_report = None
+            raw_output = "" if _check_output_truncated else p.stdout + "\n" + p.stderr
+            pytest_evidence = pytest_failure_evidence(child_report, raw_output, p.returncode)
+            if pytest_evidence:
+                receipt_phase = pytest_evidence["failure_phase"]
+                receipt_reached = pytest_evidence["reached_observation"]
+                if pytest_evidence["outcome"] == "INVALID_CHECK":
+                    receipt_status = "INVALID_CHECK"
         receipt_revision = (_test_binding.get("product_revision")
                             if isinstance(_test_binding, Mapping) else None)
         with _profile_phase("first_receipt"):
@@ -7394,16 +7548,47 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 exit_code=p.returncode,
                 reached_observation=receipt_reached,
                 failure_phase=receipt_phase,
+                typed_observation=pytest_evidence or None,
                 **({"outcome": "INVALID_CHECK"} if receipt_status == "INVALID_CHECK" else {}),
                 producer="kernel_blind_witness" if _witness_collection is not None else None,
                 revision=receipt_revision,
                 sequence=getattr(getattr(_runtime, "owner", None), "current_step", None),
                 output_truncated=_check_output_truncated,
             )
-        if _separate_witnesses:
-            meaning += " Host-authored witnesses are checked separately."
-        result = "pytest exit %d — %s\n%s" % (
-            p.returncode, meaning, compact_observation(receipt))
+        if (_visible_auto_revision and not _test_tampering and _report
+                and (_report.get("complete") is True or _report.get("partial") is True)):
+            from kernel_visible_regression import record_automatic_outcomes
+
+            try:
+                if _runtime.binding() == _test_binding:
+                    record_automatic_outcomes(_visible_auto, _visible_auto_revision, _report, receipt)
+            except (OSError, RuntimeError, ValueError, TypeError) as error:
+                logger.warning("Automatic pytest outcomes could not be reused (%s)", type(error).__name__)
+        if pytest_evidence and receipt.get("outcome") == "INVALID_CHECK" and not _harness_err:
+            meaning = {
+                "SETUP": "SETUP ERROR — a test fixture or setup step failed before its test ran. "
+                         "Read the error and fix the test plumbing before rerunning the check.",
+                "COLLECTION": collection_meaning,
+                "TEARDOWN": "TEARDOWN ERROR — a test fixture or cleanup step failed. "
+                            "Read the error before rerunning the check.",
+            }.get(receipt.get("failure_phase"), meaning)
+        elif pytest_evidence and receipt.get("outcome") == "BEHAVIOR_FAIL" and _harness_err:
+            meaning = assertion_meaning
+        body = compact_observation(receipt)
+        if _separate_witnesses and isinstance(witness_state, dict):
+            # Decoupled witnesses: the model acts on failing tests, so show the generated checks
+            # in its own suite result, compacted; execution is cached per tree revision.
+            import kernel_witness_execution as _witness_exec
+
+            if _witness_exec.decoupled():
+                try:
+                    _witness_exec.execute_current(root, witness_state, getattr(_runtime, "journal", None))
+                    _witness_lines = _witness_exec.compact_status(witness_state)
+                except Exception as error:  # noqa: BLE001 - the suite result must still return
+                    logger.warning("Generated check status unavailable (%s)", type(error).__name__)
+                    _witness_lines = ""
+                if _witness_lines:
+                    body += "\n" + _witness_lines
         if (p.returncode in {1, 2} and receipt_status in {"FAIL", "ERROR"}
                 and not (_harness_err or _check_output_truncated)
                 and _mg_enabled(os.environ.get("STATEFRAME_MG_RED_OWNER", "off"))):
@@ -7413,8 +7598,19 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 # The compact receipt clips the traceback. Use the same check's
                 # captured streams so the edge can still resolve product frames.
                 hook_red_owner(_runtime, root, p.stdout + "\n" + p.stderr, targets)
-    else:
-        result = "pytest exit %d — %s\n%s" % (p.returncode, meaning, body)
+    if _osr:
+        meaning = f"{meaning}\n{_osr}" if meaning else _osr
+    if _runtime is not None and _separate_witnesses:
+        meaning += " Host-authored witnesses are checked separately."
+    result = "pytest exit %d — %s\n%s" % (p.returncode, meaning, body)
+    if ((xc := getattr(_runtime, "_xc_checks", None)) is not None
+            and root == xc.root and _witness_collection is None):
+        with suppress(Exception):  # XC evidence is advisory
+            xc.on_test_result(
+                p.returncode == 0 and not (_harness_err or _check_output_truncated or _test_tampering),
+                _run_covers_declared_selectors(_runtime, row, targets),
+                _runtime.owner.current_step,
+            )
     if (p.returncode == 0 and _runtime is not None
             and getattr(_runtime, "stateframe_first_green_disclosure_mode", "off") == "on"
             and _run_covers_declared_selectors(_runtime, row, targets)):
@@ -8041,24 +8237,11 @@ def run_probe(root: pathlib.Path, code: str, *, row=None, question: str | None =
         run_observation_probe(root, code, question, row=row, runner=runner))
 
 
-_SPEC_OBLIGATION_ENV = "STATEFRAME_SPEC_OBLIGATIONS"
 _SPEC_FRAME_MARKER = "\n\n[STATE: OPEN SPEC OBLIGATIONS]\n"
-_SPEC_TASK_OBLIGATIONS: ContextVar[bool | None] = ContextVar(
-    "spec_task_obligations", default=None,
-)
 
 
 def _spec_obligations_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Keep the default/off import path inert for byte-identical legacy requests."""
-    if environ is None and (active := _SPEC_TASK_OBLIGATIONS.get()) is not None:
-        return active
-    env = os.environ if environ is None else environ
-    raw = str(env.get(_SPEC_OBLIGATION_ENV, "")).strip().lower()
-    if raw in {"", "off", "0", "false"}:
-        return False
-    from kernel_spec_obligations import enabled
-
-    return enabled(env)
+    return spec_obligations_dispatchable(environ=environ)
 
 
 def _should_run_spec_obligation_gate(feedback: str, *, enabled: bool) -> bool:
@@ -8069,11 +8252,14 @@ def _public_requirement_refusal(information, detail: str, *, witness: bool = Fal
     """Report a host requirement without exposing final-only grader diagnostics."""
     if information.feedback != "FINAL_ONLY":
         return information.done_feedback(detail)
-    if witness:
-        return ("[kernel-gate] DONE REFUSED: blind acceptance witnesses are incomplete. "
-                "Inspect the task's open obligations and their public evidence.")
-    return ("[kernel-gate] DONE REFUSED: task requirements remain open. "
-            "Inspect the obligations list and its public evidence.")
+    reason = ("blind acceptance witnesses are incomplete" if witness
+              else "task requirements remain open")
+    if spec_obligations_guidance_enabled():
+        guidance = ("Inspect the task's open obligations and their public evidence." if witness
+                    else "Inspect the obligations list and its public evidence.")
+    else:
+        guidance = "Review the task and its public check results for remaining work."
+    return f"[kernel-gate] DONE REFUSED: {reason}. {guidance}"
 
 
 def _record_spec_response_nudge(runtime: object, *, enabled: bool,
@@ -8326,6 +8512,7 @@ def _blind_witness_author_side_call(
     journal: object,
 ) -> object:
     """Request public-clause witness tests and preserve the provider finish reason."""
+    from kernel_blind_witness import active_author_attempt
     from kernel_v46_mechanism_wiring import Decide2SideCallContract
 
     from stateframe.config.resolver import apply_optional_reasoning_budget
@@ -8361,6 +8548,9 @@ def _blind_witness_author_side_call(
     apply_optional_reasoning_budget(body, key="witness_reasoning_budget_tokens")
     decision_id = "blind-witness-" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:24]
     contract = Decide2SideCallContract(decision_id, tool_name=tool_name)
+    attempt = active_author_attempt.get()
+    if attempt is not None:
+        attempt.wait_for_submission()
     emit = getattr(journal, "emit", None)
     if callable(emit):
         emit(
@@ -8372,6 +8562,41 @@ def _blind_witness_author_side_call(
         )
 
     return provider(body, side_call_contract=contract)
+
+
+def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=None):
+    """Bind the auxiliary choice to its request identity and transport policy."""
+    from kernel_blind_witness import active_author_attempt
+    from kernel_measurement import RequestCapture, digest
+    from kernel_pilot import charge
+    from kernel_request_kind import bind_auxiliary
+
+    attempt = active_author_attempt.get()
+    identity = None if attempt is None else {
+        "decision_id": side_call_contract.decision_id,
+        "body_sha256": digest(body),
+        "submission": attempt.submission,
+        "attempt": attempt.number,
+    }
+    charge("model_calls", "DECIDE2 host decision checkpoint")
+    capture = RequestCapture(
+        measurement.journal, getattr(measurement.owner, "current_step", 0),
+        measurement.snapshot_id, call_purpose="decide2",
+        endpoint_profile=getattr(measurement, "endpoint_profile", None), identity_content=identity,
+    )
+    capture.witness_author_attempt = attempt
+    bind_auxiliary(capture, "decide2")
+    body = dict(body)
+    if _frame_routes.ROUTES_ACTIVE:
+        from kernel_frame_routes import apply_body, resolve
+        capture.frame_route = resolve("decide2")
+        capture._tokenize_endpoint = str(capture.frame_route.settings.get("tokenizer")
+                                         or capture.frame_route.settings["endpoint"])
+        capture.route_deadline = time.monotonic() + float(
+            capture.frame_route.settings.get("timeout_s") or 1800)
+        apply_body(body, capture.frame_route, default_endpoint=api)
+    return capture.send(body, api, key, side_call_contract=side_call_contract,
+                        transport_attempt_limit=1 if attempt is not None else None)
 
 
 def _ledger_has_event(ledger: object, expected_kind: str) -> bool:
@@ -8612,6 +8837,128 @@ def _run_design_call(d, root, brief, msgs, baseline_messages, measurement, api, 
     return note
 
 
+def _testmaker_enabled() -> bool:
+    return os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() == "on"
+
+
+def _visible_no_break_enabled() -> bool:
+    return os.environ.get("STATEFRAME_VISIBLE_NO_BREAK", "on").strip().lower() != "off"
+
+
+_testmaker_audit_root: pathlib.Path | None = None
+_testmaker_ready_root: pathlib.Path | None = None
+_testmaker_replaying: Callable[[], bool] | None = None
+
+
+def _run_testmaker(measurement: object, row: Mapping[str, object], brief: str,
+                   root: str | pathlib.Path, api: str, key: str, *, trigger: str,
+                   boundary: int | None = None) -> int:
+    """Bind the generated-test producer to the run's auxiliary provider transport."""
+    if not _testmaker_enabled():
+        return 0
+
+    from kernel_testmaker import fire
+
+    ready_path = (_testmaker_ready_root / f"{boundary}-{trigger}.json"
+                  if _testmaker_ready_root is not None and boundary is not None else None)
+    return fire(measurement, row, brief, root, trigger=trigger, ready_path=ready_path,
+                replaying=bool(_testmaker_replaying and _testmaker_replaying()),
+                provider=lambda: _testmaker_provider(measurement, root, api, key),
+                max_tokens=os.environ.get("STATEFRAME_TESTMAKER_MAX_TOKENS", "16000"))
+
+
+def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
+                        key: str) -> Callable[[dict[str, object]], str]:
+    # Freeze the capture inputs on the solver thread. The auxiliary journal is
+    # owned by the worker and independent of the solver's mutable journal.
+    audit_root = (_testmaker_audit_root or measurement.journal.path.parent / "testmaker-requests").resolve()
+    if audit_root.is_relative_to(pathlib.Path(root).resolve()):
+        raise ValueError("testmaker request audit must stay outside the live workspace")
+    task_id = getattr(measurement.journal, "task_id", "")
+    manifest = copy.deepcopy(getattr(measurement.journal, "manifest", {}))
+    step = getattr(measurement.owner, "current_step", 0)
+    snapshot_id = measurement.snapshot_id
+    endpoint_profile = copy.deepcopy(getattr(measurement, "endpoint_profile", None))
+    model = getattr(measurement, "model", None)
+    slot_fields = _design_call_slot_fields({})
+    journal = None
+
+    def provider(body: dict[str, object]) -> str:
+        from kernel_measurement import AuditJournal, RequestCapture
+        from kernel_request_kind import bind_auxiliary, isolated_auxiliary_runtime
+
+        nonlocal journal
+        if journal is None:
+            journal = AuditJournal(audit_root, task_id, manifest)
+        capture = RequestCapture(journal, step, snapshot_id, call_purpose="testmaker",
+                                 endpoint_profile=endpoint_profile)
+        bind_auxiliary(capture, "testmaker")
+        request = dict(body) | slot_fields
+        if model:
+            request["model"] = model
+        with isolated_auxiliary_runtime(capture):
+            choice = capture.send(request, api, key)
+        message = choice.get("message") if isinstance(choice, Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("testmaker provider returned no content")
+        return content
+
+    return provider
+
+
+def _finish_testmaker(measurement: object) -> None:
+    if getattr(measurement, "_testmaker_run", None) is not None:
+        from kernel_testmaker import finish
+
+        finish(measurement)
+
+
+def _extract_spec_obligation_rows(
+    task_text: str,
+    root: pathlib.Path,
+    runtime: object,
+    provider: Callable[..., object],
+) -> tuple[object, ...]:
+    """Use the shared checkpointed extraction without attaching a ledger."""
+    import inspect
+
+    from kernel_spec_obligations import extract_spec_obligations
+
+    extraction_state = getattr(runtime, "_spec_obligation_extraction_state", None)
+    if not isinstance(extraction_state, dict):
+        extraction_state = {}
+        runtime._spec_obligation_extraction_state = extraction_state
+    task_digest = hashlib.sha256(task_text.encode("utf-8")).hexdigest()[:24]
+
+    call_index = 0
+
+    def call(prompt: str, max_tokens: int) -> str:
+        nonlocal call_index
+        call_index += 1
+        return _spec_side_call(provider, prompt, max_tokens,
+                               decision_id=f"spec-obligations-{task_digest}-{call_index}")
+
+    try:
+        window = int(os.environ.get("STATEFRAME_CONTEXT_TOKENS", "65536"))
+        cap = int(os.environ.get("STATEFRAME_HERO_OUTPUT_TOKENS", "40000"))
+    except ValueError:
+        window, cap = 65_536, 40_000
+    extract_kwargs = {
+        "call": call, "window": window, "cap": cap,
+        "journal": getattr(runtime, "journal", None), "repo_root": root,
+    }
+    parameters = inspect.signature(extract_spec_obligations).parameters
+    if ("state" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values())):
+        extract_kwargs["state"] = extraction_state
+    extracted = extract_spec_obligations(task_text, **extract_kwargs)
+    if not extracted:
+        raise ValueError("spec obligation extraction returned no obligations")
+    return tuple(extracted)
+
+
 def _initialize_spec_obligations(
     task: Mapping[str, object],
     root: pathlib.Path,
@@ -8631,9 +8978,9 @@ def _initialize_spec_obligations(
     STATE_KEY = _spec_module.STATE_KEY
     SpecObligationState = getattr(_spec_module, "SpecObligationState", None)
     extract_spec_obligations = _spec_module.extract_spec_obligations
+    # Witness-only runs also initialize this evidence store. The run's explicit
+    # ledger switch still controls whether the public tools and gate are active.
     if getattr(runtime, "stateframe_spec_obligations_mode", None) is None:
-        # Witness-only extraction must not advertise the ledger tool: the host
-        # sets this mode from the obligations switch before initialization.
         setattr(runtime, "stateframe_spec_obligations_mode", "on")
     setattr(runtime, "_spec_obligation_gate_state", {})
     task_text = str(task.get("_bridge_ordinary_brief") or task.get("msg")
@@ -8648,33 +8995,7 @@ def _initialize_spec_obligations(
         existing = (Ledger.from_state(existing, spec_text=task_text)
                     if "spec_text" in parameters else Ledger.from_state(existing))
     if existing is None:
-        task_digest = hashlib.sha256(task_text.encode("utf-8")).hexdigest()[:24]
-
-        call_index = 0
-
-        def call(prompt: str, max_tokens: int) -> str:
-            nonlocal call_index
-            call_index += 1
-            return _spec_side_call(provider, prompt, max_tokens,
-                                   decision_id=f"spec-obligations-{task_digest}-{call_index}")
-
-        try:
-            window = int(os.environ.get("STATEFRAME_CONTEXT_TOKENS", "65536"))
-            cap = int(os.environ.get("STATEFRAME_HERO_OUTPUT_TOKENS", "40000"))
-        except ValueError:
-            window, cap = 65_536, 40_000
-        extract_kwargs = {
-            "call": call, "window": window, "cap": cap,
-            "journal": getattr(runtime, "journal", None), "repo_root": root,
-        }
-        parameters = inspect.signature(extract_spec_obligations).parameters
-        if ("state" in parameters or any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD
-                for parameter in parameters.values())):
-            extract_kwargs["state"] = extraction_state
-        extracted = extract_spec_obligations(task_text, **extract_kwargs)
-        if not extracted:
-            raise ValueError("spec obligation extraction returned no obligations")
+        extracted = _extract_spec_obligation_rows(task_text, root, runtime, provider)
         existing = _new_spec_ledger(
             Ledger, extracted, getattr(runtime, "journal", None), root)
         setattr(runtime, "_spec_obligations_extracted", tuple(extracted))
@@ -9659,6 +9980,161 @@ def _enroll_blind_witnesses(
     return state, journal
 
 
+def _first_witness_green_revision(runtime: object, starter_revision: object) -> str | None:
+    """Recognize a public pass on changed product from the host's existing receipts."""
+    from kernel_green_lock import _product_revision, current_public_verdict_is_green
+
+    if starter_revision is not None and current_public_verdict_is_green(runtime):
+        revision = _product_revision(runtime.binding())
+        if isinstance(revision, str) and revision != starter_revision:
+            return revision
+    return None
+
+
+def _check_witness_repair_public(
+    runtime: object, state: dict, root: pathlib.Path, fn: str, task: Mapping[str, object],
+) -> bool | VisibleCheckResult:
+    """Verify a repair with the configured public check once for each bound tree."""
+    from kernel_measurement import digest
+    from kernel_public_evidence import declared_task_selectors
+
+    selectors = declared_task_selectors(
+        task, runtime.owner.f2p_ids, runtime.required_public_selectors())
+    binding = runtime.binding()
+    if (_visible_no_break_enabled() and "visible_no_break" not in state
+            and ("visible_baseline" in state or "visible_baseline_capture" in state)):
+        from kernel_witness_execution import VisibleCheckResult
+
+        outcomes: dict[str, str] = {}
+        failures: dict[str, tuple[str, str]] = {}
+        token = _VISIBLE_CHECK_CAPTURE.set((outcomes, failures))
+        try:
+            _, codes = run_tests_for_selectors(root, fn, selectors, task["rel"], row=task)
+        finally:
+            _VISIBLE_CHECK_CAPTURE.reset(token)
+        if runtime.binding() != binding:
+            return VisibleCheckResult(False, {})
+        return VisibleCheckResult(bool(codes) and all(code == 0 for code in codes), outcomes, failures)
+    key = digest({"binding": binding, "selectors": selectors})
+    results = state.setdefault("visible_check_results", {})
+    if key not in results:
+        _, codes = run_tests_for_selectors(root, fn, selectors, task["rel"], row=task)
+        results[key] = bool(codes) and all(code == 0 for code in codes) and runtime.binding() == binding
+    return results[key]
+
+
+def _visible_no_break_revision(runtime: object, root: pathlib.Path,
+                               task: Mapping[str, object]) -> tuple[str, str] | None:
+    """Detect when the product has changed since the last visible node check."""
+    state = getattr(runtime, "_blind_witness_state", None)
+    if not state:
+        return None
+    tracked = state.get("visible_no_break")
+    captured = state.get("visible_baseline_capture")
+    if tracked is None and not captured:
+        return None
+    from kernel_witness_execution import _tree_revision
+
+    binding = runtime.binding()
+    product = binding.get("product_revision")
+    if not isinstance(product, str) or not product:
+        return None
+    if tracked is not None:
+        if product == tracked["product_revision"]:
+            return None
+        revision = _tree_revision(root)
+        if revision == tracked["revision"]:
+            tracked["product_revision"] = product
+        return (product, revision) if revision and revision != tracked["revision"] else None
+
+    from kernel_green_lock import current_public_verdict_is_green
+    from kernel_public_evidence import (
+        check_selectors,
+        declared_task_selectors,
+        uncovered_public_selectors,
+    )
+
+    declared = check_selectors(root, declared_task_selectors(
+        task, runtime.owner.f2p_ids, runtime.required_public_selectors()))
+    if (captured["revision"] == [product, binding.get("test_harness_revision")]
+            and captured["nodes"] and declared
+            and not uncovered_public_selectors(declared, captured.get("selectors", ()))
+            and current_public_verdict_is_green(runtime)
+            and (revision := _tree_revision(root))):
+        state["visible_no_break"] = {
+            "nodes": captured["nodes"], "product_revision": product, "revision": revision,
+        }
+        del state["visible_baseline_capture"]
+    return None
+
+
+def _check_visible_nodes(root: pathlib.Path, fn: str, task: Mapping[str, object],
+                         nodes: Sequence[str], revision: str) -> VisibleCheckResult:
+    """Run against a read-only workspace or a private copy under container containment."""
+    from kernel_safe_paths import container_active
+
+    deadline = time.monotonic() + 120
+    if not container_active():
+        return _run_visible_node_batches(root, fn, task, nodes, deadline)
+
+    # The container backend does not remount the workspace read-only per check.
+    from kernel_blind_witness import _copy_witness_workspace
+    from kernel_witness_execution import VisibleCheckResult, _tree_revision
+
+    with tempfile.TemporaryDirectory(prefix="stateframe-visible-nodes-") as temporary:
+        copy = pathlib.Path(temporary) / "workspace"
+        if (_copy_witness_workspace(root, copy, journal=None, obligation_id="visible", relative=".")
+                or _tree_revision(copy) != revision):
+            return VisibleCheckResult(False, {})
+        return _run_visible_node_batches(copy, fn, task, nodes, deadline)
+
+
+def _run_visible_node_batches(root: pathlib.Path, fn: str, task: Mapping[str, object],
+                              nodes: Sequence[str], deadline: float) -> VisibleCheckResult:
+    """Use the native pytest runner with one deadline across exact node batches."""
+    from kernel_witness_execution import VisibleCheckResult
+
+    outcomes: dict[str, str] = {}
+    failures: dict[str, tuple[str, str]] = {}
+    token = _VISIBLE_CHECK_CAPTURE.set((outcomes, failures))
+    try:
+        batch: list[str] = []
+        size = 0
+        passed = True
+        for node in (*nodes, None):
+            # Leave room for the native check options and the pytest ledger
+            # wrapper within the sandbox's argument count and size bounds.
+            if batch and (node is None or len(batch) == 96 or size + len(node) > 48 * 1024):
+                if time.monotonic() >= deadline:
+                    return VisibleCheckResult(False, outcomes, failures)
+                recheck = _VISIBLE_RECHECK.set((tuple(batch), deadline))
+                try:
+                    observation = run_tests(root, fn, None, task["rel"], row=task)
+                finally:
+                    _VISIBLE_RECHECK.reset(recheck)
+                passed = passed and _selector_exit_code(observation) == 0
+                batch, size = [], 0
+            if node is not None:
+                batch.append(node)
+                size += len(node)
+        return VisibleCheckResult(
+            passed and all(outcomes.get(node) == "passed" for node in nodes), outcomes, failures)
+    finally:
+        _VISIBLE_CHECK_CAPTURE.reset(token)
+
+
+def _record_decoupled_witness_done(state: object, journal: object) -> None:
+    """Summarize open witnesses from step receipts without rerunning done triage."""
+    from kernel_blind_witness import witness_gate
+    from kernel_witness_execution import current_verdicts, pending_product_reds
+
+    _, open_ids, _ = witness_gate(state, current_verdicts(state))
+    journal.emit(
+        "witness_done_open", open_ids=list(open_ids),
+        pending_reds=[row.receipt_id for row in pending_product_reds(state)], dispatch=False,
+    )
+
+
 def _start_blind_witness_wave(runtime, state: Mapping[str, object], *, step: int,
                               spec_text: str, native_batch, messages) -> Mapping[str, object] | None:
     """Keep host-authored tests outside the preceding action's receipt and any queued batch."""
@@ -9678,8 +10154,8 @@ def _advance_blind_witness_authoring(
     state: dict[str, object], journal: _BlindWitnessRunJournal, *, step: int,
     spec_text: str, root: pathlib.Path, choice: object, window: int, cap: int,
 ) -> dict[str, str]:
-    """Let the solver act after one public clause group; retries of a turn reuse its work."""
-    from kernel_blind_witness import author_witness_wave, pending_witness_ids
+    """Let the solver act after one bounded author wave; turn retries reuse its work."""
+    from kernel_blind_witness import _authoring_parallel_limit, author_witness_wave, pending_witness_ids
 
     schedule = state.get("author_schedule")
     if schedule is None or step == state.get("last_author_step"):
@@ -9692,7 +10168,7 @@ def _advance_blind_witness_authoring(
 
     outcome = author_witness_wave(
         schedule, spec_text=spec_text, repo_root=root, call=call, window=window,
-        cap=cap, journal=journal, max_groups=1)
+        cap=cap, journal=journal, max_groups=_authoring_parallel_limit())
     if outcome["status"] != "in_flight":
         state["last_author_step"] = step
     journal.emit("blind_witness_authoring_wave", solver_step=step,
@@ -11092,6 +11568,23 @@ def _decide2_max_tokens(body):
     return value
 
 
+def _decide2_provider_result(choice):
+    """Unwrap a decide2 choice to its text, keeping the choice when it was cut with no answer.
+
+    An empty answer at finish_reason "length" is passed through whole so the ladder can
+    journal it as length_no_answer instead of a generic malformed answer.
+    """
+    if not isinstance(choice, Mapping):
+        return choice
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        return choice
+    content = message.get("content")
+    if choice.get("finish_reason") == "length" and not (isinstance(content, str) and content.strip()):
+        return choice
+    return content or message.get("reasoning_content") or choice
+
+
 def _decide2_length_retry(choose, body, journal, *, side_call_contract=None):
     """Retry a decide2 call once when the completion hit max_tokens (finish_reason == "length").
 
@@ -11553,7 +12046,12 @@ def work(d, *, resume=None):
         _observation_probe_on = observation_probe_mode() == "on"
         from kernel_dependency_probe import dependency_fact_mode
         _dependency_fact_on = dependency_fact_mode() == "on"
+        from kernel_witness_execution import atom_checks, decomp_atoms_enabled, decoupled
+
         _spec_obligations_on = _spec_obligations_enabled(os.environ)
+        _route_witness_atoms = decomp_atoms_enabled()
+        _decoupled_requested = decoupled()
+        _decoupled_ignored = _decoupled_requested and _spec_obligations_on
         _spec_witnesses_on = os.environ.get("STATEFRAME_SPEC_WITNESSES", "off").strip().lower() \
             in {"on", "1", "true"}
         if _spec_obligations_on or _spec_witnesses_on:
@@ -11570,6 +12068,8 @@ def work(d, *, resume=None):
             )
             _spec_obligations_on = _spec_obligations_on and _spec_task_applicable
             _spec_witnesses_on = _spec_witnesses_on and _spec_task_applicable
+        _witness_decoupled = _spec_witnesses_on and _decoupled_requested and not _decoupled_ignored
+        _done_deferral_on = os.environ.get("STATEFRAME_DONE_DEFERRAL", "off").strip().lower() == "on"
         _SPEC_TASK_OBLIGATIONS.set(_spec_obligations_on)
         _spec_ledger = None
         _witness_state: dict[str, object] | None = None
@@ -12603,6 +13103,7 @@ def work(d, *, resume=None):
             multi_file=multifile, edit_contract=_edit_contract, workspace=continuation_workspace, resume=resume,
             startup_schema_budget=_agent_tools.startup_schema_budget if _agent_tools is not None else None)
         measurement.stateframe_spec_obligations_mode = "on" if _spec_obligations_on else "off"
+        measurement._composed_dispatch_decoys = active_decoy_names
         if _report_chronology is not None:
             bolt._report_chronology = _report_chronology
         _migration_site_partition = migration_site_partition_enabled()
@@ -12680,6 +13181,8 @@ def work(d, *, resume=None):
             journal consumer reads. The clean Stage 6 manifest block still runs after finish(); while it
             is pending for this run the fact stays with the post-finish path (manifest_written is unknown).
             """
+            if _testmaker_enabled():
+                _finish_testmaker(measurement)
             manifest_pending = (bool(d.get("_bridge_capture"))
                                 and done_accepted(measurement)
                                 and measurement.system_outcome is None
@@ -12747,6 +13250,14 @@ def work(d, *, resume=None):
                 pass
             raise
         _wiring_journal.flush(measurement.journal)
+        _xc_load_on = _mg_enabled(os.environ.get("STATEFRAME_XC_LOAD", "off"))
+        _xc_smoke_on = _mg_enabled(os.environ.get("STATEFRAME_XC_SMOKE", "off"))
+        if (_xc_load_on or _xc_smoke_on) and getattr(measurement, "_xc_checks", None) is None:
+            with suppress(Exception):  # XC evidence is advisory
+                from kernel_xc_deliver import RunChecks
+
+                measurement._xc_checks = RunChecks(
+                    measurement, root, bolt.task_row, load=_xc_load_on, smoke=_xc_smoke_on)
         if _hook_wiring_for_run is not None:
             _hook_wiring_for_run.bind(root, d, baseline_tests, _shell, measurement)
             _hook_wiring_for_run.agent_tools = _agent_tools
@@ -12765,40 +13276,14 @@ def work(d, *, resume=None):
         measurement.decision_budget = _budget
         measurement.continuation_limits = _budget
         def _decide2_choice(body, *, side_call_contract=None):
-            """Return the captured provider choice, including the finish reason."""
-            from kernel_measurement import RequestCapture
-            from kernel_pilot import charge
-
-            charge("model_calls", "DECIDE2 host decision checkpoint")
-            capture = RequestCapture(
-                measurement.journal,
-                getattr(measurement.owner, "current_step", 0),
-                measurement.snapshot_id,
-                call_purpose="decide2",
-                endpoint_profile=getattr(measurement, "endpoint_profile", None),
-            )
-            from kernel_request_kind import bind_auxiliary
-            bind_auxiliary(capture, "decide2")
-            body = dict(body)
-            if _frame_routes.ROUTES_ACTIVE:
-                from kernel_frame_routes import apply_body, resolve
-                capture.frame_route = resolve("decide2")
-                capture._tokenize_endpoint = str(capture.frame_route.settings.get("tokenizer")
-                                                 or capture.frame_route.settings["endpoint"])
-                capture.route_deadline = time.monotonic() + float(
-                    capture.frame_route.settings.get("timeout_s") or 1800)
-                apply_body(body, capture.frame_route, default_endpoint=API)
-            return capture.send(body, API, KEY, side_call_contract=side_call_contract)
+            return _capture_decide2_choice(
+                measurement, body, API, KEY, side_call_contract=side_call_contract)
 
         def _decide2_provider(body, *, side_call_contract=None):
             from collections.abc import Mapping as _Mapping
             choice = _decide2_length_retry(
                 _decide2_choice, body, measurement.journal, side_call_contract=side_call_contract)
-            if isinstance(choice, _Mapping):
-                message = choice.get("message")
-                if isinstance(message, _Mapping):
-                    return message.get("content") or message.get("reasoning_content") or choice
-            return choice
+            return _decide2_provider_result(choice)
 
         measurement.decide2_provider = _decide2_provider
         if resume is None:
@@ -13795,6 +14280,9 @@ def work(d, *, resume=None):
                 sys.modules["kernel_mutate_runtime"].rebind_after_checkpoint()
             except Exception as _error:  # noqa: BLE001 - a failed rebind must fall back to replay
                 _kernel_checkpoint.refuse_restored_setup(POC.parent, _error)
+        if _decoupled_ignored and not (_checkpoint_restored or resume is not None):
+            measurement.journal.emit(
+                "witness_decoupled_ignored", reason="spec obligations on", dispatch=False)
         if _spec_obligations_on or _spec_witnesses_on:
             try:
                 _spec_runtime = measurement
@@ -13804,38 +14292,59 @@ def work(d, *, resume=None):
                     # Extraction uses append(kind, **fields), while the live measurement
                     # journal exposes emit(). Keep this adapter local to initialization.
                     _spec_runtime = _SpecRuntimeView(measurement)
-                _spec_ledger = _spec_obligation_state(measurement)
-                if _spec_ledger is None and not _checkpoint_restored:
-                    _spec_ledger = _initialize_spec_obligations(
-                        d, pathlib.Path(root), _spec_runtime, _decide2_provider,
-                        enabled=True)
-                elif _spec_ledger is None:
-                    _journal_obligation_gate_error(
-                        measurement.journal,
-                        RuntimeError("restored checkpoint has no obligation ledger state"),
-                    )
-                if _spec_ledger is not None and _spec_obligations_on:
-                    _refresh_spec_obligations(
-                        d, pathlib.Path(root), bolt, measurement, frame_messages=(msgs,))
-                    _spec_gate_state = getattr(measurement, "_spec_obligation_gate_state", None)
-                    if not _spec_gate_state:
-                        from kernel_spec_done import gate_snapshot
+                _witness_spec = str(d.get("_bridge_ordinary_brief") or d.get("msg")
+                                    or d.get("symptom") or "")
+                _witness_resuming = _checkpoint_restored or resume is not None
+                _witness_obligations = None
+                if _witness_decoupled:
+                    _witness_starter_revision = None
+                    _witness_obligations = ()
+                    if not _witness_resuming:
+                        from kernel_green_lock import _product_revision
 
-                        _spec_gate = gate_snapshot(
-                            _spec_ledger, {},
-                            measurement.journal if _checkpoint_restored or resume is not None else None,
+                        _witness_starter_revision = _product_revision(measurement.binding())
+                        _extracted_witness_rows = _extract_spec_obligation_rows(
+                            _witness_spec, pathlib.Path(root), _spec_runtime, _decide2_provider)
+                        _witness_obligations = tuple(
+                            value for row in _extracted_witness_rows
+                            if (value := _spec_value(row)) is not None)
+                else:
+                    _spec_ledger = _spec_obligation_state(measurement)
+                    if _spec_ledger is None and not _checkpoint_restored:
+                        _spec_ledger = _initialize_spec_obligations(
+                            d, pathlib.Path(root), _spec_runtime, _decide2_provider,
+                            enabled=True)
+                    elif _spec_ledger is None:
+                        _journal_obligation_gate_error(
+                            measurement.journal,
+                            RuntimeError("restored checkpoint has no obligation ledger state"),
                         )
-                        measurement._spec_obligation_gate_state = {
-                            "marker": _spec_gate.marker, "refusals": _spec_gate.refusals,
-                        }
-                if _spec_ledger is not None and _spec_witnesses_on:
-                    _witness_spec = str(d.get("_bridge_ordinary_brief") or d.get("msg")
-                                        or d.get("symptom") or "")
+                    if _spec_ledger is not None and _spec_obligations_on:
+                        _refresh_spec_obligations(
+                            d, pathlib.Path(root), bolt, measurement, frame_messages=(msgs,))
+                        _spec_gate_state = getattr(measurement, "_spec_obligation_gate_state", None)
+                        if not _spec_gate_state:
+                            from kernel_spec_done import gate_snapshot
+
+                            _spec_gate = gate_snapshot(
+                                _spec_ledger, {},
+                                measurement.journal if _checkpoint_restored or resume is not None else None,
+                            )
+                            measurement._spec_obligation_gate_state = {
+                                "marker": _spec_gate.marker, "refusals": _spec_gate.refusals,
+                            }
+                    if _spec_witnesses_on and _spec_ledger is not None:
+                        _witness_obligations = _spec_obligations_from_ledger(
+                            _spec_ledger, getattr(measurement, "_spec_obligations_extracted", ()))
+                if _witness_obligations is not None:
                     _witness_state, _witness_journal = _enroll_blind_witnesses(
-                        measurement, _spec_obligations_from_ledger(
-                            _spec_ledger, getattr(measurement, "_spec_obligations_extracted", ())),
-                        pathlib.Path(root), _witness_spec,
-                        resuming=_checkpoint_restored or resume is not None)
+                        measurement, _witness_obligations, pathlib.Path(root), _witness_spec,
+                        resuming=_witness_resuming)
+                    if _witness_decoupled and not _witness_resuming:
+                        _witness_state["starter_product_revision"] = _witness_starter_revision
+                    if (_done_deferral_on and not _witness_resuming
+                            and not (_witness_decoupled or _spec_obligations_on)):
+                        _witness_state["hold_proactive_reds"] = True
                     try:
                         _witness_window = int(os.environ.get(
                             "STATEFRAME_CONTEXT_TOKENS", "65536"))
@@ -13849,7 +14358,7 @@ def work(d, *, resume=None):
                     _witness_initialization_failed = True
         if _spec_obligations_on or _spec_witnesses_on or hasattr(measurement, "_spec_obligation_done_gate_on"):
             measurement._spec_obligation_done_gate_on = _spec_obligations_on
-            measurement._spec_witness_done_gate_on = _spec_witnesses_on
+            measurement._spec_witness_done_gate_on = _spec_witnesses_on and not _witness_decoupled
             measurement._blind_witness_initialization_failed = _witness_initialization_failed
         if os.environ.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off").strip().lower() == "on":
             if _checkpoint_restored:
@@ -13884,6 +14393,8 @@ def work(d, *, resume=None):
         from kernel_read_receipts import begin_read_attempt, finish_pending as _finish_read_attempt
         _limit_partial_submission = False
         _boundary_live_recovery_pending = None
+        _testmaker_on = _testmaker_enabled()
+        _visible_no_break_on = _visible_no_break_enabled()
         _jit_coverage_on = os.environ.get("STATEFRAME_JIT_COVERAGE", "off").strip().lower() == "on"
         if _jit_coverage_on:
             from kernel_jit_untouched import fire_coverage as _fire_jit_coverage
@@ -13925,12 +14436,28 @@ def work(d, *, resume=None):
             if _repeat_active is not None and _repeat_append_from is not None:
                 _finish_repeat_delivery(msgs, _repeat_live_tags, _repeat_active, _repeat_append_from)
             _repeat_append_from = None
+            if _witness_state is not None and _witness_state.get("hold_proactive_reds"):
+                from kernel_green_lock import current_public_verdict_is_green
+
+                if current_public_verdict_is_green(measurement):
+                    _witness_state.pop("hold_proactive_reds")
+            if (_witness_decoupled and _witness_state is not None
+                    and "authoring_green_revision" not in _witness_state
+                    and (_green_revision := _first_witness_green_revision(
+                        measurement, _witness_state.get("starter_product_revision"))) is not None):
+                _witness_state["authoring_green_revision"] = _green_revision
             if (_spec_witnesses_on and not _witness_initialization_failed
                     and _witness_state is not None and _witness_journal is not None
+                    and (not _witness_decoupled or "authoring_green_revision" in _witness_state)
                     and (_pre_authoring_binding := _start_blind_witness_wave(
                         measurement, _witness_state, step=step, spec_text=_witness_spec,
                         native_batch=native_batch, messages=msgs)) is not None):
                 try:
+                    if _witness_decoupled and "authoring_started" not in _witness_state:
+                        measurement.journal.emit(
+                            "witness_authoring_started", step=step,
+                            revision=_witness_state["authoring_green_revision"], dispatch=False)
+                        _witness_state["authoring_started"] = True
                     _authored_witnesses = _advance_blind_witness_authoring(
                         _witness_state, _witness_journal, step=step, spec_text=_witness_spec,
                         root=pathlib.Path(root), choice=_decide2_choice,
@@ -13944,6 +14471,47 @@ def work(d, *, resume=None):
                     if _authored_witnesses:
                         _bind_blind_witness_writes(
                             measurement, _pre_authoring_binding, _witness_state, _authored_witnesses)
+            _visible_revision = (_visible_no_break_revision(measurement, pathlib.Path(root), d)
+                                 if _visible_no_break_on else None)
+            _execute_witnesses = (_witness_decoupled or _route_witness_atoms
+                                  or (_done_deferral_on and _spec_witnesses_on))
+            if _visible_revision is not None or _execute_witnesses:
+                from kernel_blind_witness import witness_paths
+                from kernel_witness_execution import execute_current
+
+                _step_witness_state = getattr(measurement, "_blind_witness_state", None)
+                if _visible_revision is not None:
+                    from kernel_visible_regression import recheck_nodes
+
+                    execute_current(
+                        pathlib.Path(root), _step_witness_state, measurement.journal,
+                        visible_recheck=_visible_revision,
+                        run_witnesses=_execute_witnesses,
+                        visible_check=functools.partial(
+                            recheck_nodes, measurement,
+                            _step_witness_state["visible_no_break"]["nodes"], _visible_revision[1],
+                            functools.partial(
+                                _check_visible_nodes, pathlib.Path(root), fn, d, revision=_visible_revision[1]),
+                        ),
+                    )
+                elif _step_witness_state is not None and (
+                    atom_checks(_step_witness_state) or witness_paths(_step_witness_state)
+                ):
+                    execute_current(
+                        pathlib.Path(root), _step_witness_state, measurement.journal,
+                        visible_check=lambda state=_step_witness_state: _check_witness_repair_public(
+                            measurement, state, pathlib.Path(root), fn, d),
+                    )
+            if _testmaker_on:
+                _testmaker_admitted = _run_testmaker(
+                    measurement, d, brief, root, API, KEY, trigger="green", boundary=step)
+                if _testmaker_admitted and _route_witness_atoms:
+                    _step_witness_state = measurement._blind_witness_state
+                    execute_current(
+                        pathlib.Path(root), _step_witness_state, measurement.journal,
+                        visible_check=lambda state=_step_witness_state: _check_witness_repair_public(
+                            measurement, state, pathlib.Path(root), fn, d),
+                    )
             if _spec_obligations_on and _spec_obligation_state(measurement) is not None:
                 try:
                     _refresh_spec_obligations(
@@ -13951,13 +14519,12 @@ def work(d, *, resume=None):
                 except Exception as _error:  # noqa: BLE001 - retain last verified frame on refresh failure
                     _journal_obligation_gate_error(measurement.journal, _error)
             if os.environ.get("STATEFRAME_REQUIREMENT_RECHECK", "off").strip().lower() in {"clauses", "clauses_diff"}:
-                # First visible-green step after a product change: one requirement check per run, persisted in msgs.
+                # First visible-green step after a product change queues the requirement check for solver requests.
                 from kernel_requirement_recheck import green_check as _requirement_green_check
                 _requirement_green_text = _requirement_green_check(
                     measurement, d, _remaining_budget_units(),
                     root=pathlib.Path(root) if root is not None else None,
                     initial_sources=locals().get("_initial_product_sources"))
-                # A fired check is carried on the next provider requests by the final wire (append_on_wire).
             if _jit_coverage_on:
                 _fire_jit_coverage(measurement, d, brief, root, trigger="green")
             elif os.environ.get("STATEFRAME_JIT_UNTOUCHED", "off").strip().lower() == "on":
@@ -14377,12 +14944,27 @@ def work(d, *, resume=None):
                     _checkpoint_state[_EDIT_REPAIR_KEY] = _edit_repair_ledger
                 checkpoint(measurement, _uncapped_messages, _checkpoint_state)
             _provider_request = not (native_batch is not None and native_batch.pending)
+            if _provider_request and (xc := getattr(measurement, "_xc_checks", None)) is not None:
+                with suppress(Exception):  # XC evidence is advisory
+                    xc.offer_due(step)
             if (_jit_coverage_on and _provider_request
                     and (reached(_loop_limit, step + 1) or _budget.model_decisions_remaining == 1
                          or (_budget_mode == "response" and _budget.tool_attempts_remaining == 1))):
                 # Queue before request preparation while the final funded solver turn
                 # can still carry the block. Batch continuations do not call the model.
                 _fire_jit_coverage(measurement, d, brief, root, trigger="limit")
+            if (_testmaker_on and _provider_request
+                    and (reached(_loop_limit, step + 1) or _budget.model_decisions_remaining == 1
+                         or (_budget_mode == "response" and _budget.tool_attempts_remaining == 1))):
+                _testmaker_admitted = _run_testmaker(
+                    measurement, d, brief, root, API, KEY, trigger="limit", boundary=step)
+                if _testmaker_admitted and _route_witness_atoms:
+                    _step_witness_state = measurement._blind_witness_state
+                    execute_current(
+                        pathlib.Path(root), _step_witness_state, measurement.journal,
+                        visible_check=lambda state=_step_witness_state: _check_witness_repair_public(
+                            measurement, state, pathlib.Path(root), fn, d),
+                    )
             _green_then_exhaust_boundary = (
                 _provider_request
                 and _budget_mode == "response"
@@ -14717,7 +15299,8 @@ def work(d, *, resume=None):
             _primary_tools = _request_tools
             _primary_prepare_attempts = 0
             _early_witness_observation = None
-            if (_provider_request and _spec_witnesses_on and not _witness_initialization_failed
+            if (_provider_request and _spec_witnesses_on and not (_witness_decoupled or _route_witness_atoms)
+                    and not _witness_initialization_failed
                     and _witness_state is not None
                     and getattr(measurement, "stateframe_get_sure_mode", "off") == "on"):
                 from kernel_early_witness import early_witness_note
@@ -15720,7 +16303,10 @@ def work(d, *, resume=None):
                             continue
                         _active_menu_capture = getattr(measurement, "_active_capture", None)
                         _menu_request_id = getattr(_active_menu_capture, "request_id", None)
-                        from kernel_completion_owner import request_menu_action_admissible
+                        from kernel_completion_owner import (
+                            callable_action_names,
+                            request_menu_action_admissible,
+                        )
                         _bootstrap_action = _minimal_launch and (
                             step == 0 or (
                                 native_batch is not None and native_batch.origin is not None
@@ -15731,11 +16317,28 @@ def work(d, *, resume=None):
                         if _bootstrap_action:
                             from kernel_turn_launch import allows_navigation
                             _bootstrap_refusal = not allows_navigation(_name)
-                        if _bootstrap_refusal or not request_menu_action_admissible(
-                                measurement, _name, _menu_request_id):
-                            _menu_refusal = (
-                                "[kernel-menu] This action is not available in the "
-                                "current request. Choose one of the offered actions.")
+                        _unhandled_for_run = (
+                            _name in getattr(measurement, "_composed_unhandled_tools", ())
+                            and not composed_dispatchable(_name, measurement)
+                        )
+                        _non_owner_menu_refusal = (
+                            _unhandled_for_run
+                            or (_name == "obligations"
+                                and not spec_obligations_dispatchable(measurement))
+                            or _bootstrap_refusal
+                        )
+                        if (_non_owner_menu_refusal or not request_menu_action_admissible(
+                                    measurement, _name, _menu_request_id)):
+                            from kernel_stable_tool_head import menu_availability_tail_enabled
+
+                            if menu_availability_tail_enabled():
+                                _menu_refusal = (
+                                    "[kernel-menu] This action is unavailable under this turn's "
+                                    "tool authority. Choose a callable action from the current menu.")
+                            else:
+                                _menu_refusal = (
+                                    "[kernel-menu] This action is not available in the "
+                                    "current request. Choose one of the offered actions.")
                             measurement.journal.emit(
                                 "owner_menu_dispatch_refused",
                                 producer="kernel_completion_owner",
@@ -15743,6 +16346,21 @@ def work(d, *, resume=None):
                                 tool_name=_name,
                                 dispatch=False,
                             )
+                            if (not _non_owner_menu_refusal and _provider_request
+                                    and native_batch is not None and _menu_request_id is not None
+                                    and native_batch.origin == _menu_request_id):
+                                # A stable tool head can list a registered action the
+                                # owner withheld from this request's callable menu.
+                                _owner_contract = getattr(
+                                    _active_menu_capture, "request_action_contract", None)
+                                if (isinstance(_owner_contract, Mapping)
+                                        and _owner_contract.get("request_id") == _menu_request_id
+                                        and _name in _owner_contract.get("advertised_actions", ())
+                                        and _name not in (callable_action_names(_owner_contract) or ())
+                                        and composed_dispatchable(_name, measurement)):
+                                    bolt.receipt(
+                                        "gate", _name, _name, "REFUSED_PREDISPATCH", _menu_refusal,
+                                    )
                             measurement.observe(_name, _menu_refusal)
                             msgs.append(_tool_reply_for_call(msgs, tool_call_id, _menu_refusal))
                             continue
@@ -16602,6 +17220,9 @@ def work(d, *, resume=None):
                                 _obs += _jit_clause_tail(measurement, d, brief, root, "file_create",
                                                          _create_rel, str(_args.get("content") or ""))
                                 _offer_micrograph_after_write(measurement, d, brief, root, "file_create", _fc)
+                                if (xc := getattr(measurement, "_xc_checks", None)) is not None:
+                                    with suppress(Exception):  # XC evidence is advisory
+                                        xc.on_product_write(_create_rel, step)
                             msgs.append(_tool_reply_for_call(msgs, tool_call_id_fc, _obs))
                             with (_results_dir() /
                                   f"react_live{os.environ.get('REACT_TAG', '')}.log"
@@ -16694,7 +17315,7 @@ def work(d, *, resume=None):
                         elif _name == "dependency_fact":
                             line = "dependency_fact"
                             tool_dependency_fact_args = dict(_args)
-                        elif _name == "obligations" and _spec_obligations_on:
+                        elif _name == "obligations" and spec_obligations_dispatchable(measurement):
                             line = "obligations"
                         elif (_name == "dispute_check"
                               and _runner_dispatchable(_name, runtime=measurement)):
@@ -18155,6 +18776,22 @@ def work(d, *, resume=None):
                         break
                     continue
             if line.startswith("done"):
+                if _done_deferral_on:
+                    import kernel_done_deferral
+
+                    deferred = kernel_done_deferral.decide(measurement, measurement.journal)
+                    if deferred is not None:
+                        observation = (kernel_done_deferral.RED_NOTICE if deferred["reds"]
+                                       else kernel_done_deferral.CLAUSE_NOTICE)
+                        measurement.observe("done", observation)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, observation, no_id_role="user",
+                            outcome=_ToolReplyOutcome.NO_OP,
+                        ))
+                        continue
+                if (xc := getattr(measurement, "_xc_checks", None)) is not None:
+                    with suppress(Exception):  # XC evidence is advisory
+                        xc.on_done(step)
                 if (os.environ.get("STATEFRAME_FINAL_DELIVERY_IMPORT", "off").strip().lower() in {
                         "on", "1", "true", "yes"}
                         or os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
@@ -18192,6 +18829,8 @@ def work(d, *, resume=None):
                     measurement.observe(line, observation)
                     msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
                     continue
+                if _testmaker_on:
+                    _run_testmaker(measurement, d, brief, root, API, KEY, trigger="done", boundary=step)
                 from kernel_done_is_submit_authority import (
                     enabled as done_submit_enabled,
                     ownerless_early_done_refusal,
@@ -18374,7 +19013,9 @@ def work(d, *, resume=None):
                     _witness_ok = True
                     _witness_open_ids: tuple[str, ...] = ()
                     _witness_why = ""
-                    if _spec_witnesses_on:
+                    if _witness_decoupled:
+                        _record_decoupled_witness_done(_witness_state, measurement.journal)
+                    elif _spec_witnesses_on:
                         (
                             _witness_result,
                             _witness_ok,
@@ -18929,7 +19570,9 @@ def work(d, *, resume=None):
                 _witness_ok = True
                 _witness_open_ids: tuple[str, ...] = ()
                 _witness_why = ""
-                if _spec_witnesses_on and ok_finish:
+                if _witness_decoupled:
+                    _record_decoupled_witness_done(_witness_state, measurement.journal)
+                elif _spec_witnesses_on and ok_finish:
                     (
                         _witness_result,
                         _witness_ok,
@@ -20479,17 +21122,19 @@ def work(d, *, resume=None):
                 _spec_scope = (_spec_execution_scope(
                     root, fn, rest, _test_selectors, multifile=multifile)
                     if _spec_obligations_on else ())
+                from kernel_check_receipts import (
+                    SETUP_FAILURE_PHASES,
+                    check_failure_phases,
+                )
+                from kernel_check_truth_adapter import receipt_ids, receipts_since
+                _test_check_ids = receipt_ids(measurement)
                 _sure_check_ids = None
                 if (getattr(measurement, "stateframe_get_sure_mode", "off") == "on"
                         and d.get("runner_kind") != "generic"):
-                    from kernel_check_truth_adapter import receipt_ids
-                    _sure_check_ids = receipt_ids(measurement)
+                    _sure_check_ids = _test_check_ids
                 _witness_check_ids = None
                 if isinstance(getattr(measurement, "_blind_witness_state", None), Mapping):
-                    from kernel_check_truth_adapter import receipt_ids
-                    _witness_check_ids = (
-                        receipt_ids(measurement) if _sure_check_ids is None else _sure_check_ids
-                    )
+                    _witness_check_ids = _test_check_ids
                 _check_options = {}
                 if d.get("runner_kind") == "generic":
                     from kernel_generic_check import cause_excerpt_enabled
@@ -20502,6 +21147,9 @@ def work(d, *, resume=None):
                     else:
                         obs = run_tests(root, fn, rest or None, d["rel"], row=d, **_check_options)
                         _test_codes = None
+                _test_failure_phases = check_failure_phases(receipts_since(measurement, _test_check_ids))
+                _test_setup_only = bool(_test_failure_phases) and SETUP_FAILURE_PHASES.issuperset(
+                    _test_failure_phases)
                 _witness_collection_only = (
                     _witness_check_ids is not None
                     and _host_witness_collection_only(measurement, _witness_check_ids)
@@ -20565,7 +21213,8 @@ def work(d, *, resume=None):
                     gate_and_advance(bolt, root, plain_observation, evidence=_unit_gate_observation)
                     refresh_coalesced_plan(bolt, msgs)
                 _sig = None
-                _product_pytest_red = bolt.last_test_exit == 1 and not _witness_collection_only
+                _product_pytest_red = bolt.last_test_exit == 1 and not (
+                    _witness_collection_only or _test_setup_only)
                 if _product_pytest_red:
                     try:
                         import tracebacks as _tb0
@@ -20579,7 +21228,7 @@ def work(d, *, resume=None):
                 # (new edge, or loop-ban) is delivered same-turn via the pending slot.
                 _host_refused = obs.startswith(HOST_REFUSED_PREFIX)
                 if (getattr(bolt, "pivot", None) is not None
-                        and not (_host_refused or _witness_collection_only)):
+                        and not (_host_refused or _witness_collection_only or _test_setup_only)):
                     try:
                         _pvo = bolt.pivot.observe({
                             "kind": "test",
@@ -20685,7 +21334,8 @@ def work(d, *, resume=None):
                     run_test_result_class = scoped_result_class(run_test_result_class, False)
                 bolt.receipt("test", rest or "bare-run", rest or "bare",
                              run_test_result_class,
-                             anchor=_anch, test_output=obs)
+                             anchor=_anch, test_output=obs,
+                             **({"failure_phases": _test_failure_phases} if _test_failure_phases else {}))
                 if _spec_obligations_on and getattr(bolt, "_receipts", None):
                     _spec_receipt = bolt._receipts[-1]
                     _spec_receipt["selector_scope"] = list(_spec_scope)
@@ -21462,6 +22112,9 @@ def work(d, *, resume=None):
                 delivered_obs += _jit_clause_tail(measurement, d, brief, root, "edit", line[5:],
                                                   (locals().get("tool_str_args") or ("", ""))[1])
                 _offer_micrograph_after_write(measurement, d, brief, root, "edit", p)
+                if (xc := getattr(measurement, "_xc_checks", None)) is not None:
+                    with suppress(Exception):  # XC evidence is advisory
+                        xc.on_product_write(p.relative_to(root).as_posix(), step)
             msgs.append(_tool_reply_for_call(msgs, tool_call_id, delivered_obs,
                                              outcome=_outcome, receipt=_receipt) if tool_call_id
                         else {"role": "user", "content": delivered_obs})
@@ -21564,6 +22217,9 @@ def work(d, *, resume=None):
                                    and not done_accepted(measurement)))
         _finish_read_attempt(measurement)
 
+        if _testmaker_on:
+            # The last tool can establish green or exhaust the run between requests.
+            _run_testmaker(measurement, d, brief, root, API, KEY, trigger="limit")
         if _hook_wiring_for_run is not None and _pending_hook_action is not None:
             _hook_name, _hook_args, _hook_call_id, _hook_toolcall = _pending_hook_action
             _hook_reply = (_native_hook_reply(msgs, _hook_call_id, _repeat_active)
@@ -21786,6 +22442,9 @@ def work(d, *, resume=None):
 
         if submission_pending(measurement):
             from kernel_done_is_submit_authority import submit_done
+            if (xc := getattr(measurement, "_xc_checks", None)) is not None:
+                with suppress(Exception):  # XC evidence is advisory
+                    xc.on_done(bolt.current_step)
             try:
                 coverage_context = getattr(measurement, "_partial_done_coverage", None)
                 if coverage_context is not None:
@@ -22455,6 +23114,8 @@ def work(d, *, resume=None):
         return _attach_env_receipt(outcome, measurement)
     finally:
         try:
+            if locals().get("_testmaker_on") and measurement is not None:
+                _finish_testmaker(measurement)
             _messages = locals().get('msgs')
             try:
                 finish_native_batch_transcript(_messages)

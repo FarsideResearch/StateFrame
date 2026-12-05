@@ -294,13 +294,16 @@ def test_public_witness_checkpoint_preserves_original_task_and_pending_work(tmp_
         resume.restore_owner_state(SimpleNamespace(stateframe_spec_obligations_mode="on"), manifest)
 
 
-def test_solver_gets_a_turn_between_public_author_groups(tmp_path, monkeypatch):
+@pytest.mark.parametrize("parallelism", [1, 3])
+def test_solver_gets_a_turn_between_public_author_waves(tmp_path, monkeypatch, parallelism):
     from stateframe.engine.probes import react_repair
     from stateframe.engine import kernel_blind_witness as witness
 
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
-    task = "1. Preserve totals.\n2. Preserve names."
-    rows = [dict(_row(clause=str(i)), id=f"O{i}") for i in (1, 2)]
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", str(parallelism))
+    group_count = parallelism + 1
+    task = "\n".join(f"{i}. Preserve value {i}." for i in range(1, group_count + 1))
+    rows = [dict(_row(clause=str(i)), id=f"O{i}") for i in range(1, group_count + 1)]
     state, journal = react_repair._enroll_blind_witnesses(
         SimpleNamespace(journal=None), rows, tmp_path, task, resuming=False)
     calls = []
@@ -310,11 +313,11 @@ def test_solver_gets_a_turn_between_public_author_groups(tmp_path, monkeypatch):
     monkeypatch.setattr(react_repair, "_blind_witness_author_side_call", author)
     opts = dict(spec_text=task, root=tmp_path, choice=None, window=4096, cap=512)
     react_repair._advance_blind_witness_authoring(state, journal, step=1, **opts)
-    assert witness.pending_witness_ids(state["author_schedule"]) == ["O2"]
+    assert witness.pending_witness_ids(state["author_schedule"]) == [f"O{group_count}"]
     react_repair._advance_blind_witness_authoring(state, journal, step=1, **opts)
-    assert len(calls) == 1
+    assert len(calls) == parallelism
     react_repair._advance_blind_witness_authoring(state, journal, step=2, **opts)
-    assert len(calls) == 2
+    assert len(calls) == group_count
     assert witness.pending_witness_ids(state["author_schedule"]) == []
 
 

@@ -17,6 +17,8 @@ from stateframe import profiles
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOCK_BYTES = 200
+CARD_START = "StateFrame is your current working state."
+LEDGER_OFF_GUIDANCE = "Use the stated evidence actions for task requirements. Do not invent missing meanings."
 
 
 def repeated_blocks(text: str, *, size: int = BLOCK_BYTES) -> list[str]:
@@ -42,9 +44,24 @@ def _system_texts(request: dict) -> list[str]:
     return texts
 
 
-def _apply_profile(monkeypatch, name: str) -> None:
-    for key, value in profiles.load(name).items():
+def _apply_profile(monkeypatch, name: str) -> dict[str, str]:
+    switches = profiles.load(name)
+    for key, value in switches.items():
         monkeypatch.setenv(key, value)
+    return switches
+
+
+def _assert_card(text: str, *, enabled: bool, obligations: bool) -> None:
+    from kernel_harness_card import HARNESS_CARD
+
+    # The opening is shared by all variants, so a stale copy also counts.
+    assert text.count(CARD_START) == int(enabled)
+    if enabled:
+        expected = HARNESS_CARD
+        if not obligations:
+            opening, _, remaining = HARNESS_CARD.split("\n", 2)
+            expected = "\n".join((opening, LEDGER_OFF_GUIDANCE, remaining))
+        assert text.startswith(expected)
 
 
 def test_repeated_blocks_detector_sees_a_duplicate_and_ignores_overlap():
@@ -56,6 +73,7 @@ def test_repeated_blocks_detector_sees_a_duplicate_and_ignores_overlap():
 
 def test_system_prefix_hoists_an_embedded_card_instead_of_duplicating_it(monkeypatch):
     monkeypatch.setenv("STATEFRAME_HARNESS_CARD", "on")
+    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
     from kernel_harness_card import HARNESS_CARD, ensure_system_prefix, system_prefix
 
     embedded = "Do the task.\n" + HARNESS_CARD + "\nMore guidance."
@@ -73,25 +91,35 @@ def test_system_prefix_hoists_an_embedded_card_instead_of_duplicating_it(monkeyp
     assert projected[1] == {"role": "user", "content": "Task: fix it"}
 
 
+def test_ledger_off_replaces_an_embedded_card_without_duplication(monkeypatch):
+    from kernel_harness_card import HARNESS_CARD, system_prefix
+
+    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
+    hoisted = system_prefix("Do the task.\n" + HARNESS_CARD + "\nMore guidance.")
+    _assert_card(hoisted, enabled=True, obligations=False)
+    assert "obligations" not in hoisted.lower()
+    assert hoisted.endswith("Do the task.\nMore guidance.")
+    assert system_prefix(hoisted) == hoisted
+
+
 @pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
 def test_prompt_guidance_carries_no_card_and_the_budget_system_prompt_carries_one(monkeypatch, profile):
-    _apply_profile(monkeypatch, profile)
+    switches = _apply_profile(monkeypatch, profile)
     from kernel_frame_budget import compact_system_prompt, prompt_guidance
-    from kernel_harness_card import HARNESS_CARD, enabled
 
     guidance = prompt_guidance("v3")
-    assert HARNESS_CARD not in guidance
+    _assert_card(guidance, enabled=False, obligations=False)
     assert "You are a careful workspace editor." in guidance
-    assert compact_system_prompt("g0").count(HARNESS_CARD) == (1 if enabled() else 0)
+    _assert_card(compact_system_prompt("g0"), enabled=switches.get("STATEFRAME_HARNESS_CARD") == "on",
+                 obligations=switches.get("STATEFRAME_SPEC_OBLIGATIONS") == "on")
 
 
 @pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
 def test_operating_instructions_through_frame_hygiene_hold_one_card(monkeypatch, profile):
     """The shipped system prompt, after the final presentation projection, has one card."""
-    _apply_profile(monkeypatch, profile)
+    switches = _apply_profile(monkeypatch, profile)
     from kernel_entry_authority import operating_instructions_for_ticket
     from kernel_frame_hygiene import project_messages
-    from kernel_harness_card import HARNESS_CARD, enabled
 
     system = operating_instructions_for_ticket("Fix the pricing code so the tests pass.", None)
     prepared = project_messages([
@@ -99,9 +127,8 @@ def test_operating_instructions_through_frame_hygiene_hold_one_card(monkeypatch,
         {"role": "user", "content": "Task: Fix the pricing code so the tests pass."},
     ])
     joined = "\n".join(_system_texts({"messages": prepared}))
-    assert joined.count(HARNESS_CARD) == (1 if enabled() else 0)
-    if enabled():
-        assert joined.startswith(HARNESS_CARD)
+    _assert_card(joined, enabled=switches.get("STATEFRAME_HARNESS_CARD") == "on",
+                 obligations=switches.get("STATEFRAME_SPEC_OBLIGATIONS") == "on")
     assert repeated_blocks(joined) == []
 
 
@@ -132,8 +159,6 @@ def _scripted_requests(monkeypatch, work: Path, profile: str) -> list[dict]:
 @pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
 def test_shipped_requests_never_repeat_a_block_inside_the_system_message(tmp_path, monkeypatch, profile):
     """Class killer: no 200-byte block appears twice in any request's system message."""
-    from kernel_harness_card import HARNESS_CARD
-
     requests = _scripted_requests(monkeypatch, tmp_path / profile, profile)
     assert requests, "scripted run produced no requests"
     card_on = profiles.load(profile).get("STATEFRAME_HARNESS_CARD", "off") == "on"
@@ -141,6 +166,5 @@ def test_shipped_requests_never_repeat_a_block_inside_the_system_message(tmp_pat
         joined = "\n".join(_system_texts(request))
         repeats = repeated_blocks(joined)
         assert repeats == [], f"request {index}: repeated system block(s): {repeats[:1]!r}"
-        assert joined.count(HARNESS_CARD) == (1 if card_on else 0), f"request {index}"
-        if card_on:
-            assert joined.startswith(HARNESS_CARD), f"request {index}: card is not the prefix"
+        # The scripted task has just one requirement and gets no spec ledger.
+        _assert_card(joined, enabled=card_on, obligations=False)

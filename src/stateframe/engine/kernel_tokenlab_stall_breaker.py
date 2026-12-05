@@ -35,6 +35,7 @@ STALLWIRE_MODE_ENV = "STATEFRAME_TOKENLAB_STALLWIRE"
 STALLWIRE_K_ENV = "STATEFRAME_TOKENLAB_STALLWIRE_K"
 STALLWIRE_SCHEMA = "stateframe-stallwire/1"
 STALLWIRE_EVENT = "tokenlab_stallwire_detected"
+STALLWIRE_NOTICE_PREFIX = "[STALLWIRE] "
 STALLWIRE_MENU_EVENT = "tokenlab_stallwire_menu_projected"
 STALLWIRE_PROBE_EVENT = "tokenlab_stallwire_probe_suppressed"
 _STALLWIRE_TRUTHY = frozenset({"1", "on", "true", "yes"})
@@ -677,7 +678,7 @@ class StallWireSignal:
         target = f"{self.implicated_path}::{self.implicated_symbol}" \
             if self.implicated_path else "the implicated source symbol"
         return (
-            f"[STALLWIRE] last failing assertion/output: {failure}; "
+            f"{STALLWIRE_NOTICE_PREFIX}last failing assertion/output: {failure}; "
             f"implicates {target}; edit is the next legal action. "
             "Diagnose the root cause, then use edit or str_replace now."
         )

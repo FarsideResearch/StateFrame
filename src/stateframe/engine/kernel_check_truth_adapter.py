@@ -295,6 +295,8 @@ def handoff_automatic_result(
             status = raw_outcome or _status_from_exit(code)
         typed = child.get("typed_observation")
         typed_observation = typed if isinstance(typed, Mapping) else None
+        if "failure_phases" in child:
+            typed_observation = dict(typed_observation or {}, failure_phases=child["failure_phases"])
         row = record_native_observation(
             runtime,
             execution_id=execution_id,
@@ -306,7 +308,7 @@ def handoff_automatic_result(
             assertion_context=child.get("assertion_context", ""),
             sequence=child.get("sequence"),
             reached_observation=child.get("reached_observation"),
-            failure_phase=child.get("failure_phase"),
+            failure_phase=child.get("failure_phase", child.get("phase")),
             outcome=raw_outcome,
             exit_code=code,
             collected_tests=child.get("collected_tests"),

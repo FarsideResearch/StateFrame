@@ -6893,6 +6893,7 @@ class StateFrameRuntime:
                          self.journal.manifest.get(
                              "tenant_identity", "UNKNOWN_TENANT"))}
         else:
+            from kernel_context_scope import scope_binding_value
             value = {"artifact": (digest(self.target.read_bytes().hex())
                                    if self.target is not None and self.target.exists() else MISSING),
                      "environment": self.journal.manifest["environment_revision"],
@@ -6900,8 +6901,10 @@ class StateFrameRuntime:
                          "test_harness_revision", "UNKNOWN_HARNESS"),
                      "policy_identity": self.journal.manifest.get(
                          "policy_identity", self.journal.manifest.get("policy_revision", "UNKNOWN_POLICY")),
+                     # A bound scope is projected to its stable text (the OFF path keeps None).
                      "authorization_scope": self.journal.manifest.get(
-                         "authorization_scope", getattr(self, "context_scope", "UNKNOWN_SCOPE")),
+                         "authorization_scope", scope_binding_value(
+                             getattr(self, "context_scope", "UNKNOWN_SCOPE"))),
                      "tenant_identity": self.journal.manifest.get(
                          "tenant_identity", self.journal.manifest.get("tenant_id", "UNKNOWN_TENANT"))}
         # The frozen recipe belongs to the unit, not to a check having run: bind it before the
@@ -26276,29 +26279,62 @@ class StateFrameRuntime:
             from kernel_jit_clearing_lines import append_lines
             prepared = append_lines(self, prepared)
             estimate = token_estimate({"messages": prepared, "tools": tools})
-        # CONVERGE owns the one compact unchanged-evidence notice when its
-        # observer fires.  Prefer it over a legacy stall line so diagnostics
-        # remain readable without turning a current RED into a completion veto.
-        mechanism_notice = (
-            getattr(self, "_convergence_notice", None)
-            or getattr(self, "_v46_mechanism_notice", None)
-        )
-        if provider_request and isinstance(mechanism_notice, str) and mechanism_notice:
-            notice_message = {"role": "user", "content": mechanism_notice}
-            candidate_estimate = token_estimate(
-                {"messages": [*prepared, notice_message], "tools": tools})
-            if candidate_estimate <= self.frame_ceiling:
-                prepared.append(notice_message)
-                estimate = candidate_estimate
+        from kernel_wire_delivery import SOLVER_PURPOSES, carry
+
+        call_purpose = (getattr(capture, "call_purpose", None)
+                        or getattr(capture, "model_router_call_purpose", None))
+        if provider_request and call_purpose in SOLVER_PURPOSES:
+            import kernel_v46_mechanism_wiring as mechanism_wiring
+            from kernel_tokenlab_stall_breaker import STALLWIRE_NOTICE_PREFIX
+            from kernel_wire_string_hygiene import sanitize_text
+
+            convergence_carried = False
+            for slot, name, producer in (
+                ("_convergence_notice", "convergence_notice", "kernel_convergence_observer"),
+                ("_v46_mechanism_notice", "v46_mechanism_notice", "kernel_v46_mechanism_wiring"),
+            ):
+                notice = getattr(self, slot, None)
+                if not isinstance(notice, str) or not notice.strip():
+                    continue
+                if (name == "v46_mechanism_notice"
+                        and notice == f"[preflight] {mechanism_wiring.PREFLIGHT_UNKNOWN}"
+                        and not (mechanism_wiring.enabled("premortem")
+                                 or mechanism_wiring.enabled("world_model"))):
+                    # Preserve the historical projection when both preflight switches are off.
+                    notice_message = {"role": "user", "content": notice}
+                    candidate_estimate = token_estimate(
+                        {"messages": [*prepared, notice_message], "tools": tools})
+                    if candidate_estimate > self.frame_ceiling:
+                        continue
+                    prepared.append(notice_message)
+                    estimate = candidate_estimate
+                else:
+                    notice, replacements = sanitize_text(notice.strip())
+                    record_replacements(self.journal, replacements, request_id=capture.request_id)
+                    # CONVERGE owns the unchanged-evidence summary when both producers fire.
+                    if convergence_carried and notice.startswith(STALLWIRE_NOTICE_PREFIX):
+                        self.journal.emit(
+                            "v46_mechanism_notice_superseded", reason="convergence", notice=notice,
+                            request_id=capture.request_id, dispatch=False,
+                        )
+                        setattr(self, slot, None)
+                        continue
+                    # Frame-only assembly folds preparation rows. The carrier budgets each
+                    # notice separately and settles it against the complete submitted text.
+                    if carry(name, notice, request_id=capture.request_id,
+                             producer=producer, notice=notice) is None:
+                        continue
+                    if name == "convergence_notice":
+                        convergence_carried = True
+
                 self.journal.emit(
-                    "v46_mechanism_notice_rendered",
-                    producer="kernel_v46_mechanism_wiring",
-                    notice=mechanism_notice,
+                    f"{name}_rendered",
+                    producer=producer,
+                    notice=notice,
                     request_id=capture.request_id,
                     dispatch=False,
                 )
-            self._v46_mechanism_notice = None
-            self._convergence_notice = None
+                setattr(self, slot, None)
         if (provider_request
                 and getattr(self, "stateframe_lean_presentation_mode", "off") == "on"):
             # This is deliberately last in the presentation pipeline.  The

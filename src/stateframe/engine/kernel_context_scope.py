@@ -181,6 +181,13 @@ class ContextScope:
         self.identity = identity
         self.tools = tools
 
+    def __str__(self) -> str:
+        # Bindings and wire evidence stringify the scope. The grant is the
+        # authorization; the object address would differ on every attempt.
+        return f"{SCHEMA}:{self.identity.grant_id}"
+
+    __repr__ = __str__
+
     def _current(self) -> ScopeIdentity:
         tools = getattr(self.runtime, "_context_scope_tools", self.tools)
         try:
@@ -267,6 +274,11 @@ class ContextScope:
                 "arguments cannot grant, widen, or replace the run, workspace, or permission scope."
             ),
         }
+
+
+def scope_binding_value(value: object) -> object:
+    """Project a bound scope to its stable binding text; other values pass through."""
+    return str(value) if isinstance(value, ContextScope) else value
 
 
 def bind_runtime(runtime, *, tools: object = None) -> ContextScope | None:

@@ -5,11 +5,14 @@ import json
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _journal import measurement_events
 from engine_run import run_monitored
+from fixtures import witness_execution_fake
 from test_jit_wire_delivery_e2e import (
     EDIT,
     FIX,
@@ -25,7 +28,9 @@ from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler
 
-BASE = "972b9f9cf511054c2e91d48cf70110e9f13b26d1"
+# Release integration with execution off (02c6b32b), the obligations-off menu (6560b9f1),
+# live-dispatch-only tools (899f84bc) and stable context-scope text (fc1bc76f).
+BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
 FAKE = Path(__file__).parent / "fixtures/witness_execution_fake.py"
 RED_SENTENCE = "This check fails on the current tree: "
 OBSERVATIONS = ('Expected "saved", got "pending" for café.', "The batch included a cancelled item.")
@@ -39,28 +44,42 @@ def _verdict(index, outcome):
             "revision-a91", outcome, OBSERVATIONS[index], f"receipt-{index}")
 
 
-def _drive(tmp_path, repo, source, outcomes, *, mode="on", shed=False, allocator="off"):
+def test_fake_separates_pending_verdicts_from_proactive_delivery():
+    scheduled = witness_execution_fake.WitnessVerdict(*_verdict(0, "product_red"))
+    held = witness_execution_fake.WitnessVerdict(*_verdict(1, "product_red"), scheduled=False)
+    runtime = SimpleNamespace(_test_witness_verdicts=(held, scheduled))
+
+    assert witness_execution_fake.pending_product_reds(runtime) == (held, scheduled)
+    assert witness_execution_fake.pending_product_reds(runtime, scheduled=True) == (scheduled,)
+    assert witness_execution_fake.proactive_product_reds(runtime) == (scheduled,)
+
+
+def _drive(tmp_path, repo, source, outcomes, *, mode="on", shed=False, allocator="off",
+           profile_source=None):
     package_root = tmp_path / "engine"
     engine = package_root / "stateframe" / "engine"
     shutil.copytree(source / "src" / "stateframe", package_root / "stateframe",
                     ignore=shutil.ignore_patterns("__pycache__"))
     verdicts = tuple(_verdict(index, outcome) for index, outcome in enumerate(outcomes))
     if verdicts:
-        # The child imports its engine by bare module name. Register the fake
-        # there at runtime, without placing a producer module in the package.
+        # f69a20cc added a freshness gate. Stub it for the synthetic verdicts
+        # and keep the producer module for every unrelated engine call.
         with (engine / "kernel_final_wire_allocation.py").open("a") as stream:
             stream.write(f"""
 
 def _install_test_witness_producer():
-    import os
     import sys
     from types import ModuleType
-    name = "kernel_witness_execution"
-    module = ModuleType(name)
-    sys.modules[name] = module
-    exec({FAKE.read_text()!r}, vars(module))
-    assert os.environ.get("STATEFRAME_WITNESS_EXECUTION", "on") == {mode!r}
-    return module
+    import kernel_witness_execution as producer
+
+    fake = ModuleType("test_witness_execution_producer")
+    sys.modules[fake.__name__] = fake
+    exec({FAKE.read_text()!r}, vars(fake))
+    assert producer.mode() == {mode!r}
+    producer.reds_are_current = lambda runtime: True
+    producer.pending_product_reds = fake.pending_product_reds
+    producer.mark_delivered = fake.mark_delivered
+    return fake
 
 _test_witness_producer = _install_test_witness_producer()
 _real_build_qualified_request = build_qualified_request
@@ -97,7 +116,7 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     return _real_finalize_frame_candidate(runtime, capture, body, **options)
 """)
 
-    profile = _profile(tmp_path)
+    profile = _profile(tmp_path, source=profile_source or source)
     document = json.loads(profile.read_text())
     document["switches"].update({
         "STATEFRAME_DESIGN_CALL": "off",
@@ -106,10 +125,16 @@ def finalize_frame_candidate(runtime, capture, body, **options):
         "STATEFRAME_JIT_CLEARING_LINES": "off",
         "STATEFRAME_WORKING_SET_ALLOCATOR": allocator,
     })
-    if mode == "off":
-        # The producer's CLI registration lives in the other unit. The custom
-        # profile passes the switch through this unit's normal child bootstrap.
-        document["switches"]["STATEFRAME_WITNESS_EXECUTION"] = mode
+    # 02c6b32b shipped execution off, and 9cfb6e0c enabled the decoupled rail.
+    document["switches"].update({
+        "STATEFRAME_WITNESS_EXECUTION": mode,
+        "STATEFRAME_WITNESS_DECOUPLED": "off",
+        "STATEFRAME_DECOMP_ATOMS": "off",
+        "STATEFRAME_DONE_DEFERRAL": "off",
+    })
+    if source == ROOT:
+        # This fixture replaces the witness producer and exercises its wire contract.
+        document["switches"]["STATEFRAME_VISIBLE_NO_BREAK"] = "off"
     profile.write_text(json.dumps(document))
     launcher = tmp_path / "fixed-seed-run.py"
     write_launcher(launcher)
@@ -120,6 +145,7 @@ def finalize_frame_candidate(runtime, capture, body, **options):
                    if not key.startswith(("STATEFRAME_", "REACT_"))}
     environment.update(PYTHONPATH=str(package_root), PYTHONDONTWRITEBYTECODE="1",
                        PYTHONHASHSEED="0", STATEFRAME_HOME=str(tmp_path / "state-home"))
+    environment["STATEFRAME_REQUIRED_TEST_LEDGER"] = "off"
     run = tmp_path / "run"
     with scripted_http_server(make_handler(script)) as server:
         result = run_monitored(
@@ -151,17 +177,19 @@ def _assert_delivery(wire, events, step, expected):
     assert len(delivered) == len(expected)
     messages = json.loads(wire)["messages"]
     for index in expected:
-        obligation, node, revision, _, observation, receipt = _verdict(index, "product_red")
+        obligation, node, _, _, observation, receipt = _verdict(index, "product_red")
         sentence = RED_SENTENCE + observation
         assert _wire_text(sentence) in wire
         carrier, = [row for row in messages if sentence in str(row.get("content"))]
         assert carrier["role"] == "user"
         assert carrier is messages[-1]
-        assert all(field in str(carrier["content"]) for field in (obligation, node, revision))
+        # 87f35267 omitted the witness revision. Public check receipts sharing
+        # this carrier can still include their own revisions (c10dfb44).
+        block = f"[generated check, failing] obligation={obligation} node={node}\n{sentence}"
+        assert block in carrier["content"]
         event, = [item for item in delivered if item["receipt_id"] == receipt]
         assert event["obligation_id"] == obligation
         assert event["node_id"] == node
-        block = f"[generated check, failing] obligation={obligation} node={node} revision={revision}\n{sentence}"
         encoded = _wire_text(block)
         assert encoded in wire
         assert event["bytes"] == len(encoded)
@@ -216,8 +244,13 @@ def test_witness_execution_off_preserves_base_wire(tmp_path, tmp_path_factory):
     base_dir, off_dir = tmp_path / "base", tmp_path / "off"
     base_dir.mkdir()
     off_dir.mkdir()
-    base, _ = _drive(base_dir, repo, pinned_tree(BASE, tmp_path_factory), ())
-    off, events = _drive(off_dir, repo, ROOT, ("product_red",), mode="off")
+    reference = pinned_tree(BASE, tmp_path_factory)
+    with ThreadPoolExecutor(max_workers=2) as runs:
+        base_run = runs.submit(_drive, base_dir, repo, reference, (), mode="off")
+        off_run = runs.submit(_drive, off_dir, repo, ROOT, ("product_red",), mode="off",
+                              profile_source=reference)
+        base, _ = base_run.result()
+        off, events = off_run.result()
     assert off == base
     assert not _events(events, "witness_red_delivered")
     assert not _events(events, "witness_red_shed")

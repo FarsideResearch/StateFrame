@@ -13,7 +13,7 @@ import pathlib
 import re
 import sys
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from threading import Lock
 
 import kernel_effect_boundary as keb
@@ -1507,6 +1507,20 @@ class KernelBolt:
         return verdict
 
     # ---------------------------------------------------- E334 action receipts (Session 1)
+    def _observe_invalidation_receipt(self, receipt: dict) -> None:
+        index = getattr(self, "inval", None)
+        if index is None:
+            return
+        try:
+            result = index.observe_receipt(receipt)
+            for notice in getattr(result, "notices", ())[:2]:
+                line = self.organ_out("invalidation", notice)
+                if line:
+                    pending = getattr(self, "_inval_pending", None)
+                    self._inval_pending = pending + "\n" + line if pending else line
+        except Exception:  # noqa: BLE001 - legacy invalidation advisory boundary
+            pass
+
     # The synthesis' one-source-of-truth substrate: every consequential action leaves a
     # typed, fingerprinted, turn-stamped receipt. Pure telemetry (shadow by construction
     # — nothing model-facing); the spine/CompletionVerdict will consume these.
@@ -1520,6 +1534,7 @@ class KernelBolt:
                  result_set_digest: str | None = None,
                  grep_page: str | None = None,
                  test_output: str | None = None,
+                 failure_phases: Sequence[str] = (),
                  effects: tuple[dict, ...] = (),
                  exit_code: int | None = None) -> None:
         import hashlib
@@ -1567,6 +1582,8 @@ class KernelBolt:
             rec["exit_code"] = exit_code
         if anchor:
             rec["anchor"] = anchor
+        if kind == "test" and failure_phases:
+            rec["failure_phases"] = list(failure_phases)
         # Baseline organs consume the exact legacy record. The experimental retry
         # history has its own canonical identity and cannot alter baseline advice.
         legacy_retry_record = dict(rec)
@@ -1654,6 +1671,15 @@ class KernelBolt:
             journal.emit("action_receipt", receipt=rec)
         rec = _append_receipt(self._receipts, rec)
         runtime = getattr(self, "measurement", None)
+        applied_edit = kind == "edit" and result_class == "APPLIED"
+        from kernel_stable_tool_head import menu_availability_tail_enabled
+
+        settle_before_callback = applied_edit and runtime is not None and menu_availability_tail_enabled()
+        if settle_before_callback:
+            # The callback can run checks synchronously. Settle the edit first
+            # so those checks observe the post-edit revision in the same graph.
+            self._observe_invalidation_receipt(legacy_retry_record)
+            self.workspace_revision = getattr(self, "workspace_revision", 0) + 1
         if runtime is not None:
             runtime.completed_receipt(rec, material)
         # E484: the governor folds every receipt into difficulty signals.
@@ -1686,19 +1712,8 @@ class KernelBolt:
             _pdg.observe(rec)
         # E470: every receipt feeds the invalidation cascade; dirty-belief notices
         # are stashed for same-turn delivery (bounded + deduped in the ledger).
-        _inv = getattr(self, "inval", None)
-        if _inv is not None:
-            try:
-                _ir = _inv.observe_receipt(legacy_retry_record)
-                for _n in getattr(_ir, "notices", ())[:2]:
-                    _il = self.organ_out("invalidation", _n)
-                    if _il:
-                        self._inval_pending = (
-                            (getattr(self, "_inval_pending", None) or "") +
-                            ("\n" if getattr(self, "_inval_pending", None) else "")
-                            + _il)
-            except Exception:                                        # noqa: BLE001
-                pass
+        if not settle_before_callback:
+            self._observe_invalidation_receipt(legacy_retry_record)
         # E342: receipts feed the hypothesis graph (kill-list/frontier) when wired.
         hyp = getattr(self, "hyp", None)
         if hyp is not None:
@@ -1792,7 +1807,7 @@ class KernelBolt:
             except Exception as _e:                                  # noqa: BLE001
                 emit_reason("degrade", "bolt:ekg_observe", "bolt",
                             "vitals EKG observe failed (fail-open)", type(_e).__name__)
-        if kind == "edit" and result_class == "APPLIED":
+        if applied_edit and not settle_before_callback:
             self.workspace_revision = getattr(self, "workspace_revision", 0) + 1
         if (result_class == "APPLIED" and indexed_grep_symbols_enabled()
                 and getattr(runtime, "_workspace_view_store", None) is None):

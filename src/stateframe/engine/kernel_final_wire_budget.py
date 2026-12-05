@@ -524,10 +524,9 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
     if not receipt["messages"] or not receipt["tools"]:
         failures.append("invalid_provider_surface")
 
-    from kernel_stable_tool_head import callable_subset, enabled as stable_tool_head_enabled
-    # A listed-but-gated tool (stable tool head) is not a dispatchable route for this request.
+    from kernel_stable_tool_head import callable_subset
     dispatch_surface = (callable_subset(tools, names)
-                        if stable_tool_head_enabled() and isinstance(tools, list) else tools)
+                        if isinstance(surface, Mapping) and isinstance(tools, list) else tools)
 
     def dispatchable(name, arguments):
         try:
@@ -546,8 +545,9 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
     factory = getattr(runtime, "pass_gates_vector", None)  # live on purpose: safety state
     if callable(factory):
         try:
-            gate_vector = factory(tools)
-            receipt["pass_gates"] = validate_final_surface(tools, gate_vector, dispatchable=dispatchable)
+            gate_vector = factory(dispatch_surface)
+            receipt["pass_gates"] = validate_final_surface(
+                dispatch_surface, gate_vector, dispatchable=dispatchable)
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
             receipt["pass_gates"] = {"status": "HOST_UNSUPPORTED", "error_type": type(error).__name__}
         if receipt["pass_gates"].get("status") != "VALID":

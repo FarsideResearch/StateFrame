@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
 
 MAX_MISSES = 2          # direct marker checks expire after this many solver misses
 # Main-loop requests the solver reads (a green edit is followed by TERMINAL_SUBMIT); side calls
@@ -87,9 +88,17 @@ def settle(wire: bytes, *, call_purpose: object, journal: object, request_id: st
         waiting = [block for block in delivery.offered if not block.expectation.delivered]
         if waiting:
             messages = _message_texts(wire)
+            present = {id(block) for block in waiting
+                       if any(block.text in message for message in messages)}
+            carried = [block.expectation for block in delivery.inserted if id(block) in present]
+            if carried and callable(emit):
+                emit("carried_content_on_wire", dispatch=False, request_id=request_id,
+                     body_sha256="sha256:" + sha256(wire).hexdigest(),
+                     contents=[item.name for item in carried],
+                     content_bytes=sum(item.content_bytes for item in carried))
             for block in waiting:
                 item = block.expectation
-                if not any(block.text in message for message in messages):
+                if id(block) not in present:
                     if request_id is not None:
                         if request_id in block.missed_requests:
                             continue
@@ -171,6 +180,27 @@ def carry(name: str, text: str, *, marker: str | None = None, request_id: str | 
     return expectation
 
 
+@dataclass
+class RepeatedNotice:
+    """Carry a notice on a fixed number of solver requests that actually show it."""
+
+    text: str
+    remaining: int
+
+    def queue(self, name: str, *, request_id: str, journal: object) -> None:
+        if self.remaining <= 0:
+            return
+
+        def delivered() -> None:
+            self.remaining -= 1
+            journal.emit(f"{name}_on_wire", dispatch=False, request_id=request_id,
+                         remaining=self.remaining)
+
+        # The scoped offer keeps its first callback, including through floor
+        # fitting and transport retries. A shed block can be offered next turn.
+        carry(name, self.text, request_id=request_id, on_delivery=delivered)
+
+
 def _offered(request_id: str | None) -> tuple[_RequestContent, ...]:
     return (*_CARRY, *_REQUEST_CONTENT.get(request_id or "", {}).values())
 
@@ -211,6 +241,12 @@ def _message_texts(wire: bytes) -> tuple[str, ...]:
     return _texts(body.get("messages") if isinstance(body, dict) else body)
 
 
+def has_carried_blocks(*, request_id: str, shed: int) -> bool:
+    """Whether a frozen plan still has blocks for the allocator to fit."""
+    delivery = _CARRIED.get(request_id)
+    return delivery is not None and len(delivery.inserted) > shed
+
+
 def carried_fits(wire: bytes, *, request_id: str, shed: int) -> bool:
     """Check that the measured envelope kept each retained block in a message."""
     delivery = _CARRIED.get(request_id)
@@ -221,14 +257,24 @@ def carried_fits(wire: bytes, *, request_id: str, shed: int) -> bool:
     return all(any(block.text in message for message in messages) for block in retained)
 
 
+def carries_offered_block(content: object) -> bool:
+    """Whether message text holds a block frozen into a carried request."""
+    if not isinstance(content, str) or not content:
+        return False
+    return any(block.text in content
+               for delivery in _CARRIED.values() for block in delivery.inserted)
+
+
 def append_carried(messages: object, *, request_id: str | None, call_purpose: object,
                    journal: object = None, newest_suffix: Sequence[Mapping[str, object]] = (),
                    shed: int = 0) -> bool:
-    """Render the same carrier for a request, with whole-block reductions on floor retries."""
+    """Insert the frozen carrier, with whole-block reductions on floor retries.
+
+    The journal argument is retained for callers that supply it. Only settlement emits receipts.
+    """
     if not isinstance(messages, list) or call_purpose not in SOLVER_PURPOSES:
         return False
     delivery = _CARRIED.get(request_id)
-    first_preparation = delivery is None
     if delivery is None:
         offered = _offered(request_id)
         existing = list(_texts(messages))
@@ -259,12 +305,6 @@ def append_carried(messages: object, *, request_id: str | None, call_purpose: ob
                 insertion = start
                 break
     messages.insert(insertion, row)
-    if first_preparation:
-        emit = getattr(journal, "emit", None)
-        if callable(emit):
-            emit("carried_content_on_wire", dispatch=False, request_id=request_id or "",
-                 contents=[block.expectation.name for block in retained],
-                 content_bytes=len(text.encode("utf-8")))
     return True
 
 

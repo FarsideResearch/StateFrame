@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import pathlib
 import types
+from hashlib import sha256
 from types import SimpleNamespace
 
 import kernel_jit_clauses as jit
@@ -157,7 +158,7 @@ def test_carrier_freezes_offers_before_later_content_is_queued():
 
         journal = Journal()
         wire_delivery.settle(json.dumps(again).encode(), call_purpose=None, journal=journal, request_id="r1")
-        assert [kind for kind, _ in journal.events] == ["first_delivered"]
+        assert [kind for kind, _ in journal.events] == ["carried_content_on_wire", "first_delivered"]
         assert wire_delivery.pending() == (late,)
         following = []
         wire_delivery.append_carried(following, request_id="r2", call_purpose=None)
@@ -182,6 +183,46 @@ def test_submission_without_carrier_insertion_freezes_receipts_for_retries():
         assert [(kind, fields["content"]) for kind, fields in journal.events] == [
             ("content_delivery_missed", "first")]
         assert wire_delivery.pending() == (first, late)
+    finally:
+        wire_delivery.reset()
+
+
+def test_carried_receipt_accounts_for_submitted_message_text_only():
+    import kernel_wire_delivery as wire_delivery
+
+    wire_delivery.reset()
+    try:
+        journal = Journal()
+        complete = 'Keep "café" intact.\nCheck the second line.'
+        partial = "[Invariant]\nThe full block"
+        already_present = "Existing request text"
+        original = [{"role": "user", "content": already_present}]
+        wire_delivery.carry("complete", complete, request_id="r1")
+        wire_delivery.carry("partial", partial, request_id="r1")
+        wire_delivery.carry("existing", already_present, request_id="r1")
+        prepared = original.copy()
+        assert wire_delivery.append_carried(prepared, request_id="r1", call_purpose="ORDINARY",
+                                            journal=journal)
+        prepared_wire = json.dumps({"messages": prepared}).encode()
+        assert wire_delivery.settle(prepared_wire, request_id="r1", call_purpose="ORDINARY",
+                                    journal=journal, submitted=False) == 0
+        assert journal.events == []
+
+        submitted_wire = json.dumps({
+            "messages": [*original, {"role": "user", "content": complete + "\n\n[Invariant]"}],
+            "metadata": {"note": partial},
+        }).encode()
+        for expected in (2, 0):
+            assert wire_delivery.settle(submitted_wire, request_id="r1", call_purpose="ORDINARY",
+                                        journal=journal, submitted=True) == expected
+        assert [fields for kind, fields in journal.events if kind == "carried_content_on_wire"] == [{
+            "dispatch": False, "request_id": "r1", "body_sha256": "sha256:" + sha256(submitted_wire).hexdigest(),
+            "contents": ["complete"], "content_bytes": len(complete.encode("utf-8")),
+        }]
+        assert [fields["content"] for kind, fields in journal.events if kind == "content_delivery_missed"] == [
+            "partial"]
+        assert [kind for kind, _ in journal.events if kind.endswith("_delivered")] == [
+            "complete_delivered", "existing_delivered"]
     finally:
         wire_delivery.reset()
 
@@ -314,7 +355,8 @@ def test_carrier_sheds_later_scoped_block_on_utf8_size_tie():
         assert wire_delivery.settle(payload, call_purpose=None, journal=journal,
                                     request_id="r1", submitted=True) == 1
         assert [(kind, fields.get("content")) for kind, fields in journal.events] == [
-            ("queued_delivered", None), ("content_delivery_missed", "scoped")]
+            ("carried_content_on_wire", None), ("queued_delivered", None),
+            ("content_delivery_missed", "scoped")]
         assert delivered == []
         assert wire_delivery.carried_pending() == ()
     finally:

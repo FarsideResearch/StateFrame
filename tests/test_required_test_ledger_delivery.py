@@ -333,20 +333,23 @@ def test_off_unset_and_on_send_identical_provider_requests_under_the_shipped_pro
 
 
 @pytest.mark.xdist_group("ledger_delivery")
-def test_off_and_unset_summaries_and_engine_journal_have_no_ledger_fields(
+def test_explicit_off_has_no_ledger_fields_and_unset_matches_on(
         parity_workspace, monkeypatch, tmp_path):
     traces = {name: _parity_trace(parity_workspace, name, switches) for name, switches in (
         ("unset", {}), ("off", {LEDGER_SWITCH: "off"}), ("on", {LEDGER_SWITCH: "on"}))}
     unset, off, on = (traces[name] for name in ("unset", "off", "on"))
 
-    for record in (unset, off):
-        _assert_no_ledger_fields(record["summary"])
-        _assert_no_ledger_fields(record["events"])
-    assert "required_test_ledger" in on["summary"]
-    assert set(on["summary"]) - set(off["summary"]) == {"required_test_ledger"}
-    assert on["summary"]["required_test_ledger"]["state"] == "unknown"
-    assert on["summary"]["required_test_ledger"]["reason"]
-    assert all("required_test_ledger" not in json.dumps(event).lower() for event in on["events"])
+    _assert_no_ledger_fields(off["summary"])
+    _assert_no_ledger_fields(off["events"])
+    # The ledger defaults on since 0.12.2, so an unset switch carries the same ledger as explicit on.
+    for record in (unset, on):
+        assert "required_test_ledger" in record["summary"]
+        assert set(record["summary"]) - set(off["summary"]) == {"required_test_ledger"}
+        assert record["summary"]["required_test_ledger"]["state"] == "unknown"
+        assert record["summary"]["required_test_ledger"]["reason"]
+        assert all("required_test_ledger" not in json.dumps(event).lower()
+                   for event in record["events"])
+    assert unset["summary"]["required_test_ledger"] == on["summary"]["required_test_ledger"]
     assert all(not row["child_environment"]["switch_present"] for row in traces.values())
 
     from stateframe.parallel_worker import _child_environment

@@ -436,6 +436,13 @@ SAFE_TAIL = frozenset({
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
+    "witness_red_reshow_shed",  # A missing re-show leaves its request flag pending.
+    # Decoupled witness audit records: the witness state checkpoint carries every decision.
+    "witness_decoupled_ignored", "witness_done_open", "witness_repair_verified",
+    "witness_construction_error",  # A construction verdict stays off the wire.
+    # Generated-check atoms: a refused atom is never registered, and a route is derived from the
+    # checkpointed witness verdicts; neither record is read back, so resume rebuilds from state.
+    "decomp_atom_refused", "decomp_atom_routed",
     # Request preparation re-renders these omissions and remeasures the cap.
     # They describe an unsent candidate; submission has its own journal record.
     "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
@@ -486,6 +493,7 @@ SAFE_TAIL = frozenset({
     # State-changing ops (e.g. decision_cache_op_accepted) must NOT be listed here.
     "system_prompt_variant", "thinking_router_classified", "pattern_cards_rendered",
     "decision_cache_render", "tokens_row6_delivery_audit", "tool_sidecar_stripped",
+    "convergence_notice_rendered", "convergence_notice_delivered", "v46_mechanism_notice_superseded",
     # Census emissions record request preparation and the serialized wire; none
     # changes continuation state or performs an effect. Packet/digest facts are
     # derived from the checkpoint-bound workspace and request. Timing/cache fields
@@ -971,6 +979,7 @@ DOCUMENTED_REJECT.update({
     "candidate_admitted": (
         "Fork-A admitted a candidate in its separate portfolio journal; worker resume does not restore it."
     ),
+    "done_deferred": "Deferring done queues evidence for the next solver request.",
     "done_offered_after_green": (
         "The final completion-tool surface was derived after the checkpoint and has no restore contract."
     ),
@@ -1071,7 +1080,10 @@ DOCUMENTED_REJECT.update({
         "Virtual working-set state changed after checkpoint and has no restore reconciliation contract."
     ),
     "witness_red_delivered": (
-        "Delivery clears a pending witness red and changes what the next request carries."
+        "Delivery settles a pending witness red or its requested re-disclosure."
+    ),
+    "witness_red_reshown": (
+        "Re-disclosure can settle the checkpointed request to re-show a witness red."
     ),
 })
 DOCUMENTED_REJECT.update({
@@ -1219,6 +1231,69 @@ DOCUMENTED_REJECT.update({
     ),
     "witness_regressed": (
         "A passing witness turned red and is delivered to the next request as a regression."
+    ),
+    "visible_no_break_checked": (
+        "The visible node check advances the checkpointed revision used for regression detection."
+    ),
+    "visible_no_break_regressed": (
+        "A newly failing visible node changes the pending reds for the next solver request."
+    ),
+    "witness_authoring_started": (
+        "Decoupled witness authoring began at the first public green and changes the next requests."
+    ),
+    "witness_repair_broke_visible": (
+        "A repair that broke the visible check marks a regression the next request carries."
+    ),
+    "tool_dispatch_contract_mismatch": (
+        "The filtered tool names are retained and can change the next request's tool menu notice."
+    ),
+    "testmaker_clause_started": (
+        "The producer began a clause that may affect atom admission after the checkpoint."
+    ),
+    "testmaker_clause_retry": (
+        "Both executed samples passed, so the producer started one more pair for this clause."
+    ),
+    "testmaker_clause_generated": (
+        "A generated clause became ready after the checkpoint and can affect atom admission."
+    ),
+    "testmaker_clause_kept": (
+        "The filtered clause feeds the same atom admission boundary."
+    ),
+    "testmaker_clause_admitted": (
+        "The witness registry changed after the checkpoint and can affect the next request."
+    ),
+    "testmaker_clause_readmitted": (
+        "A generated clause became live again and its reds can affect the next request."
+    ),
+    "testmaker_clause_released": (
+        "A generated clause released an admission slot and can change the next request."
+    ),
+    "testmaker_clause_deferred": (
+        "A generated clause moved to the back of the admission queue and its reds became ineligible."
+    ),
+    "testmaker_clause_retired": (
+        "A generated clause lost its admission slot and its reds are permanently ineligible."
+    ),
+    "testmaker_precision_refused": (
+        "The producer changed the generated test set entering atom admission, including ungrounded expectations."
+    ),
+    "testmaker_construction_refused": (
+        "The producer refused a candidate at the construction check before atom admission."
+    ),
+    "testmaker_started": (
+        "Generated-test selection advances the run's attempt state before the auxiliary checks finish."
+    ),
+    "testmaker_clause": (
+        "A generated-test clause was attempted and can alter which clauses a resumed run tries."
+    ),
+    "testmaker_admitted": (
+        "Generated tests were admitted and may affect the next request's pending product reds."
+    ),
+    "testmaker_skipped": (
+        "A generation trigger may be consumed even when no generated tests were admitted."
+    ),
+    "testmaker_failed": (
+        "An interrupted generation trigger consumed attempt state that the completed tape must reconstruct."
     ),
     "early_blind_witness_observed": (
         "The witnessed result consumes the early observation attempt and can change the next request."

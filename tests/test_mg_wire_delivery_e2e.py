@@ -89,7 +89,8 @@ def _project(tmp_path: Path) -> Path:
 
 def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: pytest.MonkeyPatch,
            *, package_root: Path = ROOT / "src", replay: bool = False, design_note: str = "",
-           prompt_budget: int | None = None):
+           prompt_budget: int | None = None, task: str = TASK, actions: list[dict] | None = None,
+           cli_scope: tuple[str, ...] = ()):
     document = json.loads((package_root / "stateframe/profiles/r2hc3.json").read_text())
     document["switches"].update({
         "STATEFRAME_AUTO_VERIFY": "on",
@@ -112,7 +113,7 @@ def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: py
     launcher = tmp_path / "fixed-seed-run.py"
     write_launcher(launcher)
 
-    steps = [
+    steps = actions if actions is not None else [
         _step("str_replace", path="pkg/store.py", old_str="self.entries[key] = 0",
               new_str="self.entries[key] = 1"),
         _step("str_replace", path="pkg/store.py", old_str=VOLATILE_FAILURE if replay else FAILURE,
@@ -139,10 +140,10 @@ def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: py
     with scripted_http_server(handler) as server:
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
         result = run_monitored(
-            [sys.executable, str(launcher), "run", "--repo", str(repo), "--task", TASK,
+            [sys.executable, str(launcher), "run", "--repo", str(repo), "--task", task,
              "--endpoint", endpoint, "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "1" if replay else "10",
-             "--profile", str(profile), "--quiet"],
+             "--profile", str(profile), "--quiet", *cli_scope],
             env=environment, expected_seconds=60, run_dir=run, step="micrograph final-wire run",
         )
         if replay:
@@ -311,13 +312,26 @@ def _assert_micrograph_off_parity(tmp_path, monkeypatch, pre_stitch_source, pack
     assert not any(str(event.get("kind")).startswith("mg_") for event in default_events + off_events)
 
     _archive_capture(tmp_path, "explicit-off")
-    # The historical engine uses the old refusal renderer. Disable that
-    # independent feature for the cross-release byte comparison.
-    common = {"STATEFRAME_REFUSAL_COMPACT": "off"}
+    # Compare with the historical prose, menu and audit settings (c10dfb44).
+    common = {
+        "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
+        "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": "off",
+        "STATEFRAME_REFUSAL_COMPACT": "off",
+        "STATEFRAME_DETREASON_FRONT_DOOR": "off",
+        "STATEFRAME_DETREASON_SUFFICIENCY": "off",
+        "STATEFRAME_DETREASON_PREMORTEM": "off",
+        "STATEFRAME_DETREASON_WORLD_MODEL": "off",
+        "STATEFRAME_TRUTHFUL_READ_PANELS": "off",
+        "STATEFRAME_IMPACTED_SUITE": "off",
+        "STATEFRAME_CONTEXT_SCOPE_ISOLATION": "0",
+    }
     candidate, _ = _drive(tmp_path, repo, common, monkeypatch, package_root=package_root)
-    _archive_capture(tmp_path, "refusal-off")
-    baseline, _ = _drive(tmp_path, repo, common, monkeypatch, package_root=pre_stitch_source)
-    _assert_same_wire(baseline, candidate, f"pre-stitch {PRE_STITCH[:8]}", "current defaults")
+    _archive_capture(tmp_path, "historical-switches")
+    baseline, _ = _drive(tmp_path, repo, {
+        name: value for name, value in common.items()
+        if name not in {"STATEFRAME_MENU_AVAILABILITY_TAIL", "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE"}
+    }, monkeypatch, package_root=pre_stitch_source)
+    _assert_same_wire(baseline, candidate, f"pre-stitch {PRE_STITCH[:8]}", "current with historical switches")
 
 
 def test_micrograph_off_is_byte_identical_to_defaults(tmp_path, monkeypatch, pre_stitch_source):
@@ -368,3 +382,80 @@ def test_applied_write_hooks_receive_full_source_and_fail_independently(tmp_path
     invariant.assert_called_once_with(measurement, task, "", tmp_path, tool, str(source), STORE)
     caller.assert_called_once_with(measurement, task, "", tmp_path, tool, str(source), STORE)
     runnable.assert_called_once_with(measurement, task, "", tmp_path, str(source))
+
+
+@pytest.mark.parametrize("check", ["load", "smoke"])
+def test_executed_check_rides_the_first_post_green_request_once(tmp_path, monkeypatch, check):
+    repo = _project(tmp_path)
+    path = "pkg/optional.py"
+    visible = "tests/test_store.py"
+    (repo / "pkg/sibling.py").write_text("PRESENT = 1\n")
+    if check == "load":
+        original = "from .sibling import PRESENT"
+        broken = "from .sibling import MISSING"
+        (repo / path).write_text(f"# optional product entry\n{original}\n")
+        (repo / visible).write_text("def test_public():\n    assert 1 + 1 == 2\n")
+        observed = "cannot import name 'MISSING'"
+    else:
+        original = 'return self.store["present"]'
+        broken = 'return self.store.missing_entry()'
+        (repo / path).write_text(
+            f"class Service:\n    def __init__(self, store):\n        self.store = store\n\n"
+            f"    def optional(self):\n        {original}\n")
+        (repo / visible).write_text(
+            "import pytest\nfrom pkg.optional import Service\n\n"
+            "@pytest.fixture\ndef service():\n    return Service({'present': 1})\n\n"
+            "def test_public(service):\n    assert service.store['present'] == 1\n")
+        observed = "Service.optional()"
+    witness = repo / "tests/_witness"
+    witness.mkdir()
+    (witness / "test_private.py").write_text("raise RuntimeError('private witness was collected')\n")
+
+    def edit(old: str, new: str) -> dict:
+        return _step("str_replace", path=path, old_str=old, new_str=new)
+
+    green = _step("run_tests", target=visible)
+    actions = [edit(original, broken), green, edit(broken, original + "  # verified"),
+               _step("done", summary="Verified the optional product entry.")]
+    options = {
+        "actions": actions, "task": f"Verify the optional product entry in {path}.",
+        "cli_scope": ("--edit", path, "--check", visible),
+    }
+    marker = f"[EXECUTED RED {check} {path}:"
+    switches = {f"STATEFRAME_XC_{check.upper()}": "on"}
+    bodies, events = _drive(tmp_path, repo, switches, monkeypatch, **options)
+    sent, = [raw for raw in bodies if marker.encode() in raw]
+    body = json.loads(sent)
+    carrier, = [message for message in body["messages"] if marker in (message.get("content") or "")]
+    assert carrier["role"] == "user"
+    assert observed in carrier["content"]
+    assert sent == bodies[1], "XC must reach the first solver request after automatic green"
+    assert len(bodies) == len(actions)
+    runs = [event for event in events if event.get("kind") == "xc_check_ran"]
+    assert runs[0]["trigger"] == "first_green"
+    assert runs[0]["check"] == check and runs[0]["failures"] == 1 and runs[0]["seconds"] >= 0
+    delivery, = [event for event in events if event.get("kind") == "mg_slot_delivered"]
+    fitted, = [event for event in events if event.get("kind") == "mg_slot_fitted"]
+    assert delivery["request_id"] == fitted["request_id"]
+    assert fitted["name"] == f"xc_{check}"
+    submitted = [event for event in events if event.get("kind") == "request_submitted"]
+    assert delivery["request_id"] == submitted[1]["request_id"]
+    for index in (0, 1):
+        request_id = submitted[index]["request_id"]
+        assert any(event.get("kind") == "test_subprocess_completed" and event["exit_code"] == 0
+                   and event["request_id"] == request_id for event in events), (
+            f"visible pytest did not pass after solver request {index + 1}"
+        )
+    offer, = [event for event in events if event.get("kind") == "xc_red_offered"]
+    assert offer["signature"] == fitted["node_hash"]
+
+
+def test_executed_checks_explicit_off_keeps_default_request_bytes(tmp_path, monkeypatch):
+    repo = _project(tmp_path)
+    default, default_events = _drive(tmp_path, repo, {}, monkeypatch)
+    _archive_capture(tmp_path, "xc-default")
+    off, off_events = _drive(tmp_path, repo, {
+        "STATEFRAME_XC_LOAD": "off", "STATEFRAME_XC_SMOKE": "off",
+    }, monkeypatch)
+    _assert_same_wire(default, off, "XC defaults", "XC explicit off")
+    assert not any(str(event.get("kind")).startswith("xc_") for event in default_events + off_events)

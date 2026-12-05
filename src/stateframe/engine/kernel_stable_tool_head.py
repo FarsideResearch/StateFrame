@@ -28,6 +28,7 @@ from kernel_wire_stability import VOLATILE_TAIL_MARKER
 
 MODE_ENV = "STATEFRAME_STABLE_TOOL_HEAD"
 CONSTANT_MENU_ENV = "STATEFRAME_CONSTANT_TOOL_MENU"
+MENU_AVAILABILITY_TAIL_ENV = "STATEFRAME_MENU_AVAILABILITY_TAIL"
 EVENT = "stable_tool_head_applied"
 NOTE_HEADER = "[Tool menu | this turn]"
 GUIDANCE_NOTE_HEADER = "[Tool guidance | this turn]"
@@ -58,6 +59,14 @@ def constant_menu_mode(environ: Mapping[str, str] | None = None) -> str:
 
 def constant_menu_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return constant_menu_mode(environ) == "on"
+
+
+def menu_availability_tail_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if environ is None else environ
+    value = str(source.get(MENU_AVAILABILITY_TAIL_ENV, "on")).strip().lower()
+    if value not in _MODES:
+        raise ValueError(f"{MENU_AVAILABILITY_TAIL_ENV} must be off or on")
+    return value == "on"
 
 
 def constant_menu_active(runtime: object, *, minimal_launch: bool = False) -> bool:
@@ -145,6 +154,7 @@ def callable_subset(listed: Sequence[object], names: Sequence[str]) -> list[dict
 def apply_menu_note(
         body: dict, listed: Sequence[object], names: Sequence[str], *,
         guidance: object = None, volatile_tail: bool = False,
+        unhandled: Sequence[str] = (),
 ) -> None:
     """Keep current menu notes at the tail (before a continuation prefill, if any).
 
@@ -158,12 +168,14 @@ def apply_menu_note(
             if not (isinstance(message, Mapping) and message.get("role") == "user"
                     and str(message.get("content", "")).startswith(headers))]
     notes = []
-    menu = menu_note(listed, names)
+    menu = menu_note(listed, names, unhandled=unhandled)
     if menu is not None:
         notes.append(menu)
     if isinstance(guidance, str) and guidance.strip():
         notes.append(f"{GUIDANCE_NOTE_HEADER} {guidance.strip()}")
     if volatile_tail:
+        preserve_fitted_spacing = menu_availability_tail_enabled()
+        rendered_notes = [" ".join(note.splitlines()) for note in notes]
         for index, message in enumerate(kept):
             if not isinstance(message, Mapping) or message.get("role") != "user":
                 continue
@@ -171,9 +183,12 @@ def apply_menu_note(
             if not isinstance(content, str) or not content.startswith(VOLATILE_TAIL_MARKER):
                 continue
             # Keep the notes inside the tail so complete-envelope fitting retains them.
-            lines = [line for line in content.split("\n") if not line.startswith(headers)]
-            lines[1:1] = [" ".join(note.splitlines()) for note in notes]
-            kept[index] = {**message, "content": "\n".join(lines)}
+            lines = content.split("\n")
+            if (not preserve_fitted_spacing
+                    or [line for line in lines if line.startswith(headers)] != rendered_notes):
+                lines = [line for line in lines if not line.startswith(headers)]
+                lines[1:1] = rendered_notes
+                kept[index] = {**message, "content": "\n".join(lines)}
             body["messages"] = kept
             return
     for note in notes:
@@ -186,11 +201,21 @@ def apply_menu_note(
     body["messages"] = kept
 
 
-def menu_note(listed: Sequence[object], names: Sequence[str]) -> str | None:
+def menu_note(listed: Sequence[object], names: Sequence[str], *,
+              unhandled: Sequence[str] = ()) -> str | None:
     """Volatile-tail note naming the callable tools when the listed set is wider."""
     callable_names = [str(name) for name in names]
-    gated = [_name(tool) for tool in listed if _name(tool) and _name(tool) not in set(callable_names)]
-    if not gated:
+    available = set(callable_names)
+    gated = [_name(tool) for tool in listed if _name(tool) and _name(tool) not in available]
+    missing = [name for name in unhandled if name not in available and name not in gated]
+    if not gated and not missing:
         return None
-    return (f"{NOTE_HEADER} callable now: {', '.join(callable_names) or 'none'}. "
-            f"Listed but not callable this turn (a call is refused): {', '.join(gated)}.")
+    note = f"{NOTE_HEADER} callable now: {', '.join(callable_names) or 'none'}."
+    if gated:
+        availability = ("Temporarily unavailable under this turn's authority"
+                        if menu_availability_tail_enabled()
+                        else "Listed but not callable this turn (a call is refused)")
+        note += f" {availability}: {', '.join(gated)}."
+    if missing:
+        note += f" Unavailable in this run (no dispatch handler): {', '.join(missing)}."
+    return note

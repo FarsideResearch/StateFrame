@@ -136,3 +136,138 @@ def test_checkpoint_repeated_resume_replays_recorded_trim_with_lower_meter(
             frame.f_locals["runtime"] = prepare(replay=True)[2]
             saved = checkpoint.save(frame, 2, run)
         recorded = resumed
+
+
+def test_testmaker_worker_replays_across_checkpoint_with_reversed_recorder_order(
+        monkeypatch, checkpoint_run, tmp_path):
+    import subprocess
+    import sys
+    import uuid
+    from threading import Event
+
+    import kernel_execution_policy
+    import kernel_requirement_recheck
+    import kernel_testmaker
+    import kernel_testmaker_worker
+    from kernel_request_kind import bind_auxiliary, isolated_auxiliary_runtime
+
+    from stateframe.replay_tape import build
+
+    run, frame = checkpoint_run
+    workspace = run / "workspace"
+    workspace.mkdir()
+    (workspace / "module.py").write_text("value = 1\n", encoding="utf-8")
+    archive = tmp_path / "attempt"
+    archive.mkdir()
+    prefix = b'{"messages":[{"role":"user","content":"prefix"}]}'
+    auxiliary = b'{"messages":[{"role":"user","content":"auxiliary"}]}'
+    tail = b'{"messages":[{"role":"user","content":"tail"}]}'
+    entered, release, resumed_waiting, resumed_release = Event(), Event(), Event(), Event()
+    sends = []
+    checks = []
+    events = []
+
+    def provider(wire, *_args, **_kwargs):
+        sends.append(wire)
+        if wire == auxiliary:
+            entered.set()
+            assert release.wait(5)
+        return RESPONSE
+
+    def sandboxed(command, root, **_kwargs):
+        checks.append((command, root))
+        return SimpleNamespace(completed=subprocess.CompletedProcess(command, 0, "passed", ""))
+
+    def generate(snapshot, _issue, _clause, _visible, call, **_options):
+        uuid.uuid4()
+        assert call({}) == RESPONSE.decode()
+        kernel_execution_policy.run_sandboxed(["worker"], snapshot)
+        return []
+
+    def captured_wire(_body):
+        capture = SimpleNamespace()
+        bind_auxiliary(capture, "testmaker")
+        with isolated_auxiliary_runtime(capture):
+            return kernel_bounded_http.request_bytes(auxiliary, ENDPOINT, "").decode()
+
+    def install(player=None):
+        monkeypatch.setattr(kernel_bounded_http, "request_bytes", provider)
+        monkeypatch.setattr(kernel_execution_policy, "run_sandboxed", sandboxed)
+        monkeypatch.setattr(uuid, "uuid4", original_uuid4)
+        _child.install_run_identity("1" * 32)
+        _child.install_wire_recorder(run, ENDPOINT, player)
+        _child.install_check_recorder(run, player, archive / "checks" if player else None)
+        for name, participant in _child.HOST_STATE.items():
+            checkpoint.register_participant(name, participant)
+
+    def start(state, call):
+        row = {"msg": "1. `module.py` publishes a value.", "python": sys.executable}
+        kernel_testmaker.fire(state, row, "", workspace,
+                              trigger="green", provider=lambda: call, max_tokens="1000")
+        return state._testmaker_run.worker
+
+    monkeypatch.setenv("STATEFRAME_TESTMAKER", "on")
+    monkeypatch.setattr(kernel_requirement_recheck, "_green_now", lambda _state: True)
+    monkeypatch.setattr(kernel_testmaker_worker, "_generate_atoms", generate)
+    original_uuid4 = uuid.uuid4
+    install()
+    journal = SimpleNamespace(emit=lambda kind, **fields: events.append((kind, fields)))
+    state = SimpleNamespace(journal=journal)
+    kernel_execution_policy.run_sandboxed(["prefix"], workspace)
+    assert kernel_bounded_http.request_bytes(prefix, ENDPOINT, "") == RESPONSE
+    worker = start(state, captured_wire)
+    try:
+        assert entered.wait(5)
+        frame.f_locals.update(testmaker_run=state._testmaker_run,
+                              testmaker_attempted=state._testmaker_attempted)
+        saved = checkpoint.save(frame, 2, run)
+        assert worker.thread.is_alive()
+        assert not (saved / "run" / "testmaker-tape").exists()
+        original_id = uuid.uuid4()
+        assert kernel_bounded_http.request_bytes(tail, ENDPOINT, "") == RESPONSE
+        assert worker.thread.is_alive()
+    finally:
+        release.set()
+        worker.thread.join(timeout=5)
+    assert not worker.thread.is_alive()
+    kernel_execution_policy.run_sandboxed(["tail"], workspace)
+    assert sends == [prefix, auxiliary, tail]
+    assert [command for command, _ in checks] == [["prefix"], ["worker"], ["tail"]]
+    assert len(list((run / "testmaker-tape" / "checks").glob("*/0001.json.z"))) == 1
+
+    for name in ("wire", "sends.jsonl", "checks"):
+        (run / name).rename(archive / name)
+    tape = build(archive / "wire", archive / "sends.jsonl")
+    player = Replayer(tape[1:], strict=True)
+    install(player)
+    checkpoint.restore(frame, saved, run)
+    assert frame.f_locals["testmaker_run"] is None
+    assert frame.f_locals["testmaker_attempted"] == set()
+    resumed = SimpleNamespace(journal=journal, _testmaker_run=frame.f_locals["testmaker_run"],
+                              _testmaker_attempted=frame.f_locals["testmaker_attempted"])
+
+    def wait_before_recorder(body):
+        resumed_waiting.set()
+        assert resumed_release.wait(5)
+        return captured_wire(body)
+
+    restarted = start(resumed, wait_before_recorder)
+    try:
+        assert resumed_waiting.wait(5)
+        assert uuid.uuid4() == original_id
+        kernel_execution_policy.run_sandboxed(["tail"], workspace)
+        assert kernel_bounded_http.request_bytes(tail, ENDPOINT, "") == RESPONSE
+        assert player.cursor == 1 and player.diverged is None
+        assert (run / "wire" / "0002.request.json").read_bytes() == tail
+    finally:
+        resumed_release.set()
+        restarted.thread.join(timeout=5)
+        kernel_testmaker.finish(resumed)
+
+    assert not restarted.thread.is_alive()
+    assert resumed._testmaker_attempted == {1}
+    assert sends == [prefix, auxiliary, tail]
+    assert [command for command, _ in checks[-2:]] == [["tail"], ["worker"]]
+    assert sorted(path.name for path in (run / "checks").glob("*.json.z")) == ["0001.json.z", "0002.json.z"]
+    assert len(list((run / "testmaker-tape" / "checks").glob("*/0001.json.z"))) == 2
+    assert not any(kind == "testmaker_failed" for kind, _ in events)

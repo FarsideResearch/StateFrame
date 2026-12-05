@@ -42,7 +42,10 @@ def test_floor_recovery_keeps_task_identity_when_refitting_earlier_reads(tmp_pat
     path = _task_path(task)
     assert certified_floor_task(capture, path) == task
 
-    arguments = {"path": path}
+    # Keep both pages small enough for this refit scenario. Since 2c38eeff,
+    # an implicit task-page read uses the larger ordinary read default.
+    page_options = {"path": path, "max_chars": 1_024}
+    arguments = page_options
     bolt = SimpleNamespace(receipt=lambda *args, **kwargs: None)
     for page_number in (1, 2):
         status, reply, delivery = dispatch_task_page_read(
@@ -53,7 +56,7 @@ def test_floor_recovery_keeps_task_identity_when_refitting_earlier_reads(tmp_pat
         call = {"id": f"read-{page_number}", "type": "function", "function": {
             "name": "read", "arguments": json.dumps(arguments),
         }}
-        arguments = {"path": path, "cursor": delivery["next_cursor"]}
+        arguments = {**page_options, "cursor": delivery["next_cursor"]}
 
     obligations = runtime.working_set_state.active_obligations()
     assert len(obligations) == 2

@@ -404,6 +404,10 @@ def _current_profile_outcome(key, old):
     if key == "prompt_budget_tokens" and old["source"] == "default":
         assert old["value"] == 33344
         return {**old, "value": 40000}
+    if key == "preserve_requirement_occurrences" and old["source"] == "default":
+        # The shipped profile turns exact requirement occurrences on (ship-everything-on decision).
+        assert old["value"] == "off"
+        return {**old, "source": "profile", "value": "on"}
     if key == "request_timeout_seconds":
         # Ambient request caps are not forwarded by the public 0.10.11 runner.
         return {**old, "source": "profile", "value": 5400.0}

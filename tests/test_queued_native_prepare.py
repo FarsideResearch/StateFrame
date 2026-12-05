@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -185,9 +187,16 @@ def test_menu_change_keeps_queued_obligations_callable(queue, result):
     assert resume_tail_rejection_reason([event]) is None
 
 
-def test_removed_tool_names_current_alternatives(queue):
+@pytest.mark.parametrize(("mode", "reason", "alternatives"), [
+    ("on", "`run_tests` was unavailable under the authority in effect at batch recheck.",
+     "Alternatives available at batch recheck: `obligations`."),
+    ("off", "`run_tests` was removed from the current menu.",
+     "Choose a currently offered alternative: `obligations`."),
+])
+def test_removed_tool_names_current_alternatives(queue, monkeypatch, mode, reason, alternatives):
     from kernel_tokens_row6_runtime import _unexecuted_batch_panel
 
+    monkeypatch.setenv("STATEFRAME_MENU_AVAILABILITY_TAIL", mode)
     select, runtime, _ = queue
     batch = NativeToolBatch()
     original_tools = [OBLIGATIONS_TOOL, _tool("run_tests")]
@@ -196,29 +205,35 @@ def test_removed_tool_names_current_alternatives(queue):
 
     content, selected = select(batch, [OBLIGATIONS_TOOL])
     assert selected == []
-    assert "run_tests" in content and "removed" in content
-    assert "Choose" in content and "obligations" in content
+    assert reason in content
+    assert alternatives in content
     messages = []
     assert batch.append_unexecuted_tool_results(messages) == 1
     reply = messages[-1]["content"]
-    assert "run_tests" in reply and "removed" in reply
-    assert "Choose" in reply and "obligations" in reply
+    assert reason in reply
+    assert alternatives in reply
     assert "re-issue" not in reply
-    assert "`run_tests` was removed" in _unexecuted_batch_panel(runtime)
+    assert reason in _unexecuted_batch_panel(runtime)
 
 
-@pytest.mark.parametrize(("mode", "changed", "offered", "summary", "refusal"), [
+@pytest.mark.parametrize(("done_is_submit_mode", "changed", "offered", "summary", "refusal"), [
     ("on", True, True, "Updated the product.", None),
-    ("off", True, True, "Updated the product.", "removed from the current menu"),
-    ("on", False, True, "Updated the product.", "removed from the current menu"),
+    ("off", True, True, "Updated the product.",
+     ("`done` was unavailable under the authority in effect at batch recheck. "
+      "Alternatives available at batch recheck: `obligations`.")),
+    ("on", False, True, "Updated the product.",
+     ("`done` was unavailable under the authority in effect at batch recheck. "
+      "Alternatives available at batch recheck: `obligations`.")),
     ("on", True, False, "Updated the product.", "absent from the originating request menu"),
     ("on", True, True, 1, "arguments no longer meet the current schema"),
 ])
-def test_queued_done_uses_candidate_submission_schema(queue, monkeypatch, mode, changed, offered, summary, refusal):
+def test_queued_done_uses_candidate_submission_schema(
+        queue, monkeypatch, done_is_submit_mode, changed, offered, summary, refusal):
     import kernel_done_is_submit_authority as submission
 
+    monkeypatch.setenv("STATEFRAME_MENU_AVAILABILITY_TAIL", "on")
     select, runtime, _ = queue
-    runtime.stateframe_done_is_submit_mode = mode
+    runtime.stateframe_done_is_submit_mode = done_is_submit_mode
     runtime._candidate_exists = True
     done = _tool("done", properties={"summary": {"type": "string"}}, required=["summary"])
     runtime._completion_owner_full_tools = [OBLIGATIONS_TOOL, done]
@@ -250,6 +265,135 @@ def test_row6_retained_refusal_explains_which_tool_was_removed():
     assert "`run_tests` was removed" in panel
     assert "choose from the current menu" in panel
     assert "reissue" not in panel
+
+
+def test_post_edit_check_reaches_invalidation_at_the_committed_revision(monkeypatch):
+    from kernel_bolt import KernelBolt
+    from kernel_invalidation import LedgerIndex
+
+    monkeypatch.setenv("STATEFRAME_MENU_AVAILABILITY_TAIL", "on")
+    bolt = KernelBolt.__new__(KernelBolt)
+    bolt._receipts = []
+    bolt.inval = LedgerIndex()
+    bolt.organ_out = lambda *_args: None
+    monkeypatch.setattr(bolt.inval, "_dependency_fact", lambda *_args: (("answer.py",), True))
+
+    def verify_after_edit(receipt, _material):
+        if receipt["kind"] == "edit":
+            bolt.receipt("test", "automatic verification", "test_answer.py", "GREEN",
+                         target_path="test_answer.py")
+
+    bolt.measurement = SimpleNamespace(completed_receipt=verify_after_edit)
+    bolt.receipt("edit", "fix answer", "answer.py", "APPLIED", target_path="answer.py")
+    assert bolt.inval.completion_gate()["admitted"]
+    edit, verification = bolt.inval.source_receipts
+    assert edit["kind"] == "edit"
+    assert verification["workspace_revision"] == edit["workspace_revision"] + 1
+
+
+def test_solver_menu_reflects_live_authority_after_queued_discard(tmp_path):
+    from _journal import measurement_events
+    from engine_run import run_monitored
+    from stateframe.scripted_endpoint import Script, make_handler
+    from test_jit_wire_delivery_e2e import scripted_http_server
+
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "answer.py").write_text("def answer():\n    return 1\n")
+    (repo / "test_answer.py").write_text(
+        "from answer import answer\n\ndef test_answer():\n    assert answer() == 2\n"
+    )
+    clauses = ("Return the integer 2 from answer().", "Keep answer() callable without arguments.")
+    task = "\n".join(f"{i}. {clause}" for i, clause in enumerate(clauses, 1))
+    profile = json.loads((root / "src/stateframe/profiles/r2hc3.json").read_text())
+    for name in (
+        "CAPABILITY_FLOOR", "GET_SURE", "GREEN_COHERENCE", "HARD_BUDGET_ONLY_TERMINALS",
+        "HOST_CLOSURE", "OBLIGATION_SEED", "POSTGREEN_NO_VETO", "POST_GREEN_WORK_MENU",
+        "REFUSAL_COMPACT", "REQUIREMENTS_LEDGER", "SPEC_WITNESSES", "WITNESS_GATE_ALL_DONE",
+    ):
+        profile["switches"][f"STATEFRAME_{name}"] = "off"
+    env_switches = {
+        "REACT_NATIVE_TOOL_BATCHES": "1",
+        "STATEFRAME_VIEW": "operational",
+        "STATEFRAME_PROJECTOR": "rich",
+        "STATEFRAME_EMPIRICAL_FIXES": "on",
+        "STATEFRAME_AUTO_VERIFY": "on",
+        "STATEFRAME_GREEN_LOCK": "terminal",
+        "STATEFRAME_GREENLOCK_MENU_AUTHORITY": "on",
+        "STATEFRAME_GREENLOCK_MENU_AUTHORITY_CONTINUATION": "on",
+        "STATEFRAME_SPEC_OBLIGATIONS": "on",
+    }
+    profile["switches"].update(env_switches)
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps(profile))
+    obligations = [
+        {"id": f"O{i}", "clause": str(i), "obligation": clause, "check": check,
+         "files": ["answer.py"], "kind": kind, "source": {"quote": clause, "clause": str(i)}}
+        for i, (clause, check, kind) in enumerate(zip(
+            clauses, ("Assert that answer() returns 2.", "Call answer() without arguments."),
+            ("behavior", "compat"), strict=True,
+        ), 1)
+    ]
+    read = {"tool": "read", "arguments": {"path": "answer.py"}}
+    script = Script({"tokenize": {"mode": "ok"}, "steps": [
+        {"tool": "spec_obligations_answer", "arguments": {"obligations": obligations}},
+        read,
+        {"tool": "str_replace", "arguments": {
+            "path": "answer.py", "old_str": "return 1", "new_str": "return 2",
+        }},
+        {"tool": "obligations", "arguments": {}, "also": [
+            {"tool": "run_tests", "arguments": {"target": "test_answer.py"}},
+        ]},
+        read,
+        {"tool": "done", "arguments": {"summary": "The public check passed."}},
+    ]})
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("STATEFRAME_", "REACT_", "KERNEL_"))}
+    env.update(env_switches, HOME=str(home), STATEFRAME_HOME=str(home / ".stateframe"),
+               PYTHONPATH=str(root / "src"), PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
+    run = tmp_path / "run"
+    with scripted_http_server(make_handler(script)) as server:
+        result = run_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", script.model,
+             "--run-dir", str(run), "--target", "answer.py", "--check", "test_answer.py",
+             "--profile", str(profile_path), "--test-python", sys.executable, "--max-turns", "5",
+             "--in-place", "--no-run-env", "--shell", "off", "--no-web", "--no-project-hooks"],
+            env=env, expected_seconds=60, run_dir=run, step="solver menu after native discard",
+        )
+    assert result.returncode in {0, 1}, result.stdout + result.stderr
+    script.assert_consumed()
+    events = measurement_events(run)
+    discard, = [event for event in events if event["kind"] == "native_batch_discarded"
+                and event["reason"] == "authority_menu_changed"]
+    call = discard["calls"][0]
+    name = call["function"]["name"]
+    assert name == "run_tests"
+    request = next(body for body in script.requests if any(
+        message["role"] == "tool" and message.get("tool_call_id") == call["id"]
+        for message in body["messages"]
+    ))
+    listed = {tool["function"]["name"] for tool in request["tools"]}
+    assert name in listed
+    notes = [line for message in request["messages"] if message["role"] == "user"
+             for line in (message.get("content") or "").splitlines()
+             if line.startswith("[Tool menu | this turn]")]
+    note, = notes
+    _, _, unavailable = note.partition("Temporarily unavailable under this turn's authority: ")
+    unavailable_names = set(unavailable.removesuffix(".").split(", "))
+    assert name in unavailable_names, note
+    submission = next(event for event in events
+                      if event["kind"] == "request_submitted"
+                      and event["sequence"] > discard["sequence"]
+                      and not event.get("side_call_contract"))
+    bound_menu = next(event for event in events
+                      if event["kind"] == "request_budget_final_wire"
+                      and event["request_id"] == submission["request_id"]
+                      and event.get("phase") == "frozen_transport_revalidation")
+    assert unavailable_names == listed.difference(bound_menu["tool_names"])
 
 
 def test_changed_argument_constraint_names_the_precondition(queue):
@@ -293,8 +437,8 @@ def test_retrying_ledger_batches_after_terminal_lock_does_not_repeat_refusal(que
                    for row in lock.runtime.journal.events)
 
 
-@pytest.mark.parametrize("ledger_transition", [False, True])
-def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeypatch, ledger_transition):
+@pytest.mark.parametrize("transition", ["none", "ledger_stays", "tool_gated"])
+def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeypatch, transition):
     from stateframe.engine.probes import react_repair
     from stateframe.scripted_endpoint import Script, serve
     from test_intake_orientation_fail_loud import _fixture_row
@@ -310,6 +454,23 @@ def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeyp
     monkeypatch.setenv("STATEFRAME_VIEW", "operational")
     monkeypatch.setenv("STATEFRAME_PROJECTOR", "rich")
     monkeypatch.setenv("STATEFRAME_IDEALPATH", "off")
+    ledger_transition = transition == "ledger_stays"
+    tool_gated = transition == "tool_gated"
+    if tool_gated:
+        monkeypatch.setenv("STATEFRAME_GREEN_LOCK", "terminal")
+        monkeypatch.setenv("STATEFRAME_GREENLOCK_MENU_AUTHORITY", "on")
+        monkeypatch.setenv("STATEFRAME_EMPIRICAL_FIXES", "on")
+        monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "off")
+        import kernel_greenlock_menu_authority as authority
+
+        original_decide = authority.decide
+
+        def decide(lock, action, arguments=None, **kwargs):
+            if sends and action == "list_files":
+                return authority.Decision("list_files", False, "scripted_menu_transition")
+            return original_decide(lock, action, arguments, **kwargs)
+
+        monkeypatch.setattr(authority, "decide", decide)
     if ledger_transition:
         monkeypatch.setenv("STATEFRAME_GREEN_LOCK", "terminal")
         monkeypatch.setenv("STATEFRAME_GREENLOCK_MENU_AUTHORITY", "on")
@@ -339,6 +500,8 @@ def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeyp
     monkeypatch.setattr(react_repair, "MAX_STEPS", 5)
     script = Script({"model": "scripted", "steps": [], "tokenize": {"mode": "ok"}})
     def next_call(offered):
+        if tool_gated:
+            return {"tool": "read", "arguments": {"path": "app/answer.py"}}
         if ledger_transition:
             assert "obligations" in offered
             return {"tool": "obligations", "arguments": {}}
@@ -365,6 +528,8 @@ def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeyp
             raise StopAfterSecondSend
         assert len(calls) == 1
         assert calls[0]["function"]["name"] != "done", script.requests[0].get("tools")
+        if tool_gated:
+            return content, [calls[0], _call("list_files")]
         return content, [{**calls[0], "id": f"batch-{index}"} for index in range(3)]
 
     monkeypatch.setattr(react_repair, "ask_tools", ask_with_batch)
@@ -391,7 +556,15 @@ def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeyp
             json.dump(script.requests, handle, sort_keys=True)
     events = measurement_events(tmp_path / "run")
     assert len([event for event in events if event["kind"] == "request_prepared"]) == 2
-    assert len([event for event in events if event["kind"] == "native_batch_action_selected"]) == 3
+    assert len([event for event in events if event["kind"] == "native_batch_action_selected"]) == (
+        1 if tool_gated else 3)
+    if tool_gated:
+        first, second = script.requests
+        assert "list_files" in [item["function"]["name"] for item in first["tools"]]
+        assert "list_files" not in [item["function"]["name"] for item in second["tools"]]
+        replies = [row["content"] for row in second["messages"] if row["role"] == "tool"]
+        assert any("`list_files` was unavailable under the authority in effect at batch recheck."
+                   in reply for reply in replies)
     if ledger_transition:
         closed = [event["result"] for event in events if event["kind"] == "native_batch_action_closed"]
         assert closed == ["OK", "OK", "OK"]

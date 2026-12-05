@@ -702,14 +702,19 @@ def _cli_actions():
 
 
 def _effective_defaults(modules):
-    from stateframe.cli import _default_tool_settings
     from stateframe import profiles
-    from stateframe.runner import OPT_IN_RUNNER_DEFAULTS, _CONFIG_TOOL_ATTRIBUTES, resolve_context
+    from stateframe.cli import _default_tool_settings
+    from stateframe.runner import (
+        _CONFIG_TOOL_ATTRIBUTES,
+        resolve_context,
+        resolve_opt_in_switches,
+    )
 
     computed = _computed_defaults(modules)
-    computed.update(OPT_IN_RUNNER_DEFAULTS)
     shipped = profiles.load(profiles.DEFAULT)
     computed.update(shipped)
+    with patch.dict(os.environ, {}, clear=True):
+        computed.update(resolve_opt_in_switches(profile=shipped))
     computed["STATEFRAME_PROMPT_BUDGET"] = resolve_context(shipped, environment={})[1]
     settings = _default_tool_settings("run")
     for flag, attr in _CONFIG_TOOL_ATTRIBUTES.items():

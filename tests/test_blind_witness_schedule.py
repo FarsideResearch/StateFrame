@@ -197,6 +197,118 @@ def test_interrupted_claim_is_materialized_as_missing_before_next_wave(
     assert journal["blind_witnesses"]["O1"]["status"] == "authored"
 
 
+def test_keyboard_interrupt_releases_live_claim_and_preserves_durable_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    root = root.resolve(strict=True)
+
+    def interrupted_call(_prompt: str, _limit: int) -> str:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        witness.author_witness_wave(
+            schedule, spec_text="The public function returns 7.", repo_root=root,
+            call=interrupted_call, window=4096, cap=1024, journal=journal,
+        )
+
+    restored = json.loads(json.dumps(schedule))
+    assert restored["claimed_groups"] == [restored["groups"][0]["key"]]
+    assert restored["completed_groups"] == []
+    assert witness.pending_witness_ids(restored) == ["O1"]
+
+    retry = witness.author_witness_wave(
+        restored, spec_text="The public function returns 7.", repo_root=root,
+        call=lambda _prompt, _limit: _response(["O1"]), window=4096, cap=1024, journal=journal,
+    )
+    assert retry["status"] == "complete"
+    assert retry["interrupted_ids"] == ["O1"]
+    assert retry["authored_paths"] == {"O1": "tests/_witness/test_W_O1.py"}
+    assert retry["pending_ids"] == []
+    assert restored["claimed_groups"] == []
+
+
+def test_finalization_sealing_failure_preserves_recoverable_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    seal_progress = witness._seal_schedule_progress
+    claimed_snapshot: dict[str, object] = {}
+
+    def call(_prompt: str, _limit: int) -> str:
+        claimed_snapshot.update(json.loads(json.dumps(schedule)))
+        return _response(["O1"])
+
+    def fail_completion_seal(progress: dict[str, object]) -> None:
+        if progress["completed_groups"] and progress["claimed_groups"] == []:
+            raise RuntimeError("completion seal failed")
+        seal_progress(progress)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(witness, "_seal_schedule_progress", fail_completion_seal)
+        with pytest.raises(RuntimeError, match="completion seal failed"):
+            witness.author_witness_wave(
+                schedule, spec_text="The public function returns 7.", repo_root=root,
+                call=call, window=4096, cap=1024, journal=journal,
+            )
+
+    assert schedule == claimed_snapshot
+    assert witness.pending_witness_ids(schedule) == ["O1"]
+    assert journal["blind_witnesses"]["O1"]["status"] == "authored"
+
+    retry = witness.author_witness_wave(
+        schedule, spec_text="The public function returns 7.", repo_root=root,
+        call=lambda *_args: pytest.fail("recovery must reuse the authored witness"),
+        window=4096, cap=1024, journal=journal,
+    )
+    assert retry["status"] == "complete"
+    assert retry["interrupted_ids"] == []
+    assert retry["pending_ids"] == []
+    assert schedule["claimed_groups"] == []
+
+
+def test_keyboard_interrupt_at_normal_claim_release_runs_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    root, schedule, journal, _ = _schedule(tmp_path, monkeypatch, [_obligation("O1", "clause-a")])
+    release_claim = witness._release_witness_author_claim
+    release_attempts = 0
+
+    def interrupt_first_release(token: witness._WitnessAuthorClaimToken, owner: object) -> None:
+        nonlocal release_attempts
+        release_attempts += 1
+        if release_attempts == 1:
+            raise KeyboardInterrupt
+        release_claim(token, owner)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(witness, "_release_witness_author_claim", interrupt_first_release)
+        with pytest.raises(KeyboardInterrupt):
+            witness.author_witness_wave(
+                schedule, spec_text="The public function returns 7.", repo_root=root,
+                call=lambda _prompt, _limit: _response(["O1"]), window=4096, cap=1024, journal=journal,
+            )
+
+    assert release_attempts == 2
+    restored = json.loads(json.dumps(schedule))
+    assert restored["claimed_groups"] == [restored["groups"][0]["key"]]
+    assert restored["completed_groups"] == []
+    assert witness.pending_witness_ids(restored) == ["O1"]
+
+    retry = witness.author_witness_wave(
+        restored, spec_text="The public function returns 7.", repo_root=root,
+        call=lambda *_args: pytest.fail("recovery must reuse the authored witness"),
+        window=4096, cap=1024, journal=journal,
+    )
+    assert retry["status"] == "complete"
+    assert retry["interrupted_ids"] == []
+    assert retry["pending_ids"] == []
+    assert restored["claimed_groups"] == []
+
+
 def test_deferred_and_existing_owned_records_keep_their_existing_semantics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -246,6 +358,34 @@ def test_legacy_exhaustive_authoring_still_processes_all_clause_groups(
         "O1": "tests/_witness/test_W_O1.py", "O2": "tests/_witness/test_W_O2.py",
     }
     assert len(calls) == 2
+
+
+def test_author_results_merge_in_submission_order_after_reverse_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "3")
+    journal = {"blind_witnesses": {}, "blind_witness_events": []}
+    completed = []
+    finished = {ident: threading.Event() for ident in ("O2", "O3")}
+
+    def author(prompt, _limit):
+        ident = prompt.split("OBLIGATION ID:\n", 1)[1].splitlines()[0]
+        next_id = {"O1": "O2", "O2": "O3"}.get(ident)
+        if next_id is not None and not finished[next_id].wait(timeout=5):
+            pytest.fail(f"{next_id} did not finish while {ident} was waiting")
+        completed.append(ident)
+        if ident in finished:
+            finished[ident].set()
+        return _response([ident])
+
+    paths = witness.author_witnesses(
+        [_obligation(ident, ident) for ident in ("O1", "O2", "O3")],
+        spec_text="The public function returns 7.", repo_root=tmp_path,
+        call=author, window=4096, cap=1024, journal=journal, api_signatures="",
+    )
+    assert completed == ["O3", "O2", "O1"]
+    assert list(paths) == list(journal["blind_witnesses"]) == ["O1", "O2", "O3"]
+    assert [row["id"] for row in journal["blind_witness_events"]
+            if row["event"] == "blind_witness_authored"] == ["O1", "O2", "O3"]
 
 
 def test_identical_schedules_in_distinct_working_roots_can_run_concurrently(

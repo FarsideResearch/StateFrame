@@ -45,7 +45,9 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import TypeVar
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -67,6 +69,31 @@ _PY_BUILTIN_ATTRS = {
     "add", "remove", "insert", "copy", "count", "index", "startswith",
     "endswith", "encode", "decode", "read", "write", "close", "setdefault",
 }
+
+
+_ClassKey = TypeVar("_ClassKey")
+
+
+def class_attribute_surface(
+    cls: _ClassKey,
+    lookup: Callable[[_ClassKey], tuple[Iterable[str], Iterable[_ClassKey]] | None],
+) -> set[str] | None:
+    """Resolve inherited attributes once per class. Opaque ancestors leave the surface open."""
+    exposed: set[str] = set()
+    seen: set[_ClassKey] = set()
+    pending = [cls]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        surface = lookup(current)
+        if surface is None:
+            return None
+        attributes, bases = surface
+        exposed.update(attributes)
+        pending.extend(bases)
+    return exposed
 
 
 def _sha(text: str) -> str:
@@ -434,6 +461,17 @@ def seam_violations(manifest: dict, files: dict, *, index=None, baseline: dict |
 
     # ---- (c) unknown_attribute: obj.attr where obj's class is repo-resolvable
     classes = manifest["classes"]
+    class_bases: dict[str, list[str]] = {}
+    for definition in manifest["definitions"]:
+        if definition["kind"] == "class":
+            class_bases.setdefault(definition["name"], definition.get("bases", []))
+
+    def local_attributes(cls: str):
+        if cls in classes:
+            return classes[cls], class_bases.get(cls, ())
+        return None
+
+    surfaces: dict[str, set[str] | None] = {}
     for r in manifest["references"]:
         if r["kind"] not in ("attribute", "call_attr"):
             continue
@@ -448,26 +486,16 @@ def seam_violations(manifest: dict, files: dict, *, index=None, baseline: dict |
         if cls is None or cls not in classes:
             continue
         attrs = classes[cls]
-        if r["name"] in attrs or r["name"] in _PY_BUILTIN_ATTRS \
-                or r["name"].startswith("__"):
+        if r["name"] in attrs or r["name"] in _PY_BUILTIN_ATTRS or r["name"].startswith("__"):
             continue
         # A class inheriting from something OUTSIDE the corpus (pydantic
         # BaseModel, SQLAlchemy Base, Enum...) has an unknown attribute surface,
         # so no absence is evidence — fail open. This was 37/93 of the sample project
         # false positives (`.model_validate` on a pydantic model).
-        inherited, opaque, seen, queue = set(), False, {cls}, [cls]
-        while queue:
-            cur = queue.pop()
-            cdef = next((d for d in manifest["definitions"]
-                         if d["kind"] == "class" and d["name"] == cur), None)
-            for b in (cdef or {}).get("bases", []):
-                if b not in classes:
-                    opaque = True          # ancestor outside the corpus
-                elif b not in seen:
-                    seen.add(b)
-                    queue.append(b)
-                    inherited |= set(classes[b])
-        if opaque or r["name"] in inherited:
+        if cls not in surfaces:
+            surfaces[cls] = class_attribute_surface(cls, local_attributes)
+        exposed = surfaces[cls]
+        if exposed is None or r["name"] in exposed:
             continue
         out.append(dict(kind="unknown_attribute", file=r["file"],
                         lineno=r["lineno"], name=r["name"],

@@ -198,7 +198,14 @@ def test_native_next_decision_carries_only_eligible_witness_evidence(tmp_path, m
     profile = json.loads(
         (Path(__file__).resolve().parents[1] / "src/stateframe/profiles/r2hc3.json").read_bytes(),
     )
-    profile["switches"]["STATEFRAME_GET_SURE"] = "off" if mode == "disabled" else "on"
+    profile["switches"].update({
+        # 6dfd965a made the obligation-backed authoring rail opt-in.
+        "STATEFRAME_SPEC_OBLIGATIONS": "on",
+        "STATEFRAME_SPEC_WITNESSES": "on",
+        # Atom routing bypasses the legacy GET_SURE early observation path.
+        "STATEFRAME_DECOMP_ATOMS": "off",
+        "STATEFRAME_GET_SURE": "off" if mode == "disabled" else "on",
+    })
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
     starting_count = 2 if mode == "no_edit" else 1

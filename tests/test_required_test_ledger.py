@@ -267,9 +267,10 @@ def test_incomplete_report_reason_must_be_a_known_code():
     assert reason == "pytest report was not produced"
 
 
-def test_switch_defaults_off_and_accepts_only_exact_values(monkeypatch):
+def test_switch_defaults_on_and_accepts_only_exact_values(monkeypatch):
+    # Shipped on by default; an explicit "off" still disables the ledger.
     monkeypatch.delenv("STATEFRAME_REQUIRED_TEST_LEDGER", raising=False)
-    assert _required_test_ledger_enabled() is False
+    assert _required_test_ledger_enabled() is True
 
     monkeypatch.setenv("STATEFRAME_REQUIRED_TEST_LEDGER", "off")
     assert _required_test_ledger_enabled() is False
