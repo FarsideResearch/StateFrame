@@ -814,6 +814,30 @@ def _mutation_platform_refusal(args: argparse.Namespace, configuration: dict | N
     return mutation_platform_error(sys.platform, requested=True)
 
 
+def _request_fit_rows(terminal: object) -> list[tuple[str, str]]:
+    if not isinstance(terminal, dict) or not isinstance(suspension := terminal.get("suspension"), dict):
+        return []
+    limits = suspension.get("violated_limits")
+    if not isinstance(limits, (list, tuple)):
+        return []
+    rows = []
+    size, cap = suspension.get("floor_bytes"), suspension.get("cap")
+    if ("serialized_bytes" in limits and type(size) is int and type(cap) is int
+            and 0 <= cap < size <= (1 << 53) - 1):
+        rows.append(("request fit", f"{size:,} serialized bytes exceed the {cap:,}-byte limit"))
+    if "prompt_tokens" in limits and isinstance(value := suspension.get("prompt_limit_diagnostic"), dict):
+        from .engine.kernel_working_set_stop import PromptLimitDiagnostic
+
+        try:
+            measure = PromptLimitDiagnostic(**value)
+        except (TypeError, ValueError):
+            return rows
+        qualifier = "estimated" if measure.method == "calibrated_bytes" else "tokenizer-counted"
+        rows.append(("request fit", f"{measure.measured_tokens:,} {qualifier} prompt tokens "
+                                    f"exceed the {measure.token_limit:,}-token limit"))
+    return rows
+
+
 def _print_summary(summary: dict) -> None:
     for note in summary.get("applied_with_contested_originals", ()):
         print(note)
@@ -881,6 +905,7 @@ def _print_summary(summary: dict) -> None:
           if summary.get("wrong_test_evidence") else []),
         *limitation_rows,
         ("engine result", summary.get("engine_result")),
+        *_request_fit_rows(summary.get("engine_terminal")),
         ("provider dialects", provider_summary),
         ("prompt-cache slot", slot_summary),
         *([("engine error", summary["engine_error_reason"])] if summary.get("engine_error_reason") else []),

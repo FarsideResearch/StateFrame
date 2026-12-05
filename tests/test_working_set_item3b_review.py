@@ -171,6 +171,60 @@ def test_legacy_byte_policy_block_cannot_claim_no_progress(tmp_path, monkeypatch
     assert document["proof"] is None
 
 
+@pytest.mark.parametrize(("method", "tokens", "cap", "dimension", "has_proof"), [
+    ("calibrated_bytes", 101, 10_000, "prompt_tokens", False),
+    ("verified_byte_bound", 101, 10_000, "token_count_unavailable", False),
+    ("tokenize", 101, 10_000, "prompt_tokens", True),
+    ("calibrated_bytes", 10, 512, "serialized_bytes", True),
+])
+def test_required_source_omission_records_its_measured_refusal(method, tokens, cap, dimension, has_proof):
+    from hashlib import sha256
+
+    from kernel_working_set_omission import prepare_omission
+    from kernel_working_set_prepare import Measurement
+    from kernel_working_set_stop import ReasonCode
+
+    required = replace(source("public"), kind="task_source")
+    snap = snapshot(required, byte_cap=cap, prompt_limit=100, source_first=True)
+    measured = Measurement(tokens, 10, method)
+    wires = []
+
+    def measure(wire):
+        wires.append(wire)
+        return measured
+
+    result, _dropped, _suffix = prepare_omission(
+        snap, measure=measure, frame_index=None, newest_suffix=(), original_task="Task: fix")
+    assert isinstance(result, Blocked)
+    assert (result.proof is not None) is has_proof
+    assert result.reason is (ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP if has_proof
+                             else ReasonCode.PREPARATION_CONTRACT_FAILURE)
+    trial, = result.trials
+    assert trial.measurement == measured
+    assert trial.total_bytes == result.floor_bytes == result.total_bytes
+    assert trial.violated_limits == (dimension,)
+    assert trial.body_sha256.removeprefix("sha256:") == sha256(wires[-1]).hexdigest()
+    diagnostic = result.prompt_limit_diagnostic
+    if dimension == "prompt_tokens":
+        assert diagnostic.document() == {"measured_tokens": tokens, "token_limit": 100, "method": method}
+    else:
+        assert diagnostic is None
+
+
+@pytest.mark.parametrize("method,tokens", [("private method", 101), ("calibrated_bytes", 1 << 54)])
+def test_required_source_omission_keeps_the_stop_when_measurement_cannot_be_displayed(method, tokens):
+    from kernel_working_set_omission import prepare_omission
+    from kernel_working_set_prepare import Measurement
+    from kernel_working_set_stop import ReasonCode
+
+    required = replace(source("public"), kind="task_source")
+    snap = snapshot(required, byte_cap=10_000, prompt_limit=100, source_first=True)
+    stopped, _, _ = prepare_omission(snap, measure=lambda _: Measurement(tokens, 10, method),
+                                     frame_index=None, newest_suffix=(), original_task="Task: fix")
+    assert isinstance(stopped, Blocked)
+    assert stopped.reason is ReasonCode.PREPARATION_CONTRACT_FAILURE
+    assert stopped.prompt_limit_diagnostic is None
+
 @pytest.mark.parametrize("function", ["ask", "ask_tools"])
 def test_suspension_has_exactly_one_preparation_attempt(monkeypatch, function):
     from kernel_measurement import ACTIVE_REQUEST

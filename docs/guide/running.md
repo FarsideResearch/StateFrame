@@ -547,6 +547,12 @@ The shipped profile enables the working-set allocator by default (`STATEFRAME_WO
 
 In composed runs, HERO sends the complete current product files and visible test files ahead of optional frame and history context. It runs the visible checks at intake when no public result exists and carries up to 4,096 bytes of the latest output. If the complete source cannot fit, the run stops with the measured capacity. The source-first path requires `STATEFRAME_WORKING_SET_ALLOCATOR`, `STATEFRAME_DELIVER_REQUESTED_BYTES`, and `STATEFRAME_SOURCE_WORKING_SET`, which all default to `on`. Set any of them to `off` to disable this path. An unscoped checkout can include local library copies among its editable product files. If their combined source exceeds the request budget, the default run can stop before the first model call. Set `STATEFRAME_HERO_SOURCE_EVIDENCE=off` to keep the editable scope and let the allocator deliver source in pages. The shipped profile uses a 4,096-token thinking budget and sets both `REACT_REQUEST_TIMEOUT_S` and `STATEFRAME_PER_REQUEST_TIMEOUT_S` to 5,400 seconds. When only the REACT timeout is set, the transport uses it for each request.
 
+When preparation stops before a required-source request can be sent, the run summary
+reports the measured limiting capacity when available. A prompt token estimate is
+labeled as an estimate. With `--json`, see `engine_terminal.suspension.violated_limits`
+and `prompt_limit_diagnostic` inside the suspension. Verified serialized-byte
+overflow retains its proof. `stateframe inspect` shows requests that were sent.
+
 ## Efficiency experiments
 
 Set `STATEFRAME_FL_WRITER_ANCHOR=on` to retain the verified FL anchor on a live continuation-journal writer. It scans once, hashes subsequent appends, and rebuilds after ownership or file-state changes. Sealed journals use the single-pass reader. Defaults off.

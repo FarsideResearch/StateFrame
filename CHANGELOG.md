@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.6 (2026-12-05)
+
+- Report the measured limit when preparing a request with required source stops before sending. The run summary identifies prompt token estimates separately from exact tokenizer counts and verified byte overflow. The reason and measurements are available in JSON.
+- Split bundled request-determinism examples across test modules so the stock release guard can schedule them in parallel while keeping their raw-wire comparisons.
+
 ## 0.12.5 (2026-12-05)
 
 - Preserve pytest witness failure attribution when a traceback passes through a frozen Python standard-library module. Product exceptions retain their project source, and witness setup errors retain their check attribution.

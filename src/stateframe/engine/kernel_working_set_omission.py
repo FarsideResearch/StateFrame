@@ -15,7 +15,7 @@ from kernel_working_set_render import (
     domain, render_assignment, stale_resident, wire_bytes,
 )
 from kernel_working_set_recovery import RecoveryRouteUnavailable
-from kernel_working_set_stop import MandatoryEnvelopeProof, ReasonCode
+from kernel_working_set_stop import MandatoryEnvelopeProof, PromptLimitDiagnostic, ReasonCode
 
 NOTICE = "Some request context was omitted for space. Re-read omitted source as needed."
 
@@ -57,12 +57,19 @@ def message_omissions(original, fitted):
                (new_size := len(json.dumps(new).encode()))]
 
 
+def _fit_violations(snapshot, candidate, measured, *, strict_prompt_limit):
+    limits = _violations(snapshot, candidate, measured)
+    if strict_prompt_limit and measured.prompt_tokens > snapshot.prompt_limit and "prompt_tokens" not in limits:
+        limits += ("prompt_tokens",)
+    return limits
+
+
 def _fit_measurement(snapshot, candidate, measure, *, strict_prompt_limit):
     if len(candidate.wire) > snapshot.byte_cap:
         return None
     measured = measure(candidate.wire)
-    if (not measured.contract_valid or _violations(snapshot, candidate, measured)
-            or (strict_prompt_limit and measured.prompt_tokens > snapshot.prompt_limit)):
+    if (not measured.contract_valid
+            or _fit_violations(snapshot, candidate, measured, strict_prompt_limit=strict_prompt_limit)):
         return None
     return measured
 
@@ -522,8 +529,23 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             detail = f"whole product and test request needs {size} bytes, available {cap} bytes"
         reason = (ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP if proof is not None
                   else ReasonCode.PREPARATION_CONTRACT_FAILURE)
-        return Blocked(reason, size, size, cap, (("fixed", size),),
-                       proof=proof, detail=detail), [], newest_suffix
+        certificate = candidate.certificate
+        limits = _fit_violations(value, candidate, measured, strict_prompt_limit=strict_prompt_limit)
+        if size > cap and "serialized_bytes" not in limits:
+            limits += ("serialized_bytes",)
+        trial = Trial(certificate.assignment_digest, certificate.body_sha256, size, measured, limits)
+        prompt_diagnostic = None
+        diagnostic_limit = token_cap if measured.method == "tokenize" else value.prompt_limit
+        if ("prompt_tokens" in limits and measured.contract_valid
+                and measured.method in ("calibrated_bytes", "tokenize")
+                and 0 < diagnostic_limit < measured.prompt_tokens):
+            try:
+                prompt_diagnostic = PromptLimitDiagnostic(measured.prompt_tokens, diagnostic_limit, measured.method)
+            except ValueError:
+                # Diagnostic limits cannot change a preparation decision.
+                pass
+        return Blocked(reason, size, size, cap, (("fixed", size),), (trial,), proof=proof,
+                       detail=detail, prompt_limit_diagnostic=prompt_diagnostic), [], newest_suffix
     if prepared is None:
         compact_surface = {**fixed, "messages": surface["messages"]}
         wire = wire_bytes(_normalize(compact_surface, snapshot), snapshot, "plain")
@@ -537,9 +559,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         # before classifying exhaustion; it is not a mandatory-envelope proof.
         value, candidate = render_candidate()
         count = measure(candidate.wire)
-        limits = _violations(value, candidate, count)
-        if strict_prompt_limit and count.prompt_tokens > value.prompt_limit and "prompt_tokens" not in limits:
-            limits += ("prompt_tokens",)
+        limits = _fit_violations(value, candidate, count, strict_prompt_limit=strict_prompt_limit)
         if not count.contract_valid or not limits or "protected_capacity" in limits:
             reason = ReasonCode.PREPARATION_CONTRACT_FAILURE
         elif "serialized_bytes" in limits:
