@@ -77,11 +77,13 @@ MAX_STATE_BYTES = 2 << 30
 # their directory races the supervisor and can roll back durable transactions.
 # The mutation journal and evidence are durable launch and edit records that resume reconciles
 # before the engine starts; an older copy would erase that reconciliation.
+# The advisory TESTMAKER worker can publish concurrently, so its keyed tape survives restores.
 SKIP_RUN_ENTRIES = frozenset({"checkpoints", "attempts", "parent", ".engine.lock", ".run.lock",
                               "spec.json", "child-traceback.txt", "engine-result.json", "summary.json",
                               "engine.log", "checkpoint-refused.json", "tool-tape.jsonl",
                               "hook-tape.jsonl", "hook-bundle", "hooks", "hook-scratch", "parallel",
-                              "mutations", ".workspace-objects.json", ".turn-publication"})
+                              "mutations", ".workspace-objects.json", ".turn-publication",
+                              "testmaker-tape"})
 
 # Keep writer diagnostics independent of the mutable errno.errorcode table and exception text.
 _OS_ERROR_NAMES = types.MappingProxyType({

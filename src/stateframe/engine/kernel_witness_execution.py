@@ -15,15 +15,23 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Literal, TypedDict
 
 _LOGGER = logging.getLogger(__name__)
 _STATE_KEY = "witness_execution"
+_RESHOW_KEY = "witness_red_reshow"
+_FROZEN_KEY = "witness_frozen"
+_ATOM_CHECKS = "decomp_atom_checks"
 _OBSERVATION_LIMIT = 600
 _OUTCOMES = {"pass", "product_red", "setup_error"}
 _RESULT_PREFIX = "STATEFRAME_WITNESS_RESULT "
+CONSTRUCTION_PREFIX = "construction: "
+_VISIBLE_SOURCE = "visible_regression"
+_VISIBLE_PASS = "Previously failing public pytest node passed"
+_VISIBLE_RED = "Previously passing public pytest node failed"
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,24 @@ class WitnessVerdict:
     outcome: str
     observation: str
     receipt_id: str
+    source: str | None = None
+    failure_location: str = ""
+
+
+class FrozenAtomPass(TypedDict):
+    node_id: str
+    source_digest: str
+    revision: str
+
+
+@dataclass(frozen=True)
+class VisibleCheckResult:
+    """Public check verdict and exact pytest outcomes from that same execution."""
+
+    passed: bool
+    outcomes: Mapping[str, str]
+    failures: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    carried_failures: frozenset[str] = frozenset()
 
 
 def _switch(name: str, *, default: str) -> str:
@@ -42,7 +68,67 @@ def _switch(name: str, *, default: str) -> str:
 
 
 def mode() -> str:
+    if decomp_atoms_enabled() or _decoupled_active():
+        return "on"
     return _switch("STATEFRAME_WITNESS_EXECUTION", default="on")
+
+
+def visible_no_break_enabled() -> bool:
+    return _switch("STATEFRAME_VISIBLE_NO_BREAK", default="on") == "on"
+
+
+def decomp_atoms_enabled() -> bool:
+    return os.environ.get("STATEFRAME_DECOMP_ATOMS", "off").strip().lower() == "on"
+
+
+def register_atom_check(state: dict, *, atom: str, node: str, source_digest: str,
+                        public_basis: str = "", assertion_line: int = 0,
+                        witness_id: str | None = None, validity: Mapping | None = None) -> None:
+    """Bind TESTMAKER's exact node and optional host attestation to an authored digest.
+
+    After a construction repair, register the new digest and supply fresh public
+    evidence if the repaired check has been validated. The attestation applies
+    to the node as a whole because the executor classifies node outcomes.
+    Admitted sources reference their authored witness record by witness ID.
+    """
+    if __package__:
+        from .kernel_blind_witness import is_witness_path
+    else:
+        from kernel_blind_witness import is_witness_path
+
+    path, separator, name = node.partition("::")
+    if (not re.fullmatch(r"[A-Za-z0-9_.:-]+", atom)
+            or not separator or not name or not is_witness_path(path)
+            or PurePosixPath(path).is_absolute() or PurePosixPath(path).as_posix() != path
+            or "\\" in path or any(ord(char) < 32 or ord(char) == 127 for char in node)
+            or not re.fullmatch(r"[0-9a-f]{64}", source_digest)
+            or (witness_id is not None and not re.fullmatch(r"O[1-9][0-9]*", witness_id))
+            or type(assertion_line) is not int or assertion_line < 0
+            or bool(public_basis.strip()) != bool(assertion_line)):
+        raise ValueError("invalid generated check binding")
+    binding = {
+        "path": path, "sha256": source_digest, "node": node,
+        "public_basis": public_basis.strip(), "assertion_line": assertion_line,
+    }
+    if witness_id is not None:
+        binding.update(witness_id=witness_id, validity=validity)
+    state.setdefault(_ATOM_CHECKS, {})[atom] = binding
+
+
+def decoupled() -> bool:
+    """Read the opt-in switch independently of feature applicability."""
+    return os.environ.get("STATEFRAME_WITNESS_DECOUPLED", "off").strip().lower() == "on"
+
+
+def _decoupled_active() -> bool:
+    if not decoupled():
+        return False
+    if __package__:
+        from .kernel_blind_witness import enabled
+    else:
+        from kernel_blind_witness import enabled
+
+    return enabled() and os.environ.get("STATEFRAME_SPEC_OBLIGATIONS", "off").lower() != "on"
 
 
 RED_LABEL = "generated check, failing"
@@ -56,31 +142,173 @@ def _rail_state(state: object) -> Mapping | None:
     return state if isinstance(state, Mapping) else None
 
 
+def atom_checks(state: object) -> Mapping:
+    """Return registered exact-node bindings from the active witness rail."""
+    rail = _rail_state(state)
+    return rail.get(_ATOM_CHECKS, {}) if decomp_atoms_enabled() and rail is not None else {}
+
+
+def list_construction_defects(state: object) -> tuple[dict[str, str], ...]:
+    """Expose the current prefixed verdicts to TESTMAKER as a repair queue."""
+    if not decomp_atoms_enabled():
+        return ()
+    rail = _rail_state(state)
+    if rail is None:
+        return ()
+    sources = rail.get(_STATE_KEY, {}).get("sources", {})
+    return tuple({
+        "atom": row.obligation_id, "node": row.node_id, "revision": row.revision,
+        "source_digest": sources[row.obligation_id]["sha256"],
+        "observation": row.observation, "receipt": row.receipt_id,
+    } for row in current_verdicts(rail) if is_construction_defect(row))
+
+
+def is_construction_defect(verdict: WitnessVerdict) -> bool:
+    return verdict.outcome == "setup_error" and verdict.observation.startswith(CONSTRUCTION_PREFIX)
+
+
 def current_verdicts(state: object) -> tuple[WitnessVerdict, ...]:
     state = _rail_state(state)
-    if mode() == "off" or state is None:
+    if state is None:
         return ()
     execution = state.get(_STATE_KEY)
-    if not isinstance(execution, Mapping) or not execution.get("revision"):
+    if (not isinstance(execution, Mapping) or not execution.get("revision")
+            or bool(execution.get("decomp_atoms")) != decomp_atoms_enabled()):
         return ()
+    bindings = atom_checks(state)
+    sources = execution["sources"] if execution.get("decomp_atoms") else {}
+    witnesses_on = mode() == "on"
+    visible_on = visible_no_break_enabled()
     return tuple(WitnessVerdict(**row) for row in execution["receipts"]
-                 if row["revision"] == execution["revision"])
+                 if row["revision"] == execution["revision"]
+                 and (visible_on if row.get("source") == _VISIBLE_SOURCE else witnesses_on)
+                 and (row["obligation_id"] not in bindings
+                      or sources.get(row["obligation_id"]) == bindings[row["obligation_id"]]))
 
 
-def pending_product_reds(state: object) -> tuple[WitnessVerdict, ...]:
+def _testmaker_admission(rail: Mapping | None) -> Mapping | None:
+    if rail is not None and os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() == "on":
+        return rail.get("testmaker_admission")
+    return None
+
+
+def frozen_atom_digest(state: object, verdict: WitnessVerdict) -> str | None:
+    """Identify an exact, calibrated node result from the current frozen execution."""
+    rail = _rail_state(state)
+    atom = verdict.obligation_id
+    binding = atom_checks(rail).get(atom)
+    if binding is None or verdict.source == _VISIBLE_SOURCE or not binding.get("public_basis"):
+        return None
+    execution = rail.get(_STATE_KEY, {})
+    if (verdict.revision != execution.get("revision")
+            or verdict.receipt_id in execution.get("advisory", {})
+            or execution.get("sources", {}).get(atom) != binding
+            or execution.get("frozen_available", {}).get(atom) is not True):
+        return None
+    node = binding["node"]
+    if (verdict.node_id == node or ("witness_id" in binding
+            and verdict.node_id.startswith(node + "[") and verdict.node_id.endswith("]"))):
+        return binding["sha256"]
+    return None
+
+
+def released_product_reds(state: object, verdicts: Sequence[WitnessVerdict]
+                          ) -> dict[str, WitnessVerdict]:
+    """Match current-tree verdicts to the frozen passes recorded at a green release."""
+    rail = _rail_state(state)
+    admission = _testmaker_admission(rail)
+    if not admission or not (released := admission.get("released")):
+        return {}
+    result = {}
+    for verdict in verdicts:
+        if verdict.outcome != "product_red":
+            continue
+        atom = verdict.obligation_id
+        clause = admission["atom_clauses"].get(atom)
+        if clause in admission["retired"]:
+            continue
+        proof = released.get(clause, {}).get("passes", {}).get(atom)
+        if (proof and verdict.node_id == proof["node_id"] and verdict.revision != proof["revision"]
+                and frozen_atom_digest(state, verdict) == proof["source_digest"]):
+            result[atom] = verdict
+    return result if not result or reds_are_current(state, require_root=True) else {}
+
+
+def _product_reds(state: object, scope: Literal["open", "scheduled", "status"]) -> tuple[WitnessVerdict, ...]:
     verdicts = current_verdicts(state)
     if not verdicts:
         return ()
-    execution = _rail_state(state)[_STATE_KEY]
-    delivered = execution["delivered"]
-    advisory = execution.get("advisory", {})
-    return tuple(verdict for verdict in verdicts
-                 if verdict.outcome == "product_red" and verdict.receipt_id not in delivered
-                 and verdict.receipt_id not in advisory)
+    rail = _rail_state(state)
+    advisory = rail[_STATE_KEY].get("advisory", {})
+    reds = tuple(verdict for verdict in verdicts
+                 if verdict.outcome == "product_red" and verdict.receipt_id not in advisory)
+    admission = _testmaker_admission(rail)
+    if not admission:
+        return reds
+    returned = released_product_reds(state, reds)
+    owners, live, released = admission["atom_clauses"], admission["live"], admission.get("released", {})
+    result = []
+    for red in reds:
+        clause = owners.get(red.obligation_id)
+        if red.source == _VISIBLE_SOURCE or clause is None:
+            result.append(red)
+        elif clause in released:
+            if (scope == "open" or clause in live) and returned.get(red.obligation_id) == red:
+                result.append(red)
+        elif scope == "status" or clause in live:
+            result.append(red)
+    return tuple(result)
+
+
+def open_product_reds(state: object) -> tuple[WitnessVerdict, ...]:
+    """Return actionable reds, including delivered receipts and returns waiting for a slot."""
+    return _product_reds(state, "open")
+
+
+def scheduled_product_reds(state: object) -> tuple[WitnessVerdict, ...]:
+    """Return reds eligible for wire delivery within the active admission groups."""
+    return _product_reds(state, "scheduled")
+
+
+def pending_product_reds(state: object, *, scheduled: bool = False) -> tuple[WitnessVerdict, ...]:
+    """Return undelivered reds, optionally limited to those eligible for wire delivery."""
+    reds = _product_reds(state, "scheduled" if scheduled else "open")
+    if not reds:
+        return ()
+    delivered = _rail_state(state)[_STATE_KEY]["delivered"]
+    return tuple(verdict for verdict in reds if verdict.receipt_id not in delivered)
+
+
+def proactive_product_reds(state: object) -> tuple[WitnessVerdict, ...]:
+    """Hold unsolicited coupled-rail failures until the first public pass."""
+    pending = pending_product_reds(state, scheduled=True)
+    rail = _rail_state(state)
+    if rail is not None and rail.get("hold_proactive_reds"):
+        return tuple(red for red in pending if red.source == _VISIBLE_SOURCE)
+    return pending
+
+
+def queue_red_reshow(state: object) -> None:
+    rail = _rail_state(state)
+    if isinstance(rail, MutableMapping):
+        rail[_RESHOW_KEY] = True
+
+
+def red_reshow_pending(state: object) -> bool:
+    rail = _rail_state(state)
+    return rail is not None and rail.get(_RESHOW_KEY) is True
+
+
+def settle_red_reshow(state: object) -> None:
+    rail = _rail_state(state)
+    if isinstance(rail, MutableMapping):
+        rail.pop(_RESHOW_KEY, None)
 
 
 def red_label(state: object, verdict: WitnessVerdict) -> str:
     """Wire label for a deliverable red; a spec verdict is never claimed."""
+    if decomp_atoms_enabled() and verdict.source != _VISIBLE_SOURCE:
+        return RED_LABEL
     rail = _rail_state(state)
     execution = rail.get(_STATE_KEY) if rail is not None else None
     if isinstance(execution, Mapping) and verdict.receipt_id in execution.get("regressed", {}):
@@ -88,13 +316,42 @@ def red_label(state: object, verdict: WitnessVerdict) -> str:
     return RED_LABEL
 
 
+def testmaker_red_was_delivered(state: object, verdict: WitnessVerdict) -> bool:
+    if os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() != "on":
+        return False
+    rail = _rail_state(state)
+    admission = rail.get("testmaker_admission") if rail is not None else None
+    return bool(admission and verdict.obligation_id in admission["atom_clauses"]
+                and verdict.receipt_id in rail[_STATE_KEY]["delivered"])
+
+
 def mark_delivered(state, verdicts, wire_request_id: str) -> None:
     if not wire_request_id:
         return
-    pending = set(pending_product_reds(state))
+    pending = set(pending_product_reds(state, scheduled=True))
+    rail = _rail_state(state)
+    admission = rail.get("testmaker_admission") if rail is not None else None
     for verdict in verdicts:
         if verdict in pending:
-            _rail_state(state)[_STATE_KEY]["delivered"][verdict.receipt_id] = wire_request_id
+            execution = rail[_STATE_KEY]
+            receipt = verdict.receipt_id
+            execution["delivered"][receipt] = wire_request_id
+            pending.remove(verdict)
+            if admission and os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() == "on":
+                from kernel_testmaker import mark_clause_delivered
+
+                mark_clause_delivered(state, admission, verdict.obligation_id)
+            if decomp_atoms_enabled() or _decoupled_active():
+                execution.setdefault("delivered_at", {})[receipt] = time.time()
+                execution.setdefault("pending_repairs", {})[receipt] = {
+                    "obligation_id": verdict.obligation_id,
+                    "node_id": verdict.node_id,
+                    "revision": verdict.revision,
+                }
+                if decomp_atoms_enabled() and verdict.source != _VISIBLE_SOURCE:
+                    execution["pending_repairs"][receipt]["source_digest"] = (
+                        execution["sources"][verdict.obligation_id]["sha256"])
+                execution.pop("visible_regression", None)
 
 
 _BACKTICKED = re.compile(r"`([^`\n]+)`")
@@ -155,7 +412,7 @@ def obligation_outcome(verdicts: Sequence[WitnessVerdict]) -> str:
     return "pass" if outcomes == {"pass"} else "setup_error"
 
 
-def _pytest_child(selector, root, result_prefix):
+def _pytest_child(selector, root, result_prefix, construction_prefix, retain_product_frame=""):
     """Run inside the check sandbox with only pytest and the project's imports."""
     import json
     import traceback
@@ -164,6 +421,7 @@ def _pytest_child(selector, root, result_prefix):
     import pytest
 
     root = Path(root)
+    witness = (root / selector.partition("::")[0]).resolve()
     selected = []
     phases = {}
     failures = {}
@@ -184,31 +442,44 @@ def _pytest_child(selector, root, result_prefix):
         def pytest_exception_interact(self, node, call, report):
             phase = getattr(report, "when", "collect")
             error = call.excinfo.value
-            if phase == "collect" and error.__cause__ is not None:
+            if (phase == "collect" and isinstance(error, pytest.Collector.CollectError)
+                    and error.__cause__ is not None):
                 error = error.__cause__
             product_frame = ""
+            deepest = ""
+            origin = None
             for frame, line in traceback.walk_tb(error.__traceback__):
                 if (phase == "call" and frame.f_globals.get("__name__") in {"unittest.case", "unittest.async_case"}
                         and frame.f_code.co_name in {"_callSetUp", "_callTearDown", "_callCleanup"}):
                     phase = "setup" if frame.f_code.co_name == "_callSetUp" else "teardown"
                 path = Path(frame.f_code.co_filename)
                 path = (root / path).resolve()
+                origin = path
+                # Preserve red attribution to the innermost workspace frame.
                 if not path.is_relative_to(root):
                     continue
                 relative = path.relative_to(root)
                 harness = (
-                    relative.as_posix() == selector.partition("::")[0]
+                    path == witness
                     or any(part in {"test", "tests"} for part in relative.parts[:-1])
                     or relative.name == "conftest.py" or relative.name.startswith("test_")
                     or relative.name.endswith("_test.py")
                 )
                 product_frame = "" if harness else f"{relative}:{line} in {frame.f_code.co_name}"
+                if (retain_product_frame and not harness and relative.suffix == ".py"
+                        and relative.name != "test.py"
+                        and not any(part.startswith(".") for part in relative.parts)):
+                    deepest = f"{relative}:{line} in {frame.f_code.co_qualname}"
 
             outcome = "setup_error"
             if phase == "call" and (product_frame or isinstance(error, AssertionError)):
                 outcome = "product_red"
+            construction = outcome == "setup_error" and (phase in {"collect", "setup"} or origin == witness)
             failure = " ".join(f"{type(error).__name__}: {error}".split())
-            frame_suffix = f" [{product_frame}]"[:300] if product_frame else ""
+            if construction:
+                failure = construction_prefix + failure
+            frame_location = deepest or product_frame
+            frame_suffix = f" [{frame_location}]"[:300] if frame_location and not construction else ""
             failures[phase] = [outcome, failure[:600 - len(frame_suffix)] + frame_suffix]
 
     status = pytest.main(
@@ -217,7 +488,10 @@ def _pytest_child(selector, root, result_prefix):
     )
     outcome, observation = "setup_error", f"LookupError: pytest node not found ({selector})"
     call_failure = failures.get("call")
-    if call_failure is not None and call_failure[0] == "product_red":
+    # A later teardown error must not mask a classified failure in the body.
+    if call_failure is not None and (
+        call_failure[0] == "product_red" or call_failure[1].startswith(construction_prefix)
+    ):
         outcome, observation = call_failure
     elif failures:
         for phase in ("collect", "setup", "teardown", "call"):
@@ -260,8 +534,21 @@ def _selectors(source: bytes, path: str, ident: str) -> tuple[str, ...]:
     ))
 
 
+def _overlay_frozen(workspace: Path, path: str, source: bytes) -> None:
+    target = workspace.resolve() / path
+    if target.parent.resolve() != target.parent:
+        raise ValueError("witness overlay parent contains a symlink")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Replace the copied directory entry without following a witness-file symlink.
+    target.unlink(missing_ok=True)
+    with target.open("xb") as output:
+        output.write(source)
+
+
 def _execute_selector(root: Path, selector: str, ident: str, revision: str,
-                      journal: object, timeout: float) -> tuple[tuple[str, ...], str, str]:
+                      journal: object, timeout: float, *, frozen: bytes | None = None,
+                      retain_product_frame: bool = False,
+                      ) -> tuple[tuple[str, ...], str, str]:
     from kernel_blind_witness import (
         _copy_witness_workspace,
         _run_witness_sandboxed,
@@ -280,6 +567,8 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                 return (), "setup_error", f"WorkspaceError: {copy_error}"
             if _tree_revision(workspace) != revision:
                 return (), "setup_error", "WorkspaceError: witness snapshot revision changed"
+            if frozen is not None:
+                _overlay_frozen(workspace, path, frozen)
             environment = _witness_test_environment(workspace)
             script = (
                 "import sys, pytest\nsys.path[:0] = " + repr(environment["PYTHONPATH"].split(os.pathsep))
@@ -287,7 +576,8 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                 + "\nraise SystemExit(_pytest_child(*sys.argv[1:]))"
             )
             execution = _run_witness_sandboxed(
-                [_witness_test_python(), "-I", "-B", "-c", script, selector, str(workspace), _RESULT_PREFIX],
+                [_witness_test_python(), "-I", "-B", "-c", script, selector, str(workspace),
+                 _RESULT_PREFIX, CONSTRUCTION_PREFIX, *(["1"] if retain_product_frame else [])],
                 workspace, environment=environment, timeout=timeout,
             )
     except (OSError, RuntimeError, ValueError) as error:
@@ -311,18 +601,27 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                         outcome == "setup_error" or
                         (selected == [selector] and completed.returncode == (0 if outcome == "pass" else 1))
                     )):
+                if outcome == "setup_error" and observation.startswith(CONSTRUCTION_PREFIX):
+                    error_type = observation[len(CONSTRUCTION_PREFIX):].partition(":")[0]
+                    _emit(getattr(journal, "emit", None), "witness_construction_error",
+                          obligation_id=ident, node_id=selector, revision=revision, error_type=error_type)
                 return tuple(selected), outcome, observation[:_OBSERVATION_LIMIT]
     return (), "setup_error", "WorkspaceError: no valid host observation for selected node"
 
 
-def _verdict(ident: str, node: str, revision: str, outcome: str, observation: str) -> WitnessVerdict:
+def _verdict(ident: str, node: str, revision: str, outcome: str, observation: str,
+             *, source: str | None = None) -> WitnessVerdict:
     identity = json.dumps((ident, node, revision, outcome, observation), ensure_ascii=True)
     receipt_id = "witness-receipt:" + hashlib.sha256(identity.encode()).hexdigest()
-    return WitnessVerdict(ident, node, revision, outcome, observation, receipt_id)
+    return WitnessVerdict(ident, node, revision, outcome, observation, receipt_id, source)
 
 
-def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
-                  journal: object, timeout: float) -> list[WitnessVerdict]:
+def _atom_verdict(verdict: WitnessVerdict, source: Mapping, attempt: int) -> WitnessVerdict:
+    identity = json.dumps((verdict.receipt_id, source, attempt), ensure_ascii=True, sort_keys=True)
+    return replace(verdict, receipt_id="witness-receipt:" + hashlib.sha256(identity.encode()).hexdigest())
+
+
+def _authored_source(root: Path, path: str, digest: str) -> bytes | None:
     from kernel_blind_witness import _safe_witness_file
 
     safe_file = _safe_witness_file(root, path)
@@ -330,15 +629,95 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
         source = safe_file[0].read_bytes() if safe_file is not None and safe_file[1] == path else None
     except OSError:
         source = None
-    if source is None or hashlib.sha256(source).hexdigest() != digest:
+    return source if source is not None and hashlib.sha256(source).hexdigest() == digest else None
+
+
+def _frozen_store(root: Path, journal: object, records: Mapping) -> Path:
+    """Use run_dir/witness_frozen, or persist a private temp directory for this run.
+
+    The fallback is retained across process exit so its absolute paths remain usable on resume.
+    """
+    journal = getattr(journal, "_journal", journal)
+    run_dir = getattr(journal, "run_dir", None)
+    journal_path = getattr(journal, "path", None)
+    if run_dir is None and isinstance(journal_path, (str, os.PathLike)):
+        run_dir = Path(journal_path).parent
+    if isinstance(run_dir, (str, os.PathLike)):
+        store = Path(run_dir).resolve() / _FROZEN_KEY
+        if store.parent.is_dir() and store.resolve() == store and not store.is_relative_to(root):
+            return store
+    for row in records.values():
+        store = Path(row["frozen"]).parent
+        if (store.is_absolute() and store.name == _FROZEN_KEY and store.is_dir()
+                and store.resolve() == store and not store.is_relative_to(root)):
+            return store
+    for candidate in (Path(tempfile.gettempdir()), Path("/tmp")):
+        parent = candidate.resolve()
+        if not parent.is_relative_to(root):
+            return Path(tempfile.mkdtemp(prefix="stateframe-witness-", dir=parent)) / _FROZEN_KEY
+    raise OSError("no witness store outside the workspace")
+
+
+def _freeze_witness(root: Path, state: MutableMapping, journal: object, ident: str,
+                    path: str, digest: str, *, authored: bytes | None = None) -> bytes | None:
+    """Read a sealed witness or freeze the original bytes if the store lost its copy."""
+    records = state.get(_FROZEN_KEY, {})
+    record = records.get(ident, {})
+    if Path(path).is_absolute():
+        return None
+    try:
+        if record.get("path") == path and record.get("sha256") == digest:
+            existing = Path(record["frozen"])
+            if (existing.is_absolute() and existing.resolve() == existing
+                    and not existing.is_relative_to(root)):
+                try:
+                    source = existing.read_bytes()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return source if hashlib.sha256(source).hexdigest() == digest else None
+        source = authored if authored is not None else _authored_source(root, path, digest)
+        if source is None:
+            return None
+        store = _frozen_store(root, journal, records)
+        store.mkdir(mode=0o700, exist_ok=True)
+        frozen = store / f"{digest}.py"
+        with tempfile.NamedTemporaryFile(dir=store) as output:
+            output.write(source)
+            output.flush()
+            os.fsync(output.fileno())
+            os.chmod(output.name, 0o400)
+            try:
+                os.link(output.name, frozen)
+            except FileExistsError:
+                if frozen.is_symlink() or not frozen.is_file() or frozen.read_bytes() != source:
+                    return None
+        state.setdefault(_FROZEN_KEY, {})[ident] = {
+            "path": path, "sha256": digest, "frozen": str(frozen),
+        }
+        return source
+    except (OSError, RuntimeError, ValueError) as error:
+        _LOGGER.warning("Could not freeze witness %s (%s)", ident, type(error).__name__)
+        return None
+
+
+def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
+                  journal: object, timeout: float, *, use_frozen: bool = False,
+                  frozen: bytes | None = None) -> list[WitnessVerdict]:
+    source = frozen if use_frozen else _authored_source(root, path, digest)
+    if source is None:
+        observation = ("frozen witness unavailable" if use_frozen else
+                       "WorkspaceError: witness is unavailable or its authored digest changed")
         return [_verdict(ident, f"{path}::test_{ident}_behavior", revision, "setup_error",
-                         "WorkspaceError: witness is unavailable or its authored digest changed")]
+                         observation)]
     deadline = time.monotonic() + timeout
 
     def run(selector: str) -> tuple[tuple[str, ...], str, str]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return (), "setup_error", "TimeoutError: witness exhausted its time limit"
+        if use_frozen:
+            return _execute_selector(root, selector, ident, revision, journal, remaining, frozen=source)
         return _execute_selector(root, selector, ident, revision, journal, remaining)
 
     verdicts = []
@@ -353,8 +732,81 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
     return verdicts
 
 
+def _execute_atom_node(root: Path, ident: str, node: str, revision: str,
+                       journal: object, timeout: float, frozen: bytes | None, *,
+                       expand_case: bool = False, retain_product_frame: bool = False) -> WitnessVerdict:
+    if frozen is None:
+        return _verdict(ident, node, revision, "setup_error", "frozen witness unavailable")
+    deadline = time.monotonic() + timeout
+    options = {"retain_product_frame": True} if retain_product_frame else {}
+    selected, outcome, observation = _execute_selector(
+        root, node, ident, revision, journal, timeout, frozen=frozen, **options)
+    verdict = _verdict(ident, node, revision, outcome, observation)
+    if (expand_case and len(selected) == 1 and selected[0].startswith(node + "[")
+            and selected[0].endswith("]") and not is_construction_defect(verdict)):
+        node = selected[0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _verdict(ident, node, revision, "setup_error", "TimeoutError: pytest node exceeded its time limit")
+        _, outcome, observation = _execute_selector(
+            root, node, ident, revision, journal, remaining, frozen=frozen, **options)
+        return _verdict(ident, node, revision, outcome, observation)
+    return verdict
+
+
+def _freeze_registered_source(root: Path, state: dict, journal: object, ident: str,
+                              binding: Mapping, records: Mapping) -> bytes | None:
+    path, digest = binding["path"], binding["sha256"]
+    if "witness_id" not in binding:
+        return _freeze_witness(root, state, journal, ident, path, digest)
+    record = records.get(binding["witness_id"])
+    if (not isinstance(record, Mapping) or record.get("decomp_atom") != ident
+            or record.get("path") != path or record.get("sha256") != digest
+            or record.get("status") != "authored" or not isinstance(record.get("source"), str)):
+        return None
+    authored = record["source"].encode("utf-8")
+    if hashlib.sha256(authored).hexdigest() != digest:
+        return None
+    return _freeze_witness(root, state, journal, ident, path, digest, authored=authored)
+
+
+def _atom_route(verdict: WitnessVerdict, source: Mapping, *, retry_available: bool,
+                calibrated: bool) -> str:
+    if is_construction_defect(verdict):
+        return "construction"
+    if verdict.outcome == "setup_error":
+        if retry_available and (workspace_unavailable(verdict) or verdict.observation.startswith("TimeoutError:")):
+            return "retry"
+    elif source.get("public_basis") and calibrated:
+        return verdict.outcome
+    return "unresolved"
+
+
+def _route_atom_verdicts(rows: Sequence[WitnessVerdict], source: Mapping, *, calibrated: bool,
+                         retry: Callable[[str], WitnessVerdict],
+                         events: list[tuple[WitnessVerdict, str]]) -> list[WitnessVerdict]:
+    routed = []
+    for verdict in rows:
+        route = _atom_route(verdict, source, retry_available=True, calibrated=calibrated)
+        verdict = _atom_verdict(verdict, source, 1)
+        events.append((verdict, route))
+        if route == "retry":
+            verdict = retry(verdict.node_id)
+            route = _atom_route(verdict, source, retry_available=False, calibrated=calibrated)
+            verdict = _atom_verdict(verdict, source, 2)
+            events.append((verdict, route))
+        if route == "unresolved":
+            verdict = replace(verdict, outcome="setup_error", observation="")
+        routed.append(verdict)
+    return routed
+
+
 def execute_current(root: Path, state: dict, journal: object,
-                    *, timeout: float | None = None) -> tuple[WitnessVerdict, ...]:
+                    *, timeout: float | None = None,
+                    visible_check: Callable[[], bool | VisibleCheckResult] | None = None,
+                    visible_recheck: tuple[str, str] | None = None,
+                    run_witnesses: bool = True,
+                    ) -> tuple[WitnessVerdict, ...]:
     """Execute active witnesses once against the current revision and publish host receipts."""
     from kernel_blind_witness import (
         WITNESS_PROCESS_TIMEOUT_SECONDS,
@@ -362,42 +814,101 @@ def execute_current(root: Path, state: dict, journal: object,
         witness_paths,
     )
 
-    if mode() == "off":
+    visible_on = visible_no_break_enabled()
+    visible_recheck = visible_recheck if visible_on else None
+    witnesses_on = run_witnesses and mode() == "on"
+    if not witnesses_on and visible_recheck is None:
         return ()
-    paths = witness_paths(state)
-    if not paths:
-        state.pop(_STATE_KEY, None)
-        return ()
+    routing = decomp_atoms_enabled()
+    use_frozen = routing or _decoupled_active()
+    previous = state.get(_STATE_KEY, {})
+    paths = witness_paths(state) if witnesses_on else {}
+    bindings = atom_checks(state) if witnesses_on else {}
+    if not paths and not bindings and visible_recheck is None:
+        if not visible_on or "visible_no_break" not in state:
+            _invalidate_execution(state, use_frozen)
+            return ()
+        if not previous.get("sources"):
+            return current_verdicts(state)
     root = root.resolve()
-    revision = _tree_revision(root)
+    revision = visible_recheck[1] if visible_recheck is not None else _tree_revision(root)
     if not revision:
-        state.pop(_STATE_KEY, None)
+        _invalidate_execution(state, use_frozen)
         return ()
     records = _witness_records(state)
     sources = {
         ident: {"path": path, "sha256": records[ident]["sha256"]}
         for ident, path in paths.items() if isinstance(records[ident], Mapping)
     }
-    previous = state.get(_STATE_KEY, {})
-    if previous.get("revision") == revision and previous.get("sources") == sources:
+    if bindings:
+        bound_paths = {source["path"] for source in bindings.values()}
+        sources = {ident: source for ident, source in sources.items() if source["path"] not in bound_paths}
+        sources.update(bindings)
+    frozen = {
+        ident: _freeze_registered_source(root, state, journal, ident, source, records)
+        for ident, source in sources.items()
+    } if use_frozen else None
+    available = {ident: source is not None for ident, source in frozen.items()} if frozen is not None else None
+    same_revision = previous.get("revision") == revision and bool(previous.get("decomp_atoms")) == routing
+    if (visible_recheck is None and same_revision and previous.get("sources") == sources
+            and previous.get("frozen_available") == available):
         cached = current_verdicts(state)
-        if not any(workspace_unavailable(verdict) for verdict in cached):
+        if routing or not any(workspace_unavailable(verdict) for verdict in cached):
+            if routing:
+                # Checkpoint restores may reuse receipts before this rail has a live root.
+                _EXECUTED_ROOTS[id(state)] = root
             return cached
+    limit = timeout if timeout is not None else WITNESS_PROCESS_TIMEOUT_SECONDS
+    prior_rows = group_by_obligation(current_verdicts(state)) if routing and same_revision else {}
+    events: list[tuple[WitnessVerdict, str]] = []
+    unrouted: list[WitnessVerdict] = []
+    uncalibrated = _uncalibrated_witnesses(root, state, sources, frozen=frozen) if routing else {}
     rows = []
+    admission = state.get("testmaker_admission")
+    generated = (
+        admission["atom_clauses"] if admission and os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower()
+        == "on" else {}
+    )
     for ident, source in sources.items():
-        rows.extend(_execute_file(
-            root, ident, source["path"], source["sha256"], revision, journal,
-            timeout if timeout is not None else WITNESS_PROCESS_TIMEOUT_SECONDS,
-        ))
+        if (ident in prior_rows and previous["sources"].get(ident) == source
+                and previous["frozen_available"].get(ident) == available[ident]):
+            rows.extend(prior_rows[ident])
+            continue
+        sealed = frozen[ident] if frozen is not None else None
+        expand_case = "witness_id" in source
+        trace_options = {"retain_product_frame": True} if ident in generated else {}
+        if ident in bindings:
+            observed = [_execute_atom_node(root, ident, source["node"], revision, journal, limit, sealed,
+                                           expand_case=expand_case, **trace_options)]
+        else:
+            observed = _execute_file(root, ident, source["path"], source["sha256"], revision, journal,
+                                     limit, use_frozen=use_frozen, frozen=sealed)
+        if routing and ident not in bindings:
+            # Routing may add, never swallow: a witness without an atom binding keeps the
+            # decoupled delivery path unchanged (its product red stays pending).
+            unrouted.extend(observed)
+        elif routing:
+            observed = _route_atom_verdicts(
+                observed, source, calibrated=ident not in uncalibrated, events=events,
+                retry=lambda node, ident=ident, sealed=sealed, expand_case=expand_case,
+                trace_options=trace_options: _execute_atom_node(
+                    root, ident, node, revision, journal, limit, sealed, expand_case=expand_case, **trace_options),
+            )
+        rows.extend(observed)
     if _tree_revision(root) != revision:
-        state.pop(_STATE_KEY, None)
+        _invalidate_execution(state, use_frozen)
         return ()
-    receipts = [asdict(verdict) for verdict in rows]
+    receipts = []
+    for verdict in rows:
+        fields = _receipt_fields(verdict)
+        fields.pop("source")
+        receipts.append(fields)
     emitter = getattr(journal, "emit", None)
     advisory = dict(previous.get("advisory", {}))
     passed = dict(previous.get("passed", {}))
     regressed = dict(previous.get("regressed", {}))
-    uncalibrated = _uncalibrated_witnesses(root, state, sources)
+    if not routing:
+        uncalibrated = _uncalibrated_witnesses(root, state, sources, frozen=frozen)
     for verdict in rows:
         reason = uncalibrated.get(verdict.obligation_id)
         if verdict.outcome == "pass" and reason is None:
@@ -412,14 +923,294 @@ def execute_current(root: Path, state: dict, journal: object,
                 _emit(emitter, "witness_regressed", obligation_id=verdict.obligation_id,
                       node_id=verdict.node_id, prev_receipt=passed[verdict.node_id],
                       new_receipt=verdict.receipt_id)
-    for fields in receipts:
-        _emit(emitter, "witness_executed", **fields)
-    state[_STATE_KEY] = {
+    if routing:
+        for verdict in unrouted:
+            _emit(emitter, "witness_executed", **asdict(verdict))
+        for verdict, route in events:
+            fields = _receipt_fields(verdict)
+            fields.pop("source")
+            if route in {"pass", "product_red"}:
+                fields["source_digest"] = sources[verdict.obligation_id]["sha256"]
+            _emit(emitter, "witness_executed", **fields)
+            _emit(emitter, "decomp_atom_routed", atom=verdict.obligation_id, node=verdict.node_id,
+                  revision=verdict.revision, route=route, receipt=verdict.receipt_id)
+    else:
+        for fields in receipts:
+            _emit(emitter, "witness_executed", **fields)
+    execution = {
         "revision": revision, "sources": sources,
         "delivered": previous.get("delivered", {}), "receipts": receipts,
         "advisory": advisory, "passed": passed, "regressed": regressed,
     }
+    if routing:
+        execution["decomp_atoms"] = True
+    if visible_on and ("visible_no_break" in state or "visible_baseline" in state
+                       or "visible_passes" in previous):
+        _retain_visible_results(state, previous, execution, rows)
+    rechecked = None
+    if visible_recheck is not None:
+        rechecked = _recheck_visible(root, state, execution, rows, emitter,
+                                     visible_recheck, visible_check)
+    if use_frozen:
+        execution["frozen_available"] = available
+        _verify_repairs(rows, revision, previous, execution, emitter, visible_check,
+                        rechecked=rechecked, publish_visible="visible_no_break" not in state)
+    state[_STATE_KEY] = execution
+    _EXECUTED_ROOTS[id(state)] = root
     return tuple(rows)
+
+
+# Live workspace root per rail state, kept off the checkpointed state so switch-off bytes stay unchanged.
+_EXECUTED_ROOTS: dict[int, Path] = {}
+
+
+def _first_failure_line(observation: str) -> str:
+    for line in observation.splitlines():
+        line = line.strip()
+        if line.startswith("E ") or "Error" in line or "assert" in line:
+            return line[:160]
+    return observation.strip().splitlines()[0][:160] if observation.strip() else "failed"
+
+
+def compact_status(state: object) -> str:
+    """One line per failing generated check on the current tree; the full observation only for the
+    regressed one, else the newest. Empty when nothing fails or the verdicts are stale."""
+    if not reds_are_current(state):
+        return ""
+    # Keep the existing suite summary for ordinary clauses. A returned red
+    # becomes visible here only when the scheduler has admitted it.
+    reds = _product_reds(state, "status")
+    if not reds:
+        return ""
+    regressed = regressed_receipts(state)
+    detailed = next((verdict for verdict in reds if verdict.receipt_id in regressed), reds[-1])
+    lines = [f"Generated checks failing on this tree: {len(reds)}"]
+    for verdict in reds:
+        label = " (previously passing)" if verdict.receipt_id in regressed else ""
+        lines.append(f"  FAIL {verdict.node_id}{label}: {_first_failure_line(verdict.observation)}")
+    lines.append(f"Detail for {detailed.node_id}:\n{detailed.observation}")
+    return "\n".join(lines)
+
+
+def regressed_receipts(state: object) -> frozenset[str]:
+    """Receipt ids of reds on nodes that passed before."""
+    rail = _rail_state(state)
+    execution = rail.get(_STATE_KEY) if rail is not None else None
+    return frozenset(execution.get("regressed", {})) if isinstance(execution, Mapping) else frozenset()
+
+
+def reds_are_current(state: object, *, require_root: bool = False) -> bool:
+    """False when the tree changed after the last execution, so its reds name an older revision."""
+    rail = _rail_state(state)
+    execution = rail.get(_STATE_KEY) if rail is not None else None
+    root = _EXECUTED_ROOTS.get(id(rail)) if rail is not None else None
+    if root is None and rail is not None:
+        admission = _testmaker_admission(rail)
+        if require_root or "visible_no_break" in rail or (admission and admission.get("released")):
+            root = getattr(getattr(state, "owner", None), "root", None)
+    if not isinstance(execution, Mapping) or root is None:
+        return not require_root
+    return _tree_revision(Path(root)) == execution.get("revision")
+
+
+def _invalidate_execution(state: dict, use_frozen: bool) -> None:
+    if (use_frozen or "visible_no_break" in state) and _STATE_KEY in state:
+        # An unavailable tree hides its receipts while retaining delivered reds for a later retry.
+        state[_STATE_KEY]["revision"] = ""
+    else:
+        state.pop(_STATE_KEY, None)
+
+
+def _receipt_fields(verdict: WitnessVerdict) -> dict[str, object]:
+    fields = asdict(verdict)
+    if not verdict.failure_location:
+        del fields["failure_location"]
+    return fields
+
+
+def _visible_verdict(node: str, revision: str, outcome: str,
+                     failure: tuple[str, str] = ("", "")) -> WitnessVerdict:
+    from kernel_visible_regression import failure_line
+
+    message, location = failure
+    observation = _VISIBLE_PASS if outcome == "pass" else failure_line(message) or _VISIBLE_RED
+    verdict = _verdict("visible", node, revision, outcome, observation, source=_VISIBLE_SOURCE)
+    return replace(verdict, failure_location=location) if location else verdict
+
+
+def arm_visible_nodes(root: Path, runtime: object, binding: Mapping[str, object],
+                      outcomes: Mapping[str, str]) -> None:
+    """Record verified passing nodes, including passes in a failing pytest run."""
+    passing = {node for node, outcome in outcomes.items() if outcome == "passed"}
+    product = binding.get("product_revision")
+    if not passing or not isinstance(product, str) or not product:
+        return
+    revision = _tree_revision(root)
+    if not revision:
+        return
+    state = getattr(runtime, "_blind_witness_state", None)
+    if state is None:
+        state = runtime._blind_witness_state = {}
+    baseline = state.setdefault("visible_no_break", {
+        "nodes": [], "product_revision": product, "revision": revision,
+    })
+    execution = state.get(_STATE_KEY, {})
+    if not execution.get("visible_reds") and passing.issuperset(baseline["nodes"]):
+        # A normal check already covered the full baseline on this product.
+        baseline.update(product_revision=product, revision=revision)
+    baseline["nodes"] = sorted(passing.union(baseline["nodes"]))
+    passes = execution.get("visible_passes")
+    if passes is None:
+        passes = baseline.setdefault("pass_receipts", {})
+    for node in passing:
+        passes[node] = _visible_verdict(node, revision, "pass").receipt_id
+
+
+def _retain_visible_results(state: dict, previous: dict, execution: dict,
+                            rows: list[WitnessVerdict]) -> None:
+    baseline = state.get("visible_no_break", {})
+    if "visible_passes" in previous:
+        execution["visible_passes"] = dict(previous["visible_passes"])
+    else:
+        revision = baseline.get("revision", execution["revision"])
+        execution["visible_passes"] = {
+            node: _visible_verdict(node, revision, "pass").receipt_id
+            for node in baseline.get("nodes", state.get("visible_baseline", ()))
+        }
+        execution["visible_passes"].update(baseline.pop("pass_receipts", {}))
+    execution["visible_reds"] = dict(previous.get("visible_reds", {}))
+    if previous.get("revision") == execution["revision"]:
+        # A witness admission can refresh its cache without a product edit.
+        for fields in previous["receipts"]:
+            if fields.get("source") == _VISIBLE_SOURCE:
+                execution["receipts"].append(fields)
+                rows.append(WitnessVerdict(**fields))
+
+
+def _run_visible_check(visible_check: Callable[[], bool | VisibleCheckResult] | None
+                       ) -> bool | VisibleCheckResult | None:
+    if visible_check is not None:
+        try:
+            return visible_check()
+        except Exception as error:  # noqa: BLE001 - External check failures are advisory.
+            _LOGGER.warning("Witness visible check failed to run (%s)", type(error).__name__)
+    return None
+
+
+def _recheck_visible(root: Path, state: dict, execution: dict, rows: list[WitnessVerdict],
+                     emitter: object, recheck: tuple[str, str],
+                     visible_check: Callable[[], bool | VisibleCheckResult] | None) -> bool:
+    product_revision, revision = recheck
+    baseline = state["visible_no_break"]
+    result = _run_visible_check(visible_check)
+    baseline.update(product_revision=product_revision, revision=revision)
+    _emit(emitter, "visible_no_break_checked", revision=revision, n_nodes=len(baseline["nodes"]))
+    if not isinstance(result, VisibleCheckResult) or _tree_revision(root) != revision:
+        return False
+    outcomes = {node: result.outcomes[node] for node in baseline["nodes"] if node in result.outcomes}
+    n_regressed = sum(status == "failed" and node in execution["visible_passes"]
+                      and node not in result.carried_failures
+                      for node, status in outcomes.items())
+    rows.extend(_publish_visible_results(replace(result, outcomes=outcomes), revision, execution, emitter))
+    if n_regressed:
+        _emit(emitter, "visible_no_break_regressed", n=n_regressed)
+    return result.passed and len(outcomes) == len(baseline["nodes"])
+
+
+def _publish_visible_results(result: VisibleCheckResult, revision: str, execution: dict,
+                             emitter: object) -> list[WitnessVerdict]:
+    """Publish a transition once and hold unshipped reds until their outcome is known again."""
+    passes = execution["visible_passes"]
+    active = execution["visible_reds"]
+    rows = []
+    for node, outcome in sorted(result.outcomes.items()):
+        if outcome == "passed":
+            passed = _visible_verdict(node, revision, "pass")
+            passes[node] = passed.receipt_id
+            if active.pop(node, None) is not None:
+                rows.append(passed)
+        elif outcome == "failed" and node in result.carried_failures:
+            # The current CHECK receipt owns this red. Consume the passing
+            # baseline so a still-failing node cannot regress again next edit.
+            passes.pop(node, None)
+            active.pop(node, None)
+        elif outcome == "failed":
+            previous = active.get(node)
+            prior_pass = passes.pop(node, None)
+            if prior_pass is not None or (previous is not None and previous not in execution["delivered"]):
+                red = _visible_verdict(node, revision, "product_red", result.failures.get(node, ("", "")))
+                regressed = execution["regressed"]
+                if prior_pass is not None:
+                    execution["delivered"].pop(red.receipt_id, None)
+                    _emit(emitter, "witness_regressed", obligation_id=red.obligation_id,
+                          node_id=node, prev_receipt=prior_pass, new_receipt=red.receipt_id)
+                if prior_pass is not None or red.receipt_id != previous:
+                    regressed[red.receipt_id] = prior_pass or regressed[previous]
+                    rows.append(red)
+                active[node] = red.receipt_id
+    for row in rows:
+        fields = _receipt_fields(row)
+        execution["receipts"].append(fields)
+        _emit(emitter, "witness_executed", **fields)
+    return rows
+
+
+def _verify_repairs(rows: list[WitnessVerdict], revision: str, previous: dict,
+                    execution: dict, emitter: object,
+                    visible_check: Callable[[], bool | VisibleCheckResult] | None, *,
+                    rechecked: bool | None, publish_visible: bool) -> None:
+    delivered_at = execution["delivered_at"] = dict(previous.get("delivered_at", {}))
+    pending = execution["pending_repairs"] = dict(previous.get("pending_repairs", {}))
+    visible_checks = execution["visible_checks"] = dict(previous.get("visible_checks", {}))
+    if rechecked is not None:
+        visible_checks[revision] = rechecked
+    visible_regression = previous.get("visible_regression")
+    passing = {(row.obligation_id, row.node_id): row for row in rows if row.outcome == "pass"}
+
+    def repaired(red: Mapping) -> WitnessVerdict | None:
+        if red["revision"] == revision:
+            return None
+        source = execution["sources"].get(red["obligation_id"], {})
+        if "source_digest" in red and source.get("sha256") != red["source_digest"]:
+            return None
+        return passing.get((red["obligation_id"], red["node_id"]))
+
+    if revision not in visible_checks and (
+        (publish_visible and execution.get("visible_reds"))
+        or any(repaired(red) is not None for red in pending.values())
+    ):
+        result = _run_visible_check(visible_check)
+        if isinstance(result, VisibleCheckResult):
+            visible_checks[revision] = result.passed
+            if publish_visible and "visible_reds" in execution:
+                visible_rows = _publish_visible_results(result, revision, execution, emitter)
+                passing.update(((row.obligation_id, row.node_id), row)
+                               for row in visible_rows if row.outcome == "pass")
+                rows.extend(visible_rows)
+        else:
+            visible_checks[revision] = result
+    for receipt, red in tuple(pending.items()):
+        passed = repaired(red)
+        if passed is None or revision not in visible_checks:
+            continue
+        verified_at = time.time()
+        fields = {
+            "obligation_id": passed.obligation_id, "node_id": passed.node_id,
+            "red_receipt": receipt, "pass_receipt": passed.receipt_id,
+            "delivered_at": delivered_at[receipt], "verified_at": verified_at,
+            "wall_s": verified_at - delivered_at[receipt], "visible_passed": visible_checks[revision],
+        }
+        _emit(emitter, "witness_repair_verified", **fields)
+        if visible_checks[revision] is False:
+            _emit(emitter, "witness_repair_broke_visible", **fields)
+            visible_regression = passed.receipt_id
+        del pending[receipt]
+    if visible_regression is not None:
+        execution["visible_regression"] = visible_regression
+        for row in rows:
+            if (row.outcome == "product_red" and row.receipt_id not in execution["advisory"]
+                    and row.receipt_id not in execution["delivered"]):
+                execution["regressed"].setdefault(row.receipt_id, visible_regression)
 
 
 def _emit(emitter: object, kind: str, **fields: object) -> None:
@@ -427,15 +1218,21 @@ def _emit(emitter: object, kind: str, **fields: object) -> None:
         emitter(kind, producer="kernel_witness_execution", dispatch=False, **fields)
 
 
-def _uncalibrated_witnesses(root: Path, state: Mapping, sources: Mapping[str, Mapping[str, str]]) -> dict[str, str]:
+def _uncalibrated_witnesses(root: Path, state: Mapping, sources: Mapping[str, Mapping[str, str]],
+                            *, frozen: Mapping[str, bytes | None] | None = None) -> dict[str, str]:
     """Obligation id -> reason, for witnesses that never name the clause's symbol."""
     result: dict[str, str] = {}
     for ident, source in sources.items():
         symbols = _clause_symbols(state, ident)
-        try:
-            text = (root / source["path"]).read_bytes()
-        except OSError:
-            continue
+        if frozen is None:
+            try:
+                text = (root / source["path"]).read_bytes()
+            except OSError:
+                continue
+        else:
+            text = frozen[ident]
+            if text is None:
+                continue
         if not _references_symbol(text, symbols):
             result[ident] = "witness does not reference the clause's named symbol"
     return result

@@ -177,17 +177,18 @@ def test_scripted_cli_repairs_visible_failure(tmp_path, monkeypatch):
 @pytest.mark.skipif(sys.platform != "linux", reason="scripted CLI uses Linux abstract sockets")
 def test_no_designated_case_wire_parity(tmp_path, tmp_path_factory, monkeypatch):
     import hashlib
-    from test_green_partial_done_continues_on_same_candidate import DONE, EDIT_A, ROOT, _engine_result, _run
+    from test_green_partial_done_continues_on_same_candidate import (
+        DONE, EDIT_A, PARITY_BASELINE, ROOT, _engine_result, _run, baseline_off_switch,
+    )
     from tools.pinned_tree import pinned_tree
 
     sequences = []
-    # The published predecessor has the same active switches as the archived
-    # pre-gate profile. Its bytes are independently pinned to the original
-    # 391e0f0b scenario so public release checkouts can reproduce this control.
-    baseline = pinned_tree("1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e", tmp_path_factory) / "src"
+    # The pinned integration tip has the same active switches as the archived pre-gate
+    # profile once the newer switches are held off on the baseline side.
+    baseline = pinned_tree(PARITY_BASELINE, tmp_path_factory) / "src"
     archived_digests = [
-        "64d1a234862042372dbcb724c74cab14e8fd6186b20106ce912cc7310ddb0fe9",
-        "af2a6502b81dcf91e852c5a824ff92efc152f73ecd292645ea452e2b8d5ae7d1",
+        "e552c71ea9fb93f47d6be20edb9cb3bece75165aec01f2e19982ea1c3997635d",
+        "85c661c5860cceaa922f2bb8f577f63f7307cb070efcc2e42619b6d6e914a986",
     ]
     for name, source in [("base", baseline), ("gate", ROOT / "src")]:
         case = tmp_path / name
@@ -196,7 +197,7 @@ def test_no_designated_case_wire_parity(tmp_path, tmp_path_factory, monkeypatch)
         if name == "gate":
             monkeypatch.setenv("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "on")
         result, run, script = _run(case, [EDIT_A, DONE], source_root=source,
-                                   profile_source=baseline, switch="off" if name == "gate" else None)
+                                   profile_source=baseline, switch="off" if name == "gate" else baseline_off_switch(baseline))
         assert result.returncode == 0, result.stdout + result.stderr
         script.assert_consumed()
         assert _engine_result(run)["result"] == "SUBMITTED"

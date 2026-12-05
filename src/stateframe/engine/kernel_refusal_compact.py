@@ -1122,6 +1122,8 @@ def _remove_evidence_pin_blocks(
         messages: list[dict[str, object]], *, preserve_stateframe: bool,
         preserve_exact: str | None = None,
 ) -> bool:
+    before_exchange = preserve_exact is not None and not any(
+        message.get("role") in {"assistant", "tool"} for message in messages)
     changed = False
     for message in messages:
         if not _is_host_pin_row(message):
@@ -1135,6 +1137,15 @@ def _remove_evidence_pin_blocks(
             continue
         if (preserve_exact is not None and preserve_exact in content
                 and EVIDENCE_START not in content.replace(preserve_exact, "", 1)):
+            limits, _, mirror = content.partition("\n\n")
+            if (before_exchange and message.get("role") == "user"
+                    and limits.startswith("[CONTINUATION LIMITS |") and "\n" not in limits
+                    and mirror == preserve_exact):
+                # The initial limits row carries the budget alone. The exact
+                # pin is already bound in the typed owner protocol.
+                message["content"] = limits
+                changed = True
+                continue
             preserve_exact = None
             continue
         if content.startswith(_SOURCE_WINDOW_PREFIXES):

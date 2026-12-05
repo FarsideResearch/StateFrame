@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Atom, receipt, and construction defect records",
+  "oneOf": [
+    {"$ref": "#/$defs/atom"},
+    {"$ref": "#/$defs/receipt"},
+    {"$ref": "#/$defs/construction_defect"}
+  ],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "source_sha256", "start_byte", "end_byte", "quote"],
+      "properties": {
+        "source_id": {"$ref": "#/$defs/text", "maxLength": 128},
+        "source_sha256": {"$ref": "#/$defs/digest"},
+        "start_byte": {"type": "integer", "minimum": 0},
+        "end_byte": {"type": "integer", "minimum": 1},
+        "quote": {"$ref": "#/$defs/text"}
+      }
+    },
+    "operand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": {"$ref": "#/$defs/text"},
+        "symbol": {"oneOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]}
+      }
+    },
+    "edge": {
+      "type": "object",
+      "description": "A detreason.relations.Relation binding code-index nodes.",
+      "additionalProperties": false,
+      "required": ["source", "relation_type", "target", "provenance"],
+      "properties": {
+        "source": {"$ref": "#/$defs/text"},
+        "relation_type": {
+          "enum": ["contains", "calls", "defines", "imports", "consumes", "precedes", "causes",
+                   "resembles", "depends_on", "part_of", "references"]
+        },
+        "target": {"$ref": "#/$defs/text"},
+        "provenance": {"$ref": "#/$defs/text"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "valid_from": {"type": ["string", "null"]},
+        "valid_to": {"type": ["string", "null"]}
+      }
+    },
+    "expectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "basis"],
+      "properties": {
+        "value": {},
+        "basis": {"$ref": "#/$defs/span"}
+      }
+    },
+    "state_expectation": {
+      "oneOf": [
+        {"enum": ["unchanged", "changed"]},
+        {"type": "object", "required": ["equals"], "additionalProperties": false,
+         "properties": {"equals": {}}}
+      ]
+    },
+    "expected_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": {"enum": ["returns", "raises", "succeeds"]},
+        "value": {}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "raises"}}},
+          "then": {"properties": {"value": {"$ref": "#/$defs/text"}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "succeeds"}}},
+          "then": {"properties": {"value": {"type": "null"}}}
+        }
+      ]
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "expected_result", "after_observation", "expected_state", "basis"],
+      "properties": {
+        "operation": {"$ref": "#/$defs/text"},
+        "expected_result": {"$ref": "#/$defs/expected_result"},
+        "after_observation": {"$ref": "#/$defs/text"},
+        "expected_state": {},
+        "basis": {"$ref": "#/$defs/span"}
+      }
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["imports", "setup", "before_observation", "trigger", "expected_result", "after_observation"],
+      "properties": {
+        "imports": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+        "setup": {"$ref": "#/$defs/text"},
+        "before_observation": {"$ref": "#/$defs/text"},
+        "trigger": {"$ref": "#/$defs/text"},
+        "expected_result": {"$ref": "#/$defs/expected_result"},
+        "after_observation": {"$ref": "#/$defs/text"},
+        "retry": {"oneOf": [{"$ref": "#/$defs/retry"}, {"type": "null"}]}
+      }
+    },
+    "test_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "code", "framework"],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/text",
+          "description": "Canonical workspace-relative path accepted by the exact-node witness executor."
+        },
+        "code": {"$ref": "#/$defs/text"},
+        "framework": {"enum": ["pytest"]}
+      }
+    },
+    "validity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generator_version", "labels", "kept"],
+      "properties": {
+        "generator_version": {"type": "string"},
+        "labels": {"type": "object", "additionalProperties": {"type": ["string", "boolean", "number"]}},
+        "kept": {"type": "boolean"}
+      }
+    },
+    "atom": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["atom_id", "clause", "source", "kind", "operands", "expected", "revision"],
+      "properties": {
+        "atom_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]+$"},
+        "clause": {"$ref": "#/$defs/text"},
+        "source": {"$ref": "#/$defs/span"},
+        "kind": {"enum": ["value", "relation", "state_sequence"]},
+        "operands": {"type": "array", "items": {"$ref": "#/$defs/operand"}},
+        "expected": {"$ref": "#/$defs/expectation"},
+        "revision": {"$ref": "#/$defs/text"},
+        "recipe": {"oneOf": [{"$ref": "#/$defs/recipe"}, {"type": "null"}]},
+        "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}},
+        "test_source": {"$ref": "#/$defs/test_source"},
+        "validity": {"$ref": "#/$defs/validity"}
+      },
+      "if": {"required": ["test_source"]},
+      "then": {"properties": {"recipe": {"type": "null"}}},
+      "else": {
+        "if": {"properties": {"kind": {"const": "state_sequence"}}},
+        "then": {
+          "required": ["recipe"],
+          "properties": {
+            "recipe": {"$ref": "#/$defs/recipe"},
+            "expected": {"properties": {"value": {"$ref": "#/$defs/state_expectation"}}}
+          }
+        },
+        "else": {"properties": {"recipe": {"type": "null"}}}
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["atom_id", "node_id", "revision", "source_digest", "outcome", "witness_receipt_id"],
+      "properties": {
+        "atom_id": {"$ref": "#/$defs/text"},
+        "node_id": {"$ref": "#/$defs/text"},
+        "revision": {"$ref": "#/$defs/text"},
+        "source_digest": {"$ref": "#/$defs/digest"},
+        "outcome": {"enum": ["pass", "product_red"]},
+        "witness_receipt_id": {"$ref": "#/$defs/text"},
+        "validity": {"oneOf": [{"$ref": "#/$defs/validity"}, {"type": "null"}]}
+      }
+    },
+    "construction_defect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["atom", "node", "revision", "source_digest", "receipt", "observation"],
+      "properties": {
+        "atom": {"$ref": "#/$defs/text"},
+        "node": {"$ref": "#/$defs/text"},
+        "revision": {"$ref": "#/$defs/text"},
+        "source_digest": {"$ref": "#/$defs/digest"},
+        "receipt": {"$ref": "#/$defs/text"},
+        "observation": {"$ref": "#/$defs/text"}
+      }
+    }
+  }
+}

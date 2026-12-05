@@ -48,6 +48,55 @@ class _SurfaceUnavailable(Exception):
     """A safe, bounded signal that the current path should continue unchanged."""
 
 
+class ToolDispatchContractError(ValueError):
+    """A composed schema has no native dispatch route in the current run."""
+
+    def __init__(self, names: Sequence[str]):
+        self.names = tuple(names)
+        super().__init__("Composed tools without dispatch handlers: " + ", ".join(self.names))
+
+
+def _with_dispatch_handlers(
+        capture: object, runtime: object, request_id: str, tools: list,
+        *, strict: bool,
+) -> list:
+    if not hasattr(runtime, "_composed_dispatch_decoys"):
+        return tools
+    from kernel_tool_surface import composed_dispatchable
+
+    names = _tool_names(tools)
+    unhandled = sorted({name for name in names if name and not composed_dispatchable(name, runtime)})
+    if not unhandled:
+        return tools
+    error = ToolDispatchContractError(unhandled)
+    if strict:
+        raise error
+    reported = getattr(runtime, "_composed_unhandled_tools", frozenset())
+    new_names = sorted(set(unhandled) - reported)
+    if new_names:
+        runtime._composed_unhandled_tools = reported.union(new_names)
+        journal = getattr(capture, "journal", None) or getattr(runtime, "journal", None)
+        emit = getattr(journal, "emit", None)
+        if callable(emit):
+            try:
+                emit("tool_dispatch_contract_mismatch", producer=__name__, request_id=request_id,
+                     tool_names=new_names, error_type=type(error).__name__, dispatch=False)
+            except Exception:
+                # A journal fault must not put an unhandled schema back on the wire.
+                pass
+    return [tool for tool, name in zip(tools, names) if name not in unhandled]
+
+
+def _note_dispatch_mismatch(body: dict, runtime: object) -> None:
+    unhandled = getattr(runtime, "_composed_unhandled_tools", ())
+    tools = body.get("tools")
+    if unhandled and isinstance(tools, list):
+        from kernel_stable_tool_head import apply_menu_note
+
+        apply_menu_note(body, tools, _tool_names(tools), volatile_tail=True,
+                        unhandled=sorted(unhandled))
+
+
 def _tool_names(tools: Sequence[object]) -> list[str]:
     names: list[str] = []
     for tool in tools:
@@ -426,6 +475,8 @@ def author_final_tool_surface(
         stabilize_cache_tools: bool = False,
         framefit5_preassembly: bool = False,
         final_fit_pending: bool = False,
+        rebind_certified_surface: bool = False,
+        strict_dispatch_contract: bool = False,
 ) -> Mapping[str, object] | None:
     """Project once, then bind the exact schemas, names and digest to each gate."""
     request_key = str(request_id or "")
@@ -450,12 +501,22 @@ def author_final_tool_surface(
             return None
     if runtime is None or side_call:
         return None
+    raw_tools = body.get("tools")
+    if isinstance(raw_tools, list):
+        guarded = _with_dispatch_handlers(
+            capture, runtime, request_key, raw_tools, strict=strict_dispatch_contract)
+        if guarded is not raw_tools:
+            body["tools"] = guarded
+            original_body_tools = guarded
+            if override_tools is not None:
+                override_tools = guarded
     if os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}:
         from kernel_mutate_runtime import service as mutation_service
         _mutations = mutation_service()
         if _mutations is not None:
             bind_current_surface = True
     constant_menu = False
+    availability_tail = False
     try:
         from kernel_done_is_submit_authority import (
             candidate_exists as done_candidate_exists,
@@ -467,8 +528,9 @@ def author_final_tool_surface(
         floor_enabled = request_tool_floor_enabled(runtime)
         unit_policy = getattr(runtime, "_unit_policy", None)
         if not done_enabled and not floor_enabled and not bind_current_surface and unit_policy is None:
+            _note_dispatch_mismatch(body, runtime)
             return None
-        raw_tools = tools_override if tools_override is not None else body.get("tools")
+        raw_tools = body.get("tools")
         if (not isinstance(raw_tools, list)
                 or any(not isinstance(tool, Mapping) for tool in raw_tools)):
             return None
@@ -482,8 +544,11 @@ def author_final_tool_surface(
         incoming_names = set(_tool_names(incoming_tools))
         minimal_launch_pending = getattr(runtime, "minimal_launch_pending", None)
         minimal_launch = callable(minimal_launch_pending) and minimal_launch_pending()
-        from kernel_stable_tool_head import constant_menu_active, enabled as stable_tool_head_enabled
+        from kernel_stable_tool_head import (
+            constant_menu_active, enabled as stable_tool_head_enabled, menu_availability_tail_enabled,
+        )
         constant_menu = constant_menu_active(runtime, minimal_launch=minimal_launch)
+        availability_tail = menu_availability_tail_enabled()
         if minimal_launch:
             from kernel_turn_launch import navigation_tools
             incoming_tools = navigation_tools(incoming_tools)
@@ -499,6 +564,14 @@ def author_final_tool_surface(
         from kernel_wire_truth_gate import schema_digest
         incoming_digest = schema_digest(incoming_tools)
         previous = getattr(capture, "final_tool_surface", None)
+        previous_schemas: dict[str, Mapping[str, object]] = {}
+        previous_names: Sequence[str] = ()
+        if (isinstance(previous, Mapping)
+                and previous.get("schema") == SURFACE_SCHEMA
+                and previous.get("request_id") == request_key
+                and isinstance(previous.get("names"), list)):
+            previous_schemas = _schema_index(previous.get("tools"))
+            previous_names = previous["names"]
         memo_surface_bytes = getattr(capture, "_stateframe_tool_menu_memo_surface_bytes", None)
         previous_surface_bytes = (
             _tool_surface_bytes(previous.get("tools"))
@@ -575,12 +648,20 @@ def author_final_tool_surface(
         removed_by: dict[str, str] = {}
         greenlock_projection_ran = False
         if reuse_previous:
-            final_tools = copy.deepcopy(previous["tools"])
-            if constant_menu:
-                previous_schemas = _schema_index(final_tools)
-                final_tools = [previous_schemas[name] for name in previous["names"]]
+            if availability_tail or constant_menu or rebind_certified_surface:
+                final_tools = [copy.deepcopy(dict(previous_schemas[name])) for name in previous_names]
+            else:
+                final_tools = copy.deepcopy(previous["tools"])
             after_candidate_names = set(_tool_names(final_tools))
         else:
+            if ((availability_tail or rebind_certified_surface)
+                    and previous_names and incoming_names == previous_schemas.keys()
+                    and len(previous_names) < len(previous_schemas)):
+                # Assembly can pass the listed schemas back with different prose or order.
+                # Only the saved callable subset of that surface can seed the same request.
+                incoming_by_name = _schema_index(incoming_tools)
+                incoming_tools = [dict(incoming_by_name[name]) for name in previous_names]
+                incoming_names = set(previous_names)
             final_tools = incoming_tools
             if candidate_exists:
                 final_tools, missing_tools = project_final_candidate_tools(
@@ -682,6 +763,8 @@ def author_final_tool_surface(
                 if blocked is None:
                     raise _SurfaceUnavailable("subframe_blocked_schema_missing")
                 final_tools.append(copy.deepcopy(blocked))
+        final_tools = _with_dispatch_handlers(
+            capture, runtime, request_key, final_tools, strict=strict_dispatch_contract)
         names = _tool_names(final_tools)
         if (not names or any(not name for name in names)
                 or len(names) != len(set(names))):
@@ -690,7 +773,8 @@ def author_final_tool_surface(
         # prompt head stays cacheable; ``names`` (this turn's callable menu) stays the dispatch authority.
         listed_tools = final_tools
         dispatch_tools = final_tools
-        if stable_tool_head_enabled() and (not minimal_launch or constant_menu):
+        stable_head = stable_tool_head_enabled() and (not minimal_launch or constant_menu)
+        if stable_head:
             from kernel_stable_tool_head import (
                 callable_subset,
                 constant_menu_tools,
@@ -708,6 +792,8 @@ def author_final_tool_surface(
                 offerable_tools = [tool for tool in offerable_tools
                                    if tool.get("function", {}).get("name")
                                    in unit_policy.allowed_tools]
+            offerable_tools = _with_dispatch_handlers(
+                capture, runtime, request_key, offerable_tools, strict=strict_dispatch_contract)
             if constant_menu:
                 from kernel_tokenlab_cache_stable import tool_argument_schema
                 listed_tools = constant_menu_tools(runtime, offerable_tools)
@@ -723,9 +809,29 @@ def author_final_tool_surface(
                 listed_tools = [tool for tool in listed_tools
                                 if tool.get("function", {}).get("name")
                                 in unit_policy.allowed_tools]
+            listed_tools = _with_dispatch_handlers(
+                capture, runtime, request_key, listed_tools, strict=strict_dispatch_contract)
             dispatch_tools = callable_subset(listed_tools, names)
             if set(_tool_names(dispatch_tools)) != set(names):
                 raise _SurfaceUnavailable("stable_tool_head_unbound")
+        if availability_tail and not rebind_certified_surface:
+            from kernel_greenlock_menu_authority import applies, menu_decisions, refresh
+
+            lock = getattr(runtime, "green_lock", None)
+            if applies(lock):
+                # A prepared schema can outlive the evidence that admitted it.
+                # Use dispatch's live policy after all schema projections, before
+                # binding the callable subset and fitting its availability note.
+                refresh(lock)
+                decisions = menu_decisions(lock, dispatch_tools)
+                names = [name for name in names
+                         if decisions[name].allowed or (done_enabled and name == "done")]
+                from kernel_stable_tool_head import callable_subset
+                dispatch_tools = callable_subset(dispatch_tools, names)
+                if not names:
+                    raise _SurfaceUnavailable("invalid_tool_surface")
+                if not stable_head:
+                    listed_tools = dispatch_tools
         if getattr(capture, "_capacity_retry_compact_tool_prose", False):
             from kernel_capacity_retry import compact_tool_prose
             compact_tool_prose({"tools": listed_tools})
@@ -749,10 +855,13 @@ def author_final_tool_surface(
         body["tools"] = copy.deepcopy(surface["tools"])
         menu_guidance = (getattr(runtime, "_stateframe_tool_menu_notice", None)
                          if constant_menu else None)
-        if constant_menu or listed_tools is not final_tools:
+        unhandled = sorted(getattr(runtime, "_composed_unhandled_tools", ()))
+        # A post-fit prose rebind updates authority without rewriting certified messages.
+        if not rebind_certified_surface and (
+                availability_tail or constant_menu or listed_tools is not final_tools or unhandled):
             from kernel_stable_tool_head import apply_menu_note
             apply_menu_note(body, listed_tools, names, guidance=menu_guidance,
-                            volatile_tail=constant_menu)
+                            volatile_tail=availability_tail or constant_menu, unhandled=unhandled)
         runtime._completion_owner_dispatch_tools = copy.deepcopy(dispatch_tools)
         # Ownerless completion reads this finalized request-local menu directly.
         runtime._stateframe_current_request_tool_names = tuple(names)
@@ -773,10 +882,14 @@ def author_final_tool_surface(
 
         frozen = getattr(runtime, "_greenlock_frozen_menu", None)
         from kernel_greenlock_menu_authority import canonical_action
+        menu_tools = surface["tools"]
+        if availability_tail:
+            dispatch_schemas = _schema_index(dispatch_tools)
+            menu_tools = [dict(dispatch_schemas[name]) for name in names]
         menu_payload: dict[str, object] = {
             "schema": "stateframe-greenlock-final-menu/1",
             "allow_set": list(surface["names"]),
-            "tools": copy.deepcopy(surface["tools"]),
+            "tools": copy.deepcopy(menu_tools),
         }
         if isinstance(frozen, Mapping) and "done_decision_key" in frozen:
             menu_payload["done_decision_key"] = copy.deepcopy(frozen["done_decision_key"])
@@ -854,7 +967,7 @@ def author_final_tool_surface(
         )
         return surface
     except _SurfaceUnavailable as error:
-        if constant_menu and original_body_messages is not _MISSING:
+        if (availability_tail or constant_menu) and original_body_messages is not _MISSING:
             body["messages"] = original_body_messages
         _restore(runtime, runtime_before if "runtime_before" in locals() else {})
         _restore(capture, capture_before if "capture_before" in locals() else {})
@@ -864,12 +977,13 @@ def author_final_tool_surface(
             body["tools"] = original_body_tools
         else:
             body.pop("tools", None)
+        _note_dispatch_mismatch(body, runtime)
         _record_failure(capture, runtime, request_key, str(error))
         if getattr(runtime, "_unit_policy", None) is not None:
             raise RuntimeError(f"subframe tool surface unavailable: {error}") from error
         return None
     except Exception as error:  # N1: author failure must not become a send-time exception.
-        if constant_menu and original_body_messages is not _MISSING:
+        if (availability_tail or constant_menu) and original_body_messages is not _MISSING:
             body["messages"] = original_body_messages
         _restore(runtime, runtime_before if "runtime_before" in locals() else {})
         _restore(capture, capture_before if "capture_before" in locals() else {})
@@ -879,9 +993,10 @@ def author_final_tool_surface(
             body["tools"] = original_body_tools
         else:
             body.pop("tools", None)
+        _note_dispatch_mismatch(body, runtime)
         _record_failure(capture, runtime, request_key, "surface_authoring_failed", error)
         from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
-        if isinstance(error, FrameAllocationReplanNeeded):
+        if isinstance(error, (FrameAllocationReplanNeeded, ToolDispatchContractError)):
             raise
         if getattr(runtime, "_unit_policy", None) is not None:
             raise RuntimeError("subframe tool surface authoring failed") from error

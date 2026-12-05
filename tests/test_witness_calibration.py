@@ -62,8 +62,8 @@ def test_wire_label_is_exact_and_never_a_spec_verdict(rail):
     rail.refresh()
     (verdict, text), = _carried(rail)[0]
     head, _, body = text.partition("\n")
-    assert head == (f"[generated check, failing] obligation=O1 node={verdict.node_id} "
-                    f"revision={verdict.revision}")
+    assert head == f"[generated check, failing] obligation=O1 node={verdict.node_id}"
+    assert "revision=" not in text, "a red must not name a revision the frame does not show"
     assert body.startswith("This check fails on the current tree: AssertionError")
     assert "spec" not in text.lower()
 

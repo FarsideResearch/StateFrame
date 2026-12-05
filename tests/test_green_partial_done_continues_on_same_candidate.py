@@ -24,6 +24,20 @@ from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_han
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "STATEFRAME_GREEN_PARTIAL_DONE"
+# Integration tip that pins the off-wire bytes: it carries the harness card and tool-menu tail
+# of the tool-surface composition, which moved the bytes after the published 0.10.9 release.
+PARITY_BASELINE = "74e2106167b7c9285f4a686ca0005501039dc2cd"
+
+
+def baseline_off_switch(baseline_src):
+    """Hold the feature off on the baseline arm, but only where its profile carries the switch.
+
+    An engine refuses a STATEFRAME setting it never reads, so an older baseline gets no value.
+    """
+    profile = json.loads((Path(baseline_src) / "stateframe/profiles/r2hc3.json").read_text())
+    return "off" if SWITCH in profile["switches"] else None
+
+
 TASK = ("Update `pkg/a.py` to set RATE to 2. Update `pkg/b.py` to set LIMIT to 4. "
         "For example, see `pkg/reference.py` for context.")
 PROVIDER_STALL_NO_PROGRESS_SECONDS = 600
@@ -361,6 +375,11 @@ raise SystemExit(cli.main())
     return launcher
 
 
+def _switch_registry_text(source_root):
+    registry = Path(source_root) / "stateframe/engine/switch-registry.json"
+    return registry.read_text() if registry.exists() else ""
+
+
 def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_root=ROOT / "src",
          profile_source=None,
          source_b=b"LIMIT = 1\n", settle_write=False, environment_change=False, max_turns=16,
@@ -406,11 +425,19 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
         # Suppress that independent default in the current engine only; older
         # engines reject the new switch during preflight.
         profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+    elif profile_source is not None and "STATEFRAME_HERO_SOURCE_EVIDENCE" in _switch_registry_text(source_root):
+        # A baseline engine that already reads the switch gets the same hold, or the arms differ by it.
+        profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     if switch is not None:
         profile["switches"][SWITCH] = switch
     if regression_switch is not None:
         profile["switches"]["STATEFRAME_HONEST_SUBMIT_REGRESSION"] = regression_switch
     profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
+    # The shipped profile authors spec witnesses through extra forced side calls; they would
+    # shift the scripted request indices these tests assert on.
+    # Only where the profile carries the switch: a run that never reads it refuses an unconsumed setting.
+    if "STATEFRAME_SPEC_WITNESSES" in profile["switches"]:
+        profile["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
     provider_stalled_path = tmp_path / "provider-stalled"
@@ -1096,9 +1123,10 @@ def test_off_wire_parity_with_baseline_including_resume(tmp_path, tmp_path_facto
     from tools.pinned_tree import pinned_tree
     baseline = os.environ.get("SF_TEST_PARTIAL_DONE_BASELINE_SRC")
     baseline = Path(baseline) if baseline else pinned_tree(
-        "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e", tmp_path_factory) / "src"
+        PARITY_BASELINE, tmp_path_factory) / "src"
     sequences = []
-    for name, source_root, switch in (("baseline", Path(baseline), None), ("off", ROOT / "src", "off")):
+    for name, source_root, switch in (("baseline", Path(baseline), baseline_off_switch(baseline)),
+                                      ("off", ROOT / "src", "off")):
         case = tmp_path / name
         case.mkdir()
         result, run, script = _run(case, [EDIT_A, DONE], switch=switch, pause_before=1,
@@ -1437,6 +1465,32 @@ def test_limit_host_submission_requires_the_noticed_candidate(tmp_path):
     assert not submission_pending(runtime)
     assert not any(row["kind"] == "done_submit_requested" for row in events)
     assert request_submission(runtime, source="model").notice
+
+
+def test_partial_submission_at_limit_cannot_seal_with_open_witness_red(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from kernel_done_is_submit_authority import (
+        request_submission,
+        submission_pending,
+        submit_partial_at_limit,
+    )
+    from kernel_witness_execution import WitnessVerdict
+
+    monkeypatch.setenv("STATEFRAME_DONE_DEFERRAL", "on")
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "on")
+    monkeypatch.setenv("STATEFRAME_DECOMP_ATOMS", "off")
+    runtime, events = _host(tmp_path, {"pkg/a.py": "RATE = 2\n", "pkg/b.py": "LIMIT = 1\n"})
+    assert request_submission(runtime, source="model").notice
+    red = WitnessVerdict("O1", "test_generated.py::test_rate", "current", "product_red",
+                         "AssertionError: rate out of bounds", "receipt-1")
+    runtime._blind_witness_state = {
+        "witness_execution": {"revision": red.revision, "receipts": [asdict(red)], "delivered": {}},
+    }
+
+    assert not submit_partial_at_limit(runtime, reason="response_budget")
+    assert not submission_pending(runtime)
+    assert not any(row["kind"] == "done_submit_requested" for row in events)
 
 
 def test_partial_submission_at_limit_runs_the_regression_gate(tmp_path, monkeypatch):

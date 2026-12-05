@@ -325,6 +325,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 PRE_BYTE_WALL_RELEASE = "8074b41738d12737df5ae4d3fe840bffbfbefe0c"
 HERO_OFF_BASELINE = "626a0150d3556d3422a5cde8006490e95862bcb6"  # public 0.10.9
+# The pinned wires predate the menu and guidance defaults (e983e662, 51c2ce32),
+# truthful read panels (c10dfb44), and the notice delivery fixes (ecfba4c5, 0.12.0 changelog).
+HISTORICAL_WIRE_SWITCHES = dict.fromkeys((
+    "STATEFRAME_MENU_AVAILABILITY_TAIL",
+    "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE",
+    "STATEFRAME_TRUTHFUL_READ_PANELS",
+    "STATEFRAME_DETREASON_FRONT_DOOR",
+    "STATEFRAME_DETREASON_SUFFICIENCY",
+    "STATEFRAME_JIT_CLEARING_LINES",
+), "off")
 # The original comparison at c37ddf28a802528455988f833cd4f8a6513eefe0
 # produced these same two complete endpoint requests.
 HERO_OFF_CHAIN_WIRES = (
@@ -468,7 +478,7 @@ def _complete(command, env, run, *, timeout):
 
 def _run(tmp_path, sources, task, steps, *, budget=None, interrupt_at=None, engine=ROOT,
          dense_tokens=False, exact=True, target=None, flags=(), min_turns=0,
-         whole_source=False, hero_off=False, without_hero_visible_switches=False):
+         whole_source=False, hero_off=False, without_hero_visible_switches=False, switches=None):
     repo = tmp_path / "repo"
     repo.mkdir(parents=True)
     for name, source in sources.items():
@@ -484,14 +494,15 @@ def _run(tmp_path, sources, task, steps, *, budget=None, interrupt_at=None, engi
     if not whole_source:
         # These scenarios exercise paging in workspaces that exceed the whole-source floor.
         env["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
-    if hero_off or without_hero_visible_switches:
+    if hero_off or without_hero_visible_switches or switches:
         from _hero_profile import disable_hero_profile, remove_hero_visible_switches
 
         profile = json.loads((Path(engine) / "src/stateframe/profiles/r2hc3.json").read_text())
         if hero_off:
             disable_hero_profile(profile)
-        else:
+        elif without_hero_visible_switches:
             remove_hero_visible_switches(profile)
+        profile["switches"].update(switches or {})
         profile_path = tmp_path / "stitch-test-profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
         flags = (*flags, "--profile", str(profile_path))
@@ -657,7 +668,7 @@ def test_fitting_request_matches_chain_base_with_hero_off(tmp_path, tmp_path_fac
         head_path, sources, "Inspect sample.py.", steps, engine=baseline,
         hero_off=True, whole_source=True)
     _, current, current_provider, _ = _run(
-        current_path, sources, "Inspect sample.py.", steps, hero_off=True)
+        current_path, sources, "Inspect sample.py.", steps, hero_off=True, switches=HISTORICAL_WIRE_SWITCHES)
     head_provider.assert_consumed()
     current_provider.assert_consumed()
     assert tuple(hashlib.sha256(wire).hexdigest() for wire in head) == HERO_OFF_CHAIN_WIRES
@@ -1268,8 +1279,14 @@ def test_ordinary_read_edit_submit_wire_matches_previous_release(tmp_path, tmp_p
     before, left, before_script, _ = _run(
         tmp_path / "baseline", sources, issue, steps, engine=baseline, exact=False,
         target="sample.py", min_turns=6)
+    # The third request also predates carried preflight and refusal notices
+    # (ecfba4c5 and d635ec40).
     after, right, after_script, _ = _run(
-        tmp_path / "current", sources, issue, steps, exact=False, target="sample.py", min_turns=6)
+        tmp_path / "current", sources, issue, steps, exact=False, target="sample.py", min_turns=6,
+        switches={**HISTORICAL_WIRE_SWITCHES,
+                  "STATEFRAME_DETREASON_PREMORTEM": "off",
+                  "STATEFRAME_DETREASON_WORLD_MODEL": "off",
+                  "STATEFRAME_REFUSAL_COMPACT": "off"})
     before_script.assert_consumed()
     after_script.assert_consumed()
     assert before["engine_terminal"]["result"] == after["engine_terminal"]["result"] == "SUBMITTED"
@@ -1741,7 +1758,13 @@ def test_whole_source_tokenizer_uses_frozen_frame_limits(tmp_path, source_bytes,
     from _journal import measurement_events
 
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    profile["switches"]["STATEFRAME_CEILING"] = str(frame_ceiling)
+    # Keep the fixtures above the ordinary prompt ceiling. The 0.11.12
+    # profile reduced the output budget and reserve (e7ba4268).
+    profile["switches"].update({
+        "STATEFRAME_CEILING": str(frame_ceiling),
+        "STATEFRAME_HERO_OUTPUT_TOKENS": "48000",
+        "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS": "36000",
+    })
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
     source = "\n" + "x" * source_bytes + "\n" + "".join(f"line{i}\n" for i in range(120))

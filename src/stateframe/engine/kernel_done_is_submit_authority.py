@@ -531,9 +531,10 @@ def submit_partial_at_limit(runtime: object, *, reason: str) -> bool:
     context = getattr(runtime, "_partial_done_coverage", None)
     if notice is None or context is None or submission_pending(runtime) or done_sealed(runtime) is not None:
         return False
+    from kernel_done_deferral import has_open_reds
     from kernel_tool_tape import replay_mode_active
 
-    if replay_mode_active() or _pending_mutations(runtime):
+    if replay_mode_active() or _pending_mutations(runtime) or has_open_reds(runtime):
         return False
     try:
         coverage = context.assess()

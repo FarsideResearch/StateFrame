@@ -397,6 +397,16 @@ def test_submission_reopened_event_has_a_resume_classification() -> None:
     )
 
 
+def test_generated_clause_release_requires_reconciliation_but_atom_audits_are_safe() -> None:
+    for kind in ("testmaker_clause_released", "testmaker_clause_deferred", "testmaker_clause_readmitted",
+                 "testmaker_clause_retired", "witness_red_reshown"):
+        assert restart.resume_event_rejection_reason(kind)
+    assert restart.resume_event_rejection_reason("witness_red_reshow_shed") is None
+    assert restart.resume_event_rejection_reason("tool_dispatch_contract_mismatch")
+    assert restart.resume_event_rejection_reason("decomp_atom_routed") is None
+    assert restart.resume_event_rejection_reason("decomp_atom_refused") is None
+
+
 def test_working_set_preparation_audits_allow_checkpoint_resume() -> None:
     audit_kinds = {"working_set_prepared", "working_set_degrade_receipt",
                    "working_set_optional_evidence_dropped"} & _journal_event_kinds()

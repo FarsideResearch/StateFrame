@@ -48,6 +48,31 @@ def test_carrier_deduplicates_a_receipt_already_in_the_request(other_text: str) 
         wire_delivery.reset_carry()
 
 
+def test_cached_retry_reuses_pending_impacted_suite_receipt() -> None:
+    from kernel_impacted_suite import carry_receipt
+
+    fresh = f"{HEADER}\n{FAILURE}"
+    cached = f"{HEADER} (cached, same tree)\n{FAILURE}"
+    unrelated = f"{HEADER}\nFAILED tests/test_core.py::test_other"
+    wire_delivery.reset_carry()
+    try:
+        assert carry_receipt(fresh) == fresh
+        assert carry_receipt(cached) == fresh
+        assert carry_receipt(cached) == fresh
+        assert carry_receipt(unrelated) == unrelated
+        assert wire_delivery.carried_pending() == (
+            ("impacted_suite_receipt", fresh), ("impacted_suite_receipt", unrelated),
+        )
+        messages: list[dict[str, str]] = []
+        assert wire_delivery.append_carried(messages, request_id="r1", call_purpose="ORDINARY")
+        assert wire_delivery.settle(json.dumps(messages).encode(), request_id="r1",
+                                    call_purpose="ORDINARY", journal=None, submitted=True) == 2
+        assert carry_receipt(cached) == cached
+        assert wire_delivery.carried_pending() == (("impacted_suite_receipt", cached),)
+    finally:
+        wire_delivery.reset_carry()
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="engine sandboxing is exercised on Linux")
 @pytest.mark.parametrize("with_authorship_manifest", [False, True], ids=["default", "authorship-manifest"])

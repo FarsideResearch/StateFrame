@@ -1444,7 +1444,7 @@ def dispatch_task_page_read(root: Path, task: str | None, path: str, args: objec
                             measurement: object, bolt: object,
                             ) -> tuple[str, str, dict[str, object]]:
     """Deliver a verified virtual task page through the ordinary read receipts."""
-    from kernel_guaranteed_floor import TASK_HEAD_CHARS
+    from kernel_source_delivery import DEFAULT_MAX_CHARS
     from kernel_source_delivery import MAX_READ_CHARS
 
     options = dict(args) if isinstance(args, Mapping) else {}
@@ -1461,7 +1461,8 @@ def dispatch_task_page_read(root: Path, task: str | None, path: str, args: objec
         return "ERROR", observation, delivery
 
     raw = task.encode("utf-8")
-    requested = options.get("max_chars", TASK_HEAD_CHARS)
+    # An implicit page read gets the ordinary read default, not the inline head size.
+    requested = options.get("max_chars", DEFAULT_MAX_CHARS)
     maximum = min(requested, MAX_READ_CHARS) if type(requested) is int else requested
     options["max_chars"] = maximum
     try:

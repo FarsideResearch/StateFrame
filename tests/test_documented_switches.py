@@ -62,6 +62,8 @@ PROFILE_ONLY = {
     "STATEFRAME_MG_PROBE_MAX",
     "STATEFRAME_MG_RED_OWNER",
     "STATEFRAME_MG_RUNNABLE_PROBE",
+    "STATEFRAME_XC_LOAD",
+    "STATEFRAME_XC_SMOKE",
     "STATEFRAME_REASONING_PROFILE",
 }
 # Placeholders in the extension guide and prefixes of per-role variables, not settings.
@@ -219,7 +221,7 @@ def test_terminal_parallel_schema_switch_is_documented_and_registered():
                for sentence in _documented()[name])
 
 
-def test_lossless_obligation_seed_is_registered_and_off_in_shipped_profile(monkeypatch):
+def test_lossless_obligation_seed_is_registered_and_on_in_shipped_profile(monkeypatch):
     from stateframe.engine import kernel_obligation_seed as seed
 
     name = "STATEFRAME_OBLIGATION_SEED_LOSSLESS"
@@ -227,7 +229,8 @@ def test_lossless_obligation_seed_is_registered_and_off_in_shipped_profile(monke
 
     assert runner.OPT_IN_SWITCHES[name] == ("on", "off")
     assert name in runner.engine_switches()
-    assert name not in profile["switches"] or profile["switches"][name] != "on"
+    # The shipped profile turns it on (ship-everything-on decision); the code default stays off.
+    assert profile["switches"][name] == "on"
     for switch in runner.OPT_IN_SWITCHES:
         monkeypatch.delenv(switch, raising=False)
     monkeypatch.setenv(name, "on")
@@ -235,6 +238,9 @@ def test_lossless_obligation_seed_is_registered_and_off_in_shipped_profile(monke
     monkeypatch.delenv(name, raising=False)
     assert seed.lossless_mode() == "off"
     assert any("defaults off" in sentence.lower() for sentence in _documented()[name])
+    # The guide must agree with the shipped profile, which turns the switch on.
+    assert any("profile turns" in sentence.lower() and sentence.rstrip(".").lower().endswith(" on") for sentence in _documented()[name])
+    assert not any("leaves this switch unset" in sentence.lower() for sentence in _documented()[name])
 
 
 def test_first_green_disclosure_wire_is_registered_and_off_in_shipped_profile(monkeypatch):

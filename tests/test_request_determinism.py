@@ -48,6 +48,9 @@ RANDOM_CALL_ALLOWLIST = {
     "src/stateframe/engine/kernel_turn_host.py": {
         "os.urandom": (1, "Isolates turn service attempts within host storage."),
     },
+    "src/stateframe/engine/kernel_xc_smoke.py": {
+        "uuid.uuid4": (1, "Binds the private smoke subprocess receipt; only validated failure fields leave the parser."),
+    },
     "src/stateframe/engine/kernel_workspace_consumers.py": {
         "secrets.token_hex": (1, "Separates private shell snapshot roots across attempts."),
     },
@@ -65,6 +68,11 @@ RANDOM_CALL_ALLOWLIST = {
     },
     "src/stateframe/engine/kernel_workspace_tree_io.py": {
         "secrets.token_hex": (1, "Names a private checkout staging directory."),
+    },
+    "src/stateframe/engine/kernel_xc_smoke.py": {
+        "uuid.uuid4": (
+            1, "Delimits the sandboxed smoke child's stdout receipt; parsed and dropped, never in requests."
+        ),
     },
     "src/stateframe/_child.py": {
         "secrets.token_hex": (
@@ -1992,22 +2000,27 @@ def test_planted_example_requires_a_completed_engine_run(tmp_path, overrides):
 
 def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
                           *, observer: bool = False, package_root: Path | None = None,
-                          profile: Path | None = None):
+                          profile: Path | None = None, script=None):
     import os
     from engine_run import run_monitored
     import sys
+    from threading import Thread
 
     from stateframe import cli, runner
     from stateframe.scripted_endpoint import Script, serve
+    from _journal import measurement_events
+    from _stateframe_home import isolated_stateframe_home
 
     # The scripted endpoint serves llama.cpp controls. Keep discovery timeouts
     # under host load from changing the dialect between same-seed runs.
     monkeypatch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
     work.mkdir(parents=True, exist_ok=True)
     repo = work / "repo"
     shutil.copytree(ROOT / "examples" / example, repo)
     run = work / "run"
-    script = Script(json.loads((ROOT / "examples" / f"{example}.script.json").read_text()))
+    if script is None:
+        script = Script(json.loads((ROOT / "examples" / f"{example}.script.json").read_text()))
     server = serve(script)
     monkeypatch.setenv("STATEFRAME_FL_CHECKPOINT_CAPTURE", "on" if observer else "off")
     for name in (
@@ -2041,7 +2054,10 @@ def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
                 capture_output=True, text=True, expected_seconds=600, check=False)
             _assert_planted_example_completed(run, completed)
     finally:
-        server.shutdown()
+        shutdown = Thread(target=server.shutdown, daemon=True)
+        shutdown.start()
+        shutdown.join(timeout=5)
+        assert not shutdown.is_alive(), f"{example} scripted endpoint did not stop"
         server.server_close()
     script.assert_consumed()
 
@@ -2054,37 +2070,20 @@ def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
     assert hashes, f"{example} produced no recorded sends"
     assert all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                for value in hashes)
-    # Include independent author requests in the determinism contract. The
-    # endpoint records a request even when the script rejects it, whereas the
-    # successful-send journal omits that failure.
+    # Include all author attempts, including HTTP refusals. The numbered tape
+    # is authoritative for sequence; the HTTP server sees concurrent arrivals.
     wire_files = sorted((run / "wire").glob("*.request.json"))
     raw_requests = [path.read_bytes() for path in wire_files]
+    assert [row["send"] for row in sends] == list(range(1, len(wire_files) + 1))
     assert [hashlib.sha256(raw).hexdigest() for raw in raw_requests] == hashes
-    assert [json.loads(raw) for raw in raw_requests] == script.requests
+    assert Counter(raw_requests) == Counter(script.request_bytes)
     summary = json.loads((run / "summary.json").read_bytes())
     assert (summary.get("engine_terminal") or {}).get("result") == "SUBMITTED", summary.get("engine_result")
-    import lzma
-
-    capture_events = 0
-    # Finished runs seal their journals as events.jsonl.xz; read live and sealed forms.
-    journal_paths = [*run.rglob("*.jsonl"), *run.rglob("*.jsonl.xz")]
-    assert journal_paths, f"{example} left no journal to inspect"
-    for journal_path in journal_paths:
-        raw = (lzma.decompress(journal_path.read_bytes()) if journal_path.suffix == ".xz"
-               else journal_path.read_bytes())
-        for line in raw.decode("utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # Any checkpoint-capture event is an extra journal record the plain run
-            # lacks, which shifts every later journal position. Where capture cannot
-            # anchor yet it still journals fl_checkpoint_capture_disabled early in the run.
-            if isinstance(record, dict) and str(record.get("kind", "")).startswith("fl_checkpoint_"):
-                capture_events += 1
-    return hashes, list(script.requests), capture_events
+    events = measurement_events(run)
+    assert events, f"{example} left no journal to inspect"
+    # The observer shifts later journal positions even when capture cannot anchor.
+    capture_events = sum(str(row["kind"]).startswith("fl_checkpoint_") for row in events)
+    return hashes, [json.loads(raw) for raw in raw_requests], capture_events
 
 
 def _cached_prefix_problems(requests: list) -> list[str]:
@@ -2176,6 +2175,248 @@ def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp
                 if override is None else override)
     assert all(request.get("reasoning_budget_tokens") == expected for request in requests), \
         [request.get("reasoning_budget_tokens") for request in requests]
+
+
+@pytest.mark.host_sandbox
+def test_parallel_author_latency_preserves_solver_bytes_and_send_order(tmp_path, monkeypatch):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    import kernel_blind_witness as witness
+    import kernel_bounded_http as http
+    from kernel_measurement import AuditJournal, RequestCapture
+    from probes import react_repair
+    from stateframe import _child
+    from stateframe.scripted_endpoint import Script
+
+    from _journal import journal_events
+    from _stateframe_home import isolated_stateframe_home
+
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "3")
+    monkeypatch.setenv("STATEFRAME_TRANSPORT_BACKOFF_S", "0")
+    monkeypatch.setenv("STATEFRAME_PER_REQUEST_TIMEOUT_S", "15")
+    monkeypatch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
+    monkeypatch.setattr(_child, "emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setitem(_child.HOST_STATE, "wire", None)
+    model = Script({}).model
+    monkeypatch.setattr(react_repair, "MODEL", model)
+    obligations = [{"id": ident, "clause": ident, "obligation": f"Required behavior {ident}"}
+                   for ident in ("O1", "O2", "O3")]
+    spec_text = "Keep the public behaviors."
+    runs = []
+    completion_orders = []
+    for run_number, delayed_ids in enumerate((("O1", "O2", "O3"), ("O3", "O1", "O2"),
+                                              ("O2", "O3", "O1"))):
+        first_arrivals = set()
+        all_arrived = threading.Event()
+        lock = threading.Lock()
+        attempts = Counter()
+        completed = []
+        missed = []
+        errors = []
+        run = tmp_path / str(run_number)
+        root = run / "repo"
+        root.mkdir(parents=True)
+        journal = AuditJournal(run / "audit", "fixed-task", {"run_identity_seed": "01" * 16})
+        measurement = SimpleNamespace(journal=journal, owner=SimpleNamespace(current_step=1),
+                                      snapshot_id="fixed-snapshot")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.connection.settimeout(5)
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                choice = body.get("tool_choice")
+                if isinstance(choice, dict) and choice["function"]["name"] == "decide2_answer":
+                    ident = body["messages"][0]["content"].split("OBLIGATION ID:\n", 1)[1].splitlines()[0]
+                    with lock:
+                        attempts[ident] += 1
+                        first = attempts[ident] == 1
+                        first_arrivals.add(ident)
+                        if len(first_arrivals) == 3:
+                            all_arrived.set()
+                    if first:
+                        if not all_arrived.wait(timeout=8):
+                            missed.append(f"all three first author requests did not reach the endpoint for {ident}")
+                        # Put the same 503 on each side of the generic fast-5xx retry cutoff.
+                        time.sleep((0, 0.3, 2.2)[delayed_ids.index(ident)])
+                        completed.append(ident)
+                    if ident == "O2":
+                        self.reply(503, {"error": {"message": "unavailable"}})
+                        return
+                    source = ("from public_api import read_value\n\n"
+                              f"def test_{ident}_behavior():\n    assert read_value(1) == 7\n")
+                    message = {"role": "assistant", "tool_calls": [{"id": ident, "type": "function",
+                               "function": {"name": "decide2_answer", "arguments": json.dumps({"source": source})}}]}
+                    self.reply(200, {"choices": [{"message": message, "finish_reason": "tool_calls"}]})
+                    return
+                self.reply(200, {"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                               "finish_reason": "stop"}]})
+
+            def reply(self, status, payload):
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.timeout = 0.1
+        stop_server = threading.Event()
+
+        def serve_requests():
+            while not stop_server.is_set():
+                server.handle_request()
+
+        server_thread = threading.Thread(target=serve_requests, daemon=True)
+        server_thread.start()
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        state = {"blind_witnesses": {}, "blind_witness_events": []}
+        schedule = witness.prepare_witness_authoring_schedule(
+            obligations, spec_text=spec_text, repo_root=root, journal=state)
+
+        def provider(body, *, side_call_contract):
+            return react_repair._capture_decide2_choice(
+                measurement, body, endpoint, "", side_call_contract=side_call_contract)
+
+        def author(prompt, limit):
+            try:
+                return react_repair._blind_witness_author_side_call(provider, prompt, limit, journal=journal)
+            except Exception as error:
+                errors.append(repr(error))
+                raise
+
+        def solver(step, content):
+            capture = RequestCapture(journal, step, "fixed-snapshot", call_purpose="solver")
+            capture.send({"model": model, "messages": [{"role": "user", "content": content}],
+                          "tools": [{"type": "function", "function": {"name": "read", "parameters": {
+                              "type": "object", "properties": {"path": {"type": "string"}},
+                          }}}]}, endpoint, "")
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(http, "request_bytes", http.request_bytes)
+                _child.install_wire_recorder(run, endpoint)
+                solver(0, "start")
+                outcome = witness.author_witness_wave(
+                    schedule, spec_text=spec_text, repo_root=root, call=author,
+                    window=4096, cap=1024, journal=state, max_groups=3)
+                authored = outcome["authored_paths"]
+                solver(1, json.dumps([authored, state["blind_witnesses"]]))
+        finally:
+            stop_server.set()
+            server_thread.join(timeout=5)
+            server.server_close()
+            assert not server_thread.is_alive(), "latency test server did not stop"
+        assert not missed, missed
+        assert len(completed) == 3, errors
+        assert list(authored) == ["O1", "O3"], state
+        completion_orders.append(tuple(completed))
+        wires = [(p.name, p.read_bytes()) for p in sorted((run / "wire").glob("*.request.json"))]
+        sends = [json.loads(line) for line in (run / "sends.jsonl").read_text().splitlines()]
+        journal_order = [(row["kind"], row.get("request_id")) for row in journal_events(journal.path)
+                         if row["kind"] in {"request_submitted", "response_received", "blind_witness_author_request"}]
+        assert len({request_id for kind, request_id in journal_order if kind == "request_submitted"}) == 6
+        runs.append((wires, [(row["send"], row["request_sha256"]) for row in sends], attempts, journal_order))
+
+    assert len(set(completion_orders)) == 3, completion_orders
+    for wires, sends, attempts, _ in runs:
+        assert [index for index, _ in sends] == list(range(1, len(wires) + 1))
+        assert [hashlib.sha256(raw).hexdigest() for _, raw in wires] == [digest for _, digest in sends]
+        assert attempts == {"O1": 1, "O2": 2, "O3": 1}
+        assert [json.loads(raw)["messages"][0]["content"].split("OBLIGATION ID:\n", 1)[1].splitlines()[0]
+                for _, raw in wires[1:-1]] == ["O1", "O2", "O3", "O2"]
+    assert all([wires[index] for index in (0, -1)] == [runs[0][0][index] for index in (0, -1)]
+               for wires, *_ in runs[1:])
+    assert runs[0] == runs[1] == runs[2]
+
+
+@pytest.mark.host_sandbox
+def test_main_loop_parallel_author_latency_preserves_solver_bytes(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from _journal import measurement_events
+    from stateframe.scripted_endpoint import Script
+
+    example = "discount_bug"
+    task_clauses = (
+        "A 15 percent discount on 100 returns 85.",
+        "A zero percent discount leaves the price unchanged.",
+        "A 100 percent discount returns zero.",
+    )
+    task = "Fix apply_discount in shop/pricing.py and make the tests pass.\n\n" + "\n".join(
+        f"{number}. {clause}" for number, clause in enumerate(task_clauses, 1))
+    document = json.loads((ROOT / "examples" / f"{example}.script.json").read_text())
+    obligations = [
+        {"id": f"O{number}", "clause": str(number), "obligation": clause, "check": clause,
+         "files": ["shop/pricing.py"], "source": {"clause": str(number), "quote": clause}}
+        for number, clause in enumerate(task_clauses, 1)
+    ]
+    document["steps"].insert(0, {"tool": "spec_obligations_answer", "required": True,
+                                 "arguments": {"obligations": obligations}})
+    source = (
+        "from shop.pricing import apply_discount\n\n"
+        "def test_O1():\n    assert apply_discount(100, 15) == 85\n\n"
+        "def test_O2():\n    assert apply_discount(80, 0) == 80\n\n"
+        "def test_O3():\n    assert apply_discount(80, 100) == 0\n"
+    )
+
+    class LatencyScript(Script):
+        def __init__(self, delays):
+            super().__init__(document)
+            self.delays = delays
+            self.all_arrived = threading.Barrier(3)
+            self.started = 0
+            self.completed = []
+            self.missed = []
+
+        def next_forced_call(self, offered, tool_name):
+            if tool_name != "decide2_answer":
+                return super().next_forced_call(offered, tool_name)
+            with self.lock:
+                arrival = self.started
+                self.started += 1
+            try:
+                self.all_arrived.wait(timeout=6)
+            except threading.BrokenBarrierError:
+                self.missed.append(f"witness author arrival {arrival + 1} did not overlap all three requests")
+            time.sleep(self.delays[arrival])
+            self.completed.append(arrival)
+            return {"tool": tool_name, "arguments": {"source": source}}
+
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "3")
+    runs = []
+    for index, delays in enumerate(((0.0, 0.3, 0.6), (0.6, 0.0, 0.3), (0.3, 0.6, 0.0))):
+        script = LatencyScript(delays)
+        work = tmp_path / f"run-{index}"
+        _, requests, _ = _run_scripted_example(monkeypatch, example, task, work, script=script)
+        run = work / "run"
+        events = measurement_events(run)
+        waves = [row["attempted_count"] for row in events if row["kind"] == "blind_witness_authoring_wave"]
+        assert waves == [3], f"the real solver loop did not author three ready clauses in one wave: {waves}"
+        assert not script.missed, script.missed
+        assert script.completed == sorted(range(3), key=delays.__getitem__)
+        assert [row["id"] for row in events if row["kind"] == "blind_witness_authored"] == ["O1", "O2", "O3"]
+
+        wires = [(path.name, path.read_bytes()) for path in sorted((run / "wire").glob("*.request.json"))]
+        forced_tools = [(request.get("tool_choice") or {}).get("function", {}).get("name")
+                        if isinstance(request.get("tool_choice"), dict) else None for request in requests]
+        authors = [position for position, name in enumerate(forced_tools) if name == "decide2_answer"]
+        assert len(authors) == 3 and authors == list(range(authors[0], authors[0] + 3))
+        assert [requests[position]["messages"][0]["content"].split("OBLIGATION ID:\n", 1)[1].splitlines()[0]
+                for position in authors] == ["O1", "O2", "O3"]
+        solvers = [wires[position] for position, name in enumerate(forced_tools) if name is None]
+        assert len(solvers) >= 2, "the CLI scenario did not record multiple solver requests"
+        runs.append((solvers, [wires[position] for position in authors]))
+    assert runs[0] == runs[1] == runs[2]
 
 
 @pytest.mark.host_sandbox

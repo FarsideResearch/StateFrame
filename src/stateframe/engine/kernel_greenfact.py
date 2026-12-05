@@ -106,6 +106,12 @@ def maybe_append_greenfact(
     if revision is None:
         return False
 
+    from kernel_done_deferral import has_open_reds
+
+    if has_open_reds(runtime):
+        _record_skipped(runtime, active_journal, revision=revision, reason="open_witness_reds", turn=turn)
+        return False
+
     if refresh_enabled:
         current_check = refresh_visible_checks(runtime)
         if current_check.status not in {"PASS", "NO_CHECKS"}:

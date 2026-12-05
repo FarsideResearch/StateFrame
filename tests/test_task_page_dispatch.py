@@ -353,9 +353,11 @@ def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
                     raise ScriptStepUnavailable(f"no precise task reference correction in {replies!r}")
                 call = {"tool": "read", "arguments": {"path": self.path}}
             else:
-                if turn == 4 and not any(reply.startswith(f"[Task page] path={self.path} ")
-                                        for reply in replies):
-                    raise ScriptStepUnavailable("the corrected read did not deliver a task page")
+                if turn == 4 and not any(
+                    reply.startswith(f"[Task page] path={self.path} ") and tail in reply
+                    for reply in replies
+                ):
+                    raise ScriptStepUnavailable("the corrected read did not deliver the task's final line")
                 return super().next_call(offered)
             if call["tool"] not in offered:
                 raise ScriptStepUnavailable(f"{call['tool']} is not available")
@@ -373,10 +375,22 @@ def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
     budget = 20_000
 
     def count_tokens(content: str) -> int:
-        # Once the first check is requested, the full task exceeds the measured
-        # budget. The allocator chooses how to deliver the task from there.
-        inline_task_after_check = script.sent_initial_check and tail in content
-        return budget + 1 if inline_task_after_check else max(1, len(content) // 5)
+        # The tokenizer receives JSON prompt projections as well as raw text.
+        # Exceed the budget only when a user message carries the full ticket after
+        # the first check, so the full ticket still fits in a tool reply.
+        ordinary_count = max(1, len(content) // 5)
+        if not script.sent_initial_check or tail not in content:
+            return ordinary_count
+        try:
+            prompt = json.loads(content)
+        except json.JSONDecodeError:
+            return ordinary_count
+        if isinstance(prompt, dict) and any(
+            row.get("role") == "user" and task in (row.get("content") or "")
+            for row in prompt.get("messages", ())
+        ):
+            return budget + 1
+        return ordinary_count
 
     server = _serve(script, token_count=count_tokens)
     environment = {key: value for key, value in os.environ.items()
@@ -414,10 +428,13 @@ def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
     _check_submitted_task_pages(run_dir, script.path)
 
 
-def test_task_page_dispatch_preserves_floor_character_limits(monkeypatch):
+def test_task_page_dispatch_uses_the_ordinary_read_limits(monkeypatch):
+    # An implicit page read gets the ordinary read default. The old 1024-char
+    # default minus the 512-char receipt reserve left ~11 lines per page.
     import kernel_read_exec
-    from kernel_guaranteed_floor import TASK_HEAD_CHARS
-    from kernel_source_delivery import MAX_READ_CHARS, NormalizedReadRequest, SourceDelivery
+    from kernel_source_delivery import (
+        DEFAULT_MAX_CHARS, MAX_READ_CHARS, NormalizedReadRequest, SourceDelivery,
+    )
 
     observed: list[int] = []
 
@@ -435,7 +452,7 @@ def test_task_page_dispatch_preserves_floor_character_limits(monkeypatch):
     monkeypatch.setattr(kernel_read_exec, "emit_read_receipt", lambda *args, **kwargs: None)
 
     for arguments, expected in (
-        ({"path": "@stateframe-task-test"}, TASK_HEAD_CHARS),
+        ({"path": "@stateframe-task-test"}, DEFAULT_MAX_CHARS),
         ({"path": "@stateframe-task-test", "max_chars": 2048}, 2048),
         ({"path": "@stateframe-task-test", "max_chars": MAX_READ_CHARS * 2}, MAX_READ_CHARS),
     ):
@@ -470,3 +487,78 @@ def test_missing_original_task_returns_typed_read_error_without_raising(monkeypa
     assert delivery["result_class"] == "ERROR"
     assert delivery["delivery_status"] == "WITHHELD"
     assert receipts == [(path, "ERROR", delivery)]
+
+
+@pytest.mark.parametrize("reader", ["dispatch", "floor"])
+def test_implicit_task_page_read_returns_a_full_page_of_a_long_ticket(monkeypatch, reader):
+    """A 693-line ticket read without max_chars must page in full-size chunks."""
+    import kernel_read_exec
+    import kernel_guaranteed_floor
+    from kernel_source_delivery import DEFAULT_MAX_CHARS
+
+    task = "\n".join(f"Requirement {index:03d}: keep field_{index} stable across retries."
+                     for index in range(693))
+    path = "@stateframe-task-test"
+    if reader == "dispatch":
+        monkeypatch.setattr(kernel_read_exec, "read_captures_enabled", lambda: False)
+        monkeypatch.setattr(kernel_read_exec, "note_read_evidence", lambda *args: False)
+        monkeypatch.setattr(kernel_read_exec, "emit_read_receipt", lambda *args, **kwargs: None)
+        result, text, _ = kernel_read_exec.dispatch_task_page_read(
+            Path.cwd(), task, path, {"path": path}, measurement=object(), bolt=object())
+        assert result in {"OK", "PARTIAL"}, (result, text[:200])
+    else:
+        monkeypatch.setattr(kernel_guaranteed_floor, "certified_floor_task", lambda _c, _p: task)
+        text = kernel_guaranteed_floor.read_task_page(object(), {"path": path})
+        assert text is not None
+    served = [line for line in text.splitlines() if line.startswith("Requirement ")]
+    assert len("\n".join(served)) >= 2000, len(served)
+    assert len(text) <= DEFAULT_MAX_CHARS
+    assert served[0].startswith("Requirement 000")
+
+
+def test_with_task_page_preserves_native_tool_replies():
+    from kernel_completion_owner import _registry_schemas
+    from kernel_guaranteed_floor import _task_path, _with_task_page
+    from kernel_source_delivery import deliver_source
+    from kernel_stateframe_envelope import serialize_stateframe_payload
+    from kernel_stateframe_framefit5 import PRODUCT_MODE
+    from kernel_working_set_snapshot import PreparationSnapshot
+
+    task = "Task: " + _large_task(6200)
+    path = _task_path(task)
+    page = deliver_source(task.encode("utf-8"), path, 0, args={"path": path})
+    assert page.result_class == "OK" and task in page.text
+    tool_replies = [
+        {"role": "tool", "tool_call_id": "ticket-read",
+         "content": page.text.replace("[read page]", "[Task page]", 1)},
+        {"role": "tool", "tool_call_id": "source-read", "content": "price = 10\n"},
+    ]
+    state = serialize_stateframe_payload({"state": {"framefit5": {"mode": PRODUCT_MODE}}})
+    messages = [
+        {"role": "system", "content": "System"},
+        {"role": "user", "content": task},
+        {"role": "user", "content": state},
+        {"role": "user", "content": f"Ticket context:\n{task}"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": call_id, "type": "function", "function": {
+                "name": "read", "arguments": json.dumps({"path": read_path}),
+            }}
+            for call_id, read_path in (("ticket-read", path), ("source-read", "shop/pricing.py"))
+        ]},
+        *tool_replies,
+        {"role": "user", "content": f"{task}\nContinue the repair."},
+    ]
+    schema = dict(_registry_schemas())["read"]
+    snapshot = PreparationSnapshot(
+        fixed_body=json.dumps({"messages": messages}).encode(), sources=(),
+        request_id="full-ticket-page", due_ordinal=1, byte_cap=82_026,
+        recovery_schema=json.dumps(schema).encode(),
+    )
+
+    prepared = json.loads(_with_task_page(snapshot, task).fixed_body)["messages"]
+
+    route = _TASK_PAGE.search(prepared[1]["content"])
+    assert route and route.group(1) == path
+    assert prepared[3]["content"] == "Ticket context:\nSee the task and its continuation."
+    assert prepared[-1]["content"] == "See the task and its continuation.\nContinue the repair."
+    assert [message for message in prepared if message["role"] == "tool"] == tool_replies

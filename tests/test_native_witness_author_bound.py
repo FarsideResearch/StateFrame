@@ -61,7 +61,13 @@ def test_native_witness_budget_preserves_solver_and_ownership(tmp_path, monkeypa
         (Path(__file__).resolve().parents[1] / "src/stateframe/profiles/r2hc3.json").read_bytes(),
     )
     witness_mode = "off" if arm == "off" else "on"
-    profile["switches"]["STATEFRAME_SPEC_WITNESSES"] = witness_mode
+    profile["switches"].update({
+        # This exercises the coupled rail even after 6dfd965a made it opt-in.
+        "STATEFRAME_SPEC_OBLIGATIONS": "on",
+        "STATEFRAME_SPEC_WITNESSES": witness_mode,
+        # Keep the high-cap arm independent of the solver default lowered by e7ba4268.
+        "STATEFRAME_HERO_OUTPUT_TOKENS": "48000",
+    })
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
     steps = [

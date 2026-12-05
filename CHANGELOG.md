@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.2 (2026-12-04)
+
+- Generated checks only fail on expectations they can ground (`STATEFRAME_TESTMAKER_GROUNDING`, on by default). Every expected value in a failing assertion must appear in the clause, the issue or the visible tests, or be computed from them; otherwise the check is refused as ungrounded (`testmaker_precision_refused`), sends no red, and the clause stays as prose.
+- A generated check that is failing on the current tree reaches the solver without a `revision=` field, with or without decomposition atoms. The witness tree digest never matched the revision shown in the frame, and the visible mismatch gave the model a reason to dismiss a true red. Receipts still record the revision.
+- Check execution references no longer include a per-process object address when context scope isolation is on, so resume replays stay faithful.
+- When a request must omit context, carried owner facts such as the micrograph invariant are admitted before optional source panels grow, so bulk panels can no longer crowd them out.
+- Witness regression tests opt into the coupled obligations rail explicitly and keep the author budget test independent of the shipped solver output limit.
+- Switch-off wire tests compare full requests against pinned trees that match the witness and atom contracts. The comparisons hold independent wire settings constant.
+- The required test ledger is now on by default (`STATEFRAME_REQUIRED_TEST_LEDGER`); set it to `off` to disable it.
+- Composed requests publish only tools with a dispatch handler for the run. Witness-only runs keep their evidence without offering or directing the agent to the disabled obligations tool. Unexpected schema mismatches are journaled and disclosed in the tool availability tail.
+- Pytest receipts now record fixture setup and collection errors before compacting the model observation. Setup errors get test-plumbing guidance, and a run with both setup errors and failing test bodies keeps the behavioral failure verdict.
+- Live diagnosis now classifies pytest fixture, setup, and collection errors as test setup failures and asks the model to inspect the test setup before rerunning the check.
+- Auto-verify retries that encounter collection errors keep one original-suite receipt for the next solver request.
+- CONVERGE and v46 mechanism notices now get separate delivery receipts when they share a solver request. When CONVERGE replaces a STALLWIRE notice, the journal records the supersession.
+- First-green requirement rechecks and fresh-eyes refusals now stay outside the newest user turn during guaranteed-floor recovery. A notice counts toward its request allowance when the complete text reaches the submitted solver request.
+- Solver requests retain the current callable tool menu when rebuilding the cached schema list. The request identifies temporarily unavailable tools, and skipped batch calls report the authority that applied when they were rechecked.
+- `STATEFRAME_DECOMP_ATOMS=on` lets TESTMAKER admit grounded pytest checks and rendered state sequences. The shared witness executor freezes the source and binds verdicts to the exact node, source digest, and current tree revision.
+- Generated-check construction defects go to TESTMAKER for repair. Transient execution errors get one retry, and the solver receives validated product failures after the shared executor has checked the current tree.
+- Generated witness checks now run and report their failures with spec obligations off (`STATEFRAME_WITNESS_DECOUPLED=on` in the shipped profile).
+- Every done attempt while generated product checks are failing on the current tree is refused. The next request re-shows all failing nodes for up to three clauses and summarizes each remaining clause (`STATEFRAME_DONE_DEFERRAL=on` in the shipped profile).
+- Added `STATEFRAME_MENU_AVAILABILITY_TAIL`, on by default. Set it to `off` to restore historical menu request bytes and refusal wording. Request seals still validate pass gates against callable tools.
+- Solver requests recheck the callable menu against live dispatch authority before sealing. Cached schemas whose admission expired appear as temporarily unavailable. Automatic post-edit checks observe the committed edit revision when they update the dependency graph.
+- Generated-check admission (`STATEFRAME_TESTMAKER`) is now on in the shipped profile.
+- Decomposition atoms (`STATEFRAME_DECOMP_ATOMS`) are back on in the shipped profile; generated-check admission routes their reds.
+
 ## 0.12.1 (2026-12-03)
 
 - With spec obligations off and spec witnesses on (the shipped profile), the solver is no longer offered an `obligations` tool that answered with an unknown-tool error. Witness extraction had switched the ledger mode on, so the menu advertised the tool without its handler.

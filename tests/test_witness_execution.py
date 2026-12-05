@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -313,7 +314,7 @@ assert mode() == 'off'
 
 
 @pytest.mark.host_sandbox
-def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory, monkeypatch):
+def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
     from dataclasses import replace
 
     import enginecheck
@@ -339,17 +340,38 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory, monkeyp
             {"tool": "obligations", "arguments": {"op": "list"}},
             {"tool": "done", "arguments": {"summary": "Confirmed the current result."}},
         ],
-        switches={"STATEFRAME_SPEC_OBLIGATIONS": "on", "STATEFRAME_SPEC_WITNESSES": "on"},
+        switches={
+            "STATEFRAME_SPEC_OBLIGATIONS": "on",
+            "STATEFRAME_SPEC_WITNESSES": "on",
+        },
         cli_args=("--no-run-environment",),
         max_turns=7,
     )
-    base = pinned_tree("972b9f9cf511054c2e91d48cf70110e9f13b26d1", tmp_path_factory)
-    with monkeypatch.context() as patch:
-        patch.setattr(enginecheck, "ROOT", base)
-        baseline = enginecheck.run(scenario, tmp_path / "base")
-    candidate = enginecheck.run(replace(scenario, switches={
-        **scenario.switches, "STATEFRAME_WITNESS_EXECUTION": "off",
-    }), tmp_path / "candidate")
+    # a82a296a introduced witness execution. Compare with its immediate parent.
+    base = pinned_tree("8622c459ffc858a37808b0cb2d89bce84b70ca42", tmp_path_factory)
+    profile = json.loads((base / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    # The final-wire carrier now delivers these independent notices
+    # (d635ec40 and ecfba4c5).
+    profile["switches"].update({
+        "STATEFRAME_REFUSAL_COMPACT": "off",
+        "STATEFRAME_DETREASON_FRONT_DOOR": "off",
+        "STATEFRAME_DETREASON_SUFFICIENCY": "off",
+    })
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps(profile))
+    scenario = replace(scenario, cli_args=(*scenario.cli_args, "--profile", str(profile_path)))
+    execution_off = replace(scenario, switches={
+        **scenario.switches,
+        "STATEFRAME_WITNESS_EXECUTION": "off",
+        "STATEFRAME_DONE_DEFERRAL": "off",
+        "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
+        "STATEFRAME_REQUIRED_TEST_LEDGER": "off",
+        "STATEFRAME_VISIBLE_NO_BREAK": "off",
+    })
+    with ThreadPoolExecutor(max_workers=2) as runs:
+        base_run = runs.submit(enginecheck.run, scenario, tmp_path / "base", source_root=base)
+        off_run = runs.submit(enginecheck.run, execution_off, tmp_path / "candidate")
+        baseline, candidate = base_run.result(), off_run.result()
 
     def witness_discharges(trace):
         return [row["event"] for row in trace.events

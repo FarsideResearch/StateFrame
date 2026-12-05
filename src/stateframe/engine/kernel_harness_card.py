@@ -7,14 +7,20 @@ from collections.abc import Mapping, Sequence
 
 MODE_ENV = "STATEFRAME_HARNESS_CARD"
 SCHEMA = "stateframe-harness-card/1"
+_OBLIGATION_GUIDANCE = (
+    "Obligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence "
+    "action; do not invent missing meanings.\n"
+)
+_REQUIREMENT_GUIDANCE = (
+    "Use the stated evidence actions for task requirements. Do not invent missing meanings.\n"
+)
 
 # Keep the harness capability description consistent with its actual tools.
 HARNESS_CARD = (
     "StateFrame is your current working state. Requirements define success; current host receipts "
     "establish only their recorded observations. A receipt binds an action/result to a revision; "
     "edits can stale it. Model notes are hypotheses; advisories neither grant permission nor prove failure.\n"
-    "Obligations are requirements awaiting evidence, not necessarily bugs. Use their stated evidence "
-    "action; do not invent missing meanings.\n"
+    f"{_OBLIGATION_GUIDANCE}"
     "A witness is a proposed input and expected result for a named requirement. Submit through the offered "
     "typed probe; the host runs it. Derive expectations from requirements, not observed output.\n"
     "Public PASS, done permission, acceptance, and submission are separate. Call done to request completion; "
@@ -39,17 +45,21 @@ _LEGACY_CARD = HARNESS_CARD.replace(
     "Make the code changes the task requires.",
     "Repair demonstrated failures; do not edit merely to satisfy uncertainty.",
 )
+_HERO_CARDS = (HARNESS_CARD, HARNESS_CARD.replace(_OBLIGATION_GUIDANCE, _REQUIREMENT_GUIDANCE))
+_LEGACY_CARDS = (_LEGACY_CARD, _LEGACY_CARD.replace(_OBLIGATION_GUIDANCE, _REQUIREMENT_GUIDANCE))
 
 
 def _active_card() -> str:
     from kernel_read_receipts import hero_source_evidence_enabled, source_first_enabled
+    from kernel_tool_surface import spec_obligations_guidance_enabled
 
-    return HARNESS_CARD if source_first_enabled() and hero_source_evidence_enabled() else _LEGACY_CARD
+    cards = _HERO_CARDS if source_first_enabled() and hero_source_evidence_enabled() else _LEGACY_CARDS
+    return cards[0] if spec_obligations_guidance_enabled() else cards[1]
 
 
 def _without_card(text: str) -> str:
     """Remove embedded copies of the card and the newline that joined each copy."""
-    for card in (HARNESS_CARD, _LEGACY_CARD):
+    for card in (*_HERO_CARDS, *_LEGACY_CARDS):
         text = text.replace(card + "\n", "").replace(card, "")
     return text
 

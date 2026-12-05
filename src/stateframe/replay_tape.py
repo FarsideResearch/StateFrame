@@ -1,8 +1,8 @@
 """The recorded model responses of an interrupted run, replayed to resume it (stdlib only).
 
 ``stateframe resume`` restarts the same engine with the same settings on the same run directory. For
-the requests the interrupted attempt already completed, the engine's wire send is answered with the
-response recorded in ``wire/NNNN.response.json`` instead of asking the model again. The engine therefore
+the requests the interrupted attempt already completed, replay uses the recorded response or witness
+author transport failure instead of asking the model again. The engine therefore
 re-executes exactly the actions it took before, on a fresh copy of the start state, and every part of
 its state (the typed StateFrame, receipts, journal) is rebuilt by the engine itself. After the last
 recorded response the run continues live.
@@ -12,9 +12,9 @@ for byte.
 A resume that continues under another model NAME (``stateframe resume --model``: the same weights served
 under a different name) also compares with the request's leading top-level ``model`` value set back to
 the recorded one; that field and nothing else.
-A completed exchange mismatch refuses replay before its recorded response can be used. The request
-that was in flight when the attempt stopped is checked separately; if it differs, the unanswered
-record is discarded and the rebuilt request is sent live.
+A completed exchange mismatch refuses replay before its recorded outcome can be used. Each request
+that was in flight when the attempt stopped is checked separately. If a request differs, the
+unanswered records are discarded and the rebuilt request is sent live.
 
 Imported by the runner as ``stateframe.replay_tape`` and by the engine child by file path.
 """
@@ -24,6 +24,8 @@ import hashlib
 import json
 import math
 import re
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
@@ -39,6 +41,81 @@ _MODEL_FIELD = b'{"model": '
 
 class TapeError(ValueError):
     """The recorded sends of a run cannot be trusted as a replay tape."""
+
+
+@dataclass(frozen=True)
+class RecordedAuthorFailure:
+    """A physical author send ended in a transport error before the wave retried."""
+
+    details: dict[str, object]
+    retry_ready: bool | None
+
+
+def _author_record(stem: Path, request: bytes | None) -> dict[str, object] | None:
+    path = stem.with_suffix(".witness-author.json")
+    if path.is_symlink():
+        raise TapeError(f"wire/{path.name} is a symlink")
+    if not path.exists():
+        return None
+    try:
+        record = json.loads(path.read_bytes())
+    except (ValueError, OSError) as error:
+        raise TapeError(f"wire/{path.name} is not a valid witness author record") from error
+    if (not isinstance(record, dict)
+            or record.keys() != {"step", "submission", "attempt", "request_sha256"}
+            or any(type(record[field]) is not int or record[field] < 0
+                   for field in ("step", "submission", "attempt"))
+            or record["attempt"] < 1
+            or not isinstance(record["request_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["request_sha256"]) is None
+            or (request is not None and record["request_sha256"] != hashlib.sha256(request).hexdigest())):
+        raise TapeError(f"wire/{path.name} does not bind the witness author request")
+    return record
+
+
+def _same_author_round(first: dict[str, object], second: dict[str, object] | None) -> bool:
+    return (second is not None and first["step"] == second["step"]
+            and first["attempt"] == second["attempt"] and first["submission"] < second["submission"])
+
+
+def _read_author_failure(path: Path, expected_sha256: str | None = None) -> tuple[bytes, dict[str, object]]:
+    if path.is_symlink():
+        raise TapeError(f"wire/{path.name} is a symlink")
+    try:
+        raw = path.read_bytes()
+        failure = json.loads(raw)
+    except (OSError, ValueError) as error:
+        raise TapeError(f"wire/{path.name} is not a valid witness transport failure") from error
+    if (not isinstance(failure, dict)
+            or failure.keys() != {"error_type", "http_status", "relay_error", "server_error",
+                                  "pre_response_failure", "response_bytes_received", "retry_after_s"}
+            or not isinstance(failure["error_type"], str) or not failure["error_type"].isidentifier()
+            or any(failure[field] is not None and not isinstance(failure[field], str)
+                   for field in ("relay_error", "server_error"))
+            or any(type(failure[field]) is not bool
+                   for field in ("pre_response_failure", "response_bytes_received"))
+            or (failure["http_status"] is not None and
+                (type(failure["http_status"]) is not int or not 100 <= failure["http_status"] <= 599))
+            or (failure["retry_after_s"] is not None and
+                (type(failure["retry_after_s"]) is not float or not 0 <= failure["retry_after_s"] < math.inf))
+            or (expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256)):
+        raise TapeError(f"wire/{path.name} has invalid or changed witness transport failure metadata")
+    return raw, failure
+
+
+def _author_retry_ready(stem: Path) -> bool | None:
+    path = stem.with_suffix(".witness-author-retry.json")
+    if path.is_symlink():
+        raise TapeError(f"wire/{path.name} is a symlink")
+    if not path.exists():
+        return None
+    try:
+        ready = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise TapeError(f"wire/{path.name} is not a valid witness retry decision") from error
+    if type(ready) is not bool:
+        raise TapeError(f"wire/{path.name} is not a valid witness retry decision")
+    return ready
 
 
 def _stable_wire_record(stem: Path, send_record: dict | None = None) -> dict[str, object]:
@@ -314,10 +391,9 @@ def _route_path(wire_dir: Path, index: int) -> Path:
 def build(wire_dir: Path, sends_path: Path, *, routes_required: bool = False) -> list[dict[str, object]]:
     """Every completed model exchange of an attempt, in send order.
 
-    A send that failed (``NNNN.error.txt``) is skipped: the engine retried it, and the retry is the
-    exchange that counted. A torn response written while the process was killed ends the tape. Any
-    other damage (a broken response followed by later sends, a request whose bytes differ from its
-    record) is corruption and refuses the tape.
+    Inline transport failures are skipped because their retry is the exchange that counted.
+    A witness failure ends its capture and must be replayed in place. A single pending send
+    or a submission-ordered suffix of an unfinished author round ends the completed tape.
     """
     if not wire_dir.is_dir():
         return []
@@ -336,6 +412,7 @@ def build(wire_dir: Path, sends_path: Path, *, routes_required: bool = False) ->
     if indexes and indexes != list(range(1, indexes[-1] + 1)):
         raise TapeError("wire/ request files are not a contiguous sequence")
     tape: list[dict[str, object]] = []
+    pending_author = None
     for index in indexes:
         stem = wire_stem(wire_dir, index)
         request_path, response_path = stem.with_suffix(".request.json"), stem.with_suffix(".response.json")
@@ -348,7 +425,13 @@ def build(wire_dir: Path, sends_path: Path, *, routes_required: bool = False) ->
         if record is not None and record.get("request_sha256") != hashlib.sha256(request).hexdigest():
             raise TapeError(f"wire/{request_path.name} does not match its sends.jsonl record")
         error_path = stem.with_suffix(".error.txt")
-        failed_send = error_path.is_file()
+        author = _author_record(stem, request)
+        failure_path = stem.with_suffix(".witness-author-error.json")
+        author_failure = failure_path.exists() or failure_path.is_symlink()
+        failed_send = author_failure or error_path.is_file()
+        if pending_author is not None and (failed_send or response_path.is_file()
+                                          or not _same_author_round(pending_author, author)):
+            raise TapeError(f"wire/{request_path.name} follows an unanswered send outside its witness round")
         identity_path = stem.with_suffix(".endpoint.json")
         identity = None
         if identity_path.exists():
@@ -366,22 +449,34 @@ def build(wire_dir: Path, sends_path: Path, *, routes_required: bool = False) ->
                 # replayed because the error artifact is skipped, so preserve compatibility.
                 if not (failed_send and "endpoint_identity" not in record):
                     raise TapeError(f"wire/{identity_path.name} differs from its sends.jsonl record")
-        if failed_send:
+        if failed_send and not author_failure:
+            if author is not None and record is not None:
+                raise TapeError(f"wire/{failure_path.name} missing for recorded witness failure")
             continue
         last = index == indexes[-1]
-        if not response_path.is_file():
-            if last:
-                break  # the request in flight when the attempt stopped
-            raise TapeError(f"wire/{response_path.name} missing although later sends exist")
-        response = response_path.read_bytes()
-        if not _response_ok(response):
-            if last:
-                break  # torn write at the kill
-            raise TapeError(f"wire/{response_path.name} is not a valid chat response")
-        item = {"send": index, "request": str(request_path), "response": str(response_path),
+        item = {"send": index, "request": str(request_path),
                 "request_digest": normalized_digest(request),
-                "response_sha256": hashlib.sha256(response).hexdigest(),
                 **_stable_wire_record(stem, record)}
+        if author_failure:
+            if author is None or response_path.exists():
+                raise TapeError(f"wire/{failure_path.name} has no matching failed witness author send")
+            failure, _ = _read_author_failure(failure_path)
+            item.update(author_error=str(failure_path), author_error_sha256=hashlib.sha256(failure).hexdigest(),
+                        author_retry_ready=_author_retry_ready(stem))
+        else:
+            if not response_path.is_file():
+                if author is not None and record is not None:
+                    raise TapeError(f"wire/{response_path.name} missing for recorded witness response")
+                if last or author is not None:
+                    pending_author = author
+                    continue
+                raise TapeError(f"wire/{response_path.name} missing although later sends exist")
+            response = response_path.read_bytes()
+            if not _response_ok(response):
+                if last:
+                    break  # torn write at the kill
+                raise TapeError(f"wire/{response_path.name} is not a valid chat response")
+            item.update(response=str(response_path), response_sha256=hashlib.sha256(response).hexdigest())
         if identity is not None:
             item["endpoint_identity"] = identity
         if route is not None:
@@ -390,8 +485,24 @@ def build(wire_dir: Path, sends_path: Path, *, routes_required: bool = False) ->
     return tape
 
 
+def pending_records(pending: dict[str, object] | None) -> list[dict[str, object]]:
+    if pending is None:
+        return []
+    head = dict(pending)
+    following = head.pop("following", [])
+    if not isinstance(following, list) or any(not isinstance(item, dict) for item in following):
+        raise TapeError("the pending witness round is not a list of send records")
+    return [head, *following]
+
+
+def pending_batch(records: list[dict[str, object]]) -> dict[str, object] | None:
+    if len(records) <= 1:
+        return records[0] if records else None
+    return {**records[0], "following": records[1:]}
+
+
 def pending_request(wire_dir: Path, *, routes_required: bool = False) -> dict[str, object] | None:
-    """The last request of an attempt that got neither a response nor an error (in flight at the stop)."""
+    """The unanswered send or author round suffix that must be checked before going live."""
     if not wire_dir.is_dir():
         return None
     request_files = numbered_wire_files(wire_dir, ".request.json")
@@ -400,20 +511,39 @@ def pending_request(wire_dir: Path, *, routes_required: bool = False) -> dict[st
     routes = [send for send, _path in route_files]
     if routes_required and indexes and not routes:
         raise TapeError("wire/ route records are required for pending send")
+    tail = []
+    later_author = None
     if routes and (not indexes or routes[-1] == indexes[-1] + 1):
         route = _route_record(_route_path(wire_dir, routes[-1]))
-        return {"send": routes[-1], "route": route, "orphan_route": True}
-    if not indexes:
-        return None
-    stem = wire_stem(wire_dir, indexes[-1])
+        tail.append({"send": routes[-1], "route": route, "orphan_route": True})
+        later_author = _author_record(wire_stem(wire_dir, routes[-1]), None)
+        if later_author is None:
+            return tail[0]
+    for index in reversed(indexes):
+        result = _pending_record(wire_dir, index)
+        if result is None:
+            break
+        record, author = result
+        if later_author is not None and (author is None or not _same_author_round(author, later_author)):
+            break
+        tail.append(record)
+        later_author = author
+        if later_author is None:
+            break
+    return pending_batch(list(reversed(tail)))
+
+
+def _pending_record(wire_dir: Path, index: int) -> tuple[dict[str, object], dict[str, object] | None] | None:
+    stem = wire_stem(wire_dir, index)
     response = stem.with_suffix(".response.json")
-    if stem.with_suffix(".error.txt").is_file():
+    if stem.with_suffix(".error.txt").is_file() or stem.with_suffix(".witness-author-error.json").is_file():
         return None
     if response.is_file() and _response_ok(response.read_bytes()):
         return None
     request = stem.with_suffix(".request.json")
-    pending = {"send": indexes[-1], "request": str(request),
-               "request_digest": normalized_digest(request.read_bytes()),
+    wire = request.read_bytes()
+    pending = {"send": index, "request": str(request),
+               "request_digest": normalized_digest(wire),
                **_stable_wire_record(stem)}
     identity_path = stem.with_suffix(".endpoint.json")
     if identity_path.exists():
@@ -427,10 +557,10 @@ def pending_request(wire_dir: Path, *, routes_required: bool = False) -> dict[st
                 or any(not isinstance(value, str) or not value for value in identity.values())):
             raise TapeError(f"wire/{identity_path.name} has an invalid endpoint identity")
         pending["endpoint_identity"] = identity
-    route_path = _route_path(wire_dir, indexes[-1])
+    route_path = _route_path(wire_dir, index)
     if route_path.is_file():
         pending["route"] = _route_record(route_path)
-    return pending
+    return pending, _author_record(stem, wire)
 
 
 class Replayer:
@@ -449,9 +579,9 @@ class Replayer:
         self.model_swapped = 0  # replayed requests that matched only with the model name set back
         # strict (checkpoint resume): a divergence is a refusal, never a switch to live.
         self.strict = strict
-        # The request that was in flight (sent, no response) when the attempt stopped: the first live
-        # request after the tape must rebuild it byte for byte (checked once).
-        self.pending = dict(pending) if pending else None
+        # Each request that was in flight must be rebuilt before that send goes live.
+        self._pending_tail = deque(pending_records(pending))
+        self.pending = self._pending_tail.popleft() if self._pending_tail else None
         self.pending_mismatch = False
         self.pending_verified: dict[str, object] | None = None
         self.route_changes = list(route_changes or [])
@@ -540,8 +670,8 @@ class Replayer:
             self.check_divergence = index
 
     def answer(self, request: bytes, *, route: dict[str, object] | None = None,
-               endpoint_identity: dict[str, str] | None = None) -> bytes | None:
-        """The recorded response for this request, or None to send it live."""
+               endpoint_identity: dict[str, str] | None = None) -> bytes | RecordedAuthorFailure | None:
+        """The recorded outcome for this request, or None to send it live."""
         if self.check_divergence is not None:
             expected = self.tape[self.cursor] if self.active else self.pending
             self.diverged = {
@@ -564,6 +694,7 @@ class Replayer:
                 if expected.get("orphan_route"):
                     self.pending_verified = {"send": expected["send"], "request_sha256": None,
                                              "recorded_route": expected.get("route"), "route": route}
+                    self.pending = self._pending_tail.popleft() if self._pending_tail else None
                     return None
                 recorded = Path(str(expected["request"])).read_bytes()
                 compared = request
@@ -606,6 +737,7 @@ class Replayer:
                 self.pending_verified = {"send": expected["send"],
                                          "request_sha256": hashlib.sha256(recorded).hexdigest(),
                                          "recorded_route": expected.get("route"), "route": route}
+                self.pending = self._pending_tail.popleft() if self._pending_tail else None
             return None
         item = self.tape[self.cursor]
         if "route" in item and not self._route_matches(item["route"], route):
@@ -660,9 +792,13 @@ class Replayer:
                         self.diverged.update(recorded_endpoint_identity=item.get("endpoint_identity"),
                                              replayed_endpoint_identity=endpoint_identity)
                     return None
-        response = Path(str(item["response"])).read_bytes()
-        if hashlib.sha256(response).hexdigest() != item["response_sha256"]:
-            raise TapeError(f"recorded response for send {item['send']} changed after resume started")
+        if "author_error" in item:
+            _, details = _read_author_failure(Path(str(item["author_error"])), str(item["author_error_sha256"]))
+            response = RecordedAuthorFailure(details, item["author_retry_ready"])
+        else:
+            response = Path(str(item["response"])).read_bytes()
+            if hashlib.sha256(response).hexdigest() != item["response_sha256"]:
+                raise TapeError(f"recorded response for send {item['send']} changed after resume started")
         self.cursor += 1
         if self.cursor == len(self.tape):
             self.active = False

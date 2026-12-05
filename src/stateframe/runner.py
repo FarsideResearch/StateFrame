@@ -450,7 +450,7 @@ class RunError(RuntimeError):
 
 
 def _required_test_ledger_enabled() -> bool:
-    value = os.environ.get(REQUIRED_TEST_LEDGER_ENV, "off")
+    value = os.environ.get(REQUIRED_TEST_LEDGER_ENV, "on")
     if value not in {"off", "on"}:
         raise RunError(f"{REQUIRED_TEST_LEDGER_ENV} must be exactly 'off' or 'on'")
     return value == "on"
@@ -1239,7 +1239,11 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
     "STATEFRAME_SPEC_OBLIGATIONS": ("off", "on"),  # task spec ledger and in-world done gate
     "STATEFRAME_SPEC_WITNESSES": ("off", "on"),  # independent, host-authored spec acceptance witnesses
+    "STATEFRAME_WITNESS_DECOUPLED": ("on", "off"),
+    "STATEFRAME_DONE_DEFERRAL": ("on", "off"),
     "STATEFRAME_WITNESS_EXECUTION": ("on", "off"),
+    "STATEFRAME_VISIBLE_NO_BREAK": ("off", "on"),
+    "STATEFRAME_DECOMP_ATOMS": ("off", "on"),
     "STATEFRAME_SPEC_WITNESS_PARALLEL": (),  # concurrent per-clause witness author calls; positive integer, default 3
     "STATEFRAME_UNIT_COALESCE": ("off", "on"),
     "STATEFRAME_UNIT_POLICY_VISIBLE_ASSERTS": ("off", "on"),
@@ -1267,6 +1271,8 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_MICROGRAPH": ("on", "off"),  # experimental; the engine defaults to off
     "STATEFRAME_MIGRATION_SITE_PARTITION": ("off", "on"),
     "STATEFRAME_STABLE_TOOL_HEAD": ("on", "off"),  # append-only tool list per run; on by default
+    "STATEFRAME_MENU_AVAILABILITY_TAIL": ("on", "off"),
+    "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": ("on", "off"),
     "STATEFRAME_COMPACT_BATCH_CHECK_RECEIPTS": ("off", "on"),
     "STATEFRAME_SHELL_STATE": ("on", "off"),  # shell cwd and exported variables persist between calls
     "STATEFRAME_SHELL_ENV_IDENTITY_EPOCH": ("on", "off"),  # reuse unchanged shell environment identities
@@ -1275,6 +1281,11 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_EDIT_SCOPE_WIDEN": ("on", "off"),  # scoped runs admit an edited product file outside the scope
     "STATEFRAME_REQUIREMENT_RECHECK": ("on", "off", "clauses", "clauses_diff"),  # once per run: task requirement check (clause modes: issue clauses, own diff, first green)
     "STATEFRAME_JIT_UNTOUCHED": ("off", "on"),  # design clauses for untouched modules at green or done
+    "STATEFRAME_TESTMAKER": ("off", "on"),  # generate test atoms for untouched clauses
+    "STATEFRAME_TESTMAKER_CONSTRUCTION_CHECK": ("off", "on"),
+    "STATEFRAME_TESTMAKER_FILTER": ("lenient", "strict"),
+    "STATEFRAME_TESTMAKER_GROUNDING": ("on", "off"),
+    "STATEFRAME_TESTMAKER_MAX_TOKENS": (),  # positive output token budget per generation request
     "STATEFRAME_JIT_COVERAGE": ("off", "on"),
     "STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE": ("off", "on"),
     "STATEFRAME_REMAINING_SITES": ("off", "on", "wire"),  # wire: ticket-site panel via the final-wire carrier
@@ -1408,6 +1419,8 @@ OPT_IN_ALIASES = {
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": {"true": "on", "1": "on", "false": "off", "0": "off"},
     "STATEFRAME_SPEC_OBLIGATIONS": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_SPEC_WITNESSES": {"0": "off", "false": "off", "1": "on", "true": "on"},
+    "STATEFRAME_WITNESS_DECOUPLED": {"0": "off", "false": "off", "1": "on", "true": "on"},
+    "STATEFRAME_DONE_DEFERRAL": {"0": "off", "false": "off", "1": "on", "true": "on"},
 }
 # The host can consume these settings without an engine reader. Parallel and launch inputs
 # cross the child boundary as typed spec records. Schedule witness can also have an engine reader.
@@ -1420,11 +1433,16 @@ HOST_ONLY_SWITCHES = frozenset({
     "STATEFRAME_PARALLEL_SLOTS",
     "STATEFRAME_TURN_MINIMAL_LAUNCH",
 }) | PARALLEL_LIMIT_SHELL_SWITCHES
-_BYTE_WALL_RUNNER_DEFAULTS = {
+_PROFILE_RUNNER_DEFAULTS = {
     "STATEFRAME_A9_BYTE_WALL_RECOVERY": "off",
     "STATEFRAME_BYTE_WALL_DEGRADE": "off",
+    "STATEFRAME_TESTMAKER": "on",
+    "STATEFRAME_VISIBLE_NO_BREAK": "on",
 }
-OPT_IN_RUNNER_DEFAULTS = {"STATEFRAME_EVICTFIX": "legacy", **_BYTE_WALL_RUNNER_DEFAULTS}
+OPT_IN_RUNNER_DEFAULTS = {
+    "STATEFRAME_EVICTFIX": "legacy",
+    **_PROFILE_RUNNER_DEFAULTS,
+}
 
 
 CHECK_SETTINGS = ("STATEFRAME_CHECK_STALL_SECONDS", "STATEFRAME_PUBLIC_CHECK_CPU_SECONDS")
@@ -1459,7 +1477,10 @@ def _resolve_optional_source_settings(environment: dict[str, str]) -> list[tuple
 
 
 def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
-                            parallel_enabled: bool = True) -> dict[str, str]:
+                            parallel_enabled: bool = True,
+                            profile: Mapping[str, str] | None = None,
+                            overrides: Mapping[str, str] | None = None,
+                            task: str | None = None) -> dict[str, str]:
     """Validate shell switches for the run and check required engine readers."""
     chosen = {}
     for name in CHECK_SETTINGS:
@@ -1476,6 +1497,8 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
             raise RunError(f"{name} must be on or off")
         raw = (ambient or "").strip()
         if not raw:
+            if name in _PROFILE_RUNNER_DEFAULTS and profile is not None and name in profile:
+                continue
             default = OPT_IN_RUNNER_DEFAULTS.get(name)
             if default is not None and name in engine_switches(engine_dir):
                 chosen[name] = default
@@ -1517,7 +1540,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(parallelism)
             continue
-        if name == "STATEFRAME_STABLE_WIRE_HEADROOM":
+        if name in {"STATEFRAME_STABLE_WIRE_HEADROOM", "STATEFRAME_TESTMAKER_MAX_TOKENS"}:
             value = _positive_int(name, raw)
             if name not in engine_switches(engine_dir):
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
@@ -1600,6 +1623,17 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
         if name not in engine_switches(engine_dir):
             raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
         chosen[name] = value
+    configured = {**(profile or {}), **chosen, **(overrides or {})}
+    decoupled = (configured.get("STATEFRAME_WITNESS_DECOUPLED") == "on"
+                 and configured.get("STATEFRAME_SPEC_WITNESSES") == "on"
+                 and configured.get("STATEFRAME_SPEC_OBLIGATIONS") != "on")
+    if (configured.get("STATEFRAME_TESTMAKER") == "on" and "STATEFRAME_DECOMP_ATOMS" not in configured
+            and (decoupled or configured.get("STATEFRAME_WITNESS_EXECUTION") != "off")
+            and "STATEFRAME_DECOMP_ATOMS" in engine_switches(engine_dir)):
+        from .engine.kernel_jit_clauses import clause_texts
+
+        if task is None or clause_texts(task):
+            chosen["STATEFRAME_DECOMP_ATOMS"] = "on"
     capture_enabled = chosen.get("STATEFRAME_FL_CHECKPOINT_CAPTURE") == "on"
     capture_limits = {
         "STATEFRAME_FL_CAPTURE_EVERY_K": 1000,
@@ -2299,11 +2333,8 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     environment = _configured_profile(options)
     reasoning_budgets = _run_reasoning_budgets(options, environment)
     _apply_operator_reasoning_effort(environment)
-    opt_in = resolve_opt_in_switches(parallel_enabled=mode != "off")
-    # Byte-wall defaults fill gaps in the profile. EVICTFIX keeps the release's shell opt-in rule.
-    for name in _BYTE_WALL_RUNNER_DEFAULTS:
-        if name in environment and not os.environ.get(name, "").strip():
-            opt_in.pop(name, None)
+    opt_in = resolve_opt_in_switches(parallel_enabled=mode != "off", profile=environment,
+                                     overrides=options.extra_env, task=options.task)
     if (WRITE_FIGURES_SENTENCE_SWITCH in os.environ
             and WRITE_FIGURES_SENTENCE_SWITCH not in opt_in):
         # Explicit false/off from the shell still overrides a profile's opt-in.
@@ -3552,9 +3583,11 @@ def _normalize_pytest_expectations(environment: dict[str, str]) -> None:
 def _provider_environment(options: RunOptions) -> dict[str, str]:
     """Resolve the same operator/profile environment used by the engine."""
     result = dict(os.environ)
-    result.update(_configured_profile(options))
+    profile = _configured_profile(options)
+    result.update(profile)
     result.update(resolve_opt_in_switches(
-        parallel_enabled=options.parallel_mode != "off"))
+        parallel_enabled=options.parallel_mode != "off", profile=profile,
+        overrides=options.extra_env, task=options.task))
     result.update(options.extra_env)
     _normalize_pytest_expectations(result)
     if options.parallel_mode == "off":

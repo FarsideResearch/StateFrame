@@ -391,7 +391,9 @@ class NativeToolBatch:
     ) -> tuple[str, str] | None:
         """Return the stop reason and recovery instruction if the first sibling is blocked."""
         from kernel_measurement import digest
+        from kernel_stable_tool_head import menu_availability_tail_enabled
 
+        availability_tail = menu_availability_tail_enabled()
         offered = self._origin_authority_schemas
         current = _authority_schemas(current_tools)
         function = self.pending[0]["function"]
@@ -406,7 +408,8 @@ class NativeToolBatch:
         if offered is not None and name not in offered:
             problem = f"`{name}` was absent from the originating request menu."
         elif name not in current:
-            problem = f"`{name}` was removed from the current menu."
+            problem = (f"`{name}` was unavailable under the authority in effect at batch recheck."
+                       if availability_tail else f"`{name}` was removed from the current menu.")
         else:
             precondition = _authority_precondition(lock, name, function["arguments"], current[name])
             if precondition is None:
@@ -417,6 +420,8 @@ class NativeToolBatch:
             problem = f"`{name}` cannot run because {detail}."
         alternatives = ", ".join(f"`{item}`" for item in current if item != name)
         if alternatives:
+            if availability_tail:
+                return problem, f"Alternatives available at batch recheck: {alternatives}."
             return problem, f"Choose a currently offered alternative: {alternatives}."
         if name in current:
             return problem, f"Use the current arguments for `{name}` when its precondition is met."

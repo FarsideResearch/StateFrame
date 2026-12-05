@@ -182,10 +182,14 @@ def test_served_forced_call_consumes_its_scripted_step():
 
 
 def _post_forced_in_memory(script: Script, name: str, offered: list[str]):
-    body = json.dumps({
+    return _post_in_memory(script, {
         "tools": [_tool(tool) for tool in offered],
         "tool_choice": {"type": "function", "function": {"name": name}},
-    }).encode()
+    })
+
+
+def _post_in_memory(script: Script, document: dict):
+    body = json.dumps(document).encode()
     request = (
         b"POST /v1/chat/completions HTTP/1.1\r\n"
         b"Host: localhost\r\nConnection: close\r\n"
@@ -205,6 +209,16 @@ def _post_forced_in_memory(script: Script, name: str, offered: list[str]):
     Handler(None, ("127.0.0.1", 0), None)
     headers, _, payload = response.getvalue().partition(b"\r\n\r\n")
     return int(headers.split()[1]), json.loads(payload)
+
+
+def test_toolless_auxiliary_request_leaves_solver_step_pending():
+    script = Script({"steps": [{"tool": "run_tests", "arguments": {"target": "tests"}}]})
+
+    _assert_explicit_error(_post_in_memory(script, {"response_format": {"type": "json_object"}}))
+    assert script.position == 0
+    result = _post_in_memory(script, {"tools": [_tool("run_tests")]})
+    _assert_scripted_call(result, "run_tests", {"target": "tests"})
+    script.assert_consumed()
 
 
 @pytest.mark.parametrize("steps", [[], [{"tool": "read", "required": False}]])

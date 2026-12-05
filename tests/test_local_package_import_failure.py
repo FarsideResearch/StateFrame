@@ -61,6 +61,7 @@ def test_local_public_export_failure_reaches_the_model_and_can_be_fixed(tmp_path
         assert "outcome=ENVIRONMENT" not in failing
     else:
         assert "outcome=ENVIRONMENT reached_observation=False failure_phase=IMPORT" in failing
+    assert "failure_phases=" not in failing
     assert any("outcome=PASS" in row for row in observations)
 
 @pytest.mark.parametrize("kind", [

@@ -27,6 +27,7 @@ import time
 import traceback
 import urllib.request
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
@@ -107,6 +108,16 @@ def _failed_send_record(send: int, wire: bytes, layout: dict[str, object],
     if endpoint_identity is not None:
         record["endpoint_identity"] = dict(endpoint_identity)
     return record
+
+
+def _witness_transport_failure(error: Exception, key: str) -> dict[str, object]:
+    from kernel_measurement import _retry_after_value, _server_error_from, _transport_metadata
+
+    error_type, status, relay_error = _transport_metadata(error)
+    return {"error_type": error_type, "http_status": status, "relay_error": relay_error,
+            "server_error": _server_error_from(error, key), "retry_after_s": _retry_after_value(error),
+            "pre_response_failure": getattr(error, "pre_response_failure", False) is True,
+            "response_bytes_received": getattr(error, "response_bytes_received", False) is True}
 
 
 def _start_resumed_deadline() -> None:
@@ -387,12 +398,49 @@ class SubframeBudgetExhausted(BaseException):
     """A subframe has no reserved physical sends left."""
 
 
+def _testmaker_enabled() -> bool:
+    return os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() == "on"
+
+
+def _testmaker_worker() -> bool:
+    return threading.current_thread().name == "stateframe-testmaker"
+
+
+def _testmaker_wire(run: Path, original, wire: bytes, endpoint: str, key: str,
+                    *, replay: bool, **kwargs) -> bytes:
+    """Keep advisory sends outside the solver's send ordinals and replay cursor."""
+    folder = run / "testmaker-tape" / "wire"
+    folder.mkdir(parents=True, exist_ok=True)
+    binding = hashlib.sha256(endpoint.encode() + b"\0" + wire).hexdigest()
+    request = folder / f"{binding}.request.json"
+    response = folder / f"{binding}.response.json"
+    if replay:
+        try:
+            if request.read_bytes() == wire:
+                return response.read_bytes()
+        except FileNotFoundError:
+            pass  # An interrupted send may have published only its request.
+    atomic_bytes(request, wire)
+    raw = original(wire, endpoint, key, **kwargs)
+    if __package__:
+        from .engine.kernel_wire_string_hygiene import sanitize_provider_response
+    else:
+        from engine.kernel_wire_string_hygiene import sanitize_provider_response
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        parsed = None
+    _, raw = sanitize_provider_response(parsed, raw)
+    atomic_bytes(response, raw)
+    return raw
+
+
 def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = None,
                           routed_endpoints: set[str] | None = None, hook_wiring=None,
                           *, send_ledger=None, send_cap: int | None = None,
                           launch_started_ns: int | None = None,
                           repository_context: dict | None = None,
-                          startup_cache: bool = False) -> None:
+                          startup_cache: bool = False, testmaker_replay: bool = True) -> None:
     """Record every physical chat send: exact identity bytes, response bytes, usage.
 
     On ``stateframe resume`` a send the interrupted attempt already completed is answered from its
@@ -473,6 +521,7 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
     original = kernel_bounded_http.request_bytes
     # Read once, before any send: an unknown value refuses here instead of mid-send.
     echo_send_index = kernel_bounded_http.send_index_header_enabled()
+    testmaker = _testmaker_enabled()
     counter = {"n": 0}
     HOST_STATE["wire"] = counter
     wire_lock = threading.Lock()
@@ -518,9 +567,14 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
 
     def recorded(wire: bytes, endpoint: str, key: str, **kwargs):
         nonlocal startup_cache
+        from kernel_measurement import ACTIVE_REQUEST
+
+        capture = ACTIVE_REQUEST.get()
+        author_attempt = getattr(capture, "witness_author_attempt", None)
+        transport = original if author_attempt is None else partial(author_attempt.transport, original)
         route = kwargs.pop("route_meta", None)
         if send_ledger is None and routed_endpoints is None and endpoint != chat_url:
-            return original(wire, endpoint, key, **kwargs)
+            return transport(wire, endpoint, key, **kwargs)
         if routed_endpoints is not None:
             if endpoint not in routed_endpoints or not isinstance(route, dict):
                 raise ValueError("routed send has no authorized destination record")
@@ -532,6 +586,14 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                 raise ValueError("routed send has no valid model field") from error
             if wire_model != route.get("model"):
                 raise ValueError("routed send model differs from route authority")
+        if testmaker:
+            if getattr(capture, "request_kind", None) == "testmaker":
+                if send_ledger is not None:
+                    raise ValueError("testmaker sends are unavailable inside a subframe")
+                if routed_endpoints is not None:
+                    kwargs["route_meta"] = route
+                return _testmaker_wire(run, original, wire, endpoint, key,
+                                       replay=testmaker_replay and replayer is not None, **kwargs)
         with wire_lock:
             if replayer is not None and replayer.strict and replayer.diverged is not None:
                 raise CheckpointUnfaithful("This recording can't be replayed by this version. Start a fresh run. "
@@ -542,7 +604,6 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             counter["n"] += 1
             index = counter["n"]
             stem = wire_stem(wire_dir, index)
-            from kernel_measurement import ACTIVE_REQUEST
             from kernel_stable_wire_record import validate_reserves_record
 
             reserves = validate_reserves_record(
@@ -565,6 +626,11 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                     if identity_path.is_symlink() or identity_path.read_bytes() != encoded_identity:
                         raise ValueError("subframe wire endpoint identity changed for an existing send") from None
             request_path = stem.with_suffix(".request.json")
+            if author_attempt is not None:
+                atomic_bytes(stem.with_suffix(".witness-author.json"), json.dumps({
+                    "step": capture.step, "submission": author_attempt.submission,
+                    "attempt": author_attempt.number, "request_sha256": hashlib.sha256(wire).hexdigest(),
+                }, sort_keys=True, separators=(",", ":")).encode())
             if routed_endpoints is not None:
                 atomic_bytes(stem.with_suffix(".route.json"), json.dumps(
                     route, sort_keys=True, separators=(",", ":")).encode())
@@ -597,10 +663,18 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                     time_left, sort_keys=True, separators=(",", ":")).encode())
             started = time.monotonic()
             replayed = None
+            replayed_failure = None
             # The abandoned single-worker retry path can overlap sends; keep replay state serial too.
             if replayer is not None and (replayer.active or replayer.pending is not None):
                 replayed = replayer.answer(wire, route=route, endpoint_identity=identity)
-                if routed_endpoints is not None and replayer.pending_verified is not None:
+                if isinstance(replayed, replay_tape.RecordedAuthorFailure):
+                    if author_attempt is None:
+                        _reason_log.emit_refusal("replay", what="witness author failure",
+                                                 why="the rebuilt send has no witness author capture", journal=False)
+                        raise ReplayUnfaithful("recorded witness transport failure has no rebuilt author capture")
+                    replayed_failure = replayed
+                if (routed_endpoints is not None and replayer.pending_verified is not None
+                        and replayer.pending is None and replayer.diverged is None):
                     atomic_bytes(run / "resume-pending-verified.json", json.dumps(
                         replayer.pending_verified, sort_keys=True, separators=(",", ":")).encode())
                 if replayed is None and replayer.diverged is not None:
@@ -669,6 +743,16 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                 if writer is not None:
                     emit("request_sealed", send=index)
                     writer.seal()
+        if author_attempt is not None:
+            def record_retry_decision(check):
+                ready = replayed_failure.retry_ready if replayed_failure is not None else None
+                if ready is None:
+                    ready = check()
+                atomic_bytes(stem.with_suffix(".witness-author-retry.json"), json.dumps(ready).encode())
+                return ready
+
+            author_attempt.retry_decision = record_retry_decision
+
         authorized_ids: list[str] = []
         def before_attempt(attempt_index: int) -> None:
             if send_cap is None:
@@ -702,23 +786,41 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
         launch_handoff_ns = (time.monotonic_ns() - launch_started_ns
                              if launch_started_ns is not None and index == 1 and replayed is None else None)
         try:
-            response = (replayed if replayed is not None else original(
-                wire, endpoint, key, record_attempts=transport_attempts.extend,
-                **({"before_attempt": before_attempt} if send_ledger is not None else {}),
-                **({"send_index": index} if echo_send_index else {}),
-                **({**kwargs, "route_meta": route} if routed_endpoints is not None else kwargs)))
+            if replayed_failure is not None:
+                def fail_author_send():
+                    raise kernel_bounded_http.BoundedTransportError(**replayed_failure.details)
+
+                response = author_attempt.transport(fail_author_send)
+            elif replayed is None:
+                response = transport(
+                    wire, endpoint, key, record_attempts=transport_attempts.extend,
+                    **({"before_attempt": before_attempt} if send_ledger is not None else {}),
+                    **({"send_index": index} if echo_send_index else {}),
+                    **({**kwargs, "route_meta": route} if routed_endpoints is not None else kwargs))
+            elif author_attempt is None:
+                response = replayed
+            else:
+                response = author_attempt.transport(lambda: replayed)
         except Exception as error:
             settle_after_error(index, transport_attempts)
             detail = getattr(error, "error_detail", None)
             detail = detail if isinstance(detail, str) and detail else None
             error_path = stem.with_suffix(".error.txt")
             error_text = type(error).__name__ + (f": {detail}" if detail else "") + "\n"
-            if transport_attempts:
+            if transport_attempts or author_attempt is not None:
                 with wire_lock, (run / "sends.jsonl").open("a") as stream:
+                    if author_attempt is not None:
+                        failure = (replayed_failure.details if replayed_failure is not None
+                                   else _witness_transport_failure(error, key))
+                        atomic_bytes(stem.with_suffix(".witness-author-error.json"), json.dumps(
+                            failure, sort_keys=True, separators=(",", ":")).encode())
                     atomic_bytes(error_path, error_text.encode("utf-8"))
-                    stream.write(json.dumps(_failed_send_record(
+                    record = _failed_send_record(
                         index, wire, final_layout_record(wire), stable_record,
-                        transport_attempts, error, identity)) + "\n")
+                        transport_attempts, error, identity)
+                    if replayed_failure is not None:
+                        record.update(replayed=True, replay_position=replay_position, replay_total=replay_total)
+                    stream.write(json.dumps(record) + "\n")
             else:
                 with wire_lock:
                     atomic_bytes(error_path, error_text.encode("utf-8"))
@@ -781,8 +883,11 @@ def install_rate_limit_notice() -> None:
     """Show each provider rate-limit wait as it starts."""
     import kernel_measurement
 
+    testmaker = _testmaker_enabled()
+
     def notice(**fields: object) -> None:
-        emit("provider_rate_limited", **fields)
+        if not (testmaker and _testmaker_worker()):
+            emit("provider_rate_limited", **fields)
 
     kernel_measurement.RATE_LIMIT_NOTICE = notice
 
@@ -796,10 +901,11 @@ def install_token_count_warning() -> None:
         return
     warned = {"done": False}
     HOST_STATE["token_warning"] = warned
+    testmaker = _testmaker_enabled()
 
     def measured(self, body):
         result = original(self, body)
-        if result[1] == "calibrated_bytes" and not warned["done"]:
+        if result[1] == "calibrated_bytes" and not (testmaker and _testmaker_worker()) and not warned["done"]:
             warned["done"] = True
             reason = self.unavailable_reason()
             # No tokenizer configured (no_url/disabled) is by design: INFO. A configured one that failed: WARN.
@@ -1272,8 +1378,12 @@ def install_run_identity(seed: object) -> None:
     state = {"n": 0}
     HOST_STATE["run_identity"] = state
     lock = threading.Lock()
+    original = uuid.uuid4
+    testmaker = _testmaker_enabled()
 
     def uuid4() -> uuid.UUID:
+        if testmaker and _testmaker_worker():
+            return original()
         with lock:
             state["n"] += 1
             number = state["n"]
@@ -1312,6 +1422,9 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
     # the old value (false on the original run) would lose recorded check timings in the tail.
     substitution = {"enabled": recorded_dir is not None}
     HOST_STATE["checks"] = counter
+    testmaker = _testmaker_enabled()
+    worker_folder = None
+    worker_index = 0
 
     if recorded_dir is not None:
         mask_volatile = _replay_tape_module().mask_volatile
@@ -1374,6 +1487,19 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
         emit("check_replay_diverged", check=index, reason="check termination or execution binding changed")
 
     def run_sandboxed(command, root, **kwargs):
+        nonlocal worker_folder, worker_index
+        if testmaker and _testmaker_worker():
+            # Execute on the private tree again, recreating the pytest reports
+            # used by generation. Worker output has no solver replay authority.
+            result = original(command, root, **kwargs)
+            with suppress(Exception):
+                if worker_folder is None:
+                    tape = run / "testmaker-tape" / "checks"
+                    tape.mkdir(parents=True, exist_ok=True)
+                    worker_folder = Path(tempfile.mkdtemp(dir=tape, prefix="attempt-"))
+                worker_index += 1
+                record_and_match(command, root, result, None, False, lane=(worker_folder, worker_index))
+            return result
         if not counter["on"]:
             return original(command, root, **kwargs)
         index = counter["n"] + 1
@@ -1399,11 +1525,14 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
             emit("check_recorder_off", reason=f"{type(error).__name__}: {error}"[:200])
             return result
 
-    def record_and_match(command, root, result, previous, comparing):
+    def record_and_match(command, root, result, previous, comparing, *, lane=None):
         from kernel_original_tests import edited_check_paths
 
-        counter["n"] += 1
-        index = counter["n"]
+        if lane is None:
+            counter["n"] += 1
+            destination, index = folder, counter["n"]
+        else:
+            destination, index = lane
         completed = result.completed
         resolved = Path(root).resolve()
         pinned = bool(edited_check_paths(resolved))
@@ -1453,7 +1582,7 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
                                   recorded_timings=True)
             else:
                 substitution["enabled"] = False
-        atomic_bytes(folder / f"{index:04d}.json.z",
+        atomic_bytes(destination / f"{index:04d}.json.z",
                      zlib.compress(json.dumps(record).encode("utf-8")))
         return result
 
@@ -2122,6 +2251,13 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
         from probes import react_repair as rr
         if hook_wiring is not None:
             rr._hook_wiring = hook_wiring
+        testmaker = _testmaker_enabled()
+        if testmaker:
+            rr._testmaker_audit_root = run / "testmaker-tape" / "requests"
+            rr._testmaker_ready_root = run / "testmaker-tape" / f"ready-{spec['max_turns']}"
+            rr._testmaker_replaying = lambda: (
+                replayer is not None and (replayer.active or replayer.pending is not None)
+            )
         from kernel_protocol_spec import publish_public_spec
 
         publish_public_spec(output / "protocol-spec.json")
@@ -2159,6 +2295,8 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
                               send_ledger=send_ledger, send_cap=send_cap,
                               repository_context=HOST_STATE["repo_context"],
                               startup_cache=spec.get("send1_wave4") is True,
+                              **({"testmaker_replay": False}
+                                 if testmaker and resume and resume.get("restart_live") else {}),
                               **({"launch_started_ns": launch_record["prepare_started_ns"]}
                                  if launch_record is not None else {}))
         previous_checks = Path(resume["previous_attempt"]) / "checks" if resume is not None else None

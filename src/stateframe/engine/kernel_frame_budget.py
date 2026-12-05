@@ -658,10 +658,13 @@ def compact_tool_surface(tools: Sequence[Mapping[str, object]], gear: str,
 
 def generic_system_prompt(gear: str) -> str:
     """The card-free editor guidance for ``gear``; safe to embed inside a larger prompt."""
+    from kernel_tool_surface import spec_obligations_guidance_enabled
+
     phase = PHASE_BY_GEAR[gear].replace("_", "/")
+    evidence = "open obligations and receipts" if spec_obligations_guidance_enabled() else "receipts"
     return ("You are a careful workspace editor. Host StateFrame facts are authoritative: "
             "never turn prose into a verdict, never claim green without a host PASS, and "
-            "keep open obligations and receipts in view. Current host phase: " + phase + ". "
+            f"keep {evidence} in view. Current host phase: " + phase + ". "
             "Use only offered tools. State assumptions and the files/plan you need; "
             "promotions happen only after host-observed actions.")
 

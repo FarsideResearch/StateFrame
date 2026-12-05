@@ -76,14 +76,9 @@ def enabled(runtime: object | None = None) -> bool:
 
 
 def _spec_obligations_enabled(runtime: object) -> bool:
-    configured = getattr(runtime, "stateframe_spec_obligations_mode", None)
-    if configured is not None:
-        return configured == "on"
-    try:
-        from kernel_spec_obligations import enabled as spec_obligations_enabled
-    except ImportError:
-        return False
-    return spec_obligations_enabled()
+    from kernel_tool_surface import spec_obligations_dispatchable
+
+    return spec_obligations_dispatchable(runtime)
 
 
 def _with_spec_obligations_tool(
@@ -436,7 +431,25 @@ def _lock_label_stale_readiness(runtime: object, snapshot: object) -> None:
              dispatch=False)
 
 
-def _intersect_readiness(lock: object, decision: Decision) -> Decision:
+def _current_gate_verification(runtime: object, action: str,
+                               arguments: Mapping[str, object], *, any_arguments: bool) -> bool:
+    """Recognize live, schema-checked verification debt, not arbitrary reruns."""
+    if action not in VERIFY_ACTIONS:
+        return False
+    factory = getattr(runtime, "pass_gates_vector", None)
+    tools = getattr(runtime, "_completion_owner_full_tools", ())
+    if not callable(factory) or not tools:
+        return False
+    try:
+        return any(recovery.get("tool") == action
+                   and (any_arguments or recovery.get("arguments") == arguments)
+                   for recovery in factory(tools).recoveries)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _intersect_readiness(lock: object, decision: Decision, arguments: Mapping[str, object],
+                         *, any_arguments: bool) -> Decision:
     """earlier run P1-4: under continuation composition, honour the readiness disposition.
 
     While the lock is not engaged, earlier run left done/repair-tool shape to the upstream
@@ -490,6 +503,9 @@ def _intersect_readiness(lock: object, decision: Decision) -> Decision:
         _lock_label_stale_readiness(runtime, snapshot)
         return decision
     if isinstance(dispositions, Mapping) and _norm(dispositions.get(decision.action, "")) == "deny":
+        if _current_gate_verification(runtime, decision.action, arguments, any_arguments=any_arguments):
+            return Decision(decision.action, True, "live_gate_verification",
+                            decision.witness, decision.evidence)
         # earlier run (earlier run live, BUILDFIX2 10-18): readiness_disposition stripped edit/str_replace/run_tests on all
         # 34 post-green menus while the model still had product work. Under hard-budget-only terminals,
         # readiness steers done only; it never removes a product capability. Each override is recorded and
@@ -781,7 +797,7 @@ def decide(lock: object, action: object, arguments: Mapping[str, object] | None 
                 else _lock_decide(lock, name, args, for_menu=for_menu))
     decision = _intersect_readiness(lock, _intersect_continuation(
         lock, decision, requested_action=requested,
-        authorized_action=authorized_action))
+        authorized_action=authorized_action), args, any_arguments=for_menu and arguments is None)
     # While the lock is NOT engaged the request's other menu policies (diet,
     # tool surface, readiness, budget) own the shape.  That shape is part of
     # this decision (recorded per request), so offered == allowed everywhere.
@@ -801,7 +817,7 @@ def decide(lock: object, action: object, arguments: Mapping[str, object] | None 
             )
         except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
             quiet_pending_verification = False
-    if (decision.allowed and decision.rule != "capability_floor"
+    if (decision.allowed and decision.rule not in {"capability_floor", "live_gate_verification"}
             and upstream is not None and not lock.terminal_engaged
             and name not in upstream and not quiet_pending_verification):
         decision = Decision(name, False, "upstream_menu_policy")
@@ -842,7 +858,8 @@ def _permitted_on_surface(lock: object, name: str) -> bool:
     if canonical in OBSERVATION_TOOLS:
         return bool(canonical and dispatch_admissible(canonical, runtime=lock.runtime))
     decision = _intersect_readiness(lock, _intersect_continuation(
-        lock, _lock_decide(lock, canonical, {}, for_menu=True), requested_action=name))
+        lock, _lock_decide(lock, canonical, {}, for_menu=True), requested_action=name),
+        {}, any_arguments=True)
     return bool(canonical and dispatch_admissible(canonical, runtime=lock.runtime)
                 and decision.allowed)
 
@@ -1086,15 +1103,7 @@ def finalize_wire_menu_authority(
                 runtime, tools, full_tools=full_tools,
             )
 
-    spec_obligations_on = (
-        getattr(runtime, "stateframe_spec_obligations_mode", "off") == "on")
-    if not spec_obligations_on:
-        spec_setting = os.environ.get("STATEFRAME_SPEC_OBLIGATIONS", "").strip().lower()
-        if spec_setting not in {"", "off", "0", "false"}:
-            from kernel_spec_obligations import enabled as spec_obligations_enabled
-
-            spec_obligations_on = spec_obligations_enabled()
-    if isinstance(tools, list) and spec_obligations_on:
+    if isinstance(tools, list) and _spec_obligations_enabled(runtime):
         full_tools = getattr(runtime, "_completion_owner_full_tools", ()) or tools
         obligation_tool = next((tool for tool in full_tools
                                 if isinstance(tool, Mapping)

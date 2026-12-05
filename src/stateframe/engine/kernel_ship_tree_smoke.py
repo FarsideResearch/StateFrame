@@ -94,7 +94,8 @@ class ShipTreeSmokeResult:
     resolver_identity: str = ""
     digest_format: str = ""
     probe_evidence: dict[str, object] | None = None
-    probe_complete: bool = field(default=False, repr=False, compare=False)
+    # The runner sets this explicitly. A result supplied without it has unknown completeness.
+    probe_complete: bool | None = field(default=None, repr=False, compare=False)
 
     @property
     def blocking(self) -> bool:

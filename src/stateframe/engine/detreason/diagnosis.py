@@ -96,6 +96,12 @@ CAUSE_METADATA: Dict[str, Dict[str, Any]] = {
         "weight": 5,
         "action": "A correct model output was destroyed by the apply/parse layer (line-number echo family): fix the harness, not the model.",
     },
+    "fix.setup": {
+        "stage": "test-setup",
+        "fixability_class": "harness",
+        "weight": 5,
+        "action": "Inspect the test setup or collection error and re-run the check once it can execute.",
+    },
     "fix.pick.fragile": {
         "stage": "fix-select",
         "fixability_class": "fragility",
@@ -166,6 +172,8 @@ class _Facts:
     fixed: Optional[int] = None
     located: Optional[int] = None
     tests_pass: Optional[int] = None
+    result_class: str | None = None
+    failure_phase: str | None = None
     margins: List[Dict[str, Any]] = field(default_factory=list)
     attempts: List[Dict[str, Any]] = field(default_factory=list)
     present: List[str] = field(default_factory=list)
@@ -253,6 +261,10 @@ def _normalize(row: Dict[str, Any]) -> _Facts:
         facts.tests_pass = _int_or_none(score.get("tests_pass"))
         facts.attempts = list(row.get("attempts") or [])
         facts.func_pick = row.get("func")
+        result_class = row.get("result_class")
+        failure_phase = row.get("failure_phase")
+        facts.result_class = result_class.upper() if isinstance(result_class, str) else None
+        facts.failure_phase = failure_phase.lower() if isinstance(failure_phase, str) else None
 
     else:
         facts.key = str(row.get("key") or row.get("path") or "unknown_row")
@@ -273,6 +285,8 @@ def _normalize(row: Dict[str, Any]) -> _Facts:
             "fixed",
             "located",
             "tests_pass",
+            "result_class",
+            "failure_phase",
         )
         if facts.has(name)
     ]
@@ -534,6 +548,11 @@ def attribute(row: Dict[str, Any]) -> Dict[str, Any]:
             confidence=_confidence(f, ["tests_pass"], ["located", "fixed"]),
             evidence=ev,
         )
+
+    if f.result_class in ("SETUP_ERROR", "COLLECTION_ERROR", "IMPORT_ERROR") or f.failure_phase in (
+            "setup", "collect", "collection", "import"):
+        ev.update(result_class=f.result_class, failure_phase=f.failure_phase)
+        return _result("fix.setup", confidence=1.0, evidence=ev)
 
     # ---- Branch 5: fix pick — gold was reachable, wrong candidate taken ---
     fix_stage_reached = (

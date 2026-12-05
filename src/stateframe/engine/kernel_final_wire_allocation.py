@@ -17,6 +17,14 @@ from kernel_request_seal import QualifiedRequest, OwnerPresentation, RequestSeal
 _BuildResult = TypeVar("_BuildResult")
 
 
+class _CarryNormalPressure(Exception):
+    """A normal fit that sends fine dropped carried text: shed a whole block and refit.
+
+    Carried text is optional. Losing it must never turn a sendable normal request
+    into a guaranteed-floor attempt that can block the run.
+    """
+
+
 class _CarryFloorPressure(Exception):
     """Retry the guaranteed floor with one fewer optional carrier block."""
 
@@ -448,9 +456,17 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
         if use_floor and getattr(capture, "_guaranteed_floor_requested", False):
             return build_floor()
         try:
-            return _build_qualified_request(
-                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
-                reuse=reuse, input_digest=input_digest, recovery="normal" if use_floor else None)
+            shed = 0
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("request deadline expired before normal qualification")
+                try:
+                    return _build_qualified_request(
+                        capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                        reuse=reuse, input_digest=input_digest,
+                        recovery="normal" if use_floor else None, shed_carried=shed)
+                except _CarryNormalPressure:
+                    shed += 1
         except FrameFit5ImpossibleMinimum:
             if (working_set_enabled() or getattr(capture, "_capacity_retry_compact_tool_prose", False)
                     or not body.get("tools")):
@@ -645,15 +661,24 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     body = compose_stable_guidance(candidate, body)
     maybe_append_greenfact(body["messages"], context, journal=candidate.journal,
                            turn=candidate.step, request_id=candidate.request_id)
-    from kernel_requirement_recheck import append_on_wire as _requirement_recheck_on_wire
-    _requirement_recheck_on_wire(body["messages"], context, request_id=candidate.request_id,
-                                 journal=candidate.journal)
-    from kernel_fresh_eyes import append_on_wire as _fresh_eyes_on_wire
-    _fresh_eyes_on_wire(body["messages"], context, request_id=candidate.request_id,
-                        journal=candidate.journal)
     call_purpose = (getattr(candidate, "call_purpose", None)
                     or getattr(candidate, "model_router_call_purpose", None))
-    from kernel_wire_delivery import SOLVER_PURPOSES, append_carried, carried_fits
+    from kernel_wire_delivery import (
+        SOLVER_PURPOSES,
+        append_carried,
+        carried_fits,
+        has_carried_blocks,
+    )
+
+    if call_purpose in SOLVER_PURPOSES:
+        from kernel_fresh_eyes import WIRE_TEXT as fresh_eyes_notice
+        from kernel_requirement_recheck import WIRE_TEXT as requirement_recheck_notice
+
+        for name, attr in (("requirement_recheck", requirement_recheck_notice),
+                           ("fresh_eyes", fresh_eyes_notice)):
+            notice = getattr(runtime, attr, None)
+            if notice is not None:
+                notice.queue(name, request_id=candidate.request_id, journal=candidate.journal)
 
     if (call_purpose in SOLVER_PURPOSES
             and getattr(runtime, "stateframe_refusal_compact_mode", "off") == "on"):
@@ -668,10 +693,12 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         # Give it the slot's bounded block so it can price both together.
         queue_on_wire(runtime, request_id=candidate.request_id, call_purpose=call_purpose)
     # Every carried block must stay outside the captured newest user turn.
-    carried = append_carried(
+    append_carried(
         body["messages"], request_id=candidate.request_id, call_purpose=call_purpose,
-        journal=candidate.journal, newest_suffix=getattr(candidate, "_framefit5_newest_user_suffix", ()),
+        newest_suffix=getattr(candidate, "_framefit5_newest_user_suffix", ()),
         shed=shed_carried)
+    carried = (call_purpose in SOLVER_PURPOSES
+               and has_carried_blocks(request_id=candidate.request_id, shed=shed_carried))
     from kernel_original_tests import contested_notices_for_request
     body["messages"].extend(contested_notices_for_request(context, candidate.request_id))
     if getattr(candidate, "_early_witness_observation", None) is not None:
@@ -1028,6 +1055,14 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                 recovery=recovery,
                 detected_context_tokens=getattr(provider_capabilities, "context_tokens", None),
                 _fit_output_for_seal=True)
+            if carry_recovery and not carried_fits(
+                    allocated.wire, request_id=candidate.request_id, shed=shed_carried):
+                # A fitting omission dropped carried text. On the normal path, shed
+                # whole blocks and refit; with every block shed this is the plain
+                # normal request. Absent blocks settle as content_delivery_missed.
+                if recovery == "normal":
+                    raise _CarryNormalPressure
+                raise _CarryFloorPressure
         except (_CarryFloorPressure, FrameFit5ImpossibleMinimum) as error:
             if not carry_recovery or (isinstance(error, FrameFit5ImpossibleMinimum)
                                       and not error.detail.get("allocator_floor")):
@@ -1047,11 +1082,6 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         finally:
             if carry_recovery:
                 context.journal = journal
-        if (recovery == "floor" and carried
-                and not carried_fits(allocated.wire, request_id=candidate.request_id, shed=shed_carried)):
-            # A fitting omission layout may have dropped the entire optional row.
-            # Reprice with fewer blocks to retain as many as the floor can carry.
-            raise _CarryFloorPressure
         if body.get("tools") != original_tools:
             # Tool prose is part of the owner seal. Rebind it through the same
             # author that owns compact capacity-retry surfaces.
@@ -1060,7 +1090,7 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             candidate._capacity_retry_compact_tool_prose = True
             author_final_tool_surface(candidate, context, body, request_id=candidate.request_id,
                                       stabilize_cache_tools=True, bind_current_surface=True,
-                                      final_fit_pending=True)
+                                      final_fit_pending=True, rebind_certified_surface=True)
             assert_certified_body(body, allocated)
         if recovered_wire is None:
             reconcile_suffix(candidate, body)

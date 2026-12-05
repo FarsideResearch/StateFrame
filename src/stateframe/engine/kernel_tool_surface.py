@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
+from contextvars import ContextVar
 
 
 MODE_ENV = "STATEFRAME_TOOL_SURFACE"
+OBLIGATIONS_GUIDANCE_GATE_ENV = "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE"
 
 # The mapping is the policy boundary: a capability names the structured host
 # condition that makes it useful in the current frame.  Other tools pass
@@ -23,6 +25,102 @@ TOOL_SIGNALS = {
     "restore_candidate": "candidate_recovery_available",
 }
 HOST_SIGNALS = frozenset(TOOL_SIGNALS.values())
+
+SPEC_TASK_OBLIGATIONS: ContextVar[bool | None] = ContextVar(
+    "spec_task_obligations", default=None,
+)
+
+
+def spec_obligations_dispatchable(
+        runtime: object | None = None, environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Use the run's effective setting, which also accounts for task applicability."""
+    configured = getattr(runtime, "stateframe_spec_obligations_mode", None)
+    if configured is not None:
+        return configured == "on"
+    if environ is None and (active := SPEC_TASK_OBLIGATIONS.get()) is not None:
+        return active
+    env = os.environ if environ is None else environ
+    if str(env.get("STATEFRAME_SPEC_OBLIGATIONS", "")).strip().lower() in {"", "off", "0", "false"}:
+        return False
+    from kernel_spec_obligations import enabled as spec_enabled
+
+    return spec_enabled(env)
+
+
+def spec_obligations_guidance_enabled() -> bool:
+    """Follow the effective ledger setting unless comparing historical request prose."""
+    mode = os.environ.get(OBLIGATIONS_GUIDANCE_GATE_ENV, "on").strip().lower()
+    if mode not in {"off", "on"}:
+        raise ValueError(f"{OBLIGATIONS_GUIDANCE_GATE_ENV} must be off or on")
+    return mode == "off" or spec_obligations_dispatchable()
+
+
+# The native dispatch chain and its always-installed runtime operations.
+_CORE_ROUTES = frozenset({
+    "authored_check", "dependency_fact", "done", "edit", "file_create", "file_delete",
+    "file_list", "file_move", "grep", "insert_before", "list_files", "predict",
+    "probe", "read", "read_check_receipt", "recall", "replace_module", "reproduce",
+    "restore_candidate", "run_tests", "str_replace", "work",
+    "localize", "localization_frontier", "outline", "references", "where_defined", "who_calls",
+})
+_RUNTIME_ROUTES = {
+    "registry_lookup": "project_registries",
+    "continuation_detour": "continuation",
+    "continuation_reobserve": "continuation",
+    "working_set": "working_sets",
+    "recall_generated_artifact": "generated",
+    "recall_evidence": "retained",
+    "work_update": "decision_state",
+    "note_update": "decision_state",
+    "note_retrieve": "decision_state",
+    "launch_job": "job_watch",
+    "job_status": "job_watch",
+    "job_output": "job_watch",
+    "job_kill": "job_watch",
+    "subframe_blocked": "_unit_policy",
+}
+_IDEALPATH_ROUTES = frozenset({
+    "question_gate", "requirement_table", "abstain", "backtrack", "typed_check_spec",
+    "localization_alternative", "typed_test_writer", "contrastive_check",
+})
+
+
+def composed_dispatchable(name: str, runtime: object) -> bool:
+    """Resolve a native tool against installed routes, independent of turn authority."""
+    if name in _CORE_ROUTES or name in getattr(runtime, "_composed_dispatch_decoys", ()):
+        return True
+    if name == "obligations":
+        return spec_obligations_dispatchable(runtime)
+    if name in {"shell", "parallel", "dispute_check"}:
+        return runner_dispatchable(name, runtime=runtime)
+    if name in {"read_ticket", "dispute"}:
+        return getattr(runtime, "stateframe_requirements_ledger_mode", "off") == "on"
+    if name in {"edit_source", "rewrite_source"}:
+        from kernel_edit_protocol_switch import handles_enabled
+        return handles_enabled()
+    if name == "decide":
+        return (getattr(runtime, "decisive_factor", None) is not None
+                or os.environ.get("STATEFRAME_DECISIVE_FACTOR", "off").strip().lower() == "on")
+    if name == "mutate":
+        return os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}
+    if name == "job":
+        from kernel_frame_diet import enabled as frame_diet_enabled
+        return getattr(runtime, "job_watch", None) is not None and frame_diet_enabled()
+    if name in _IDEALPATH_ROUTES:
+        owner = runtime._idealpath_owner()
+        return owner is not None and (name != "contrastive_check" or owner.stage == "S3")
+    from kernel_agent_tools import service as agent_tools_service
+    host = agent_tools_service()
+    if host is not None and name in host.names:
+        return True
+    attribute = _RUNTIME_ROUTES.get(name)
+    if attribute is not None:
+        return getattr(runtime, attribute, None) is not None
+    if getattr(runtime, "figure_it_out_enabled", False):
+        from kernel_figure_it_out import is_operator
+        return is_operator(name)
+    return False
 
 
 def _switch() -> bool:
@@ -165,6 +263,8 @@ def runner_dispatchable(name: str, *, runtime: object | None = None) -> bool:
     this holds; otherwise it falls through to UNKNOWN_TOOL.  The green-lock menu
     authority consumes the same predicate, so it never offers an undispatchable tool.
     """
+    if name == "obligations":
+        return spec_obligations_dispatchable(runtime)
     from kernel_agent_tools import service as agent_tools_service
     from kernel_agent_schemas import OBSERVATION_NAMES
     from kernel_git_commit import registered_names

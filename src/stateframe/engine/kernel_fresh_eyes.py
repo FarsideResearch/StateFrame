@@ -27,7 +27,8 @@ PROMPT = ("Which requirements in this request are not visibly met by this work? 
           "At most 3, most important first. Say NONE if all are met.")
 MAX_WORK_CHARS = 120000
 MAX_ITEMS_CHARS = 3000
-MAX_ANSWER_TOKENS = 6000
+# The review model reasons before answering; a measured review spent ~6.8k tokens, so 6000 left no answer.
+MAX_ANSWER_TOKENS = 16000
 WIRE_REQUESTS = 2  # provider requests that carry the refusal text after it fires
 _USED = "_fresh_eyes_used"
 WIRE_TEXT = "_fresh_eyes_wire_text"
@@ -91,6 +92,10 @@ def render(items: str) -> str:
             + "\nAddress them, run the checks, then call done again. This review runs once per run.")
 
 
+class ReviewTruncated(Exception):
+    """The review hit its output limit before giving an answer (e.g. reasoning used the whole budget)."""
+
+
 def _journal(measurement: object, kind: str, **fields: object) -> None:
     journal = getattr(measurement, "journal", None)
     if journal is not None and callable(getattr(journal, "emit", None)):
@@ -119,10 +124,19 @@ def _ask(measurement: object, step: int, text: str, *, endpoint: str, key: str, 
         capture._tokenize_endpoint = str(capture.frame_route.settings.get("tokenizer")
                                          or capture.frame_route.settings["endpoint"])
         kernel_frame_routes.apply_body(body, capture.frame_route, default_endpoint=endpoint)
-    choice = capture.send(body, endpoint, key)
+    return answer_text(capture.send(body, endpoint, key))
+
+
+def answer_text(choice: object) -> str:
+    """The review's answer text ("" when missing). An empty answer cut off at the output limit raises
+    ReviewTruncated: it is not a NONE verdict and must not pass as one."""
     message = choice.get("message") if isinstance(choice, Mapping) else None
     content = message.get("content") if isinstance(message, Mapping) else None
-    return content if isinstance(content, str) else ""
+    text = content if isinstance(content, str) else ""
+    finish = choice.get("finish_reason") if isinstance(choice, Mapping) else None
+    if finish == "length" and not text.strip():
+        raise ReviewTruncated()
+    return text
 
 
 def closing_refusal(measurement: object, task_row: Mapping[str, object], *,
@@ -145,6 +159,9 @@ def closing_refusal(measurement: object, task_row: Mapping[str, object], *,
         # Advisory by design: any failure of the review accepts the done rather than breaking it.
         answer = _ask(measurement, step, request_text(task, work),
                       endpoint=endpoint, key=key, model=model)
+    except ReviewTruncated:
+        _journal(measurement, "fresh_eyes_failed", error="ReviewTruncated", reason="length_no_answer")
+        return None
     except Exception as error:  # noqa: BLE001
         _journal(measurement, "fresh_eyes_failed", error=type(error).__name__)
         return None
@@ -154,45 +171,12 @@ def closing_refusal(measurement: object, task_row: Mapping[str, object], *,
     if items is None:
         return None
     text = render(items)
+    from kernel_wire_delivery import RepeatedNotice
+
     try:
-        setattr(measurement, WIRE_TEXT, {"text": text, "left": WIRE_REQUESTS, "requests": []})
+        setattr(measurement, WIRE_TEXT, RepeatedNotice(text, WIRE_REQUESTS))
     except (AttributeError, TypeError) as error:
         _journal(measurement, "fresh_eyes_failed", error=type(error).__name__)
         return None
     _journal(measurement, "fresh_eyes_refused", items_chars=len(items))
     return text
-
-
-def _carried(messages: list[object], text: str) -> bool:
-    return any(isinstance(message, dict) and isinstance(message.get("content"), str)
-               and text in message["content"] for message in messages)
-
-
-def append_on_wire(messages: object, runtime: object, *, request_id: str | None = None,
-                   journal: object | None = None) -> bool:
-    """Carry the fired refusal on the next WIRE_REQUESTS provider requests, once per request id.
-
-    A text already present in the outgoing messages is not appended again, but its request still counts.
-    """
-    state = getattr(runtime, WIRE_TEXT, None)
-    if not isinstance(state, dict) or not isinstance(messages, list):
-        return False
-    seen = state.setdefault("requests", [])
-    key = str(request_id or "")
-    text = str(state["text"])
-    if key and key in seen:
-        if _carried(messages, text):
-            return False
-        messages.append({"role": "user", "content": text})
-        return True
-    if int(state.get("left", 0)) <= 0:
-        return False
-    state["left"] = int(state["left"]) - 1
-    seen.append(key)
-    if _carried(messages, text):
-        return False
-    messages.append({"role": "user", "content": text})
-    active = journal if journal is not None else getattr(runtime, "journal", None)
-    if active is not None and callable(getattr(active, "emit", None)):
-        active.emit("fresh_eyes_on_wire", dispatch=False, request_id=key, remaining=int(state["left"]))
-    return True

@@ -7,18 +7,22 @@ import email.utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import shutil
 import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
 import kernel_bounded_http
+from _journal import journal_events
+from _stateframe_home import isolated_stateframe_home
 
 from stateframe import _child, runner
 from stateframe.engine import kernel_measurement
-from stateframe.replay_tape import Replayer, build as build_replay_tape, pending_request
+from stateframe.replay_tape import Replayer, TapeError, build as build_replay_tape, pending_request
 
 
 # Another test in the same worker may leave a pilot parent whose journal is closed.
@@ -32,7 +36,8 @@ WIRE = json.dumps(BODY).encode()
 @contextmanager
 def _server(*, statuses: tuple[int, ...] | dict[str, tuple[int, ...]],
             retry_after: str | None = None, bodies: tuple[bytes, ...] | None = None,
-            delays: tuple[float, ...] = (), resets: frozenset[int] = frozenset()):
+            delays: tuple[float, ...] = (), resets: frozenset[int] = frozenset(),
+            rate_limit_for: float = 0):
     received: list[bytes] = []
     sent_at: list[float] = []
     body_counts: dict[str, int] = {}
@@ -42,14 +47,25 @@ def _server(*, statuses: tuple[int, ...] | dict[str, tuple[int, ...]],
             pass
 
         def do_POST(self):  # noqa: N802
+            self.connection.settimeout(5)
             request_body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.endswith("/tokenize"):
+                body = json.dumps({"tokens": [0] * max(1, len(request_body) // 4)}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             received.append(request_body)
-            sent_at.append(time.monotonic())
+            arrived = time.monotonic()
+            sent_at.append(arrived)
             request_obj = json.loads(request_body)
             key = str(request_obj["messages"][0]["content"])
             body_counts[key] = body_counts.get(key, 0) + 1
             sequence = statuses.get(key, (500,)) if isinstance(statuses, dict) else statuses
             status = sequence[min(body_counts[key] - 1, len(sequence) - 1)]
+            if arrived - sent_at[0] < rate_limit_for:
+                status = 429
             if len(received) in resets:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
@@ -72,13 +88,17 @@ def _server(*, statuses: tuple[int, ...] | dict[str, tuple[int, ...]],
         yield (f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                received, sent_at)
     finally:
-        server.shutdown()
+        shutdown = threading.Thread(target=server.shutdown, daemon=True)
+        shutdown.start()
+        shutdown.join(timeout=5)
+        assert not shutdown.is_alive(), "provider rate-limit test server did not shut down"
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "provider rate-limit test server thread did not exit"
         server.server_close()
-        thread.join(timeout=2)
 
 
 def _events(journal):
-    return [json.loads(line) for line in journal.path.read_text().splitlines()]
+    return journal_events(journal.path)
 
 
 def _send(tmp_path, endpoint, *, deadline, socket_timeout=0.05,
@@ -152,6 +172,301 @@ def test_429_retry_after_waits_before_resending_same_bytes(
     assert waits[0]["retry_delay_seconds"] >= minimum_wait
     assert waits[0]["retry_after_s"] >= minimum_wait
     assert "Retry-After" not in json.dumps(events)
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("queue_cap", ["10", "1"], ids=["honors-retry-after", "queue-budget-exhausted"])
+def test_witness_retry_respects_provider_cooldown(monkeypatch, tmp_path, queue_cap):
+    import kernel_blind_witness as witness
+    from kernel_measurement import AuditJournal
+    from probes import react_repair
+    from stateframe.scripted_endpoint import Script
+
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
+    monkeypatch.setenv("STATEFRAME_TRANSPORT_BACKOFF_S", "0")
+    monkeypatch.setenv("STATEFRAME_QUEUE_WAIT_MAX_S", queue_cap)
+    monkeypatch.delenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", raising=False)
+    monkeypatch.setattr(react_repair, "MODEL", Script({}).model)
+    monkeypatch.setattr(_child, "emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setitem(_child.HOST_STATE, "wire", None)
+    state = {}
+    spec_text = "Return 7 from read_value."
+    obligation = {"id": "O1", "clause": "1", "obligation": spec_text}
+    audit = AuditJournal(tmp_path / "audit", "witness-cooldown", {})
+    measurement = SimpleNamespace(journal=audit, owner=SimpleNamespace(current_step=1),
+                                  snapshot_id="snapshot")
+    source = "from public_api import read_value\n\ndef test_O1():\n    assert read_value(1) == 7\n"
+    reply = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "tool_calls": [{"id": "author", "type": "function", "function": {
+            "name": "decide2_answer", "arguments": json.dumps({"source": source}),
+        }}],
+    }}]}).encode()
+
+    with _server(statuses=(200,), retry_after="3", rate_limit_for=3,
+                 bodies=(b'{"error":{"message":"busy"}}', reply)) as (endpoint, received, sent_at):
+        monkeypatch.setattr(kernel_bounded_http, "request_bytes", kernel_bounded_http.request_bytes)
+        _child.install_wire_recorder(tmp_path, endpoint)
+
+        def provider(body, *, side_call_contract):
+            return react_repair._capture_decide2_choice(
+                measurement, body, endpoint, "", side_call_contract=side_call_contract)
+
+        def author(prompt, limit):
+            return react_repair._blind_witness_author_side_call(provider, prompt, limit, journal=audit)
+
+        authored = witness.author_witnesses(
+            [obligation], spec_text=spec_text, repo_root=tmp_path, call=author,
+            window=4096, cap=1024, journal=state)
+
+    wires = sorted((tmp_path / "wire").glob("*.request.json"))
+    assert [wire.read_bytes() for wire in wires] == received
+    if queue_cap == "10":
+        assert list(authored) == ["O1"], (state, [t - sent_at[0] for t in sent_at])
+        assert len(received) == 2
+        assert sent_at[1] - sent_at[0] >= 3
+    else:
+        assert authored == {}
+        assert len(received) == 1, "the witness retried after its queue budget ruled out the cooldown"
+
+
+@pytest.fixture
+def witness_wave(monkeypatch, tmp_path):
+    import kernel_blind_witness as witness
+    from kernel_measurement import AuditJournal
+    from probes import react_repair
+    from stateframe.scripted_endpoint import Script
+
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_PROVIDER", "llama.cpp")
+    monkeypatch.setenv("STATEFRAME_QUEUE_WAIT_MAX_S", "30")
+    monkeypatch.delenv("STATEFRAME_SPEC_WITNESS_PARALLEL", raising=False)
+    monkeypatch.delenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", raising=False)
+    monkeypatch.delenv("STATEFRAME_TRANSPORT_BACKOFF_S", raising=False)
+    monkeypatch.setattr(react_repair, "MODEL", Script({}).model)
+    monkeypatch.setattr(_child, "emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setitem(_child.HOST_STATE, "wire", None)
+    spec_text = "Keep the public behaviors."
+    endpoint = "http://127.0.0.1:1/v1/chat/completions"
+
+    def run(name, transport, *, ids=("O1", "O2", "O3"), replay=None):
+        run_dir = tmp_path / name
+        root = run_dir / "repo"
+        root.mkdir(parents=True)
+        audit = AuditJournal(run_dir / "audit", "witness-wave", {})
+        measurement = SimpleNamespace(journal=audit, owner=SimpleNamespace(current_step=1),
+                                      snapshot_id="snapshot")
+        obligations = [{"id": ident, "clause": ident, "obligation": f"Required behavior {ident}"}
+                       for ident in ids]
+        state = {}
+        journal = react_repair._BlindWitnessRunJournal(state, audit)
+        state["author_schedule"] = witness.prepare_witness_authoring_schedule(
+            obligations, spec_text=spec_text, repo_root=root, journal=journal)
+
+        def provider(body, *, side_call_contract):
+            return react_repair._capture_decide2_choice(
+                measurement, body, endpoint, "", side_call_contract=side_call_contract)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kernel_bounded_http, "request_bytes", transport)
+            _child.install_wire_recorder(run_dir, endpoint, replay)
+            authored = react_repair._advance_blind_witness_authoring(
+                state, journal, step=1, spec_text=spec_text, root=root,
+                choice=provider, window=4096, cap=1024)
+        return {ident: (root / path).read_bytes() for ident, path in authored.items()}
+
+    return run
+
+
+def _witness_id(wire):
+    prompt = json.loads(wire)["messages"][0]["content"]
+    return prompt.split("OBLIGATION ID:\n", 1)[1].splitlines()[0]
+
+
+def _witness_reply(ident):
+    source = ("from public_api import read_value\n\n"
+              f"def test_{ident}():\n    assert read_value(1) == 7\n")
+    return json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "tool_calls": [{"id": "author", "type": "function", "function": {
+            "name": "decide2_answer", "arguments": json.dumps({"source": source}),
+        }}],
+    }}]}).encode()
+
+
+def _witness_rate_limit():
+    return kernel_bounded_http.BoundedTransportError(
+        error_type="HTTPError", http_status=429, relay_error=None, retry_after_s=1)
+
+
+def _resume_witness_recording(run):
+    from stateframe.resume import archive_attempt
+
+    spec = {"max_turns": 8, "environment": {}}
+    (run / "spec.json").write_text(json.dumps(spec))
+    archive_attempt({"run": run, "spec": spec, "max_turns": 8, "attempt": 1},
+                    Path(kernel_measurement.__file__).parent, use_checkpoint=False)
+    resume = json.loads((run / "spec.json").read_text())["resume"]
+    return Replayer(resume["tape"], pending=resume.get("pending"))
+
+
+@pytest.mark.parametrize("queue_cap,attempt_cap,expected_sends,expected_witnesses", [
+    ("30", None, [0, 2, 7], ["O1"]),
+    ("6", None, [0, 2], []),
+    ("30", "2", [0, 2], []),
+], ids=["provider-recovers", "cumulative-queue-cap", "explicit-attempt-cap"])
+def test_witness_retries_repeated_rate_limits_with_progressive_backoff(
+        monkeypatch, witness_wave, queue_cap, attempt_cap, expected_sends, expected_witnesses):
+    import kernel_measurement as measurement
+
+    start = time.monotonic()
+    elapsed = 0.0
+    sent_at = []
+
+    class Clock:
+        def monotonic(self):
+            return start + elapsed
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    def wait(_capture, delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def transport(wire, *_args, **_kwargs):
+        sent_at.append(elapsed)
+        if elapsed < 3:
+            raise _witness_rate_limit()
+        return _witness_reply(_witness_id(wire))
+
+    monkeypatch.setattr(measurement, "time", Clock())
+    monkeypatch.setattr(measurement, "_wait_interruptibly", wait)
+    monkeypatch.setenv("STATEFRAME_QUEUE_WAIT_MAX_S", queue_cap)
+    if attempt_cap is not None:
+        monkeypatch.setenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", attempt_cap)
+    authored = witness_wave("recording", transport, ids=("O1",))
+    assert list(authored) == expected_witnesses, f"author submissions occurred at {sent_at} seconds"
+    assert sent_at == expected_sends
+
+
+def test_witness_retry_started_within_queue_budget_can_finish_after_it(monkeypatch, witness_wave):
+    import kernel_measurement as measurement
+
+    start = time.monotonic()
+    elapsed = 0.0
+    sent_at = []
+
+    class Clock:
+        def monotonic(self):
+            return start + elapsed
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    def wait(_capture, delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def transport(wire, *_args, run_deadline, **_kwargs):
+        nonlocal elapsed
+        sent_at.append(elapsed)
+        if len(sent_at) == 1:
+            raise kernel_bounded_http.BoundedTransportError(
+                error_type="HTTPError", http_status=429, relay_error=None, retry_after_s=7)
+        hard_deadline = kernel_bounded_http._hard_deadline(run_deadline, start + elapsed)
+        response_at = elapsed + 2
+        if hard_deadline is not None and hard_deadline <= start + response_at:
+            elapsed = hard_deadline - start
+            raise TimeoutError("HTTP absolute deadline exceeded before response")
+        elapsed = response_at
+        return _witness_reply(_witness_id(wire))
+
+    monkeypatch.setattr(measurement, "time", Clock())
+    monkeypatch.setattr(measurement, "_wait_interruptibly", wait)
+    monkeypatch.setenv("STATEFRAME_QUEUE_WAIT_MAX_S", "8")
+    authored = witness_wave("recording", transport, ids=("O1",))
+
+    assert list(authored) == ["O1"], f"witness missing after sends at {sent_at} seconds"
+    assert sent_at == [0, 7]
+    assert elapsed == 9
+
+
+@pytest.mark.parametrize("settled_count", [0, 1], ids=["whole-wave", "partial-wave"])
+def test_interrupted_parallel_witness_wave_resumes_all_pending_requests(tmp_path, witness_wave, settled_count):
+    all_submitted = threading.Barrier(3, timeout=5)
+
+    def interrupted(request, *_args, **_kwargs):
+        try:
+            all_submitted.wait(timeout=5)
+        except threading.BrokenBarrierError:
+            pytest.fail("the three author requests never reached transport")
+        if settled_count and _witness_id(request) == "O1":
+            return _witness_reply("O1")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        witness_wave("interrupted", interrupted)
+    run = tmp_path / "interrupted"
+    wire = run / "wire"
+    requests = [path.read_bytes() for path in sorted(wire.glob("*.request.json"))]
+    assert [_witness_id(request) for request in requests] == ["O1", "O2", "O3"]
+    if settled_count:
+        damaged = tmp_path / "damaged-wire"
+        shutil.copytree(wire, damaged, ignore=shutil.ignore_patterns("0001.response.json"))
+        with pytest.raises(TapeError, match=r"0001\.response\.json missing for recorded witness response"):
+            build_replay_tape(damaged, run / "sends.jsonl")
+    replay = _resume_witness_recording(run)
+    assert len(replay.tape) == settled_count
+    resent = []
+
+    def transport(request, *_args, **_kwargs):
+        resent.append(request)
+        return _witness_reply(_witness_id(request))
+
+    assert list(witness_wave("resumed", transport, replay=replay)) == ["O1", "O2", "O3"]
+    assert sorted(resent) == sorted(requests[settled_count:])
+    assert replay.diverged is None
+    assert replay.pending is None
+    assert replay.pending_verified["send"] == 3
+
+
+@pytest.mark.parametrize("queue_cap", ["30", "1"], ids=["successful-retry", "blocked-retry"])
+def test_parallel_witness_rate_limit_replays_failure_in_submission_order(
+        monkeypatch, tmp_path, witness_wave, queue_cap):
+    attempts = []
+
+    def transport(wire, *_args, **_kwargs):
+        ident = _witness_id(wire)
+        if ident == "O1" and ident not in attempts:
+            attempts.append(ident)
+            raise _witness_rate_limit()
+        attempts.append(ident)
+        return _witness_reply(ident)
+
+    monkeypatch.setenv("STATEFRAME_QUEUE_WAIT_MAX_S", queue_cap)
+    recorded = witness_wave("recording", transport)
+    if queue_cap == "30":
+        assert list(recorded) == ["O1", "O2", "O3"]
+        assert sorted(attempts) == ["O1", "O1", "O2", "O3"]
+    else:
+        assert list(recorded) == ["O2", "O3"]
+        assert sorted(attempts) == ["O1", "O2", "O3"]
+    replay = _resume_witness_recording(tmp_path / "recording")
+
+    def unexpected_live_send(*_args, **_kwargs):
+        pytest.fail("a completed author wave sent a live request during full replay")
+
+    import kernel_measurement as measurement
+
+    def unexpected_cooldown(*_args):
+        pytest.fail("a completed author wave repeated its provider cooldown during full replay")
+
+    monkeypatch.setattr(measurement, "_wait_interruptibly", unexpected_cooldown)
+    assert witness_wave("replayed", unexpected_live_send, replay=replay) == recorded
+    assert replay.diverged is None
+    assert replay.cursor == len(attempts)
 
 
 @pytest.mark.host_sandbox

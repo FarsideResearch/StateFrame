@@ -237,6 +237,8 @@ def _run_live(
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
         patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+        # Keep the script's interleaved author and solver turns.
+        patch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "1")
         # This scenario inspects file-level receipts and legacy setup triage.
         patch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
         if claim_grounding is not None:

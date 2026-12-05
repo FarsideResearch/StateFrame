@@ -19,6 +19,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -117,8 +118,8 @@ def _scripted_design(note: str, *, steps=None):
     return script, Handler, sides
 
 
-def _profile(tmp_path: Path) -> Path:
-    document = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
+def _profile(tmp_path: Path, *, source: Path = ROOT) -> Path:
+    document = json.loads((source / "src/stateframe/profiles/r2hc3.json").read_text())
     document["switches"].update({
         "STATEFRAME_DESIGN_CALL": "on",
         "STATEFRAME_JIT_CLAUSES": "on",
@@ -151,7 +152,7 @@ def _repo(tmp_path: Path) -> Path:
 
 
 def _drive(tmp_path: Path, *, patch: str = "", patched: str = "kernel_jit_clauses.py",
-           switches: dict[str, str] | None = None, max_turns: int = 10):
+           switches: dict[str, str] | None = None, max_turns: int = 10, task: str = TASK):
     script, handler, sides = _scripted_design(DESIGN_NOTE)
     repo, run = _repo(tmp_path), tmp_path / "run"
     package_root = ROOT / "src"
@@ -178,7 +179,7 @@ def _drive(tmp_path: Path, *, patch: str = "", patched: str = "kernel_jit_clause
         profile.write_text(json.dumps(document))
     with scripted_http_server(handler) as server:
         result = run_monitored(
-            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", TASK,
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", str(max_turns),
              "--profile", str(profile), "--quiet"],
@@ -240,6 +241,91 @@ def test_disabled_delivery_hook_is_loud_and_block_is_absent(tmp_path: Path) -> N
     missed = [event for event in events
               if _kind(event) == "content_delivery_missed" and event.get("content") == "jit_clauses"]
     assert missed, f"old behaviour must journal content_delivery_missed; kinds={sorted(set(kinds))}"
+
+
+@pytest.mark.host_sandbox
+def test_normal_fit_cannot_claim_omitted_carrier_bytes(tmp_path: Path) -> None:
+    small = 'Keep "café" in the receipt.\nVerify the whole block.'
+    large_heading = "[Oversized carrier fixture]"
+    patch = f"_small = {small!r}\n_large = {large_heading!r} + '\\n' + ' scope' * 10000\n" + """
+from hashlib import sha256
+import kernel_working_set_live as working_set
+from kernel_wire_delivery import carry, carried_pending
+
+_render_candidate = render_candidate
+_prepare_live = working_set.prepare_live
+_target_request = None
+
+def render_candidate(capture, runtime, body):
+    global _target_request
+    if _target_request is None and any(name == "jit_clauses" for name, _ in carried_pending()):
+        _target_request = capture.request_id
+        carry("fixture_small", _small)
+        carry("fixture_large", _large)
+    return _render_candidate(capture, runtime, body)
+
+def _trace_prepare(capture, runtime, body, **kwargs):
+    if capture.request_id != _target_request:
+        return _prepare_live(capture, runtime, body, **kwargs)
+    carrier = next((row["content"] for row in body["messages"]
+                    if _small in str(row.get("content"))), "")
+    result = None
+    try:
+        result = _prepare_live(capture, runtime, body, **kwargs)
+        return result
+    finally:
+        capture.journal.emit("test_cfit_prepared", request_id=capture.request_id,
+                             recovery=kwargs.get("recovery"),
+                             carrier_sha256=sha256(carrier.encode()).hexdigest(),
+                             large_offered=_large in carrier,
+                             returned=result is not None,
+                             small_fitted=result is not None and any(
+                                 _small in str(row.get("content")) for row in result[0]["messages"]),
+                             dispatch=False)
+
+working_set.prepare_live = _trace_prepare
+"""
+    bodies, _, events, detail = _drive(
+        tmp_path, patched="kernel_request_candidate.py", patch=patch, max_turns=2,
+        switches={
+            "STATEFRAME_PROMPT_BUDGET": "12000",
+            "STATEFRAME_REFUSAL_COMPACT": "off",
+            "STATEFRAME_DETREASON_FRONT_DOOR": "off",
+            "STATEFRAME_DETREASON_PREMORTEM": "off",
+            "STATEFRAME_DETREASON_WORLD_MODEL": "off",
+        },
+    )
+    passes = [event for event in events if _kind(event) == "test_cfit_prepared"]
+    assert passes, detail
+    assert passes[0]["returned"], passes
+    assert (passes[0]["recovery"], passes[0]["large_offered"], passes[0]["small_fitted"]) == (
+        "normal", True, False)
+    receipts = [event for event in events if event.get("request_id") == passes[0]["request_id"]]
+    (submission,) = [event for event in receipts if _kind(event) == "request_body"]
+    (sent,) = [raw for raw in bodies if "sha256:" + sha256(raw).hexdigest() == submission["payload_sha256"]]
+    messages = json.loads(sent)["messages"]
+    (claim,) = [event for event in receipts if _kind(event) == "carried_content_on_wire"]
+    assert "fixture_large" not in claim["contents"], (
+        f"carrier claimed {claim['contents']} but the captured request "
+        f"has {len(messages)} messages and oversized block present={large_heading.encode() in sent}")
+    # A sendable normal request that dropped carried text sheds whole blocks on the
+    # normal path (largest first); it never escalates to the guaranteed floor.
+    assert [event["recovery"] for event in passes] == ["normal", "normal"]
+    assert [event["large_offered"] for event in passes] == [True, False]
+    assert not any(_kind(event) in {"guaranteed_floor_recovery", "working_set_blocked"}
+                   for event in receipts)
+    carrier = next(row["content"] for row in messages if small in str(row.get("content")))
+    assert sha256(carrier.encode()).hexdigest() == passes[-1]["carrier_sha256"]
+    assert MARKER in sent and large_heading.encode() not in sent
+    delivered = [event for event in receipts if _kind(event) in {"jit_clauses_delivered", "fixture_small_delivered"}]
+    assert claim["contents"] == ["jit_clauses", "fixture_small"]
+    assert claim["body_sha256"] == submission["payload_sha256"]
+    (submitted,) = [event for event in receipts if _kind(event) == "request_submitted"]
+    assert receipts.index(submitted) < receipts.index(claim)
+    assert {event["kind"] for event in delivered} == {"jit_clauses_delivered", "fixture_small_delivered"}
+    assert claim["content_bytes"] == sum(event["content_bytes"] for event in delivered)
+    assert [event["content"] for event in receipts if _kind(event) == "content_delivery_missed"] == [
+        "fixture_large"]
 
 
 @pytest.mark.host_sandbox
@@ -330,3 +416,77 @@ working_set.prepare_live = _prepare_with_floor
     assert missed == (["mg_invariant"] if oversized else [])
     assert sum(_kind(event) == "mg_invariant_delivered" for event in receipts) == (0 if oversized else 1)
     assert sum(raw.count(b"[Micrograph invariant]") for raw in bodies) == (0 if oversized else 1)
+
+
+@pytest.mark.host_sandbox
+def test_requirement_recheck_preserves_newest_user_on_guaranteed_floor(tmp_path: Path) -> None:
+    # Let a real green edit fire the notice. Add a follow-up through the
+    # assembler, then force the fallback if normal qualification succeeds.
+    patch = '''
+from hashlib import sha256
+from kernel_frame_allocation_capture import normalize_framefit5_candidate_body
+from kernel_guaranteed_floor import FloorRequired
+from kernel_requirement_recheck import WIRE_TEXT
+from kernel_stateframe_framefit5 import FrameFit5Error, _validated_exchange_and_volatile_tail
+import kernel_working_set_live as working_set
+
+_render_candidate = render_candidate
+_prepare_live = working_set.prepare_live
+_target = None
+_suffix = {"role": "user", "content": "Keep this follow-up from the user."}
+_marker = "REQUIREMENT_RECHECK: your visible checks are green"
+
+def render_candidate(capture, runtime, body):
+    global _target
+    if _target is None and getattr(runtime, WIRE_TEXT, None):
+        _target = capture.request_id
+    if capture.request_id == _target:
+        capture._framefit5_semantic_messages = [*capture._framefit5_semantic_messages, _suffix]
+        capture._framefit5_newest_user_suffix = [_suffix]
+    return _render_candidate(capture, runtime, body)
+
+def _prepare_with_floor(capture, runtime, body, **kwargs):
+    target = capture.request_id == _target
+    if target:
+        rows = normalize_framefit5_candidate_body(body, capture=capture, runtime=runtime)["messages"]
+        index, content = next(((i, row["content"]) for i, row in enumerate(rows)
+                               if _marker in str(row.get("content"))), (-1, ""))
+        notice = content[content.index(_marker):] if content else ""
+        try:
+            _, boundary, _ = _validated_exchange_and_volatile_tail(rows)
+        except FrameFit5Error:
+            default = len(rows) - int(str(rows[-1].get("content", "")).startswith("[WIRE VOLATILE TAIL]"))
+            boundary = next((i for i, row in enumerate(rows) if row["role"] in {"assistant", "tool"}), default)
+        capture.journal.emit("test_recheck_preparation", request_id=capture.request_id,
+                             recovery=kwargs.get("recovery"), notice_index=index,
+                             suffix_index=rows.index(_suffix), exchange_boundary=boundary,
+                             notice_sha256=sha256(notice.encode()).hexdigest(), dispatch=False)
+    result = _prepare_live(capture, runtime, body, **kwargs)
+    if target and kwargs.get("recovery") == "normal":
+        raise FloorRequired("exercise requirement recheck through guaranteed floor")
+    return result
+
+working_set.prepare_live = _prepare_with_floor
+'''
+    bodies, _, events, detail = _drive(
+        tmp_path, patched="kernel_request_candidate.py", patch=patch,
+        switches={"STATEFRAME_REQUIREMENT_RECHECK": "clauses_diff"},
+    )
+    (green,) = [event for event in events if _kind(event) == "requirement_recheck_green"]
+    assert green["mode"] == "clauses_diff"
+    (recovery,) = [event for event in events if _kind(event) == "guaranteed_floor_recovery"]
+    request_id = recovery["request_id"]
+    passes = [event for event in events if _kind(event) == "test_recheck_preparation"
+              and event["request_id"] == request_id]
+    blocks = [event["suspension"] for event in events if _kind(event) == "working_set_blocked"]
+    assert not blocks, (blocks, passes)
+    assert [event["recovery"] for event in passes] == ["normal", "floor"]
+    assert passes[0]["notice_sha256"] == passes[1]["notice_sha256"]
+    assert all(0 <= event["notice_index"] < event["suffix_index"] for event in passes)
+    target_events = [event for event in events if event.get("request_id") == request_id]
+    assert {_kind(event) for event in target_events} >= {
+        "request_submitted", "requirement_recheck_delivered",
+    }, detail
+    sent = [raw for raw in bodies if b"Keep this follow-up from the user." in raw]
+    assert any(raw.count(b"REQUIREMENT_RECHECK: your visible checks are green") == 1
+               and b"Your changes so far" in raw for raw in sent), detail

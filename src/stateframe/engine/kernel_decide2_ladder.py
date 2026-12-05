@@ -35,18 +35,23 @@ from kernel_launch_identity_cost import (
 )
 
 
+# L5 reasons before it answers. Its think budget used to equal the whole 512-token cap, so a
+# long think left no room for the JSON answer. The cap now carries an answer reserve on top of
+# the unchanged 512-token think budget (cap minus reserve).
+L5_ANSWER_RESERVE = 256
+
 RUNG_BUDGETS: dict[str, int] = {
     "L1": 384,
     "L2": 256,
     "L3": 256,
     "L4": 256,
-    "L5": 512,
+    "L5": 768,
     "L6": 256,
     "L7": 256,
     "L8": 256,
 }
 MAX_CALLS = 12
-MAX_GENERATED_TOKENS = 3500
+MAX_GENERATED_TOKENS = 3500 + L5_ANSWER_RESERVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +136,21 @@ def _extract_usage(
     return min(completion_value + reasoning_value, default), min(
         reasoning_value, default
     )
+
+
+def _cut_with_no_answer(raw: object) -> bool:
+    """True when the provider stopped at max_tokens before writing any answer content."""
+    if not isinstance(raw, Mapping):
+        return False
+    choice: object = raw
+    choices = raw.get("choices")
+    if isinstance(choices, list) and choices:
+        choice = choices[0]
+    if not isinstance(choice, Mapping) or choice.get("finish_reason") != "length":
+        return False
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    return not (isinstance(content, str) and content.strip())
 
 
 def _option_order(options: Sequence[str], seed: int, vote: int) -> tuple[str, ...]:
@@ -554,7 +574,10 @@ class AdaptiveForceLadder:
                 )
             )
             return answer
-        body = build_work_request(self.request, reason=extra, max_tokens=budget)
+        body = build_work_request(
+            self.request, reason=extra, max_tokens=budget,
+            reasoning_budget=budget - L5_ANSWER_RESERVE,
+        )
         body["rung"] = rung
         body["reasoning_mode"] = "bounded_ladder"
         body["messages"] = [
@@ -578,11 +601,17 @@ class AdaptiveForceLadder:
                 self.request.options,
                 visible_ids=self.request.visible_evidence_ids,
             )
+            status = "accepted" if answer.shippable else answer.status
+            error = answer.error
+            if not answer.shippable and answer.status == "invalid" and _cut_with_no_answer(raw):
+                # Still advisory and fail-open, but a cut-off think is not a malformed answer.
+                status = "length_no_answer"
+                error = f"length_no_answer: reasoning used the {budget}-token cap ({answer.error})"
             self.receipts.append(
                 RungReceipt(
                     rung=rung,
                     help_kind="bounded_reasoning",
-                    status="accepted" if answer.shippable else answer.status,
+                    status=status,
                     reasoning_mode=self.reasoning_profile.mode,
                     input_hash=_digest_frame(frame, extra),
                     provider_calls=1,
@@ -590,7 +619,7 @@ class AdaptiveForceLadder:
                     reasoning_tokens=reasoning,
                     answer=answer.answer,
                     confidence=answer.confidence,
-                    error=answer.error,
+                    error=error,
                     raw_outputs=tuple(raw_outputs),
                 )
             )

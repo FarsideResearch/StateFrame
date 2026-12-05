@@ -174,10 +174,7 @@ def decorate_test_result(runtime: object, observation: object,
     if not changed:
         _product_changed_from_parent(
             runtime, reason="first_green_disclosure", record_suppression=True)
-        if comparison == "product_file_digests_match_parent":
-            fact = ("public checks already pass on the parent revision; "
-                    "they do not prove the ticket.")
-        elif comparison == "product_revision_matches_parent":
+        if comparison in ("product_file_digests_match_parent", "product_revision_matches_parent"):
             fact = ("public checks already pass on the parent revision; "
                     "they do not prove the ticket.")
         else:
@@ -316,6 +313,161 @@ def current_disclosure(runtime: object, frame: Mapping[str, object] | None = Non
     return text if isinstance(text, str) and text else None
 
 
+# Decoupled delivery budget per solver request. Ordinary reds over budget stay
+# pending. Admitted clauses and public regressions are whole mandatory blocks.
+RED_BLOCKS_PER_REQUEST = 3
+RED_BYTES_PER_REQUEST = 2400
+FULL_RED_CLAUSES_PER_REQUEST = 3
+
+
+def _within_red_budget(producer: object, runtime: object,
+                       reds: tuple[_WitnessRed, ...], *,
+                       mandatory: tuple[_WitnessRed, ...] = ()) -> tuple[_WitnessRed, ...]:
+    """Regressions first, then authored order; whole blocks only, at least one block."""
+    regressed = producer.regressed_receipts(runtime)
+    ordered = sorted(reds, key=lambda pair: pair[0].receipt_id not in regressed)
+    kept = {text for _, text in mandatory}
+    used = _red_block_bytes(kept)
+    # Mandatory clause and public regression blocks share their bytes across receipts.
+    for text in dict.fromkeys(text for _, text in ordered):
+        size = len(text.encode("utf-8")) + (2 if mandatory else 0)
+        if kept and (len(kept) >= RED_BLOCKS_PER_REQUEST or used + size > RED_BYTES_PER_REQUEST):
+            break
+        kept.add(text)
+        used += size
+    return (*mandatory, *(pair for pair in ordered if pair[1] in kept))
+
+
+def _red_block_bytes(blocks: Sequence[str] | set[str]) -> int:
+    return sum(len(text.encode("utf-8")) for text in blocks) + 2 * max(0, len(blocks) - 1)
+
+
+def _clause_red_block(pairs: list[_WitnessRed], *, compact: bool) -> str:
+    from kernel_red_group import failure_line
+    from kernel_wire_string_hygiene import sanitize_text
+
+    if len(pairs) == 1 and not compact:
+        return pairs[0][1]
+    signatures: dict[str, list[str]] = {}
+    for verdict, _ in pairs:
+        signature = failure_line(verdict.observation)[:120]
+        node = f"node={verdict.node_id}"
+        if not compact:
+            node = f"obligation={verdict.obligation_id} {node}"
+        signatures.setdefault(signature, []).append(node)
+    label = pairs[0][1].split("] ", 1)[0] + "]"
+    return sanitize_text("\n".join(
+        [label, *(line for failure, nodes in signatures.items() for line in (*nodes, failure))]
+    ))[0]
+
+
+def _admission_red_blocks(reds: tuple[_WitnessRed, ...], clauses: Mapping[str, str],
+                          groups: Mapping[str, str]) -> tuple[tuple[_WitnessRed, ...], tuple[_WitnessRed, ...]]:
+    required = [pair for pair in reds if pair[0].source == "visible_regression"]
+    by_clause: dict[str, list[_WitnessRed]] = {}
+    remaining = []
+    for pair in reds:
+        verdict = pair[0]
+        if verdict.source == "visible_regression":
+            continue
+        if clause := clauses.get(verdict.obligation_id):
+            by_clause.setdefault(clause, []).append(pair)
+        else:
+            remaining.append(pair)
+    clause_blocks = [_clause_red_block(pairs, compact=False) for pairs in by_clause.values()]
+    if _red_block_bytes({text for _, text in required}.union(clause_blocks)) > RED_BYTES_PER_REQUEST:
+        # Public blocks and exact node IDs are mandatory, even when their minimum
+        # representation alone exceeds the carrier's soft evidence budget.
+        clause_blocks = [_clause_red_block(pairs, compact=True) for pairs in by_clause.values()]
+    by_group: dict[str, list[tuple[list[_WitnessRed], str]]] = {}
+    for (clause, pairs), block in zip(by_clause.items(), clause_blocks, strict=True):
+        by_group.setdefault(groups.get(clause, clause), []).append((pairs, block))
+    for members in by_group.values():
+        block = "\n\n".join(text for _, text in members)
+        required.extend((verdict, block) for pairs, _ in members for verdict, _ in pairs)
+    return tuple(required), tuple(remaining)
+
+
+def _held_note(held: list[tuple[str, str]], blocks: list[str]) -> str:
+    from kernel_wire_string_hygiene import sanitize_text
+
+    available = RED_BYTES_PER_REQUEST - _red_block_bytes(blocks) - bool(blocks)
+    lines = [sanitize_text(f"- held: {node}: {failure[:120]}")[0] for node, failure in held[:8]]
+    for count in range(len(lines), -1, -1):
+        extra = len(held) - count
+        note = "\n".join([*lines[:count], *([f"(+{extra} more held)"] if extra else [])])
+        if len(note.encode("utf-8")) <= available:
+            return note
+    return ""
+
+
+def _render_witness_red(producer: object, runtime: object, verdict: WitnessVerdict) -> str:
+    from kernel_wire_string_hygiene import sanitize_text
+
+    return sanitize_text(
+        f"[{_red_label(producer, runtime, verdict)}] obligation={verdict.obligation_id} "
+        f"node={verdict.node_id}\nThis check fails on the current tree: {verdict.observation}"
+    )[0]
+
+
+def _render_visible_reds(verdicts: tuple[WitnessVerdict, ...]) -> tuple[_WitnessRed, ...]:
+    if not verdicts:
+        return ()
+    from kernel_visible_regression import render
+
+    block = render(verdicts)
+    return tuple((verdict, block) for verdict in verdicts)
+
+
+def _testmaker_admission(runtime: object, *, witnesses_on: bool) -> Mapping | None:
+    rail = getattr(runtime, "_blind_witness_state", None)
+    if witnesses_on and rail is not None and os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower() == "on":
+        return rail.get("testmaker_admission")
+    return None
+
+
+def _grouped_reshow(producer: object, runtime: object) -> tuple[tuple[_WitnessRed, ...], list[str]]:
+    verdicts = tuple(red for red in producer.scheduled_product_reds(runtime) if red.obligation_id)
+    visible = _render_visible_reds(tuple(red for red in verdicts if red.source == "visible_regression"))
+    groups = producer.group_by_obligation(tuple(red for red in verdicts if red.source != "visible_regression"))
+    reds, blocks = list(visible), list(dict.fromkeys(text for _, text in visible))
+    admission = _testmaker_admission(runtime, witnesses_on=producer.mode() == "on")
+    released = admission.get("released", {}) if admission is not None else {}
+    owners = admission["atom_clauses"] if released else {}
+    for index, (obligation, nodes) in enumerate(groups.items()):
+        if index >= FULL_RED_CLAUSES_PER_REQUEST and owners.get(obligation) not in released:
+            blocks.append(f"[generated check, failing summary] obligation={obligation} open_nodes={len(nodes)}")
+            continue
+        entries = [(node, _render_witness_red(producer, runtime, node)) for node in nodes]
+        reds.extend(entries)
+        blocks.append("\n".join(text for _, text in entries))
+    return tuple(reds), blocks
+
+
+def _proactive_red_blocks(producer: object, runtime: object, *, witnesses_on: bool, admission: Mapping | None
+                          ) -> tuple[tuple[_WitnessRed, ...], list[str]]:
+    pending = tuple(
+        verdict for verdict in producer.proactive_product_reds(runtime)
+        if verdict.outcome == "product_red"
+        and (witnesses_on or getattr(verdict, "source", None) == "visible_regression")
+    )
+    if not pending or not producer.reds_are_current(runtime):
+        return (), []
+
+    visible = tuple(red for red in pending if getattr(red, "source", None) == "visible_regression")
+    public = {red.receipt_id: text for red, text in _render_visible_reds(visible)}
+    reds = tuple((red, public.get(red.receipt_id) or _render_witness_red(producer, runtime, red)) for red in pending)
+    decoupled = getattr(producer, "decoupled", None)
+    if admission is not None:
+        groups = {clause: entry.get("group", clause) for clause, entry in admission["live"].items()}
+        mandatory, other = _admission_red_blocks(reds, admission["atom_clauses"], groups)
+        reds = (_within_red_budget(producer, runtime, other, mandatory=mandatory)
+                if callable(decoupled) and decoupled() else (*mandatory, *other))
+    elif callable(decoupled) and decoupled():
+        reds = _within_red_budget(producer, runtime, reds)
+    return reds, list(dict.fromkeys(text for _, text in reds))
+
+
 def carry_witness_reds(runtime: object, messages: object, *,
                        call_purpose: object) -> tuple[_WitnessRed, ...]:
     """Project pending behavioral failures into this solver's volatile USER tail."""
@@ -329,20 +481,28 @@ def carry_witness_reds(runtime: object, messages: object, *,
         if error.name != "kernel_witness_execution":
             raise
         return ()
-    if producer.mode() != "on":
-        return ()
+    witnesses_on = producer.mode() == "on"
+    held: list[tuple[str, str]] = []
+    waiting: list[tuple[str, str]] = []
+    admission = _testmaker_admission(runtime, witnesses_on=witnesses_on)
+    if admission is not None:
+        from kernel_testmaker import held_clause_failures, waiting_regression_failures
 
-    from kernel_wire_string_hygiene import sanitize_text
-
-    reds = tuple(
-        (verdict, sanitize_text(
-            f"[{_red_label(producer, runtime, verdict)}] obligation={verdict.obligation_id} "
-            f"node={verdict.node_id} revision={verdict.revision}\n"
-            f"This check fails on the current tree: {verdict.observation}"
-        )[0])
-        for verdict in producer.pending_product_reds(runtime) if verdict.outcome == "product_red"
-    )
-    if not reds:
+        held = held_clause_failures(runtime)
+        waiting = waiting_regression_failures(runtime)
+    if producer.red_reshow_pending(runtime) and producer.reds_are_current(runtime):
+        reds, blocks = _grouped_reshow(producer, runtime)
+    else:
+        reds, blocks = _proactive_red_blocks(
+            producer, runtime, witnesses_on=witnesses_on, admission=admission,
+        )
+    # Waiting returns can block completion. Name them even when active blocks
+    # consume the soft note budget, without marking them delivered or using a slot.
+    waiting_note = _held_note(waiting, []) if waiting else ""
+    note_blocks = [*blocks, waiting_note] if waiting_note else blocks
+    held_note = _held_note(held, note_blocks) if held else ""
+    note = "\n".join(filter(None, (waiting_note, held_note)))
+    if not blocks and not note:
         return ()
 
     from kernel_stateframe_framefit5 import (
@@ -354,14 +514,23 @@ def carry_witness_reds(runtime: object, messages: object, *,
 
     tail = next((row for row in reversed(messages) if _is_volatile_tail_message(row)), None)
     if tail is None:
-        messages.append({"role": "user", "content": "\n\n".join(text for _, text in reds)})
+        messages.append({"role": "user", "content": _red_blocks_with_note(blocks, note)})
     else:
         payload, greenfact = _split_host_greenfact(_split_volatile_tail_content(tail["content"]))
         existing = _text_parts(payload)
-        blocks = [text for _, text in reds if not any(text in part for part in existing)]
+        blocks = [text for text in blocks if not any(text in part for part in existing)]
+        if note and any(note in part for part in existing):
+            note = ""
+        if note:
+            blocks = [*blocks[:-1], _red_blocks_with_note(blocks[-1:], note)]
         if blocks:
             tail["content"] = _volatile_tail_content(payload, blocks, greenfact)
     return reds
+
+
+def _red_blocks_with_note(blocks: list[str], note: str) -> str:
+    text = "\n\n".join(blocks)
+    return "\n".join(filter(None, (text, note)))
 
 
 def _red_label(producer: object, runtime: object, verdict: object) -> str:
@@ -379,25 +548,38 @@ def _text_parts(content: object) -> tuple[str, ...]:
 def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRed, ...],
                         wire: bytes, final_body: Mapping[str, object], wire_request_id: str) -> None:
     """Settle whole red blocks only against their exact serialized USER bytes."""
-    from kernel_witness_execution import mark_delivered
+    import kernel_witness_execution as producer
 
     user_text = tuple(text for row in final_body["messages"] if row.get("role") == "user"
                       for text in _text_parts(row.get("content")))
+    reshow = producer.red_reshow_pending(runtime)
     delivered = []
+    checked: dict[str, tuple[int, bool]] = {}
     for verdict, block in reds:
-        encoded = json.dumps(block)[1:-1].encode("ascii")
+        if block not in checked:
+            encoded = json.dumps(block)[1:-1].encode("ascii")
+            checked[block] = len(encoded), encoded in wire and any(block in text for text in user_text)
+        size, carried = checked[block]
         fields = {
             "obligation_id": verdict.obligation_id, "node_id": verdict.node_id,
-            "receipt_id": verdict.receipt_id, "wire_request_id": wire_request_id, "bytes": len(encoded),
+            "receipt_id": verdict.receipt_id, "wire_request_id": wire_request_id, "bytes": size,
         }
-        if encoded in wire and any(block in text for text in user_text):
-            delivered.append((verdict, fields))
+        # A re-show of a delivered testmaker red carries the same receipt.
+        repeated = reshow and producer.testmaker_red_was_delivered(runtime, verdict)
+        if carried:
+            kind = "witness_red_reshown" if repeated else "witness_red_delivered"
+            delivered.append((verdict, kind, fields))
         else:
-            _emit_to(journal, "witness_red_shed", level="ERROR", wire_bytes=len(wire), **fields)
+            kind = "witness_red_reshow_shed" if repeated else "witness_red_shed"
+            _emit_to(journal, kind, level="ERROR", wire_bytes=len(wire), **fields)
     if delivered:
-        mark_delivered(runtime, tuple(verdict for verdict, _ in delivered), wire_request_id)
-        for _, fields in delivered:
-            _emit_to(journal, "witness_red_delivered", **fields)
+        producer.mark_delivered(runtime, tuple(verdict for verdict, _, _ in delivered), wire_request_id)
+        for _, kind, fields in delivered:
+            _emit_to(journal, kind, **fields)
+    if len(delivered) == len(reds) and reshow:
+        _, blocks = _grouped_reshow(producer, runtime)
+        if blocks and all(any(block in text for text in user_text) for block in blocks):
+            producer.settle_red_reshow(runtime)
 
 
 def identical_rerun_refused_next(runtime: object) -> bool:
@@ -463,7 +645,8 @@ def open_counterexample_ids(runtime: object, frame: Mapping[str, object] | None 
     if not values:
         try:
             from kernel_counterexample_visibility import (
-                collect_counterexamples, counterexample_ids,
+                collect_counterexamples,
+                counterexample_ids,
             )
             values.extend(counterexample_ids(collect_counterexamples(runtime, frame)))
         except (ImportError, AttributeError, TypeError, ValueError, OSError):
@@ -617,6 +800,6 @@ def _emit_to(journal: object, event: str, **fields: object) -> None:
 
 __all__ = [
     "ACTION_HINT", "DISCLOSURE_PREFIX", "IDENTICAL_RERUN_PREFIX", "MODE_ENV",
-    "begin_challenge", "decorate_test_result", "enabled", "mode", "note_action",
-    "identical_rerun_refused_next", "note_identical_green_rerun", "open_counterexample_ids", "progress_since_challenge",
+    "begin_challenge", "decorate_test_result", "enabled", "identical_rerun_refused_next",
+    "mode", "note_action", "note_identical_green_rerun", "open_counterexample_ids", "progress_since_challenge",
 ]

@@ -792,8 +792,13 @@ def build_work_request(
     *,
     reason: str,
     max_tokens: int = 512,
+    reasoning_budget: int | None = None,
 ) -> dict[str, object]:
-    """Build a reasoning-on work frame after micro routing is exhausted."""
+    """Build a reasoning-on work frame after micro routing is exhausted.
+
+    ``reasoning_budget`` defaults to ``max_tokens`` (legacy); callers that need answer room
+    past the think pass a smaller budget explicitly.
+    """
     from stateframe.config.resolver import reasoning_budget_tokens
 
     body: dict[str, object] = {
@@ -824,7 +829,8 @@ def build_work_request(
         "temperature": 0,
         "max_tokens": max_tokens,
         "reasoning_budget_tokens": reasoning_budget_tokens(
-            key="decision_work_reasoning_budget_tokens", request_default=max_tokens),
+            key="decision_work_reasoning_budget_tokens",
+            request_default=max_tokens if reasoning_budget is None else reasoning_budget),
         "reasoning_mode": "work",
         "chat_template_kwargs": {"enable_thinking": True},
     }

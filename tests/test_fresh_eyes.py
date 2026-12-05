@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/stateframe/engine"))
 
 import kernel_fresh_eyes as fresh  # noqa: E402
+import kernel_wire_delivery as delivery  # noqa: E402
 
 TASK = ("Add a deadline to the client. Reject zero, negative values and booleans before sending. "
         "Keep every existing call shape working.")
@@ -33,11 +35,6 @@ class _Journal:
 class _Measurement:
     snapshot_id = "snap-1"
 
-    def __init__(self) -> None:
-        self.journal = _Journal()
-
-
-class _Runtime:
     def __init__(self) -> None:
         self.journal = _Journal()
 
@@ -185,7 +182,7 @@ def test_on_items_refuses_once_and_sets_wire_text(tmp_path, ask_calls):
     assert refusal.startswith("REFUSED FRESH_EYES")
     assert "1. Reject booleans in client.py" in refusal
     wire = getattr(measurement, fresh.WIRE_TEXT)
-    assert wire == {"text": refusal, "left": fresh.WIRE_REQUESTS, "requests": []}
+    assert wire == delivery.RepeatedNotice(refusal, fresh.WIRE_REQUESTS)
 
 
 def test_second_done_in_same_run_is_accepted_without_asking(tmp_path, ask_calls):
@@ -213,6 +210,45 @@ def test_ask_error_accepts_journals_and_still_marks_used(tmp_path, ask_calls):
     assert len(calls) == 1
 
 
+def test_truncated_review_journals_length_failure_not_none(tmp_path, ask_calls):
+    calls, state = ask_calls
+    state["error"] = fresh.ReviewTruncated()
+    measurement = _Measurement()
+    _sources(tmp_path, {"a.py": "x = 2\n"})
+    initial = {"a.py": "x = 1\n"}
+    assert _closing(measurement, root=tmp_path, initial=initial) is None
+    kinds = [kind for kind, _ in measurement.journal.events]
+    assert "fresh_eyes_answered" not in kinds
+    failed = [payload for kind, payload in measurement.journal.events if kind == "fresh_eyes_failed"]
+    assert failed == [{"error": "ReviewTruncated", "reason": "length_no_answer", "dispatch": False}]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("choice", [
+    {"message": {"content": "", "reasoning_content": "long thinking"}, "finish_reason": "length"},
+    {"message": {"content": None}, "finish_reason": "length"},
+    {"message": {"content": "  \n"}, "finish_reason": "length"},
+])
+def test_answer_text_empty_at_length_limit_raises(choice):
+    with pytest.raises(fresh.ReviewTruncated):
+        fresh.answer_text(choice)
+
+
+@pytest.mark.parametrize("choice, expected", [
+    ({"message": {"content": "NONE"}, "finish_reason": "stop"}, "NONE"),
+    ({"message": {"content": "1. item"}, "finish_reason": "length"}, "1. item"),
+    ({"message": {"content": ""}, "finish_reason": "stop"}, ""),
+    (None, ""),
+])
+def test_answer_text_returns_content_otherwise(choice, expected):
+    assert fresh.answer_text(choice) == expected
+
+
+def test_answer_budget_leaves_room_for_reasoning_before_the_answer():
+    # A measured review on a real task spent ~6.8k tokens (mostly reasoning) before answering.
+    assert fresh.MAX_ANSWER_TOKENS >= 12000
+
+
 def test_nothing_changed_skips_with_no_work(tmp_path, ask_calls):
     calls, _ = ask_calls
     measurement = _Measurement()
@@ -232,45 +268,39 @@ def test_blank_task_skips_with_no_task(tmp_path, ask_calls):
         ("fresh_eyes_skipped", {"reason": "no_task", "dispatch": False})]
 
 
-# append_on_wire
+def test_fresh_eyes_carries_two_complete_notices_without_duplication(tmp_path, ask_calls, monkeypatch):
+    monkeypatch.setattr(delivery, "_CARRIED", {})
+    monkeypatch.setattr(delivery, "_CARRY", [])
+    monkeypatch.setattr(delivery, "_REQUEST_CONTENT", {})
+    _, state = ask_calls
+    state["answer"] = "1. Reject booleans in client.py"
+    measurement = _Measurement()
+    _sources(tmp_path, {"a.py": "x = 2\n"})
+    text = _closing(measurement, root=tmp_path, initial={"a.py": "x = 1\n"})
+    assert text is not None
+    notice = getattr(measurement, fresh.WIRE_TEXT)
+    suffix = {"role": "user", "content": "Newest user turn"}
 
-def _wired_runtime(text="REFUSED FRESH_EYES: x"):
-    runtime = _Runtime()
-    setattr(runtime, fresh.WIRE_TEXT, {"text": text, "left": fresh.WIRE_REQUESTS, "requests": []})
-    return runtime
+    def submit(request_id, *, existing=(), shed=0):
+        notice.queue("fresh_eyes", request_id=request_id, journal=measurement.journal)
+        messages = [suffix, *existing]
+        delivery.append_carried(messages, request_id=request_id, call_purpose="ORDINARY",
+                                newest_suffix=[suffix], shed=shed)
+        wire = json.dumps({"messages": messages}).encode()
+        delivery.settle(wire, request_id=request_id, call_purpose="ORDINARY",
+                        journal=measurement.journal, submitted=True)
+        return messages
 
-
-def test_append_on_wire_carries_on_next_two_distinct_requests_once_each():
-    runtime = _wired_runtime()
-    for request_id in ("r1", "r1", "r2", "r3"):
-        messages = [{"role": "user", "content": "hi"}]
-        fresh.append_on_wire(messages, runtime, request_id=request_id, journal=runtime.journal)
-    carried = [kind for kind, _ in runtime.journal.events if kind == "fresh_eyes_on_wire"]
-    assert len(carried) == 2
-    state = getattr(runtime, fresh.WIRE_TEXT)
-    assert state["left"] == 0
-    assert state["requests"] == ["r1", "r2"]
-
-
-def test_append_on_wire_skips_when_text_already_present_but_counts_request():
-    runtime = _wired_runtime("REFUSED FRESH_EYES: x")
-    messages = [{"role": "user", "content": "before REFUSED FRESH_EYES: x after"}]
-    assert fresh.append_on_wire(messages, runtime, request_id="r1") is False
-    assert len(messages) == 1
-    assert getattr(runtime, fresh.WIRE_TEXT)["left"] == fresh.WIRE_REQUESTS - 1
-
-
-def test_append_on_wire_appends_exactly_one_message_with_text():
-    runtime = _wired_runtime("REFUSED FRESH_EYES: x")
-    messages = [{"role": "user", "content": "hi"}]
-    assert fresh.append_on_wire(messages, runtime, request_id="r1") is True
-    assert messages[-1] == {"role": "user", "content": "REFUSED FRESH_EYES: x"}
-
-
-def test_append_on_wire_no_state_is_noop():
-    messages = [{"role": "user", "content": "hi"}]
-    assert fresh.append_on_wire(messages, _Runtime(), request_id="r1") is False
-    assert messages == [{"role": "user", "content": "hi"}]
+    assert submit("shed", shed=1) == [suffix]
+    assert notice.remaining == fresh.WIRE_REQUESTS
+    assert submit("r1") == [{"role": "user", "content": text}, suffix]
+    # The complete refusal can already be in the latest tool exchange.
+    reply = {"role": "tool", "content": "Receipt:\n" + text}
+    assert submit("r2", existing=[reply]) == [suffix, reply]
+    assert submit("r3") == [suffix]
+    assert notice.remaining == 0
+    on_wire = [payload for kind, payload in measurement.journal.events if kind == "fresh_eyes_on_wire"]
+    assert [(event["request_id"], event["remaining"]) for event in on_wire] == [("r1", 1), ("r2", 0)]
 
 
 # wiring

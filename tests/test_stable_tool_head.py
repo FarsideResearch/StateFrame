@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,12 @@ def test_constant_menu_switch_defaults_off_and_rejects_invalid_values(monkeypatc
         head.constant_menu_enabled()
 
 
+def test_menu_availability_tail_defaults_on_and_rejects_invalid_values():
+    assert head.menu_availability_tail_enabled({})
+    with pytest.raises(ValueError, match=head.MENU_AVAILABILITY_TAIL_ENV):
+        head.menu_availability_tail_enabled({head.MENU_AVAILABILITY_TAIL_ENV: "yes"})
+
+
 def test_runner_forwards_shell_off_into_run_spec(tmp_path, monkeypatch):
     from stateframe.endpoint import Endpoint
     from stateframe.runner import RunOptions, prepare
@@ -61,10 +68,12 @@ def test_runner_forwards_shell_off_into_run_spec(tmp_path, monkeypatch):
     (repo / "sample.py").write_text("VALUE = 1\n")
     (repo / "test_sample.py").write_text("def test_sample():\n    assert True\n")
     monkeypatch.setenv(head.MODE_ENV, "off")
+    monkeypatch.setenv(head.MENU_AVAILABILITY_TAIL_ENV, "off")
     endpoint = Endpoint.from_args("http://127.0.0.1:8080/v1", "scripted", None)
     _run_dir, _copy, spec = prepare(RunOptions(
         repo=repo, task="inspect sample", endpoint=endpoint, run_dir=tmp_path / "run"))
     assert spec["environment"][head.MODE_ENV] == "off"
+    assert spec["environment"][head.MENU_AVAILABILITY_TAIL_ENV] == "off"
 
 
 def test_listed_tools_grow_append_only_and_never_reorder_across_phases():
@@ -168,6 +177,97 @@ def test_final_surface_seeds_request_one_without_changing_callable_names(monkeyp
     assert first["names"] == ["read", "edit"]
     assert second["names"] == ["edit", "read", "authored_check"]
     assert names(runtime._completion_owner_dispatch_tools) == ["read", "edit", "authored_check"]
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_gated_menu_wire_matches_switch_mode(monkeypatch, mode):
+    from kernel_measurement import _serialize_final_request_body
+    from kernel_request_tool_surface import author_final_tool_surface
+
+    monkeypatch.setenv(head.MODE_ENV, "on")
+    monkeypatch.setenv(head.CONSTANT_MENU_ENV, "off")
+    monkeypatch.setenv(head.MENU_AVAILABILITY_TAIL_ENV, mode)
+    monkeypatch.setenv("STATEFRAME_TOOL_MENU_MEMO", "off")
+    read, inspect = tool("read"), tool("inspect")
+    runtime = SimpleNamespace(_completion_owner_full_tools=[read, inspect])
+    capture = SimpleNamespace()
+    body = {
+        "messages": [
+            {"role": "user", "content": "Task: inspect"},
+            {"role": "user", "content": f"{head.VOLATILE_TAIL_MARKER}\n\nCurrent facts."},
+        ],
+        "tools": [read],
+    }
+    surface = author_final_tool_surface(capture, runtime, body, request_id="gated", bind_current_surface=True)
+    assert surface["names"] == ["read"]
+    assert body["tools"] == [read, inspect]
+    assert runtime._completion_owner_dispatch_tools == [read]
+    assert runtime._greenlock_frozen_menu["allow_set"] == ["read"]
+    if mode == "on":
+        assert len(body["messages"]) == 2
+        tail = body["messages"][1]["content"]
+        assert tail.startswith(head.VOLATILE_TAIL_MARKER)
+        assert "Temporarily unavailable under this turn's authority: inspect." in tail
+        assert runtime._greenlock_frozen_menu["tools"] == [read]
+    else:
+        # Captured using the final surface author and provider serializer at f69a20cc.
+        baseline = Path(__file__).with_name("fixtures") / "gated_menu_f69a20cc.request.json"
+        assert _serialize_final_request_body(body, runtime, "gated") == baseline.read_bytes()
+        assert runtime._greenlock_frozen_menu["tools"] == [read, inspect]
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+@pytest.mark.parametrize("memo_mode, compact", [("off", False), ("on", False), ("on", True)])
+def test_reauthoring_solver_wire_respects_availability_switch(monkeypatch, memo_mode, compact, mode):
+    from kernel_boundary_recovery import _frozen_greenlock_menu
+    from kernel_request_tool_surface import author_final_tool_surface
+    from kernel_wire_stability import VOLATILE_TAIL_MARKER
+
+    monkeypatch.setenv(head.MODE_ENV, "on")
+    monkeypatch.setenv(head.CONSTANT_MENU_ENV, "off")
+    monkeypatch.setenv(head.MENU_AVAILABILITY_TAIL_ENV, mode)
+    monkeypatch.setenv("STATEFRAME_TOOL_MENU_MEMO", memo_mode)
+    runtime = SimpleNamespace()
+    read, inspect = tool("read"), tool("inspect")
+    messages = [{"role": "user", "content": "task"}]
+
+    def author(capture, request_id, body):
+        surface = author_final_tool_surface(
+            capture, runtime, body, request_id=request_id, bind_current_surface=True)
+        assert surface is not None
+        return surface
+
+    first = {"messages": messages, "tools": [read, inspect]}
+    assert author(SimpleNamespace(), "first", first)["names"] == ["read", "inspect"]
+    second_capture = SimpleNamespace()
+    second = {"messages": messages, "tools": [read]}
+    assert author(second_capture, "second", second)["names"] == ["read"]
+    assert second["tools"] == first["tools"]
+
+    # A later assembly pass receives the expanded schemas and reconstructs the messages.
+    wire_tools = ([tool("inspect", "short"), tool("read", "short")]
+                  if compact else copy.deepcopy(second["tools"]))
+    wire = {"messages": [*messages, {"role": "user", "content": VOLATILE_TAIL_MARKER}],
+            "tools": wire_tools}
+    rebound = author(second_capture, "second", wire)
+    assert wire["tools"] == first["tools"]
+    if mode == "off":
+        assert set(rebound["names"]) == {"read", "inspect"}
+        assert wire["messages"][-1]["content"] == VOLATILE_TAIL_MARKER
+        return
+    assert rebound["names"] == ["read"]
+    assert names(runtime._completion_owner_dispatch_tools) == ["read"]
+    assert _frozen_greenlock_menu(runtime) == ([read], ["read"])
+    tail = wire["messages"][-1]["content"]
+    assert tail.startswith(VOLATILE_TAIL_MARKER)
+    note, = [line for line in tail.splitlines() if line.startswith(head.NOTE_HEADER)]
+    assert "callable now: read." in note
+    assert "Temporarily unavailable under this turn's authority: inspect." in note
+    # The complete-envelope fitter may normalize the marker separator before sealing.
+    fitted_tail = f"{VOLATILE_TAIL_MARKER}\n\n{note}"
+    wire["messages"][-1]["content"] = fitted_tail
+    assert author(second_capture, "second", wire)["names"] == ["read"]
+    assert wire["messages"][-1]["content"] == fitted_tail
 
 
 def test_constant_menu_seeds_launch_with_full_schemas_and_navigation_dispatch(monkeypatch):
@@ -332,6 +432,136 @@ def test_volatile_tail_replaces_notes_after_wire_normalization():
     assert "old menu" not in content and "old guidance" not in content
 
 
+@pytest.mark.parametrize("mode", ["on", "off"])
+@pytest.mark.parametrize("constant_menu", ["on", "off"])
+def test_live_gate_recovery_remains_callable_after_menu_narrows(monkeypatch, mode, constant_menu):
+    import kernel_continuation_menu_authority as continuation
+    import kernel_greenlock_menu_authority as greenlock
+    from kernel_completion_owner import establish_lean_request_action_contract
+    from kernel_final_wire_budget import reconcile_frozen_budget
+    from kernel_pass_gates_contract import GateBlocker, build_gate_vector
+    from kernel_request_diet import RequestTokenMeter
+    from kernel_request_tool_surface import author_final_tool_surface
+
+    monkeypatch.setenv(head.MODE_ENV, "on")
+    monkeypatch.setenv(head.CONSTANT_MENU_ENV, constant_menu)
+    monkeypatch.setenv(head.MENU_AVAILABILITY_TAIL_ENV, mode)
+    monkeypatch.setenv("STATEFRAME_HARD_BUDGET_ONLY_TERMINALS", "off")
+    monkeypatch.setenv("STATEFRAME_GREENLOCK_MENU_AUTHORITY", "on")
+    monkeypatch.setattr(continuation, "enabled", lambda runtime: True)
+    monkeypatch.setattr(continuation, "per_step_allow_set", lambda runtime: None)
+    monkeypatch.setattr(greenlock, "_lock_decide", lambda lock, name, args, **kwargs:
+                        greenlock.Decision(name, True, "not_engaged"))
+    meter = RequestTokenMeter(disabled=True)
+    monkeypatch.setattr("kernel_request_budget._request_token_meter", lambda *args: meter)
+    read = tool("read")
+    verify = tool("run_tests", target={"type": "string"})
+    unrelated = tool("edit")
+    recoveries = ({"tool": "run_tests", "arguments": {"target": "check"}},
+                  {"tool": "run_tests", "arguments": {}})
+    blockers = tuple(GateBlocker(code, code, code, recovery) for code, recovery in
+                     zip(("CATALOG_UNKNOWN", "DEPENDENCY_VETO"), recoveries, strict=True))
+
+    def gate_vector(tools=()):
+        return build_gate_vector(artifact_identity="candidate", evidence_identity="live",
+                                 blockers=blockers, available_actions=names(tools),
+                                 available_tools=tools)
+
+    runtime = SimpleNamespace(
+        stateframe_readiness_authority_mode="on", pass_gates_vector=gate_vector,
+        continuation=SimpleNamespace(engine=SimpleNamespace(active_intention_id=lambda: "repair")),
+        _completion_owner_full_tools=[read, verify, unrelated],
+    )
+    if constant_menu == "on":
+        head.constant_menu_tools(runtime, [read, verify, unrelated])
+    lock = runtime.green_lock = SimpleNamespace(
+        runtime=runtime, mode="terminal", terminal_engaged=False, sync=lambda: None,
+        _coherence_enabled=lambda: False,
+        _readiness_snapshot=lambda: SimpleNamespace(
+            dispositions={"run_tests": "deny", "edit": "deny"}),
+    )
+    runtime._greenlock_menu_authority_upstream = frozenset({"read"})
+    initial = {"messages": [{"role": "user", "content": "Task: repair"}],
+               "tools": [read, verify, unrelated]}
+    author_final_tool_surface(SimpleNamespace(), runtime, initial, request_id="prior",
+                              bind_current_surface=True)
+    runtime._greenlock_menu_authority_upstream = frozenset({"read"})
+    current = {"messages": copy.deepcopy(initial["messages"]), "tools": [
+        schema for schema in (read, verify, unrelated)
+        if greenlock.decide(lock, schema["function"]["name"], for_menu=True).allowed]}
+    capture = SimpleNamespace(request_id="repair", _frame_candidate_inputs={"token_ceiling": 10_000})
+    capture.request_action_contract = establish_lean_request_action_contract(
+        runtime, current["messages"], copy.deepcopy(initial["tools"]), request_id="repair")
+    author_final_tool_surface(capture, runtime, current, request_id="repair", bind_current_surface=True)
+    if mode == "on" or constant_menu == "on":
+        author_final_tool_surface(capture, runtime, current, request_id="repair", bind_current_surface=True)
+    budget = reconcile_frozen_budget(capture, runtime, current)
+    assert not budget["final_validation_failures"], budget["pass_gates"]
+    assert budget["pass_gates"]["status"] == "VALID"
+    assert names(current["tools"]) == names(initial["tools"])
+    assert names(runtime._completion_owner_dispatch_tools) == ["read", "run_tests"]
+    assert head.menu_note(current["tools"], ["read", "run_tests"]) in current["messages"][-1]["content"]
+    assert greenlock.decide(lock, "run_tests", {"target": "check"}).allowed
+    assert not greenlock.decide(lock, "run_tests", {"target": "unrelated"}).allowed
+
+
+@pytest.mark.parametrize("minimal", [False, True])
+@pytest.mark.parametrize("mode", ["on", "off"])
+@pytest.mark.parametrize("constant_menu", ["on", "off"])
+def test_compacted_working_set_tool_rebind_preserves_certified_body(monkeypatch, minimal, mode, constant_menu):
+    from kernel_capacity_retry import compact_tool_prose
+    from kernel_request_tool_surface import author_final_tool_surface
+    from kernel_working_set_live import assert_certified_body
+    from kernel_working_set_omission import _minimal_owned_tail, prepare_omission
+    from kernel_working_set_prepare import Measurement, PreparedCandidate
+    from kernel_working_set_render import render_assignment
+    from kernel_working_set_snapshot import PreparationSnapshot
+
+    monkeypatch.setenv(head.MODE_ENV, "on")
+    monkeypatch.setenv(head.CONSTANT_MENU_ENV, constant_menu)
+    monkeypatch.setenv(head.MENU_AVAILABILITY_TAIL_ENV, mode)
+    monkeypatch.setenv("STATEFRAME_TOOL_MENU_MEMO", "off")
+    read, inspect = tool("read", "Long description. " * 100), tool("inspect")
+    runtime = SimpleNamespace(_completion_owner_full_tools=[read, inspect])
+    if constant_menu == "on":
+        head.constant_menu_tools(runtime, [read, inspect])
+    capture = SimpleNamespace(request_id="compacted")
+    history = "Optional history. " * 100
+    body = {"messages": [{"role": "user", "content": "Task: inspect"},
+                         {"role": "user", "content": f"{head.VOLATILE_TAIL_MARKER}\n\n{history}"}],
+            "tools": [read]}
+    surface = author_final_tool_surface(capture, runtime, body, request_id="compacted",
+                                       bind_current_surface=True)
+    assert names(surface["tools"]) == ["read", "inspect"]
+    expected_note = head.menu_note(surface["tools"], surface["names"])
+    if minimal:
+        body["messages"][1] = _minimal_owned_tail(body["messages"][1], None)
+        compact_tool_prose(body)
+    snapshot = PreparationSnapshot(json.dumps(body).encode(), (), "compacted", 1, 640_000,
+                                   prompt_limit=1_100, truth_message_indexes=(1,), insertion_index=1)
+    if minimal:
+        rendered = render_assignment(snapshot, {})
+        prepared = SimpleNamespace(wire=rendered.wire, rendered=rendered)
+    else:
+        prepared, _, _ = prepare_omission(
+            snapshot, measure=lambda wire: Measurement(len(wire), 0, "tokenize", "fixture"),
+            frame_index=None, newest_suffix=(), original_task=None)
+        assert isinstance(prepared, PreparedCandidate), prepared
+    certified = json.loads(prepared.wire)
+    assert certified["tools"] != surface["tools"]
+    capture._capacity_retry_compact_tool_prose = True
+    author_final_tool_surface(capture, runtime, certified, request_id="compacted",
+                              stabilize_cache_tools=True, bind_current_surface=True,
+                              final_fit_pending=True, rebind_certified_surface=True)
+    assert_certified_body(certified, prepared)
+    assert names(runtime._completion_owner_dispatch_tools) == ["read"]
+    tails = [row["content"] for row in certified["messages"]
+             if row["content"].startswith(head.VOLATILE_TAIL_MARKER)]
+    notes = [line for tail in tails for line in tail.splitlines() if line.startswith(head.NOTE_HEADER)]
+    assert notes == ([expected_note] if mode == "on" else [])
+    assert all("Optional history." not in row["content"] for row in certified["messages"])
+
+
 def test_stage_tool_description_can_stay_fixed_as_the_stage_changes():
     from kernel_idealpath import stage_tool_schema
 
@@ -387,7 +617,8 @@ def test_menu_note_names_callable_and_gated_tools_only_when_narrower():
     assert head.menu_note(listed, ["read", "edit", "done"]) is None
     note = head.menu_note(listed, ["read", "done"])
     assert note.startswith(head.NOTE_HEADER)
-    assert "callable now: read, done" in note and "not callable this turn (a call is refused): edit" in note
+    assert "callable now: read, done" in note
+    assert "Temporarily unavailable under this turn's authority: edit." in note
 
 
 def test_apply_menu_note_keeps_one_current_note_before_a_prefill():

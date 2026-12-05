@@ -70,8 +70,11 @@ def read_task_page(capture: object, arguments: Mapping[str, object]) -> str | No
         return None
     from kernel_source_delivery import MAX_READ_CHARS, ReadArgumentError, deliver_source
 
-    requested = arguments.get("max_chars", TASK_HEAD_CHARS)
-    # Keep implicit reads small, while honoring bounded sizes for long-ticket paging.
+    from kernel_source_delivery import DEFAULT_MAX_CHARS
+
+    # An implicit page read gets the same default size as any other read. The
+    # inline task head stays TASK_HEAD_CHARS; paging the rest must not be smaller.
+    requested = arguments.get("max_chars", DEFAULT_MAX_CHARS)
     maximum = min(requested, MAX_READ_CHARS) if type(requested) is int else requested
     try:
         result = deliver_source(task.encode("utf-8"), path, 0,
@@ -156,10 +159,11 @@ def _with_task_page(snapshot: PreparationSnapshot, original_task: str | None) ->
             return [without_task_copy(item) for item in value]
         return value
 
-    # Keep the route in the task message and remove full copies from any other
-    # user carrier. The route remains bound to the exact immutable task bytes.
+    # Remove duplicate task text from context while preserving native tool replies.
+    # A full task page must retain the bytes bound to its read receipt.
     for index, message in enumerate(body["messages"]):
-        if index in {layout.task_index, layout.state_index} or not isinstance(message, dict):
+        if (index in {layout.task_index, layout.state_index}
+                or not isinstance(message, dict) or message.get("role") == "tool"):
             continue
         message["content"] = without_task_copy(message.get("content"))
 

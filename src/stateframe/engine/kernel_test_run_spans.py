@@ -1,7 +1,7 @@
-"""Opt-in monotonic observations for public pytest executions.
+"""Structured pytest results and opt-in timing observations for public checks.
 
-The profile is journal evidence only. Its child plugin observes pytest hooks and
-never changes selection, outcomes, output streams, or the host's test policy.
+The child plugin observes pytest hooks while preserving test selection, outcomes
+and output streams. The run profile adds optional journal timing evidence.
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def parse_child_report(payload: object) -> dict[str, object] | None:
         return None
     try:
         value = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError, TypeError):
+    except (UnicodeError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(value, Mapping) or value.get("schema") != CHILD_PROFILE_SCHEMA:
         return None
@@ -81,6 +81,10 @@ def parse_child_report(payload: object) -> dict[str, object] | None:
             key: item for key, item in phase_ns.items()
             if key in {"setup", "call", "teardown"} and type(item) is int and item >= 0
         }
+    phases = value.get("failure_phases")
+    if isinstance(phases, list) and all(
+            phase in ("SETUP", "CALL", "TEARDOWN", "COLLECTION") for phase in phases):
+        result["failure_phases"] = sorted(set(phases))
     return result
 
 
@@ -422,6 +426,7 @@ _plugin = None
 _exit_code = None
 _phase_ns = {"setup": 0, "call": 0, "teardown": 0}
 _outcomes = {}
+_failed_phases_by_node = {}
 _selected_ids = []
 _counts = {"collected": 0, "passed": 0, "failed": 0, "errored": 0,
            "skipped": 0, "xfailed": 0, "xpassed": 0, "deselected": 0}
@@ -429,6 +434,9 @@ _collection_start_ns = None
 _collection_finish_ns = None
 _session_start_ns = None
 _session_finish_ns = None
+
+if _sys.path[:1] == [""]:
+    _sys.path[0] = _os.getcwd()
 
 try:
     import pytest as _pytest
@@ -461,6 +469,10 @@ class _ProfilePlugin:
     def pytest_deselected(self, items):
         _counts["deselected"] += len(items)
 
+    def pytest_collectreport(self, report):
+        if report.failed:
+            _failed_phases_by_node.setdefault(str(report.nodeid), set()).add("COLLECTION")
+
     def pytest_runtest_logreport(self, report):
         phase = str(getattr(report, "when", ""))
         if phase in _phase_ns:
@@ -472,6 +484,9 @@ class _ProfilePlugin:
         nodeid = str(getattr(report, "nodeid", ""))
         if not nodeid:
             return
+        if phase in _phase_ns and report.failed:
+            # One node can fail in both the test body and fixture teardown.
+            _failed_phases_by_node.setdefault(nodeid, set()).add(phase.upper())
         wasxfail = getattr(report, "wasxfail", None)
         if phase == "setup":
             if getattr(report, "failed", False):
@@ -507,6 +522,8 @@ def _build_report(exit_code):
                "SKIPPED": "skipped", "XFAILED": "xfailed", "XPASSED": "xpassed"}.get(outcome)
         if key is not None:
             counts[key] += 1
+    counts["failed"] = sum("CALL" in phases for phases in _failed_phases_by_node.values())
+    counts["errored"] = sum(len(phases - {"CALL"}) for phases in _failed_phases_by_node.values())
     try:
         session = getattr(_plugin, "session", None)
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
@@ -546,6 +563,7 @@ def _build_report(exit_code):
         ).hexdigest(),
         "counts": counts,
         "phase_ns": _phase_ns,
+        "failure_phases": sorted({phase for phases in _failed_phases_by_node.values() for phase in phases}),
     }
 
 try:
@@ -553,6 +571,7 @@ try:
     _runner_args = _sys.argv[1:]
     if _runner_args and _runner_args[0] == "pytest":
         _runner_args = _runner_args[1:]
+    _sys.argv[:] = [_os.path.join(_os.path.dirname(_pytest.__file__), "__main__.py"), *_runner_args]
     _exit_code = int(_pytest.main(_runner_args, plugins=[_plugin]))
 finally:
     if _report_fd is not None:

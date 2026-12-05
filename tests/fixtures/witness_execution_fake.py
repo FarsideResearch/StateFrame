@@ -11,15 +11,32 @@ class WitnessVerdict:
     outcome: str
     observation: str
     receipt_id: str
+    scheduled: bool = True
 
 
 def mode() -> str:
     return os.environ.get("STATEFRAME_WITNESS_EXECUTION", "on")
 
 
-def pending_product_reds(state) -> tuple[WitnessVerdict, ...]:
+def reds_are_current(_state: object) -> bool:
+    """The source fixture injects its verdicts during request preparation."""
+    return True
+
+
+def red_reshow_pending(_state: object) -> bool:
+    return False
+
+
+def pending_product_reds(state, *, scheduled: bool = False) -> tuple[WitnessVerdict, ...]:
     # Include control outcomes to test the consumer boundary independently.
-    return getattr(state, "_test_witness_verdicts", ())
+    verdicts = getattr(state, "_test_witness_verdicts", ())
+    if scheduled:
+        return tuple(verdict for verdict in verdicts if verdict.scheduled)
+    return verdicts
+
+
+def proactive_product_reds(state) -> tuple[WitnessVerdict, ...]:
+    return pending_product_reds(state, scheduled=True)
 
 
 def mark_delivered(state, verdicts, wire_request_id: str) -> None:

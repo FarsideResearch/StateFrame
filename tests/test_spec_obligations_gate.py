@@ -18,14 +18,18 @@ from stateframe.engine.probes import react_repair
 
 
 @pytest.mark.parametrize("witness", [False, True])
-def test_final_only_requirement_refusal_preserves_the_grader_boundary(monkeypatch, witness):
+@pytest.mark.parametrize("spec_mode", ["off", "on"])
+def test_final_only_requirement_refusal_preserves_the_grader_boundary(monkeypatch, witness, spec_mode):
     from kernel_information_policy import InformationPolicy
 
     monkeypatch.setenv("LIVE_GRADER_FEEDBACK", "FINAL_ONLY")
+    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", spec_mode)
     policy = InformationPolicy({})
     withheld = "private diagnostic sentinel"
     message = react_repair._public_requirement_refusal(policy, withheld, witness=witness)
-    assert "DONE REFUSED" in message and "obligations" in message
+    assert "DONE REFUSED" in message
+    assert ("obligations" in message) == (spec_mode == "on")
+    assert ("public check results" in message) == (spec_mode == "off")
     assert withheld not in message
     assert policy.live_payloads == []
     with pytest.raises(ValueError, match="FINAL_ONLY"):

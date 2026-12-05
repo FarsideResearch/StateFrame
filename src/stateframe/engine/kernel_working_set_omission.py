@@ -104,7 +104,22 @@ def reduced_output_prompt_limit(snapshot):
     return limit if limit > snapshot.prompt_limit else None
 
 
+def _split_menu_notes(content):
+    """Keep authored menu lines separate from optional text and typed facts."""
+    from kernel_stable_tool_head import GUIDANCE_NOTE_HEADER, NOTE_HEADER
+
+    notes = []
+    other_lines = []
+    for line in content.split("\n"):
+        if line.startswith((NOTE_HEADER, GUIDANCE_NOTE_HEADER)):
+            notes.append(line)
+        else:
+            other_lines.append(line)
+    return notes, "\n".join(other_lines).strip("\n") if notes else content
+
+
 def _compact_owned_tail(row):
+    from kernel_stable_tool_head import menu_availability_tail_enabled
     from kernel_stateframe_framefit5 import (
         _is_micrograph_projection, _regenerated_wire_fact, _split_host_greenfact,
         _split_volatile_tail_content, _volatile_tail_content,
@@ -115,6 +130,8 @@ def _compact_owned_tail(row):
         return row
     payload, green = _split_host_greenfact(_split_volatile_tail_content(content))
     facts = []
+    if menu_availability_tail_enabled():
+        facts, payload = _split_menu_notes(payload or "")
     for chunk in (payload or "").split("\n\n"):
         if (_regenerated_wire_fact({"role": "user", "content": chunk}) is not None
                 or _is_micrograph_projection(chunk)):
@@ -124,6 +141,7 @@ def _compact_owned_tail(row):
 
 def _minimal_owned_tail(row, done_dispatch_outcome):
     from kernel_spec_done import GATED_DISPATCH_OUTCOMES
+    from kernel_stable_tool_head import menu_availability_tail_enabled
     from kernel_stateframe_framefit5 import (
         _is_volatile_tail_message, _split_host_greenfact,
         _split_volatile_tail_content, _volatile_tail_content,
@@ -131,9 +149,16 @@ def _minimal_owned_tail(row, done_dispatch_outcome):
     from kernel_wire_truth_facts import FACT_SCHEMA
 
     required = []
-    if (isinstance(done_dispatch_outcome, str) and done_dispatch_outcome in GATED_DISPATCH_OUTCOMES
-            and _is_volatile_tail_message(row)):
+    keep_menu_notes = menu_availability_tail_enabled()
+    has_gated_outcome = (isinstance(done_dispatch_outcome, str)
+                         and done_dispatch_outcome in GATED_DISPATCH_OUTCOMES)
+    if (keep_menu_notes or has_gated_outcome) and _is_volatile_tail_message(row):
         payload, _ = _split_host_greenfact(_split_volatile_tail_content(row["content"]))
+        if keep_menu_notes and isinstance(payload, str):
+            required, payload = _split_menu_notes(payload)
+    else:
+        payload = None
+    if has_gated_outcome:
         parts = payload if isinstance(payload, list) else [payload]
         prefix = f"[WIRE_TRUTH_FACT {FACT_SCHEMA}] done_dispatch_outcome: "
         for part in parts:
@@ -165,8 +190,12 @@ def _elided_read_page(content: str) -> str:
 @transaction
 def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
                      strict_prompt_limit=False, offline_byte_limit=None,
-                     reduced_prompt_limit=None, done_dispatch_outcome=None):
-    """Price the required envelope, then recent source, then older context."""
+                     reduced_prompt_limit=None, done_dispatch_outcome=None, carried_first=False):
+    """Price the required envelope, then recent source, then older context.
+
+    ``carried_first`` is the retry used only when the ordinary order shed a
+    carried block: it admits carried rows before optional source growth.
+    """
     fixed = json.loads(snapshot.fixed_body)
     original_tools = fixed.get("tools")
     messages = fixed["messages"]
@@ -524,6 +553,20 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                           candidate.section_breakdown, (trial,), detail="retained request did not fit")
         return blocked, [], newest_suffix
 
+    # Carried blocks (micrograph facts and other scoped owner content) are
+    # small, request-bound facts. On the carried-first retry, admit them before
+    # optional source growth so bulk panels cannot crowd them out.
+    from kernel_wire_delivery import carries_offered_block
+    for index in optional if carried_first else ():
+        if index in rows or not carries_offered_block(messages[index].get("content")):
+            continue
+        rows[index] = messages[index]
+        candidate = render()
+        if candidate is None:
+            rows.pop(index)
+        else:
+            prepared = candidate
+
     # Captures already present in a required tool reply have priority over
     # another copy of the same page in a source panel.
     recent = set(snapshot.recent_source_keys)
@@ -636,6 +679,20 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                 rows.pop(index)
         else:
             prepared = restored
+
+    if not carried_first:
+        shed = [messages[index] for index in optional if index not in rows
+                and carries_offered_block(messages[index].get("content"))]
+        if shed:
+            # Fits that kept every carried row, or never had one, stay byte-identical.
+            retried = prepare_omission(
+                snapshot, measure=measure, frame_index=frame_index, newest_suffix=newest_suffix,
+                original_task=original_task, strict_prompt_limit=strict_prompt_limit,
+                offline_byte_limit=offline_byte_limit, reduced_prompt_limit=reduced_prompt_limit,
+                done_dispatch_outcome=done_dispatch_outcome, carried_first=True)
+            if isinstance(retried[0], PreparedCandidate) and all(
+                    json.dumps(row["content"])[1:-1].encode() in retried[0].wire for row in shed):
+                return retried
 
     omissions = source_omissions(snapshot, prepared)
     for index, row in enumerate(messages):

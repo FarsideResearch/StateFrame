@@ -17,7 +17,7 @@ import kernel_reason_log as rl
 from _fault_contract import isolated_reason_log
 from stateframe import _child, outcomes, runner
 from stateframe.engine.probes import react_repair
-from test_intake_orientation_fail_loud import _fixture_row
+from test_intake_orientation_fail_loud import _fixture_row, _run_to_first_request
 
 INCIDENT_MESSAGE = "typed next-site receipt is incomplete: current_bytes"
 HANDLER_ID = "react_repair.run_exception"
@@ -60,6 +60,23 @@ def test_successful_terminal_has_no_engine_error_reason():
 def reason_log(monkeypatch, tmp_path):
     with isolated_reason_log(monkeypatch, tmp_path) as harness:
         yield harness
+
+
+def test_world_cache_failure_logs_and_reaches_first_request(tmp_path, monkeypatch, reason_log):
+    import detreason.world_knowledge as world_knowledge
+
+    def unavailable_cache(*, sandbox_id):
+        raise OSError("world cache unavailable")
+
+    monkeypatch.setenv("STATEFRAME_HONEST_SUBMIT_REGRESSION", "off")
+    monkeypatch.setattr(world_knowledge, "WorldKnowledgeStore", unavailable_cache)
+
+    _run_to_first_request(tmp_path, monkeypatch, task_id="world-cache-unavailable")
+
+    cache_failures = [row for row in reason_log.rows()
+                      if row.get("cause_key") == "react_repair:organ_off:world_cache"]
+    assert len(cache_failures) == 1
+    assert cache_failures[0]["why"] == "OSError: world cache unavailable"
 
 
 def test_catch_all_returns_class_and_message_and_records_reason_row(tmp_path, monkeypatch, reason_log):
