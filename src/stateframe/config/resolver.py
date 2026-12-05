@@ -128,7 +128,6 @@ REASONING_BUDGET_SETTINGS: dict[str, tuple[str, int | None]] = {
     "plan_observation_reasoning_budget_tokens": ("REACT_PLAN_OBSERVATION_REASONING_BUDGET_TOKENS", None),
     "summary_reasoning_budget_tokens": ("REACT_SUMMARY_REASONING_BUDGET_TOKENS", None),
     "turtle_reasoning_budget_tokens": ("REACT_TURTLE_REASONING_BUDGET_TOKENS", None),
-    "fresh_eyes_reasoning_budget_tokens": ("REACT_FRESH_EYES_REASONING_BUDGET_TOKENS", None),
     "public_identifier_slot_reasoning_budget_tokens": ("REACT_PUBLIC_IDENTIFIER_SLOT_REASONING_BUDGET_TOKENS", None),
     "long_horizon_reasoning_budget_tokens": ("REACT_LONG_HORIZON_REASONING_BUDGET_TOKENS", -1),
 }
@@ -707,9 +706,16 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
         if isinstance(profile_where, _FileLocation):
             raise profile_where.error(str(error), "wrong_type") from None
         raise ConfigError(f"{profile_where}: {error}") from None
-    from ..runner import FRAME_CEILING_ENV, OPERATOR_CONTEXT_SETTINGS, SHELL_SETTINGS, USER_ENV
+    from ..engine.kernel_launch_identity_cost import SIDE_CALL_REASONING_EFFORT_ENV
+    from ..runner import (
+        FRAME_CEILING_ENV,
+        OPERATOR_CONTEXT_SETTINGS,
+        SHELL_SETTINGS,
+        USER_ENV,
+    )
 
-    operator_env = SHELL_SETTINGS | set(USER_ENV) | set(OPERATOR_CONTEXT_SETTINGS) | {"REACT_REASONING_EFFORT"}
+    operator_env = (SHELL_SETTINGS | set(USER_ENV) | set(OPERATOR_CONTEXT_SETTINGS)
+                    | {"REACT_REASONING_EFFORT", SIDE_CALL_REASONING_EFFORT_ENV})
     frame_ceiling = env.get(FRAME_CEILING_ENV)
     if isinstance(frame_ceiling, str):
         frame_ceiling = frame_ceiling.strip()
@@ -739,8 +745,10 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
                                          for name in env_names)
                                  and _credential_kind(entry) is None
                                  and not operator_env.intersection(env_names))
+        # As in the runner, a side effort set in the profile takes precedence over the shell.
         if ("REACT_REQUEST_TIMEOUT_S" in env_names
-                or _REQUEST_CAP in env_names and key not in locations or internal_engine_input):
+                or _REQUEST_CAP in env_names and key not in locations or internal_engine_input
+                or entry.env == SIDE_CALL_REASONING_EFFORT_ENV and entry.env in profile_values):
             ambient = extra_env
         for source, layer, aliases in (("cli", named_cli, cli_names), ("env", ambient, env_names),
                                        ("profile", profile_values, profile_names)):

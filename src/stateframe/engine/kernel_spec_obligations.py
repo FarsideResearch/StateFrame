@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 from kernel_reason_log import emit_refusal
+from kernel_issue_order import issue_order, natural_key
 from kernel_sentence_boundaries import sentence_ranges
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,10 +28,28 @@ STATE_KEY = "spec_obligations"
 MAX_INPUT_TOKENS = 48 * 1024
 INPUT_TOKEN_BYTES = 4
 OUTPUT_RESERVE_TOKENS = 512
-# Obligations are short rows; 40000 tokens let one extraction run 1025 s (21,737 tokens) before
-# turn 1 (12-02 perms). The ask fits in a few thousand; a cut array falls back to seeds.
+# The first extraction ask is bounded (40000 tokens let one run 1025 s before turn 1, 12-02 perms).
+# A reply cut at max_tokens (finish_reason "length") is retried with the budget doubled up to the
+# caller's cap and the window room, never shrunk; complete answers measured p95 22.4k tokens.
 MAX_OUTPUT_TOKENS = 6_000
-RETRY_OUTPUT_TOKENS = 3_000
+# Sets the first ask's max_tokens; growth after a length cut is bounded only by the window room.
+MAX_TOKENS_ENV = "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS"
+TRUNCATED_OUTCOME = "truncated"
+
+
+@dataclass(frozen=True)
+class ExtractionReply:
+    """A side-call reply the provider cut at max_tokens; never parsed as a complete answer."""
+
+    text: str
+    finish_reason: str
+    completion_tokens: int | None = None
+
+
+def _reply_cut_at_length(raw: object) -> bool:
+    # Duck-typed: the module loads under two import names, so isinstance would be unreliable.
+    return getattr(raw, "finish_reason", None) == "length" and isinstance(
+        getattr(raw, "text", None), str)
 
 # Both prompts describe observable requirements from the supplied task.
 BASE_PROMPT = (
@@ -334,6 +353,7 @@ def extract_spec_obligations(
     _positive_int(cap, "cap")
     if not callable(call):
         raise TypeError("call must be callable")
+    first_ask = initial_max_tokens()
 
     if state is not None and STATE_KEY in state:
         saved = state[STATE_KEY]
@@ -350,14 +370,16 @@ def extract_spec_obligations(
             state[STATE_KEY] = SpecObligationState(task_text, digest, (), False)
         return ()
     initial_prompt = _prompt(task_text)
+    budget: dict[str, int] = {"max_tokens": first_ask}
     initial_rows, initial_outcome = _request_rows(
-        initial_prompt, call=call, window=window, cap=cap, journal=journal,
+        initial_prompt, call=call, window=window, cap=cap, journal=journal, budget=budget,
     )
+    truncated = initial_outcome == TRUNCATED_OUTCOME
     model_extraction_succeeded = bool(initial_rows)
 
-    if initial_rows is None:
+    if initial_rows is None or truncated and not initial_rows:
         obligations = _seed_fallback(task_text, clauses)
-        outcome = initial_outcome
+        outcome = "seed_fallback" if truncated else initial_outcome
     else:
         obligations = _canonicalize(initial_rows, first_id=1)
         outcome = "model"
@@ -366,8 +388,9 @@ def extract_spec_obligations(
     if missing:
         repair_prompt = _prompt(task_text, missing=missing)
         repair_rows, repair_outcome = _request_rows(
-            repair_prompt, call=call, window=window, cap=cap, journal=journal,
+            repair_prompt, call=call, window=window, cap=cap, journal=journal, budget=budget,
         )
+        truncated = truncated or repair_outcome == TRUNCATED_OUTCOME
         if repair_rows is not None:
             model_extraction_succeeded = model_extraction_succeeded or bool(repair_rows)
             additions = _canonicalize(
@@ -376,7 +399,8 @@ def extract_spec_obligations(
                 existing_ids={item.id for item in obligations},
             )
             obligations = (*obligations, *additions)
-            outcome = "model_coverage_repair" if initial_outcome == "model" else "fallback_coverage_repair"
+            outcome = ("model_coverage_repair" if outcome == "model"
+                       else "fallback_coverage_repair")
         elif repair_outcome == "input_over_budget":
             outcome = "coverage_repair_over_budget"
 
@@ -412,6 +436,10 @@ def extract_spec_obligations(
     if not obligations:
         outcome = "empty"
         _LOGGER.warning("spec obligation extraction returned no obligations (outcome=%s)", outcome)
+    if truncated and obligations:
+        # A length-cut reply is partial: the label reaches the journal and the checkpointed
+        # state (model_extraction_succeeded stays False), so readers see an incomplete inventory.
+        outcome = f"{outcome}_{TRUNCATED_OUTCOME}"
     model_extraction_succeeded = outcome in {"model", "model_coverage_repair"}
 
     _journal_extract(
@@ -430,18 +458,25 @@ def extract_spec_obligations(
 def _request_rows(
     prompt: str,
     *,
-    call: Callable[[str, int], str],
+    call: Callable[[str, int], object],
     window: int,
     cap: int,
     journal: object,
+    budget: MutableMapping[str, int] | None = None,
 ) -> tuple[tuple[SpecObligation, ...] | None, str]:
+    """One extraction ask: a single retry for a failed call or unparseable reply, and budget
+    growth (doubling, bounded by cap and window room) for each reply cut at max_tokens."""
     attempt_prompt = prompt
-    for attempt in range(2):
+    retry_available = True
+    attempt = 0
+    max_tokens: int | None = (budget or {}).get("max_tokens")
+    while True:
+        attempt += 1
         input_tokens = _input_tokens(attempt_prompt)
         if input_tokens > MAX_INPUT_TOKENS:
             return None, "input_over_budget"
-        max_tokens = min(cap, MAX_OUTPUT_TOKENS if attempt == 0 else RETRY_OUTPUT_TOKENS,
-                         window - input_tokens - OUTPUT_RESERVE_TOKENS)
+        ceiling = min(cap, window - input_tokens - OUTPUT_RESERVE_TOKENS)
+        max_tokens = min(MAX_OUTPUT_TOKENS if max_tokens is None else max_tokens, ceiling)
         if max_tokens <= 0:
             return None, "output_budget_exhausted"
         try:
@@ -449,49 +484,70 @@ def _request_rows(
         except Exception as error:
             _LOGGER.warning(
                 "spec obligation extraction call failed (attempt=%d; error_type=%s)",
-                attempt + 1, type(error).__name__,
+                attempt, type(error).__name__,
             )
             _journal_extract_diagnostic(
-                journal, "spec_obligations_call_failed", attempt=attempt + 1,
+                journal, "spec_obligations_call_failed", attempt=attempt,
                 error_type=type(error).__name__,
             )
-            if attempt == 1:
+            if not retry_available:
                 break
+            retry_available = False
+            continue
+        if _reply_cut_at_length(raw):
+            partial = _salvage_rows(raw.text)
+            next_tokens = min(max_tokens * 2, ceiling)
+            grows = next_tokens > max_tokens
+            _LOGGER.warning(
+                "spec obligation extraction cut at max_tokens=%d (attempt=%d; retry=%s)",
+                max_tokens, attempt, grows,
+            )
+            _journal_extract_diagnostic(
+                journal, "obligations_truncated", attempt=attempt, cap=max_tokens,
+                tokens=raw.completion_tokens, items_parsed=len(partial),
+                retry_scheduled=grows, next_cap=next_tokens if grows else None,
+            )
+            if not grows:
+                # Bound reached: the partial rows are handed back labelled truncated, never as
+                # a complete model answer; the caller fills the gaps with its fallbacks.
+                return partial, TRUNCATED_OUTCOME
+            max_tokens = next_tokens
+            if budget is not None:
+                budget["max_tokens"] = max_tokens
             continue
         try:
             rows, coerced = _parse_response(raw)
             if coerced:
                 _LOGGER.warning("spec obligation extraction coerced %d unknown kind(s) to behavior", coerced)
                 _journal_extract_diagnostic(journal, "spec_obligations_kind_coerced",
-                                            attempt=attempt + 1, count=coerced)
+                                            attempt=attempt, count=coerced)
             return rows, "model"
         except _ParseError as error:
             salvaged = _salvage_rows(raw)
             if salvaged:
-                # A reply cut at max_tokens still holds complete rows; keep them and let the
-                # sentence fallback cover the rest. A retry regenerated the whole answer and was
-                # cut again (rc2 webhook: 6000 + 3000 tokens, 213 s, both discarded).
+                # A reply that did not end at max_tokens but holds a malformed tail: keep the
+                # complete rows (a cut reply never reaches here; it is handled above).
                 _LOGGER.warning("spec obligation extraction salvaged %d complete row(s) (attempt=%d)",
-                                len(salvaged), attempt + 1)
+                                len(salvaged), attempt)
                 _journal_extract_diagnostic(journal, "spec_obligations_salvaged",
-                                            attempt=attempt + 1, count=len(salvaged), reason=str(error))
+                                            attempt=attempt, count=len(salvaged), reason=str(error))
                 return salvaged, "model"
             _LOGGER.warning(
                 "spec obligation extraction response parse failed (attempt=%d): %s",
-                attempt + 1, str(error),
+                attempt, str(error),
             )
             _journal_extract_diagnostic(
-                journal, "spec_obligations_parse_failed", attempt=attempt + 1,
+                journal, "spec_obligations_parse_failed", attempt=attempt,
                 reason=str(error),
             )
-            if attempt == 1:
+            if not retry_available:
                 break
+            retry_available = False
             attempt_prompt += (
                 "\n\nRetry: the previous response was not a valid JSON array. "
                 "Return only one valid JSON array using the requested fields."
             )
     return None, "seed_fallback"
-
 
 
 def _salvage_rows(raw: object) -> tuple[SpecObligation, ...]:
@@ -989,6 +1045,15 @@ def _string_tuple(value: object, name: str, *, ids: bool = False) -> tuple[str, 
     return tuple(result)
 
 
+def initial_max_tokens(environ: Mapping[str, str] | None = None) -> int:
+    """The configured first-ask budget; a malformed value is refused, never defaulted."""
+    raw = (os.environ if environ is None else environ).get(MAX_TOKENS_ENV, str(MAX_OUTPUT_TOKENS))
+    text = raw.strip()
+    if not text.isascii() or not text.isdigit() or int(text) <= 0:
+        raise ValueError(f"{MAX_TOKENS_ENV} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
 def _positive_int(value: object, name: str) -> None:
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
@@ -997,5 +1062,6 @@ def _positive_int(value: object, name: str) -> None:
 __all__ = [
     "ATOMIC_PROMPT", "BASE_PROMPT", "MAX_INPUT_TOKENS", "STATE_KEY", "SWITCH",
     "SpecObligation", "SpecObligationState", "applicable", "enabled", "extract_spec_obligations",
+    "MAX_TOKENS_ENV", "initial_max_tokens", "issue_order", "natural_key",
     "source_clause_text", "source_for_quote", "spec_record", "validate_quote", "verify_spec_record",
 ]

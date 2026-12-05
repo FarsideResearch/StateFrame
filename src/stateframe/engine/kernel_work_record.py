@@ -46,9 +46,11 @@ MAX_DROP_REASON = 240
 MAX_EVIDENCE_REF = 180
 MAX_FIELD_KEY = 64
 MAX_FIELDS = 16
+MAX_FIELD_ARRAY_VALUES = 16
 MAX_BASIS_REFS = 8
 MAX_REF = 180
 MAX_FIELD_VALUE_BYTES = 1200
+MAX_FIELDS_BYTES = MAX_FIELD_VALUE_BYTES * MAX_FIELDS
 MAX_FIELD_DEPTH = 3
 MAX_RENDER_CHARS = 8_192
 MAX_RENDER_OPEN = 32
@@ -130,8 +132,8 @@ def _field_value(value: object, *, depth: int = 0) -> object:
             raise ValueError("field numeric values must be finite")
         return value
     if isinstance(value, list):
-        if len(value) > 16:
-            raise ValueError("field arrays may contain at most 16 values")
+        if len(value) > MAX_FIELD_ARRAY_VALUES:
+            raise ValueError(f"field arrays may contain at most {MAX_FIELD_ARRAY_VALUES} values")
         return [_field_value(item, depth=depth + 1) for item in value]
     if isinstance(value, Mapping):
         if len(value) > 16:
@@ -164,6 +166,10 @@ def _record_id(value: object, name: str = "id") -> str:
     return ident
 
 
+def _field_bytes(fields: Mapping[str, object]) -> int:
+    return len(_canonical(fields).encode("utf-8"))
+
+
 def _fields(value: object) -> dict[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError("fields must be an object")
@@ -175,9 +181,37 @@ def _fields(value: object) -> dict[str, object]:
         if not _FIELD_KEY_RE.fullmatch(field_key):
             raise ValueError(f"field key must match {_FIELD_KEY_RE.pattern}")
         result[field_key] = _field_value(item)
-    if len(_canonical(result).encode("utf-8")) > MAX_FIELD_VALUE_BYTES * MAX_FIELDS:
+    if _field_bytes(result) > MAX_FIELDS_BYTES:
         raise ValueError("fields exceed the bounded record field budget")
     return result
+
+
+def _project_seed_mentions(fields: object) -> tuple[dict[str, object], dict[str, int]]:
+    """Fit advisory grounding to the record without cutting candidate names or task text."""
+    if not isinstance(fields, Mapping):
+        raise TypeError("fields must be an object")
+    projected = dict(fields)
+    counts: dict[str, int] = {}
+    selected: dict[str, list[str]] = {}
+    for key in ("mentioned_symbols", "mentioned_files"):
+        candidates = fields.get(key)
+        if isinstance(candidates, list) and candidates:
+            counts[key] = len(candidates)
+            eligible = [value for value in candidates
+                        if isinstance(value, str) and len(value) <= MAX_STEP_TEXT]
+            selected[key] = eligible[:MAX_FIELD_ARRAY_VALUES]
+            projected[key] = selected[key]
+    if selected:
+        # Keep the highest-ranked prefix of each list. If they do not both fit,
+        # prefer direct symbol mentions over their repository file suggestions.
+        while _field_bytes(projected) > MAX_FIELDS_BYTES:
+            tail = next((values for values in reversed(selected.values()) if values), None)
+            if tail is None:
+                break
+            tail.pop()
+    omitted = {key: counts[key] - len(values) for key, values in selected.items()
+               if len(values) < counts[key]}
+    return projected, omitted
 
 
 def _validate_record_shape(state: Mapping[str, object]) -> dict[str, object]:
@@ -1124,6 +1158,7 @@ class WorkRecordStore:
     def __init__(self, brief: str = "", *, state: Mapping[str, object] | None = None,
                  manifest: Mapping[str, object] | None = None,
                  obligations: Sequence[object] | None = None):
+        self.seed_mention_projection: dict[str, object] = {}
         if state is not None:
             clean = _validate_record_shape(state)
             self.goals = clean["goals"]
@@ -1150,8 +1185,20 @@ class WorkRecordStore:
                     "provenance": HOST_BRIEF_PROVENANCE,
                     "seeded_obligations": True,
                 }
+                omitted_by_obligation: dict[str, dict[str, int]] = {}
                 for operation in host_seed_operations(seed):
+                    projected, omitted = _project_seed_mentions(operation["fields"])
+                    operation["fields"] = projected
+                    if omitted:
+                        omitted_by_obligation[str(projected["obligation_id"])] = omitted
                     self._apply_one(operation, host_seed=True)
+                if omitted_by_obligation:
+                    self.seed_mention_projection = {
+                        "array_limit": MAX_FIELD_ARRAY_VALUES,
+                        "value_chars_limit": MAX_STEP_TEXT,
+                        "fields_bytes_limit": MAX_FIELDS_BYTES,
+                        "omitted_by_obligation": omitted_by_obligation,
+                    }
             else:
                 self.steps = [{"id": "step-0", "goal_id": "goal-0", "text": text,
                                "status": "todo", "fields": {}}]

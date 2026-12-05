@@ -477,12 +477,17 @@ def runtime_receipt_view(runtime: object) -> dict[str, object]:
 
 def premise_context(runtime: object) -> dict[str, object]:
     """Host-known premise identities interpretations may silently rely on."""
+    from kernel_public_evidence import public_test_source
+
     owner = getattr(runtime, "owner", None)
     row = getattr(owner, "task_row", {})
     row = row if isinstance(row, Mapping) else {}
-    tests = {key: row[key] for key in (
-        "public_test_source", "public_test_src", "test_source", "test_src", "f2p_ids")
-        if row.get(key) is not None}
+    tests = {}
+    source = public_test_source(row)
+    if source is not None:
+        tests["public_test_source"] = source
+    if row.get("f2p_ids") is not None:
+        tests["f2p_ids"] = row["f2p_ids"]
     f2p = getattr(owner, "f2p_ids", None)
     if isinstance(f2p, Sequence) and not isinstance(f2p, (str, bytes)):
         tests["declared_checks"] = [str(item) for item in f2p]

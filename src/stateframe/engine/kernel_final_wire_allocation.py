@@ -324,7 +324,7 @@ def _finalize_provider_request_body(capture, body, capabilities, *, answer_reser
     # These auxiliary builders historically delegated a missing budget to the wire.
     # Install an explicit override before the provider profile and answer reserve.
     request_kind = getattr(capture, "request_kind", None)
-    if request_kind in {"summary", "turtle", "fresh_eyes", "public_identifier_slot"}:
+    if request_kind in {"summary", "turtle", "public_identifier_slot"}:
         from stateframe.config.resolver import apply_optional_reasoning_budget
 
         body = dict(body)
@@ -510,7 +510,7 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
 def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline, reuse, input_digest,
                              recovery=None, recover_capacity=False, shed_carried=0):
     from kernel_context import token_estimate
-    from kernel_context_capacity import enforce_context_capacity
+    from kernel_context_capacity import enforce_context_capacity, verify_context_setting
     from kernel_frame_allocation_capture import finalize_frame_candidate, capture_candidate
     from kernel_final_wire_budget import (
         capacity_failures_only, reconcile_frozen_budget, snapshot_revalidation_inputs,
@@ -594,6 +594,10 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     body = candidate._ensure_final_wire_ticket(body)
     from kernel_provider_dialect import RUN_CAPABILITY_CACHE, capabilities_for
     provider_capabilities = capabilities_for(endpoint, key, cache=RUN_CAPABILITY_CACHE)
+    if working_set_enabled():
+        # Certified requests bypass the wire-mutating capacity preflight.
+        verify_context_setting(capture, endpoint, key, model=body.get("model"),
+                               endpoint_state=provider_capabilities)
     body = enforce_provider_body(
         body,
         profile=reasoning_profile(manifest=capture.journal.manifest),
@@ -671,14 +675,11 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     )
 
     if call_purpose in SOLVER_PURPOSES:
-        from kernel_fresh_eyes import WIRE_TEXT as fresh_eyes_notice
         from kernel_requirement_recheck import WIRE_TEXT as requirement_recheck_notice
 
-        for name, attr in (("requirement_recheck", requirement_recheck_notice),
-                           ("fresh_eyes", fresh_eyes_notice)):
-            notice = getattr(runtime, attr, None)
-            if notice is not None:
-                notice.queue(name, request_id=candidate.request_id, journal=candidate.journal)
+        notice = getattr(runtime, requirement_recheck_notice, None)
+        if notice is not None:
+            notice.queue("requirement_recheck", request_id=candidate.request_id, journal=candidate.journal)
 
     if (call_purpose in SOLVER_PURPOSES
             and getattr(runtime, "stateframe_refusal_compact_mode", "off") == "on"):
@@ -772,7 +773,8 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         # Output normalization can change body identity and prompt reserves. It
         # precedes the final receipt, whose measurement is carried into the seal.
         if allocated is None:
-            enforce_context_capacity(candidate, body, endpoint=endpoint, key=key)
+            enforce_context_capacity(candidate, body, endpoint=endpoint, key=key,
+                                     endpoint_state=provider_capabilities)
             # The qualified path seals its own wire and bypasses RequestCapture's final
             # serializer. Keep typed panel metadata through classification and fitting,
             # then remove private fields from the body that final measurement seals.

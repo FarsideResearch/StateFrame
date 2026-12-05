@@ -290,6 +290,7 @@ def live_measure(meter, *, stable_exact=False, tokenize_limits=None):
     """The one token authority: preparation and read admission measure alike."""
     from kernel_context import token_estimate
     from kernel_frame_allocation_capture import calibrated_estimate, _remember_exact_pair
+    from kernel_request_diet import provider_bytes_per_token
     from kernel_working_set_prepare import Measurement
 
     def measure(wire):
@@ -298,15 +299,19 @@ def live_measure(meter, *, stable_exact=False, tokenize_limits=None):
         tokens, method = (meter.measure(value) if tokenize_limits is None else
                           meter._measure_with_wire_bytes(value, len(wire), tokenize_limits=tokenize_limits))
         identity = meter.tokenizer_identity(value)
+        provider_usage = False
         if method == "calibrated_bytes":
-            tokens = calibrated_estimate(value, meter)
+            provider_usage = provider_bytes_per_token(meter) is not None
+            if not provider_usage:
+                tokens = calibrated_estimate(value, meter)
         elif method == "tokenize":
             if stable_exact and (not identity or before != identity or meter._namespace != identity):
                 meter.discard_candidate_count()
                 method = "tokenizer_identity_changed"
             else:
                 _remember_exact_pair(value, meter, tokens)
-        return Measurement(tokens, token_estimate(value), method, identity)
+        measured = Measurement(tokens, token_estimate(value), method, identity)
+        return replace(measured, provider_usage_calibrated=True) if provider_usage else measured
 
     return measure
 
@@ -597,6 +602,15 @@ def source_request_context(body, runtime, detected_context_tokens):
     return active, context
 
 
+def working_set_limits(body, meter, *, source_first=False, context_tokens=None):
+    from kernel_request_budget import FREE_STAGE, _lean_request_limits
+
+    options = {"source_first": source_first, "context_tokens": context_tokens}
+    offline, prompt = _lean_request_limits(body, FREE_STAGE, meter=meter, **options)
+    exact, _ = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **options)
+    return offline, exact, prompt
+
+
 def with_source_request_budget(snapshot, *, byte_cap, prompt_limit, context_tokens):
     from kernel_endpoint_size import hero_expected_output_for_context, hero_margin_for_context
     from kernel_request_budget import ENDPOINT_SIZE
@@ -682,11 +696,9 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     )
     from kernel_frame_optional_allocation import snapshot_optional_inputs
     from kernel_frame_source_snapshot import frame_source_snapshot
-    from kernel_request_budget import (
-        FREE_STAGE,
-        _lean_request_limits, _request_token_meter,
-    )
+    from kernel_request_budget import _request_token_meter
     from kernel_request_candidate import candidate_source_plan
+    from kernel_request_diet import provider_bytes_per_token
     from kernel_request_source_window import (
         source_delivery_satisfied, verify_final_source_delivery, zero_byte_source_path,
     )
@@ -735,10 +747,10 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
 
     output = body.get("max_completion_tokens", body.get("max_tokens"))
     source_first, context_tokens = source_request_context(body, runtime, detected_context_tokens)
-    budget_options = {"source_first": source_first, "context_tokens": context_tokens}
-    offline_bytes, prompt_limit = _lean_request_limits(body, FREE_STAGE, **budget_options)
-    exact_bytes, _ = _lean_request_limits(
-        body, FREE_STAGE, exact_tokenizer=True, **budget_options)
+    meter = _request_token_meter(runtime, capture)
+    provider_ratio = provider_bytes_per_token(meter, body)
+    offline_bytes, exact_bytes, prompt_limit = working_set_limits(
+        body, meter, source_first=source_first, context_tokens=context_tokens)
 
     original_plan = (candidate_source_plan(capture, runtime)
                      if _original_plan is None else _original_plan)
@@ -786,7 +798,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             layouts=("plain", "final_cache") if final_layout_mode() == "on" else ("plain",),
         )
         if source_first:
-            value = with_source_request_budget(value, byte_cap=exact_bytes, prompt_limit=prompt_limit,
+            byte_cap = offline_bytes if provider_ratio is not None else exact_bytes
+            value = with_source_request_budget(value, byte_cap=byte_cap, prompt_limit=prompt_limit,
                                                context_tokens=context_tokens)
         if include_capacity_retry and limits is not None:
             value = replace(
@@ -806,7 +819,10 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     # Preserve the original byte policy supplied to the allocator. In
     # source-first mode the exact-token domain may expand the live snapshot,
     # but that expansion is a trial ceiling, never calibrated provenance.
-    if source_first:
+    if provider_ratio is not None and _fitted_snapshot is None:
+        snapshot = replace(snapshot, byte_cap=offline_bytes, prompt_limit=prompt_limit,
+                           bytes_per_token=provider_ratio)
+    elif provider_ratio is None and source_first:
         offline_bytes = min(offline_bytes, snapshot.byte_cap)
     calibrated_cap = offline_bytes if chain_recovery and source_first else None
     if _fitted_snapshot is None:
@@ -827,7 +843,6 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     from kernel_working_set_windows import frozen_enclosing_guards
     guards = frozen_enclosing_guards(snapshot, plan,
                                      getattr(runtime, "_empirical_frame_sources", {}))
-    meter = _request_token_meter(runtime, capture)
     rejected_limits = set()
 
     measure = live_measure(meter)

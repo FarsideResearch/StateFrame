@@ -37,9 +37,10 @@ def test_parent_materializer_preserves_main_normalized_alias_order(tmp_path, mon
     assert (tmp_path / "tests/test_ok.py").read_bytes() == b"VALUE = 2\n"
 
 
-def test_child_materializer_skips_and_journals_r5_empty_test_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_source", ["", "private runner text"])
+def test_child_materializer_skips_and_journals_r5_empty_test_path(tmp_path, monkeypatch, legacy_source):
     monkeypatch.setattr(kernel_unit_policy, "_installed", SimpleNamespace())
-    # r5's child spec public_row: no public_tests, but empty legacy test_path/test_src fields.
+    # Older child rows use a blank path when there are no public tests.
     row = {
         "_skip_db": True,
         "allowed_product_paths": ["shop/invoicing.py"],
@@ -51,7 +52,7 @@ def test_child_materializer_skips_and_journals_r5_empty_test_path(tmp_path, monk
         "public_tests": {},
         "task_kind": "bug",
         "test_path": "",
-        "test_src": "",
+        "test_src": legacy_source,
     }
     fileset = FileSet.from_row(row)
     assert dict(fileset.public_tests) == {"": ""}

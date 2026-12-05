@@ -28,8 +28,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
+from build_test_path import mark_legacy_build_test_source
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 from kernel_liveness import Evidence, OrganCensusSpec, TriState, run_census as _run_liveness_census
+from kernel_public_evidence import public_test_source
 from unit_planner import UnitPlan, derive_unit_plan
 
 if TYPE_CHECKING:
@@ -1040,16 +1042,15 @@ def _oracle_ids(
     return _dedupe(normalized)
 
 
-def _build_test_oracle_data(task: Mapping[str, object]) -> tuple[str, tuple[str, ...]]:
+def _build_test_oracle_data(task: Mapping[str, object], source: str) -> tuple[str, tuple[str, ...]]:
     """Derive the runner file's function-level oracle IDs for a build row."""
 
-    test_src = task.get("test_src")
     fn = _text(task.get("fn"))
-    if not isinstance(test_src, str) or not fn:
+    if not fn:
         return "", ()
     runner_path = f"tests/test_{fn.strip('_')}_build.py"
     try:
-        tree = ast.parse(test_src, filename=f"<{runner_path}>")
+        tree = ast.parse(source, filename=f"<{runner_path}>")
     except SyntaxError:
         return runner_path, ()
     names = _dedupe(
@@ -1345,11 +1346,12 @@ def compile_obligation_graph(
         resolved_oracle_ids, complete = _multifile_build_oracle_ids(task, resolved_oracle_ids)
         if not complete:
             compile_gaps.append("multifile-public-test-functions-unavailable")
-    elif build and isinstance(task.get("test_src"), str):
-        build_runner_path, build_oracle_ids = _build_test_oracle_data(task)
-        resolved_oracle_ids = build_oracle_ids
-        if not build_oracle_ids:
-            compile_gaps.append("build-test-functions-unavailable")
+    elif build:
+        source = public_test_source(mark_legacy_build_test_source(dict(task)))
+        if isinstance(source, str):
+            build_runner_path, resolved_oracle_ids = _build_test_oracle_data(task, source)
+            if not resolved_oracle_ids:
+                compile_gaps.append("build-test-functions-unavailable")
     obligations: list[Obligation] = [
         Obligation(
             key=f"oracle:{test_id}",

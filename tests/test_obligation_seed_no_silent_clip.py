@@ -123,6 +123,78 @@ def test_work_record_seed_with_long_clause_does_not_crash():
     assert steps and all(len(row["text"]) <= seed.MAX_OBLIGATION_TEXT for row in steps)
 
 
+@pytest.mark.parametrize("lossless", ["off", "on"])
+@pytest.mark.parametrize("candidate_count", [16, 17, 24])
+def test_work_record_projects_grounding_at_its_array_limit(monkeypatch, lossless, candidate_count):
+    monkeypatch.setenv(seed.LOSSLESS_MODE_ENV, lossless)
+    symbols = [f"flag{index:02d}" for index in reversed(range(candidate_count))]
+    paths = [f"pkg{index:02d}/options.py" for index in reversed(range(candidate_count))]
+    brief = f"Keep `{' '.join([symbols[0], *symbols])}` working end-to-end."
+    manifest = {"files": {path: "" for path in paths}}
+
+    obligation, = seed.extract_obligations(brief, manifest)
+    store = work.WorkRecordStore(brief, manifest=manifest)
+    state = store.snapshot()
+    step, = state["steps"]
+    fields = step["fields"]
+
+    assert obligation.mentioned_symbols == tuple(symbols)
+    assert obligation.mentioned_files == tuple(paths)
+    assert fields["mentioned_symbols"] == symbols[:16]
+    assert fields["mentioned_files"] == paths[:16]
+    assert symbols[-1] in step["text"]
+    assert seed.source_span_from_fields(fields) == next(iter(obligation.source_spans), None)
+    assert work.WorkRecordStore.from_state(state).snapshot() == state
+
+    projection = store.seed_mention_projection
+    if candidate_count == 16:
+        assert projection == {}
+    else:
+        assert projection == {
+            "array_limit": 16,
+            "value_chars_limit": work.MAX_STEP_TEXT,
+            "fields_bytes_limit": work.MAX_FIELDS_BYTES,
+            "omitted_by_obligation": {obligation.id: {
+                "mentioned_symbols": candidate_count - 16,
+                "mentioned_files": candidate_count - 16,
+            }},
+        }
+
+
+def test_work_record_projects_whole_candidates_under_character_and_byte_limits():
+    symbols = ("s" * 400, *(f"flag{index:02d}" for index in range(15)))
+    paths = tuple(f"pkg{index:02d}/{'𐀀' * 385}.py" for index in range(16))
+    obligation = seed.Obligation(
+        "obl-000", "Keep the flags working.", "constraint",
+        mentioned_symbols=("x" * 401, *symbols), mentioned_files=paths,
+    )
+
+    store = work.WorkRecordStore(obligations=[obligation.to_dict()])
+    state = store.snapshot()
+    fields = state["steps"][0]["fields"]
+
+    retained_paths = fields["mentioned_files"]
+    assert 0 < len(retained_paths) < 16
+    assert retained_paths == list(paths[:len(retained_paths)])
+    assert fields["mentioned_symbols"] == list(symbols)
+    assert store.seed_mention_projection["omitted_by_obligation"] == {obligation.id: {
+        "mentioned_symbols": 1,
+        "mentioned_files": len(paths) - len(retained_paths),
+    }}
+    assert work.WorkRecordStore.from_state(state).snapshot() == state
+
+
+def test_model_work_field_still_rejects_seventeen_items_atomically():
+    store = work.WorkRecordStore("Keep the flags working.")
+    state = store.snapshot()
+
+    with pytest.raises(work.WorkRecordError, match="field arrays may contain at most 16 values"):
+        store.apply([{"op": "add_field", "record_id": "step-0", "key": "flags",
+                      "value": list(range(17))}])
+
+    assert store.snapshot() == state
+
+
 def test_render_states_hidden_obligations_explicitly():
     brief = "\n".join(f"Add item_{i:03d}." for i in range(260))
     store = work.WorkRecordStore(brief)

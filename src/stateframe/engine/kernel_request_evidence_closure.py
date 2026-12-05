@@ -1376,7 +1376,8 @@ def build_source_closure(root: Path, paths: Sequence[str], ticket: TicketIdentit
                          parent_sources: Mapping[str, str] | None = None,
                          join_revisions: tuple[tuple[str, str], ...] = (),
                          watch: SourceClosureWatch | None = None,
-                         compact_units: bool = False) -> SourceClosure:
+                         compact_units: bool = False,
+                         excluded_source_paths: frozenset[str] = frozenset()) -> SourceClosure:
     identity = ticket if isinstance(ticket, TicketIdentity) else TicketIdentity("task:anonymous", ticket)
     root_resolved = root.resolve()
     safe_path_cache: dict[str, str | None] = {}
@@ -1388,8 +1389,8 @@ def build_source_closure(root: Path, paths: Sequence[str], ticket: TicketIdentit
         if raw_text not in safe_path_cache:
             if watch is not None:
                 watch.observe(raw_text)
-            safe_path_cache[raw_text] = _safe_path(
-                root, raw_text, root_resolved=root_resolved)
+            resolved = _safe_path(root, raw_text, root_resolved=root_resolved)
+            safe_path_cache[raw_text] = None if resolved in excluded_source_paths else resolved
         return safe_path_cache[raw_text]
 
     def read_source(raw: str) -> tuple[str, str | None]:

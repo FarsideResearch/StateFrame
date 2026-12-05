@@ -1,4 +1,4 @@
-"""Derive the release's readable STATEFRAME switches from shipped Python sources."""
+"""Derive the release's readable switches from shipped Python sources."""
 from __future__ import annotations
 
 import ast
@@ -28,6 +28,7 @@ DEPRECATED_SWITCH_ALIASES = frozenset({"STATEFRAME_ROUTE_BUDGET"})
 # The source scanner skips this table by name so these keys never register as readers.
 RETIRED_SWITCHES = {
     "STATEFRAME_READ_LOCKOUT": "removed in this release: the engine never hides read routes",
+    "STATEFRAME_FRESH_EYES": "removed: the first-done fresh-eyes review never showed a measurable gain",
 }
 RETIRED_TABLE_NAME = "RETIRED_SWITCHES"
 
@@ -56,11 +57,16 @@ def _target_names(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
+def _is_switch_name(name: object) -> bool:
+    return isinstance(name, str) and (
+        name.startswith("STATEFRAME_") or name == "REACT_SIDE_CALL_REASONING_EFFORT"
+    )
+
+
 def _literal_container_switches(node: ast.AST) -> set[str]:
     """Collect switch names from static container definitions such as FLAGS maps."""
     if isinstance(node, ast.Constant):
-        return ({node.value} if isinstance(node.value, str)
-                and node.value.startswith("STATEFRAME_") else set())
+        return {node.value} if _is_switch_name(node.value) else set()
     if isinstance(node, ast.Dict):
         children = (*node.keys, *node.values)
     elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
@@ -85,7 +91,7 @@ class _SwitchReaderVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         value = node.value
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            if value.value.startswith("STATEFRAME_"):
+            if _is_switch_name(value.value):
                 for target in node.targets:
                     for name in _target_names(target):
                         self.constants[name] = value.value
@@ -102,7 +108,7 @@ class _SwitchReaderVisitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         value = node.value
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            if value.value.startswith("STATEFRAME_"):
+            if _is_switch_name(value.value):
                 for name in _target_names(node.target):
                     self.constants[name] = value.value
         else:
@@ -122,21 +128,18 @@ class _SwitchReaderVisitor(ast.NodeVisitor):
         )
         if function_name in {"get", "getenv", "_switch", "SwitchRef"} and node.args:
             key = node.args[0]
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                if key.value.startswith("STATEFRAME_"):
-                    self.direct_reads.add(key.value)
+            if isinstance(key, ast.Constant) and _is_switch_name(key.value):
+                self.direct_reads.add(key.value)
         if function_name == "LeanStackSlot" and len(node.args) >= 2:
             key = node.args[1]
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                if key.value.startswith("STATEFRAME_"):
-                    self.definition_reads.add(key.value)
+            if isinstance(key, ast.Constant) and _is_switch_name(key.value):
+                self.definition_reads.add(key.value)
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         key = node.slice
-        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-            if key.value.startswith("STATEFRAME_"):
-                self.direct_reads.add(key.value)
+        if isinstance(key, ast.Constant) and _is_switch_name(key.value):
+            self.direct_reads.add(key.value)
         self.generic_visit(node)
 
     def switches(self) -> set[str]:
@@ -248,7 +251,7 @@ def _read_registry(path: Path, fingerprint: str) -> tuple[frozenset[str], str] |
         return None
     listed = document.get("switches") if isinstance(document, dict) else None
     if (not isinstance(listed, list)
-            or not all(isinstance(name, str) and name.startswith("STATEFRAME_") for name in listed)):
+            or not all(_is_switch_name(name) for name in listed)):
         _report_registry_fallback("switch_registry_invalid", "invalid switch rows")
         return None
     switches = frozenset(listed)

@@ -37,6 +37,14 @@ class EndpointKeyEnvironmentError(EndpointError):
     """A fixed validation message or one containing a validated variable name."""
 
 
+class EndpointModelListingError(EndpointError):
+    """The server answered, but supplied no usable model information."""
+
+    def __init__(self, message: str, status: str) -> None:
+        self.status = status
+        super().__init__(message)
+
+
 class EndpointProbeLimitError(EndpointError):
     """A probe response exceeds its configured JSON byte limit."""
 
@@ -183,9 +191,12 @@ def _facts_digest(facts: object) -> str:
 
 
 def _model_facts(record: object, model: str) -> bool:
-    if not isinstance(record, dict) or record.keys() != {
+    required = {
         "reachable", "models_listed", "model_found", "served_models",
-    }:
+    }
+    if not isinstance(record, dict) or record.keys() - {"provider_context"} != required:
+        return False
+    if "provider_context" in record and not _valid_model_context_record(record["provider_context"]):
         return False
     names = record["served_models"]
     return (record["reachable"] is True and record["models_listed"] is True
@@ -193,6 +204,49 @@ def _model_facts(record: object, model: str) -> bool:
             and isinstance(names, list) and 0 < len(names) <= 20
             and all(isinstance(name, str) and 0 < len(name) <= 512 for name in names)
             and (model in names or len(names) == 20))
+
+
+def _context_length(value: object) -> int | None:
+    if type(value) in (int, float) and 0 < value <= (1 << 63) - 1 and int(value) == value:
+        return int(value)
+    return None
+
+
+def _model_context(value: int | None, status: str) -> dict[str, object]:
+    return {"value": value, "source": "models", "status": status}
+
+
+def _valid_model_context_record(record: object) -> bool:
+    if not isinstance(record, dict) or record.keys() != {"value", "source", "status"}:
+        return False
+    if record["source"] != "models":
+        return False
+    if record["status"] == "reported":
+        return type(record["value"]) is int and _context_length(record["value"]) is not None
+    return record["value"] is None and record["status"] in ("missing", "malformed")
+
+
+def _listed_model_context(entries: list, model: str) -> dict[str, object]:
+    limits = []
+    malformed = False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("id") != model:
+            continue
+        metadata = entry.get("metadata")
+        for row in (entry, metadata):
+            if not isinstance(row, dict):
+                malformed |= row is not None
+                continue
+            for name in ("context_length", "max_model_len", "context_window"):
+                if name in row:
+                    limit = _context_length(row[name])
+                    if limit is None:
+                        malformed = True
+                    else:
+                        limits.append(limit)
+    if limits:
+        return _model_context(min(limits), "reported")
+    return _model_context(None, "malformed" if malformed else "missing")
 
 
 def _static_slot_facts(slots: object) -> list[dict[str, int]] | None:
@@ -301,6 +355,14 @@ class ProviderEpoch:
 
     def observe_slots(self, slots: object, *, publish: bool = True) -> None:
         self.observe("slots", _static_slot_facts(slots), publish=publish)
+
+    def observe_models(self, record: dict[str, object] | None) -> None:
+        # Older providers commit to the model IDs without optional capacity metadata.
+        if record is not None and "provider_context" in record:
+            legacy = {key: value for key, value in record.items() if key != "provider_context"}
+            if self._digests.get("models") == _facts_digest(legacy):
+                record = legacy
+        self.observe("models", record)
 
     def observe_capabilities(self, record: dict[str, object] | None) -> None:
         # Older v1 providers commit to capacity in the separate slots record.
@@ -583,7 +645,7 @@ class Endpoint:
             key = self.api_key()
             publishable = _model_facts(result, self.model) and not any(
                 key and key in name for name in result["served_models"])
-            epoch.observe("models", result if publishable else None)
+            epoch.observe_models(result if publishable else None)
         return result
 
     def _probe_live(self) -> dict[str, object]:
@@ -594,22 +656,31 @@ class Endpoint:
                 raise EndpointError(
                     f"endpoint refused the credentials (HTTP {error.code}); check --api-key-env") from None
             if error.code == 404:
-                return {"reachable": True, "models_listed": False, "model_found": None}
-            raise EndpointError(f"endpoint answered HTTP {error.code} on GET /models") from None
+                return {"reachable": True, "models_listed": False, "model_found": None,
+                        "provider_context": _model_context(None, "http_404")}
+            raise EndpointModelListingError(
+                f"endpoint answered HTTP {error.code} on GET /models", f"http_{error.code}",
+            ) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
             reason = getattr(error, "reason", error)
             if _is_timeout(error):
                 _report_timeout(f"GET /models at {redact_url(self.base_url)}", self.timeout_s)
             raise EndpointError(f"endpoint unreachable at {redact_url(self.base_url)}: "
                                 f"{type(reason).__name__}") from None
-        except json.JSONDecodeError:
-            raise EndpointError("endpoint GET /models did not return JSON") from None
-        names = []
-        if isinstance(listing, dict) and isinstance(listing.get("data"), list):
-            names = [str(item.get("id")) for item in listing["data"] if isinstance(item, dict)]
+        except (json.JSONDecodeError, UnicodeError):
+            raise EndpointModelListingError(
+                "endpoint GET /models did not return JSON", "malformed",
+            ) from None
+        entries = listing.get("data") if isinstance(listing, dict) else None
+        if isinstance(entries, list):
+            names = [str(item.get("id")) for item in entries if isinstance(item, dict)]
+            context = _listed_model_context(entries, self.model)
+        else:
+            names = []
+            context = _model_context(None, "malformed")
         found = (self.model in names) if names else None
         return {"reachable": True, "models_listed": bool(names), "model_found": found,
-                "served_models": names[:20]}
+                "served_models": names[:20], "provider_context": context}
 
     def public(self) -> dict[str, object]:
         """What may be printed or stored: never the key itself."""

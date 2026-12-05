@@ -51,8 +51,9 @@ def test_output_is_capped_far_below_the_hero_output_budget() -> None:
         TASK, call=lambda _p, max_tokens: (calls.append(max_tokens), next(replies))[1],
         window=65_536, cap=40_000, journal=Journal())
 
-    assert calls == [spec.MAX_OUTPUT_TOKENS, spec.RETRY_OUTPUT_TOKENS]
-    assert spec.MAX_OUTPUT_TOKENS <= 6_000 and spec.RETRY_OUTPUT_TOKENS < spec.MAX_OUTPUT_TOKENS
+    # the parse-failure retry keeps the first budget; it never shrinks
+    assert calls == [spec.MAX_OUTPUT_TOKENS, spec.MAX_OUTPUT_TOKENS]
+    assert spec.MAX_OUTPUT_TOKENS <= 6_000
 
 
 def test_host_side_calls_are_never_doubled_by_the_decide2_length_retry() -> None:
@@ -80,7 +81,7 @@ def test_cut_array_keeps_complete_rows_without_a_retry() -> None:
         window=65_536, cap=40_000, journal=journal)
 
     # the cut first reply is kept, never regenerated; only the short coverage-repair ask may follow
-    assert spec.RETRY_OUTPUT_TOKENS not in calls, calls
+    assert calls and set(calls) == {spec.MAX_OUTPUT_TOKENS}, calls
     assert result[0].obligation == "Rule 1 holds."
     assert {row.clause for row in result} >= {"1", "2"}          # clause 2 from the sentence fallback
     salvaged = [fields for kind, fields in journal.events if kind == "spec_obligations_salvaged"]

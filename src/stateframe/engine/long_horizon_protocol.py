@@ -434,6 +434,7 @@ def _public_row(
         "public_check_paths": safe_selectors,
         "test_path": tests[0]["path"],
         "test_src": tests[0]["source"],
+        "test_src_public": True,
         "entry": {"path": entry_path, "fn": entry_fn},
         "changed_functions": {entry_path: [entry_fn]},
         "allowed_product_paths": list(manifest.get("allowed_product_paths", ["app"])),

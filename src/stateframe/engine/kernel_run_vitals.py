@@ -8,8 +8,10 @@ from collections.abc import Mapping, Sequence
 from statistics import median
 
 if __package__:
+    from .kernel_prompt_accounting import ProviderCost, accounting_tokens
     from .kernel_reason_log import builtin_exception_name
 else:
+    from kernel_prompt_accounting import ProviderCost, accounting_tokens
     from kernel_reason_log import builtin_exception_name
 
 
@@ -172,6 +174,24 @@ class RunVitalsAccumulator:
         self.cache_layout_fail_open = 0
         self.stable_wire_epochs = 0
         self._cache_hit_tokens = 0
+        self._cache_paired_responses = 0
+        self._accounted_discards = 0
+        self._provider_cost: ProviderCost | None = None
+
+    def _observe_response_accounting(self, accounting: Mapping[str, object], response: object) -> None:
+        if "usage_sources" in accounting:
+            if self._provider_cost is None:
+                self._provider_cost = ProviderCost()
+            self._provider_cost.add(accounting.get("provider_cost"))
+        counts = accounting_tokens(accounting, response)
+        prompt_n = _nonnegative_int(counts["total"])
+        cache_n = _nonnegative_int(counts["cached"])
+        uncached = _nonnegative_int(counts["uncached"])
+        if prompt_n is not None and cache_n is not None and uncached is not None:
+            self._cache_paired_responses += 1
+            self._cache_prompt_tokens += prompt_n
+            self._cache_uncached_tokens += uncached
+            self._cache_hit_tokens += cache_n
 
     def _observe_greenfact_decision(self, record: Mapping[str, object]) -> None:
         request_id = record.get("request_id")
@@ -245,15 +265,13 @@ class RunVitalsAccumulator:
             self.responses_received += 1
             accounting = record.get("accounting")
             if isinstance(accounting, Mapping):
-                from kernel_prompt_accounting import accounting_tokens
-                counts = accounting_tokens(accounting, record.get("response"))
-                prompt_n = _nonnegative_int(counts["total"])
-                cache_n = _nonnegative_int(counts["cached"])
-                uncached = _nonnegative_int(counts["uncached"])
-                if prompt_n is not None and cache_n is not None and uncached is not None:
-                    self._cache_prompt_tokens += prompt_n
-                    self._cache_uncached_tokens += uncached
-                    self._cache_hit_tokens += cache_n
+                self._observe_response_accounting(accounting, record.get("response"))
+
+        elif kind == "degeneration_detected":
+            accounting = record.get("accounting")
+            if isinstance(accounting, Mapping) and "usage_sources" in accounting:
+                self._accounted_discards += 1
+                self._observe_response_accounting(accounting, None)
 
         elif kind in {"stateframe_page_log_failed_open", "final_cache_layout_failed_open",
                       "stable_wire_failed_open"}:
@@ -363,6 +381,15 @@ class RunVitalsAccumulator:
             observer_failed or self.wire_bodies_missing or self._wire_reference_overflow
                 or self._host_seconds_sample_overflow or self._greenfact_reference_overflow
         )
+        provider_fields = {}
+        if self._provider_cost is not None:
+            sends = max(self.requests_submitted, self.responses_received + self._accounted_discards)
+            provider_fields = {
+                **self._provider_cost.fields(sends),
+                "cache_coverage": {"n_sends_with_both": self._cache_paired_responses,
+                                   "n_sends": sends},
+            }
+        cache_counts_known = self._provider_cost is None or self._cache_paired_responses > 0
         return {
             "vitals_schema": SCHEMA,
             "observation_complete": complete,
@@ -401,12 +428,13 @@ class RunVitalsAccumulator:
             "host_seconds_sample_truncated": self._host_seconds_sample_overflow,
             "host_model_ratio": host_model_ratio,
             "cache_hit_share": cache_hit_share,
-            "cache_prompt_tokens": self._cache_prompt_tokens,
-            "cache_uncached_tokens": self._cache_uncached_tokens,
+            "cache_prompt_tokens": self._cache_prompt_tokens if cache_counts_known else None,
+            "cache_uncached_tokens": self._cache_uncached_tokens if cache_counts_known else None,
             "cache_layout_fail_open": self.cache_layout_fail_open,
             "stable_wire_epochs": self.stable_wire_epochs,
-            "cache_hit_tokens": self._cache_hit_tokens,
+            "cache_hit_tokens": self._cache_hit_tokens if cache_counts_known else None,
             "rejected_events": self.rejected_events,
+            **provider_fields,
         }
 
 

@@ -38,10 +38,10 @@ from unit_planner import (
     _bounded,
     _digest,
     _local_functions,
+    _public_test_modules,
     _source_path,
     _symbol_kinds,
     _task_id,
-    _test_functions,
     _text,
 )
 
@@ -319,21 +319,23 @@ def _order_components(comps: list[list[SymKey]], edges: set[tuple[SymKey, SymKey
 # ---------------------------------------------------------------- derive
 def derive_unit_plan_v2(row: Mapping[str, object], index, paths: Sequence[str]) -> UnitPlanV2:
     """Derive the index-ordered plan; ValueError when there is nothing to plan."""
+    from kernel_public_evidence import declared_public_check_paths, public_test_sources
+
     spec = _text(row.get("msg", row.get("spec", "")), "spec")
-    test_src = _text(row.get("test_src", ""), "test_src")
-    try:
-        tree = ast.parse(test_src, filename="<unit-planner-test-src>")
-    except SyntaxError as exc:
-        raise ValueError(f"unit planner cannot parse test_src: {exc.msg}") from exc
+    sources = public_test_sources(row)
     paths = tuple(sorted(p for p in paths if not _is_test_path(p)))
     pathset = frozenset(paths)
     symbols = _top_level_symbols(index, paths)
-    sym_alias, mod_alias = _import_aliases(tree, pathset, symbols)
-    helpers = _local_functions(tree)
-    tests = _test_functions(tree)
-    if not tests:
+    test_refs: dict[str, frozenset[SymKey]] = {}
+    for tree, tests in _public_test_modules(sources):
+        sym_alias, mod_alias = _import_aliases(tree, pathset, symbols)
+        helpers = _local_functions(tree)
+        test_refs.update({
+            test.name: _test_refs(test, helpers, sym_alias, mod_alias, symbols)
+            for test in tests
+        })
+    if not test_refs:
         raise ValueError("unit planner found no test functions")
-    test_refs = {t.name: _test_refs(t, helpers, sym_alias, mod_alias, symbols) for t in tests}
     touched = {key for refs in test_refs.values() for key in refs}
 
     spec_kinds = _symbol_kinds(spec)
@@ -362,11 +364,7 @@ def derive_unit_plan_v2(row: Mapping[str, object], index, paths: Sequence[str]) 
     names = [key[1] for comp in ordered for key in comp]
     label = {key: (key[1] if names.count(key[1]) == 1 else f"{key[0]}::{key[1]}")
              for comp in ordered for key in comp}
-    try:
-        from kernel_public_evidence import declared_public_check_paths
-        public_gate_paths = tuple(declared_public_check_paths(dict(row)) or ())
-    except ImportError:
-        public_gate_paths = ()
+    public_gate_paths = tuple(declared_public_check_paths(dict(row)) or ())
 
     unit_ids: list[str] = []
     drafts = []
@@ -394,7 +392,7 @@ def derive_unit_plan_v2(row: Mapping[str, object], index, paths: Sequence[str]) 
         units.append(PlannedUnitV2(unit_ids[i], symbol, kind, gate_tests, tuple(depends),
                                    subcontract, handoff, files, tuple(label[k] for k in comp)))
     plan = UnitPlanV2(
-        task_id=_task_id(row), source_path=_source_path(row), units=tuple(units),
+        task_id=_task_id(row, sources), source_path=_source_path(row), units=tuple(units),
         handoff_rule=GATED_HANDOFF, plan_digest="", handoff_policy="gated",
         public_gate_paths=public_gate_paths,
         index_revision=str(getattr(index, "revision", "") or ""), index_paths=paths)

@@ -1168,7 +1168,7 @@ def convert_instance_with_workspace(
                 ),
             },
             "changed_functions": changed_functions,
-            "test_src": make_runner_test(instance.fail_to_pass, repo=instance.repo),
+            "oracle_test_src": make_runner_test(instance.fail_to_pass, repo=instance.repo),
             "test_path": test_path,
             "fail_to_pass": list(instance.fail_to_pass),
             "pass_to_pass": list(instance.pass_to_pass),
@@ -1220,7 +1220,7 @@ def convert_instance_with_workspace(
         "original_subject_len": len(instance.problem_statement),
         "parent_src": parent_src,
         "fixed_src": fixed_src,
-        "test_src": make_runner_test(instance.fail_to_pass, repo=instance.repo),
+        "oracle_test_src": make_runner_test(instance.fail_to_pass, repo=instance.repo),
         "test_path": test_path,
         "fail_to_pass": list(instance.fail_to_pass),
         "pass_to_pass": list(instance.pass_to_pass),
@@ -1281,12 +1281,12 @@ def verify_instance(
         if isinstance(test_path_value, str)
         else runner_path(instance_id)
     )
-    test_src_value = row.get("test_src")
-    if not isinstance(test_src_value, str):
-        raise AdapterError("row.test_src must contain the generated runner file")
+    oracle_test_src = row.get("oracle_test_src")
+    if not isinstance(oracle_test_src, str):
+        raise AdapterError("row.oracle_test_src must contain the generated runner file")
     executable = python_executable or selected_test_python()
-    parent = _run_overlay(base_dir, test_path, test_src_value, executable, timeout)
-    gold = _run_overlay(gold_dir, test_path, test_src_value, executable, timeout)
+    parent = _run_overlay(base_dir, test_path, oracle_test_src, executable, timeout)
+    gold = _run_overlay(gold_dir, test_path, oracle_test_src, executable, timeout)
     return VerificationResult(instance_id=instance_id, parent=parent, gold=gold)
 
 
@@ -1299,7 +1299,7 @@ def verify_instance(
 def _run_overlay(
     root: Path,
     test_path: str,
-    test_src: str,
+    oracle_test_src: str,
     executable: str,
     timeout: int,
 ) -> CommandResult:
@@ -1308,7 +1308,7 @@ def _run_overlay(
     if root.resolve() not in runner.resolve().parents:
         raise AdapterError(f"runner path escapes workspace: {test_path}")
     runner.parent.mkdir(parents=True, exist_ok=True)
-    runner.write_text(test_src, encoding="utf-8")
+    runner.write_text(oracle_test_src, encoding="utf-8")
     try:
         process = subprocess.run(
             [executable, "-m", "pytest", "-q", "--no-header", test_path],

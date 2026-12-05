@@ -481,6 +481,7 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
         "fn": "",
         "test_path": first_check,
         "test_src": public_tests[first_check],
+        "test_src_public": True,
         "_skip_db": True,
     }
     if named:

@@ -23,6 +23,7 @@ CERTIFICATE_SCHEMA = "stateframe-run-certificate/1"
 OPENAI_REASONING_EFFORTS = frozenset({
     "none", "minimal", "low", "medium", "high", "xhigh", "max",
 })
+SIDE_CALL_REASONING_EFFORT_ENV = "REACT_SIDE_CALL_REASONING_EFFORT"
 REASONING_PROFILE_ENV = "STATEFRAME_REASONING_PROFILE"
 REASONING_MODE_ENV = "STATEFRAME_REASONING_MODE"
 UNKNOWN = "UNKNOWN"
@@ -186,7 +187,7 @@ def require_strict_side_call_reasoning_off(effort: object) -> None:
         raise ProviderBoundaryContractError(
             "side_call_reasoning_off_unproven",
             "side-call reasoning must be explicitly disabled; set "
-            "REACT_REASONING_EFFORT=none only if the selected provider and model "
+            f"{SIDE_CALL_REASONING_EFFORT_ENV}=none only if the selected provider and model "
             "accept that field and value, or select a compatible side-call endpoint",
         )
 
@@ -198,10 +199,12 @@ def _openai_body(
     environ: Mapping[str, str] | None = None,
     side_call: bool = False,
 ) -> dict[str, object]:
-    explicit_effort = normalized_reasoning_effort(environ)
+    main_effort = normalized_reasoning_effort(environ)
+    explicit_effort = main_effort
     if side_call:
+        explicit_effort = side_call_reasoning_effort(environ)
         require_strict_side_call_reasoning_off(explicit_effort)
-    if selected.off and explicit_effort != "none":
+    if selected.off and main_effort != "none":
         raise ProviderBoundaryContractError(
             "reasoning_off_unproven",
             "strict endpoint needs operator-confirmed REACT_REASONING_EFFORT=none for global reasoning-off")
@@ -556,6 +559,21 @@ def normalized_reasoning_effort(
     value = source.get("REACT_REASONING_EFFORT")
     effort = value.strip().lower() if isinstance(value, str) else None
     return effort or None
+
+
+def side_call_reasoning_effort(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the strict side-call override, inheriting the main effort if absent."""
+    source = os.environ if environ is None else environ
+    value = source.get(SIDE_CALL_REASONING_EFFORT_ENV)
+    if value is None:
+        return normalized_reasoning_effort(source)
+    effort = value.strip().lower()
+    if effort not in OPENAI_REASONING_EFFORTS:
+        raise ProviderBoundaryContractError(
+            "invalid_reasoning_effort",
+            f"{SIDE_CALL_REASONING_EFFORT_ENV} must be one of none|minimal|low|medium|high|xhigh|max",
+        )
+    return effort
 
 
 def reasoning_profile(

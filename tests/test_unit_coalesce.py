@@ -188,6 +188,17 @@ def coalesce_on(v2_on, monkeypatch):
     return v2_on
 
 
+@pytest.fixture(params=[False, True], ids=["spec-off", "spec-on"])
+def spec_obligations_active(request):
+    from kernel_tool_surface import SPEC_TASK_OBLIGATIONS
+
+    token = SPEC_TASK_OBLIGATIONS.set(request.param)
+    try:
+        yield request.param
+    finally:
+        SPEC_TASK_OBLIGATIONS.reset(token)
+
+
 def _coalesce():
     import unit_coalesce
     return unit_coalesce
@@ -688,38 +699,42 @@ def test_review_13_switch_is_sampled_once_per_gate(coalesce_on, monkeypatch):
 
 
 @pytest.mark.parametrize("setting", [None, "off", "on"])
-def test_review_04_host_test_command_proves_complete_gate(coalesce_on, monkeypatch, setting):
+def test_review_04_host_test_command_proves_complete_gate(coalesce_on, monkeypatch, setting,
+                                                         spec_obligations_active):
     """ON regression; OFF/unset cases are parity pins, expected to pass on the base."""
+    from kernel_original_tests import edited_check_paths
+    from probes import react_repair as react
+
     if setting is None:
         monkeypatch.delenv(COALESCE_ENV, raising=False)
     else:
         monkeypatch.setenv(COALESCE_ENV, setting)
-    source = Path(__file__).resolve().parents[1] / "src/stateframe/engine/probes/react_repair.py"
-    tree = ast.parse(source.read_text())
+    tree = ast.parse(Path(react.__file__).read_text())
     runner = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_tests_impl")
     block = next(n for n in ast.walk(runner) if isinstance(n, ast.Assign)
                  and any(isinstance(t, ast.Name) and t.id == "_cmd" for t in n.targets)
-                 and '"--no-header"' in ast.unparse(n).replace("'", '"'))
-    parent = next(n for n in ast.walk(runner) if hasattr(n, "body") and block in n.body)
-    start = parent.body.index(block)
-    nodes = []
-    for n in parent.body[start:]:
-        if isinstance(n, ast.ImportFrom) and n.module == "kernel_step_contract":
-            break
-        nodes.append(n)
-    code = compile(ast.Module(body=nodes, type_ignores=[]), "host-pytest-command", "exec")
+                 and any(isinstance(arg, ast.Constant) and arg.value == "--no-header"
+                         for arg in ast.walk(n.value)))
+    parent = next(n for n in ast.walk(runner) if isinstance(getattr(n, "body", None), list) and block in n.body)
+    start = next(i for i, n in enumerate(parent.body) if isinstance(n, ast.Assign)
+                 and ast.unparse(n.targets[0]) == "_spec_obligations_active")
+    end = next(i for i, n in enumerate(parent.body) if isinstance(n, ast.ImportFrom)
+               and n.module == "kernel_step_contract")
+    assert start < parent.body.index(block) < end
+    code = compile(ast.Module(body=parent.body[start:end], type_ignores=[]), "host-pytest-command", "exec")
     scope = {"executable": sys.executable, "root": coalesce_on, "targets": ["t.py"],
-             "kexpr": None, "_nearest_pytest_config_args": lambda *args: []}
+             "kexpr": None, "_nearest_pytest_config_args": lambda *args: [],
+             "_spec_obligations_enabled": react._spec_obligations_enabled,
+             "edited_check_paths": edited_check_paths}
     exec(code, scope)  # noqa: S102 -- execute only the trusted command construction, no subprocess
-    cmd = scope["_cmd"]
-    if setting == "on":
-        assert "-x" in cmd and "-q" not in cmd
-        assert "--maxfail=0" not in cmd and "--verbosity=1" in cmd
-    else:
-        assert cmd == [sys.executable, "-m", "pytest", "-x", "-q", "--no-header", "-p", "no:cacheprovider"]
+    prefix = [sys.executable, "-m", "pytest", "-x"]
+    suffix = ["--no-header", "-p", "no:cacheprovider"]
+    baseline_verbosity = "-vv" if spec_obligations_active else "-q"
+    active_verbosity = "--verbosity=1" if setting == "on" and not spec_obligations_active else baseline_verbosity
+    assert scope["_cmd"] == prefix + [active_verbosity] + suffix
     monkeypatch.delenv(v2.MODE_ENV, raising=False)
     exec(code, scope)  # noqa: S102 -- same trusted construction with the v2 switch off
-    assert scope["_cmd"] == [sys.executable, "-m", "pytest", "-x", "-q", "--no-header", "-p", "no:cacheprovider"]
+    assert scope["_cmd"] == prefix + [baseline_verbosity] + suffix
 
 
 @pytest.mark.parametrize("selector", ["-x", "-q", "test_a or test_b"])
@@ -1003,6 +1018,7 @@ def test_review_11_off_matches_baseline_recorded_request(v2_on, monkeypatch, set
 
 def test_coalescing_is_documented_as_experimental_and_default_off():
     from kernel_protocol_spec import _SWITCH_REFS
+
     from stateframe import runner
 
     switch = next(ref for ref in _SWITCH_REFS if ref.name == COALESCE_ENV)
@@ -1383,14 +1399,67 @@ def _r3_gate(bolt, root, observation, messages=None):
           "_unit_gate_observation": observation, "msgs": messages if messages is not None else []})
 
 
+@pytest.mark.usefixtures("spec_obligations_active")
+def test_review_04_spec_verbosity_needs_all_collected_cases(coalesce_on, monkeypatch):
+    from unit_gate_evidence import statuses
+
+    plan = _small_plan(("a",))
+    bolt = Bolt(plan)
+    monkeypatch.setattr(v2, "build_index", lambda *args: None)
+    (coalesce_on / "a.py").write_text("x=0\n")
+    (coalesce_on / "test_gate.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('case', ['one', 'two'])\ndef test_a(case): pass\n"
+    )
+    observe = _r3_runner(coalesce_on, bolt, monkeypatch)
+    first, second = "test_gate.py::test_a[one]", "test_gate.py::test_a[two]"
+
+    partial = observe(first)
+    partial_run, = partial.unit_gate_runs
+    assert partial_run.complete and partial_run.exit_code == 0
+    assert set(partial_run.collected or ()) == {first, second}
+    assert statuses(partial_run.stdout) == {first: True}
+    _r3_gate(bolt, coalesce_on, partial)
+    assert bolt.unit_index == 0 and not getattr(bolt, "unit_gate_passed", set())
+    assert [kind for _, kind, _ in bolt.events] == ["unit_gate_unobserved"]
+
+    complete = observe("test_gate.py")
+    complete_run, = complete.unit_gate_runs
+    assert complete_run.complete and complete_run.exit_code == 0
+    assert set(complete_run.collected or ()) == {first, second}
+    assert statuses(complete_run.stdout) == {first: True, second: True}
+    _r3_gate(bolt, coalesce_on, complete)
+    assert bolt.unit_index == 1 and bolt.unit_gate_passed == {plan.units[0].unit_id}
+    assert [kind for _, kind, _ in bolt.events] == ["unit_gate_unobserved", "unit_gate_pass"]
+
+
 @pytest.mark.parametrize("notice_kind", ["merge", "escalate"])
 @pytest.mark.parametrize("scoped", [False, True])
 def test_r3_p1_1_n5_n7_notice_preserves_native_exchange(coalesce_on, monkeypatch, notice_kind, scoped):
-    import kernel_stateframe_framefit5 as framefit
-    from kernel_stateframe_framefit5 import latest_complete_tool_exchange
+    from kernel_public_evidence import render_scoped_check_truth
+    from kernel_stateframe_f4 import state_message
+    from kernel_stateframe_framefit5 import (
+        SCHEMA,
+        has_framefit5_state,
+        latest_complete_tool_exchange,
+    )
     from probes import react_repair as react
-    if scoped:
-        monkeypatch.setattr(framefit, "has_framefit5_state", lambda messages: True)
+
+    # Match the native reply call inside msgs.append, including its conditional wrapper.
+    tree = ast.parse(Path(react.__file__).read_text())
+    [(parent, end)] = [
+        (node, i) for node in ast.walk(tree) if isinstance(getattr(node, "body", None), list)
+        for i, stmt in enumerate(node.body)
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+        and ast.unparse(stmt.value.func) == "msgs.append"
+        and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "_tool_reply_for_call"
+                and [ast.unparse(arg) for arg in call.args] == ["msgs", "tool_call_id", "delivered_obs"]
+                for call in ast.walk(stmt.value))
+    ]
+    start = next(i for i, stmt in enumerate(parent.body[:end])
+                 if isinstance(stmt, ast.Assign) and ast.unparse(stmt) == "delivered_obs = obs")
+    delivery = compile(ast.Module(body=parent.body[start:end + 1], type_ignores=[]),
+                       "production-tool-delivery", "exec")
+
     bolt = Bolt(_small_plan(("a", "b")))
     bolt.unit_plan = replace(bolt.unit_plan, units=(bolt.unit_plan.units[0],
                              replace(bolt.unit_plan.units[1], gate_tests=("test_a",))))
@@ -1402,40 +1471,50 @@ def test_r3_p1_1_n5_n7_notice_preserves_native_exchange(coalesce_on, monkeypatch
         (coalesce_on / path).write_text("x=0\n")
     v2.seed_coalesce(bolt, coalesce_on)
     if notice_kind == "escalate":
-        # The existing merged-unit allowance escalates on its next exhausted gate.
+        # Exhausting the plan's merge cap produces an escalation on the same red gate.
         bolt.unit_plan = replace(bolt.unit_plan, coalesce_events=2)
     messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "Task: repair"}]
+    if scoped:
+        messages.append(state_message({"state": {"framefit5": {"schema": SCHEMA, "mode": "FRAME_ONLY"}}}))
+    assert has_framefit5_state(messages) is scoped
+    prefix_length = len(messages)
     prefix = json.dumps(messages)
-    from kernel_public_evidence import render_scoped_check_truth
     selectors = ("test_gate.py::test_a", "test_gate.py::test_b")
-    scope_line = render_scoped_check_truth(selectors, selectors[:1], {selectors[0]: 1}) if scoped else None
+    target = selectors[0] if scoped else "test_gate.py"
+    event = "unit_coalesce" if notice_kind == "merge" else "unit_coalesce_escalate"
     for i in (1, 2):
-        messages.append({"role": "assistant", "content": None, "tool_calls": [
-            {"id": f"test{i}", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}}]})
+        call_id = f"test{i}"
+        assistant = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": call_id, "type": "function", "function":
+                {"name": "run_tests", "arguments": json.dumps({"target": target})}}]}
+        messages.append(assistant)
         (coalesce_on / "b.py").write_text(f"x={i}\n")
-        observation = observe("test_gate.py")
+        observation = observe(target)
+        assert bolt.last_test_exit == 1
         _r3_gate(bolt, coalesce_on, observation, messages)
-        # Execute the actual fallthrough delivery statements, including any notice enrichment.
-        tree = ast.parse(Path(react.__file__).read_text())
-        append = next(n for n in ast.walk(tree) if isinstance(n, ast.Expr)
-                      and isinstance(n.value, ast.Call)
-                      and ast.unparse(n).startswith("msgs.append(_tool_reply_for_call(msgs, tool_call_id, delivered_obs)"))
-        parent = next(n for n in ast.walk(tree) if isinstance(getattr(n, "body", None), list)
-                      and append in n.body)
-        start = next(j for j, n in enumerate(parent.body)
-                     if isinstance(n, ast.Assign) and ast.unparse(n) == "delivered_obs = obs")
-        end = parent.body.index(append)
-        delivered_observation = str(observation) + "\n" + scope_line if scope_line else observation
-        exec(compile(ast.Module(body=parent.body[start:end + 1], type_ignores=[]), "production-tool-delivery", "exec"),  # noqa: S102
-             {"bolt": bolt, "obs": delivered_observation, "msgs": messages, "line": "test test_gate.py",
-              "_scope_truth_line": scope_line,
-              "tool_call_id": f"test{i}", "_tool_reply_for_call": react._tool_reply_for_call})
-        assert latest_complete_tool_exchange(messages) is not None
+        assert messages[-1] is assistant and latest_complete_tool_exchange(messages) is None
+        assert [kind for _, kind, _ in bolt.events].count(event) == i - 1
+        pending = getattr(bolt, "unit_plan_refresh", None)
+        assert bool(pending) is (i == 2)
+        scope_line = (render_scoped_check_truth(selectors, (target,), exit_code=bolt.last_test_exit)
+                      if scoped else None)
+        assert bool(scope_line) is scoped
+        obs = react._render_scoped_delivery(observation, scope_line) if scope_line else observation
+        exec(delivery, {"bolt": bolt, "obs": obs, "msgs": messages, "line": f"test {target}",  # noqa: S102
+                        "_scope_truth_line": scope_line, "_pytest_note": "", "_check_causes": [],
+                        "_str_replace_applied": False, "_ToolReplyOutcome": react._ToolReplyOutcome,
+                        "tool_call_id": call_id, "_tool_reply_for_call": react._tool_reply_for_call})
+        reply = messages[-1]
+        assert len(messages) == prefix_length + i * 2
+        assert reply["role"] == "tool" and reply["tool_call_id"] == call_id
+        assert latest_complete_tool_exchange(messages) == (assistant, reply)
+        if pending:
+            assert reply["content"].count(pending) == 1
+        assert getattr(bolt, "unit_plan_refresh", None) is None
         if scope_line:
-            assert messages[-1]["content"].endswith("\n" + scope_line)
-            assert messages[-1]["content"].count(scope_line) == 1
-    assert json.dumps(messages[:2]) == prefix
-    assert messages[-1]["role"] == "tool"
+            assert reply["content"].endswith("\n" + scope_line)
+            assert reply["content"].count(scope_line) == 1
+    assert json.dumps(messages[:prefix_length]) == prefix
     expected = "supersedes digest" if notice_kind == "merge" else "stop retrying this unit"
     assert expected in messages[-1]["content"]
 
@@ -2045,7 +2124,7 @@ def test_r5_p1_2_unowned_inputs_revoke_real_derived_pass(coalesce_on, monkeypatc
         "test_gate.py": "from a import a\nfrom b import b\ndef test_a(): assert a()\ndef test_b(): assert b()\n",
     })
     plan = v2.derive_with_index({"repo": "build", "msg": "Implement a and b",
-                                 "test_src": (coalesce_on / "test_gate.py").read_text(),
+                                 "public_tests": {"test_gate.py": (coalesce_on / "test_gate.py").read_text()},
                                  "public_gate_paths": ["test_gate.py"]}, coalesce_on)
     assert plan is not None
     a = next(unit for unit in plan.units if unit.symbol == "a")
@@ -2125,7 +2204,8 @@ def test_r5_p1_4_large_plan_fits_real_frame_and_resume(coalesce_on, monkeypatch)
     tests = tests.replace("assert f0()", "assert " + " and ".join(f"f{i}()" for i in range(v2.MAX_UNITS)))
     tests = "\n".join(f"from p{i} import f{i}" for i in range(1, v2.MAX_UNITS)) + "\n" + tests
     _plant(coalesce_on, {**files, "test_gate.py": tests})
-    plan = v2.derive_with_index({"repo": "build", "msg": "Implement all functions", "test_src": tests,
+    plan = v2.derive_with_index({"repo": "build", "msg": "Implement all functions",
+                                 "public_tests": {"test_gate.py": tests},
                                  "public_gate_paths": ["test_gate.py"]}, coalesce_on)
     assert plan is not None and len(plan.units) == v2.MAX_UNITS
     assert all(len(unit.gate_tests) == 300 for unit in plan.units)

@@ -3,25 +3,29 @@
 from __future__ import annotations
 
 import ast
-import dataclasses
+import gzip
+import io
 import json
 import os
+import re
 import subprocess
 import sys
-import re
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from _stateframe_home import isolated_stateframe_home
+from tools.pinned_tree import pinned_tree
 
 from stateframe import profiles, runner
 from stateframe.config import catalog
 from stateframe.config.resolver import (
-    REASONING_BUDGET_SETTINGS, ConfigError, resolve, resolve_for_run,
+    REASONING_BUDGET_SETTINGS,
+    ConfigError,
+    resolve,
+    resolve_for_run,
 )
-from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 KEY = "reasoning_budget_tokens"
@@ -79,7 +83,7 @@ def test_reasoning_budget_key_and_only_reader():
                              if isinstance(target, ast.Subscript))
                 names = [target.id for target in targets if isinstance(target, ast.Name)]
                 optional = isinstance(node.value, ast.Constant) and node.value.value is None
-                if not optional and any(re.search(r"(?:think(?:ing)?|reasoning).*budget", name, re.I)
+                if not optional and any(re.search(r"(?:think(?:ing)?|reasoning).*budget", name, re.IGNORECASE)
                                         and not name.endswith(("_KEY", "_ENV", "_FLAG")) for name in names):
                     pairs.append((ast.Constant(KEY), node.value))
             for key, value in pairs:
@@ -180,27 +184,55 @@ def test_equal_numeric_budgets_do_not_conflict():
     assert record == {"source": "cli", "value": 1024, "conflicts": []}
 
 
-def _serve_with_design_reply(script):
+def _budget_request_role(body):
+    tools = [tool["function"]["name"] for tool in body.get("tools", [])]
+    if tools == ["spec_obligations_answer"]:
+        return "spec"
+    if tools == ["decide2_answer"]:
+        return "witness"
+    if "read" in tools:
+        return "solver"
+    if not tools:
+        prompt = body["messages"][0]["content"]
+        if "BIND_QUANTITY" in prompt and body.get("response_format") == {"type": "json_object"}:
+            return "bind_quantity"
+        if "For each numbered clause of the task, write the design" in prompt:
+            return "design"
+    raise AssertionError(f"Unexpected budget test request: {tools}")
+
+
+def _serve_budget_script(script):
     from stateframe.scripted_endpoint import make_handler
 
-    next_call = script.next_call
-
-    def respond(offered):
-        return next_call(offered) if offered else {"tool": "test_design_reply"}
-
-    script.next_call = respond
-
     class Handler(make_handler(script)):
-        def _send(self, code, payload):
-            if code == 200 and isinstance(payload, dict) and payload.get("object") == "chat.completion":
-                choice = payload["choices"][0]
-                calls = choice["message"].get("tool_calls", [])
-                if calls and calls[0]["function"]["name"] == "test_design_reply":
-                    bind_quantity = script.requests[-1].get("response_format") == {"type": "json_object"}
-                    content = '{"status":"UNKNOWN"}' if bind_quantity else "Read the starter and preserve its API."
-                    choice["message"] = {"role": "assistant", "content": content}
-                    choice["finish_reason"] = "stop"
-            return super()._send(code, payload)
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path.rstrip("/") == "/v1/chat/completions":
+                decoded = gzip.decompress(raw) if self.headers.get("Content-Encoding") == "gzip" else raw
+                body = json.loads(decoded)
+                if not body.get("tools"):
+                    with script.lock:
+                        script.requests.append(body)
+                        script.request_bytes.append(decoded)
+                        request_number = len(script.requests)
+                    role = _budget_request_role(body)
+                    content = ('{"status":"UNKNOWN"}' if role == "bind_quantity"
+                               else "Read the starter and preserve its API.")
+                    self._send(200, {
+                        "id": f"chatcmpl-side-{request_number}",
+                        "object": "chat.completion",
+                        "model": script.model,
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant", "content": content}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 16, "total_tokens": 116},
+                    })
+                    return
+            connection = self.rfile
+            try:
+                self.rfile = io.BytesIO(raw)
+                super().do_POST()
+            finally:
+                self.rfile = connection
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -214,7 +246,10 @@ def _field_bytes(requests):
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize("configured", ["default", "solver", "design", "spec", "witness", "bind_quantity"])
+@pytest.mark.parametrize("configured", [
+    "default", "solver", "design", "spec", "witness", "bind_quantity",
+    "witness_before_green", "witness_after_green",
+])
 def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
         tmp_path, tmp_path_factory, monkeypatch, configured):
     import enginecheck
@@ -225,15 +260,23 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
     def serve(script):
         requests.append((script.requests, script.request_bytes))
         script.slots = [65_536]
-        return _serve_with_design_reply(script)
+        return _serve_budget_script(script)
 
     monkeypatch.setattr(enginecheck, "serve", serve)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "stateframe-home"))
-    budget_key = KEY if configured == "solver" else f"{configured}_reasoning_budget_tokens"
-    profile = _profile(tmp_path / "design.json", STATEFRAME_DESIGN_CALL="on", STATEFRAME_BIND_QUANTITY="on")
+    before_green = configured == "witness_before_green"
+    after_green = configured == "witness_after_green"
+    decoupled = before_green or after_green
+    configured_role = "witness" if decoupled else configured
+    budget_key = KEY if configured_role == "solver" else f"{configured_role}_reasoning_budget_tokens"
+    switches = {"STATEFRAME_DESIGN_CALL": "on", "STATEFRAME_BIND_QUANTITY": "on"}
+    if not decoupled:
+        # The coupled rail still supports immediate witness authoring when forced on.
+        switches["STATEFRAME_SPEC_OBLIGATIONS"] = "on"
+    profile = _profile(tmp_path / "profile.json", **switches)
     requirements = ("Return retry delays as whole milliseconds (1000 milliseconds per second).", "Reject negative delays with ValueError.")
     public_tests = (
         "import pytest\nfrom retry import retry_delay\n\n"
@@ -245,72 +288,88 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
         "check": f"Run test_O{number} in tests/test_retry.py.", "files": ["retry.py"],
         "depends_on": [], "source": {"quote": requirement, "clause": "intro"},
     } for number, requirement in enumerate(requirements, 1)]
+    starter = "def retry_delay(seconds):\n    return seconds\n"
+    steps = [{"tool": "spec_obligations_answer", "arguments": {"obligations": obligations}}]
+    if after_green:
+        steps.append({"tool": "str_replace", "arguments": {
+            "path": "retry.py", "old_str": starter.strip(),
+            "new_str": "def retry_delay(seconds):\n    if seconds < 0:\n"
+                       "        raise ValueError('negative delay')\n    return round(seconds * 1000)",
+        }})
+    if not before_green:
+        steps.append({"tool": "decide2_answer", "arguments": {
+            "source": public_tests.replace("1.5", "3.25").replace("1500", "3250").replace("-1", "-0.25"),
+        }})
+    steps.append({"tool": "read", "arguments": {"path": "retry.py"}})
     scenario = Scenario(
         files={
-            "retry.py": b"def retry_delay(seconds):\n    return seconds\n",
+            "retry.py": starter.encode(),
             "tests/test_retry.py": public_tests.encode(),
         },
         task=" ".join(requirements),
-        steps=[
-            {"tool": "spec_obligations_answer", "arguments": {"obligations": obligations}},
-            {"tool": "decide2_answer", "arguments": {
-                "source": public_tests.replace("1.5", "3.25").replace("1500", "3250").replace("-1", "-0.25"),
-            }},
-            {"tool": "read", "arguments": {"path": "retry.py"}},
-        ],
-        max_turns=1,
+        steps=steps,
+        max_turns=2 if after_green else 1,
         cli_args=("--profile", str(profile), "--check", "tests/test_retry.py", "--no-run-environment", "--slot", "0"),
     )
-    baseline_root = pinned_tree("c1a2161d", tmp_path_factory)
-    # The pinned engine refuses switches it predates, so its run uses its own shipped profile.
-    base_profile = _profile(tmp_path / "design-base.json", tree=baseline_root,
-                            STATEFRAME_DESIGN_CALL="on", STATEFRAME_BIND_QUANTITY="on")
-    base_args = tuple(str(base_profile) if arg == str(profile) else arg for arg in scenario.cli_args)
-    with monkeypatch.context() as base:
-        base.setattr(enginecheck, "ROOT", baseline_root)
-        baseline = enginecheck.run(dataclasses.replace(scenario, cli_args=base_args),
-                                   tmp_path / "baseline")
-
+    default_values = {"design": 4096, "spec": None, "witness": None, "solver": 4096, "bind_quantity": 1024}
     if configured != "default":
         config = home / ".config/stateframe/config.toml"
         config.parent.mkdir(parents=True)
-        budget = 1024 if configured in {"solver", "design"} else 768
+        budget = 768
         config.write_text(f"[model]\n{budget_key} = {budget}\n")
         config.chmod(0o600)
     trace = enginecheck.run(scenario, tmp_path / "current")
 
-    def kind(body):
-        tools = [tool["function"]["name"] for tool in body.get("tools", [])]
-        if not tools:
-            if "BIND_QUANTITY" in body["messages"][0]["content"]:
-                return "bind_quantity"
-            return "design"
-        if tools == ["spec_obligations_answer"]:
-            return "spec"
-        if tools == ["decide2_answer"]:
-            return "witness"
-        assert "read" in tools, tools
-        return "solver"
-
-    kinds = [kind(body) for body in trace.request_json]
-    assert set(kinds) == {"design", "spec", "witness", "solver", "bind_quantity"}
-    assert kinds == [kind(body) for body in baseline.request_json]
-    (base_json, base_bytes), (current_json, current_bytes) = requests
-    assert (base_json, current_json) == (baseline.request_json, trace.request_json)
+    [(current_json, current_bytes)] = requests
+    assert current_json == trace.request_json
+    kinds = [_budget_request_role(body) for body in current_json]
+    expected_values = default_values.copy()
+    if before_green:
+        # Extraction still sends on the shipped rail, but a red starter and a read cannot start authorship.
+        del expected_values["witness"]
+        assert not any(event["kind"] == "witness_authoring_started" for event in trace.events)
+    elif configured != "default":
+        expected_values[configured_role] = budget
+    expected_roles = list(expected_values)
+    if after_green:
+        expected_roles.append("solver")
+        assert kinds[-3:] == ["solver", "witness", "solver"]
+        authoring_start, = (index for index, event in enumerate(trace.events)
+                            if event["kind"] == "witness_authoring_started")
+        assert any(event["kind"] == "test_subprocess_completed" and event["exit_code"] == 0
+                   and event["selectors"] == ["tests/test_retry.py"]
+                   for event in trace.events[:authoring_start])
+    assert sorted(kinds) == sorted(expected_roles)
     assert any(event["kind"] == "design_call" and not event["cached"] for event in trace.events)
-    baseline_fields = _field_bytes(base_bytes)
-    expected_values = {call: body.get(KEY) for call, body in zip(kinds, base_json, strict=True)}
-    assert expected_values == {"design": 4096, "spec": None, "witness": None, "solver": 4096,
-                               "bind_quantity": 1024}
-    if configured != "default":
-        expected_values[configured] = budget
-    for call, body, original, actual in zip(kinds, current_json, baseline_fields, _field_bytes(current_bytes),
-                                            strict=True):
-        assert body.get(KEY) == expected_values[call]
-        if call != configured:
-            assert actual == original
+    actual_fields = _field_bytes(current_bytes)
+    for role, body, field in zip(kinds, current_json, actual_fields, strict=True):
+        expected = expected_values[role]
+        if expected is None:
+            assert KEY not in body and field is None
+        else:
+            assert body[KEY] == expected
+            assert field is not None and json.loads(b"{" + field + b"}") == {KEY: expected}
+
+    if configured == "default":
+        from dataclasses import replace
+
+        baseline_root = pinned_tree("c1a2161d", tmp_path_factory)
+        # The historical engine only accepts switches present in its own profile.
+        base_profile = _profile(tmp_path / "base.json", tree=baseline_root, **switches)
+        base_args = tuple(str(base_profile) if arg == str(profile) else arg for arg in scenario.cli_args)
+        # Isolate the historical arm from the current arm's populated design cache.
+        monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "baseline-stateframe-home"))
+        baseline = enginecheck.run(replace(scenario, cli_args=base_args), tmp_path / "baseline",
+                                   source_root=baseline_root)
+        base_json, base_bytes = requests[1]
+        assert base_json == baseline.request_json
+        assert kinds == [_budget_request_role(body) for body in base_json]
+        assert actual_fields == _field_bytes(base_bytes)
 
     spec = json.loads((trace.run_dir / "spec.json").read_text())
+    if decoupled:
+        assert spec["environment"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
+        assert spec["environment"]["STATEFRAME_WITNESS_DECOUPLED"] == "on"
     records = spec["reasoning_budgets"]
     assert set(records) == REASONING_BUDGET_SETTINGS.keys()
     assert spec["reasoning_budget"] == records[KEY]
@@ -452,7 +511,7 @@ def _budget_wire_cases():
     with patch.object(kernel_public_review, "RequestCapture", ReviewCapture):
         review._model([], "public_review", "", "")
 
-    for name in ("summary", "turtle", "fresh_eyes", "public_identifier_slot"):
+    for name in ("summary", "turtle", "public_identifier_slot"):
         save_case(name, {"max_tokens": 1024})
 
     class SelfPlanCaptured(RuntimeError):
@@ -548,7 +607,7 @@ def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
 
 @pytest.mark.parametrize("call", [
     "design", "decide2_micro", "decide2_work", "bind_quantity", "spec", "witness",
-    "public_review", "plain", "summary", "turtle", "fresh_eyes", "public_identifier_slot",
+    "public_review", "plain", "summary", "turtle", "public_identifier_slot",
     "self_plan", "plan_observation",
     "long_horizon",
 ])

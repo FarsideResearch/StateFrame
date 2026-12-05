@@ -459,7 +459,10 @@ def _normalize_row(row: Mapping[str, object]) -> dict[str, object]:
 
     public_tests = row.get("public_tests")
     if public_tests is None:
-        test_source = row.get("test_src")
+        from build_test_path import mark_legacy_build_test_source
+        from kernel_public_evidence import public_test_source
+
+        test_source = public_test_source(mark_legacy_build_test_source(dict(row)))
         if not isinstance(test_source, str):
             public_tests = []
         else:

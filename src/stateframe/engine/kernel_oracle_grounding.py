@@ -719,6 +719,8 @@ def _text_values(value: object, *, include_contract: bool = True, _seen: set[int
     result: list[str] = []
     if isinstance(value, Mapping):
         for key in _TEXT_KEYS:
+            if key == "test_src" and value.get("test_src_public") is not True:
+                continue
             child = value.get(key)
             if isinstance(child, str) and child.strip():
                 result.append(child)
@@ -738,13 +740,33 @@ def _text_values(value: object, *, include_contract: bool = True, _seen: set[int
     return []
 
 
+def _public_structure(value: object, active: set[int]) -> object:
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+    identity = id(value)
+    if identity in active:
+        return None
+    active.add(identity)
+    try:
+        if isinstance(value, Mapping):
+            private = {"oracle_test_src"}
+            if value.get("test_src_public") is not True:
+                private.add("test_src")
+            return {key: _public_structure(item, active) for key, item in value.items()
+                    if key not in private}
+        return [_public_structure(item, active) for item in value]
+    finally:
+        active.remove(identity)
+
+
 def _explicit_public_repr(value: object) -> str:
-    """Render an explicitly supplied API/contract object as searchable text."""
+    """Render structured public evidence as searchable text."""
     if isinstance(value, (Mapping, list, tuple, set)):
+        public = _public_structure(value, set())
         try:
-            return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+            return json.dumps(public, sort_keys=True, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
-            return str(value)
+            return str(public)
     return ""
 
 

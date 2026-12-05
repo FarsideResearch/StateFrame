@@ -49,7 +49,24 @@ def test_on_appends_note_to_live_and_baseline_prefix(tmp_path, monkeypatch):
     assert len(msgs) == len(base) == 2                      # folded into the task, no new user row
     assert msgs[1]["content"] == expected and base[1]["content"] == expected and msgs[1] is not base[1]
     assert seen["issue"] == "1. do x"
+    assert seen["model"] == "m"
     assert 0 < seen["max_tokens"] <= design_call.DEFAULT_MAX_TOKENS
+
+
+def test_design_uses_configured_model_when_runtime_has_no_model(tmp_path, monkeypatch):
+    monkeypatch.setenv(design_call.SWITCH, "on")
+    monkeypatch.setattr(react_repair, "MODEL", "configured-cli-model")
+    measurement = SimpleNamespace(journal=Journal(), owner=None, snapshot_id="s")
+    seen = {}
+
+    def observe_design(issue, root, provider, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(design_call, "run", observe_design)
+    msgs, base = _carriers()
+    react_repair._run_design_call({"msg": "Task"}, tmp_path, "", msgs, base,
+                                 measurement, "http://127.0.0.1", "")
+    assert seen["model"] == "configured-cli-model"
 
 
 def test_failed_call_leaves_prefix_unchanged(tmp_path, monkeypatch):

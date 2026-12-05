@@ -106,3 +106,13 @@ def test_framefit5_does_not_treat_a_read_lockout_message_as_a_host_panel():
         "_request_budget_section": "stage_evidence",
     }
     assert _is_framefit5_host_context_panel(message) is False
+
+
+def test_fresh_eyes_is_retired_not_refused(journal):
+    """A profile left with the removed fresh-eyes key is ignored with a journal row, never refused."""
+    name = "STATEFRAME_FRESH_EYES"
+    assert name in registry.RETIRED_SWITCHES
+    detail = registry.enforce_stateframe_switch_registry({name: "on"}, journal=journal)
+    assert detail["unknown_switches"] == []
+    assert detail["retired_switches"] == [name]
+    assert [kind for kind, _ in journal.rows] == ["retired_switch_ignored"]

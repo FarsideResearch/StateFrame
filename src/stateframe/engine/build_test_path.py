@@ -135,4 +135,15 @@ def resolve_build_test_path(row: Mapping[str, object], fn: str | None = None) ->
     )
 
 
-__all__ = ["resolve_build_test_path"]
+def mark_legacy_build_test_source(row: dict) -> dict:
+    """Label the public spec shipped by the legacy single-file build format."""
+    if (row.get("repo") == "build" and not row.get("source_dataset")
+            and "oracle_test_src" not in row and "test_src_public" not in row
+            and row.get("files") is None
+            and isinstance(row.get("fn"), str)
+            and "test_src" in row and isinstance(row["test_src"], str)):
+        return {**row, "test_src_public": True, "public_test_path": resolve_build_test_path(row)}
+    return row
+
+
+__all__ = ["mark_legacy_build_test_source", "resolve_build_test_path"]

@@ -2048,6 +2048,8 @@ def _oracle_assessment_context(spec: ObligationSpec, definition: object, *,
                                sources: object = None,
                                public_context: object = None) -> dict[str, object]:
     """Resolve one authoritative public context, with clause as last fallback."""
+    from kernel_public_evidence import public_test_source
+
     spec_provenance = spec.provenance if isinstance(spec.provenance, Mapping) else {}
     definition_provenance = (
         definition.provenance if isinstance(definition, CheckDefinition)
@@ -2073,6 +2075,12 @@ def _oracle_assessment_context(spec: ObligationSpec, definition: object, *,
     )
     if authoritative_ticket is None:
         authoritative_ticket = spec.clause
+    public_sources = choose(sources, "sources", "public_sources", "public_tests")
+    if public_sources is None:
+        for container in (context, spec_provenance, definition_provenance):
+            public_sources = public_test_source(container)
+            if public_sources is not None:
+                break
     return {
         "ticket": authoritative_ticket,
         "ledger": choose(ledger, "ledger", "requirements_ledger"),
@@ -2081,8 +2089,7 @@ def _oracle_assessment_context(spec: ObligationSpec, definition: object, *,
             public_contract if public_contract is not None else contract,
             "public_contract", "repo_contract", "contract",
         ),
-        "sources": choose(sources, "sources", "public_sources", "public_tests",
-                           "public_test_source", "public_test_src", "test_source", "test_src"),
+        "sources": public_sources,
     }
 
 

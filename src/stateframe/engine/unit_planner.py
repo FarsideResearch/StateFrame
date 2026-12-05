@@ -1,7 +1,7 @@
 """Deterministic unit sequencing for single-file build tasks.
 
 The planner is deliberately an adapter, not an execution engine.  It reads the task's
-specification and test source, uses the test AST as the only dependency evidence, and
+specification and public test sources, uses their ASTs as the only dependency evidence, and
 returns an immutable plan that a dispatcher can carry across context trims.
 
 Cross-unit tests belong to every unit they exercise.  That overlap is intentional: a
@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Mapping
@@ -52,12 +53,14 @@ def _text(value: object, field: str) -> str:
     return value
 
 
-def _task_id(row: Mapping[str, object]) -> str:
+def _task_id(row: Mapping[str, object], sources: dict[str, str]) -> str:
     for key in ("sha", "provenance_sha", "task_id", "fn"):
         value = row.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
-    return _digest({"spec": row.get("msg", row.get("spec", "")), "test_src": row.get("test_src", "")})
+    # Keep the historical digest basis for a single public test file.
+    source_identity = sources if len(sources) > 1 else next(iter(sources.values()), "")
+    return _digest({"spec": row.get("msg", row.get("spec", "")), "test_src": source_identity})
 
 
 def _source_path(row: Mapping[str, object]) -> str:
@@ -130,11 +133,31 @@ def _referenced_symbols(
     return frozenset(symbols)
 
 
-def _test_functions(tree: ast.Module) -> tuple[ast.AST, ...]:
+def _test_functions(tree: ast.Module) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]:
     return tuple(
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
     )
+
+
+def _public_test_modules(
+    sources: Mapping[str, str],
+) -> Iterator[tuple[ast.Module, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]]]:
+    if not sources:
+        raise ValueError("unit planner requires public test source")
+    seen_tests: set[str] = set()
+    for path, source in sorted(sources.items()):
+        try:
+            tree = ast.parse(source, filename=path)
+        except SyntaxError as exc:
+            raise ValueError(f"unit planner cannot parse public test source: {exc.msg}") from exc
+        tests = _test_functions(tree)
+        names = {test.name for test in tests}
+        # Unit gates use bare test names, so they cannot distinguish cross-file duplicates.
+        if names & seen_tests:
+            raise ValueError("unit planner requires distinct public test names across files")
+        seen_tests.update(names)
+        yield tree, tests
 
 
 def _symbol_kinds(spec: str) -> Mapping[str, str]:
@@ -243,12 +266,13 @@ class UnitPlan:
 
 def derive_unit_plan(row: Mapping[str, object], *, joint_handoffs: bool = False) -> UnitPlan:
     """Derive a stable dependency-ordered plan from one build-task row."""
-    from kernel_public_evidence import declared_public_check_paths
+    from kernel_public_evidence import declared_public_check_paths, public_test_sources
 
     public_gate_paths = tuple(declared_public_check_paths(dict(row)) or ())
+    sources = public_test_sources(row)
     target = str(row.get("fn") or "").strip()
     if not target:
-        task_id = _task_id(row)
+        task_id = _task_id(row, sources)
         source_path = _source_path(row)
         plan_basis = {
             "schema": SCHEMA,
@@ -269,26 +293,21 @@ def derive_unit_plan(row: Mapping[str, object], *, joint_handoffs: bool = False)
             public_gate_paths=public_gate_paths,
         )
     spec = _text(row.get("msg", row.get("spec", "")), "spec")
-    test_src = _text(row.get("test_src", ""), "test_src")
-    try:
-        tree = ast.parse(test_src, filename="<unit-planner-test-src>")
-    except SyntaxError as exc:
-        raise ValueError(f"unit planner cannot parse test_src: {exc.msg}") from exc
-
-    imported = _imported_symbols(tree, spec, target)
-    if not imported:
+    source_order: dict[str, None] = {}
+    test_refs: dict[str, frozenset[str]] = {}
+    for tree, tests in _public_test_modules(sources):
+        aliases = dict(_imported_symbols(tree, spec, target))
+        source_order.update(dict.fromkeys(aliases.values()))
+        local_functions = _local_functions(tree)
+        test_refs.update({
+            test.name: _referenced_symbols(test, local_functions, aliases)
+            for test in tests
+        })
+    if not source_order:
         raise ValueError("unit planner found no spec-named imported class/function")
-    aliases = dict(imported)
-    local_functions = _local_functions(tree)
-    tests = _test_functions(tree)
-    if not tests:
+    if not test_refs:
         raise ValueError("unit planner found no test functions")
 
-    test_refs = {
-        node.name: _referenced_symbols(node, local_functions, aliases)
-        for node in tests
-    }
-    source_order = tuple(source_name for _, source_name in imported)
     exercised = tuple(
         source_name for source_name in source_order
         if any(source_name in refs for refs in test_refs.values())
@@ -309,7 +328,7 @@ def derive_unit_plan(row: Mapping[str, object], *, joint_handoffs: bool = False)
     }
     ordered = _topological_order(exercised, references, coverage)
     kinds = _symbol_kinds(spec)
-    task_id = _task_id(row)
+    task_id = _task_id(row, sources)
     units: list[PlannedUnit] = []
     for index, symbol in enumerate(ordered):
         gate_tests = tuple(

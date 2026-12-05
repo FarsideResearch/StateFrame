@@ -1039,12 +1039,17 @@ def _build_test_path(row: Mapping[str, object], fn: str | None = None) -> str | 
 
 def _materialize_build_test(root: pathlib.Path, row: Mapping[str, object],
                             fn: str) -> str | None:
+    from kernel_public_evidence import public_test_source
+
     relative = _build_test_path(row, fn)
     if relative is None:
         return None
+    source = public_test_source(row)
+    if not isinstance(source, str):
+        raise ValueError("build task requires inline public test source")
     destination = root / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(row["test_src"])
+    destination.write_text(source, encoding="utf-8")
     legacy = root / "tests" / f"test_{fn.strip('_')}_build.py"
     if (legacy != destination and legacy.is_file()
             and legacy.resolve() != destination.resolve()):
@@ -1055,11 +1060,46 @@ def _materialize_build_test(root: pathlib.Path, row: Mapping[str, object],
 def _public_check_ids(row: Mapping[str, object], fn: str) -> list[str]:
     if row.get("runner_kind") == "generic":
         return []
+    if row.get("source_dataset") and row.get("base_commit"):
+        from kernel_public_evidence import declared_public_check_paths
+        return declared_public_check_paths(dict(row)) or []
     build_path = _build_test_path(row, fn)
     if build_path:
         return [build_path]
     from check_selection import fail_to_pass_ids
     return fail_to_pass_ids(row) or []
+
+
+def _strict_worker_task_row(row: Mapping[str, object]) -> dict:
+    excluded = {
+        "fixed_src", "test_patch", "_oracle_preflight", "oracle_test_src",
+        "FAIL_TO_PASS", "PASS_TO_PASS", "fail_to_pass", "pass_to_pass",
+    }
+    if row.get("test_src_public") is not True:
+        excluded.add("test_src")
+    return {key: value for key, value in row.items() if key not in excluded}
+
+
+def _materialize_external_parent(root: pathlib.Path, row: Mapping[str, object]) -> pathlib.Path:
+    from check_selection import _swebench_path, _swebench_workspace
+
+    base = _swebench_workspace(row) / "base"
+    runner_path = row.get("test_path")
+    runner = _swebench_path(base, runner_path, "runner") if isinstance(runner_path, str) else None
+    default_ignore = shutil.ignore_patterns("__pycache__", ".git", ".*")
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        excluded = default_ignore(directory, names)
+        # Adapter verification can leave the grader's runner in the cached base.
+        if runner is not None and pathlib.Path(directory) == runner.parent:
+            excluded.add(runner.name)
+        return excluded
+
+    shutil.copytree(base, root, ignore=ignore)
+    target = _swebench_path(root, row["path"], "source")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(row["parent_src"], encoding="utf-8")
+    return target
 
 
 def norm(src):
@@ -1175,6 +1215,9 @@ class FileSet:
             # Legacy rows may only provide test_src; the single-file path keeps
             # its historical materialization route below.
             pass
+        if not public_tests and row.get("public_tests") == {} and row.get("test_path") == "":
+            # An older child row uses a blank path to record a skipped public test.
+            public_tests[""] = ""
         return cls(True, parent, fixed, changed, entry_path, entry_fn, public_tests, new_entry)
 
     @property
@@ -8472,6 +8515,33 @@ def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: in
     response = provider(body, side_call_contract=Decide2SideCallContract(decision_id, tool_name=name))
     if isinstance(response, str):
         return response
+    text = _spec_side_call_text(response)
+    if _side_call_finish_reason(response) == "length":
+        # A cut tool call is partial JSON; the extractor journals it and grows the budget.
+        from kernel_spec_obligations import ExtractionReply
+
+        return ExtractionReply(text, "length", _side_call_completion_tokens(response))
+    return text
+
+
+def _side_call_finish_reason(response: object) -> str | None:
+    if not isinstance(response, Mapping):
+        return None
+    finish = response.get("finish_reason")
+    choices = response.get("choices")
+    if (finish is None and isinstance(choices, Sequence) and choices
+            and isinstance(choices[0], Mapping)):
+        finish = choices[0].get("finish_reason")
+    return finish if isinstance(finish, str) else None
+
+
+def _side_call_completion_tokens(response: Mapping[str, object]) -> int | None:
+    usage = response.get("usage")
+    value = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
+    return value if type(value) is int else None
+
+
+def _spec_side_call_text(response: object) -> str:
     if isinstance(response, Mapping):
         message = response.get("message")
         if not isinstance(message, Mapping):
@@ -8595,8 +8665,14 @@ def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=N
         capture.route_deadline = time.monotonic() + float(
             capture.frame_route.settings.get("timeout_s") or 1800)
         apply_body(body, capture.frame_route, default_endpoint=api)
-    return capture.send(body, api, key, side_call_contract=side_call_contract,
-                        transport_attempt_limit=1 if attempt is not None else None)
+    choice = capture.send(body, api, key, side_call_contract=side_call_contract,
+                          transport_attempt_limit=1 if attempt is not None else None)
+    completion = getattr(capture, "v43g_logical_completion_tokens", None)
+    if (side_call_contract is not None and isinstance(choice, Mapping)
+            and choice.get("finish_reason") == "length" and "usage" not in choice
+            and type(completion) is int and completion > 0):
+        choice = {**choice, "usage": {"completion_tokens": completion}}
+    return choice
 
 
 def _ledger_has_event(ledger: object, expected_kind: str) -> bool:
@@ -8821,7 +8897,7 @@ def _run_design_call(d, root, brief, msgs, baseline_messages, measurement, api, 
         issue, pathlib.Path(root), provider,
         cache_dir=pathlib.Path(home) / "design-cache" if home else None,
         max_tokens=budget,
-        model=str(getattr(measurement, "model", "") or ""), journal=measurement.journal)
+        model=str(getattr(measurement, "model", "") or MODEL), journal=measurement.journal)
     if note is None:
         return None
     # The note is never cut (a half clause misleads); one too large for the request is dropped.
@@ -8869,6 +8945,8 @@ def _run_testmaker(measurement: object, row: Mapping[str, object], brief: str,
 
 def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
                         key: str) -> Callable[[dict[str, object]], str]:
+    from kernel_provider_dialect import OPENAI_STRICT, RUN_CAPABILITY_CACHE, origin_of
+
     # Freeze the capture inputs on the solver thread. The auxiliary journal is
     # owned by the worker and independent of the solver's mutable journal.
     audit_root = (_testmaker_audit_root or measurement.journal.path.parent / "testmaker-requests").resolve()
@@ -8880,6 +8958,11 @@ def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
     snapshot_id = measurement.snapshot_id
     endpoint_profile = copy.deepcopy(getattr(measurement, "endpoint_profile", None))
     model = getattr(measurement, "model", None)
+    capabilities = RUN_CAPABILITY_CACHE.get(origin_of(api))
+    slotless = capabilities is not None and capabilities.dialect == OPENAI_STRICT
+    if slotless:
+        # Match the run's selected model so capacity verification can check the actual pair.
+        model = MODEL
     slot_fields = _design_call_slot_fields({})
     journal = None
 
@@ -8893,6 +8976,7 @@ def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
         capture = RequestCapture(journal, step, snapshot_id, call_purpose="testmaker",
                                  endpoint_profile=endpoint_profile)
         bind_auxiliary(capture, "testmaker")
+        capture._strict_testmaker_wire = slotless
         request = dict(body) | slot_fields
         if model:
             request["model"] = model
@@ -8941,9 +9025,11 @@ def _extract_spec_obligation_rows(
 
     try:
         window = int(os.environ.get("STATEFRAME_CONTEXT_TOKENS", "65536"))
-        cap = int(os.environ.get("STATEFRAME_HERO_OUTPUT_TOKENS", "40000"))
     except ValueError:
-        window, cap = 65_536, 40_000
+        window = 65_536
+    # STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS owns this call's budget (read by the extractor);
+    # the hero output budget does not apply, so growth is bounded by the window room alone.
+    cap = window
     extract_kwargs = {
         "call": call, "window": window, "cap": cap,
         "journal": getattr(runtime, "journal", None), "repo_root": root,
@@ -9101,7 +9187,10 @@ def _spec_obligations_from_ledger(ledger: object,
                 ident = item.get("id") if item is not None else None
                 if isinstance(ident, str) and ident not in by_id:
                     by_id[ident] = item
-    return tuple(by_id[key] for key in sorted(by_id))
+    from kernel_issue_order import issue_order, natural_key
+
+    # Issue order (clause, then position in the clause), not string id order (O10 before O2).
+    return issue_order(tuple(by_id[key] for key in sorted(by_id, key=natural_key)))
 
 
 def _spec_obligation_state(runtime: object) -> object | None:
@@ -11733,7 +11822,6 @@ def work(d, *, resume=None):
              "repo": d.get("repo") or "build",
              "parent_src": fileset.parent.get(primary_path, "") if primary_path else "",
              "fixed_src": fileset.fixed.get(primary_path, "") if primary_path else "",
-             "test_src": d.get("test_src") or "",
              "_skip_db": bool(d.get("_skip_db") or source_repo in (None, "build")),
              }
         parent = gold = None
@@ -11776,18 +11864,8 @@ def work(d, *, resume=None):
             root = None
             target = None
             if d.get("source_dataset") and d.get("base_commit"):
-                from check_selection import _swebench_path, _swebench_workspace, _write_swebench_runner
-
                 root = sbox / "repo"
-                shutil.copytree(
-                    _swebench_workspace(d) / "base",
-                    root,
-                    ignore=shutil.ignore_patterns("__pycache__", ".git", ".*"),
-                )
-                target = _swebench_path(root, d["path"], "source")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(d["parent_src"], encoding="utf-8")
-                _write_swebench_runner(root, d)
+                target = _materialize_external_parent(root, d)
             # E380 BUILD TASKS: synthetic greenfield world (must mirror converge._sandbox).
             # The spec tests are visible by design — build-to-spec is TDD; grading still
             # restores the pristine spec (overlay_fix_tests build branch = anti-weakening).
@@ -12740,10 +12818,7 @@ def work(d, *, resume=None):
             bolt.idlegov = None
             print(f"    [stateframe] idle-governor OFF: {type(_e).__name__}: {_e}")
         bolt.information_policy = information
-        bolt.task_row = ({key: value for key, value in d.items()
-                          if key not in {'fixed_src', 'test_patch', '_oracle_preflight',
-                                         'FAIL_TO_PASS', 'PASS_TO_PASS', 'fail_to_pass', 'pass_to_pass'}}
-                         if information.strict else d)
+        bolt.task_row = _strict_worker_task_row(d) if information.strict else d
         if _staged_enabled:
             bolt.task_row = _visible_staged_row(bolt.task_row)
         # E467: micro-reflection gate (feast #9/#10) — deterministic triggers +
@@ -18950,18 +19025,6 @@ def work(d, *, resume=None):
                         measurement.observe(line, observation)
                         msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
                         continue
-                    if os.environ.get("STATEFRAME_FRESH_EYES", "off").strip().lower() == "on":
-                        from kernel_fresh_eyes import closing_refusal as _fresh_eyes_refusal
-                        _fresh = _fresh_eyes_refusal(
-                            measurement, d, root=pathlib.Path(root) if root is not None else None,
-                            initial_sources=locals().get("_initial_product_sources"), step=step,
-                            endpoint=API, key=KEY, model=MODEL)
-                        if _fresh is not None:
-                            observation = _fresh + ("\n" + _jobs_stopped if _jobs_stopped else "")
-                            bolt.receipt("done", line, "current candidate", "NEEDS_WORK", detail=observation)
-                            measurement.observe(line, observation)
-                            msgs.append(_tool_reply_for_call(msgs, tool_call_id, observation, no_id_role="user"))
-                            continue
                     if _hook_wiring_for_run is not None:
                         from kernel_done_is_submit_authority import (
                             _ownerless_progress_tool_names, artifact_digest,
@@ -19218,12 +19281,7 @@ def work(d, *, resume=None):
                     baseline_tests.update(str(root / path) for path in _written_phase_tests)
                     _visible_row = _visible_staged_row(d)
                     if information.strict:
-                        _visible_row = {
-                            key: value for key, value in _visible_row.items()
-                            if key not in {'fixed_src', 'test_patch', '_oracle_preflight',
-                                           'FAIL_TO_PASS', 'PASS_TO_PASS', 'fail_to_pass',
-                                           'pass_to_pass'}
-                        }
+                        _visible_row = _strict_worker_task_row(_visible_row)
                     bolt.task_row = _visible_row
                     if getattr(measurement, "probe_gate", None) is not None:
                         measurement.probe_gate.configure(
@@ -20778,21 +20836,10 @@ def work(d, *, resume=None):
                                     if multifile else {})
                     _stale_reason = model_read_revisions.refusal(
                         root, p, operation="str_replace")
-                    from kernel_bounded_edits import refusal as _bounded_edit_refusal, mode as _bounded_edit_mode
-                    _bounded_src = None
-                    if _bounded_edit_mode() == "on" and p.is_file():
-                        try:
-                            _bounded_src = p.read_text(errors="ignore")
-                        except OSError:
-                            _bounded_src = None
-                    _rewrite_reason = _bounded_edit_refusal(
-                        measurement, tool_str_args[0], _edit_path_label(p, root), source=_bounded_src)
                     if _outside_edit_scope(resolved_path):
                         obs = _scope_rejection(resolved_path)
                     elif _stale_reason is not None:
                         obs = _stale_reason
-                    elif _rewrite_reason is not None:
-                        obs = _rewrite_reason
                     elif _bound_reason is not None:
                         pass
                     elif _predispatch_blocked:
@@ -22543,11 +22590,18 @@ def work(d, *, resume=None):
                 elif ((d.get("repo") == "secondary" and d.get("sha"))
                         or d.get("repo") == "build"
                         or (d.get("source_dataset") and d.get("base_commit"))):
-                    if d.get("repo") == "build" and not multifile:
-                        _materialize_build_test(root, d, fn)
-                    elif d.get("runner_kind") != "generic" and d.get("protect_tests", "all") == "all":
-                        from check_selection import overlay_fix_tests
+                    if d.get("source_dataset") and d.get("base_commit"):
+                        from check_selection import fail_to_pass_ids, overlay_fix_tests
                         overlay_fix_tests(root, _grading_row)
+                        _ids = fail_to_pass_ids(_grading_row)
+                    elif d.get("repo") == "build" and not multifile:
+                        _materialize_build_test(root, d, fn)
+                        _ids = _public_check_ids(d, fn)
+                    else:
+                        if d.get("runner_kind") != "generic" and d.get("protect_tests", "all") == "all":
+                            from check_selection import overlay_fix_tests
+                            overlay_fix_tests(root, _grading_row)
+                        _ids = _public_check_ids(d, fn)
                     # GRADE WITH THE PREFLIGHT'S SELECTOR (E288). With explicit=None,
                     # run_tests greps for tests that CALL the function by name — minted
                     # tasks' f2p tests exercise routes/behaviour and never name the
@@ -22555,7 +22609,6 @@ def work(d, *, resume=None):
                     # for tasks the preflight had verified ORACLE OK (measured:
                     # content_article_artifact, create_attention_event). Preflight and
                     # grading must ask the SAME question.
-                    _ids = _public_check_ids(d, fn)
                     _sel = tuple(_ids) if multifile else (_ids[0] if _ids else None)
                 # E265 + E279: the two grading legs each get a FRESH database — leg-to-leg
                 # pollution (parent-control ledger rows poisoning gold) was measured; the

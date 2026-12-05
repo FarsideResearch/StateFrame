@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DOCS = ("README.md", "CHANGELOG.md", "KNOWN_LIMITATIONS.md", "AGENTS.md", "docs/guide/*.md")
 # Engine switches documented as profile-only: the docs must say "profile" in the same sentence.
 PROFILE_ONLY = {
+    "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS",
     "STATEFRAME_PROVIDER_PROBE_TIMEOUT_S",
     "STATEFRAME_BACKGROUND_REPOSITORY_ANALYSIS",
     "STATEFRAME_ROUTING_SCHEMA",
@@ -74,7 +75,7 @@ TEST_FIXTURE_ONLY = {"STATEFRAME_RECORDED_WIRE"}
 RETIRED = {"STATEFRAME_EDIT_NTURN_RUN_BUDGET_SECONDS"}
 # Removed switches: no engine code reads them and no profile sets them. Older CHANGELOG entries still name them as
 # history, so they are exempt from the check. Nothing may register them (see test_retired_switch_is_not_registered_anywhere).
-RETIRED_SWITCHES = {"STATEFRAME_READ_LOCKOUT"}
+RETIRED_SWITCHES = {"STATEFRAME_READ_LOCKOUT", "STATEFRAME_FRESH_EYES", "STATEFRAME_BOUNDED_EDITS"}
 # Internal repair-probe inputs set by the runner child (runner.py:1231, _child.py:1641), not user switches;
 # only named in a historical rename note in CHANGELOG.md.
 INTERNAL_PROBE_INPUTS = {"STATEFRAME_SOURCE_REPO_PRIMARY", "STATEFRAME_SOURCE_REPO_SECONDARY"}

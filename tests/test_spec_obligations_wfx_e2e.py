@@ -17,6 +17,7 @@ import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 
+from stateframe.engine.kernel_issue_order import issue_order
 from stateframe.engine.probes import react_repair
 from stateframe.scripted_endpoint import Script, make_handler
 from stateframe.task_row import build_row
@@ -101,7 +102,9 @@ def _script_for(
             "check": "Check the public Phase enum and its open value.",
             "source": {"clause": "1", "quote": _ENUM_REQUIREMENT},
         }
-    for index, source in enumerate(sources.values()):
+    # Witnesses are authored in issue order (the intro clause before clause 1).
+    authoring = [item["id"] for item in issue_order(obligations)]
+    for index, source in enumerate(sources[obligation_id] for obligation_id in authoring):
         steps.append({
             "tool": "decide2_answer",
             "arguments": {"source": source},
@@ -356,7 +359,7 @@ def test_live_work_authors_reports_drops_and_requires_real_witness_receipts(
         monkeypatch,
         task_id="wfx-live-blocked",
         obligation_ids=("O1", "O2", "O3"),
-        capacity_drop_index=1,
+        capacity_drop_index=2,  # O2 is the third witness in issue order (intro O3 first)
     )
 
     extraction_requests = [

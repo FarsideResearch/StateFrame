@@ -200,7 +200,10 @@ def held_clause_failures(state: object) -> list[tuple[str, str]]:
             ]
             if failures:
                 rows.append(min(failures))
-    return sorted(rows)
+    from kernel_issue_order import natural_key
+
+    # Node ids carry obligation numbers (test_W_O10 vs test_W_O2): compare digit runs numerically.
+    return sorted(rows, key=lambda row: (natural_key(row[0]), row[1]))
 
 
 def waiting_regression_failures(state: object) -> list[tuple[str, str]]:
@@ -424,6 +427,8 @@ def _capture_baseline(state: object, run: _Run) -> None:
 def _fill_held(state: object, run: _Run, admission: _Admission,
                current: Mapping[str, WitnessVerdict]) -> int:
     queue = admission["held"]
+    # Clauses complete in any order; live slots go to them in issue (clause number) order.
+    queue.sort(key=lambda entry: int(entry["number"]))
     admitted = 0
     while queue:
         live = _live_roots(admission, current)

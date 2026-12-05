@@ -123,14 +123,17 @@ def build_prompt(issue: str, tests_text: str, spec: str = PROMPT_TAIL) -> str:
     return "Task:\n" + issue + "\n\nPublic tests:\n" + tests_text + "\n\n" + spec
 
 
-def build_body(prompt: str, max_tokens: int) -> dict[str, Any]:
-    """Build the provider request body. Deliberately carries no tools."""
-    return {
+def build_body(prompt: str, max_tokens: int, *, model: str = "") -> dict[str, Any]:
+    """Build a tool-free request with the configured model when known."""
+    body = {
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
         REASONING_BUDGET_KEY: reasoning_budget_tokens(key="design_reasoning_budget_tokens"),
     }
+    if model:
+        body["model"] = model
+    return body
 
 
 def cache_key(issue: str, tests_text: str, model: str, spec: str = PROMPT_TAIL, *,
@@ -205,7 +208,7 @@ def run(
         _emit(journal, "design_call_failed", reason="PROMPT_UNAVAILABLE", detail=str(error))
         return None
     tests_text = collect_tests(root)
-    body = build_body(build_prompt(issue, tests_text, spec), max_tokens)
+    body = build_body(build_prompt(issue, tests_text, spec), max_tokens, model=model)
     key = cache_key(issue, tests_text, model, spec, reasoning_budget=body[REASONING_BUDGET_KEY])
     cache_path = Path(os.fspath(cache_dir)) / f"{key}.txt" if cache_dir is not None else None
 

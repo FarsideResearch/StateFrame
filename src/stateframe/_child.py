@@ -26,14 +26,16 @@ import threading
 import time
 import traceback
 import urllib.request
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 if __package__:
-    from .cache_metrics import normalize
+    from .cache_metrics import SIDE_SENDS, send_usage
     from .engine import kernel_reason_log as _reason_log
+    from .engine.kernel_prompt_accounting import usage_call_kind
     from .engine.kernel_safe_paths import safe_home
     from .skills import SkillError, skills_digest, verify_records
     from .state_dirs import private_directory, wire_stem
@@ -41,8 +43,9 @@ else:  # Executed by path under the selected project interpreter.
     # The interpreter may also have another StateFrame installation. Package
     # imports used by subframes must belong to this child and its adjacent engine.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from cache_metrics import normalize
+    from cache_metrics import SIDE_SENDS, send_usage
     from engine import kernel_reason_log as _reason_log
+    from engine.kernel_prompt_accounting import usage_call_kind
     from engine.kernel_safe_paths import safe_home
     from skills import SkillError, skills_digest, verify_records
     from state_dirs import private_directory, wire_stem
@@ -337,15 +340,14 @@ def _install_direct_opener() -> None:
     urllib.request.install_opener(opener)
 
 
-def _usage(response: object) -> dict[str, object]:
-    response = response if isinstance(response, dict) else {}
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, dict) else {}
-    counts = normalize(usage, response.get("timings"))
-    completion = usage.get("completion_tokens")
-    return {"prompt_tokens": counts["total"],
-            "completion_tokens": completion if type(completion) is int and completion >= 0 else None,
-            "cached_tokens": counts["cached"]}
+def _usage(response: object, capture: object = None) -> dict[str, object]:
+    import kernel_measurement
+
+    # A failed attempt has no response and must leave the next attempt free
+    # to record its usage. An older engine can run without the observation.
+    active = getattr(kernel_measurement, "ACTIVE_PROVIDER_USAGE", None)
+    observation = active.get() if active is not None and isinstance(response, dict) else None
+    return send_usage(response, usage_call_kind(capture), observation=observation)
 
 
 def _actions(response: object) -> list[str]:
@@ -407,7 +409,7 @@ def _testmaker_worker() -> bool:
 
 
 def _testmaker_wire(run: Path, original, wire: bytes, endpoint: str, key: str,
-                    *, replay: bool, **kwargs) -> bytes:
+                    *, replay: bool, record_usage: Callable[[object], None], **kwargs) -> bytes:
     """Keep advisory sends outside the solver's send ordinals and replay cursor."""
     folder = run / "testmaker-tape" / "wire"
     folder.mkdir(parents=True, exist_ok=True)
@@ -430,7 +432,8 @@ def _testmaker_wire(run: Path, original, wire: bytes, endpoint: str, key: str,
         parsed = json.loads(raw)
     except (ValueError, RecursionError):
         parsed = None
-    _, raw = sanitize_provider_response(parsed, raw)
+    parsed, raw = sanitize_provider_response(parsed, raw)
+    record_usage(parsed)
     atomic_bytes(response, raw)
     return raw
 
@@ -526,6 +529,34 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
     HOST_STATE["wire"] = counter
     wire_lock = threading.Lock()
 
+    def record_side_send(response: object, capture: object, request_bytes: int) -> None:
+        # These sends have no solver wire ordinal. Keep their physical receipts
+        # across resume attempts, while serving a tape hit without recording it again.
+        record = {**_usage(response, capture), "call_kind": usage_call_kind(capture),
+                  "request_bytes": request_bytes}
+        with wire_lock, (run / SIDE_SENDS).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def side_transport(transport: Callable[..., bytes], capture: object,
+                       wire: bytes, endpoint: str, key: str, **kwargs) -> bytes:
+        attempts: list[dict[str, object]] = []
+        callback = kwargs.pop("record_attempts", None)
+
+        def note_attempts(rows: list[dict[str, object]]) -> None:
+            attempts.extend(rows)
+            if callback is not None:
+                callback(rows)
+
+        try:
+            return transport(wire, endpoint, key, record_attempts=note_attempts, **kwargs)
+        except Exception:
+            if attempts:
+                with suppress(OSError):
+                    record_side_send(None, capture, len(wire))
+            raise
+
     def route_identity(wire: bytes, endpoint: str) -> dict[str, str]:
         try:
             from .endpoint import normalize_base_url
@@ -574,7 +605,15 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
         transport = original if author_attempt is None else partial(author_attempt.transport, original)
         route = kwargs.pop("route_meta", None)
         if send_ledger is None and routed_endpoints is None and endpoint != chat_url:
-            return transport(wire, endpoint, key, **kwargs)
+            if capture is None:
+                return transport(wire, endpoint, key, **kwargs)
+            raw = side_transport(transport, capture, wire, endpoint, key, **kwargs)
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError):
+                parsed = None
+            record_side_send(parsed, capture, len(wire))
+            return raw
         if routed_endpoints is not None:
             if endpoint not in routed_endpoints or not isinstance(route, dict):
                 raise ValueError("routed send has no authorized destination record")
@@ -586,14 +625,15 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                 raise ValueError("routed send has no valid model field") from error
             if wire_model != route.get("model"):
                 raise ValueError("routed send model differs from route authority")
-        if testmaker:
-            if getattr(capture, "request_kind", None) == "testmaker":
-                if send_ledger is not None:
-                    raise ValueError("testmaker sends are unavailable inside a subframe")
-                if routed_endpoints is not None:
-                    kwargs["route_meta"] = route
-                return _testmaker_wire(run, original, wire, endpoint, key,
-                                       replay=testmaker_replay and replayer is not None, **kwargs)
+        if testmaker and getattr(capture, "request_kind", None) == "testmaker":
+            if send_ledger is not None:
+                raise ValueError("testmaker sends are unavailable inside a subframe")
+            if routed_endpoints is not None:
+                kwargs["route_meta"] = route
+            return _testmaker_wire(run, partial(side_transport, original, capture), wire, endpoint, key,
+                                   replay=testmaker_replay and replayer is not None,
+                                   record_usage=lambda response: record_side_send(response, capture, len(wire)),
+                                   **kwargs)
         with wire_lock:
             if replayer is not None and replayer.strict and replayer.diverged is not None:
                 raise CheckpointUnfaithful("This recording can't be replayed by this version. Start a fresh run. "
@@ -849,7 +889,7 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
         parsed, response = sanitize_provider_response(parsed, response)
         with wire_lock:
             atomic_bytes(stem.with_suffix(".response.json"), response)
-        usage = _usage(parsed)
+        usage = _usage(parsed, capture)
         if send_ledger is not None and replayed is None:
             settle_attempts(transport_attempts, usage)
         try:
@@ -2069,6 +2109,15 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
     except Exception:  # noqa: BLE001 - repo map AST is optional; the engine falls back to its text scan
         pass
     sys.path.insert(0, str(engine))
+    model_context = spec.get("provider_context")
+    if isinstance(model_context, dict):
+        from kernel_context_capacity import install_model_context
+
+        install_model_context(spec["chat_url"], spec["model"], model_context)
+        emit("provider_context_limit", **{
+            key: model_context[key] for key in ("value", "source", "status", "effective")
+            if key in model_context
+        })
     if "check_tool_root" in spec:
         from kernel_check_tool_root import record_root
         record_root(spec["check_tool_root"])

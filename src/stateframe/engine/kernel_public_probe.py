@@ -5,6 +5,9 @@ import ast
 import json
 from pathlib import PurePosixPath
 
+from build_test_path import mark_legacy_build_test_source
+from kernel_public_evidence import public_test_source
+
 SCHEMA = {
     'type': 'object', 'properties': {
         'test_source': {'type': 'string'},
@@ -50,12 +53,13 @@ def public_bundle(row: dict) -> dict:
     if (row.get('repo') != 'build' or path.is_absolute() or '..' in path.parts
             or path.suffix != '.py' or any(not part.isidentifier() for part in path.with_suffix('').parts)):
         raise ValueError('public review currently supports declared Python build interfaces only')
-    fields = {'task': row.get('msg'), 'public_interface_source': row.get('parent_src'),
-              'existing_public_tests': row.get('test_src'),
-              'public_module': 'app.' + '.'.join(path.with_suffix('').parts)}
     if row.get('files') is not None:
         from kernel_public_multifile import bundle
         fields = bundle(row)
+    else:
+        fields = {'task': row.get('msg'), 'public_interface_source': row.get('parent_src'),
+                  'existing_public_tests': public_test_source(mark_legacy_build_test_source(row)),
+                  'public_module': 'app.' + '.'.join(path.with_suffix('').parts)}
     if any(not isinstance(fields[key], str) or not fields[key].strip()
            for key in ('task', 'public_interface_source', 'existing_public_tests', 'public_module')):
         raise ValueError('public review requires explicit public brief, interface and tests')

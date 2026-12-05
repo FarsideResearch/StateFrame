@@ -8,15 +8,21 @@ Independent test authors can see declared Python parameter types. Untyped argume
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
-## Clause recheck with bounded edits
+## Retired completion and edit experiments
 
-Do not enable this pair. With both switches on, the engine can hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget floor recovery.
+On older builds that still offer `STATEFRAME_BOUNDED_EDITS`, leave it off. Pairing it with `STATEFRAME_REQUIREMENT_RECHECK=clauses_diff` could hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget request recovery and lower the pass rate on some tasks, sometimes sharply. Bounded edits alone performed worse than the pair and applied only to Python `str_replace` edits, not whole-file writes or shell edits.
 
-On some tasks, `STATEFRAME_REQUIREMENT_RECHECK=clauses_diff` with `STATEFRAME_BOUNDED_EDITS=on` lowers the pass rate, sometimes sharply, so it stays out of the shipped profile. Turning on `STATEFRAME_BOUNDED_EDITS` alone is worse than both together.
+The older `STATEFRAME_FRESH_EYES` option added one model call at the first completion attempt and could defer that attempt once based on the request and visible work. Neither experiment showed an overall improvement, and both have been removed from the current code. The separate `STATEFRAME_DONE_DEFERRAL` gate still blocks completion while a generated product check fails on the current tree.
 
 ## Spec obligations and witness execution (opt-in)
 
-`STATEFRAME_SPEC_OBLIGATIONS=on` can lose work: when the obligations gate refuses done and the run then exhausts its budget, the delivered tree can be the starting tree while the receipt says modified. 0.11.12 and 0.12.0 shipped with it on; it is off by default from this release. `STATEFRAME_WITNESS_EXECUTION` has no effect unless spec obligations are on.
+`STATEFRAME_SPEC_OBLIGATIONS=on` can lose work: if the obligations gate refuses completion and the run then exhausts its budget, the delivered tree can be the starting tree even when the receipt says it was modified. Versions 0.11.12 and 0.12.0 shipped with spec obligations on. The current shipped profile leaves them off.
+
+When specification extraction is enabled, set `STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS` in the run profile to choose the initial output budget. A truncated reply retries with twice the budget where the endpoint has room. If the limit still prevents a complete reply, only complete entries are kept and the extraction is marked incomplete.
+
+For long task briefs, the engine bounds how many named requirements it seeds and records unresolved overflow so later checks can discover it. Overflow still requires follow-up.
+
+The shipped profile can run witnesses with spec obligations off. If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion independently of the obligations ledger. A passing rerun clears that failure; each deferral uses another request within the run budget.
 
 ## Configuration and resume
 
@@ -37,6 +43,7 @@ these capabilities. See the [configuration guide](docs/guide/configuration.md).
 Long runs can stop during request preparation, recovery or submission in the following situations.
 
 - If the complete required product files and visible checks exceed the endpoint's capacity, the run stops before sending them. Use a narrower task with explicit target files or an endpoint with a larger context window.
+- In one large-repository strict-endpoint check, the required whole-source request measured 286,477 serialized bytes against a 98,400-byte cap. StateFrame stopped before sending a model request. The receipt identifies serialized bytes as the violated limit.
 - If the latest user guidance keeps changing while the engine rebuilds a request, the run stops with `boundary_recovery_suffix_unstable`. The affected request stays local. Inspect the saved run to see the last completed step.
 - If an interruption leaves a request replan after the last checkpoint, resume can stop because that checkpoint lacks the replacement guidance and retry count. Inspect the saved run and start a fresh run from the verified workspace.
 - Setting the expected output to 16,000 tokens can still leave a required frame too large for the endpoint.
@@ -44,9 +51,9 @@ Long runs can stop during request preparation, recovery or submission in the fol
 - A one-question or pre-mortem notice can be removed when a request is fitted to the endpoint, without a record that it was dropped. The model then continues without that notice.
 - After an authority menu change, the next request may still list a temporarily unavailable tool; calling it returns a not-executed notice. Fixed in 0.12.2.
 - When a witness test is broken at setup, the failure can be reported as a model failure instead of a setup failure; fixed in 0.12.2.
-- Implicit task-page reads are clipped to 512 characters per page, so long tickets need many reads; fixed in the next patch release.
+- Implicit task-page reads can be clipped to 512 characters per page, so long tickets can need additional reads.
 - Host-side checks (impacted/original suite, read-first, touched-module imports) run workspace code on the host without a sandbox; run StateFrame only on code you trust. Sandboxed in 0.12.2.
-- With a hosted endpoint that does not expose llama.cpp `/slots`, `STATEFRAME_CONTEXT_TOKENS` cannot raise the context cap. The run uses the default cap, and a task whose required source files exceed it stops before the first request.
+- A hosted endpoint without llama.cpp `/slots` must report the selected model's context capacity to verify `STATEFRAME_CONTEXT_TOKENS`. Choose a window at or below that capacity. StateFrame refuses an explicit window when it cannot verify a capacity.
 - Without a verified token count for the exact whole-source request, final frame validation still uses a conservative byte estimate. A measured request must fit both the frame ceiling and the prompt limit.
 - Reads can span several requests. A delegated edit requires the complete current file to fit one request. The worker can refuse an edit even after it has read every page.
 - A large read can be retained in the journal while only a prefix fits on the next provider request. This occurred both with a working tokenizer and when token measurement was unavailable. Request the missing line range before editing code that depends on it. A run that exhausts its response budget can stop before submission.
@@ -482,6 +489,4 @@ StateFrame is licensed under the GNU Affero General Public License v3.0 only (AG
 - When turn 1 overflows, the read-first block shrinks and the design note is dropped whole before the request is refused; the model then starts without the note.
 - `STATEFRAME_JIT_CLAUSES` matches design-note paragraphs to modules by path and name text. A paragraph that never names the module it governs is not attached.
 - `STATEFRAME_IMPACTED_SUITE` runs only the original tests that import a changed module when the full suite does not fit its budget. Tests reached through dynamic imports or subprocesses can be missed; such runs fall back to all tests and are marked approximate, and a run that hits the budget is reported as PARTIAL, never as a pass.
-- `STATEFRAME_BOUNDED_EDITS` measures only the replaced text of `str_replace` on `.py` files; whole-file writes and shell edits are not bounded.
-- `STATEFRAME_FRESH_EYES` adds one model call at the first done and judges only what the request text and the visible work show; it can refuse a done for a requirement the hidden tests do not check, once per run.
 - `STATEFRAME_JIT_UNTOUCHED` ranks at most three unchanged owner modules and scans at most 2000 files; owners beyond those are not surfaced. `STATEFRAME_JIT_COVERAGE` refuses the first done once while design clauses remain undelivered, which costs one extra turn.

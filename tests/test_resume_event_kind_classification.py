@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
+import re
+from collections.abc import Iterable
 from functools import lru_cache
 from itertools import product
 from pathlib import Path
-import importlib.util
-import re
-from typing import Iterable
-
-import pytest
+from types import SimpleNamespace
 
 import kernel_continuation_restart as restart
-
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "src" / "stateframe"
@@ -463,3 +462,163 @@ def test_every_capacity_journal_kind_has_an_explicit_resume_policy() -> None:
             assert reason in restart.DOCUMENTED_REJECT[kind], kind
         else:
             assert kind not in restart.DOCUMENTED_REJECT, kind
+
+
+def _checkpoint_worker(journal, root, snapshot_id):
+    from kernel_step_ledger import StepLedger
+
+    binding = {
+        "product_revision": "product", "test_harness_revision": "tests",
+        "environment_revision": "environment", "harness_files": {},
+    }
+    runtime = SimpleNamespace(
+        journal=journal, snapshot_id=snapshot_id, binding=lambda: binding,
+        owner=SimpleNamespace(root=root, task_id=journal.task_id, current_step=1,
+                              fn="inspect", f2p_ids=()),
+        step_limit=10, step_ledger=StepLedger(directory=journal.path.parent),
+        live_projection=None, frame_series=None, decision_state=None,
+        generated=None, retained=None, latest_exchange_mode="off",
+        actions=SimpleNamespace(actions=[]), _trimmed=set(),
+        continuation=SimpleNamespace(engine=SimpleNamespace(state=SimpleNamespace(intentions={}))),
+        workspace=SimpleNamespace(read=lambda _: {"binding": binding, "protected_tests": {}}),
+        target=root / "app.py", information=SimpleNamespace(ordinary_brief="Inspect app.py."),
+        parent=SimpleNamespace(snapshot=dict),
+        stateframe_completion_owner_mode="off",
+    )
+    for field in restart.RUNTIME_FIELDS:
+        if field != "snapshot_id":
+            setattr(runtime, field, None)
+    return runtime
+
+
+@pytest.mark.parametrize("kind, reason", [
+    ("provider_context_limit", None),
+    ("token_calibration_updated", "scoped sample window"),
+])
+@pytest.mark.parametrize("after_checkpoint", [False, True], ids=["committed-prefix", "interrupted-tail"])
+def test_provider_sizing_events_at_worker_checkpoint(tmp_path, monkeypatch, kind, reason, after_checkpoint):
+    import kernel_context_capacity as capacity
+    import kernel_reason_log as reasons
+    from kernel_continuation_journal import ContinuationJournal
+    from kernel_measurement import digest
+    from kernel_prompt_accounting import normalize_provider_usage
+    from kernel_request_diet import RequestTokenMeter, plain_wire
+
+    from stateframe import runner
+
+    monkeypatch.setenv("STATEFRAME_TRUE_RESUME", "on")
+    monkeypatch.setenv("KERNEL_CONTINUATION_RESTART", "1")
+    monkeypatch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "off")
+    monkeypatch.setenv("STATEFRAME_STABLE_WIRE", "off")
+    monkeypatch.setenv("STATEFRAME_CANDIDATE_RESTART_RECONCILE", "off")
+    monkeypatch.setattr(reasons, "_STATE", reasons._fresh())
+    monkeypatch.setattr(capacity, "_model_context", None)
+
+    manifest = {"native_tool_batches": False}
+    messages = [{"role": "user", "content": "Inspect app.py."}]
+    frame = {"step": 1}
+    snapshot_id = digest(frame)
+    endpoint = "http://127.0.0.1:1/v1/chat/completions"
+    model = "selected"
+    context = {"source": "models", "status": "reported", "value": 262_144,
+               "effective": 65_536, "operator_sizing": {runner.CONTEXT_TOKENS_ENV: "65536"}}
+    body = {"model": model, "messages": messages}
+    wire = plain_wire(body)
+    response = {
+        "choices": [{"message": {"role": "assistant", "content": "I inspected app.py."}}],
+        "usage": {"prompt_tokens": len(wire) // 5},
+    }
+    meter = RequestTokenMeter(disabled=True, generation_endpoint=endpoint)
+    worker_state = dict.fromkeys(restart.WORKER_FIELDS)
+
+    with ContinuationJournal(tmp_path, "provider-sizing", manifest) as journal:
+        journal.emit("snapshot_committed", snapshot_id=snapshot_id, frame=frame)
+        runtime = _checkpoint_worker(journal, tmp_path, snapshot_id)
+        runtime._request_token_meter = meter
+        if after_checkpoint:
+            restart.checkpoint(runtime, messages, worker_state)
+        journal.emit("request_prepared", request_id="req-1", step=1)
+        if kind == "provider_context_limit":
+            capacity.install_model_context(endpoint, model, context)
+            # The RequestCapture journal producer projects the installed, route-bound record.
+            installed = capacity.provider_model_context(endpoint, model)
+            assert installed is not None
+            journal.emit(kind, **installed)
+        if kind == "token_calibration_updated" or not after_checkpoint:
+            sent = journal.emit("request_submitted", request_id="req-1", step=1,
+                                payload_utf8=wire.decode("utf-8"))
+        if kind == "token_calibration_updated":
+            # A strict provider response updates the meter before response_received is durable.
+            meter.observe_provider_usage(len(wire), normalize_provider_usage(response),
+                                         body=body, journal=journal)
+        if not after_checkpoint:
+            journal.emit("response_received", request_id="req-1", step=1,
+                         transport_attempt_id=sent["event_id"], response=response)
+            restart.checkpoint(runtime, messages, worker_state)
+
+    if reason is None:
+        assert kind in restart.SAFE_TAIL
+        assert kind not in restart.DOCUMENTED_REJECT
+    else:
+        assert kind not in restart.SAFE_TAIL
+        assert reason in restart.DOCUMENTED_REJECT[kind]
+    if kind == "provider_context_limit":
+        # Product resume can accept fresh evidence from a verified endpoint while
+        # keeping the original sizing. The old journal row has no such authority.
+        new_endpoint = "http://127.0.0.1:2/v1/chat/completions"
+        refreshed = runner._resume_model_context(
+            context, {"provider_context": {"value": 98_304}}, changed=True,
+        )
+        assert refreshed is not None
+        with pytest.raises(runner.RunError, match="did not report a model context limit"):
+            runner._resume_model_context(context, {}, changed=True)
+        with pytest.raises(runner.RunError, match="provider now reports a limit"):
+            runner._resume_model_context(
+                context, {"provider_context": {"value": 49_152}}, changed=True,
+            )
+        capacity.install_model_context(new_endpoint, model, refreshed)
+        assert capacity.provider_context_limit(new_endpoint, model) == 98_304
+        assert capacity.provider_model_context(endpoint, model) is None
+
+    with ContinuationJournal.resume(journal.path, task_id=journal.task_id, manifest=manifest,
+                                    expected_head=journal.head) as reopened:
+        rows = list(reopened.records())
+        checkpoint, = (row for row in rows if row["kind"] == "continuation_worker_checkpoint")
+        observed, = (row for row in rows if row["kind"] == kind)
+        assert (observed["sequence"] > checkpoint["sequence"]) is after_checkpoint
+        restored = _checkpoint_worker(reopened, tmp_path, snapshot_id)
+        if after_checkpoint and reason is not None:
+            with pytest.raises(restart.WorkerResumeError, match=f"requires reconciliation: {kind}:.*{reason}"):
+                restart.restore_runtime(restored)
+            assert not any(row["kind"] == "continuation_resume_authorized" for row in reopened.records())
+        else:
+            restart.restore_runtime(restored)
+            assert restored.resume_messages == messages
+            assert restored.resume_step == checkpoint["checkpoint"]["step"]
+        if kind == "provider_context_limit":
+            current = capacity.provider_model_context(new_endpoint, model)
+            assert current is not None
+            assert (current["value"], current["effective"], current["requested"]) == (98_304, 65_536, 65_536)
+
+
+def test_calibration_summary_cannot_reconstruct_future_sizing():
+    from kernel_prompt_accounting import normalize_provider_usage
+    from kernel_request_diet import RequestTokenMeter, provider_bytes_per_token
+
+    usage = normalize_provider_usage({"usage": {"prompt_tokens": 1000}})
+    summaries = []
+    ratios = []
+    for second_sample in (6000, 8000):
+        emitted = []
+        journal = SimpleNamespace(emit=lambda kind, rows=emitted, **fields: rows.append((kind, fields)))
+        meter = RequestTokenMeter(disabled=True)
+        meter.observe_provider_usage(5000, usage, journal=journal)
+        meter.observe_provider_usage(second_sample, usage, journal=journal)
+        summaries.append(emitted)
+        for _ in range(3):
+            meter.observe_provider_usage(9000, usage)
+        ratios.append(provider_bytes_per_token(meter))
+
+    summary = [("token_calibration_updated", {"ratio": 4.5, "n": 1, "source": "provider_usage"})]
+    assert summaries == [summary, summary]
+    assert ratios == pytest.approx([5.4, 7.2])

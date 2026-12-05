@@ -392,6 +392,7 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
         _lean_request_limits, _request_token_meter,
     )
     from kernel_frame_allocation_capture import final_request_tokens
+    from kernel_request_diet import provider_bytes_per_token
     from kernel_request_measurement import (
         prompt_capacity_failed, prompt_estimate_over_limit,
     )
@@ -451,7 +452,8 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
     snapshot = getattr(certificate, "snapshot", None)
     source_first = getattr(snapshot, "source_first", False)
     budget_options = {"source_first": source_first,
-                      "context_tokens": snapshot.context_limit if source_first else None}
+                      "context_tokens": snapshot.context_limit if source_first else None,
+                      "meter": meter}
     offline_limit, token_limit = _lean_request_limits(body, FREE_STAGE, **budget_options)
     verified_limit = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **budget_options)[0]
     byte_limit = verified_limit if method in {"tokenize", "verified_byte_bound"} else offline_limit
@@ -474,7 +476,8 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
     # A certified allocation can only describe capacity it actually proved.
     if snapshot is not None:
         byte_limit = min(byte_limit, snapshot.byte_cap)
-    if source_first and method == "calibrated_bytes":
+    if (source_first and method == "calibrated_bytes"
+            and provider_bytes_per_token(meter, body) is None):
         byte_limit = min(byte_limit, HARD_MAX_REQUEST_BYTES)
     if (not source_first and not (isinstance(contract, Mapping)
             and contract.get("contract_kind") == "lean_stable_surface")):

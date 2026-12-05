@@ -22,10 +22,10 @@ FIELDS = {"information_policy_version", "initial_oracle_symptom",
           "live_grader_feedback", "target_disclosure"}
 PUBLIC_FIELDS = {
     "task_id", "repo", "sha", "fn", "rel", "path", "msg", "symptom",
-    "parent_src", "test_src", "source_dataset", "base_commit",
+    "parent_src", "test_src", "test_src_public", "source_dataset", "base_commit",
     "instance_id", "test_path", "public_test_path", "FAIL_TO_PASS", "PASS_TO_PASS", "fail_to_pass",
     "pass_to_pass", "files", "public_tests", "public_test_files", "public_test_source",
-    "public_test_src", "test_source", "changed_functions", "shape", "public_check_paths",
+    "changed_functions", "shape", "public_check_paths",
     "allowed_product_paths", "scoped_edits", "scope_source", "allow_new_files", "new_file_roots",
     "entry", "working_path", "_skip_db", "_oracle_preflight",
     "runner_kind", "test_command", "declared_check_files", "protected_test_paths", "protect_tests",
@@ -162,7 +162,15 @@ class InformationPolicy:
         return self.effective["live_grader_feedback"]
 
     def worker_row(self, row: dict) -> dict:
+        from build_test_path import mark_legacy_build_test_source
         from kernel_public_evidence import declared_public_check_paths
+
+        row = mark_legacy_build_test_source(row)
+        private_fields = {"oracle_test_src", "public_test_src", "test_source"}
+        if row.get("test_src_public") is not True:
+            private_fields.add("test_src")
+        if private_fields.intersection(row):
+            row = {key: value for key, value in row.items() if key not in private_fields}
         declared_public_check_paths(row)
         # Gold source/test-patch fields are retained solely for final grading.
         # Existing AllowedTaskView excludes them. Drop free-form derived fields,
@@ -220,7 +228,7 @@ class InformationPolicy:
             # stay controller-private.
             projected.update(_public_task_path_metadata(row))
             return projected
-        return row  # Baseline keeps the historical row identity and mutation semantics.
+        return row
 
     def manifest(self) -> dict:
         container_boundary = self.isolation_backend == "no sandbox binary: container"

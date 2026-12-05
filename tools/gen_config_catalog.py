@@ -659,6 +659,7 @@ def _computed_defaults(modules):
         "REACT_MODEL": None,
         "REACT_QUANTIZATION": None,
         "REACT_REASONING_EFFORT": None,
+        "REACT_SIDE_CALL_REASONING_EFFORT": None,
         "REACT_RUN_ID": None,
         "REACT_SERVED_MODEL": None,
         "REACT_SERVER_BUILD": None,

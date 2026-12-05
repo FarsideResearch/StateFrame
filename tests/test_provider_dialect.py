@@ -385,7 +385,7 @@ def test_provider_status_summary_includes_configured_routes(monkeypatch):
     summary = runner._provider_preflight_summary(options)
 
     assert "provider dialect: openai-strict (openai-strict because /props was 404 and /slots was unproven)" in summary
-    assert "reasoning controls omitted; proposal side-calls refused" in summary
+    assert "main reasoning_effort omitted; side-call reasoning_effort omitted (refused:" in summary
     assert "routes: edit@https://edit.example=llama.cpp (operator override, /props unreachable)" in summary
 
 
@@ -404,8 +404,13 @@ def test_provider_summary_reports_operator_mapped_reasoning_effort(monkeypatch):
     )
     monkeypatch.setattr(
         runner, "_provider_environment",
-        lambda _options: {"REACT_REASONING_EFFORT": "high"},
+        lambda _options: {
+            "REACT_REASONING_EFFORT": "low", "REACT_SIDE_CALL_REASONING_EFFORT": "none",
+        },
     )
+    options._provider_capabilities = {
+        "https://api.example": ProviderCapabilities("openai-strict"),
+    }
     monkeypatch.setattr(
         runner, "_provider_capabilities_for",
         lambda *_args: ProviderCapabilities(
@@ -414,26 +419,31 @@ def test_provider_summary_reports_operator_mapped_reasoning_effort(monkeypatch):
 
     summary = runner._provider_preflight_summary(options)
 
-    assert "reasoning controls mapped to reasoning_effort=high" in summary
+    records = runner._provider_preflight_records(options)
+    controls = records["https://api.example"]["reasoning_controls"]
+    assert controls in summary
+    assert "main reasoning_effort=low" in controls
+    assert "side-call reasoning_effort=none" in controls
+    assert "operator-confirmed" in controls
 
 
-@pytest.mark.parametrize("effort,primary,side_calls", [
-    (None, "reasoning controls omitted", "refused"),
-    ("", "reasoning controls omitted", "refused"),
-    ("high", "reasoning controls mapped to reasoning_effort=high", "refused"),
-    (" NONE ", "reasoning controls mapped to reasoning_effort=none", "confirmed"),
+@pytest.mark.parametrize("effort,effective,side_status", [
+    (None, "reasoning_effort omitted", "refused"),
+    ("", "reasoning_effort omitted", "refused"),
+    ("high", "reasoning_effort=high", "refused"),
+    (" NONE ", "reasoning_effort=none", "confirmed"),
 ])
-def test_reasoning_summary_reports_primary_effort_and_side_call_support(effort, primary, side_calls):
+def test_reasoning_summary_reports_primary_effort_and_side_call_support(effort, effective, side_status):
     from kernel_provider_dialect import reasoning_controls_summary
 
     environ = {} if effort is None else {"REACT_REASONING_EFFORT": effort}
     summary = reasoning_controls_summary("openai-strict", environ=environ)
-    assert summary.startswith(primary + "; ")
-    if side_calls == "refused":
+    assert summary.startswith(f"main {effective}; side-call {effective} ")
+    if side_status == "refused":
         assert summary.endswith(
-            "proposal side-calls refused: require operator-confirmed REACT_REASONING_EFFORT=none support")
+            "(refused: require operator-confirmed REACT_SIDE_CALL_REASONING_EFFORT=none support)")
     else:
-        assert summary.endswith("proposal side-calls reasoning-off operator-confirmed")
+        assert summary.endswith("(operator-confirmed)")
     assert reasoning_controls_summary("llama.cpp", environ=environ) == (
         "llama.cpp reasoning controls unchanged")
 
@@ -478,13 +488,16 @@ def test_shell_reasoning_effort_reaches_run_spec_and_profile_keeps_precedence(mo
     from stateframe import runner
 
     monkeypatch.setenv("REACT_REASONING_EFFORT", "high")
+    monkeypatch.setenv("REACT_SIDE_CALL_REASONING_EFFORT", "none")
     environment = {}
     runner._apply_operator_reasoning_effort(environment)
     assert environment["REACT_REASONING_EFFORT"] == "high"
+    assert environment["REACT_SIDE_CALL_REASONING_EFFORT"] == "none"
 
-    profile_environment = {"REACT_REASONING_EFFORT": "medium"}
+    profile_environment = {"REACT_REASONING_EFFORT": "medium", "REACT_SIDE_CALL_REASONING_EFFORT": "low"}
     runner._apply_operator_reasoning_effort(profile_environment)
     assert profile_environment["REACT_REASONING_EFFORT"] == "medium"
+    assert profile_environment["REACT_SIDE_CALL_REASONING_EFFORT"] == "low"
 
 
 def test_missing_slots_proof_refuses_slot_zero_before_dispatch(monkeypatch):
@@ -1102,14 +1115,25 @@ def test_unpinned_cache_sends_without_a_slot_to_scripted_endpoint(monkeypatch, t
     monkeypatch.setenv("STATEFRAME_PROMPT_CACHE_UNPINNED", "on")
     monkeypatch.setenv("STATEFRAME_WIRE_TRUTH_GATE", "off")
     monkeypatch.delenv("REACT_SLOT_ID", raising=False)
-    script = Script({"model": "scripted", "tokenize": {"mode": "ok"}})
+    script = Script({
+        "model": "scripted",
+        "tokenize": {"mode": "ok"},
+        "steps": [{"tool": "done", "arguments": {"summary": "finished"}, "required": True}],
+    })
     server = serve(script)
     try:
         endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
         journal = AuditJournal(tmp_path, "unpinned-cache", {})
-        body = {"model": "scripted", "messages": [{"role": "user", "content": "request"}],
-                "max_tokens": 50, "id_slot": 1, "cache_prompt": False}
-        RequestCapture(journal, 1, "snapshot", call_purpose="main_turn").send(body, endpoint, "")
+        body = {
+            "model": "scripted",
+            "messages": [{"role": "user", "content": "request"}],
+            "max_tokens": 50,
+            "id_slot": 1,
+            "cache_prompt": False,
+            "tools": [{"type": "function", "function": {"name": "done", "parameters": {"type": "object"}}}],
+        }
+        capture = RequestCapture(journal, 1, "snapshot", call_purpose="main_turn")
+        capture.send(body, endpoint, "")
     finally:
         server.shutdown()
         server.server_close()
@@ -1117,6 +1141,11 @@ def test_unpinned_cache_sends_without_a_slot_to_scripted_endpoint(monkeypatch, t
     (sent,) = script.requests
     assert sent["cache_prompt"] is True
     assert "id_slot" not in sent
+    assert capture.response_event_id is not None
+    assert capture.finish_reason == "tool_calls"
+    call, = capture.provider_tool_calls
+    assert call["function"]["name"] == "done"
+    assert json.loads(call["function"]["arguments"]) == {"summary": "finished"}
 
 
 def test_runner_unpinned_selection_records_no_slot(monkeypatch):

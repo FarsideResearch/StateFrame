@@ -13,7 +13,7 @@ from collections import Counter
 from typing import Any, Iterable, Mapping, Sequence
 
 from long_horizon_protocol import PROTOCOL_SWITCH, TELEMETRY_SWITCH  # noqa: F401
-from kernel_prompt_accounting import accounting_tokens
+from kernel_prompt_accounting import accounting_tokens, provider_journal_fields
 
 _MATCHED_PROTOCOL_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -287,6 +287,7 @@ def response_record(
         prompt_ms + decode_ms if prompt_ms is not None and decode_ms is not None else None
     )
     row["accounting_complete"] = row["cost_proxy_tokens"] is not None
+    row.update(provider_journal_fields(accounting))
     for key in ("cumulative_logical_depth_tokens", "cumulative_logical_depth_source",
                 "history_summary_ordinal", "frame_epoch_ordinal", "hybrid_crossed",
                 "hybrid_crossing", "presentation", "phase"):

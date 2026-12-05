@@ -6,13 +6,13 @@ the guard band the audit sized.  When a request would overflow we shrink its
 output budget; when even the floor does not fit we refuse typed.  Nothing that
 overflows is ever sent.
 
-``n_ctx`` comes from ``STATEFRAME_N_CTX`` when set, else one cached probe of the
-llama.cpp endpoint (``GET /slots``, then ``GET /props``).  Unknown -> no-op.
-``STATEFRAME_CONTEXT_PREFLIGHT=off`` disables the check.
+An operator context setting must match the live llama.cpp capacity
+(``GET /slots``, then ``GET /props``) or fit under a remote provider's recorded
+model limit. The output check uses the run's effective model capacity when
+available, subject to ``STATEFRAME_N_CTX``, or the verified or probed slot.
+``STATEFRAME_CONTEXT_PREFLIGHT=off`` disables output checking.
 """
 from __future__ import annotations
-
-import kernel_frame_routes as _frame_routes
 
 import http.client
 import json
@@ -21,8 +21,13 @@ import os
 import threading
 import urllib.parse
 from collections.abc import Mapping
+from typing import TYPE_CHECKING, Literal
 
+import kernel_frame_routes as _frame_routes
 from kernel_reason_log import emit_refusal
+
+if TYPE_CHECKING:
+    from kernel_provider_dialect import ProviderCapabilities
 
 ESTIMATE_MARGIN = 1.02
 DEFAULT_MIN_OUTPUT_TOKENS = 512
@@ -32,6 +37,45 @@ _PROBE_MAX_BYTES = 16 * 1024 * 1024
 _OUTPUT_KEYS = ("max_tokens", "max_completion_tokens", "n_predict")
 _cache: dict[str, int | None] = {}
 _lock = threading.Lock()
+_model_context: tuple[tuple[str, str], str, dict[str, object]] | None = None
+
+
+def _endpoint_identity(endpoint: str) -> tuple[str, str]:
+    from kernel_provider_dialect import origin_of
+
+    return origin_of(endpoint), urllib.parse.urlsplit(endpoint).path.rstrip("/")
+
+
+def install_model_context(endpoint: str, model: str, record: Mapping[str, object]) -> None:
+    """Bind the host's recorded discovery to this run's generation endpoint."""
+    from kernel_endpoint_size import CONTEXT_ENV
+
+    global _model_context
+    context = {
+        key: record[key] for key in ("value", "source", "status", "effective") if key in record
+    }
+    operator_sizing = record.get("operator_sizing")
+    if isinstance(operator_sizing, Mapping):
+        requested = _positive_int(operator_sizing.get(CONTEXT_ENV))
+        if requested is not None:
+            context["requested"] = requested
+    _model_context = _endpoint_identity(endpoint), model, context
+
+
+def provider_model_context(endpoint: str, model: object) -> dict[str, object] | None:
+    if _model_context is None:
+        return None
+    identity, selected, record = _model_context
+    return record if model == selected and _endpoint_identity(endpoint) == identity else None
+
+
+def provider_context_limit(endpoint: str, model: object) -> int | None:
+    """Return the selected model's advertised limit, before any sizing cap."""
+    record = provider_model_context(endpoint, model)
+    if record is None or record.get("source") != "models" or record.get("status") != "reported":
+        return None
+    value = record.get("value")
+    return value if type(value) is int and value > 0 else None
 
 
 class ContextCapacityError(ValueError):
@@ -154,41 +198,90 @@ def check_capacity(prompt_estimate: int, max_output: int, n_ctx: int, *,
     return "refuse", max(allowed, 0)
 
 
+def _context_verifier(
+        endpoint: str, key: str, model: object, endpoint_state: ProviderCapabilities | None,
+) -> tuple[Literal["slot", "provider_models", "none"], int | None]:
+    live_slot = probe_n_ctx(endpoint, key)
+    if live_slot is not None:
+        return "slot", live_slot
+
+    from kernel_provider_dialect import LLAMA_CPP, RUN_CAPABILITY_CACHE, origin_of
+
+    if endpoint_state is None:
+        endpoint_state = RUN_CAPABILITY_CACHE.get(origin_of(endpoint))
+    if endpoint_state is not None and (endpoint_state.slots or endpoint_state.dialect == LLAMA_CPP):
+        return "none", None
+    limit = provider_context_limit(endpoint, model)
+    return ("provider_models", limit) if limit is not None else ("none", None)
+
+
+def verify_context_setting(
+        capture: object, endpoint: object, key: str, *,
+        model: object = None,
+        endpoint_state: ProviderCapabilities | None = None,
+) -> int | None:
+    """Return the configured window after verification, or None when unset."""
+    from kernel_endpoint_size import CONTEXT_ENV, ENDPOINT_SIZE
+
+    if not ENDPOINT_SIZE.configured:
+        return None
+    configured = ENDPOINT_SIZE.context_tokens
+    source, value = (_context_verifier(endpoint, key, model, endpoint_state)
+                     if isinstance(endpoint, str) else ("none", None))
+    if source == "provider_models":
+        record = provider_model_context(endpoint, model)
+        requested = record.get("requested") if record is not None else None
+        if type(requested) is int:
+            configured = requested
+    emit = getattr(getattr(capture, "journal", None), "emit", None)
+    if callable(emit):
+        emit("context_verified", producer="kernel_context_capacity",
+             request_id=getattr(capture, "request_id", None), step=getattr(capture, "step", None),
+             source=source, value=value, dispatch=False)
+
+    if not isinstance(endpoint, str):
+        _journal_refusal(capture, reason="context_setting_requires_endpoint", prompt_tokens=None,
+                         max_tokens=None, n_ctx=configured, margin=None)
+        emit_refusal("context_capacity", what="request refused: context setting without endpoint",
+                     why=f"{CONTEXT_ENV} requires a serving endpoint",
+                     limit=configured, level="ERROR", cause_key="context_setting_no_endpoint",
+                     journal=False)
+        raise ContextCapacityError(
+            f"{CONTEXT_ENV}={configured} requires a live server slot of {configured} "
+            "tokens; endpoint is missing. Set a serving endpoint or unset the context setting.")
+    if source == "slot" and value == configured:
+        return configured
+    if source == "provider_models" and value is not None and configured <= value:
+        return configured
+
+    cause_key = "context_setting_slot_mismatch"
+    if source == "provider_models":
+        reason = "context_setting_provider_limit_exceeded"
+        why = f"{CONTEXT_ENV} exceeds the provider context limit"
+        message = (f"{CONTEXT_ENV}={configured} exceeds the provider context limit "
+                   f"of {value} tokens. Lower the context setting to at most {value} or unset it.")
+    else:
+        reason = cause_key
+        why = f"{CONTEXT_ENV} requires a matching live server slot"
+        message = (f"{CONTEXT_ENV}={configured} requires a live server slot of "
+                   f"{configured} tokens; observed {value}. Set the server slot to {configured} "
+                   "or unset the context setting.")
+    _journal_refusal(capture, reason=reason, prompt_tokens=None,
+                     max_tokens=None, n_ctx=value, margin=None)
+    emit_refusal("context_capacity", what="request refused: context setting mismatch",
+                 why=why, limit=configured, measured=value,
+                 level="ERROR", cause_key=cause_key, journal=False)
+    raise ContextCapacityError(message)
+
+
 def enforce_context_capacity(capture: object, body: dict[str, object], *,
-                             endpoint: str | None = None, key: str = "") -> None:
+                             endpoint: str | None = None, key: str = "",
+                             endpoint_state: ProviderCapabilities | None = None) -> None:
     """Shrink ``body``'s output budget or raise :class:`ContextCapacityError`."""
-    from kernel_endpoint_size import ENDPOINT_SIZE
     endpoint = endpoint if endpoint is not None else getattr(capture, "capacity_endpoint", None)
-    live_slot = None
-    if ENDPOINT_SIZE.configured:
-        if not isinstance(endpoint, str):
-            _journal_refusal(
-                capture, reason="context_setting_requires_endpoint", prompt_tokens=None,
-                max_tokens=None, n_ctx=ENDPOINT_SIZE.context_tokens, margin=None,
-            )
-            emit_refusal("context_capacity", what="request refused: context setting without endpoint",
-                         why="STATEFRAME_CONTEXT_TOKENS requires a serving endpoint",
-                         limit=ENDPOINT_SIZE.context_tokens, level="ERROR",
-                         cause_key="context_setting_no_endpoint", journal=False)
-            raise ContextCapacityError(
-                f"STATEFRAME_CONTEXT_TOKENS={ENDPOINT_SIZE.context_tokens} requires a live "
-                f"server slot of {ENDPOINT_SIZE.context_tokens} tokens; endpoint is missing. "
-                "Set a serving endpoint or unset the context setting.")
-        live_slot = probe_n_ctx(endpoint, key)
-        if live_slot is None or live_slot != ENDPOINT_SIZE.context_tokens:
-            _journal_refusal(
-                capture, reason="context_setting_slot_mismatch", prompt_tokens=None,
-                max_tokens=None, n_ctx=live_slot, margin=None,
-            )
-            emit_refusal("context_capacity", what="request refused: context setting mismatch",
-                         why="STATEFRAME_CONTEXT_TOKENS requires a matching live server slot",
-                         limit=ENDPOINT_SIZE.context_tokens, measured=live_slot,
-                         level="ERROR", cause_key="context_setting_slot_mismatch", journal=False)
-            raise ContextCapacityError(
-                f"STATEFRAME_CONTEXT_TOKENS={ENDPOINT_SIZE.context_tokens} requires a live "
-                f"server slot of {ENDPOINT_SIZE.context_tokens} tokens; observed "
-                f"{live_slot}. Set the server slot to {ENDPOINT_SIZE.context_tokens} "
-                "or unset the context setting.")
+    model = body.get("model")
+    verified = verify_context_setting(capture, endpoint, key, model=model,
+                                      endpoint_state=endpoint_state)
     if os.environ.get("STATEFRAME_CONTEXT_PREFLIGHT", "on").strip().lower() in {
             "off", "0", "false", "no"}:
         return
@@ -197,9 +290,15 @@ def enforce_context_capacity(capture: object, body: dict[str, object], *,
         return
     if not isinstance(endpoint, str):
         return
-    n_ctx = live_slot if ENDPOINT_SIZE.configured else resolve_n_ctx(endpoint, key)
+    provider = provider_model_context(endpoint, model)
+    discovered = provider.get("effective") if provider is not None else None
+    if type(discovered) is int and probe_n_ctx(endpoint, key) is None:
+        explicit_window = _positive_int(os.environ.get("STATEFRAME_N_CTX"))
+        n_ctx = min(discovered, explicit_window) if explicit_window is not None else discovered
+    else:
+        n_ctx = verified if verified is not None else resolve_n_ctx(endpoint, key)
     route = getattr(capture, "frame_route", None) if _frame_routes.ROUTES_ACTIVE else None
-    if route is not None and not ENDPOINT_SIZE.configured:
+    if route is not None and verified is None:
         configured = route.settings.get("context_tokens")
         if type(configured) is int and configured > 0:
             n_ctx = min(n_ctx, configured) if type(n_ctx) is int else configured
