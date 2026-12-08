@@ -302,7 +302,10 @@ def _stable(value):
     import re
 
     text = value.decode() if isinstance(value, bytes) else value
-    return re.sub(r"\b[0-9a-f]{20,24}\b", "ID", text)
+    # Runs share one process: an earlier run in it can leave extra receipt paragraphs for other
+    # revisions of the same test. Receipts are per-run facts, so compare the request without them.
+    text = re.sub(r"\b[0-9a-f]{20,24}\b", "ID", text)
+    return re.sub(r"Receipt ID records .*?(?:\\n\\n|\n\n)", "", text)
 
 
 def _first_main_request(requests):
@@ -576,41 +579,36 @@ def test_shipped_profile_turns_the_switch_on():
     assert profile["switches"]["STATEFRAME_SCOPED_REQUIRED"] == "on"
 
 
-def _edit_after_read(tmp, patch):
-    _profile(patch)
-    # The scripted turn after the read must fit the frame ceiling like any other request.
-    patch.setenv("STATEFRAME_CEILING", "49152")
-    steps = [
-        {"tool": "read", "arguments": {"path": "app/mod03.py"}},
-        {"tool": "str_replace", "arguments": {
-            "path": "app/mod03.py", "old_str": "def f3_0():\n    return 0\n",
-            "new_str": "def f3_0():\n    return 100\n"}},
-        {"tool": "done", "arguments": {}},
-    ]
-    return _run(tmp, patch, _write_repo(tmp, big=12_000), _scope(), task_id="edit", script_steps=steps,
-                max_steps=3)
+def _edit_after_read(ceiling):
+    def run(tmp, patch):
+        _profile(patch)
+        # The scripted turn after the read must fit the frame ceiling like any other request.
+        patch.setenv("STATEFRAME_CEILING", ceiling)
+        steps = [
+            {"tool": "read", "arguments": {"path": "app/mod03.py"}},
+            {"tool": "str_replace", "arguments": {
+                "path": "app/mod03.py", "old_str": "def f3_0():\n    return 0\n",
+                "new_str": "def f3_0():\n    return 100\n"}},
+            {"tool": "done", "arguments": {}},
+        ]
+        return _run(tmp, patch, _write_repo(tmp, big=12_000), _scope(), task_id="edit",
+                    script_steps=steps, max_steps=3)
+    return run
 
 
-@pytest.fixture(scope="module")
-def edit_run(tmp_path_factory):
-    return _cached("edit", tmp_path_factory, _edit_after_read)
+@pytest.fixture(scope="module", params=["49152", "40000"])
+def edit_run(request, tmp_path_factory):
+    # 40000 puts the narrowed floor at the ordinary ceiling's edge on a tokenizer-less endpoint.
+    return _cached(f"edit-{request.param}", tmp_path_factory, _edit_after_read(request.param))
 
 
 def test_navigable_scoped_file_is_editable_after_reading_it(edit_run):
     _o, events, requests, _c, _w = edit_run
 
-    if len(requests) < 2:
-        Path("/tmp/claude-1000/scr/edit_events.json").write_text(json.dumps([
-            {k: str(v)[:600] for k, v in e.items() if k in {
-                "kind", "reason", "reason_code", "detail", "status", "tool", "result", "error_type", "error", "message", "exception", "traceback"}}
-            for e in events if e.get("kind") != "prompt_cache_accounting"]
-            + [{k: str(v)[:1500] for k, v in e.items()} for e in events
-               if e.get("kind") == "worker_exception"]))
     assert len(requests) >= 2
     assert not _kinds(events, "working_set_blocked")
     edited = [e for e in events if "app/mod03.py" in json.dumps(e) and "100" in json.dumps(e)
               and e.get("kind") not in {"working_set_response"}]
-    print(sorted({e.get("kind") for e in events}))
     assert edited
 
 
@@ -714,3 +712,86 @@ def test_ranking_skips_minified_bundles_cheaply():
 
     # The oversized bundle is never parsed, so its imports promote nothing.
     assert order == [("dist/app.min.py", "a"), ("pkg/core.py", "d")]
+
+
+# ---- ordering with the frame-ceiling floor exception (pure) ----
+
+def _unfit_world():
+    from types import SimpleNamespace
+
+    slots = [_slot("tests/test_core.py", "from pkg.core import run\n", 1),
+             _slot("pkg/core.py", "x = 1\n" * 1000, 2), _slot("pkg/small.py", "x = 1\n", 3)]
+    runtime = SimpleNamespace(_scoped_required_checks=frozenset({"tests/test_core.py"}),
+                              _scoped_required_skipped={})
+    return _snapshot(slots, byte_cap=100_000), runtime, SimpleNamespace(journal=_Journal(), request_id="r1")
+
+
+def test_selection_blocks_when_the_top_ranked_file_does_not_fit_even_if_others_do():
+    from kernel_scoped_required import select
+
+    snap, _runtime, _capture = _unfit_world()
+
+    def trial(candidate):
+        return candidate if sum(len(slot.payload) for slot in candidate.sources) <= 500 else None
+
+    selection, best, result = select(snap, frozenset({"tests/test_core.py"}), "", trial=trial)
+
+    assert best is None and result is None
+    assert selection.admitted == ()
+
+
+def test_narrow_fits_the_ordinary_room_before_using_the_floor_exception():
+    snap, trial, fresh = _world(limit=10**9)
+    runtime, capture = fresh()
+    from kernel_scoped_required import narrow
+
+    def ordinary(candidate):
+        total = sum(len(slot.payload) for slot in candidate.sources)
+        return ("blocked" if total > 1_300 else "ok", [], ())
+
+    narrowed, (result, _d, _s) = narrow(
+        runtime, capture, snap, snap, trial, is_blocked=lambda value: value == "blocked",
+        task_text="", ordinary_trial=ordinary)
+
+    assert result == "ok"
+    assert len({slot.identity.path for slot in narrowed.sources}) == 3
+    assert sum(len(slot.payload) for slot in narrowed.sources) <= 1_300
+
+
+def test_narrow_falls_back_to_the_exception_only_when_the_top_file_misses_the_ordinary_room():
+    snap, trial, fresh = _world(limit=10**9)
+    runtime, capture = fresh()
+    from kernel_scoped_required import narrow
+
+    narrowed, _ = narrow(
+        runtime, capture, snap, snap, trial, is_blocked=lambda value: value == "blocked",
+        task_text="", ordinary_trial=lambda candidate: ("blocked", [], ()))
+
+    assert len({slot.identity.path for slot in narrowed.sources}) > 3
+    assert not [e for e in capture.journal.events if e["kind"] == "scoped_required_unfit"]
+
+
+def test_narrow_journals_unfit_only_after_both_rooms_refuse_the_top_ranked_file():
+    snap, _trial, fresh = _world(limit=10**9)
+    runtime, capture = fresh()
+    from kernel_scoped_required import narrow
+
+    refuse = lambda candidate: ("blocked", [], ())
+
+    assert narrow(runtime, capture, snap, snap, refuse, is_blocked=lambda value: value == "blocked",
+                  task_text="", ordinary_trial=refuse) is None
+    assert [e["kind"] for e in capture.journal.events] == ["scoped_required_unfit"]
+
+
+def test_narrow_keeps_files_an_earlier_pass_already_made_navigable():
+    snap, trial, fresh = _world(limit=1_300)
+    runtime, capture = fresh()
+    runtime._scoped_required_memo = {"navigable": ("pkg/gone.py",), "sizes": {"pkg/gone.py": 777}}
+
+    narrowed, _ = _narrow(snap, trial, runtime, capture)
+
+    event, = capture.journal.events
+    assert "pkg/gone.py" in event["navigable"] and event["reasons"]["pkg/gone.py"] == "not_selected"
+    assert "pkg/gone.py (777 bytes)" in narrowed.public_check_output
+    assert "pkg/gone.py" in runtime._scoped_required_memo["navigable"]
+    assert runtime._scoped_required_memo["sizes"]["pkg/gone.py"] == 777

@@ -477,6 +477,8 @@ SAFE_TAIL = frozenset({
     "working_set_capacity",
     # The scoped required selection is recomputed from the scope and budget on every request.
     "scoped_required_selected", "scoped_required_unfit", "frame_ceiling_exceeded_for_required_floor",
+    # Audit of a deferred optional call; the policy is recomputed from the meter on every request.
+    "optional_work_deferred_for_submission",
     # Preparation audits are rebuilt from the frozen inputs. The submission
     # event owns any degradation that changes working-set state.
     "working_set_degrade_receipt", "working_set_optional_evidence_dropped", "working_set_omission",

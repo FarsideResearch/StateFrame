@@ -1354,15 +1354,24 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                     if exact.method == "tokenize" and exact.tokenizer_identity == count.tokenizer_identity:
                         return exact
                 return count
-        def omission_trial(candidate):
+        def ordinary_measure(wire):
+            # Without the floor exception a calibrated estimate above the ordinary byte room
+            # is not trusted (the live measure keeps it only for an exception floor).
+            count = omission_measure(wire)
+            if count.method == "calibrated_bytes" and len(wire) > offline_bytes:
+                return replace(count, method="verified_byte_bound")
+            return count
+
+        def omission_trial(candidate, *, exception=floor_exception):
             return prepare_omission(
-                candidate, measure=omission_measure, frame_index=frame_index,
+                candidate, measure=omission_measure if exception is not None else ordinary_measure,
+                frame_index=frame_index,
                 newest_suffix=getattr(capture, "_framefit5_newest_user_suffix", ()),
                 original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
                 offline_byte_limit=offline_bytes,
                 reduced_prompt_limit=reduced_prompt_limit,
                 done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None),
-                floor_exception=floor_exception)
+                floor_exception=exception)
 
         result, dropped, suffix = omission_trial(omission_snapshot)
         if (isinstance(result, Blocked) and result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP
@@ -1370,7 +1379,10 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             narrowed = scoped_required.narrow(
                 runtime, capture, snapshot, omission_snapshot, omission_trial,
                 is_blocked=lambda value: isinstance(value, Blocked),
-                task_text=original_task_text(capture))
+                task_text=original_task_text(capture),
+                # A narrowed floor is ours to size: fit it inside the ordinary ceiling first.
+                ordinary_trial=(lambda candidate: omission_trial(candidate, exception=None))
+                if floor_exception is not None else None)
             if narrowed is not None:
                 snapshot, (result, dropped, suffix) = narrowed
         if isinstance(result, Blocked):

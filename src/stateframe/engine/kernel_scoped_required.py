@@ -228,7 +228,7 @@ def select(snapshot, check_paths: frozenset[str], task_text: str, *,
     ``trial(snapshot)`` prices one candidate snapshot and returns a result that is falsy-safe
     for a block (callers pass a function returning ``None`` when it does not fit). Returns
     ``(selection, snapshot, result)`` for the richest fitting set, or ``(selection, None, None)``
-    when even the checks alone do not fit.
+    when the checks alone, or the top-ranked file together with them, do not fit.
     """
     checks, products = split_slots(snapshot, check_paths)
     pages = {slot.identity.path: _page_bytes(slot) for slot in products}
@@ -252,6 +252,8 @@ def select(snapshot, check_paths: frozenset[str], task_text: str, *,
     best_snapshot = base
     used = check_bytes
     for path, _tier in order:
+        if not admitted and order[0][0] != path:
+            break
         # The serialized wire holds at least every required page, so this bound never rejects
         # a set that fits. It only avoids pricing candidates that cannot.
         if used + pages[path] > snapshot.byte_cap:
@@ -262,6 +264,11 @@ def select(snapshot, check_paths: frozenset[str], task_text: str, *,
             admitted.append(path)
             used += pages[path]
             best, best_snapshot = result, candidate
+    if order and not admitted:
+        # Fail closed: not even the top-ranked file plus the checks fits (paging is not available).
+        selection = Selection((), tuple(path for path, _ in order), reasons, before, check_bytes,
+                              snapshot.byte_cap, dict(skipped or {}), sizes)
+        return selection, None, None
     navigable = tuple(path for path, _ in order if path not in admitted)
     chosen = tuple(path for path, _ in order if path in admitted)
     selection = Selection(chosen, navigable, reasons, before, used, snapshot.byte_cap,
@@ -342,7 +349,8 @@ def apply_memo(runtime, snapshot, capture=None, plan: object = None):
     drop = frozenset(sizes) & (remembered | forced)
     if forced - remembered:
         try:
-            setattr(runtime, MEMO_ATTR, {"navigable": tuple(sorted(drop))})
+            setattr(runtime, MEMO_ATTR, {"navigable": tuple(sorted(drop)),
+                                         "sizes": {path: sizes[path] for path in sorted(drop)}})
         except (AttributeError, TypeError):
             pass
         if capture is not None:
@@ -361,12 +369,19 @@ def apply_memo(runtime, snapshot, capture=None, plan: object = None):
 
 
 def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_blocked,
-           task_text: str | None, ranker: Ranker | None = None):
+           task_text: str | None, ranker: Ranker | None = None, ordinary_trial=None):
     """Rebuild the required set after a whole-scope block.
 
+    Ordering contract with the frame-ceiling floor exception: the caller only narrows when the
+    whole floor was refused even WITH the exception (``omission_trial``). The narrowed set is
+    then priced inside the ordinary ceiling first (``ordinary_trial``, no exception), because
+    the exception admits one floor that cannot be shrunk, not a floor we are free to choose.
+    Only when not even the top-ranked file fits the ordinary room does the narrowed set go
+    through the same exception check as any other required floor.
+
     Returns ``(snapshot, omission_result)`` for the richest fitting set, or ``None`` when the
-    scope is not narrowed (no scoped files, or not even the public checks fit), in which case
-    the caller stops exactly as before.
+    scope is not narrowed (no scoped files, or the top-ranked file plus the public checks do
+    not fit), in which case the caller stops exactly as before.
     """
     checks = getattr(runtime, "_scoped_required_checks", frozenset())
     skipped = _skipped(runtime)
@@ -375,22 +390,28 @@ def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_
         return None
     sizes = {slot.identity.path: len(slot.payload.encode()) for slot in products}
     every = frozenset(sizes)
-    last: dict[str, object] = {}
+    # Files already moved to navigable (closure NOT_SELECTED, an earlier selection) are not in
+    # this snapshot any more. They stay navigable and listed, whatever this narrowing picks.
+    memo = getattr(runtime, MEMO_ATTR, None)
+    earlier = {path: int(size) for path, size in (memo.get("sizes") or {}).items()
+               if path not in sizes} if isinstance(memo, dict) else {}
+    skipped_reasons = {path: reason for path, (reason, _size) in skipped.items()}
+    chosen_ranker = ranker or getattr(runtime, "scoped_required_ranker", None) or default_ranker
 
-    def trial(candidate):
-        missing = sorted(every - {slot.identity.path for slot in candidate.sources
-                                  if slot.kind == "task_source"})
-        priced = with_index(candidate, _index_entries(sizes, missing, skipped))
-        outcome = omission_trial(priced)
-        if is_blocked(outcome[0]):
-            return None
-        last[id(candidate)] = (priced, outcome)
-        return outcome
+    def attempt(price):
+        def trial(candidate):
+            missing = sorted(every - {slot.identity.path for slot in candidate.sources
+                                      if slot.kind == "task_source"})
+            outcome = price(with_index(candidate, _index_entries(sizes, missing, skipped)))
+            return None if is_blocked(outcome[0]) else outcome
 
-    selection, best, outcome = select(
-        omission_snapshot, checks, task_text or "", trial=trial,
-        ranker=ranker or getattr(runtime, "scoped_required_ranker", None) or default_ranker,
-        skipped={path: reason for path, (reason, _size) in skipped.items()})
+        return select(omission_snapshot, checks, task_text or "", trial=trial,
+                      ranker=chosen_ranker, skipped=skipped_reasons)
+
+    selection, best, outcome = (attempt(ordinary_trial) if ordinary_trial is not None
+                                else (None, None, None))
+    if best is None:
+        selection, best, outcome = attempt(omission_trial)
     journal = getattr(capture, "journal", None)
     if best is None:
         if journal is not None:
@@ -398,11 +419,16 @@ def narrow(runtime, capture, snapshot, omission_snapshot, omission_trial, *, is_
                          dispatch=False, scope_files=sorted(every),
                          required_bytes=selection.floor_bytes_before, cap=selection.cap)
         return None
-    drop = frozenset(selection.navigable)
-    entries = _index_entries(sizes, selection.navigable, skipped)
+    navigable = tuple(selection.navigable) + tuple(sorted(earlier))
+    if earlier:
+        selection = replace(selection, navigable=navigable, reasons={
+            **selection.reasons, **{path: "not_selected" for path in earlier}})
+    drop = frozenset(navigable)
+    entries = _index_entries({**earlier, **sizes}, navigable, skipped)
     narrowed = with_index(with_slots(snapshot, drop), entries)
     try:
-        setattr(runtime, MEMO_ATTR, {"navigable": tuple(selection.navigable)})
+        setattr(runtime, MEMO_ATTR, {"navigable": navigable,
+                                     "sizes": {**earlier, **{p: sizes[p] for p in selection.navigable if p in sizes}}})
     except (AttributeError, TypeError):
         pass
     emit_selected(runtime, capture, selection)
