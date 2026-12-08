@@ -43,7 +43,6 @@ def _cap(monkeypatch, bytes_: int) -> None:
 def _setup(root: Path, monkeypatch, count: int = 3) -> tuple[list[Path], list[Path], Path]:
     monkeypatch.setenv("STATEFRAME_HOME", str(root))
     monkeypatch.setenv("STATEFRAME_ENV_SEED_MAX_GB", "0")
-    monkeypatch.setattr(seeds, "_link", lambda *_: False)
     sources = [_source(root, f"source-{index}") for index in range(count)]
     found = [_clone(root, source, f"run-{index}") for index, source in enumerate(sources[:2])]
     return sources, found, root / "env-seeds"
@@ -227,7 +226,7 @@ def test_concurrent_clones_leave_valid_seeds_below_soft_bound(tmp_path, monkeypa
     cap = 2 * _size(first)
     _cap(monkeypatch, cap)
     code = ("import sys; from pathlib import Path; from stateframe.engine import kernel_env_seed as seeds; "
-            "sys.stdin.read(1); seeds._link=lambda *_: False; source=Path(sys.argv[1]); "
+            "sys.stdin.read(1); source=Path(sys.argv[1]); "
             "seeds.clone(source, Path(sys.argv[2]), source/'bin/python', None, ())")
     processes = [subprocess.Popen([sys.executable, "-c", code, str(source), str(tmp_path / f"parallel-{index}")],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
