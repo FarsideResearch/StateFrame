@@ -4638,7 +4638,8 @@ def _best_checkpoint_candidate(run: Path, baseline: Path, spec: dict, terminal: 
     sealed = (outcomes.sealed_artifact_digest(terminal) is not None
               or (isinstance(submission, dict) and submission.get("stored") is True))
     if (not best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=sealed)
-            or not best_checkpoint.capture_paths(run)):
+            or not best_checkpoint.capture_paths(run)
+            or best_checkpoint.plateau_stopped(run)):
         return final_candidate(run)
     try:
         _, files, report = best_checkpoint.choose(
@@ -6631,7 +6632,8 @@ def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, t
         return final_candidate(run), revision, reason, None
 
     report = None
-    if score_captures and best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=False):
+    if (score_captures and best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=False)
+            and not best_checkpoint.plateau_stopped(run)):
         try:
             _, _, report = best_checkpoint.choose(
                 run, work.snapshot or work.original, test_runner,
