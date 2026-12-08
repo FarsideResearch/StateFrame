@@ -12303,6 +12303,23 @@ class StateFrameRuntime:
             return sealed
         if done_submit_enabled(self):
             source = str(kwargs.get("submission_source", "model"))
+            # The skeptic's ordinary hook sits below this branch, which always
+            # returns; audit once per candidate binding here so it can act.
+            from kernel_v46_mechanism_wiring import done_submit_skeptic_finding
+            skeptic_finding = done_submit_skeptic_finding(self, bool(admissible))
+            if skeptic_finding is not None:
+                from kernel_verdict import CompletionDecision as SkepticDecision, REFUSED as SKEPTIC_REFUSED
+                decision = SkepticDecision(
+                    SKEPTIC_REFUSED, self._completion_basis(), accepted=False,
+                    reason_codes=(str(skeptic_finding.get("reason_code", "DETREASON_SKEPTIC")),),
+                    detail=str(skeptic_finding.get("finding", "skeptic finding")),
+                    repair_action={
+                        "tool": "run_tests", "arguments": {},
+                        "reason": str(skeptic_finding.get("next_action", "run the failing check")),
+                    },
+                )
+                self._last_completion_decision = decision
+                return decision
             from kernel_done_is_submit_authority import ownerless_early_done_refusal
             early_refusal = ownerless_early_done_refusal(
                 self,
