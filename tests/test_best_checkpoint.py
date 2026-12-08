@@ -278,6 +278,57 @@ def test_helper_switch_on_unsealed_writes_report_and_prints(tmp_path):
     assert len(lines) == 1 and lines[0].startswith("best checkpoint: delivering capture 1 of 2")
 
 
+def _journal(run, *kinds):
+    folder = run / "worker" / "measurement-runs" / "j1"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "events.jsonl").write_text(
+        "".join(json.dumps({"kind": kind}) + "\n" for kind in kinds), encoding="utf-8")
+
+
+# A plateau stop delivers the live state: the journaled stop event, not STALLED in general, skips selection.
+def test_plateau_stopped_run_delivers_the_live_state_without_selection(tmp_path):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    _journal(run, "response_received", "plateau_stop")
+    lines: list[str] = []
+    terminal = {"result": "STALLED"}
+    files = runner._best_checkpoint_candidate(run, baseline, {"best_checkpoint": "on"}, terminal, lines.append)
+    assert files == runner.final_candidate(run)
+    assert files == {"pkg/models.py": TRUNCATED_MODELS.encode()}
+    assert lines == [] and not (run / bc.REPORT_NAME).exists()
+
+
+def test_other_stalled_runs_still_get_best_checkpoint_selection(tmp_path):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(TRUNCATED_MODELS)])
+    _journal(run, "response_received", "unbounded_no_progress_terminal")
+    files = runner._best_checkpoint_candidate(
+        run, baseline, {"best_checkpoint": "on"}, {"result": "STALLED"}, [].append)
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+
+
+def test_plateau_detection_reads_live_and_sealed_journals_and_fails_closed(tmp_path):
+    import lzma
+
+    assert bc.plateau_stopped(tmp_path) is False
+    run = tmp_path / "r"
+    _journal(run, "plateau_window")
+    assert bc.plateau_stopped(run) is False
+    _journal(run, "plateau_stop")
+    assert bc.plateau_stopped(run) is True
+    sealed = tmp_path / "s" / "worker" / "measurement-runs" / "j"
+    sealed.mkdir(parents=True)
+    with lzma.open(sealed / "events.jsonl.xz", "wt", encoding="utf-8") as out:
+        out.write(json.dumps({"kind": "plateau_stop"}) + "\n")
+    assert bc.plateau_stopped(tmp_path / "s") is True
+    (sealed / "events.jsonl.xz").write_bytes(b"not xz")
+    assert bc.plateau_stopped(tmp_path / "s") is False
+
+
 def test_switch_is_host_only_and_resolves_when_set(monkeypatch):
     from stateframe import runner
 
