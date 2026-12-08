@@ -535,6 +535,10 @@ def _post_green_reopen(runtime: object, key: object, ids: object) -> bool:
     the work window reopened (once per revision, under the cycle cap) instead of waived."""
     if getattr(runtime, "stateframe_post_green_work_menu_mode", "off") != "on":
         return False
+    # Optional post-green work yields to the last verify/submit request.
+    from kernel_optional_work import optional_work_allowed
+    if not optional_work_allowed(runtime, site="post_green_reopen"):
+        return False
     named_layer = False
     try:
         # Rule D owns the cap exception only when a confident untouched layer is

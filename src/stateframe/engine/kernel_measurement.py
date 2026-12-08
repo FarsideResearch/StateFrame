@@ -2592,6 +2592,8 @@ class ProviderRateLimitError(HarnessTransportError):
                          relay_error=None, transport_class="capacity",
                          server_error=server_error, attempt_reasons=attempt_reasons,
                          retry_after_s=retry_after_s)
+        # Typed quota refusal: the one visible form of a provider-side spending ceiling.
+        self.quota_exhausted = bool(quota_exhausted)
         message = ("provider quota exhausted (HTTP 429)" if quota_exhausted
                    else "provider rate limit (HTTP 429)")
         self.args = (message,)

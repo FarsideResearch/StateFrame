@@ -205,6 +205,10 @@ def window_open(lock: object) -> bool:
         return False
     if _stopped(lock) or cap_reached(runtime):
         return False
+    # Last request in hand: no new edit window, the next turn verifies or submits.
+    from kernel_optional_work import optional_work_allowed
+    if not optional_work_allowed(runtime, site="post_green_work_window"):
+        return False
     state = _state(runtime)
     if _key(getattr(lock, "_green_revision", None)) in set(state.get("reopened_green") or ()):
         return True

@@ -49,6 +49,11 @@ except ImportError:  # package imports outside the engine's normal sys.path wiri
     from .kernel_obligation_ledger import vacuous_reason
     from .kernel_reason_log import emit_refusal
 
+try:
+    from kernel_optional_work import is_budget_refusal as _is_budget_refusal
+except ImportError:  # package imports outside the engine's normal sys.path wiring
+    from .kernel_optional_work import is_budget_refusal as _is_budget_refusal
+
 _LOGGER = logging.getLogger(__name__)
 
 MAX_INPUT_TOKENS = 48 * 1024
@@ -1811,6 +1816,9 @@ def author_witnesses(
                     return _AuthorResult(error_type=previous.error_type)
             return _AuthorResult(response=call(prompt, max_tokens))
         except Exception as error:
+            if _is_budget_refusal(error):
+                # A typed budget refusal is a decision, not a transport failure: no retry.
+                return _AuthorResult(error_type=type(error).__name__)
             if not attempt.rate_limited:
                 attempt.budget.ordinary_failures += 1
             retry = attempt.can_retry if attempt.rate_limited or attempt.budget.ordinary_failures == 1 else None
