@@ -1429,14 +1429,44 @@ def is_cue_message(message: object) -> bool:
             and _CUE_MESSAGE.fullmatch(message["content"]) is not None)
 
 
+def _cue_insertion_index(
+        messages: Sequence[Mapping[str, object]], capture: object,
+) -> int | None:
+    from kernel_stateframe_framefit5 import (
+        FrameFit5Error, _validated_exchange_and_volatile_tail, has_framefit5_state,
+    )
+
+    if (not all(isinstance(row, Mapping) for row in messages)
+            or not has_framefit5_state(messages)):
+        return len(messages)
+
+    from kernel_cache_layout_view import is_cache_layout
+
+    # The producer runs on the canonical draft. A projected body owns its
+    # row positions through its overlay and cannot accept a late insertion.
+    if is_cache_layout(messages):
+        return None
+    try:
+        _, exchange_start, _ = _validated_exchange_and_volatile_tail(messages)
+    except FrameFit5Error:
+        return None
+    suffix = list(getattr(capture, "_framefit5_newest_user_suffix", ()))
+    start = exchange_start - len(suffix)
+    # A cue is a host fact. Inserting into a stale boundary could make the
+    # cue stand in for missing user input. Leave that draft for validation.
+    if start < 0 or messages[start:exchange_start] != suffix:
+        return None
+    return start
+
+
 def append_pending_cues(
         messages: object, runtime: object, *, request_id: str | None = None,
 ) -> bool:
     """Render current cues, leaving captured requests pending until delivery."""
     if not isinstance(messages, list):
         return False
-    # During replacement the detached capture has the new ID while the live
-    # runtime still owns the rejected request.
+    # Use the candidate's capture for placement and the live runtime for the
+    # queue. During replacement their request IDs can differ.
     capture = getattr(runtime, "_active_capture", None)
     captured_request = (
         request_id is not None and getattr(capture, "request_id", None) == request_id)
@@ -1447,13 +1477,21 @@ def append_pending_cues(
 
     pending = _pending_cues(runtime, current_revision)
     cues = list(pending.values())
+    key = (request_id, current_revision)
     if not captured_request:
         # Direct callers deliver the message list immediately. Keep same-ID
         # refits idempotent for callers outside the request transport lifecycle.
-        key = (request_id, current_revision)
         previous = getattr(runtime, "_visible_refresh_request_cues", None)
         if request_id and previous and previous[0] == key:
             cues = [*previous[1], *cues]
+    new_messages = [{"role": "user", "content": cue} for cue in dict.fromkeys(cues)]
+    additions = [message for message in new_messages if message not in messages]
+    if additions:
+        insertion = _cue_insertion_index(messages, capture)
+        if insertion is None:
+            return False
+        messages[insertion:insertion] = additions
+    if not captured_request:
         if pending:
             runtime._visible_refresh_cued_failures = (
                 getattr(runtime, "_visible_refresh_cued_failures", set()) | pending.keys())
@@ -1461,9 +1499,6 @@ def append_pending_cues(
             runtime._visible_refresh_request_cues = (key, tuple(cues))
         elif not request_id and getattr(runtime, "_visible_refresh_pending_cues", ()):
             runtime._visible_refresh_pending_cues = []
-    new_messages = [{"role": "user", "content": cue} for cue in dict.fromkeys(cues)]
-    additions = [message for message in new_messages if message not in messages]
-    messages.extend(additions)
     return bool(additions)
 
 
