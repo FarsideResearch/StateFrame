@@ -875,6 +875,10 @@ def capture_and_seal(runtime: object, *, destination: str | Path, task_id: objec
         stored_fields.update(schema=seal.schema, file_digests=json.loads(seal.file_digests_json))
     if seal.label == "partial":
         stored_fields["outcome"] = PARTIAL_RESULT
+    gaps = getattr(runtime, "_done_disclosed_export_gaps", None)
+    if isinstance(gaps, list) and gaps:
+        # Done accepted after the export deferral cap: the receipt carries the disclosed gap.
+        stored_fields["disclosed_gaps"] = list(gaps)
     _emit(runtime, "done_submission_stored", **stored_fields)
     return seal
 

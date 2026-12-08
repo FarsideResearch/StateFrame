@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from kernel_done_deferral import decide, has_open_reds, has_pending_deferral
-from kernel_measurement import AuditJournal
+from kernel_measurement import AuditJournal, iter_journal_records
 from kernel_witness_execution import _EXECUTED_ROOTS, _tree_revision
 
 TASK = "Add `lanternkit.ReplayRejected` so callers can catch a rejected replay."
@@ -112,7 +112,7 @@ def test_switch_off_returns_none(tmp_path, monkeypatch):
 def test_refusal_repeats_until_resolved(tmp_path):
     root = _product(tmp_path)
     runtime = _runtime(root, [IMPORT_ERROR])
-    for _ in range(3):
+    for _ in range(2):
         assert _decide(tmp_path, runtime)["exports"]
     (root / "lanternkit" / "__init__.py").write_text("class ReplayRejected(Exception):\n    pass\n")
     runtime = _runtime(root, [IMPORT_ERROR])
@@ -166,3 +166,48 @@ def test_first_missing_name_lists_every_task_named_gap_in_that_module(tmp_path):
         "lanternkit does not export ProbeFault (named in the task)",
         "lanternkit does not export ReplayRejected (named in the task)",
     ]
+
+
+def test_unchanged_gap_is_accepted_and_disclosed_after_three_deferrals(tmp_path):
+    # A run must always end: after the cap, done is accepted and the gap rides the delivery receipt.
+    from kernel_done_deferral import DISCLOSED_GAPS_ATTR, EXPORT_DEFERRAL_LIMIT
+    journal = AuditJournal(tmp_path / "journal", "fixture", {})
+    runtime = _runtime(_product(tmp_path), [IMPORT_ERROR])
+    runtime.journal = journal
+    for _ in range(EXPORT_DEFERRAL_LIMIT):
+        assert decide(runtime, journal)["exports"]
+    assert not has_pending_deferral(runtime)
+    assert decide(runtime, journal) is None
+    fact = "lanternkit does not export ReplayRejected (named in the task)"
+    assert getattr(runtime, DISCLOSED_GAPS_ATTR) == [fact]
+    disclosed = [row for row in iter_journal_records(journal.path) if row.get("kind") == "done_export_gap_disclosed"]
+    assert disclosed and disclosed[-1]["exports"] == [fact]
+    assert decide(runtime, journal) is None
+
+
+def test_changed_gap_resets_the_deferral_count(tmp_path):
+    from kernel_done_deferral import EXPORT_DEFERRAL_LIMIT
+    task = "Add `lanternkit.ReplayRejected` and `lanternkit.ProbeFault`."
+    journal = AuditJournal(tmp_path / "journal", "fixture", {})
+    root = _product(tmp_path)
+    runtime = _runtime(root, [IMPORT_ERROR], task=task)
+    for _ in range(EXPORT_DEFERRAL_LIMIT - 1):
+        assert len(decide(runtime, journal)["exports"]) == 2
+    (root / "lanternkit" / "__init__.py").write_text("class SignalRelay:\n    pass\nclass ProbeFault(Exception):\n    pass\n")
+    runtime = _runtime(root, [IMPORT_ERROR], task=task)
+    for _ in range(EXPORT_DEFERRAL_LIMIT):
+        assert decide(runtime, journal)["exports"] == ["lanternkit does not export ReplayRejected (named in the task)"]
+    assert decide(runtime, journal) is None
+
+
+def test_open_reds_are_never_capped(tmp_path):
+    from kernel_done_deferral import _export_deferrals
+    history = [{"kind": "done_deferred", "reds": ["r"], "exports": []}] * 5
+    assert _export_deferrals(history, ["x"]) == 0
+
+
+def test_disclosed_gaps_reach_the_stored_receipt():
+    import inspect
+    import kernel_done_is_submit_authority as authority
+    source = inspect.getsource(authority)
+    assert 'stored_fields["disclosed_gaps"]' in source and "_done_disclosed_export_gaps" in source
