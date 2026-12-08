@@ -350,6 +350,7 @@ def _run_dir(root: Path, name: str, *, age_hours: float, now: float) -> Path:
                      "checkpoints", "requests", "workspace"):
         (run / relative).mkdir(parents=True)
     (run / "env/lib/x.py").write_text("x" * 100)
+    (run / "env/pyvenv.cfg").write_text("version = 3.11.0\nimplementation = CPython\n")
     (run / "home/env-seeds/key/seed.json").write_text("{}")
     (run / "worker/repo-intel-cache/c.bin").write_text("c" * 50)
     (run / "worker/measurement-runs/events.jsonl").write_text("journal")
