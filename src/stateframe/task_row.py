@@ -212,7 +212,7 @@ AUTO_SCOPE_CHECK_LIMIT = 8
 RANK_READ_BYTES = 16384          # per file: only this prefix is scanned, never a whole huge file
 RANK_COMMON_FRACTION = 0.25      # a token found in more than this share of files carries no signal
 RANK_MIN_TOKEN = 4
-_RANK_WEIGHT_MODULE = 8.0        # dotted module name or a named file tail/basename
+_RANK_PROSE_DISCOUNT = 0.3       # non-code files when the task points at code
 _RANK_WEIGHT_CHECK = 5.0         # product module a public check imports
 _RANK_WEIGHT_HOP = 2.0           # one more import hop from those modules
 _RANK_WEIGHT_PATH = 3.0          # task identifier appears in the path (per idf)
@@ -276,22 +276,78 @@ def _import_paths(source: str, by_module: dict[str, str]) -> list[str]:
     return paths
 
 
-def _name_signal(task: str, product: dict[str, str], by_module: dict[str, str]) -> dict[str, float]:
-    """S1: files the task names by path tail, file name or dotted module (exact paths handled by the caller)."""
-    scores: dict[str, float] = {}
+_RANK_NEGATION = re.compile(
+    r"\b(?:do not|don't|dont|does not|doesn't|must not|should not|shall not|never|without touching"
+    r"|without editing|without changing|avoid|leave (?:alone|untouched))\b", re.IGNORECASE)
+_RANK_CLAUSE_END = re.compile(r"[.;!?](?=\s)|\n")
+_RANK_CODE_SUFFIXES = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".go", ".rs", ".c", ".h",
+    ".cc", ".cpp", ".hpp", ".sh", ".java", ".kt", ".cs", ".rb", ".php", ".swift", ".scala", ".lua",
+    ".dart", ".ex", ".exs", ".jl", ".pl", ".r", ".vue", ".svelte", ".ps1", ".bat"})
+_RANK_WORD_SPAN = re.compile(r"\w(?:[\w.\-]*\w)?")
+
+
+def _blank_negated_blocks(task: str) -> str:
+    """Blank the list under a bare negation heading ("## Do not", "Never:") up to the next blank line/heading."""
+    lines = task.split("\n")
+    blanking = False
+    for index, line in enumerate(lines):
+        bare = line.strip().lstrip("#-*> ").rstrip(":. ")
+        if blanking and (not line.strip() or line.lstrip().startswith("#")):
+            blanking = False
+        if blanking:
+            lines[index] = " " * len(line)
+        elif _RANK_NEGATION.fullmatch(bare) or (
+                line.rstrip().endswith(":") and len(bare.split()) <= 4 and _RANK_NEGATION.search(bare)):
+            blanking = True
+    return "\n".join(lines)
+
+
+def _strip_negated(task: str) -> str:
+    """Task text with every "do not touch ..." clause blanked, so files named only there are not boosted."""
+    out = _blank_negated_blocks(task)
+    task = out
+    for match in reversed(list(_RANK_NEGATION.finditer(task))):
+        end = _RANK_CLAUSE_END.search(task, match.end())
+        stop = end.start() + 1 if end else len(task)
+        out = out[:match.start()] + " " * (stop - match.start()) + out[stop:]
+    return out
+
+
+def _is_code(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _RANK_CODE_SUFFIXES
+
+
+def _name_signal(task: str, product: dict[str, str], by_module: dict[str, str]) -> dict[str, int]:
+    """S1: files the task names by path tail, file name, bare module stem or dotted module.
+
+    Returns path -> offset of its first mention (exact paths are handled by the caller). A file
+    named this way is what the task is about, so the caller ranks these ahead of scored files.
+    """
     lowered = task.lower()
-    for match in _RANK_DOTTED.finditer(task):
-        path = by_module.get(match.group())
+    found: dict[str, int] = {}
+
+    def note(path: str | None, offset: int) -> None:
         if path in product:
-            scores[path] = _RANK_WEIGHT_MODULE
+            found[path] = min(found.get(path, offset), offset)
+
+    for match in _RANK_DOTTED.finditer(task):
+        note(by_module.get(match.group()), match.start())
     names: dict[str, list[str]] = {}
+    stems: dict[str, list[str]] = {}
     for path in product:
-        names.setdefault(PurePosixPath(path).name.lower(), []).append(path)
-    for name, paths in names.items():
-        if len(name) > 3 and len(paths) <= 3 and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", lowered):
-            for path in paths:
-                scores[path] = max(scores.get(path, 0.0), _RANK_WEIGHT_MODULE)
-    return scores
+        name = PurePosixPath(path).name.lower()
+        names.setdefault(name, []).append(path)
+        if _is_code(path):
+            stems.setdefault(PurePosixPath(name).stem, []).append(path)
+    for match in _RANK_WORD_SPAN.finditer(lowered):
+        word = match.group()
+        for table, minimum in ((names, 4), (stems, 8)):
+            paths = table.get(word, ())
+            if len(word) >= minimum and len(paths) <= 3:
+                for path in paths:
+                    note(path, match.start())
+    return found
 
 
 def _content_signals(product: dict[str, str], tokens: dict[str, float]) -> tuple[
@@ -324,44 +380,55 @@ def _content_signals(product: dict[str, str], tokens: dict[str, float]) -> tuple
 
 def _rank_scope(task: str, product: dict[str, str], checks: dict[str, str],
                 excluded: set[str]) -> list[str]:
-    """Product files ranked by relevance to the task; zero-signal files are never returned."""
+    """Product files ranked by relevance to the task; zero-signal files are never returned.
+
+    Files the task names by tail/basename/module lead (in task order). The rest are scored; when the
+    task or checks point at code, mention-only hits in non-code files (docs, changelogs, which echo
+    every identifier) are ignored and other non-code signals are discounted, so prose cannot swamp
+    code. A prose workspace has no code anchors and ranks prose normally.
+    """
+    task = _strip_negated(task)
     by_module = _module_index(product)
+    named = {path: at for path, at in _name_signal(task, product, by_module).items() if path not in excluded}
     scores: dict[str, float] = {}
 
     def bump(path: str, amount: float) -> None:
-        if path in product and path not in excluded:
+        if path in product and path not in excluded and path not in named:
             scores[path] = scores.get(path, 0.0) + amount
 
-    for path, amount in _name_signal(task, product, by_module).items():
-        bump(path, amount)
+    imported = False
     if len(checks) <= AUTO_SCOPE_CHECK_LIMIT:
         first = list(dict.fromkeys(p for check in sorted(checks)
                                    for p in _import_paths(checks[check], by_module)))
+        imported = bool(first)
         for path in first:
             bump(path, _RANK_WEIGHT_CHECK)
         for path in dict.fromkeys(n for p in first for n in _import_paths(product[p], by_module)
                                   if n not in first):
             bump(path, _RANK_WEIGHT_HOP)
     tokens = _task_tokens(task)
-    kinds, seen = _content_signals(product, tokens)
+    kinds, _ = _content_signals(product, tokens)
+    code_shaped = imported or any(_is_code(p) for p in named) or any(
+        mask & 2 and _is_code(path) for path, found in kinds.items() for mask in found.values())
     total = max(len(product), 1)
     df: dict[str, int] = {}
-    for names in seen.values():
-        for name in names:
+    for found in kinds.values():
+        for name in found:
             df[name] = df.get(name, 0) + 1
     for path, found in kinds.items():
+        prose = code_shaped and not _is_code(path)
         for name, mask in found.items():
             if df[name] > RANK_COMMON_FRACTION * total:
                 continue
             idf = math.log(1.0 + total / df[name]) * tokens.get(name, 0.4)
             amount = ((_RANK_WEIGHT_PATH if mask & 1 else 0.0) + (_RANK_WEIGHT_DEF if mask & 2 else 0.0)
-                      + (_RANK_WEIGHT_GREP if mask & 4 else 0.0))
-            bump(path, amount * idf)
+                      + (_RANK_WEIGHT_GREP if mask & 4 and not prose else 0.0))
+            bump(path, amount * idf * (_RANK_PROSE_DISCOUNT if prose else 1.0))
     # Smooth size penalty: a giant file ranks below a small, equally relevant one.
     ranked = [(score / (1.0 + 0.35 * math.log2(1.0 + len(product[path]) / 4096.0)), path)
               for path, score in scores.items() if score > 0]
     ranked.sort(key=lambda item: (-item[0], item[1]))
-    return [path for _, path in ranked]
+    return sorted(named, key=lambda path: (named[path], path)) + [path for _, path in ranked]
 
 
 def auto_scope(task: str, product: dict[str, str], checks: dict[str, str]) -> list[str]:
@@ -377,7 +444,7 @@ def auto_scope(task: str, product: dict[str, str], checks: dict[str, str]) -> li
     Deterministic: the same repository and task give the same scope.
     """
     chosen: list[str] = []
-    for match in TASK_PATH.finditer(task):
+    for match in TASK_PATH.finditer(_strip_negated(task)):
         path = match.group().rstrip(".,;:/")
         if path in product and path not in chosen and len(chosen) < AUTO_SCOPE_LIMIT:
             chosen.append(path)

@@ -29,9 +29,12 @@ def test_held_out_case_scopes_the_files_the_task_is_about():
     assert len(scope) <= AUTO_SCOPE_LIMIT
     assert "src/stateframe/engine/kernel_endpoint_size.py" in scope
     assert "src/stateframe/engine/kernel_working_set_live.py" in scope
-    giants = [path for path in scope if len(product[path]) > 200_000]
+    # No scored file over 200 KB outranks a relevant one under 50 KB; a giant the task names by
+    # basename (runner.py) is named on purpose and leads like any named file.
+    giants = [path for path in scope if len(product[path]) > 200_000
+              and path.rsplit("/", 1)[-1] not in data["task"]]
     small = [path for path in scope if len(product[path]) < 50_000]
-    for giant in giants:  # no file over 200 KB outranks a relevant file under 50 KB
+    for giant in giants:
         assert scope.index(giant) > max(scope.index(path) for path in small[:3])
 
 
@@ -179,3 +182,49 @@ def test_5k_files_50mb_ranks_fast():
     assert scope == ["src/p07/needle_mod.py"]
     assert elapsed < 30, f"ranking took {elapsed:.1f}s"
     print(f"5k files / 50 MB ranked in {elapsed:.2f}s")
+
+
+# ---- review round: basename mentions, prose flood, negated mentions ----
+
+def test_unique_basename_of_a_giant_file_still_leads_the_scope():
+    product = _repo(core__runner_dot_py="x = 1\n" + "#" + "y" * 300_000,
+                    core__other_dot_py="def alpha_fn():\n    pass\n")
+    scope = auto_scope("alpha_fn misbehaves; the budget line in runner.py (~1880) is silent.", product, {})
+    assert scope[0] == "core/runner.py" and "core/other.py" in scope
+
+
+def test_bare_module_stem_names_the_file():
+    product = _repo(core__continuation_restart_dot_py="x = 1\n")
+    assert auto_scope("Fix continuation_restart so it resumes.", product, {}) == ["core/continuation_restart.py"]
+
+
+def test_prose_mentions_do_not_swamp_code_when_the_task_points_at_code():
+    product = _repo(core__engine_dot_py="def settle_budget():\n    pass\n",
+                    docs__guide_dot_md="settle_budget and floor_limit and carry_over explained " * 20,
+                    CHANGELOG_dot_md="settle_budget floor_limit carry_over\n" * 50)
+    scope = auto_scope("settle_budget, floor_limit and carry_over are wrong in core/engine.py", product, {})
+    assert scope == ["core/engine.py"]
+
+
+def test_prose_still_ranks_in_a_prose_workspace():
+    product = {f"notes/n{i:03d}.md": "meeting notes\n" for i in range(DECLARE_ALL_LIMIT + 5)}
+    product["notes/plan.md"] = "The quarterly zephyrine budget plan\n"
+    assert auto_scope("Update the zephyrine budget plan.", product, {}) == ["notes/plan.md"]
+
+
+def test_inline_negated_mentions_are_not_boosted():
+    product = _repo(core__keep_dot_py="def real_fix():\n    pass\n", core__frozen_dot_py="x = 1\n")
+    scope = auto_scope("real_fix is wrong. Do not edit core/frozen.py or frozen.py; never touch frozen.", product, {})
+    assert scope == ["core/keep.py"]
+
+
+def test_negation_heading_blanks_the_list_beneath_it():
+    product = _repo(core__keep_dot_py="def real_fix():\n    pass\n", core__frozen_dot_py="x = 1\n",
+                    core__locked_dot_py="y = 1\n")
+    task = "Fix real_fix.\n\n## Do not\n- Edit frozen.py, core/locked.py\n- Add a switch\n\n## Notes\nSee keep.py"
+    assert auto_scope(task, product, {}) == ["core/keep.py"]
+
+
+def test_negation_does_not_hide_a_later_sentence():
+    product = _repo(core__keep_dot_py="x = 1\n")
+    assert auto_scope("Do not add a switch. Fix keep.py now.", product, {}) == ["core/keep.py"]
