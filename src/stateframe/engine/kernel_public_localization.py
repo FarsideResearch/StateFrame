@@ -55,7 +55,7 @@ _PRIVATE_PATH_PARTS = frozenset({
 })
 # Build/output names are private only as the first path component: a nested
 # package directory such as ``pkg/reports`` is ordinary product source.
-_TOP_LEVEL_PRIVATE_PATH_PARTS = frozenset({"reports", "build", "dist", "coverage"})
+_TOP_LEVEL_PRIVATE_PATH_PARTS = frozenset({"reports", "build", "dist", "coverage", "target"})
 
 
 @dataclass(frozen=True)

@@ -561,7 +561,7 @@
   "kernel_psgaps.py": "3fe13f6e75b9a377957cc7fad5355d6743ca2cddb08dc60db203b2da54362bcb",
   "kernel_public_contract.py": "5b2c5e22cbf8ac1130708d0549b5b3c09d9948e267b3e562a218bac857d3697f",
   "kernel_public_evidence.py": "d71622cd70d729af47be7eb2c396262dc300557ed09c1a779d29de67cf864853",
-  "kernel_public_localization.py": "3bfe8c78eb7132078128ab804c8d806f2d6a025c671de5e9b52723e1ee8f4e7a",
+  "kernel_public_localization.py": "a06a816b91115eb01c3e8eb18e968ddecfb026f1a3b50afb891ec874a324f4b1",
   "kernel_public_multifile.py": "68baa461e3e47b985ef928743dc2cbd2c760c11d311fcc07622e81c5f8a73f16",
   "kernel_public_probe.py": "b1e70eaf7a77330bc89cf21b08439d1cd8246937de66efe3510513eae46368e6",
   "kernel_public_probe_execution.py": "f83b8c9b1dad69bcbddca035eed30a72557f3c6d1efe00f876fdba9fce4dc042",
