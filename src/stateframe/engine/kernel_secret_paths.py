@@ -5,7 +5,7 @@ from fnmatch import fnmatchcase
 from os.path import splitext
 
 
-SECRET_DIRS = frozenset({".env", ".secrets"})
+SECRET_DIRS = frozenset({".env", ".secrets", ".ssh"})
 SECRET_GLOBS = (
     ".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
     "*.p12", "*.pfx", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json",
