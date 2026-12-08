@@ -21,6 +21,8 @@ def _source(tmp_path: Path) -> Path:
     (site / "RECORD").write_text("demo.py,,\n")
     package = site.parent / "demo.py"
     package.write_text("value = 1\n")
+    # Large binary payloads are the only seed files a run clone hardlinks.
+    (site.parent / "native.so").write_bytes(b"\x7fELF" + b"value = 1\n" + bytes(range(256)) * 80)
     (source / "bin").mkdir()
     (source / "bin/python").symlink_to(sys.executable)
     (source / "bin/tool").write_text(f"#!{source}/bin/python\n")
@@ -149,7 +151,7 @@ def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path,
     source = _source(tmp_path)
     run = tmp_path / "run"
     seed = kernel_env_seed.clone(source, run, source / "bin/python", None, ())
-    relative = "lib/python3.11/site-packages/demo.py"
+    relative = "lib/python3.11/site-packages/native.so"
     shared = run / relative
     assert shared.stat().st_ino == (seed / relative).stat().st_ino
     assert not shared.stat().st_mode & 0o222
@@ -157,14 +159,15 @@ def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path,
         result = subprocess.run([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).open('a').write('bad')", str(shared)],
                                 capture_output=True, text=True)
         assert result.returncode != 0 and "PermissionError" in result.stderr
+    original = (seed / relative).read_bytes()
     subprocess.run(["sed", "-i", "s/value = 1/value = 2/", str(shared)], check=True)
-    assert shared.read_text() == "value = 2\n"
-    assert (seed / relative).read_text() == "value = 1\n"
+    assert b"value = 2" in shared.read_bytes()
+    assert (seed / relative).read_bytes() == original
     replacement = shared.with_name("replacement")
     replacement.write_text("changed\n")
     replacement.replace(shared)
     assert shared.read_text() == "changed\n"
-    assert (seed / relative).read_text() == "value = 1\n"
+    assert (seed / relative).read_bytes() == original
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
@@ -193,7 +196,7 @@ def test_provisioned_env_hardlinks_seed_with_or_without_object_checkpoints(tmp_p
     shell_host.provision(options, run, spec)
 
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
-    relative = "lib/python3.11/site-packages/demo.py"
+    relative = "lib/python3.11/site-packages/native.so"
     package = run / "env" / relative
     # Object checkpoints copy live bytes into their own store, so seed hardlinks are safe under both.
     assert package.samefile(seed / relative)
@@ -201,7 +204,7 @@ def test_provisioned_env_hardlinks_seed_with_or_without_object_checkpoints(tmp_p
     replacement = package.with_name("replacement")
     replacement.write_text("value = 2\n")
     replacement.replace(package)
-    assert (seed / relative).read_text() == "value = 1\n"
+    assert b"value = 1" in (seed / relative).read_bytes()
 
 
 @pytest.mark.host_sandbox
