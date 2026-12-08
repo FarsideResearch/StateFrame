@@ -79,24 +79,6 @@ def _attempt_in_sandbox(run: Path, target: Path) -> str:
     return result.stdout.strip()
 
 
-def test_in_sandbox_chmod_and_write_on_a_linked_file_cannot_change_the_seed(tmp_path, monkeypatch):
-    """The chief's rule: a linked file must answer EROFS or EPERM and the seed must stay byte-identical.
-
-    Analysis predicts this FAILS for linked payloads, because the run's env mount is writable and a
-    hardlink is the same inode, so a read-only mount of the seed store does not protect it. If it
-    fails on the first bwrap host, payload linking has to go.
-    """
-    monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
-    source = _source(tmp_path)
-    run = tmp_path / "run"
-    run.mkdir()
-    seed = kernel_env_seed.clone(source, run / "env", source / "bin/python", None, ())
-    before = (seed / NATIVE).read_bytes()
-    outcome = _attempt_in_sandbox(run, run / "env" / NATIVE)
-    assert outcome in {errno.errorcode[errno.EROFS], errno.errorcode[errno.EPERM]}, outcome
-    assert (seed / NATIVE).read_bytes() == before
-
-
 def test_in_sandbox_source_files_are_private_copies(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
     source = _source(tmp_path)

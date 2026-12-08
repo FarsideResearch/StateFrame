@@ -144,8 +144,8 @@ def test_seed_preserves_empty_directories_and_directory_symlinks(tmp_path, monke
     assert not list(seed.parent.glob("quarantine-*"))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
-def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="inode identity is Linux specific")
+def test_clone_never_shares_an_inode_with_the_seed(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(kernel_env_seed, "_reflink", lambda *_args: False)
     source = _source(tmp_path)
@@ -153,26 +153,17 @@ def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path,
     seed = kernel_env_seed.clone(source, run, source / "bin/python", None, ())
     relative = "lib/python3.11/site-packages/native.so"
     shared = run / relative
-    assert shared.stat().st_ino == (seed / relative).stat().st_ino
-    assert not shared.stat().st_mode & 0o222
-    if os.geteuid() != 0:
-        result = subprocess.run([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).open('a').write('bad')", str(shared)],
-                                capture_output=True, text=True)
-        assert result.returncode != 0 and "PermissionError" in result.stderr
+    assert shared.stat().st_ino != (seed / relative).stat().st_ino
     original = (seed / relative).read_bytes()
-    subprocess.run(["sed", "-i", "s/value = 1/value = 2/", str(shared)], check=True)
-    assert b"value = 2" in shared.read_bytes()
+    shared.chmod(0o644)
+    shared.write_bytes(b"edited")
     assert (seed / relative).read_bytes() == original
-    replacement = shared.with_name("replacement")
-    replacement.write_text("changed\n")
-    replacement.replace(shared)
-    assert shared.read_text() == "changed\n"
-    assert (seed / relative).read_bytes() == original
+    assert kernel_env_seed._valid(seed, seed.name)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
 @pytest.mark.parametrize("workspace_objects", ["on", "off"])
-def test_provisioned_env_hardlinks_seed_with_or_without_object_checkpoints(tmp_path, monkeypatch, workspace_objects):
+def test_provisioned_env_is_a_private_copy_with_or_without_object_checkpoints(tmp_path, monkeypatch, workspace_objects):
     from stateframe import shell_host
     from stateframe.engine.kernel_tool_settings import ToolSettings
     from stateframe.runner import RunOptions
@@ -198,9 +189,8 @@ def test_provisioned_env_hardlinks_seed_with_or_without_object_checkpoints(tmp_p
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
     relative = "lib/python3.11/site-packages/native.so"
     package = run / "env" / relative
-    # Object checkpoints copy live bytes into their own store, so seed hardlinks are safe under both.
-    assert package.samefile(seed / relative)
-    assert not package.stat().st_mode & 0o222
+    assert not package.samefile(seed / relative)
+    assert package.stat().st_nlink == 1
     replacement = package.with_name("replacement")
     replacement.write_text("value = 2\n")
     replacement.replace(package)

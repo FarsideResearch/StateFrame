@@ -186,10 +186,9 @@ def _relocate_staging_paths(source: Path, destination: Path) -> None:
 def _copy_seed(seed: Path, destination: Path, run_dir: Path, manifest: dict[str, object]) -> None:
     from .engine.kernel_env_seed import clone_seed_tree
 
-    # Same clone helper as run creation (reflink, else byte copy). Hardlinks stay off: the staged
-    # tree is chmodded and relocated in place, which must never reach seed inodes.
+    # Same clone helper as run creation: reflink, else byte copy, never a shared inode.
     try:
-        clone_seed_tree(seed, destination, allow_hardlinks=False)
+        clone_seed_tree(seed, destination)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise RehydrateError(f"could not clone the environment seed: {error}") from error
     _make_writable(destination)

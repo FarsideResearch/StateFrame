@@ -342,42 +342,19 @@ def _private(relative: str) -> bool:
             or "__pycache__" in parts)
 
 
-# A hardlinked seed inode can be mutated through the run's writable env mount (chmod, then write), and
-# a read-only mount of the seed store does not change that: the inode is reached through env/. So only
-# large binary payloads, which nothing edits in place, are ever linked. Source and text files are copied.
-_PAYLOAD_SUFFIXES = frozenset({
-    ".so", ".pyd", ".dylib", ".dll", ".a", ".lib", ".node", ".wasm", ".bin", ".dat", ".npy", ".npz",
-    ".pkl", ".pickle", ".pt", ".onnx", ".safetensors", ".parquet", ".arrow", ".pb", ".db", ".sqlite",
-    ".mo", ".gz", ".zip", ".xz", ".bz2", ".zst", ".ttf", ".otf", ".woff", ".woff2", ".png", ".jpg",
-    ".jpeg", ".gif", ".ico", ".pdf",
-})
-_MIN_PAYLOAD_BYTES = 16 * 1024
-
-
-def _linkable(relative: str, row: dict) -> bool:
-    """True for a non-private file that is a large binary payload (never source or text)."""
-    if _private(relative) or row.get("size", 0) < _MIN_PAYLOAD_BYTES:
-        return False
-    name = relative.rsplit("/", 1)[-1].lower()
-    return any(name.endswith(suffix) or f"{suffix}." in name for suffix in _PAYLOAD_SUFFIXES)
-
-
 def clone_mode(counts: dict[str, int]) -> str:
-    """Which clone mode a host got: reflink (copy on write), payload_links (binary payloads linked), or copy."""
-    if counts["reflinked"]:
-        return "reflink"
-    return "payload_links" if counts["linked"] else "copy"
+    """Which clone mode a host got: reflink (copy on write, distinct inodes) or copy. Never shared inodes."""
+    return "reflink" if counts["reflinked"] else "copy"
 
 
 def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
-                 directories: list[str], *, allow_hardlinks: bool) -> dict:
-    """Clone the seed tree: symlink, else reflink, else hardlink (large binary payloads only), else byte copy.
+                 directories: list[str]) -> dict:
+    """Clone the seed tree: symlink, else reflink, else byte copy. No file ever shares an inode with the seed.
 
-    Returns per-method counts. A method that fails once on a non-empty file (no reflink support,
-    cross-device links) is not retried for the rest of the tree.
+    Returns per-method counts. A reflink that fails once on a non-empty file (no support, other
+    filesystem) is not retried for the rest of the tree.
     """
-    counts = {"files": len(files), "reflinked": 0, "linked": 0, "copied": 0, "symlinks": 0,
-              "bytes_copied": 0}
+    counts = {"files": len(files), "reflinked": 0, "copied": 0, "symlinks": 0, "bytes_copied": 0}
     if sys.platform == "darwin":
         result = subprocess.run(["cp", "-c", "-R", str(seed), str(destination)],
                                 capture_output=True, check=False)
@@ -395,7 +372,7 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
     base, root = os.fspath(destination), os.fspath(seed)
     for relative in directories:
         os.makedirs(os.path.join(base, relative), exist_ok=True)
-    reflink_ok, link_ok = True, allow_hardlinks
+    reflink_ok = True
     for relative, row in files.items():
         source, target = os.path.join(root, relative), os.path.join(base, relative)
         if "link" in row:
@@ -409,11 +386,6 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
                 continue
             if row.get("size", 0) > 0:
                 reflink_ok = False
-        if link_ok and _linkable(relative, row):
-            if _link(source, target):
-                counts["linked"] += 1
-                continue
-            link_ok = False
         shutil.copy2(source, target)
         os.chmod(target, row["mode"])
         counts["copied"] += 1
@@ -422,25 +394,10 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
     return counts
 
 
-def clone_seed_tree(seed: Path, destination: Path, *, allow_hardlinks: bool = False) -> dict:
-    """Clone a verified seed directory into ``destination`` with the run-clone policy (rehydrate uses this).
-
-    Hardlinks default off here: a caller that chmods or rewrites the clone must never reach seed inodes.
-    """
+def clone_seed_tree(seed: Path, destination: Path) -> dict:
+    """Clone a verified seed directory into ``destination`` with the run-clone policy (rehydrate uses this)."""
     manifest = json.loads((seed / "seed.json").read_text())
-    return _clone_files(seed, destination, manifest["files"], manifest["directories"],
-                        allow_hardlinks=allow_hardlinks)
-
-
-def _link(source: Path, target: Path) -> bool:
-    # A seed store on another filesystem (EXDEV) or one refusing links falls back to a private copy.
-    try:
-        os.link(source, target)
-        return True
-    except OSError as error:
-        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP):
-            raise
-        return False
+    return _clone_files(seed, destination, manifest["files"], manifest["directories"])
 
 
 def _tree_bytes(root: Path) -> int:
@@ -711,7 +668,6 @@ def _cap_bytes(event: Callable[[dict], None] | None) -> int:
 
 def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path | None,
           authorized_roots: tuple[Path, ...], *,
-          allow_hardlinks: bool = True,
           event: Callable[[dict], None] | None = None,
           stats: dict | None = None) -> Path:
     """Build or verify one seed under a per-key lock, then clone it into a new run env.
@@ -780,8 +736,7 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
             built = True
         manifest = json.loads((seed / "seed.json").read_text())
         require_free_space(destination.parent, _seed_bytes(seed), "the run environment")
-        counts = _clone_files(seed, destination, manifest["files"], manifest["directories"],
-                              allow_hardlinks=allow_hardlinks)
+        counts = _clone_files(seed, destination, manifest["files"], manifest["directories"])
         if stats is not None:
             stats.update(key=key, store=str(store), built=built,
                          seconds=round(time.perf_counter() - started, 3), **counts)

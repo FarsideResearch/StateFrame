@@ -75,47 +75,46 @@ def test_source_files_are_private_copies_so_chmod_and_write_cannot_reach_the_see
     assert kernel_env_seed._valid(seed, seed.name)
 
 
-def test_chmod_then_write_on_a_linked_payload_is_detected_and_never_served_to_a_later_run(linked, tmp_path):
-    """Second layer: the one in-place path a hardlink leaves open is caught by the seed verification."""
-    events: list[dict] = []
+def _assert_no_shared_inodes(seed: Path, env: Path) -> None:
+    seeded = {(i.st_dev, i.st_ino) for i in (p.lstat() for p in seed.rglob("*") if not p.is_dir())}
+    shared = [str(p) for p in env.rglob("*") if not p.is_dir() and not p.is_symlink() and
+              (p.lstat().st_dev, p.lstat().st_ino) in seeded]
+    assert shared == []
+
+
+def test_no_file_shares_an_inode_with_the_seed_in_copy_mode(linked, tmp_path):
+    stats: dict = {}
+    seed = _clone(linked, tmp_path / "a", stats=stats)
+    assert stats["mode"] == "copy" and stats["copied"] >= 4
+    _assert_no_shared_inodes(seed, tmp_path / "a")
+
+
+def test_no_file_shares_an_inode_with_the_seed_in_reflink_mode(linked, tmp_path, monkeypatch):
+    # A reflink gives the clone its own inode; model it with a byte copy through the same hook.
+    monkeypatch.setattr(kernel_env_seed, "_reflink", lambda source, target: (
+        kernel_env_seed.shutil.copy2(source, target), True)[1])
+    stats: dict = {}
+    seed = _clone(linked, tmp_path / "a", stats=stats)
+    assert stats["mode"] == "reflink"
+    _assert_no_shared_inodes(seed, tmp_path / "a")
+
+
+def test_every_clone_path_is_free_of_hardlinks(linked, tmp_path):
+    assert not hasattr(kernel_env_seed, "_link") and not hasattr(kernel_env_seed, "_linkable")
     seed = _clone(linked, tmp_path / "a")
-    shared = tmp_path / "a" / NATIVE
-    assert shared.stat().st_ino == (seed / NATIVE).stat().st_ino
-    shared.chmod(0o644)
-    shared.write_bytes(b"corrupt")
-    assert not kernel_env_seed._valid(seed, seed.name)
-    _clone(linked, tmp_path / "c", event=events.append)
-    assert (tmp_path / "c" / NATIVE).read_bytes().startswith(b"\x7fELF")
-    assert any(event["event"] == "env_seed_quarantined" for event in events)
+    for path in (tmp_path / "a").rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert path.stat().st_nlink == 1
     assert kernel_env_seed._valid(seed, seed.name)
 
 
-def test_only_large_binary_payloads_are_linked_never_source_or_text(linked, tmp_path):
-    site = linked / "lib/python3.11/site-packages"
-    (site / "big.py").write_text("x = 1\n" * 10000)
-    (site / "big.txt").write_text("t" * 40000)
-    (site / "typed.pyi").write_text("y: int\n" * 5000)
-    (site / "tiny.so").write_bytes(b"\x7fELF")
-    (site / "blob.dat").write_bytes(bytes(40000))
-    stats: dict = {}
-    seed = _clone(linked, tmp_path / "a", stats=stats)
-    root = "lib/python3.11/site-packages/"
-    linked_names = {n for n in ("native.so", "blob.dat", "big.py", "big.txt", "typed.pyi", "tiny.so", "demo.py")
-                    if (tmp_path / "a" / root / n).stat().st_ino == (seed / root / n).stat().st_ino}
-    assert linked_names == {"native.so", "blob.dat"}
-    assert stats["mode"] == "payload_links" and stats["linked"] == 2
-
-
-def test_clone_mode_is_copy_when_links_are_refused_and_reflink_when_available(linked, tmp_path, monkeypatch):
-    monkeypatch.setattr(kernel_env_seed, "_link", lambda *_a: False)
-    stats: dict = {}
-    _clone(linked, tmp_path / "a", stats=stats)
-    assert stats["mode"] == "copy"
-    monkeypatch.setattr(kernel_env_seed, "_reflink", lambda source, target: (
-        kernel_env_seed.shutil.copy2(source, target), True)[1])
-    stats = {}
-    _clone(linked, tmp_path / "b", stats=stats)
-    assert stats["mode"] == "reflink"
+def test_chmod_and_write_on_a_cloned_file_never_reaches_the_seed(linked, tmp_path):
+    seed = _clone(linked, tmp_path / "a")
+    for relative in (NATIVE, PACKAGE):
+        target = tmp_path / "a" / relative
+        target.chmod(0o644)
+        target.write_bytes(b"edited")
+    assert kernel_env_seed._valid(seed, seed.name)
 
 
 def test_seed_directories_are_read_only(linked, tmp_path):
@@ -134,26 +133,21 @@ def test_tampered_shared_seed_is_quarantined_and_rebuilt(linked, tmp_path):
     assert [e["event"] for e in events if e["event"] == "env_seed_quarantined"]
 
 
-def test_link_and_reflink_refusals_fall_back_to_copies_and_stop_retrying(linked, tmp_path, monkeypatch):
-    calls = {"reflink": 0, "link": 0}
+def test_reflink_refusal_falls_back_to_copies_and_stops_retrying(linked, tmp_path, monkeypatch):
+    calls = {"reflink": 0}
 
     def refuse_reflink(*_args):
         calls["reflink"] += 1
         return False
 
-    def cross_device(*_args, **_kwargs):
-        calls["link"] += 1
-        raise OSError(errno.EXDEV, "cross-device")
-
     monkeypatch.setattr(kernel_env_seed, "_reflink", refuse_reflink)
-    monkeypatch.setattr(kernel_env_seed.os, "link", cross_device)
     stats: dict = {}
     seed = _clone(linked, tmp_path / "a", stats=stats)
     cloned = stats
     assert (tmp_path / "a" / PACKAGE).read_text() == "value = 1\n"
     assert (tmp_path / "a" / PACKAGE).stat().st_ino != (seed / PACKAGE).stat().st_ino
-    assert cloned["linked"] == 0 and cloned["reflinked"] == 0 and cloned["copied"] >= 4
-    assert calls == {"reflink": 1, "link": 1}
+    assert cloned["reflinked"] == 0 and cloned["copied"] >= 4
+    assert calls == {"reflink": 1}
 
 
 @pytest.mark.parametrize("code", [errno.ENOTSUP, errno.EXDEV, errno.EINVAL])
@@ -239,7 +233,7 @@ def test_other_run_env_errors_turn_the_env_off_loudly(linked, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("workspace_objects", ["on", "off"])
-def test_hardlinks_no_longer_depend_on_workspace_objects(linked, tmp_path, monkeypatch, workspace_objects):
+def test_env_never_shares_inodes_with_the_seed_under_either_workspace_objects_setting(linked, tmp_path, monkeypatch, workspace_objects):
     from stateframe.engine.kernel_tool_settings import ToolSettings
     from stateframe.runner import RunOptions
 
@@ -253,10 +247,9 @@ def test_hardlinks_no_longer_depend_on_workspace_objects(linked, tmp_path, monke
     run = tmp_path / "run"
     shell_host.provision(options, run, {"repo": str(repo), "capabilities": {}, "environment": environment})
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
-    assert (run / "env" / NATIVE).samefile(seed / NATIVE)
-    assert not (run / "env" / PACKAGE).samefile(seed / PACKAGE)
+    _assert_no_shared_inodes(seed, run / "env")
     record = json.loads((run / "env-seed.json").read_text())
-    assert record["clone"]["mode"] == "payload_links" and set(record["settings"]) == set(shell_host.ENV_CLONE_SETTINGS)
+    assert record["clone"]["mode"] == "copy" and set(record["settings"]) == set(shell_host.ENV_CLONE_SETTINGS)
 
 
 def test_object_checkpoint_copy_never_links_or_mutates_the_seed(linked, tmp_path):
@@ -272,7 +265,7 @@ def test_object_checkpoint_copy_never_links_or_mutates_the_seed(linked, tmp_path
     kernel_checkpoint._copy_tree(tmp_path / "run/env", tmp_path / "snap", None, set(), objects=objects)
     after = (seed / NATIVE).stat()
     assert (after.st_ino, after.st_nlink, after.st_mtime_ns) == (before.st_ino, before.st_nlink, before.st_mtime_ns)
-    assert live.stat().st_nlink == before.st_nlink
+    assert live.stat().st_nlink == before.st_nlink == 1
     stored = [p for p in objects.rglob("*") if p.is_file()]
     assert stored and all(p.stat().st_ino != before.st_ino for p in stored)
 
@@ -281,7 +274,7 @@ def test_rehydrate_clone_helper_never_hardlinks(linked, tmp_path):
     seed = _clone(linked, tmp_path / "warm")
     stage = tmp_path / "stage"
     counts = kernel_env_seed.clone_seed_tree(seed, stage)
-    assert counts["linked"] == 0
+    assert counts["mode"] == "copy"
     assert (stage / PACKAGE).read_text() == "value = 1\n"
     assert (stage / PACKAGE).stat().st_ino != (seed / PACKAGE).stat().st_ino
     assert not (stage / "seed.json").exists()
