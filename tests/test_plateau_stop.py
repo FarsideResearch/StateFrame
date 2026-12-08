@@ -649,6 +649,7 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, m
         server.server_close()
         thread.join(timeout=5)
     output = capsys.readouterr()
+    assert (run / "engine-result.json").is_file(), output.out + output.err
     terminal = json.loads((run / "engine-result.json").read_bytes())["result"]
     return bodies, measurement_events(run), terminal, run, output
 
