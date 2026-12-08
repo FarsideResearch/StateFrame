@@ -7,6 +7,7 @@ workcopy walk, so never diffed or hashed); anything else fails closed.
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -26,6 +27,7 @@ class BoundedArgv:
     mode: str  # "direct" | "argfile"
     targets: int
     argfile: str | None = None
+    argfile_sha256: str | None = None
 
 
 def fits(argv: Sequence[str]) -> bool:
@@ -52,21 +54,42 @@ def bounded_argv(prefix: Sequence[str], targets: Sequence[str], workdir: Path | 
         return BoundedArgv(full, "direct", len(targets))
     if not is_pytest(prefix):
         raise unbounded_error(full)
-    if any("\n" in t or "\r" in t for t in targets):
-        raise CheckArgvUnbounded("check target contains a newline; cannot write an args file")
+    root = Path(workdir).resolve()
+    for target in targets:
+        _check_target(target, root)
     body = "".join(t + "\n" for t in targets)
-    name = hashlib.sha256(body.encode()).hexdigest()[:16] + ".args"
-    rel = ARGFILE_DIR / name
-    path = Path(workdir) / rel
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    rel = ARGFILE_DIR / (digest[:16] + ".args")
+    path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists() or path.read_text() != body:
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(body)
-        tmp.replace(path)
+    # Host-written on every check, never reused: whatever sits at this path
+    # (possibly planted by the model) is replaced atomically, then made read-only.
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(body)
+    os.chmod(tmp, 0o444)
+    tmp.replace(path)
     argv = prefix + ["@" + rel.as_posix()]
     if not fits(argv):
         raise unbounded_error(argv)
-    return BoundedArgv(argv, "argfile", len(targets), rel.as_posix())
+    return BoundedArgv(argv, "argfile", len(targets), rel.as_posix(), digest)
+
+
+def _check_target(target: str, root: Path) -> None:
+    """An argfile line must be an existing path / node id inside the workspace, never an option."""
+    if not target or target != target.strip() or any(c in target for c in "\n\r\x00"):
+        raise CheckArgvUnbounded(f"check target {target!r} is not a plain path")
+    if target.startswith(("-", "@")):
+        raise CheckArgvUnbounded(f"check target {target!r} looks like an option; refusing to write it to an args file")
+    file_part = target.split("::", 1)[0]
+    candidate = Path(file_part)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (root / candidate).resolve()
+    if resolved != root and root not in resolved.parents:
+        raise CheckArgvUnbounded(f"check target {target!r} is outside the workspace")
+    if not resolved.exists():
+        raise CheckArgvUnbounded(f"check target {target!r} does not exist in the workspace")
 
 
 def unbounded_error(argv: Sequence[str]) -> CheckArgvUnbounded:
