@@ -54,9 +54,14 @@ def certified_source_frame_fits(body, prepared, ceiling):
     certificate = prepared.rendered.certificate
     snapshot = certificate.snapshot
     measured = prepared.measurement
+    # A snapshot wider than the frame ceiling exists only for an admitted required
+    # floor (see _frame_ceiling_floor_room); its bound is that verified room.
+    floor_room = snapshot.prompt_limit > ceiling
+    exact = measured.method == "tokenize" and bool(measured.tokenizer_identity)
     if (not snapshot.source_first or snapshot.frame_limit is not None
-            or measured.method != "tokenize" or not measured.tokenizer_identity
-            or not 0 < measured.prompt_tokens <= min(ceiling, snapshot.prompt_limit)):
+            or not (exact or (floor_room and measured.method == "calibrated_bytes"))
+            or not 0 < measured.prompt_tokens <= (snapshot.prompt_limit if floor_room
+                                                  else min(ceiling, snapshot.prompt_limit))):
         return False
     if not any(trial.body_sha256 == certificate.body_sha256
                and trial.assignment_digest == certificate.assignment_digest
@@ -920,10 +925,14 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     measure = live_measure(meter)
     if source_first:
         measure_candidate = measure
+        # A required floor admitted above the frame ceiling stays calibrated up
+        # to its own byte room; optional content is still capped by the snapshot.
+        calibrated_wire_limit = (max(offline_bytes, floor_exception[1])
+                                 if floor_exception is not None else offline_bytes)
 
         def measure(wire):
             measured = measure_candidate(wire)
-            if measured.method == "calibrated_bytes" and len(wire) > offline_bytes:
+            if measured.method == "calibrated_bytes" and len(wire) > calibrated_wire_limit:
                 rejected_limits.add("calibrated_bytes")
                 return replace(measured, method="verified_byte_bound")
             if measured.prompt_tokens > snapshot.prompt_limit:

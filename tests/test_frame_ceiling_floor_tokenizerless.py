@@ -1,0 +1,83 @@
+"""A required floor above the frame ceiling dispatches on endpoints with no tokenizer."""
+from __future__ import annotations
+
+import importlib
+
+from test_frame_ceiling_required_floor import CEILING, EVENT, _events
+from stateframe.workcopy import create
+from test_reduced_reserve_frame_ceiling import _declare_required_source
+from test_turn_rebuild_fresh_allocation import _run_live_turn
+
+
+def _big_work_copy(tmp_path, source_bytes: int):
+    repository = tmp_path / "big-source-repo"
+    (repository / "app").mkdir(parents=True)
+    (repository / "tests").mkdir()
+    (repository / "app" / "__init__.py").write_text("", encoding="utf-8")
+    filler = "".join(f"# filler line {i:06d} {'x' * 40}\n" for i in range(source_bytes // 60))
+    (repository / "app" / "answer.py").write_text(
+        filler + "def answer():\n    return 1\n", encoding="utf-8")
+    (repository / "tests" / "test_answer.py").write_text(
+        "from app.answer import answer\n\ndef test_answer():\n    assert answer() == 2\n",
+        encoding="utf-8")
+    return create(repository, tmp_path / "big-source-copy")
+
+
+def _run(tmp_path, monkeypatch, *, context: int, source_bytes: int):
+    monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", str(context))
+    monkeypatch.setenv("STATEFRAME_CEILING", str(CEILING))
+    import kernel_request_kind
+
+    monkeypatch.setattr(kernel_request_kind, "guard_physical_send", lambda *a, **k: None)
+    copy = _big_work_copy(tmp_path, source_bytes)
+    live = importlib.import_module("kernel_working_set_live")
+
+    def live_measure(_meter, **_options):
+        def measure(wire):
+            from kernel_working_set_prepare import Measurement
+
+            tokens = len(wire) // 4
+            return Measurement(tokens, tokens, "calibrated_bytes")
+        return measure
+
+    monkeypatch.setattr(live, "live_measure", live_measure)
+    return _run_live_turn(
+        tmp_path, monkeypatch, copy, task_id=f"nt-{context}-{source_bytes}",
+        expected_output_tokens=16_000, prepare_input_hook=_declare_required_source,
+        slots=[context], script_steps=[{"tool": "done", "arguments": {}}],
+        max_steps=1, stop_after=None,
+        task_text="Fix answer in app/answer.py so the public test passes.")
+
+
+def test_tokenizerless_floor_above_ceiling_dispatches_floor_only(
+        tmp_path, monkeypatch, shipped_runtime_profile):
+    _o, events, requests, _c, _w = _run(
+        tmp_path, monkeypatch, context=262_144, source_bytes=270_000)
+
+    assert requests, [(e.get("kind"), e.get("reason_code")) for e in events]
+    assert not _events(events, "working_set_blocked")
+    exceeded, = _events(events, EVENT)
+    assert exceeded["measurement_method"] == "calibrated_bytes"
+    assert exceeded["floor_tokens"] > exceeded["ceiling_tokens"] == CEILING
+    # Optional rows never ride above the ceiling: the wire is the floor.
+    assert exceeded["floor_tokens"] <= exceeded["context_budget_tokens"]
+
+
+def test_tokenizerless_floor_blocks_when_context_is_too_small(
+        tmp_path, monkeypatch, shipped_runtime_profile):
+    _o, events, requests, _c, _w = _run(
+        tmp_path, monkeypatch, context=65_536, source_bytes=270_000)
+
+    assert not requests
+    assert not _events(events, EVENT)
+    assert _events(events, "working_set_blocked")
+
+
+def test_tokenizerless_floor_under_ceiling_is_silent(
+        tmp_path, monkeypatch, shipped_runtime_profile):
+    _o, events, requests, _c, _w = _run(
+        tmp_path, monkeypatch, context=262_144, source_bytes=20_000)
+
+    assert requests
+    assert not _events(events, EVENT)
+    assert _events(events, "working_set_capacity")[-1]["prompt_tokens"] <= CEILING
