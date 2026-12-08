@@ -153,3 +153,16 @@ def test_pending_deferral_is_true_for_open_reds(tmp_path):
            "outcome": "product_red", "observation": "assert 1 == 2", "receipt_id": "receipt-9"}
     runtime._blind_witness_state["witness_execution"]["receipts"].append(row)
     assert has_pending_deferral(runtime) and has_open_reds(runtime)
+
+
+def test_first_missing_name_lists_every_task_named_gap_in_that_module(tmp_path):
+    # Python names only the first failing import; the fact lists the module's other gaps too.
+    task = ("Add `lanternkit.ReplayRejected` and `lanternkit.ProbeFault`; keep "
+            "`lanternkit.SignalRelay` and add `beaconkit.PulseLost`.")
+    root = _product(tmp_path)
+    (root / "beaconkit").mkdir()
+    (root / "beaconkit" / "__init__.py").write_text("")
+    assert sorted(_decide(tmp_path, _runtime(root, [IMPORT_ERROR], task=task))["exports"]) == [
+        "lanternkit does not export ProbeFault (named in the task)",
+        "lanternkit does not export ReplayRejected (named in the task)",
+    ]

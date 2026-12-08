@@ -135,6 +135,11 @@ def missing_exports(runtime: object, task_text: str | None) -> list[str]:
         named_module = f"{module}.{name}" in modules and not workspace.module_exists(f"{module}.{name}")
         if name and (named_export or named_module):
             facts[f"{module} does not export {name} (named in the task)"] = None
+            # Python reports only the first missing name of an import; list the
+            # module's other task-named exports that are also absent.
+            for other_module, other in sorted(exports):
+                if other_module == module and workspace.confirmed_missing(module, other):
+                    facts[f"{module} does not export {other} (named in the task)"] = None
         elif not name and module in modules and not workspace.module_exists(module):
             parent, _, leaf = module.rpartition(".")
             facts[f"{parent} does not export {leaf} (named in the task)" if parent
