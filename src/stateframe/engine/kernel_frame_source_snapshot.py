@@ -1319,6 +1319,10 @@ def frame_source_snapshot(
     for unit in list(plan.get("units", ())):
         path = unit.get("path") if isinstance(unit, Mapping) else None
         rule = _selected_path_rule(path, unit_policy)
+        if rule == "unit_policy_withheld":
+            # Unit visibility is not path policy: a fresh selection under the
+            # current unit can drop this path, so the replan stays meaningful.
+            raise FrameAllocationReplanNeeded("source proof selected a withheld path")
         if rule is not None:
             if isinstance(path, str):
                 withheld.setdefault(path, rule)
@@ -1364,6 +1368,8 @@ def frame_source_snapshot(
         if path in checked or not isinstance(path, str) or not zero_byte_source_path(plan, path):
             continue
         rule = _selected_path_rule(path, unit_policy)
+        if rule == "unit_policy_withheld":
+            raise FrameAllocationReplanNeeded("source proof selected a withheld path")
         if rule is not None:
             withheld.setdefault(path, rule)
             sources.pop(path, None)

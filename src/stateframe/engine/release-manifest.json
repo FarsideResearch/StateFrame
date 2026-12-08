@@ -318,7 +318,7 @@
   "kernel_frame_series.py": "aa7d543916bc007700221e0f146268ba9bfa0b4e7f31ef2132905b21ba9bd8cb",
   "kernel_frame_series_replay.py": "a3a0728dbe9cf7ea864239f22e71a0f732008f69ab163e9f8f1f35c24af8dedc",
   "kernel_frame_series_runtime.py": "abab1c774cb17ae5bdc4cbd6cc0e8d959a240bac5ce820f9f21348a7cffbf4c2",
-  "kernel_frame_source_snapshot.py": "89574cdc3ec65560acf330d9a0c8f2d3d1c315657ee6cc5c7d8bc8af9ab2d0d4",
+  "kernel_frame_source_snapshot.py": "ca01cce279c809d126a8223717df02f1ef8ca1a80742afb5517683932f367fe8",
   "kernel_frame_tool_result_budget.py": "bdf0f78146f1c09fe3605f39f5f3c1af6ccd7fb1075a1d4590f0f1eb53164970",
   "kernel_framebreak.py": "3d035315f699beaba42352ccce5b3d371af8320215f7b6738797b9ead5bb5f5a",
   "kernel_framefit_receipt_history.py": "5a29b6eb90c9efc87a041cad1102317157b5b8e7bf7f635422bb1c0b821669d6",

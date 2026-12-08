@@ -90,12 +90,14 @@ def test_git_path_withheld_not_fatal(tmp_path):
     assert [r[1]["path"] for r in journal.rows] == [".git/x.py"]
 
 
-def test_unit_policy_withheld_path_is_journaled_with_its_rule(tmp_path):
+def test_unit_visibility_withheld_path_still_replans(tmp_path):
+    # Unit visibility is not path policy: a fresh selection under the current
+    # unit can drop the path, so this stays a replan and journals nothing.
     runtime, plan, journal = _setup(tmp_path, ["pkg/ok.py", "pkg/secret.py"])
     runtime._unit_policy = SimpleNamespace(visible=lambda path: path != "pkg/secret.py")
-    sources = frame_source_snapshot(runtime, plan)
-    assert "pkg/secret.py" not in sources
-    assert journal.rows[0][1]["rule"] == "unit_policy_withheld"
+    with pytest.raises(FrameAllocationReplanNeeded, match="withheld path"):
+        frame_source_snapshot(runtime, plan)
+    assert journal.rows == []
 
 
 @pytest.mark.parametrize("path", [
