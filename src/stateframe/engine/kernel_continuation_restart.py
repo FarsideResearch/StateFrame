@@ -455,6 +455,9 @@ SAFE_TAIL = frozenset({
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
     # Audit copy of a raised output window; resume rebuilds the streak from the response records.
     "length_stop_budget_raised",
+    # Plateau stop: audit copies. Resume rebuilds the count from response records and the window
+    # from the latest plateau_window record; the stop itself ends the attempt.
+    "plateau_stop", "plateau_window", "plateau_stop_error",
     "context_verified",  # Endpoint capacity is checked again on live requests.
     "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority

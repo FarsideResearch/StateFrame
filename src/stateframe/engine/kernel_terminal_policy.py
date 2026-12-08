@@ -143,6 +143,9 @@ def terminal_category(outcome: object, runtime: object | None = None) -> str:
     if runtime_unbounded(runtime) and value in {
             "stalled", "tool_call_loop_breaker", "post_green_stall", "postgreen_no_progress"}:
         return "stuck"
+    # A plateau stop is the operator's own no-progress window, not a model-stall heuristic.
+    if value == "stalled" and getattr(runtime, "_plateau_stopped", False) is True:
+        return "stuck"
     if value in HARD_BUDGET_OUTCOMES:
         return "budget"
     if value in DONE_OUTCOMES:

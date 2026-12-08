@@ -14671,6 +14671,10 @@ def work(d, *, resume=None):
             if (_progress_watch is not None and not _watch_after_close
                     and stop_unbounded_no_progress(measurement, _progress_watch, boundary=step)):
                 break
+            from kernel_plateau_stop import check as _plateau_check
+            if _plateau_check(measurement, root):
+                finish_native_batch_transcript(msgs)
+                break
             if native_batch is not None:
                 _drain_repeat_results(
                     msgs, _repeat_live_tags, _repeat_active, native_batch,

@@ -8405,6 +8405,10 @@ class RequestCapture:
             length_stop = response_source(self, response)
             if length_stop is not None:
                 response_extensions[LENGTH_STOP_SOURCE] = length_stop
+            from kernel_plateau_stop import SOURCE_KEY as PLATEAU_SOURCE, response_source as plateau_source
+            plateau_count = plateau_source(self, response)
+            if plateau_count is not None:
+                response_extensions[PLATEAU_SOURCE] = plateau_count
             if os.environ.get("STATEFRAME_DEGENERATION_GUARD", "off").strip().lower() == "on":
                 response_extensions["logical_token_accounting"] = {
                     "prompt_tokens": self.v43g_logical_prompt_tokens,
@@ -8623,6 +8627,9 @@ class RequestCapture:
             if length_stop is not None:
                 from kernel_length_stop_budget import remember as remember_length_stop
                 remember_length_stop(self.journal, received)
+            if plateau_count is not None:
+                from kernel_plateau_stop import remember as remember_plateau_count
+                remember_plateau_count(self.journal, received)
             self.transport_attempt_id = sent["event_id"]
             choice = response["choices"][0]
             if isinstance(choice, Mapping):

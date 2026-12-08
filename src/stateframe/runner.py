@@ -1267,6 +1267,8 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
     "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
     "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR": (),  # whole number 1 to 4, default 2
+    "STATEFRAME_PLATEAU_STOP": ("off", "on"),  # stop cleanly after a window of main requests with no product change and no new red
+    "STATEFRAME_PLATEAU_STOP_WINDOW": (),  # whole number 1 to 1000, default 40
     "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
     "STATEFRAME_SCOPED_REQUIRED": ("off", "on"),
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
@@ -1451,6 +1453,7 @@ _PROFILE_RUNNER_DEFAULTS = {
     "STATEFRAME_BYTE_WALL_DEGRADE": "off",
     "STATEFRAME_TESTMAKER": "on",
     "STATEFRAME_VISIBLE_NO_BREAK": "on",
+    "STATEFRAME_PLATEAU_STOP": "on",
 }
 OPT_IN_RUNNER_DEFAULTS = {
     "STATEFRAME_EVICTFIX": "legacy",
@@ -1557,6 +1560,13 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
             low, high = (1, 4) if name.endswith("_FACTOR") else (0, 8000)
             if not (raw.isascii() and raw.isdecimal()) or not low <= int(raw) <= high:
                 raise RunError(f"{name}={raw!r} must be a whole number from {low} to {high}")
+            if name not in engine_switches(engine_dir):
+                raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
+            chosen[name] = str(int(raw))
+            continue
+        if name == "STATEFRAME_PLATEAU_STOP_WINDOW":
+            if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= 1000:
+                raise RunError(f"{name}={raw!r} must be a whole number from 1 to 1000")
             if name not in engine_switches(engine_dir):
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(int(raw))

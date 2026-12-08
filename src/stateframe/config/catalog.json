@@ -12042,6 +12042,56 @@
     "cost_note": ""
   },
   {
+    "key": "plateau_stop",
+    "env": "STATEFRAME_PLATEAU_STOP",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "off",
+      "on"
+    ],
+    "default": "on",
+    "meaning": "Stop the run when a window of main requests changed no product and turned no check red",
+    "help": "When the previous plateau_stop_window main requests (40 by default) changed no product file and no public check, auto-verify, witness or generated-test clause went newly red, the run stops cleanly and delivers the current workspace. A workspace with no checks has no red signal, so only product changes keep the run going. Set off to keep the previous behavior.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.12.7",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "plateau_stop_window",
+    "env": "STATEFRAME_PLATEAU_STOP_WINDOW",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "int",
+    "choices": {
+      "min": 1,
+      "max": 1000
+    },
+    "default": 40,
+    "meaning": "Main requests without change or new red before a plateau stop",
+    "help": "Number of consecutive main requests with no product change and no new red check that ends the run when the plateau stop is on.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Use this to adjust the shipped behavior.",
+    "flip_release": null,
+    "since": "0.12.7",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "playbook_selfplan",
     "env": "STATEFRAME_PLAYBOOK_SELFPLAN",
     "cli": null,
