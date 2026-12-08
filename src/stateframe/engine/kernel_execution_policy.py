@@ -226,13 +226,18 @@ def _contained_root(root: str | os.PathLike[str]) -> Path:
     return candidate
 
 
+# argv bound for every sandboxed execution; kernel_check_argv reads these, never raises them.
+MAX_ARGV_ITEMS = 128
+MAX_ARGV_BYTES = 64 * 1024
+
+
 def _arguments(command: Sequence[object]) -> list[str]:
     if isinstance(command, (str, bytes, bytearray)):
         raise ExecutionPolicyError("execution command must be an argv sequence, not shell text")
     values = [str(item) for item in command]
     if not values or any("\x00" in value for value in values):
         raise ExecutionPolicyError("execution command is empty or contains NUL")
-    if len(values) > 128 or sum(len(value) for value in values) > 64 * 1024:
+    if len(values) > MAX_ARGV_ITEMS or sum(len(value) for value in values) > MAX_ARGV_BYTES:
         raise ExecutionPolicyError("execution command exceeds the policy bound")
     return values
 
