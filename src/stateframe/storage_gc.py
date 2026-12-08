@@ -924,7 +924,8 @@ def run_gc(roots: list[str | os.PathLike[str]] | None = None, *, apply: bool = F
                 row["applied"] = True
 
     projected_release_runs = set() if apply else eligible
-    seed_store = state_home / "env-seeds"
+    from .engine.kernel_env_seed import store_for
+    seed_store = store_for(state_home)
     # Seeds are shared by every run directory, and runs made with --run-dir can live anywhere. A gc
     # scoped to explicit roots cannot see all references, so it prunes seeds only when asked to.
     if prune_seeds is None:

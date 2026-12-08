@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import json
 import os
@@ -21,6 +22,22 @@ else:
 
 class RunEnvError(RuntimeError):
     pass
+
+
+class RunEnvSpaceError(RunEnvError, OSError):
+    """Not enough free disk for the run environment: run start must abort, never continue without it.
+
+    Also an OSError so the command line reports it as a plain error, not a traceback.
+    """
+
+
+def seed_links_forced_off() -> bool:
+    """STATEFRAME_ENV_SEED_LINKS=off restores the old rule: no seed hardlinks under object checkpoints."""
+    return os.environ.get("STATEFRAME_ENV_SEED_LINKS", "on").strip().lower() in {"off", "0", "false", "no"}
+
+
+def _is_space_error(error: OSError) -> bool:
+    return error.errno in (errno.ENOSPC, errno.EDQUOT)
 
 
 @dataclass(frozen=True)
@@ -316,29 +333,47 @@ def create_run_env(run_dir: Path, test_python: Path, *, source_repo: Path | None
             _check_clone_paths(source)
             # Copy links as links; no source interpreter or startup hook is run.
             seed_mode = os.environ.get("STATEFRAME_ENV_SEED", "auto").strip().lower()
-            if seed_mode == "copy":
-                shutil.copytree(source, root, symlinks=True)
-            elif seed_mode == "auto":
-                if __package__:
-                    from .kernel_env_seed import clone as clone_seed
-                else:
-                    from kernel_env_seed import clone as clone_seed
-
-                seed_events: list[dict] = []
-
-                try:
-                    seed = clone_seed(source, root, interpreter, source_repo, authorized_read_roots,
-                                      allow_hardlinks=allow_seed_hardlinks,
-                                      event=seed_events.append)
-                except OSError as error:
-                    if root.exists() or root.is_symlink():
-                        raise RunEnvError(f"cannot seed run environment: {error}") from error
-                    shutil.copytree(source, root, symlinks=True)
-                else:
-                    (root.parent / "env-seed.json").write_text(json.dumps(
-                        {"path": str(seed), "events": seed_events}))
+            if __package__:
+                from .kernel_env_seed import EnvSpaceError, _tree_bytes, require_free_space
             else:
-                raise RunEnvError("STATEFRAME_ENV_SEED must be auto or copy")
+                from kernel_env_seed import EnvSpaceError, _tree_bytes, require_free_space
+            try:
+                if seed_mode == "copy":
+                    require_free_space(root.parent, _tree_bytes(source), "the run environment")
+                    shutil.copytree(source, root, symlinks=True)
+                elif seed_mode == "auto":
+                    if __package__:
+                        from .kernel_env_seed import clone as clone_seed
+                    else:
+                        from kernel_env_seed import clone as clone_seed
+
+                    seed_events: list[dict] = []
+
+                    try:
+                        seed = clone_seed(source, root, interpreter, source_repo, authorized_read_roots,
+                                          allow_hardlinks=allow_seed_hardlinks,
+                                          event=seed_events.append)
+                    except EnvSpaceError:
+                        raise
+                    except OSError as error:
+                        if _is_space_error(error) or root.exists() or root.is_symlink():
+                            raise
+                        require_free_space(root.parent, _tree_bytes(source), "the run environment")
+                        shutil.copytree(source, root, symlinks=True)
+                    else:
+                        (root.parent / "env-seed.json").write_text(json.dumps(
+                            {"path": str(seed), "events": seed_events}))
+                else:
+                    raise RunEnvError("STATEFRAME_ENV_SEED must be auto or copy")
+            except EnvSpaceError as error:
+                raise RunEnvSpaceError(str(error)) from error
+            except OSError as error:
+                if _is_space_error(error):
+                    raise RunEnvSpaceError(f"disk filled while creating the run environment at {root}: "
+                                           f"{error.strerror}") from error
+                if root.exists() or root.is_symlink():
+                    raise RunEnvError(f"cannot seed run environment: {error}") from error
+                raise
             authorized = relocation_roots(interpreter, root, authorized_read_roots)
             external_roots = _relocate(source.resolve(), root, source_repo, workspace, authorized,
                                        allow_source_tree=allow_source_tree)

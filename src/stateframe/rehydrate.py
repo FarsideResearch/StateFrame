@@ -79,7 +79,8 @@ def _seed_path(manifest: dict[str, object]) -> Path | None:
     if not isinstance(key, str) or not key or Path(key).name != key or key.startswith("."):
         return None
     try:
-        store = storage_gc.stateframe_home() / "env-seeds"
+        from .engine.kernel_env_seed import store_for
+        store = store_for(storage_gc.stateframe_home())
     except ValueError as error:
         raise RehydrateError(str(error)) from error
     if store.is_symlink() or not store.is_dir():
@@ -183,8 +184,14 @@ def _relocate_staging_paths(source: Path, destination: Path) -> None:
 
 
 def _copy_seed(seed: Path, destination: Path, run_dir: Path, manifest: dict[str, object]) -> None:
-    shutil.copytree(seed, destination, symlinks=True,
-                    ignore=shutil.ignore_patterns("seed.json"))
+    from .engine.kernel_env_seed import clone_seed_tree
+
+    # Same clone helper as run creation (reflink, else byte copy). Hardlinks stay off: the staged
+    # tree is chmodded and relocated in place, which must never reach seed inodes.
+    try:
+        clone_seed_tree(seed, destination, allow_hardlinks=False)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RehydrateError(f"could not clone the environment seed: {error}") from error
     _make_writable(destination)
     try:
         seed_data = json.loads((seed / "seed.json").read_text(encoding="utf-8"))
