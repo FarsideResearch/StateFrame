@@ -10,6 +10,13 @@ import pytest
 from stateframe import outer_checks, runner
 from stateframe.engine import kernel_reason_log as reason_log
 from kernel_check_argv import CheckArgvUnbounded, bounded_argv
+from _sandbox_capability import require_host_user_namespace
+
+
+@pytest.fixture
+def needs_sandbox(tmp_path):
+    """The outer check runs inside bubblewrap; skip where the host forbids its user namespace."""
+    require_host_user_namespace(tmp_path)
 
 linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sandbox")
 
@@ -39,6 +46,7 @@ def _command(paths: list[str]) -> str:
 
 
 @linux
+@pytest.mark.usefixtures("needs_sandbox")
 @pytest.mark.parametrize("count", [300, 1500])
 def test_over_bound_selection_runs_and_passes(tmp_path, count):
     paths = _repo(tmp_path, count)
@@ -49,6 +57,7 @@ def test_over_bound_selection_runs_and_passes(tmp_path, count):
 
 
 @linux
+@pytest.mark.usefixtures("needs_sandbox")
 def test_failing_test_among_many_still_fails(tmp_path):
     paths = _repo(tmp_path, 1500, failing=777)
     result = _check(tmp_path, f"{sys.executable} -m pytest -q " + " ".join(paths))
@@ -57,6 +66,7 @@ def test_failing_test_among_many_still_fails(tmp_path):
 
 
 @linux
+@pytest.mark.usefixtures("needs_sandbox")
 def test_small_selection_is_direct_and_unreported(tmp_path):
     paths = _repo(tmp_path, 5)
     result = _check(tmp_path, f"{sys.executable} -m pytest -q " + " ".join(paths))
@@ -66,6 +76,7 @@ def test_small_selection_is_direct_and_unreported(tmp_path):
 
 
 @linux
+@pytest.mark.usefixtures("needs_sandbox")
 def test_ledger_instrumentation_survives_over_bound(tmp_path):
     paths = _repo(tmp_path, 300)
     result = _check(tmp_path, f"{sys.executable} -m pytest -q " + " ".join(paths), required_test_ledger=True)
@@ -126,6 +137,7 @@ def test_argfile_not_in_workcopy_ignore_walk():
 
 
 @linux
+@pytest.mark.usefixtures("needs_sandbox")
 def test_journal_event_only_when_bounded(tmp_path, monkeypatch):
     seen: list[dict] = []
     monkeypatch.setattr(reason_log, "emit_reason",

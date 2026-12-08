@@ -400,14 +400,6 @@ def _pytest_console_script(program: str, copy: Path, env: dict[str, str]) -> tup
     return str(interpreter), path
 
 
-# pytest options that consume the next token as their value; that token is never a target.
-_PYTEST_VALUE_OPTIONS = frozenset({
-    "-k", "-m", "-p", "-c", "-o", "-W", "-r", "-n", "--rootdir", "--confcutdir", "--ignore", "--ignore-glob",
-    "--deselect", "--maxfail", "--basetemp", "--junitxml", "--import-mode", "--durations", "--tb", "--color",
-    "--override-ini", "--cache-dir", "--log-level", "--log-file", "--capture", "--dist", "--numprocesses",
-    "--config-file", "--timeout", "--cov", "--cov-report", "--cov-config"})
-
-
 def _argv_fits(argv: list[str]) -> bool:
     from kernel_check_argv import fits
 
@@ -421,27 +413,13 @@ def _bounded_argv(prefix: list[str], targets: list[str], workdir: Path):
 
 
 def _split_pytest_selection(argv: list[str], workdir: Path) -> tuple[list[str], list[str]] | None:
-    """Split a pytest argv into (prefix, selection) at the first target-like positional.
+    """(prefix, selection) for an over-bound pytest argv, or None when it is not pytest or has no selection."""
+    from kernel_check_argv import is_pytest, split_selection
 
-    Target-like: not an option, not the value of a known value-taking option, and either names a
-    ``.py`` file, carries a ``::`` node id, or exists under ``workdir``. Options stay in the prefix
-    (on argv, where the policy sees them); the selection must then be plain targets only, which
-    the args-file writer enforces."""
-    start = next((i + 1 for i, token in enumerate(argv)
-                  if Path(token).name in {"pytest", "py.test"}
-                  or (token == "-m" and argv[i + 1:i + 2] == ["pytest"])), None)
-    if start is None:
+    if not (is_pytest(argv) or any(Path(a).name in {"pytest", "py.test"} for a in argv)):
         return None
-    if argv[start - 1] == "-m":
-        start += 1
-    for index in range(start, len(argv)):
-        token = argv[index]
-        if token.startswith("-") or (index > start and argv[index - 1] in _PYTEST_VALUE_OPTIONS):
-            continue
-        path = token.split("::", 1)[0]
-        if "::" in token or path.endswith(".py") or (workdir / path).exists():
-            return argv[:index], argv[index:]
-    return None
+    prefix, selection = split_selection(argv, workdir)
+    return (prefix, selection) if selection else None
 
 
 def _bound_check_command(command: list[str], workdir: Path, bounded: list[object]) -> list[str]:

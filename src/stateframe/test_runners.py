@@ -36,27 +36,8 @@ def check_argv_module():
 
 
 def pytest_args_split(argv: Sequence[str], workdir: Path | str) -> tuple[list[str], list[str]]:
-    """Split a pytest argv into (prefix, trailing path targets) for argfile bounding.
-
-    Targets are the trailing run of existing, non-option paths; a path directly after an
-    option stays in the prefix because it may be that option's value. Options never move.
-    """
-    items = [str(a) for a in argv]
-    root = Path(workdir)
-    start = len(items)
-    while start > 0:
-        item = items[start - 1]
-        if (item.startswith(("-", "@")) or not item
-                or not (root / item.split("::", 1)[0]).exists()):
-            break
-        start -= 1
-    # An option's value stays with the option unless a "--" separates it from the targets.
-    if 0 < start < len(items) and items[start - 1].startswith("-") and items[start - 1] != "--":
-        start += 1
-    marker = next((i for i, a in enumerate(items) if a == "-m" and items[i + 1:i + 2] == ["pytest"]), None)
-    if marker is not None and start < marker + 2:
-        start = len(items)
-    return items[:start], items[start:]
+    """Split a pytest argv into (prefix, trailing targets); see kernel_check_argv.split_selection."""
+    return check_argv_module().split_selection(argv, workdir)
 
 
 def bound_command_text(command: str, workdir: Path | str) -> str:

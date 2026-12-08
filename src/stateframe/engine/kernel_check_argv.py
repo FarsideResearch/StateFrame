@@ -94,6 +94,36 @@ def _check_target(target: str, root: Path) -> None:
         raise CheckArgvUnbounded(f"check target {target!r} does not exist in the workspace")
 
 
+# pytest options that consume the next token as their value; that token is never a target.
+PYTEST_VALUE_OPTIONS = frozenset({
+    "-k", "-m", "-p", "-c", "-o", "-W", "-r", "-n", "--rootdir", "--confcutdir", "--ignore", "--ignore-glob",
+    "--deselect", "--maxfail", "--basetemp", "--junitxml", "--import-mode", "--durations", "--tb", "--color",
+    "--override-ini", "--cache-dir", "--log-level", "--log-file", "--capture", "--dist", "--numprocesses",
+    "--config-file", "--timeout", "--cov", "--cov-report", "--cov-config"})
+
+
+def split_selection(argv: Sequence[str], workdir: Path | str) -> tuple[list[str], list[str]]:
+    """Split a pytest argv into (prefix, selection): the trailing run of existing workspace targets.
+
+    A token right after a value-taking option is that option's value and stays in the prefix, as
+    does everything up to and including the pytest launcher itself. Options never move; with
+    trailing options the selection is empty and the caller fails closed.
+    """
+    items = [str(a) for a in argv]
+    root = Path(workdir)
+    launcher = next((i + 1 for i, a in enumerate(items) if Path(a).name in {"pytest", "py.test"}), None)
+    marker = next((i + 2 for i, a in enumerate(items) if a == "-m" and items[i + 1:i + 2] == ["pytest"]), None)
+    floor = min(x for x in (launcher, marker, len(items)) if x is not None)
+    start = len(items)
+    while start > floor:
+        item = items[start - 1]
+        if (not item or item.startswith(("-", "@")) or items[start - 2] in PYTEST_VALUE_OPTIONS
+                or not (root / item.split("::", 1)[0]).exists()):
+            break
+        start -= 1
+    return items[:start], items[start:]
+
+
 def unbounded_error(argv: Sequence[str]) -> CheckArgvUnbounded:
     n, size = len(argv), sum(len(a) for a in argv)
     return CheckArgvUnbounded(
