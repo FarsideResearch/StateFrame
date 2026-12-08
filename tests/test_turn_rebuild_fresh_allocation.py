@@ -50,6 +50,7 @@ def _run_live_turn(
     stop_after: int | None = 1,
     task_text: str = "Fix answer so the public test passes",
     measure_prompt_tokens: object = None,
+    slots: list[int] | None = None,
 ) -> tuple[object, list[dict[str, object]], list[dict[str, object]],
            list[object], list[bytes]]:
     run_dir = tmp_path / task_id / "run"
@@ -97,7 +98,7 @@ def _run_live_turn(
     if measure_prompt_tokens is not None:
         live_module = importlib.import_module("kernel_working_set_live")
 
-        def live_measure(_meter):
+        def live_measure(_meter, **_options):
             def measure(wire):
                 from kernel_working_set_prepare import Measurement
 
@@ -116,6 +117,7 @@ def _run_live_turn(
         "steps": list(script_steps or []),
         "tokenize": {"mode": "ok"},
         "request_log": str(request_log),
+        **({"slots": list(slots)} if slots else {}),
     })
     server = serve(script)
     react_repair = importlib.import_module("stateframe.engine.probes.react_repair")

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A frame ceiling no longer blocks a request whose required floor the verified context can hold. The ceiling still caps optional content; when the required floor alone exceeds it but fits the context-derived (or explicit) prompt budget, the request is sent with the floor only and a `frame_ceiling_exceeded_for_required_floor` event records the floor, ceiling and context budget. A floor above the context budget still stops as before, and the run's budget line now says when a frame ceiling lowered the budget.
+
 ## 0.12.6 (2026-12-05)
 
 - Report the measured limit when preparing a request with required source stops before sending. The run summary identifies prompt token estimates separately from exact tokenizer counts and verified byte overflow. The reason and measurements are available in JSON.

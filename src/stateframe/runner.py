@@ -1880,6 +1880,10 @@ def resolve_context(profile_env: dict[str, str] | None = None, engine_dir: Path 
                f"budget derived from the {engine_size.output_tokens:,}-token output reservation"
                if raw[HERO_OUTPUT_ENV] else
                f"budget derived from slot at {DEFAULT_PROMPT_BUDGET}/{DEFAULT_CONTEXT_TOKENS}")
+        uncapped = getattr(engine_size, "uncapped_prompt_budget", None)
+        if isinstance(uncapped, int) and uncapped > budget:
+            how += (f"; the frame ceiling ({FRAME_CEILING_ENV}) lowered it from {uncapped:,} to {budget:,} "
+                    f"tokens, and a required floor above it may use that room")
         if raw[HERO_OUTPUT_ENV]:
             handed[HERO_OUTPUT_ENV] = str(engine_size.output_tokens)
         return slot, budget, how, handed
