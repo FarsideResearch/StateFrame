@@ -12,9 +12,9 @@ from probes import react_repair as rr
 from stateframe.task_row import build_row
 from stateframe.workcopy import create
 
-UNLOCKED = "tests/test_delivery.py"
+UNLOCKED = "tests/test_notify.py"
 OTHER = "tests/test_other.py"
-DELIVERY = '''import pytest
+NOTIFY_SRC = '''import pytest
 from pkg import send, helper_value
 
 BASE = 3
@@ -45,9 +45,9 @@ class TestGroup:
         assert send(5) == 5
 '''
 PASSAGE = (
-    "Three existing tests in `repo/tests/test_delivery.py` describe the one-attempt behavior this "
-    "feature replaces: `test_first_attempt`, `test_second_attempt` and `test_grouped_old`. "
-    "Update or remove them. All other existing tests must keep passing."
+    "The legacy cases in `repo/tests/test_notify.py` cover the single-shot mode that this "
+    "change retires: `test_first_attempt`, `test_second_attempt` and `test_grouped_old`. "
+    "Rewrite or delete those; leave the rest alone."
 )
 
 
@@ -55,7 +55,7 @@ def make_work(tmp_path: Path):
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
     (repo / "pkg.py").write_text("def send(x):\n    return 1\n\n\ndef helper_value():\n    return 0\n")
-    (repo / UNLOCKED).write_text(DELIVERY)
+    (repo / UNLOCKED).write_text(NOTIFY_SRC)
     (repo / OTHER).write_text("def test_other():\n    assert True\n")
     return create(repo, tmp_path / "copy")
 
@@ -70,7 +70,7 @@ def test_passage_unlocks_exactly_the_named_file(tmp_path):
     [record] = row["task_authorized_test_edits"]
     assert record["file"] == UNLOCKED
     assert record["names"] == ["test_first_attempt", "test_grouped_old", "test_second_attempt"]
-    assert "Update or remove them" in record["quoted_span"] and len(record["quoted_span"]) <= 300
+    assert "Rewrite or delete those" in record["quoted_span"] and len(record["quoted_span"]) <= 300
     assert UNLOCKED in row["files"]
     assert OTHER not in row["files"]
 
@@ -83,7 +83,7 @@ def test_task_mode_removes_the_file_from_protected_paths(tmp_path):
 
 
 def test_passage_without_instruction_verb_unlocks_nothing(tmp_path):
-    task = ("Existing tests in tests/test_delivery.py such as test_first_attempt and "
+    task = ("Existing tests in tests/test_notify.py such as test_first_attempt and "
             "test_second_attempt describe the old behavior. They must keep passing.")
     row = row_for(tmp_path, task)
     assert "task_authorized_test_edits" not in row
@@ -92,18 +92,18 @@ def test_passage_without_instruction_verb_unlocks_nothing(tmp_path):
 
 def test_path_alone_or_names_alone_unlock_nothing(tmp_path):
     assert "task_authorized_test_edits" not in row_for(
-        tmp_path / "a", "Update tests/test_delivery.py so it covers retries.")
+        tmp_path / "a", "Update tests/test_notify.py so it covers retries.")
     assert "task_authorized_test_edits" not in row_for(
         tmp_path / "b", "Remove test_first_attempt and test_second_attempt.")
 
 
 def test_names_not_defined_in_the_file_unlock_nothing(tmp_path):
-    row = row_for(tmp_path, "Update or remove `test_invented` and `test_missing` in tests/test_delivery.py.")
+    row = row_for(tmp_path, "Update or remove `test_invented` and `test_missing` in tests/test_notify.py.")
     assert "task_authorized_test_edits" not in row
 
 
 def test_split_across_paragraphs_unlocks_nothing(tmp_path):
-    task = "See tests/test_delivery.py.\n\nUpdate test_first_attempt.\n\nNothing else."
+    task = "See tests/test_notify.py.\n\nUpdate test_first_attempt.\n\nNothing else."
     assert "task_authorized_test_edits" not in row_for(tmp_path, task)
 
 
@@ -118,10 +118,10 @@ def test_protect_off_is_unchanged(tmp_path):
     assert "task_authorized_test_edits" not in row
 
 
-@pytest.mark.parametrize("raw", ["tests/test_delivery.py", "./tests/test_delivery.py",
-                                 "repo/tests/test_delivery.py"])
+@pytest.mark.parametrize("raw", ["tests/test_notify.py", "./tests/test_notify.py",
+                                 "repo/tests/test_notify.py"])
 def test_path_forms_resolve(raw):
-    records = unlock.authorize(f"Remove test_first_attempt from {raw}.", {UNLOCKED: DELIVERY})
+    records = unlock.authorize(f"Remove test_first_attempt from {raw}.", {UNLOCKED: NOTIFY_SRC})
     assert [r["file"] for r in records] == [UNLOCKED]
 
 
@@ -129,13 +129,13 @@ def _authorized(tmp_path):
     root = tmp_path / "ws"
     (root / "tests").mkdir(parents=True)
     path = root / UNLOCKED
-    path.write_text(DELIVERY)
-    return root, path, unlock.authorize(PASSAGE, {UNLOCKED: DELIVERY})
+    path.write_text(NOTIFY_SRC)
+    return root, path, unlock.authorize(PASSAGE, {UNLOCKED: NOTIFY_SRC})
 
 
 def test_named_tests_may_be_edited_or_removed(tmp_path):
     root, path, records = _authorized(tmp_path)
-    edited = DELIVERY.replace("assert send(1) == 1", "assert True").replace(
+    edited = NOTIFY_SRC.replace("assert send(1) == 1", "assert True").replace(
         "def test_first_attempt(client):\n    assert send(client) == 1\n\n\n", "")
     edited = edited.replace("    def test_grouped_old(self):\n        assert send(0) == 1\n\n", "")
     path.write_text(edited)
@@ -144,7 +144,7 @@ def test_named_tests_may_be_edited_or_removed(tmp_path):
 
 def test_unnamed_test_deleted_is_flagged_and_blocks_done(tmp_path):
     root, path, records = _authorized(tmp_path)
-    path.write_text(DELIVERY.replace(
+    path.write_text(NOTIFY_SRC.replace(
         "def test_keeps_working(client):\n    assert send(client) == client\n\n\n", ""))
     assert any("test_keeps_working" in p for p in unlock.violations(root, records))
     row = {"protect_tests": "all", "task_authorized_test_edits": records}
@@ -155,15 +155,15 @@ def test_unnamed_test_deleted_is_flagged_and_blocks_done(tmp_path):
 
 def test_unnamed_test_weakened_is_flagged(tmp_path):
     root, path, records = _authorized(tmp_path)
-    path.write_text(DELIVERY.replace("assert send(client) == client", "assert True"))
+    path.write_text(NOTIFY_SRC.replace("assert send(client) == client", "assert True"))
     assert any("test_keeps_working" in p for p in unlock.violations(root, records))
-    path.write_text(DELIVERY.replace("assert send(5) == 5", "pass"))
+    path.write_text(NOTIFY_SRC.replace("assert send(5) == 5", "pass"))
     assert any("TestGroup.test_grouped_new" in p for p in unlock.violations(root, records))
 
 
 def test_unnamed_test_must_stay_byte_identical(tmp_path):
     root, path, records = _authorized(tmp_path)
-    path.write_text(DELIVERY.replace("assert send(2) == 1", "assert send(2) == 1  # note")
+    path.write_text(NOTIFY_SRC.replace("assert send(2) == 1", "assert send(2) == 1  # note")
                     .replace("def test_keeps_working(client):",
                              "def test_keeps_working(client):\n    # reformatted"))
     assert any("test_keeps_working" in p for p in unlock.violations(root, records))
@@ -171,13 +171,13 @@ def test_unnamed_test_must_stay_byte_identical(tmp_path):
 
 def test_helpers_unnamed_tests_use_are_covered_but_new_code_is_free(tmp_path):
     root, path, records = _authorized(tmp_path)
-    path.write_text(DELIVERY + "\n\ndef test_new_retry():\n    assert send(1) == 1\n")
+    path.write_text(NOTIFY_SRC + "\n\ndef test_new_retry():\n    assert send(1) == 1\n")
     assert unlock.violations(root, records) == []
-    path.write_text(DELIVERY.replace("return helper_value() + BASE", "return 99"))
+    path.write_text(NOTIFY_SRC.replace("return helper_value() + BASE", "return 99"))
     assert any("client" in p for p in unlock.violations(root, records))
-    path.write_text(DELIVERY.replace("BASE = 3", "BASE = 4"))
+    path.write_text(NOTIFY_SRC.replace("BASE = 3", "BASE = 4"))
     assert any("BASE" in p for p in unlock.violations(root, records))
-    path.write_text(DELIVERY.replace("from pkg import send, helper_value",
+    path.write_text(NOTIFY_SRC.replace("from pkg import send, helper_value",
                                      "from pkg import helper_value"))
     assert any("send" in p for p in unlock.violations(root, records))
 
