@@ -1714,7 +1714,7 @@ def _product_roots(row: Mapping[str, object]) -> tuple[str, ...]:
 
 def _is_product_path(relative: str, row: Mapping[str, object]) -> bool:
     """Keep product snapshots out of tests, probes, scratch, and cache trees."""
-    from stateframe.workcopy import _ignored
+    from stateframe.workcopy import _ignored, dirs_ignored
     try:
         from build_tasks.multifile_row import normalize_repo_path
         path = normalize_repo_path(relative, field="product snapshot path")
@@ -1741,7 +1741,7 @@ def _is_product_path(relative: str, row: Mapping[str, object]) -> bool:
         return False
     if pathlib.PurePosixPath(path).suffix in {".pyc", ".pyo"}:
         return False
-    if any(_ignored(part, True) for part in parts[:-1]) or _ignored(parts[-1], False):
+    if dirs_ignored(parts[:-1]) or _ignored(parts[-1], False):
         return False
     if (parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
             or parts[-1] == "conftest.py"):
@@ -1811,12 +1811,12 @@ def _edit_scope_widen_refusal(root: pathlib.Path, relative: object, row: Mapping
         return "path is not a regular file"
     if info.st_nlink != 1:
         return "path has hard links"
-    from stateframe.workcopy import _ignored
+    from stateframe.workcopy import _ignored, dirs_ignored
     parts = pathlib.PurePosixPath(path).parts
     if (any(part in {"__pycache__", ".pytest_cache", ".git", ".test-tmp",
                     "tests", "test", "probes", "scratch", "tmp", "private",
-                    "hidden_tests"} or _ignored(part, True) for part in parts[:-1])
-            or _ignored(parts[-1], False)
+                    "hidden_tests"} for part in parts[:-1])
+            or dirs_ignored(parts[:-1]) or _ignored(parts[-1], False)
             or parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
             or parts[-1] == "conftest.py"):
         return "path is not a product source file"

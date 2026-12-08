@@ -608,7 +608,7 @@ def source_paths(root: Path) -> set[str]:
     paths = set()
     for directory, dirs, files in os.walk(root, onerror=fail):
         here = Path(directory)
-        dirs[:] = [name for name in dirs if name != ".test-tmp" and not _ignored(name, True)]
+        dirs[:] = [name for name in dirs if name != ".test-tmp" and not _ignored(name, True, here.name)]
         for name in files:
             path = here / name
             if not _ignored(name, False) and not path.is_symlink() and path.is_file():

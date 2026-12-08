@@ -9,7 +9,7 @@ import stat
 from typing import Callable, Mapping
 
 from stateframe.engine.kernel_secret_paths import SECRET_DIRS, SECRET_NESTED_DIRS, SECRET_PATHSPEC_GLOBS
-from stateframe.workcopy import IGNORE_DIRS, IGNORE_GLOBS, _ignored
+from stateframe.workcopy import IGNORE_DIRS, IGNORE_GLOBS, _ignored, dirs_ignored
 
 _OID = re.compile(r"[0-9a-fA-F]{40,64}\Z")
 _REF = re.compile(r"(?:refs/)?[A-Za-z0-9_./-]+(?:[~^][0-9]*)*\Z")
@@ -28,7 +28,7 @@ def excluded_path(path: str) -> bool:
     """Apply the work-copy's directory and file exclusions to a repo path."""
     parts = Path(path).parts
     return (not parts or parts[-1] in IGNORE_DIRS or
-            any(part in IGNORE_DIRS or _ignored(part, True) for part in parts[:-1]) or
+            any(part in IGNORE_DIRS for part in parts[:-1]) or dirs_ignored(parts[:-1]) or
             _ignored(parts[-1], False))
 
 
@@ -337,7 +337,7 @@ def _files(root: Path) -> dict[str, bytes]:
         return result
     for directory, dirs, files in os.walk(root, followlinks=False):
         here = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not _ignored(d, True) and not (here / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if not _ignored(d, True, here.name) and not (here / d).is_symlink())
         for name in files:
             path = here / name
             rel = path.relative_to(root).as_posix()

@@ -5297,7 +5297,7 @@ def candidate_digest(root: Path, *, file_digests: dict[str, str] | None = None) 
     for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=scan_error):
         here = Path(directory)
         dirnames[:] = sorted(name for name in dirnames
-                             if not workcopy._ignored(name, True) and not (here / name).is_symlink())
+                             if not workcopy._ignored(name, True, here.name) and not (here / name).is_symlink())
         for name in sorted(filenames):
             path = here / name
             if path.is_symlink() or workcopy._ignored(name, False):

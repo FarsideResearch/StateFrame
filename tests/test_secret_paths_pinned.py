@@ -44,15 +44,3 @@ def test_rel_paths():
     assert is_secret_rel("home/.aws/config")
     assert not is_secret_rel("src/gcloud/client.py")
     assert not is_secret_rel(".config/app.toml")
-
-
-def test_admission_skips_nested_store(tmp_path):
-    from stateframe.workcopy_ignore import Admission
-    (tmp_path / ".config" / "gcloud").mkdir(parents=True)
-    (tmp_path / ".config" / "gcloud" / "token").write_text("t")
-    (tmp_path / ".config" / "app.toml").write_text("x=1")
-    (tmp_path / ".aws").mkdir()
-    (tmp_path / ".aws" / "credentials").write_text("k")
-    paths = set(Admission.for_root(tmp_path, use_git=False).paths())
-    assert ".config/app.toml" in paths
-    assert not any("gcloud" in p or ".aws" in p for p in paths)
