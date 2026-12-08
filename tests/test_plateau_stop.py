@@ -661,6 +661,7 @@ def _main_requests(rows):
     return len([row for row in rows if row.get(ps.SOURCE_KEY) is not None])
 
 
+@pytest.mark.host_sandbox
 def test_live_quiet_run_stops_after_the_window_and_is_journaled(tmp_path, monkeypatch, capsys):
     bodies, rows, terminal, run, output = _scripted_run(
         tmp_path, monkeypatch, capsys, switch="on", window=4, responses=_read_only)
@@ -680,6 +681,7 @@ def _read_only(index):
     return _read(index)
 
 
+@pytest.mark.host_sandbox
 def test_live_a_check_going_red_resets_the_window(tmp_path, monkeypatch, capsys):
     """The starter check is red before the loop starts, so only a second check turning red is new."""
     def responses(index):
@@ -697,6 +699,7 @@ def test_live_a_check_going_red_resets_the_window(tmp_path, monkeypatch, capsys)
     assert terminal.get("result") == "STALLED"
 
 
+@pytest.mark.host_sandbox
 def test_live_a_starter_red_that_stays_red_is_not_new(tmp_path, monkeypatch, capsys):
     def responses(index):
         return _failing_check() if index == 1 else _read(index)
@@ -707,6 +710,7 @@ def test_live_a_starter_red_that_stays_red_is_not_new(tmp_path, monkeypatch, cap
     assert stop["last_new_red_req"] == 0 and stop["request_index"] == 5, output.out + output.err
 
 
+@pytest.mark.host_sandbox
 def test_live_an_edit_resets_the_window(tmp_path, monkeypatch, capsys):
     def responses(index):
         return _note(index) if index == 2 else _read(index)
@@ -718,6 +722,7 @@ def test_live_an_edit_resets_the_window(tmp_path, monkeypatch, capsys):
     assert stop["request_index"] == 9
 
 
+@pytest.mark.host_sandbox
 def test_live_a_workspace_without_checks_stops_on_product_alone(tmp_path, monkeypatch, capsys):
     def responses(index):
         return _note(index) if index == 1 else _read(index)
@@ -730,6 +735,7 @@ def test_live_a_workspace_without_checks_stops_on_product_alone(tmp_path, monkey
     assert terminal.get("result") == "STALLED"
 
 
+@pytest.mark.host_sandbox
 def test_live_off_is_byte_identical_to_a_window_that_never_fires(tmp_path, monkeypatch, capsys):
     def responses(index):
         return _failing_check() if index == 1 else _read(index)
