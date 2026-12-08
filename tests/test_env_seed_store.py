@@ -169,7 +169,7 @@ def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path,
 
 @pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
 @pytest.mark.parametrize("workspace_objects", ["on", "off"])
-def test_provisioned_object_checkpoint_env_has_no_seed_hardlinks(tmp_path, monkeypatch, workspace_objects):
+def test_provisioned_env_hardlinks_seed_with_or_without_object_checkpoints(tmp_path, monkeypatch, workspace_objects):
     from stateframe import shell_host
     from stateframe.engine.kernel_tool_settings import ToolSettings
     from stateframe.runner import RunOptions
@@ -195,11 +195,13 @@ def test_provisioned_object_checkpoint_env_has_no_seed_hardlinks(tmp_path, monke
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
     relative = "lib/python3.11/site-packages/demo.py"
     package = run / "env" / relative
-    assert package.samefile(seed / relative) == (workspace_objects == "off")
-    if workspace_objects == "on":
-        assert package.stat().st_nlink == 1
-        package.write_text("value = 2\n")
-        assert (seed / relative).read_text() == "value = 1\n"
+    # Object checkpoints copy live bytes into their own store, so seed hardlinks are safe under both.
+    assert package.samefile(seed / relative)
+    assert not package.stat().st_mode & 0o222
+    replacement = package.with_name("replacement")
+    replacement.write_text("value = 2\n")
+    replacement.replace(package)
+    assert (seed / relative).read_text() == "value = 1\n"
 
 
 @pytest.mark.host_sandbox
