@@ -1259,6 +1259,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
     "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR": (),  # whole number 1 to 4, default 2
     "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
+    "STATEFRAME_SCOPED_REQUIRED": ("off", "on"),
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction

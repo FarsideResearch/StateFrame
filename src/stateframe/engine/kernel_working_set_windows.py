@@ -120,7 +120,7 @@ def whole_task_windows(runtime, test_paths, edited_paths, existing):
     from kernel_reason_log import emit_refusal
     from kernel_read_receipts import ReceiptIdentity, line_digests_with_numbers
     from kernel_request_source_window import _safe_framefit_path
-    from kernel_stateframe_action_ledger import _read_open_site_file_bytes
+    from kernel_stateframe_action_ledger import ActionLedgerError, _read_open_site_file_bytes
     from kernel_working_set_snapshot import SnapshotConstructionError, SourceSlot
 
     row = getattr(runtime.owner, "task_row", None)
@@ -135,6 +135,12 @@ def whole_task_windows(runtime, test_paths, edited_paths, existing):
              if (path := _safe_framefit_path(value)) is not None and not is_harness_path(Path(path))}
     ordinal = max((slot.admission_ordinal for slot in existing), default=0)
     tests = set(test_paths)
+    from kernel_scoped_required import enabled as scoped_required_enabled
+    scoped = scoped_required_enabled()
+    # Host facts for the scoped required selection: which whole files are public checks and
+    # which files can never be shown whole (binary or above the wire limit).
+    runtime._scoped_required_checks = frozenset(tests)
+    runtime._scoped_required_skipped = {}
     for path in (*test_paths, *sorted(paths - tests)):
         # Deleted product files no longer have a current revision.
         file = Path(runtime.owner.root) / path
@@ -142,13 +148,23 @@ def whole_task_windows(runtime, test_paths, edited_paths, existing):
             continue
         maximum = ENDPOINT_VERIFIED_MAX_REQUEST_BYTES
         size = file.stat().st_size
+        if scoped and path not in tests and size > maximum:
+            runtime._scoped_required_skipped[path] = ("over_wire_limit", size)
+            continue
         if size > maximum:
             detail = f"{path} needs {size} source bytes, at most {maximum} wire bytes available"
             emit_refusal("working_set_live", what="required HERO file exceeds the wire limit",
                          why=detail, measured=size, limit=maximum, journal=False)
             raise SnapshotConstructionError("PREPARATION_CONTRACT_FAILURE", detail=detail)
-        raw = _read_open_site_file_bytes(runtime.owner.root, path, max_bytes=maximum)
-        payload = raw.decode("utf-8")
+        try:
+            raw = _read_open_site_file_bytes(runtime.owner.root, path, max_bytes=maximum)
+            payload = raw.decode("utf-8")
+        except (ActionLedgerError, UnicodeDecodeError):
+            if not scoped or path in tests:
+                raise
+            # Binary or non-UTF-8 scoped files can never be shown whole; they stay navigable.
+            runtime._scoped_required_skipped[path] = ("not_text", size)
+            continue
         digests, numbers = line_digests_with_numbers(payload, 1)
         last = max(1, len(payload.splitlines()))
         revision = "sha256:" + hashlib.sha256(raw).hexdigest()
