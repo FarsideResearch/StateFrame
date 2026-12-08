@@ -187,7 +187,7 @@ def test_frozen_interpreter_frames_preserve_the_reached_source(
     if product_call:
         assert receipt["outcome"] == "product_red"
         assert "sample/__init__.py:3" in receipt["observation"]
-        assert deferred == {"reds": [receipt["receipt_id"]], "clauses": []}
+        assert deferred == {"reds": [receipt["receipt_id"]], "clauses": [], "exports": []}
     else:
         assert receipt["outcome"] == "setup_error"
         assert deferred is None
