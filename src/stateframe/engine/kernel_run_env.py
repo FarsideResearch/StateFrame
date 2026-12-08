@@ -348,11 +348,12 @@ def create_run_env(run_dir: Path, test_python: Path, *, source_repo: Path | None
                         from kernel_env_seed import clone as clone_seed
 
                     seed_events: list[dict] = []
+                    seed_stats: dict = {}
 
                     try:
                         seed = clone_seed(source, root, interpreter, source_repo, authorized_read_roots,
                                           allow_hardlinks=allow_seed_hardlinks,
-                                          event=seed_events.append)
+                                          event=seed_events.append, stats=seed_stats)
                     except EnvSpaceError:
                         raise
                     except OSError as error:
@@ -362,7 +363,7 @@ def create_run_env(run_dir: Path, test_python: Path, *, source_repo: Path | None
                         shutil.copytree(source, root, symlinks=True)
                     else:
                         (root.parent / "env-seed.json").write_text(json.dumps(
-                            {"path": str(seed), "events": seed_events}))
+                            {"path": str(seed), "events": seed_events, "clone": seed_stats}))
                 else:
                     raise RunEnvError("STATEFRAME_ENV_SEED must be auto or copy")
             except EnvSpaceError as error:

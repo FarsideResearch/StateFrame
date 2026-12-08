@@ -106,9 +106,9 @@ def test_link_and_reflink_refusals_fall_back_to_copies_and_stop_retrying(linked,
 
     monkeypatch.setattr(kernel_env_seed, "_reflink", refuse_reflink)
     monkeypatch.setattr(kernel_env_seed.os, "link", cross_device)
-    events: list[dict] = []
-    seed = _clone(linked, tmp_path / "a", event=events.append)
-    cloned = [e for e in events if e["event"] == "env_seed_cloned"][0]
+    stats: dict = {}
+    seed = _clone(linked, tmp_path / "a", stats=stats)
+    cloned = stats
     assert (tmp_path / "a" / PACKAGE).read_text() == "value = 1\n"
     assert (tmp_path / "a" / PACKAGE).stat().st_ino != (seed / PACKAGE).stat().st_ino
     assert cloned["linked"] == 0 and cloned["reflinked"] == 0 and cloned["copied"] >= 4
@@ -124,10 +124,10 @@ def test_reflink_ioctl_errors_fall_back(linked, tmp_path, monkeypatch, code):
         raise OSError(code, "ioctl refused")
 
     monkeypatch.setattr(kernel_env_seed.fcntl, "ioctl", refuse)
-    events: list[dict] = []
-    _clone(linked, tmp_path / "a", event=events.append)
+    stats: dict = {}
+    _clone(linked, tmp_path / "a", stats=stats)
     assert (tmp_path / "a" / PACKAGE).read_text() == "value = 1\n"
-    assert [e for e in events if e["event"] == "env_seed_cloned"][0]["reflinked"] == 0
+    assert stats["reflinked"] == 0
 
 
 def test_enospc_during_clone_is_a_space_failure_not_a_partial_env(linked, tmp_path, monkeypatch):
@@ -221,6 +221,8 @@ def test_hardlinks_no_longer_depend_on_workspace_objects(linked, tmp_path, monke
     shell_host.provision(options, run, {"repo": str(repo), "capabilities": {}, "environment": environment})
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
     assert (run / "env" / PACKAGE).samefile(seed / PACKAGE)
+    record = json.loads((run / "env-seed.json").read_text())
+    assert record["clone"]["linked"] >= 1 and set(record["settings"]) == set(shell_host.ENV_CLONE_SETTINGS)
 
 
 def test_forced_off_switch_restores_private_copies_under_workspace_objects(linked, tmp_path, monkeypatch):
@@ -245,6 +247,7 @@ def test_object_checkpoint_copy_never_links_or_mutates_the_seed(linked, tmp_path
     """Why the old coupling is unnecessary: an object-backed snapshot copies live bytes into its own store."""
     from stateframe.engine import kernel_checkpoint
 
+    (tmp_path / "run").mkdir()
     seed = _clone(linked, tmp_path / "run" / "env")
     live = tmp_path / "run/env" / PACKAGE
     before = (seed / PACKAGE).stat()
@@ -278,10 +281,10 @@ def test_shared_seed_root_is_used_across_different_homes(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home-a"))
     one = _clone(source, tmp_path / "a")
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home-b"))
-    events: list[dict] = []
-    two = _clone(source, tmp_path / "b", event=events.append)
+    stats: dict = {}
+    two = _clone(source, tmp_path / "b", stats=stats)
     assert one == two and one.parent == shared / "env-seeds"
-    assert not any(e["event"] == "env_seed_built" for e in events)
+    assert stats["built"] is False
     assert not (tmp_path / "home-a/env-seeds").exists() and not (tmp_path / "home-b/env-seeds").exists()
 
 
@@ -314,9 +317,9 @@ def test_two_processes_starting_together_build_the_seed_once(tmp_path):
         source, dest, gate = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
         while not gate.exists():
             time.sleep(0.005)
-        events = []
-        ks.clone(source, dest, source / "bin/python", None, (), event=events.append)
-        print(json.dumps([e["event"] for e in events]))
+        stats = {}
+        ks.clone(source, dest, source / "bin/python", None, (), stats=stats)
+        print(json.dumps(stats["built"]))
     """)
     env = {**os.environ, "STATEFRAME_ENV_SEED_ROOT": str(shared), "STATEFRAME_HOME": str(tmp_path / "home")}
     src_dir = str(Path(kernel_env_seed.__file__).resolve().parents[2])
@@ -325,7 +328,7 @@ def test_two_processes_starting_together_build_the_seed_once(tmp_path):
     gate.write_text("go")
     outputs = [json.loads(p.communicate(timeout=120)[0]) for p in procs]
     assert all(p.returncode == 0 for p in procs)
-    assert sum(events.count("env_seed_built") for events in outputs) == 1
+    assert sum(outputs) == 1
     assert len(list((shared / "env-seeds").glob("[0-9a-f]" * 64))) == 1
     assert (tmp_path / "r0" / PACKAGE).read_text() == (tmp_path / "r1" / PACKAGE).read_text()
 
@@ -398,7 +401,7 @@ def test_sweep_never_touches_a_run_whose_engine_lock_is_held(tmp_path):
     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     handle.write(f"{os.getpid()}\n")
     handle.flush()
-    os.utime(run, (now - 360000, now - 360000))
+    _stamp_old(run, now)
     try:
         result = scratch_sweep.sweep_scratch([tmp_path / "runs"], apply=True, home=tmp_path / "home", now=now,
                                              printer=lambda _m: None)

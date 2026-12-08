@@ -37,9 +37,13 @@ def _last_activity(run: Path) -> float:
     return newest
 
 
-def engine_verifiably_dead(run: Path, *, proc: Path = Path("/proc")) -> tuple[bool, str]:
-    """(dead, why). Dead needs no held lock AND the recorded engine process gone; unknown means alive."""
-    held = _check_live_locks(run)
+def engine_verifiably_dead(run: Path, *, proc: Path = Path("/proc"),
+                           check_locks: bool = True) -> tuple[bool, str]:
+    """(dead, why). Dead needs no held lock AND the recorded engine process gone; unknown means alive.
+
+    ``check_locks=False`` is for a caller that already holds the gc run lock, which proves both locks free.
+    """
+    held = _check_live_locks(run) if check_locks else None
     if held:
         return False, held
     identity = run / ENGINE_IDENTITY_FILE
@@ -151,7 +155,7 @@ def sweep_scratch(roots: list[str | os.PathLike[str]] | None = None, *, apply: b
                 row["paths"], row["bytes"] = [], 0
                 continue
             # Re-verify under the lock: liveness can change between planning and removal.
-            dead, why = engine_verifiably_dead(run, proc=proc)
+            dead, why = engine_verifiably_dead(run, proc=proc, check_locks=False)
             if not dead:
                 row["status"], row["why"] = "live_or_unverified", why
                 row["paths"], row["bytes"] = [], 0

@@ -690,8 +690,13 @@ def _cap_bytes(event: Callable[[dict], None] | None) -> int:
 def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path | None,
           authorized_roots: tuple[Path, ...], *,
           allow_hardlinks: bool = True,
-          event: Callable[[dict], None] | None = None) -> Path:
-    """Build or verify one seed under a per-key lock, then clone it into a new run env."""
+          event: Callable[[dict], None] | None = None,
+          stats: dict | None = None) -> Path:
+    """Build or verify one seed under a per-key lock, then clone it into a new run env.
+
+    ``stats``, when given, receives the seed key and store, whether this call built the seed, the
+    clone method counts and the elapsed seconds.
+    """
     configured = os.environ.get("STATEFRAME_HOME")
     if configured:
         home = Path(configured)
@@ -701,6 +706,7 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
             raise OSError("cannot find the StateFrame home: set HOME or STATEFRAME_HOME")
         home = user_home / ".stateframe"
     started = time.perf_counter()
+    built = False
     inputs = _key_inputs(source, interpreter, source_repo, authorized_roots,
                          home / "cache" / "env-seed-source-digest.json")
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -749,13 +755,14 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
                 except OSError:
                     pass
                 raise
-            _emit(event, {"event": "env_seed_built", "key": key})
+            built = True
         manifest = json.loads((seed / "seed.json").read_text())
         require_free_space(destination.parent, _seed_bytes(seed), "the run environment")
         counts = _clone_files(seed, destination, manifest["files"], manifest["directories"],
                               allow_hardlinks=allow_hardlinks)
-        _emit(event, {"event": "env_seed_cloned", "key": key, "store": str(store),
-                      "seconds": round(time.perf_counter() - started, 3), **counts})
+        if stats is not None:
+            stats.update(key=key, store=str(store), built=built,
+                         seconds=round(time.perf_counter() - started, 3), **counts)
         # The seed directory's mtime records its last use; gc prunes only long-unused seeds.
         os.utime(seed)
     evict_to_cap(store, _cap_bytes(event), key, event)

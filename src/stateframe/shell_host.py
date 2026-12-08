@@ -217,6 +217,8 @@ def path_authority() -> tuple[list[str], list[str]]:
 
 
 VITAL_EVENTS_FILE = "vital-events.jsonl"
+# Settings that shape the run environment clone; the effective values are journaled with the clone.
+ENV_CLONE_SETTINGS = ("STATEFRAME_ENV_SEED_ROOT", "STATEFRAME_ENV_SEED_LINKS", "STATEFRAME_ENV_FREE_SPACE_CHECK")
 
 
 def record_vital_event(run_dir: Path, event: dict) -> None:
@@ -232,6 +234,17 @@ def record_vital_event(run_dir: Path, event: dict) -> None:
             os.close(descriptor)
     except OSError as error:
         print(f"warning: vital event could not be recorded: {error}", file=sys.stderr)
+
+
+def _journal_clone_settings(run_dir: Path) -> None:
+    """Add the effective clone settings to env-seed.json (written by create_run_env for seeded clones)."""
+    path = run_dir / "env-seed.json"
+    try:
+        record = json.loads(path.read_text())
+        record["settings"] = {name: os.environ.get(name) for name in ENV_CLONE_SETTINGS}
+        _write_json_atomic(path, record)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass  # No seed record (system python or copy mode): nothing to annotate.
 
 
 def provision(options, run_dir: Path, spec: dict) -> None:
@@ -285,6 +298,7 @@ def provision(options, run_dir: Path, spec: dict) -> None:
             settings_file = run_dir / "tool-settings.json"
             _write_json_atomic(settings_file, settings.as_dict(), mode=0o600)
         else:
+            _journal_clone_settings(run_dir)
             use_run_env_python(options, environment)
             spec["run_env"] = {"root": str(environment.root), "kind": environment.kind,
                                "env": dict(environment.env),
