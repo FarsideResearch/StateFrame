@@ -428,6 +428,10 @@ def _run(tmp_path, steps, *, switch="on", task=TASK, pause_before=None, source_r
     elif profile_source is not None and "STATEFRAME_HERO_SOURCE_EVIDENCE" in _switch_registry_text(source_root):
         # A baseline engine that already reads the switch gets the same hold, or the arms differ by it.
         profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+    # A pinned older profile may still list switches removed from this engine.
+    for removed in ("FAILURE_CARDS", "GUIDANCE_MODELS", "HYPOTHESIS_GUIDANCE",
+                    "NAVIGATION", "SURFACE_COVERAGE"):
+        profile["switches"].pop(f"STATEFRAME_GAPS_{removed}", None)
     if switch is not None:
         profile["switches"][SWITCH] = switch
     if regression_switch is not None:

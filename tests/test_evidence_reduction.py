@@ -19,7 +19,6 @@ from kernel_candidate_preservation import (
 )
 from kernel_clause_discriminator import covered_requirement_ids
 from kernel_fl_checkpoint_capture import _public_state
-from kernel_gap_surface_coverage import SWITCH, SurfaceBinding, reduce_coverage
 from kernel_green_coherence import terminal_status
 from kernel_readiness_authority import decide
 from kernel_stateframe_f4 import _reduce_status
@@ -97,63 +96,6 @@ def test_checkpoint_requires_each_current_check_to_pass(captures):
     assert not recoverable(current, reducer.state.receipts, inventory)
     _record_check(reducer, current, "PASS", definition=other)
     assert recoverable(current, reducer.state.receipts, inventory)
-
-
-def _surface_receipt(status: str, *, surface: str = "api", revision: str = "current") -> dict[str, str]:
-    return {
-        "requirement_id": "clause",
-        "surface_id": surface,
-        "revision": revision,
-        "status": status,
-        "receipt_id": f"{surface}-{status.lower()}",
-    }
-
-
-@pytest.mark.parametrize("outcomes", [("PASS", "FAIL"), ("FAIL", "PASS")])
-def test_coverage_blocks_same_clause_surface_pass_fail(monkeypatch, outcomes):
-    monkeypatch.setenv(SWITCH, "on")
-    binding = SurfaceBinding("clause", "api", "Return the expected status")
-    report = reduce_coverage([binding], [_surface_receipt(status) for status in outcomes],
-                             current_revision="current")
-
-    assert report.decision == "BLOCKED"
-    assert not report.done_allowed
-    assert report.next_surface == "api"
-    row, = report.rows
-    assert row.status == "CONTRADICTED"
-    assert row.evidence_id == "api-fail"
-
-
-def test_coverage_requires_passing_evidence_for_each_current_surface(monkeypatch):
-    monkeypatch.setenv(SWITCH, "on")
-    bindings = [SurfaceBinding("clause", surface, "Return the expected status")
-                for surface in ("api", "storage")]
-    receipts = [_surface_receipt("PASS"), _surface_receipt("FAIL", revision="old")]
-
-    missing = reduce_coverage(bindings, receipts, current_revision="current")
-    assert missing.decision == "UNRESOLVED"
-    assert not missing.done_allowed
-    assert missing.next_surface == "storage"
-
-    failed = reduce_coverage(bindings, [*receipts, _surface_receipt("FAIL", surface="storage")],
-                             current_revision="current")
-    assert failed.decision == "BLOCKED"
-    assert not failed.done_allowed
-
-    passed = reduce_coverage(bindings, [*receipts, _surface_receipt("PASS", surface="storage")],
-                             current_revision="current")
-    assert passed.done_allowed
-
-
-def test_coverage_cannot_verify_a_pass_without_an_evidence_id(monkeypatch):
-    monkeypatch.setenv(SWITCH, "on")
-    binding = SurfaceBinding("clause", "api", "Return the expected status")
-    unbound_pass = {**_surface_receipt("PASS"), "receipt_id": None}
-
-    report = reduce_coverage([binding], [unbound_pass], current_revision="current")
-    assert not report.done_allowed
-    assert reduce_coverage([binding], [_surface_receipt("PASS"), unbound_pass],
-                           current_revision="current").done_allowed
 
 
 @pytest.mark.parametrize("outcomes", [("PASS", "FAIL"), ("FAIL", "PASS")])

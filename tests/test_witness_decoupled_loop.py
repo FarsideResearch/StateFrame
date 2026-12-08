@@ -68,6 +68,10 @@ def _scenario(tmp_path: Path, steps: list[dict], *, starter: str, obligations: s
         **(profile_switches or {}),
     })
     document["switches"].update(profile_switches or {})
+    # A pinned older profile may still list switches removed from this engine.
+    for removed in ("FAILURE_CARDS", "GUIDANCE_MODELS", "HYPOTHESIS_GUIDANCE",
+                    "NAVIGATION", "SURFACE_COVERAGE"):
+        document["switches"].pop(f"STATEFRAME_GAPS_{removed}", None)
     profile.write_text(json.dumps(document))
     return enginecheck.Scenario(
         files={

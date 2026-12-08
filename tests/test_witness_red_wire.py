@@ -135,6 +135,11 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     if source == ROOT:
         # This fixture replaces the witness producer and exercises its wire contract.
         document["switches"]["STATEFRAME_VISIBLE_NO_BREAK"] = "off"
+    if source == ROOT:
+        # A pinned older profile may still list switches removed from this engine.
+        for removed in ("FAILURE_CARDS", "GUIDANCE_MODELS", "HYPOTHESIS_GUIDANCE",
+                        "NAVIGATION", "SURFACE_COVERAGE"):
+            document["switches"].pop(f"STATEFRAME_GAPS_{removed}", None)
     profile.write_text(json.dumps(document))
     launcher = tmp_path / "fixed-seed-run.py"
     write_launcher(launcher)

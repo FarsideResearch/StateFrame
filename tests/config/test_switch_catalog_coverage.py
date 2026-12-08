@@ -67,8 +67,6 @@ def _engine_switch_names() -> frozenset[str]:
     profile = json.loads(profile_path.read_text(encoding="utf-8"))["switches"]
     gap_switches = {
         *kernel_gap_switches.TRUTH_SWITCHES.values(),
-        kernel_gap_switches.GUIDANCE_SWITCH,
-        kernel_gap_switches.GUIDANCE_MODELS,
     }
     profile_switches = {name for name in profile if name.startswith(("STATEFRAME_", "REACT_"))}
     names = {
@@ -89,8 +87,6 @@ def _registered_switch_names() -> frozenset[str]:
     profile = json.loads(profile_path.read_text(encoding="utf-8"))["switches"]
     gap_switches = {
         *kernel_gap_switches.TRUTH_SWITCHES.values(),
-        kernel_gap_switches.GUIDANCE_SWITCH,
-        kernel_gap_switches.GUIDANCE_MODELS,
     }
     names = {
         *runner.OPT_IN_SWITCHES,

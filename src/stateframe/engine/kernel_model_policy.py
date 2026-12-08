@@ -78,7 +78,7 @@ class ModelPolicy:
 def resolve_model_policy(model_name: str | None = None,
                          environ: Mapping[str, str] | None = None) -> ModelPolicy:
     source = os.environ if environ is None else environ
-    requested = str(model_name or source.get("STATEFRAME_MODEL_NAME")
+    requested = str(model_name or source.get("STATEFRAME_MODEL_NAME", "")
                     or source.get("DS_MODEL") or "unknown")
     served = _served_model(source)
     identity = served or requested
