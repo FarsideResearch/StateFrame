@@ -674,7 +674,8 @@ def test_live_quiet_run_stops_after_the_window_and_is_journaled(tmp_path, monkey
     assert (run / "engine-result.json").is_file()
     assert any(row.get("kind") == "provider_request_not_dispatched"
                and row.get("reason_code") == "plateau_stop" for row in rows)
-    assert len(bodies) == 4, "the prepared fifth request never reaches the provider"
+    # The scripted server answers request 1 itself, so the provider sees requests 2 to 4 only.
+    assert len(bodies) == 3, "the prepared fifth request never reaches the provider"
     assert not any(row.get("kind") == "unbounded_no_progress_terminal" for row in rows)
 
 
