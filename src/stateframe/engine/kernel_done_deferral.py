@@ -6,9 +6,10 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 
 if __package__:
-    from . import kernel_witness_execution
+    from . import kernel_issue_export_reds, kernel_witness_execution
     from .kernel_measurement import iter_journal_records
 else:
+    import kernel_issue_export_reds
     import kernel_witness_execution
     from kernel_measurement import iter_journal_records
 
@@ -16,7 +17,8 @@ else:
 SWITCH = "STATEFRAME_DONE_DEFERRAL"
 RED_NOTICE = "done deferred: host checks are attached to the next request"
 CLAUSE_NOTICE = "done deferred once: host checks are attached to the next request"
-_SOURCE_NAMES = ("reds", "clauses")
+EXPORT_NOTICE = "done deferred: the task names exports the product does not provide yet"
+_SOURCE_NAMES = ("reds", "clauses", "exports")
 _sources: dict[str, Callable[[object], Sequence[str]]] = {}
 
 
@@ -42,8 +44,21 @@ def _open_reds(runtime: object) -> Sequence[str]:
     return [verdict.receipt_id for verdict in reds]
 
 
+def _missing_exports(runtime: object) -> Sequence[str]:
+    """Task-named exports that witness construction defects could not import."""
+    task_text = getattr(runtime, "_issue_task_text", None)
+    if not isinstance(task_text, str) or not task_text:
+        return ()
+    return kernel_issue_export_reds.missing_exports(runtime, task_text)
+
+
 def has_open_reds(runtime: object) -> bool:
     return enabled() and bool(_open_reds(runtime))
+
+
+def has_pending_deferral(runtime: object) -> bool:
+    """Read-only: true when done would be refused for an open red or a missing task-named export."""
+    return enabled() and bool(_open_reds(runtime) or _missing_exports(runtime))
 
 
 def decide(runtime, journal) -> Mapping[str, list[str]] | None:
@@ -70,3 +85,4 @@ def decide(runtime, journal) -> Mapping[str, list[str]] | None:
 
 
 register_source("reds", _open_reds)
+register_source("exports", _missing_exports)

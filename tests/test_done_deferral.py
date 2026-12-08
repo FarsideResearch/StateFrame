@@ -501,7 +501,7 @@ def test_producer_without_decoupled_support_leaves_clause_deferral_available(tmp
     runtime = SimpleNamespace()
     journal = AuditJournal(tmp_path, "fixture", {})
 
-    assert coordinator.decide(runtime, journal) == {"reds": [], "clauses": [CLAUSE]}
+    assert coordinator.decide(runtime, journal) == {"reds": [], "clauses": [CLAUSE], "exports": []}
 
 
 def test_red_refusals_continue_after_the_clause_slot_is_spent(tmp_path, monkeypatch):
@@ -517,10 +517,10 @@ def test_red_refusals_continue_after_the_clause_slot_is_spent(tmp_path, monkeypa
     coordinator.register_source("reds", lambda runtime: reds)
     coordinator.register_source("clauses", lambda runtime: (CLAUSE,))
     coordinator.register_source("clauses", lambda runtime: ())
-    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-1"], "clauses": [CLAUSE]}
-    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-1"], "clauses": []}
+    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-1"], "clauses": [CLAUSE], "exports": []}
+    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-1"], "clauses": [], "exports": []}
     reds[:] = ["receipt-2"]
-    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-2"], "clauses": []}
+    assert coordinator.decide(runtime, journal) == {"reds": ["receipt-2"], "clauses": [], "exports": []}
     reds.clear()
     assert coordinator.decide(runtime, journal) is None
     events = [row for row in coordinator.iter_journal_records(journal.path) if row["kind"] == "done_deferred"]

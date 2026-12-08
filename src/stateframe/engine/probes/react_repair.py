@@ -13240,6 +13240,9 @@ def work(d, *, resume=None):
             startup_schema_budget=_agent_tools.startup_schema_budget if _agent_tools is not None else None)
         measurement.stateframe_spec_obligations_mode = "on" if _spec_obligations_on else "off"
         measurement._composed_dispatch_decoys = active_decoy_names
+        # The done gate reads the task text to confirm task-named exports exist.
+        measurement._issue_task_text = str(
+            d.get("_bridge_ordinary_brief") or d.get("msg") or d.get("symptom") or "")
         if _report_chronology is not None:
             bolt._report_chronology = _report_chronology
         _migration_site_partition = migration_site_partition_enabled()
@@ -18921,6 +18924,9 @@ def work(d, *, resume=None):
                     if deferred is not None:
                         observation = (kernel_done_deferral.RED_NOTICE if deferred["reds"]
                                        else kernel_done_deferral.CLAUSE_NOTICE)
+                        if deferred.get("exports"):
+                            observation = "\n".join(
+                                [kernel_done_deferral.EXPORT_NOTICE, *deferred["exports"]])
                         measurement.observe("done", observation)
                         msgs.append(_tool_reply_for_call(
                             msgs, tool_call_id, observation, no_id_role="user",
