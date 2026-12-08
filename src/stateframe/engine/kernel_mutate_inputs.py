@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from .kernel_secret_paths import SECRET_DIRS, is_secret_file
+    from .kernel_secret_paths import SECRET_DIRS, is_secret_file, is_secret_rel
 else:
-    from kernel_secret_paths import SECRET_DIRS, is_secret_file
+    from kernel_secret_paths import SECRET_DIRS, is_secret_file, is_secret_rel
 
 _EXCLUDED_DIRS = {".git", ".stateframe"}
 
@@ -75,7 +75,8 @@ def _parts(value: str) -> tuple[str, ...]:
     folded = tuple(part.casefold() for part in parts)
     if (any(part in _EXCLUDED_DIRS for part in folded)
             or any(part in SECRET_DIRS for part in folded[:-1])
-            or is_secret_file(parts[-1])):
+            or is_secret_file(parts[-1])
+            or is_secret_rel(value)):
         raise ValueError("secret input path is excluded")
     return parts
 
