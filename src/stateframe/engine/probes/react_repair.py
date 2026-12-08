@@ -2567,6 +2567,12 @@ def _edit_path_label(path: pathlib.Path, root: pathlib.Path | None = None) -> st
     return path.as_posix()
 
 
+def _read_only_fact(root: pathlib.Path | None, relative: str) -> str:
+    """One neutral read-only fact after the first refusal on a protected test path."""
+    from kernel_task_test_unlock import FACTS
+    return FACTS.note(root, relative)
+
+
 def _typed_edit_rejection(code: str, path: pathlib.Path, *,
                           root: pathlib.Path | None = None,
                           hint: str = "", symbol: str | None = None,
@@ -2614,6 +2620,8 @@ def _typed_edit_rejection(code: str, path: pathlib.Path, *,
     }
     if detail:
         payload["detail"] = detail
+    if str(code) == "NOT_EDITABLE" and (fact := _read_only_fact(root, normalized)):
+        payload["read_only"] = fact
     if include_hint and hint:
         alternative["hint"] = str(hint).strip()[:600]
     if symbol:
@@ -12485,6 +12493,10 @@ def work(d, *, resume=None):
                           {str(p) for p in root.rglob("test_*.py")} |
                           {str(p) for p in root.rglob("conftest.py")} |
                           {str(root / p) for p in d.get("public_check_paths", ())})
+        from kernel_task_test_unlock import FACTS as _READ_ONLY_FACTS
+        _READ_ONLY_FACTS.bind(root, (pathlib.Path(name).relative_to(root).as_posix()
+                                     for name in baseline_tests
+                                     if pathlib.Path(name).is_relative_to(root)))
         _collection_guarded = (d.get("runner_kind", "pytest") == "pytest"
                                and d.get("protect_tests", "all") in {"task", "all"})
         _collection_plugins = ()
@@ -20429,7 +20441,8 @@ def work(d, *, resume=None):
                             and _hook_wiring_for_run.protected(_ep_path)):
                         return "REFUSED HOOK_FILE: hook definition or bundled input is read-only"
                     if protected_test_path(_ep_path, baseline_tests):
-                        return "NOT_EDITABLE: protected public test paths are immutable"
+                        return ("NOT_EDITABLE: protected public test paths are immutable"
+                                + (" " + _fact if (_fact := _read_only_fact(root, relative)) else ""))
                     if multifile:
                         _scope_widen(relative)
                     if _outside_edit_scope(relative):
@@ -20553,6 +20566,9 @@ def work(d, *, resume=None):
                                     "NOT_EDITABLE: protected public test paths are immutable"
                                     if _edit_scope_widen_enabled() else
                                     "protected public test paths are immutable")
+                                if _batch_fact := _read_only_fact(
+                                        root, _batch_path.relative_to(root).as_posix()):
+                                    _batch_reason += " " + _batch_fact
                             else:
                                 _batch_reason = model_read_revisions.refusal(
                                     root, _batch_path, operation="str_replace")

@@ -38,6 +38,9 @@ from . import (_STARTUP_SPEC_KEY, _STARTUP_SWITCH, _startup_optimization_enabled
 from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discover_check,
                             lock_initial_failing_tests, original_test_paths, parse_command,
                             validate_patterns)
+from .engine.kernel_task_test_unlock import (
+    authorized_paths as task_authorized_paths, receipt as task_authorized_receipt,
+)
 from .engine.kernel_original_tests import (ORIGINAL_TESTS_CHANGED, changed_capture_tests,
                                           original_test_refusal)
 from .engine.kernel_mutate_records import Journal
@@ -2567,6 +2570,9 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     )
     if options.protect_tests == "all":
         original_tests.update(row.get("protected_test_paths", ()))
+    task_unlocked = row.get("task_authorized_test_edits") or []
+    if task_unlocked:
+        original_tests.difference_update(task_authorized_paths(task_unlocked))
     if HERO_OUTPUT_ENV in options._context_env:
         large_source_paths = editable_large_files(work, row)
         if large_source_paths:
@@ -2578,6 +2584,9 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     elif row.get("scope_source") == "fallback_full":
         printer(f"edit scope: nothing in the task or checks points at a file, so all "
                 f"{len(row['files'])} product files are editable (pass --target/--edit to narrow)")
+    for record in task_authorized_receipt(task_unlocked):
+        printer(f"edit scope: existing test file {record['file']} is unlocked by the task "
+                f"for: {', '.join(record['names'])} (its other tests stay protected)")
     if explicit_test_protection:
         row["test_wrong_wire"] = True
     if options.runner_kind == "generic":
@@ -7120,6 +7129,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         "check_source": options.check_source,
         **({"test_lock_note": spec["public_row"]["test_lock_note"]}
            if "test_lock_note" in spec["public_row"] else {}),
+        **({"task_authorized_test_edits": task_authorized_receipt(
+            spec["public_row"]["task_authorized_test_edits"])}
+           if spec["public_row"].get("task_authorized_test_edits") else {}),
         "protect_tests": spec.get("protect_tests", "all"),
         "endpoint": options.endpoint.public(),
         "provider_capabilities": _provider_preflight_records(options),

@@ -432,6 +432,8 @@ SAFE_TAIL = frozenset({
     # route_proposal_preserved: the withheld proposal lives in memory only; after a resume the
     # target leg regenerates (the legacy behaviour). token_estimate_fallback: per-endpoint notice.
     "route_proposal_preserved", "token_estimate_fallback",
+    # Audit record of a test file the task unlocked; the row, not the journal, carries the scope.
+    "protected_test_unlocked_by_task",
     # Size estimates that let a request go out: audit only, no state depends on them.
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
