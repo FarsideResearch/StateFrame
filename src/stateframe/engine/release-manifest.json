@@ -670,7 +670,7 @@
   "kernel_scope_receipt.py": "437e86879fa22f181fe0b3a55acab1eb7b870f6fafc186db322a6ba50e3d46bc",
   "kernel_scope_receipt_host_adapter.py": "fe80cba8994fdb583c579043a662c03136c270c583908ee1f6f65b6652e82f69",
   "kernel_scope_widen_guard.py": "4dcae8c8119f4223adae2ee2488b5671b8320bd50df8d31f4d20f7573aa79190",
-  "kernel_secret_paths.py": "dea4f2e283db088ca73d6b2880192ef179afd78b840ac390f55762f09b037183",
+  "kernel_secret_paths.py": "331c483b321125d6c12c5cca98cf6c00ba2941a75302c43a1ec67762a9d5699e",
   "kernel_secret_scan.py": "9efd0125f543b8a064ecb5993a83ca73fe42e4a043f3d3d06228a3012213fa59",
   "kernel_self_plan_prefill.py": "057b311d96811386f32c5e45e08fdffe13ffe203f31b07b9740df5c040bd6090",
   "kernel_semantic_ir.py": "6fbcdbe852bdbc4defc967511e0ee358aedb1e5f2e171d27ba36e6a9fe0ec250",

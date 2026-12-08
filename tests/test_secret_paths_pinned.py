@@ -2,7 +2,11 @@
 import pytest
 
 from stateframe.engine.kernel_secret_paths import (
-    SECRET_DIRS, SECRET_NESTED_DIRS, is_secret_dir, is_secret_file)
+    SECRET_DIRS,
+    SECRET_NESTED_DIRS,
+    is_secret_dir,
+    is_secret_file,
+)
 
 
 def test_secret_dirs_pinned():

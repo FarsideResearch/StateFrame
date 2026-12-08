@@ -4,7 +4,6 @@ from __future__ import annotations
 from fnmatch import fnmatchcase
 from os.path import splitext
 
-
 # Credential stores. Matched case-insensitively by directory name at any depth.
 SECRET_DIRS = frozenset({
     ".env", ".secrets", ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".docker", ".password-store",
