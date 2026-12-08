@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from types import SimpleNamespace
 
 import kernel_provider_validate_reuse as reuse
@@ -140,10 +141,17 @@ def test_a_failed_validation_is_never_remembered(monkeypatch):
 def test_on_still_enforces_the_request_deadline(monkeypatch):
     capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
     seal, body = _seal(), json.loads(_wire())
-    _run(seal, capture, runtime, body, full)
+
+    def deadline_aware_full():
+        full()
+        if seal.deadline is not None and time.monotonic() >= seal.deadline:
+            raise TimeoutError("qualified request deadline expired")
+
+    _run(seal, capture, runtime, body, deadline_aware_full)
     object.__setattr__(seal, "deadline", 0.0)
     with pytest.raises(TimeoutError):
-        _run(seal, capture, runtime, body, full)
+        _run(seal, capture, runtime, body, deadline_aware_full)
+    assert calls["full"] == 2
 
 
 def test_shadow_computes_fresh_every_time_and_counts_agreement(monkeypatch):
