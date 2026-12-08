@@ -538,6 +538,18 @@ def test_stalled_is_a_permitted_terminal_only_for_a_plateau_stop():
     assert not terminal_outcome_permitted("blocked", stopped)
 
 
+def test_an_undispatched_prepared_request_may_name_the_plateau_stop():
+    from kernel_completion_owner import (
+        PROVIDER_REQUEST_NOT_DISPATCHED_REASON_CODES, record_provider_request_not_dispatched,
+    )
+
+    journal = Journal()
+    assert "plateau_stop" in PROVIDER_REQUEST_NOT_DISPATCHED_REASON_CODES
+    record_provider_request_not_dispatched(
+        SimpleNamespace(journal=journal), request_id="req-1", reason_code="plateau_stop")
+    assert journal.events[0]["reason_code"] == "plateau_stop"
+
+
 def test_restart_classification_covers_every_event():
     from kernel_continuation_restart import DOCUMENTED_REJECT, SAFE_TAIL
 
@@ -572,8 +584,14 @@ def _failing_check():
     return _call("run_tests", target="tests/test_pricing.py")
 
 
+_OTHER = {"shop/other.py": "def ok():\n    return True\n",
+          "tests/test_other.py": "from shop.other import ok\n\n\ndef test_ok():\n    assert ok() is True\n"}
+
+
+# The scripted provider answers the very first request itself (a read of shop/pricing.py), so the
+# response for the Nth main request is `responses(N - 2)` and request 1 is always that read.
 def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, max_turns=30,
-                  with_check=True):
+                  with_check=True, extra_files=None):
     from _journal import measurement_events
 
     from stateframe import cli, profiles
@@ -583,6 +601,8 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, m
     shutil.copytree(ROOT / "examples" / "discount_bug", workspace)
     if not with_check:
         shutil.rmtree(workspace / "tests")
+    for name, text in (extra_files or {}).items():
+        (workspace / name).write_text(text, encoding="utf-8")
     script = Script({"tokenize": {"mode": "ok"}, "slots": [65536], "steps": [{
         "tool": "read", "arguments": {"path": "shop/pricing.py"}}]})
     bodies: list[bytes] = []
@@ -616,7 +636,7 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, m
     command = ["run", "--repo", str(workspace), "--task", "Fix the discount calculation in shop/pricing.py.",
                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                "--profile", str(profile_path), "--run-dir", str(run), "--test-python", sys.executable,
-               "--max-turns", str(max_turns), "--run-timeout-seconds", str(scaled(180)),
+               "--max-turns", str(max_turns), "--run-timeout-seconds", str(scaled(900)),
                "--no-run-environment", "--quiet"]
     if with_check:
         command += ["--check", "tests/test_pricing.py"]
@@ -648,8 +668,11 @@ def test_live_quiet_run_stops_after_the_window_and_is_journaled(tmp_path, monkey
     assert stop["n_window"] == 4 and stop["last_product_change_req"] == 0
     assert stop["last_new_red_req"] == 0 and stop["request_index"] == 5
     assert _main_requests(rows) == 4, output.out + output.err
-    assert terminal.get("result") == "STALLED"
+    assert terminal.get("result") == "STALLED", terminal
     assert (run / "engine-result.json").is_file()
+    assert any(row.get("kind") == "provider_request_not_dispatched"
+               and row.get("reason_code") == "plateau_stop" for row in rows)
+    assert len(bodies) == 4, "the prepared fifth request never reaches the provider"
     assert not any(row.get("kind") == "unbounded_no_progress_terminal" for row in rows)
 
 
@@ -657,16 +680,31 @@ def _read_only(index):
     return _read(index)
 
 
-def test_live_a_failing_check_resets_the_window(tmp_path, monkeypatch, capsys):
+def test_live_a_check_going_red_resets_the_window(tmp_path, monkeypatch, capsys):
+    """The starter check is red before the loop starts, so only a second check turning red is new."""
+    def responses(index):
+        return {0: _call("read", path="shop/other.py"),
+                1: _call("run_tests", target="tests/test_other.py"),
+                2: _call("str_replace", path="shop/other.py", old_str="return True", new_str="return False"),
+                3: _call("run_tests", target="tests/test_other.py")}.get(index, _read(index))
+
+    _, rows, terminal, _, output = _scripted_run(
+        tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses,
+        extra_files=_OTHER)
+    (stop,) = _stops(rows)
+    assert stop["last_new_red_req"] == 5, output.out + output.err
+    assert stop["last_product_change_req"] == 4 and stop["request_index"] == 10
+    assert terminal.get("result") == "STALLED"
+
+
+def test_live_a_starter_red_that_stays_red_is_not_new(tmp_path, monkeypatch, capsys):
     def responses(index):
         return _failing_check() if index == 1 else _read(index)
 
-    _, rows, terminal, _, output = _scripted_run(
+    _, rows, _, _, output = _scripted_run(
         tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses)
     (stop,) = _stops(rows)
-    assert stop["last_new_red_req"] == 2, output.out + output.err
-    assert stop["request_index"] == 7 and stop["last_product_change_req"] == 0
-    assert terminal.get("result") == "STALLED"
+    assert stop["last_new_red_req"] == 0 and stop["request_index"] == 5, output.out + output.err
 
 
 def test_live_an_edit_resets_the_window(tmp_path, monkeypatch, capsys):
@@ -676,8 +714,8 @@ def test_live_an_edit_resets_the_window(tmp_path, monkeypatch, capsys):
     _, rows, _, _, output = _scripted_run(
         tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses)
     (stop,) = _stops(rows)
-    assert stop["last_product_change_req"] == 3, output.out + output.err
-    assert stop["request_index"] == 8
+    assert stop["last_product_change_req"] == 4, output.out + output.err
+    assert stop["request_index"] == 9
 
 
 def test_live_a_workspace_without_checks_stops_on_product_alone(tmp_path, monkeypatch, capsys):
@@ -688,7 +726,7 @@ def test_live_a_workspace_without_checks_stops_on_product_alone(tmp_path, monkey
         tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses, with_check=False)
     (stop,) = _stops(rows)
     assert stop["last_new_red_req"] == 0, output.out + output.err
-    assert stop["last_product_change_req"] == 2 and stop["request_index"] == 7
+    assert stop["last_product_change_req"] == 3 and stop["request_index"] == 8
     assert terminal.get("result") == "STALLED"
 
 

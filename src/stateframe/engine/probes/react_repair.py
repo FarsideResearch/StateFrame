@@ -14671,10 +14671,6 @@ def work(d, *, resume=None):
             if (_progress_watch is not None and not _watch_after_close
                     and stop_unbounded_no_progress(measurement, _progress_watch, boundary=step)):
                 break
-            from kernel_plateau_stop import check as _plateau_check
-            if _plateau_check(measurement, root):
-                finish_native_batch_transcript(msgs)
-                break
             if native_batch is not None:
                 _drain_repeat_results(
                     msgs, _repeat_live_tags, _repeat_active, native_batch,
@@ -15558,6 +15554,14 @@ def work(d, *, resume=None):
                 _record_prepared_provider_not_dispatched(
                     measurement, _prepared, provider_request=_provider_request,
                     reason_code="unbounded_no_progress")
+                break
+            # Preparing the request closed the previous native call, so every effect of the main
+            # requests sent so far is in the workspace and receipts; the next request is not yet sent.
+            from kernel_plateau_stop import check as _plateau_check
+            if _provider_request and _plateau_check(measurement, root):
+                _record_prepared_provider_not_dispatched(
+                    measurement, _prepared, provider_request=_provider_request,
+                    reason_code="plateau_stop")
                 break
             if (isinstance(request_contract, Mapping)
                     and request_contract.get("host_stop")):

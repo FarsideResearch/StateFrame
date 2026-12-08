@@ -34,6 +34,7 @@ PROVIDER_REQUEST_NOT_DISPATCHED_REASON_CODES = frozenset({
     "completion_owner_host_stop",
     "prepared_overflow",
     "response_budget_unavailable",
+    "plateau_stop",
     "tool_call_loop_breaker",
     "unbounded_no_progress",
     "needs_source_capacity",
