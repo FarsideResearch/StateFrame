@@ -39,3 +39,12 @@ def test_non_pytest_over_bound_fails_closed(tmp_path):
 
 def test_is_pytest():
     assert is_pytest(["pytest", "-q"]) and is_pytest(PREFIX) and not is_pytest(["make", "test"])
+
+
+def test_split_selection_on_an_argument_tail_without_launcher(tmp_path):
+    from kernel_check_argv import split_selection
+
+    (tmp_path / "t.py").write_text("")
+    assert split_selection(["-q", "t.py"], tmp_path) == (["-q"], ["t.py"])
+    assert split_selection(["t.py"], tmp_path) == ([], ["t.py"])
+    assert split_selection(["-k", "t.py"], tmp_path) == (["-k", "t.py"], [])

@@ -113,11 +113,12 @@ def split_selection(argv: Sequence[str], workdir: Path | str) -> tuple[list[str]
     root = Path(workdir)
     launcher = next((i + 1 for i, a in enumerate(items) if Path(a).name in {"pytest", "py.test"}), None)
     marker = next((i + 2 for i, a in enumerate(items) if a == "-m" and items[i + 1:i + 2] == ["pytest"]), None)
-    floor = min(x for x in (launcher, marker, len(items)) if x is not None)
+    # Callers that pass only the argument tail (no launcher) get floor 0; they checked pytest already.
+    floor = min((x for x in (launcher, marker) if x is not None), default=0)
     start = len(items)
     while start > floor:
         item = items[start - 1]
-        if (not item or item.startswith(("-", "@")) or items[start - 2] in PYTEST_VALUE_OPTIONS
+        if (not item or item.startswith(("-", "@")) or (start >= 2 and items[start - 2] in PYTEST_VALUE_OPTIONS)
                 or not (root / item.split("::", 1)[0]).exists()):
             break
         start -= 1
