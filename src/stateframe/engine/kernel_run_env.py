@@ -31,11 +31,6 @@ class RunEnvSpaceError(RunEnvError, OSError):
     """
 
 
-def seed_links_forced_off() -> bool:
-    """STATEFRAME_ENV_SEED_LINKS=off restores the old rule: no seed hardlinks under object checkpoints."""
-    return os.environ.get("STATEFRAME_ENV_SEED_LINKS", "on").strip().lower() in {"off", "0", "false", "no"}
-
-
 def _is_space_error(error: OSError) -> bool:
     return error.errno in (errno.ENOSPC, errno.EDQUOT)
 
@@ -317,7 +312,7 @@ def relocation_roots(interpreter: Path, root: Path,
 
 def create_run_env(run_dir: Path, test_python: Path, *, source_repo: Path | None = None,
                    authorized_read_roots: tuple[Path, ...] = (),
-                   allow_source_tree: bool = False, allow_seed_hardlinks: bool = True) -> RunEnv:
+                   allow_source_tree: bool = False) -> RunEnv:
     root = Path(run_dir).absolute() / "env"
     interpreter = Path(test_python).absolute()
     source = interpreter.parent.parent if interpreter.parent.name == "bin" else None
@@ -352,7 +347,6 @@ def create_run_env(run_dir: Path, test_python: Path, *, source_repo: Path | None
 
                     try:
                         seed = clone_seed(source, root, interpreter, source_repo, authorized_read_roots,
-                                          allow_hardlinks=allow_seed_hardlinks,
                                           event=seed_events.append, stats=seed_stats)
                     except EnvSpaceError:
                         raise

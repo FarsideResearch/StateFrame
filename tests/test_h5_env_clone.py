@@ -18,6 +18,7 @@ from stateframe.engine.kernel_run_env import RunEnvError, RunEnvSpaceError, crea
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="hardlink and /proc behaviour is Linux specific")
 PACKAGE = "lib/python3.11/site-packages/demo.py"
+NATIVE = "lib/python3.11/site-packages/native.so"
 
 
 def _source(tmp_path: Path) -> Path:
@@ -27,6 +28,7 @@ def _source(tmp_path: Path) -> Path:
     (site / "METADATA").write_text("Name: demo\nVersion: 1.0\n")
     (site / "RECORD").write_text("demo.py,,\n")
     (site.parent / "demo.py").write_text("value = 1\n")
+    (site.parent / "native.so").write_bytes(b"\x7fELF" + bytes(range(256)) * 80)
     (source / "bin").mkdir()
     (source / "bin/python").symlink_to(sys.executable)
     (source / "bin/tool").write_text(f"#!{source}/bin/python\n")
@@ -63,18 +65,57 @@ def test_pip_style_install_in_one_run_is_invisible_to_another_and_seed_is_unchan
     assert kernel_env_seed._valid(seed, seed.name)
 
 
-def test_chmod_then_write_on_a_linked_file_is_detected_and_never_served_to_a_later_run(linked, tmp_path):
-    events: list[dict] = []
+def test_source_files_are_private_copies_so_chmod_and_write_cannot_reach_the_seed(linked, tmp_path):
     seed = _clone(linked, tmp_path / "a")
     shared = tmp_path / "a" / PACKAGE
-    assert shared.stat().st_ino == (seed / PACKAGE).stat().st_ino
+    assert shared.stat().st_ino != (seed / PACKAGE).stat().st_ino
     shared.chmod(0o644)
-    shared.write_text("corrupt\n")  # the one in-place path the read-only bits cannot stop
+    shared.write_text("edited\n")
+    assert (seed / PACKAGE).read_text() == "value = 1\n"
+    assert kernel_env_seed._valid(seed, seed.name)
+
+
+def test_chmod_then_write_on_a_linked_payload_is_detected_and_never_served_to_a_later_run(linked, tmp_path):
+    """Second layer: the one in-place path a hardlink leaves open is caught by the seed verification."""
+    events: list[dict] = []
+    seed = _clone(linked, tmp_path / "a")
+    shared = tmp_path / "a" / NATIVE
+    assert shared.stat().st_ino == (seed / NATIVE).stat().st_ino
+    shared.chmod(0o644)
+    shared.write_bytes(b"corrupt")
     assert not kernel_env_seed._valid(seed, seed.name)
     _clone(linked, tmp_path / "c", event=events.append)
-    assert (tmp_path / "c" / PACKAGE).read_text() == "value = 1\n"
+    assert (tmp_path / "c" / NATIVE).read_bytes().startswith(b"\x7fELF")
     assert any(event["event"] == "env_seed_quarantined" for event in events)
     assert kernel_env_seed._valid(seed, seed.name)
+
+
+def test_only_large_binary_payloads_are_linked_never_source_or_text(linked, tmp_path):
+    site = linked / "lib/python3.11/site-packages"
+    (site / "big.py").write_text("x = 1\n" * 10000)
+    (site / "big.txt").write_text("t" * 40000)
+    (site / "typed.pyi").write_text("y: int\n" * 5000)
+    (site / "tiny.so").write_bytes(b"\x7fELF")
+    (site / "blob.dat").write_bytes(bytes(40000))
+    stats: dict = {}
+    seed = _clone(linked, tmp_path / "a", stats=stats)
+    root = "lib/python3.11/site-packages/"
+    linked_names = {n for n in ("native.so", "blob.dat", "big.py", "big.txt", "typed.pyi", "tiny.so", "demo.py")
+                    if (tmp_path / "a" / root / n).stat().st_ino == (seed / root / n).stat().st_ino}
+    assert linked_names == {"native.so", "blob.dat"}
+    assert stats["mode"] == "payload_links" and stats["linked"] == 2
+
+
+def test_clone_mode_is_copy_when_links_are_refused_and_reflink_when_available(linked, tmp_path, monkeypatch):
+    monkeypatch.setattr(kernel_env_seed, "_link", lambda *_a: False)
+    stats: dict = {}
+    _clone(linked, tmp_path / "a", stats=stats)
+    assert stats["mode"] == "copy"
+    monkeypatch.setattr(kernel_env_seed, "_reflink", lambda source, target: (
+        kernel_env_seed.shutil.copy2(source, target), True)[1])
+    stats = {}
+    _clone(linked, tmp_path / "b", stats=stats)
+    assert stats["mode"] == "reflink"
 
 
 def test_seed_directories_are_read_only(linked, tmp_path):
@@ -157,14 +198,6 @@ def test_low_free_space_aborts_before_cloning(linked, tmp_path, monkeypatch):
     assert not (tmp_path / "run/env").exists()
 
 
-def test_free_space_check_can_be_switched_off(linked, tmp_path, monkeypatch):
-    monkeypatch.setenv("STATEFRAME_ENV_FREE_SPACE_CHECK", "off")
-    usage = type("Usage", (), {"total": 1, "used": 1, "free": 0})
-    monkeypatch.setattr(kernel_env_seed.shutil, "disk_usage", lambda _path: usage)
-    _clone(linked, tmp_path / "a")
-    assert (tmp_path / "a" / PACKAGE).exists()
-
-
 def test_provision_fails_closed_on_low_space_and_journals_a_vital_event(linked, tmp_path, monkeypatch):
     from stateframe.engine.kernel_tool_settings import ToolSettings
     from stateframe.runner import RunOptions
@@ -220,27 +253,10 @@ def test_hardlinks_no_longer_depend_on_workspace_objects(linked, tmp_path, monke
     run = tmp_path / "run"
     shell_host.provision(options, run, {"repo": str(repo), "capabilities": {}, "environment": environment})
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
-    assert (run / "env" / PACKAGE).samefile(seed / PACKAGE)
-    record = json.loads((run / "env-seed.json").read_text())
-    assert record["clone"]["linked"] >= 1 and set(record["settings"]) == set(shell_host.ENV_CLONE_SETTINGS)
-
-
-def test_forced_off_switch_restores_private_copies_under_workspace_objects(linked, tmp_path, monkeypatch):
-    from stateframe.engine.kernel_tool_settings import ToolSettings
-    from stateframe.runner import RunOptions
-
-    monkeypatch.setenv("STATEFRAME_ENV_SEED_LINKS", "off")
-    monkeypatch.setattr(kernel_run_env, "_run", lambda *_a, **_k: "pip fixture")
-    monkeypatch.setattr(shell_host, "path_authority", lambda: ([], []))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    options = RunOptions(repo, "test", None, tool_settings=ToolSettings())
-    options._test_python = str(linked / "bin/python")
-    run = tmp_path / "run"
-    shell_host.provision(options, run, {"repo": str(repo), "capabilities": {},
-                                        "environment": {"STATEFRAME_WORKSPACE_OBJECTS": "on"}})
-    seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
+    assert (run / "env" / NATIVE).samefile(seed / NATIVE)
     assert not (run / "env" / PACKAGE).samefile(seed / PACKAGE)
+    record = json.loads((run / "env-seed.json").read_text())
+    assert record["clone"]["mode"] == "payload_links" and set(record["settings"]) == set(shell_host.ENV_CLONE_SETTINGS)
 
 
 def test_object_checkpoint_copy_never_links_or_mutates_the_seed(linked, tmp_path):
@@ -249,12 +265,12 @@ def test_object_checkpoint_copy_never_links_or_mutates_the_seed(linked, tmp_path
 
     (tmp_path / "run").mkdir()
     seed = _clone(linked, tmp_path / "run" / "env")
-    live = tmp_path / "run/env" / PACKAGE
-    before = (seed / PACKAGE).stat()
+    live = tmp_path / "run/env" / NATIVE
+    before = (seed / NATIVE).stat()
     objects = tmp_path / "objects"
     objects.mkdir()
     kernel_checkpoint._copy_tree(tmp_path / "run/env", tmp_path / "snap", None, set(), objects=objects)
-    after = (seed / PACKAGE).stat()
+    after = (seed / NATIVE).stat()
     assert (after.st_ino, after.st_nlink, after.st_mtime_ns) == (before.st_ino, before.st_nlink, before.st_mtime_ns)
     assert live.stat().st_nlink == before.st_nlink
     stored = [p for p in objects.rglob("*") if p.is_file()]

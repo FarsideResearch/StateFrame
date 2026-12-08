@@ -33,7 +33,6 @@ _DECIMAL_GB = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
 _SEED_KEY = re.compile(r"[0-9a-f]{64}\Z")
 _TEMPORARY = re.compile(r"\.[0-9a-f]{64}\.tmp-([0-9]+)-[0-9]+\Z")
 SEED_ROOT_VARIABLE = "STATEFRAME_ENV_SEED_ROOT"
-FREE_SPACE_VARIABLE = "STATEFRAME_ENV_FREE_SPACE_CHECK"
 # Free space a clone needs beyond the seed's bytes: the seed size times this factor plus a fixed margin.
 FREE_SPACE_FACTOR = 1.2
 FREE_SPACE_MARGIN = 64 * 1024 * 1024
@@ -90,14 +89,8 @@ def store_for(home: Path, event: Callable[[dict], None] | None = None) -> Path:
     return _shared_store(event) or home / "env-seeds"
 
 
-def _space_check_enabled() -> bool:
-    return os.environ.get(FREE_SPACE_VARIABLE, "on").strip().lower() not in {"off", "0", "false", "no"}
-
-
 def require_free_space(path: Path, needed: int, what: str) -> None:
     """Raise EnvSpaceError unless the filesystem holding ``path`` has needed*1.2 + margin free."""
-    if not _space_check_enabled():
-        return
     probe = path
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
@@ -349,9 +342,36 @@ def _private(relative: str) -> bool:
             or "__pycache__" in parts)
 
 
+# A hardlinked seed inode can be mutated through the run's writable env mount (chmod, then write), and
+# a read-only mount of the seed store does not change that: the inode is reached through env/. So only
+# large binary payloads, which nothing edits in place, are ever linked. Source and text files are copied.
+_PAYLOAD_SUFFIXES = frozenset({
+    ".so", ".pyd", ".dylib", ".dll", ".a", ".lib", ".node", ".wasm", ".bin", ".dat", ".npy", ".npz",
+    ".pkl", ".pickle", ".pt", ".onnx", ".safetensors", ".parquet", ".arrow", ".pb", ".db", ".sqlite",
+    ".mo", ".gz", ".zip", ".xz", ".bz2", ".zst", ".ttf", ".otf", ".woff", ".woff2", ".png", ".jpg",
+    ".jpeg", ".gif", ".ico", ".pdf",
+})
+_MIN_PAYLOAD_BYTES = 16 * 1024
+
+
+def _linkable(relative: str, row: dict) -> bool:
+    """True for a non-private file that is a large binary payload (never source or text)."""
+    if _private(relative) or row.get("size", 0) < _MIN_PAYLOAD_BYTES:
+        return False
+    name = relative.rsplit("/", 1)[-1].lower()
+    return any(name.endswith(suffix) or f"{suffix}." in name for suffix in _PAYLOAD_SUFFIXES)
+
+
+def clone_mode(counts: dict[str, int]) -> str:
+    """Which clone mode a host got: reflink (copy on write), payload_links (binary payloads linked), or copy."""
+    if counts["reflinked"]:
+        return "reflink"
+    return "payload_links" if counts["linked"] else "copy"
+
+
 def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
-                 directories: list[str], *, allow_hardlinks: bool) -> dict[str, int]:
-    """Clone the seed tree: symlink, else reflink, else hardlink (non-private files), else byte copy.
+                 directories: list[str], *, allow_hardlinks: bool) -> dict:
+    """Clone the seed tree: symlink, else reflink, else hardlink (large binary payloads only), else byte copy.
 
     Returns per-method counts. A method that fails once on a non-empty file (no reflink support,
     cross-device links) is not retried for the rest of the tree.
@@ -367,6 +387,7 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
                 if "mode" in row:
                     (destination / relative).chmod(row["mode"])
             counts["reflinked"] = counts["files"]
+            counts["mode"] = clone_mode(counts)
             return counts
         if destination.exists():
             shutil.rmtree(destination)
@@ -388,7 +409,7 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
                 continue
             if row.get("size", 0) > 0:
                 reflink_ok = False
-        if link_ok and not _private(relative):
+        if link_ok and _linkable(relative, row):
             if _link(source, target):
                 counts["linked"] += 1
                 continue
@@ -397,10 +418,11 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
         os.chmod(target, row["mode"])
         counts["copied"] += 1
         counts["bytes_copied"] += row.get("size", 0)
+    counts["mode"] = clone_mode(counts)
     return counts
 
 
-def clone_seed_tree(seed: Path, destination: Path, *, allow_hardlinks: bool = False) -> dict[str, int]:
+def clone_seed_tree(seed: Path, destination: Path, *, allow_hardlinks: bool = False) -> dict:
     """Clone a verified seed directory into ``destination`` with the run-clone policy (rehydrate uses this).
 
     Hardlinks default off here: a caller that chmods or rewrites the clone must never reach seed inodes.

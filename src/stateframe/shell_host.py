@@ -12,7 +12,7 @@ from .engine.kernel_exec_capability import (
     SYSTEM_SHELL_PATHS, PathInventoryStamps, current_path_authority_fingerprint,
     path_authority_fingerprint, path_directory_stamp, path_executable_roots,
 )
-from .engine.kernel_run_env import RunEnvError, RunEnvSpaceError, create_run_env, seed_links_forced_off
+from .engine.kernel_run_env import RunEnvError, RunEnvSpaceError, create_run_env
 from .storage_gc import _write_json_atomic
 
 
@@ -218,7 +218,7 @@ def path_authority() -> tuple[list[str], list[str]]:
 
 VITAL_EVENTS_FILE = "vital-events.jsonl"
 # Settings that shape the run environment clone; the effective values are journaled with the clone.
-ENV_CLONE_SETTINGS = ("STATEFRAME_ENV_SEED_ROOT", "STATEFRAME_ENV_SEED_LINKS", "STATEFRAME_ENV_FREE_SPACE_CHECK")
+ENV_CLONE_SETTINGS = ("STATEFRAME_ENV_SEED_ROOT",)
 
 
 def record_vital_event(run_dir: Path, event: dict) -> None:
@@ -272,15 +272,11 @@ def provision(options, run_dir: Path, spec: dict) -> None:
             spec["shell_path_snapshot"] = snapshot
     if settings.run_env and settings.shell != "off":
         source = spec.setdefault("run_env_source_python", options._test_python)
-        workspace_objects = spec.get("environment", {}).get("STATEFRAME_WORKSPACE_OBJECTS") == "on"
         try:
             environment = create_run_env(
                 run_dir, Path(source), source_repo=Path(spec["repo"]),
                 authorized_read_roots=tuple(Path(path).resolve(strict=True) for path in settings.shell_read),
-                allow_source_tree=getattr(options, "allow_source_tree", False),
-                # Object checkpoints copy live bytes into their own store and never link the live env,
-                # so seed hardlinks are safe there; STATEFRAME_ENV_SEED_LINKS=off restores the old rule.
-                allow_seed_hardlinks=not (workspace_objects and seed_links_forced_off()))
+                allow_source_tree=getattr(options, "allow_source_tree", False))
         except RunEnvSpaceError as error:
             # Fail closed: a run that cannot get its environment must not start half-provisioned.
             record_vital_event(run_dir, {"event": "run_env_start_aborted", "reason": "insufficient_disk_space",

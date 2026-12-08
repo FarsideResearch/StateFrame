@@ -2348,18 +2348,6 @@
 # | When to change: Maximum size of the shared environment seed cache in decimal gigabytes. Zero skips size-based eviction. Available by default.
 # environment_cache_max_gigabytes = 10.0 # Reference example
 # |
-# | Environment free-space check
-# | Choices: "off", "on"
-# | Default: "on"
-# | When to change: Refuse to start a run when the disk lacks 1.2 times the environment seed size plus a fixed margin, instead of failing with a full disk mid-run. Available by default.
-# environment_free_space_check = "on" # Reference example
-# |
-# | Environment seed hardlinks
-# | Choices: "off", "on"
-# | Default: "on"
-# | When to change: Hardlink read-only seed files into each run environment even when workspace object checkpoints are on. Off restores private copies in that case. Available by default.
-# environment_seed_links = "on" # Reference example
-# |
 # | Shared environment seed root
 # | Choices: text
 # | Default: ""

@@ -4262,56 +4262,6 @@
     "cost_note": ""
   },
   {
-    "key": "environment_free_space_check",
-    "env": "STATEFRAME_ENV_FREE_SPACE_CHECK",
-    "cli": null,
-    "old_env": [],
-    "old_cli": [],
-    "replaced_by": null,
-    "type": "enum",
-    "choices": [
-      "off",
-      "on"
-    ],
-    "default": "on",
-    "meaning": "Environment free-space check",
-    "help": "Refuse to start a run when the disk lacks 1.2 times the environment seed size plus a fixed margin, instead of failing with a full disk mid-run.",
-    "class": "advanced",
-    "status": "on",
-    "reason": "Available by default.",
-    "flip_release": null,
-    "since": "0.12.7",
-    "needs": [],
-    "section": 11,
-    "project_safe": false,
-    "cost_note": ""
-  },
-  {
-    "key": "environment_seed_links",
-    "env": "STATEFRAME_ENV_SEED_LINKS",
-    "cli": null,
-    "old_env": [],
-    "old_cli": [],
-    "replaced_by": null,
-    "type": "enum",
-    "choices": [
-      "off",
-      "on"
-    ],
-    "default": "on",
-    "meaning": "Environment seed hardlinks",
-    "help": "Hardlink read-only seed files into each run environment even when workspace object checkpoints are on. Off restores private copies in that case.",
-    "class": "advanced",
-    "status": "on",
-    "reason": "Available by default.",
-    "flip_release": null,
-    "since": "0.12.7",
-    "needs": [],
-    "section": 11,
-    "project_safe": false,
-    "cost_note": ""
-  },
-  {
     "key": "environment_seed_root",
     "env": "STATEFRAME_ENV_SEED_ROOT",
     "cli": null,
