@@ -438,6 +438,12 @@ SAFE_TAIL = frozenset({
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
+    # A required floor sent above the frame ceiling: audit only; a resumed attempt re-derives
+    # the floor and the room from the snapshot and the verified context.
+    "frame_ceiling_exceeded_for_required_floor",
+    # Optional work deferred to keep one submission request in hand: the latch is in-memory and
+    # a resumed attempt re-evaluates headroom from its own meter, so no state depends on it.
+    "optional_work_deferred_for_submission",
     "witness_red_reshow_shed",  # A missing re-show leaves its request flag pending.
     # Decoupled witness audit records: the witness state checkpoint carries every decision.
     "witness_decoupled_ignored", "witness_done_open", "witness_repair_verified",
