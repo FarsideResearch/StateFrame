@@ -925,14 +925,19 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     measure = live_measure(meter)
     if source_first:
         measure_candidate = measure
-        # A required floor admitted above the frame ceiling stays calibrated up
-        # to its own byte room; optional content is still capped by the snapshot.
-        calibrated_wire_limit = (max(offline_bytes, floor_exception[1])
-                                 if floor_exception is not None else offline_bytes)
+        def floor_room_holds(measured, wire):
+            # A required floor admitted above the frame ceiling stays calibrated
+            # only while the exception can actually admit it (tokens and bytes
+            # within its verified room). Anything else keeps the byte-bound
+            # fallback exactly as before.
+            return (floor_exception is not None
+                    and 0 < measured.prompt_tokens <= floor_exception[0]
+                    and len(wire) <= floor_exception[1])
 
         def measure(wire):
             measured = measure_candidate(wire)
-            if measured.method == "calibrated_bytes" and len(wire) > calibrated_wire_limit:
+            if (measured.method == "calibrated_bytes" and len(wire) > offline_bytes
+                    and not floor_room_holds(measured, wire)):
                 rejected_limits.add("calibrated_bytes")
                 return replace(measured, method="verified_byte_bound")
             if measured.prompt_tokens > snapshot.prompt_limit:
