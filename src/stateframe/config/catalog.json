@@ -13559,6 +13559,32 @@
     "cost_note": ""
   },
   {
+    "key": "provider_validate_reuse",
+    "env": "STATEFRAME_PROVIDER_VALIDATE_REUSE",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "shadow",
+      "off",
+      "on"
+    ],
+    "default": "shadow",
+    "meaning": "Validate a send's sealed request once while nothing it depends on has changed",
+    "help": "Each provider send re-validates its sealed request at four boundaries. With on, a repeat validation under unchanged request and journal state is skipped (the deadline and the body-equals-wire proof still run every time). With shadow, every validation still runs and a pass that now fails is journaled as provider_validate_reuse_shadow_mismatch. Set off to validate every time.",
+    "class": "internal",
+    "status": "opt-in",
+    "reason": "Used by run internals or controlled integrations.",
+    "flip_release": null,
+    "since": "0.12.7",
+    "needs": [],
+    "section": 10,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "ps_invariants",
     "env": "STATEFRAME_PS_INVARIANTS",
     "cli": null,

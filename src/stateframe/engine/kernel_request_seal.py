@@ -238,6 +238,13 @@ class QualifiedRequest:
         return json.loads(self.wire)
 
     def validate(self, capture: object, runtime: object, body=None) -> None:
+        """Validate the sealed request; repeats for an unchanged send are governed by the reuse switch."""
+        from kernel_provider_validate_reuse import validate_with_reuse
+
+        validate_with_reuse(self, capture, runtime, body,
+                            lambda: self._validate_full(capture, runtime, body))
+
+    def _validate_full(self, capture: object, runtime: object, body=None) -> None:
         from kernel_frame_allocation_validation import validate_allocation_authority
         from kernel_frame_optional_allocation import FrameAllocationReplanNeeded, identity, validate_optional_dependencies
         from kernel_request_reprepare import _current_binding
