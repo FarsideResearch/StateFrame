@@ -419,6 +419,10 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
         return previous
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("request deadline expired before qualification")
+    from kernel_length_stop_budget import apply_budget as apply_length_stop_budget
+
+    # After a main reply cut at the length limit with no tool call, give this request more room.
+    body = apply_length_stop_budget(capture, body)
     if provider_capabilities is not None:
         from kernel_length_cutoff import prepare_reasoning_recovery
         from kernel_provider_dialect import origin_of
@@ -680,6 +684,11 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         notice = getattr(runtime, requirement_recheck_notice, None)
         if notice is not None:
             notice.queue("requirement_recheck", request_id=candidate.request_id, journal=candidate.journal)
+
+        from kernel_length_stop_budget import queue_note as queue_length_stop_note
+
+        # Carried blocks land before the newest user suffix, never inside it.
+        queue_length_stop_note(candidate.journal, request_id=candidate.request_id)
 
     if (call_purpose in SOLVER_PURPOSES
             and getattr(runtime, "stateframe_refusal_compact_mode", "off") == "on"):

@@ -305,7 +305,8 @@ def test_shell_setting_reaches_the_engine_spec(monkeypatch, name):
     choices = runner.OPT_IN_SWITCHES[name]
     value = (choices[0] if choices else
              "0.5" if name == "STATEFRAME_TRANSPORT_BACKOFF_S" else
-             "25" if name == "STATEFRAME_PARALLEL_BYTE_TOKEN_HEADROOM_PCT" else "120")
+             "25" if name == "STATEFRAME_PARALLEL_BYTE_TOKEN_HEADROOM_PCT" else
+             "3" if name == "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR" else "120")
     monkeypatch.setenv(name, value)
     expected = (str(Path(value).absolute())
                 if name == "STATEFRAME_PARALLEL_FORCE_MANIFEST" else value)

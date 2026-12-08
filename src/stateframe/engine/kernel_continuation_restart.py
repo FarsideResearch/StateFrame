@@ -449,6 +449,8 @@ SAFE_TAIL = frozenset({
     # They describe an unsent candidate; submission has its own journal record.
     "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
+    # Audit copy of a raised output window; resume rebuilds the streak from the response records.
+    "length_stop_budget_raised",
     "context_verified",  # Endpoint capacity is checked again on live requests.
     "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority

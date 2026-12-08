@@ -1259,6 +1259,9 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
+    "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
+    "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR": (),  # whole number 1 to 4, default 2
+    "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
@@ -1542,6 +1545,14 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
                 )
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(parallelism)
+            continue
+        if name in {"STATEFRAME_LENGTH_STOP_BUDGET_FACTOR", "STATEFRAME_LENGTH_STOP_TAIL_CHARS"}:
+            low, high = (1, 4) if name.endswith("_FACTOR") else (0, 8000)
+            if not (raw.isascii() and raw.isdecimal()) or not low <= int(raw) <= high:
+                raise RunError(f"{name}={raw!r} must be a whole number from {low} to {high}")
+            if name not in engine_switches(engine_dir):
+                raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
+            chosen[name] = str(int(raw))
             continue
         if name in {"STATEFRAME_STABLE_WIRE_HEADROOM", "STATEFRAME_TESTMAKER_MAX_TOKENS"}:
             value = _positive_int(name, raw)
