@@ -484,6 +484,7 @@ SAFE_TAIL = frozenset({
     "working_set_degrade_receipt", "working_set_optional_evidence_dropped", "working_set_omission",
     # Preparation diagnostics only; certification/submission retain authority.
     "final_cache_layout_failed_open", "context_claim_reconciled",
+    "source_unit_withheld",  # audit only; preparation re-derives the withheld selection
     # Frame-fit preparation audits (dispatch=False); the request is re-derived on replay.
     "frame_layout_reserve_released", "frame_minimum_exhausted",
     "working_set_shadow_plan",  # observational candidate proof, never dispatch authority

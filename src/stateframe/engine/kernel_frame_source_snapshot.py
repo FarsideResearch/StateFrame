@@ -1210,6 +1210,57 @@ def allocation_semantic_messages(
                     or _is_framefit5_source_notice(message))]
 
 
+def _selected_path_rule(path: object, unit_policy: object) -> str | None:
+    """Name the first path check a selected unit fails, or None when it is shown.
+
+    Mirrors what the source copier and public localization allow, so a path the
+    model could never be shown is withheld here instead of forcing a replan
+    (a replan cannot change a path's name).
+    """
+    from kernel_request_source_window import _safe_framefit_path
+    from kernel_public_localization import public_path
+
+    if not isinstance(path, str) or _safe_framefit_path(path) != path:
+        return "unsafe_path"
+    if public_path(path) != path:
+        return "not_public"
+    if not frame_source_path_allowed(path):
+        return "copier_disallowed"
+    if unit_policy is not None and not unit_policy.visible(path):
+        return "unit_policy_withheld"
+    return None
+
+
+def _withhold_selected_paths(
+    runtime: object, plan: Mapping[str, object], withheld: Mapping[str, str],
+) -> None:
+    """Drop withheld paths from the plan in place and journal each once."""
+    if not withheld:
+        return
+    units = plan.get("units")
+    if isinstance(units, list):
+        units[:] = [unit for unit in units
+                    if not (isinstance(unit, Mapping) and unit.get("path") in withheld)]
+    deferred = plan.get("deferred_paths")
+    if isinstance(deferred, list):
+        deferred[:] = [path for path in deferred if path not in withheld]
+    for key in ("source_contents", "revisions"):
+        table = plan.get(key)
+        if isinstance(table, dict):
+            for path in withheld:
+                table.pop(path, None)
+    emit = getattr(getattr(runtime, "journal", None), "emit", None)
+    if callable(emit):
+        for path, rule in withheld.items():
+            try:
+                emit("source_unit_withheld", producer="kernel_frame_source_snapshot",
+                     path=path, rule=rule, request_id=plan.get("request_id"),
+                     dispatch=False)
+            except Exception:  # journaling must never fail request preparation
+                logging.getLogger(__name__).warning(
+                    "source_unit_withheld journal write failed", exc_info=True)
+
+
 def frame_source_snapshot(
     runtime: object, plan: Mapping[str, object] | None,
 ) -> dict[str, str]:
@@ -1264,13 +1315,15 @@ def frame_source_snapshot(
             verified_read_sources[path] = source
         sources = verified_read_sources
     checked: set[str] = set()
-    for unit in plan.get("units", ()):
+    withheld: dict[str, str] = {}
+    for unit in list(plan.get("units", ())):
         path = unit.get("path") if isinstance(unit, Mapping) else None
-        if (not isinstance(path, str) or _safe_framefit_path(path) != path
-                or public_path(path) != path or not frame_source_path_allowed(path)):
-            raise FrameAllocationReplanNeeded("source proof has an unsafe selected path")
-        if unit_policy is not None and not unit_policy.visible(path):
-            raise FrameAllocationReplanNeeded("source proof selected a withheld path")
+        rule = _selected_path_rule(path, unit_policy)
+        if rule is not None:
+            if isinstance(path, str):
+                withheld.setdefault(path, rule)
+                sources.pop(path, None)
+            continue
         if path in checked:
             continue
         revision = revisions.get(path)
@@ -1310,11 +1363,11 @@ def frame_source_snapshot(
     for path in snapshots:
         if path in checked or not isinstance(path, str) or not zero_byte_source_path(plan, path):
             continue
-        if (_safe_framefit_path(path) != path or public_path(path) != path
-                or not frame_source_path_allowed(path)):
-            raise FrameAllocationReplanNeeded("source proof has an unsafe selected path")
-        if unit_policy is not None and not unit_policy.visible(path):
-            raise FrameAllocationReplanNeeded("source proof selected a withheld path")
+        rule = _selected_path_rule(path, unit_policy)
+        if rule is not None:
+            withheld.setdefault(path, rule)
+            sources.pop(path, None)
+            continue
         # Same stale-cache contract as the selected loop: a non-empty cached body
         # for a now-empty path is never silently overwritten.
         cached = sources.get(path)
@@ -1327,6 +1380,7 @@ def frame_source_snapshot(
             raise FrameAllocationReplanNeeded("source proof workspace revision unavailable")
         sources[path] = ""
         checked.add(path)
+    _withhold_selected_paths(runtime, plan, withheld)
     return sources
 
 
