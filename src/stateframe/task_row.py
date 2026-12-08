@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import logging
+import math
 import posixpath
 import re
 from collections.abc import Collection
@@ -207,46 +208,187 @@ def _task_scope_entry(entry: str | None, named: tuple[str, ...],
 AUTO_SCOPE_LIMIT = 12
 AUTO_SCOPE_CHECK_LIMIT = 8
 
+# Relevance ranking inputs (all derived from the task text, the public checks and the product).
+RANK_READ_BYTES = 16384          # per file: only this prefix is scanned, never a whole huge file
+RANK_COMMON_FRACTION = 0.25      # a token found in more than this share of files carries no signal
+RANK_MIN_TOKEN = 4
+_RANK_WEIGHT_MODULE = 8.0        # dotted module name or a named file tail/basename
+_RANK_WEIGHT_CHECK = 5.0         # product module a public check imports
+_RANK_WEIGHT_HOP = 2.0           # one more import hop from those modules
+_RANK_WEIGHT_PATH = 3.0          # task identifier appears in the path (per idf)
+_RANK_WEIGHT_DEF = 3.0           # task identifier defined in the file (per idf)
+_RANK_WEIGHT_GREP = 1.0          # task identifier merely appears in the file prefix (per idf)
+_RANK_STOPWORDS = frozenset((
+    "this", "that", "with", "from", "when", "then", "than", "they", "them", "their", "there",
+    "these", "those", "have", "has", "had", "will", "would", "should", "could", "must", "into",
+    "onto", "over", "under", "also", "only", "each", "every", "some", "such", "what", "which",
+    "while", "where", "does", "done", "make", "made", "need", "needs", "used", "uses", "using",
+    "file", "files", "code", "test", "tests", "case", "cases", "fail", "fails", "failing", "pass",
+    "passes", "passing", "task", "brief", "required", "behaviour", "behavior", "default", "change",
+    "changes", "other", "without", "never", "always", "before", "after", "about", "because",
+    "same", "true", "false", "none", "null", "return", "returns", "value", "values", "name",
+    "names", "type", "types", "data", "list", "line", "lines", "note", "notes", "example",
+    "evidence", "today", "exactly",
+))
+_RANK_IDENT = re.compile(rf"[A-Za-z_][A-Za-z0-9_]{{{RANK_MIN_TOKEN - 1},}}")
+_RANK_TICKED = re.compile(r"`([^`\n]{2,80})`")
+_RANK_DOTTED = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+_RANK_WORD = re.compile(rf"[a-z_][a-z0-9_]{{{RANK_MIN_TOKEN - 1},}}")
+_RANK_DEFINED = re.compile(
+    r"^[ \t]{0,4}(?:(?:export|async|pub|public|static|default|abstract)\s+)*"
+    r"(?:def|class|function|func|fn|struct|interface|enum|type|trait|const|let|var)"
+    r"\s+(?:\([^)\n]*\)\s*)?([a-z_]\w*)|^([a-z_]\w*)[ \t]*(?::[^=\n]*)?(?:=|\(\)[ \t]*\{)",
+    re.MULTILINE)
+
+
+def _task_tokens(task: str) -> dict[str, float]:
+    """Lowercased identifier -> weight. Snake/Camel/backticked names outweigh plain words."""
+    tokens: dict[str, float] = {}
+    for ticked in _RANK_TICKED.findall(task):
+        for name in _RANK_IDENT.findall(ticked):
+            tokens[name.lower()] = 1.0
+    for name in _RANK_IDENT.findall(task):
+        lowered = name.lower()
+        if lowered in _RANK_STOPWORDS or lowered in tokens:
+            continue
+        structured = "_" in name or (name != name.lower() and name != name.capitalize())
+        tokens[lowered] = 1.0 if structured else 0.4
+    return tokens
+
+
+def _readable(text: object) -> str:
+    """Bounded text prefix, or "" for anything that is not text (binary sniff, non-str)."""
+    if not isinstance(text, str):
+        return ""
+    head = text[:RANK_READ_BYTES]
+    return "" if "\x00" in head else head
+
+
+def _import_paths(source: str, by_module: dict[str, str]) -> list[str]:
+    paths = []
+    for module in _imported_modules(source[:262144]):
+        path = by_module.get(module)
+        if path is None:  # as guess_entry: fall back to the top package's module, never its __init__
+            head = by_module.get(module.split(".")[0])
+            path = head if head is not None and not head.endswith("__init__.py") else None
+        if path is not None:
+            paths.append(path)
+    return paths
+
+
+def _name_signal(task: str, product: dict[str, str], by_module: dict[str, str]) -> dict[str, float]:
+    """S1: files the task names by path tail, file name or dotted module (exact paths handled by the caller)."""
+    scores: dict[str, float] = {}
+    lowered = task.lower()
+    for match in _RANK_DOTTED.finditer(task):
+        path = by_module.get(match.group())
+        if path in product:
+            scores[path] = _RANK_WEIGHT_MODULE
+    names: dict[str, list[str]] = {}
+    for path in product:
+        names.setdefault(PurePosixPath(path).name.lower(), []).append(path)
+    for name, paths in names.items():
+        if len(name) > 3 and len(paths) <= 3 and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", lowered):
+            for path in paths:
+                scores[path] = max(scores.get(path, 0.0), _RANK_WEIGHT_MODULE)
+    return scores
+
+
+def _content_signals(product: dict[str, str], tokens: dict[str, float]) -> tuple[
+        dict[str, dict[str, int]], dict[str, set[str]]]:
+    """Per path: which task tokens the path contains / the file defines / the file mentions."""
+    kinds: dict[str, dict[str, int]] = {}
+    seen: dict[str, set[str]] = {}
+    if not tokens:
+        return kinds, seen
+    for path, text in product.items():
+        found: dict[str, int] = {}
+        head = _readable(text)
+        lowered_path = path.lower()
+        for token in tokens:
+            if token in lowered_path:
+                found[token] = found.get(token, 0) | 1
+        lowered = head.lower()
+        for match in _RANK_DEFINED.finditer(lowered):
+            name = match.group(1) or match.group(2)
+            if name in tokens:
+                found[name] = found.get(name, 0) | 2
+        for name in set(_RANK_WORD.findall(lowered)):
+            if name in tokens:
+                found[name] = found.get(name, 0) | 4
+        if found:
+            kinds[path] = found
+            seen[path] = set(found)
+    return kinds, seen
+
+
+def _rank_scope(task: str, product: dict[str, str], checks: dict[str, str],
+                excluded: set[str]) -> list[str]:
+    """Product files ranked by relevance to the task; zero-signal files are never returned."""
+    by_module = _module_index(product)
+    scores: dict[str, float] = {}
+
+    def bump(path: str, amount: float) -> None:
+        if path in product and path not in excluded:
+            scores[path] = scores.get(path, 0.0) + amount
+
+    for path, amount in _name_signal(task, product, by_module).items():
+        bump(path, amount)
+    if len(checks) <= AUTO_SCOPE_CHECK_LIMIT:
+        first = list(dict.fromkeys(p for check in sorted(checks)
+                                   for p in _import_paths(checks[check], by_module)))
+        for path in first:
+            bump(path, _RANK_WEIGHT_CHECK)
+        for path in dict.fromkeys(n for p in first for n in _import_paths(product[p], by_module)
+                                  if n not in first):
+            bump(path, _RANK_WEIGHT_HOP)
+    tokens = _task_tokens(task)
+    kinds, seen = _content_signals(product, tokens)
+    total = max(len(product), 1)
+    df: dict[str, int] = {}
+    for names in seen.values():
+        for name in names:
+            df[name] = df.get(name, 0) + 1
+    for path, found in kinds.items():
+        for name, mask in found.items():
+            if df[name] > RANK_COMMON_FRACTION * total:
+                continue
+            idf = math.log(1.0 + total / df[name]) * tokens.get(name, 0.4)
+            amount = ((_RANK_WEIGHT_PATH if mask & 1 else 0.0) + (_RANK_WEIGHT_DEF if mask & 2 else 0.0)
+                      + (_RANK_WEIGHT_GREP if mask & 4 else 0.0))
+            bump(path, amount * idf)
+    # Smooth size penalty: a giant file ranks below a small, equally relevant one.
+    ranked = [(score / (1.0 + 0.35 * math.log2(1.0 + len(product[path]) / 4096.0)), path)
+              for path, score in scores.items() if score > 0]
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [path for _, path in ranked]
+
 
 def auto_scope(task: str, product: dict[str, str], checks: dict[str, str]) -> list[str]:
     """Editable files chosen for an over-limit repository when no --target/--edit was given.
 
-    Product files the task names, then product modules the given checks import, then one more
-    import hop from those, at most AUTO_SCOPE_LIMIT in that order. An empty result means the
-    caller must ask for an explicit scope rather than grant the whole product set. Deterministic:
-    the same repository and task give the same scope.
+    Product files the task names by exact path come first, in task order. The remaining slots
+    (at most AUTO_SCOPE_LIMIT in all) go to the files ranked by relevance (see _rank_scope):
+    named file tails/modules, modules the given checks import (plus one import hop), task
+    identifiers the file defines or mentions weighted by rarity, all divided by a smooth size
+    penalty; ties break by path. Works on any workspace shape (no imports, no tests, binary,
+    non-Python): a ranking failure degrades to the named paths only. An empty result means
+    the caller must ask for an explicit scope rather than grant the whole product set.
+    Deterministic: the same repository and task give the same scope.
     """
     chosen: list[str] = []
-
-    def add(path: str) -> None:
+    for match in TASK_PATH.finditer(task):
+        path = match.group().rstrip(".,;:/")
         if path in product and path not in chosen and len(chosen) < AUTO_SCOPE_LIMIT:
             chosen.append(path)
-
-    for match in TASK_PATH.finditer(task):
-        add(match.group().rstrip(".,;:/"))
-    if len(checks) > AUTO_SCOPE_CHECK_LIMIT:
-        # A broad selector (`pytest tests/`) says nothing about where the fix lives.
+    if len(chosen) >= AUTO_SCOPE_LIMIT or not product:
         return chosen
-    by_module = _module_index(product)
-
-    def imported(source: str) -> list[str]:
-        paths = []
-        for module in _imported_modules(source):
-            path = by_module.get(module)
-            if path is None:  # as guess_entry: fall back to the top package's module, never its __init__
-                head = by_module.get(module.split(".")[0])
-                path = head if head is not None and not head.endswith("__init__.py") else None
-            if path is not None:
-                paths.append(path)
-        return paths
-
-    first_hop = [path for check in sorted(checks) for path in imported(checks[check])]
-    for path in first_hop:
-        add(path)
-    for path in list(dict.fromkeys(first_hop)):
-        for nested in imported(product[path]):
-            add(nested)
-    return chosen
+    try:
+        ranked = _rank_scope(task, product, checks, set(chosen))
+    except Exception:  # never let a workspace shape we did not anticipate block the run
+        _LOGGER.warning("auto_scope ranking failed; using task-named files only", exc_info=True)
+        return chosen
+    return chosen + ranked[:AUTO_SCOPE_LIMIT - len(chosen)]
 
 
 # Above this many product files the engine is not handed every file as editable source: the

@@ -14,6 +14,7 @@
 - After a provider reports a smaller context and the request is refit, a required floor that no longer fits now ends in a resumable blocked refusal instead of a transport failure.
 - Visible failure cues (the latest failing check and what it named) now sit just before the newest user turn instead of after the frame tail, so the model reads them with the request it is answering.
 - When a witness test cannot even import because a module is missing a name the task asks for, done is refused and the reply lists every missing task-named export from that module. After three refusals on an unchanged set the run may submit, with the gap disclosed in the result.
+- On a repository with more than 200 product files and no `--target`/`--edit`, the automatic edit scope is now ranked by relevance instead of taken in task and import order. Files the task names by exact path still come first; the remaining slots (still at most 12) go to files scored on a named file tail or dotted module, imports of the public checks (plus one hop), task identifiers a file defines or mentions weighted by rarity, and a smooth size penalty, so a giant generated file no longer displaces a small relevant one. Only a bounded prefix of each text file is read, binary files are skipped, and any ranking failure falls back to the task-named files. No switch: repositories at or under 200 files are untouched, a task with no signal still starts read-only discovery, and an unscoped file was never editable, so a better scope can only add the right files.
 
 ## 0.12.6 (2026-12-05)
 
