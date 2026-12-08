@@ -400,9 +400,75 @@ def _pytest_console_script(program: str, copy: Path, env: dict[str, str]) -> tup
     return str(interpreter), path
 
 
+# pytest options that consume the next token as their value; that token is never a target.
+_PYTEST_VALUE_OPTIONS = frozenset({
+    "-k", "-m", "-p", "-c", "-o", "-W", "-r", "-n", "--rootdir", "--confcutdir", "--ignore", "--ignore-glob",
+    "--deselect", "--maxfail", "--basetemp", "--junitxml", "--import-mode", "--durations", "--tb", "--color",
+    "--override-ini", "--cache-dir", "--log-level", "--log-file", "--capture", "--dist", "--numprocesses",
+    "--config-file", "--timeout", "--cov", "--cov-report", "--cov-config"})
+
+
+def _argv_fits(argv: list[str]) -> bool:
+    from kernel_check_argv import fits
+
+    return fits(argv)
+
+
+def _bounded_argv(prefix: list[str], targets: list[str], workdir: Path):
+    from kernel_check_argv import bounded_argv
+
+    return bounded_argv(prefix, targets, workdir)
+
+
+def _split_pytest_selection(argv: list[str], workdir: Path) -> tuple[list[str], list[str]] | None:
+    """Split a pytest argv into (prefix, selection) at the first target-like positional.
+
+    Target-like: not an option, not the value of a known value-taking option, and either names a
+    ``.py`` file, carries a ``::`` node id, or exists under ``workdir``. Options stay in the prefix
+    (on argv, where the policy sees them); the selection must then be plain targets only, which
+    the args-file writer enforces."""
+    start = next((i + 1 for i, token in enumerate(argv)
+                  if Path(token).name in {"pytest", "py.test"}
+                  or (token == "-m" and argv[i + 1:i + 2] == ["pytest"])), None)
+    if start is None:
+        return None
+    if argv[start - 1] == "-m":
+        start += 1
+    for index in range(start, len(argv)):
+        token = argv[index]
+        if token.startswith("-") or (index > start and argv[index - 1] in _PYTEST_VALUE_OPTIONS):
+            continue
+        path = token.split("::", 1)[0]
+        if "::" in token or path.endswith(".py") or (workdir / path).exists():
+            return argv[:index], argv[index:]
+    return None
+
+
+def _bound_check_command(command: list[str], workdir: Path, bounded: list[object]) -> list[str]:
+    """Return ``command`` unchanged when it fits the execution policy bound, else bound it.
+
+    Over the bound, a pytest selection moves into an args file under ``.stateframe/`` (never
+    copied, diffed or hashed); any other command fails closed with a clear message."""
+    from kernel_check_argv import fits, unbounded_error
+
+    if fits(command):
+        return command
+    split = _split_pytest_selection(command, workdir)
+    if split is None:
+        raise unbounded_error(command)
+    moved = _bounded_argv(split[0], split[1], workdir)
+    if moved.mode != "direct":
+        bounded.append(moved)
+    return moved.argv
+
+
 def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
-                          env: dict[str, str], *, visible: bool = False) -> list[str] | None:
-    """Attach a passive pytest plugin to a known launch without adding pytest flags."""
+                          env: dict[str, str], *, visible: bool = False,
+                          bounded: list[object] | None = None) -> list[str] | None:
+    """Attach a passive pytest plugin to a known launch without adding pytest flags.
+
+    When the instrumented argv would exceed the policy bound, the selection moves into an
+    args file (recorded in ``bounded``) so the instrumentation survives instead of being dropped."""
     from kernel_required_tests import MAX_PYTEST_REPORT_BYTES, PYTEST_LEDGER_SOURCE
 
     offset = 0
@@ -454,8 +520,21 @@ def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
 
         ledger = ledger.replace("\ndef run_with_ledger", PYTEST_VISIBLE_LEDGER_SOURCE + "\ndef run_with_ledger", 1)
     wrapped = [*arguments[:offset], program, *flags, "-c", source + ledger, *pytest_args]
-    # Keep the original check if the optional instrumentation would exceed argv policy.
-    return wrapped if len(wrapped) <= 128 and sum(map(len, wrapped)) <= 64 * 1024 else None
+    if _argv_fits(wrapped):
+        return wrapped
+    head = [*arguments[:offset], program, *flags, "-c", source + ledger]
+    try:
+        # The original prefix identifies pytest; only the selection moves into the args file.
+        original_prefix = arguments[:len(arguments) - len(pytest_args)]
+        moved = _bounded_argv(original_prefix, pytest_args, copy)
+    except ValueError:
+        return None
+    wrapped = [*head, *moved.argv[len(original_prefix):]]
+    if moved.mode == "direct" or not _argv_fits(wrapped):
+        return None
+    if bounded is not None:
+        bounded.append(moved)
+    return wrapped
 
 
 def _read_required_test_report(path: Path, exit_code: int | None, *,
@@ -576,6 +655,8 @@ def _helper() -> int:
             }}), flush=True)
             return 0
         check_command = shlex.split(spec["command"])
+        argv_bounded: list[object] = []
+        check_command = _bound_check_command(check_command, copy, argv_bounded)
         if (spec.get("required_test_ledger") is True or edited) and spec["runner_kind"] == "pytest":
             try:
                 report_directory = copy / ".test-tmp"
@@ -585,7 +666,7 @@ def _helper() -> int:
                 with tempfile.NamedTemporaryFile(prefix=".stateframe-pytest-", dir=report_directory,
                                                  delete=False) as report_file:
                     report_path = Path(report_file.name)
-                wrapped = _pytest_ledger_command(check_command, copy, report_path, env)
+                wrapped = _pytest_ledger_command(check_command, copy, report_path, env, bounded=argv_bounded)
                 if wrapped is not None:
                     check_command, required_report_path = wrapped, report_path
                     required_report_reason = "pytest report was not produced"
@@ -678,6 +759,9 @@ def _helper() -> int:
         if execution_stop is not None:
             payload.update(outcome=execution_stop_outcome(execution_stop), termination_reason=execution_stop["cause"],
                            execution_complete=False, reached_observation=False)
+        if argv_bounded:
+            payload["check_argv_bounded"] = {"targets": argv_bounded[-1].targets, "mode": argv_bounded[-1].mode,
+                                             "argfile_sha256": argv_bounded[-1].argfile_sha256}
         if spec.get("capture_output"):
             payload["output"] = output.decode("utf-8", errors="replace")
         if spec.get("required_test_ledger") is True:

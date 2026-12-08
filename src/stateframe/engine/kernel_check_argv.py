@@ -42,15 +42,17 @@ def is_pytest(prefix: Sequence[str]) -> bool:
     return any(items[i] == "-m" and items[i + 1] == "pytest" for i in range(len(items) - 1))
 
 
-def bounded_argv(prefix: Sequence[str], targets: Sequence[str], workdir: Path | str) -> BoundedArgv:
+def bounded_argv(prefix: Sequence[str], targets: Sequence[str], workdir: Path | str, *,
+                 force: bool = False) -> BoundedArgv:
     """Return prefix+targets, or prefix+['@<argfile>'] for an over-bound pytest selection.
 
     The argfile path is relative to ``workdir`` (the check's cwd), content-addressed,
-    one target per line, so reruns are deterministic and idempotent.
+    one target per line, so reruns are deterministic and idempotent. ``force`` selects the
+    args file even when the bare command fits (a wrapper around it is what overflows).
     """
     prefix, targets = [str(p) for p in prefix], [str(t) for t in targets]
     full = prefix + targets
-    if fits(full):
+    if fits(full) and not force:
         return BoundedArgv(full, "direct", len(targets))
     if not is_pytest(prefix):
         raise unbounded_error(full)

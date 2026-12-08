@@ -110,20 +110,73 @@ else:
 """
 
 
-def _reported_command(command, relative, env, profiled, *, visible=False):
+def _within_bound(argv):
+    return len(argv) <= 128 and sum(map(len, argv)) <= 64 * 1024
+
+
+def _pytest_args_start(argv):
+    for index, item in enumerate(argv):
+        if item == "-m" and argv[index + 1:index + 2] == ["pytest"]:
+            return index + 2
+    for index, item in enumerate(argv):
+        if Path(item).name in {"pytest", "py.test"}:
+            return index + 1
+    return None
+
+
+def _squeezed(argv, root, start):
+    """Move the trailing path targets after argv[start:] into an argfile; None if impossible.
+
+    The command itself fits; it is the ledger wrapper that overflows, so the args file is forced.
+    """
+    from stateframe.test_runners import check_argv_module, pytest_args_split
+
+    helper = check_argv_module()
+    prefix, targets = pytest_args_split(argv[start:], root)
+    head = [*argv[:start], *prefix]
+    if not targets:
+        return None
+    try:
+        bounded = helper.bounded_argv(head, targets, root, force=True)
+    except helper.CheckArgvUnbounded:
+        return None
+    return [*head, bounded.argv[-1]]
+
+
+def _reported_command(command, relative, env, profiled, *, visible=False, root=None):
     argv = list(command)
     if not profiled:
-        return _pytest_ledger_command(argv, Path("."), relative, env, visible=visible)
+        wrapped = _pytest_ledger_command(argv, Path("."), relative, env, visible=visible)
+        if wrapped is None and root is not None:
+            # A large target list is what pushes the wrapped argv over the bound.
+            start = _pytest_args_start(argv)
+            squeezed = _squeezed(argv, root, start) if start is not None else None
+            if squeezed is not None and squeezed != argv:
+                wrapped = _pytest_ledger_command(squeezed, Path("."), relative, env, visible=visible)
+        return wrapped
     index = argv.index("-c")
     # profiled_pytest_command preserves the original interpreter flags and
     # inserts a single "pytest" marker between its Python code and pytest args.
     native = [*argv[:index], "-m", "pytest", *argv[index + 3:]]
     wrapped = _pytest_ledger_command(native, Path("."), relative, env, visible=visible)
+    if wrapped is not None:
+        argv[index + 1] = (f"_ledger_source = {wrapped[index + 1]!r}\n" +
+                           _PROFILE_LEDGER_BRIDGE + argv[index + 1])
+        if _within_bound(argv):
+            return argv
+    if root is None:
+        return None
+    # Over the bound: re-wrap with the pytest targets in an argfile, keeping the same interpreter flags.
+    squeezed = _squeezed(native, root, index + 2)
+    if squeezed is None or squeezed == native:
+        return None
+    wrapped = _pytest_ledger_command(squeezed, Path("."), relative, env, visible=visible)
     if wrapped is None:
         return None
-    argv[index + 1] = (f"_ledger_source = {wrapped[index + 1]!r}\n" +
-                       _PROFILE_LEDGER_BRIDGE + argv[index + 1])
-    return argv if len(argv) <= 128 and sum(map(len, argv)) <= 64 * 1024 else None
+    rebuilt = [*command[:index + 3], *squeezed[index + 2:]]
+    rebuilt[index + 1] = (f"_ledger_source = {wrapped[index + 1]!r}\n" +
+                          _PROFILE_LEDGER_BRIDGE + command[index + 1])
+    return rebuilt if _within_bound(rebuilt) else None
 
 
 def run_reported(command, *, root, env, execution_id, profiled, run, visible=False):
@@ -154,7 +207,7 @@ def run_reported(command, *, root, env, execution_id, profiled, run, visible=Fal
                 logging.getLogger(__name__).warning("pytest report cleanup failed: %s", type(error).__name__)
 
         cleanup.callback(remove_report)
-        argv = _reported_command(command, relative, env, profiled, visible=visible)
+        argv = _reported_command(command, relative, env, profiled, visible=visible, root=root)
         result = run(argv if argv is not None else command)
         report = None
         if argv is not None and getattr(result, "execution_stop", None) is None:

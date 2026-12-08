@@ -905,13 +905,13 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                  protected_test_hashes: dict[str, str] | None = None,
                  original_test_parent: Path | None = None,
                  execution_boundary: dict[str, object] | None = None,
-                 check_tool_root: str | None = None) -> dict[str, object]:
+                 check_tool_root: str | None = None, site: str = "check") -> dict[str, object]:
     """Check a throwaway copy through the engine policy in a fresh interpreter.
 
     ``test_python``: the interpreter the command runs, handed to an engine that reads STATEFRAME_TEST_PYTHON so its
     sandbox admits it (None for an older engine, which would refuse the unknown setting)."""
     try:
-        return outer_checks.run(command, cwd, python=python, timeout_s=timeout_s,
+        result = outer_checks.run(command, cwd, python=python, timeout_s=timeout_s,
                                 deadline=deadline, test_env=validate_test_env(test_env or {}),
                                 pytest_plugins=pytest_plugins, test_python=test_python,
                                 runner_kind=runner_kind, capture_output=capture_output,
@@ -926,6 +926,15 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                                 **({"check_tool_root": check_tool_root} if check_tool_root else {}))
     except (outer_checks.OuterCheckError, OSError) as error:
         raise RunError(str(error)) from error
+    bounded = result.get("check_argv_bounded") if isinstance(result, dict) else None
+    if isinstance(bounded, dict):
+        # Only over-bound selections are reported; small checks keep their journals unchanged.
+        _reason_log.emit_reason("invariant", f"check_argv_bounded_{site}", "runner",
+                                "check selection moved to an args file",
+                                "the selection exceeded the execution argv bound", level="INFO",
+                                site=site, targets=bounded.get("targets"),
+                                mode=bounded.get("mode"), argfile_sha256=bounded.get("argfile_sha256"))
+    return result
 
 
 # A cold interpreter importing pytest inside a fresh sandbox can take tens of seconds on a loaded
@@ -4667,7 +4676,7 @@ def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dic
                 test_python=_outer_test_python(options), pytest_plugins=options.pytest_plugins,
                 runner_kind=options.runner_kind, check_settings=check_settings,
                 required_test_ledger=pytest, protected_test_hashes=spec.get("original_test_hashes"),
-                execution_boundary=execution_boundary, **_check_tool_option(spec))
+                execution_boundary=execution_boundary, site="checkpoint", **_check_tool_option(spec))
         except RunError:
             return None
         if result.get("execution_complete") is False or result.get("protected_test_tampered"):

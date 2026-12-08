@@ -19,6 +19,61 @@ class TestDiscoveryError(ValueError):
     pass
 
 
+def check_argv_module():
+    """Import the engine's argv-bound helper whether or not the engine dir is on sys.path."""
+    import sys
+    try:
+        from .engine import kernel_check_argv
+        return kernel_check_argv
+    except ModuleNotFoundError:
+        engine = str(Path(__file__).resolve().parent / "engine")
+        sys.path.insert(0, engine)
+        try:
+            import kernel_check_argv
+        finally:
+            sys.path.remove(engine)
+        return kernel_check_argv
+
+
+def pytest_args_split(argv: Sequence[str], workdir: Path | str) -> tuple[list[str], list[str]]:
+    """Split a pytest argv into (prefix, trailing path targets) for argfile bounding.
+
+    Targets are the trailing run of existing, non-option paths; a path directly after an
+    option stays in the prefix because it may be that option's value. Options never move.
+    """
+    items = [str(a) for a in argv]
+    root = Path(workdir)
+    start = len(items)
+    while start > 0:
+        item = items[start - 1]
+        if (item.startswith(("-", "@")) or not item
+                or not (root / item.split("::", 1)[0]).exists()):
+            break
+        start -= 1
+    # An option's value stays with the option unless a "--" separates it from the targets.
+    if 0 < start < len(items) and items[start - 1].startswith("-") and items[start - 1] != "--":
+        start += 1
+    marker = next((i for i, a in enumerate(items) if a == "-m" and items[i + 1:i + 2] == ["pytest"]), None)
+    if marker is not None and start < marker + 2:
+        start = len(items)
+    return items[:start], items[start:]
+
+
+def bound_command_text(command: str, workdir: Path | str) -> str:
+    """Return ``command`` unchanged when it fits the argv bound, else its argfile form.
+
+    Raises CheckArgvUnbounded (a ValueError) when no exact bounded form exists.
+    """
+    helper = check_argv_module()
+    argv = shlex.split(command)
+    if helper.fits(argv):
+        return command
+    if not helper.is_pytest(argv):
+        raise helper.unbounded_error(argv)
+    prefix, targets = pytest_args_split(argv, workdir)
+    return shlex.join(helper.bounded_argv(prefix, targets, workdir).argv)
+
+
 PYTEST_PATTERNS = ("test_*.py", "conftest.py")
 DEFAULT_PYTEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
 PYTEST_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
@@ -579,6 +634,71 @@ def _direct_node_test_command(package: dict[str, object], scripts: dict[str, obj
     return shlex.join(argv)
 
 
+_MAX_COMPILE_EXCLUDES = 32
+
+
+def _compileall_files(directory: Path, repo: Path) -> set[str]:
+    """Files ``compileall`` would compile under a directory (same recursion rules)."""
+    found: set[str] = set()
+    for entry in os.scandir(directory):
+        if entry.is_dir():
+            if not entry.is_symlink() and entry.name != "__pycache__":
+                found |= _compileall_files(Path(entry.path), repo)
+        elif entry.name.endswith(".py"):
+            found.add(Path(entry.path).relative_to(repo).as_posix())
+    return found
+
+
+def _bounded_compile_targets(repo: Path, sources: list[str]) -> list[str]:
+    """Keep the explicit file list when it fits; else the fewest exact directories plus files.
+
+    A directory is passed only when compileall would compile exactly the files already in
+    ``sources`` beneath it, so the verdict is unchanged. Otherwise fail closed.
+    """
+    helper = check_argv_module()
+    head = ["python", "-m", "compileall", "-q"]
+    if helper.fits(head + sources):
+        return sources
+    wanted = set(sources)
+    chosen: list[str] = []
+    excluded: list[str] = []  # files under a chosen directory that compileall must skip (-x)
+
+    def cover(directory: Path) -> None:
+        relative = directory.relative_to(repo).as_posix()
+        under = {path for path in wanted if path.startswith(relative + "/")}
+        if not under:
+            return
+        files = _compileall_files(directory, repo)
+        extras = files - under
+        if under <= files and len(extras) + len(excluded) <= _MAX_COMPILE_EXCLUDES:
+            chosen.append(relative)
+            excluded.extend(sorted(extras))
+            return
+        for entry in sorted(os.scandir(directory), key=lambda item: item.name):
+            if entry.is_dir() and not entry.is_symlink() and entry.name != "__pycache__":
+                cover(Path(entry.path))
+            elif Path(entry.path).relative_to(repo).as_posix() in wanted:
+                chosen.append(Path(entry.path).relative_to(repo).as_posix())
+
+    for entry in sorted(os.scandir(repo), key=lambda item: item.name):
+        rel = entry.name
+        if entry.is_dir() and not entry.is_symlink() and rel != "__pycache__":
+            cover(Path(entry.path))
+        elif rel in wanted:
+            chosen.append(rel)
+    covered: set[str] = set()
+    for item in chosen:
+        covered |= _compileall_files(repo / item, repo) if (repo / item).is_dir() else {item}
+    covered -= set(excluded)
+    chosen.extend(sorted(wanted - covered))  # anything compileall's walk would miss stays explicit
+    if excluded:
+        pattern = "^(?:" + "|".join(re.escape(path) for path in excluded) + ")$"
+        chosen = ["-x", pattern, *chosen]
+    if not helper.fits(head + chosen):
+        raise helper.unbounded_error(head + chosen)
+    return chosen
+
+
 def discover_check(
     repo: Path, *, pytest_paths: list[str] | None = None
 ) -> tuple[str | None, str, bool]:
@@ -598,6 +718,7 @@ def discover_check(
     if any(name in paths for name in ("pyproject.toml", "setup.cfg", "setup.py")):
         sources = sorted(path for path in paths if path.endswith(".py") and not is_test_file(path))
         if sources:
+            sources = _bounded_compile_targets(repo, sources)
             return "python -m compileall -q " + " ".join(shlex.quote(path) for path in sources), "build", False
     node_test_command = None
     if "package.json" in paths:
@@ -664,6 +785,9 @@ def parse_command(command: str | None, kind: str = "auto") -> tuple[str, tuple[s
                                              for index in range(1, len(effective) - 1)))
         kind = ("pytest" if executable in {"pytest", "py.test"} or python_module
                 else "generic")
+    helper = check_argv_module()
+    if kind != "pytest" and not helper.fits(argv):
+        raise helper.unbounded_error(argv)
     return kind, argv
 
 
