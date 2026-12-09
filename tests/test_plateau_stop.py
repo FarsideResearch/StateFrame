@@ -624,7 +624,7 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, m
     monkeypatch.setenv("STATEFRAME_ENDPOINT_REQUEST_FORMAT", "llama.cpp")
     monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
-    profile = json.loads(profiles.profile_path(profiles.DEFAULT).read_bytes())
+    profile = json.loads(profiles.profile_path(profiles.LOCAL).read_bytes())
     profile["switches"][ps.MODE_ENV] = switch
     profile["switches"][ps.WINDOW_ENV] = str(window)
     profile_path = tmp_path / "profile.json"
