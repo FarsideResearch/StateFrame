@@ -114,7 +114,6 @@ def test_five_send_allocation(tmp_path, monkeypatch, private_copy, tables):
 
         monkeypatch.setattr(workcopy, "_reflink", unsupported)
         monkeypatch.setattr(kernel_env_seed, "_reflink", lambda *_: False)
-        monkeypatch.setattr(kernel_env_seed, "_link", lambda *_: False)
 
     samples = {}
 
