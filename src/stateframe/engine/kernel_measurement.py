@@ -2608,20 +2608,25 @@ class ProviderHTTPError(HarnessTransportError):
         self.args = (f"provider returned HTTP {self.http_status} ({description}){hint}",)
 
 
+# Statuses a provider sends to refuse a request before doing any work: 429 (rate limited) and
+# 529 (overloaded).  Both are retried with the same bounded backoff and never bill.
+RATE_LIMIT_STATUSES = frozenset({429, 529})
+
+
 class ProviderRateLimitError(HarnessTransportError):
-    """A terminal 429 outcome, kept under the provider transport failure projection."""
+    """A terminal 429/529 outcome, kept under the provider transport failure projection."""
 
     def __init__(self, *, attempts: int, error_type: str, server_error: str | None,
                  attempt_reasons: Sequence[Mapping[str, object]], quota_exhausted: bool,
-                 retry_after_s: float | None = None) -> None:
-        super().__init__(attempts=attempts, error_type=error_type, http_status=429,
+                 retry_after_s: float | None = None, http_status: int = 429) -> None:
+        super().__init__(attempts=attempts, error_type=error_type, http_status=http_status,
                          relay_error=None, transport_class="capacity",
                          server_error=server_error, attempt_reasons=attempt_reasons,
                          retry_after_s=retry_after_s)
         # Typed quota refusal: the one visible form of a provider-side spending ceiling.
         self.quota_exhausted = bool(quota_exhausted)
-        message = ("provider quota exhausted (HTTP 429)" if quota_exhausted
-                   else "provider rate limit (HTTP 429)")
+        message = (f"provider quota exhausted (HTTP {http_status})" if quota_exhausted
+                   else f"provider rate limit (HTTP {http_status})")
         self.args = (message,)
 
 
@@ -2795,8 +2800,8 @@ def _await_witness_retry(capture: object, retry_at: float, deadline: float | Non
     now = time.monotonic()
     if blocked_reason is None and (deadline is None or max(now, retry_at) < deadline):
         delay = max(0.0, retry_at - now)
-        if delay > 0 and http_status == 429 and RATE_LIMIT_NOTICE is not None:
-            RATE_LIMIT_NOTICE(http_status=429, retry_delay_seconds=delay)
+        if delay > 0 and http_status in RATE_LIMIT_STATUSES and RATE_LIMIT_NOTICE is not None:
+            RATE_LIMIT_NOTICE(http_status=http_status, retry_delay_seconds=delay)
         _wait_interruptibly(capture, delay)
         if deadline is None or time.monotonic() < deadline:
             return True
@@ -2902,7 +2907,7 @@ _CONNECTION_TRANSIENT_TYPES = frozenset({
     "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "RemoteDisconnected"})
 _TLS_PERMANENT_MARKERS = ("certificate verify failed", "certificate_verify_failed",
                           "hostname mismatch", "wrong version number")
-_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504})
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504, 529})
 
 
 def _wire_failure_class(exc: BaseException, *, http_status: int | None,
@@ -4695,7 +4700,7 @@ class RequestCapture:
                     learn_context_limit(
                         self.journal, endpoint, str(body.get("model") or ""), key,
                         reported_context_limit(server_error_body))
-                rejected_429 = http_status == 429
+                rejected_429 = http_status in RATE_LIMIT_STATUSES
                 rate_limited = rejected_429 and capacity_reason is None
                 model_format_failure = (
                     not rate_limited and matched_reason == LLAMA_FORMAT_FAILURE_REASON)
@@ -5279,7 +5284,7 @@ class RequestCapture:
                             "provider_rate_limited",
                             producer="kernel_measurement", fact_owner="HOST",
                             request_id=self.request_id, step=self.step,
-                            transport_attempt=attempt + 1, http_status=429,
+                            transport_attempt=attempt + 1, http_status=http_status,
                             retry_delay_seconds=delay,
                             **({"retry_after_s": retry_after_s}
                                if retry_after_s is not None else {}),
@@ -5288,7 +5293,7 @@ class RequestCapture:
                             retry_scheduled=True, dispatch=False,
                         )
                         if RATE_LIMIT_NOTICE is not None:
-                            RATE_LIMIT_NOTICE(http_status=429, retry_delay_seconds=delay)
+                            RATE_LIMIT_NOTICE(http_status=http_status, retry_delay_seconds=delay)
                     if ttft_retry:
                         ttft_retry_count += 1
                     self.journal.emit(
@@ -5400,7 +5405,7 @@ class RequestCapture:
                         server_error=server_error_body,
                         attempt_reasons=attempt_reasons,
                         quota_exhausted=quota_exhausted,
-                        retry_after_s=retry_after_s) from exc
+                        retry_after_s=retry_after_s, http_status=http_status) from exc
                 raise _transport_error_class(relay_error)(
                     attempts=attempt + 1, error_type=error_type,
                     http_status=http_status, relay_error=relay_error,

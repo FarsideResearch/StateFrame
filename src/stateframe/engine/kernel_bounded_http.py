@@ -1765,8 +1765,8 @@ def _child() -> None:
         except urllib.error.HTTPError as error:
             attempt["http_status"] = error.code
             error.retry_after_s = _retry_after_seconds(error.headers.get("Retry-After"))
-            if error.code == 429:
-                # A 429's own diagnostic body is not a model response. Preserve a
+            if error.code in (429, 529):
+                # A 429/529's own diagnostic body is not a model response. Preserve a
                 # separately attached partial-response fact if a transport supplied one.
                 error.rate_limit_rejection = True
             try:
@@ -1776,7 +1776,7 @@ def _child() -> None:
             except Exception as body_error:
                 body_error.http_status = error.code
                 body_error.retry_after_s = error.retry_after_s
-                if error.code == 429:
+                if error.code in (429, 529):
                     body_error.rate_limit_rejection = True
                     body_error.response_bytes_received = (
                         getattr(body_error, "response_bytes_received", False) is True)

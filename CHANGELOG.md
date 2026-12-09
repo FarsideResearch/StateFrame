@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- HTTP 529 (provider overloaded) is now retried like a 429: the request was refused before any work, so it waits with the same bounded backoff (Retry-After honoured), is journaled as `provider_rate_limited` with `http_status` 529 and never counts as billed. A 529 used to end the run on its first occurrence.
 - The engine identity record (`.engine.identity.json`) is now published with the shared durable atomic writer (temporary file, fsync, rename, directory fsync) instead of a hand-rolled truncating open, so a scratch sweeper can never read a partially written identity.
 - A tilde `STATEFRAME_ENV_SEED_ROOT` no longer crashes the run or the scratch sweep when no home directory can be resolved: the seed store rejects the root (`env_seed_root_rejected`) and falls back to the run home, and the sweep reports the missing home directory with a clear error.
 - The required-floor exception for a frame ceiling now also works on endpoints with no tokenizer. A floor that fits the verified context but exceeds the ceiling's byte cap was being downgraded from a calibrated measurement to a byte bound and blocked; it now stays calibrated up to the floor's own byte room, passes the final frame and request-size checks at that same room, and optional content stays capped at the ceiling.

@@ -505,6 +505,39 @@ def test_explicit_attempt_cap_bounds_429_retries(monkeypatch, tmp_path, attempt_
 
 
 @pytest.mark.host_sandbox
+def test_overloaded_529_retries_like_a_rate_limit(monkeypatch, tmp_path):
+    """529 (provider overloaded) refuses before any work: same bounded backoff, never billed."""
+    monkeypatch.delenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", raising=False)
+    monkeypatch.setenv("STATEFRAME_TRANSPORT_BACKOFF_S", "0.001")
+    with _server(statuses=(529, 529, 200)) as (endpoint, received, _sent_at):
+        (response, _, _), events = _send(
+            tmp_path, endpoint, deadline=time.monotonic() + 60)
+
+    assert response["choices"][0]["message"]["content"] == "ok"
+    assert received == [WIRE] * 3
+    errors = [event for event in events if event["kind"] == "transport_error"]
+    assert [event["submission_state"] for event in errors] == ["rejected"] * 2
+    assert [event["usage_state"] for event in errors] == ["not_incurred"] * 2
+    assert [event["ordinary_attempt_count"] for event in errors] == [0, 0]
+    waits = [event for event in events if event["kind"] == "provider_rate_limited"]
+    assert [event["http_status"] for event in waits] == [529, 529]
+    assert not any(event.get("possible_double_bill") for event in events)
+
+
+@pytest.mark.host_sandbox
+def test_explicit_attempt_cap_bounds_529_retries_with_its_own_status(monkeypatch, tmp_path):
+    monkeypatch.setenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("STATEFRAME_TRANSPORT_BACKOFF_S", "0.001")
+    with _server(statuses=(529,) * 4) as (endpoint, received, _sent_at):
+        with pytest.raises(kernel_measurement.ProviderRateLimitError) as caught:
+            _send(tmp_path, endpoint, deadline=time.monotonic() + 60)
+
+    assert received == [WIRE] * 2
+    assert caught.value.http_status == 529
+    assert str(caught.value) == "provider rate limit (HTTP 529)"
+
+
+@pytest.mark.host_sandbox
 @pytest.mark.parametrize("typed_field", ["type", "code"])
 def test_typed_quota_429_stops_but_free_text_quota_retries(
         monkeypatch, tmp_path, typed_field):
@@ -780,7 +813,7 @@ def test_child_shows_each_rate_limit_wait_as_it_starts(monkeypatch, capsys):
 
 def test_retry_loop_calls_the_notice_before_it_waits():
     source = Path(kernel_measurement.__file__).read_text(encoding="utf-8")
-    notice = source.index("RATE_LIMIT_NOTICE(http_status=429")
+    notice = source.index("RATE_LIMIT_NOTICE(http_status=http_status")
     assert notice < source.index("_wait_interruptibly(self, delay)", notice)
 
 
