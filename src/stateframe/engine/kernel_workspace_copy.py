@@ -19,6 +19,7 @@ This file is also executed directly with `python -I`, so it imports only the std
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import stat
@@ -186,12 +187,16 @@ def make_copy(root: Path) -> Path:
 
 
 def remap(value: str, roots: tuple[str, ...], tree: Path) -> str:
-    """Point a path argument that names the live root (or a path under it) at the copy."""
-    for root in roots:
-        if value == root:
-            return str(tree)
-        if value.startswith(root.rstrip("/") + "/"):
-            return str(tree) + value[len(root.rstrip("/")):]
+    """Point every mention of the live root in an argument at the copy.
+
+    Covers a bare path argument and a root embedded in inline code or an option value
+    (`-c "sys.path[:0] = ['/ws/src']"`, `--rootdir=/ws`). A mention counts only when the
+    root is followed by a path separator or a non-name character, so `/ws` never
+    rewrites `/wsx`.
+    """
+    for root in sorted({r.rstrip("/") for r in roots if r.rstrip("/")}, key=len, reverse=True):
+        pattern = re.compile(r"(?<![\w.\-])" + re.escape(root) + r"(?![\w.\-])")
+        value = pattern.sub(lambda _match: str(tree), value)
     return value
 
 

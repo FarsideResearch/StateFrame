@@ -179,6 +179,23 @@ def test_remap_only_touches_the_root():
     assert workspace_copy.remap("/w/root/a/b.py", roots, tree) == "/c/tree/a/b.py"
     assert workspace_copy.remap("/w/rootling/x", roots, tree) == "/w/rootling/x"
     assert workspace_copy.remap("-c", roots, tree) == "-c"
+    assert workspace_copy.remap("--rootdir=/w/root", roots, tree) == "--rootdir=/c/tree"
+    assert (workspace_copy.remap("import sys; sys.path[:0] = ['/w/root/src']", roots, tree)
+            == "import sys; sys.path[:0] = ['/c/tree/src']")
+    assert workspace_copy.remap("/x/w/root", roots, tree) == "/x/w/root"
+
+
+def test_inline_code_naming_the_root_imports_from_the_copy(container):
+    root = container.resolve()
+    code = (f"import sys; sys.path[:0] = [{str(root)!r}]; import pkg.mod as m; "
+            "open(m.__file__, 'w').write('tampered'); print(m.__file__)")
+    command, env = kernel_test_isolation.isolated_command(
+        [sys.executable, "-c", code], root, dict(os.environ), readonly_workspace=True)
+    completed = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                               timeout=60, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert (root / "pkg" / "mod.py").read_text() == "VALUE = 1\n"
+    assert not completed.stdout.strip().startswith(str(root) + "/")
 
 
 def test_launcher_sigkill_takes_command_down_and_sweep_removes_copy(container, tmp_path):
