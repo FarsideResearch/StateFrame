@@ -283,3 +283,23 @@ def test_sandboxed_workspace_command_uses_the_copy_in_container_mode(container):
     assert completed.returncode == 0, completed.stderr
     assert (root / "pkg" / "mod.py").read_text() == "VALUE = 1\n"
     assert _copies() == []
+
+
+def test_impacted_suite_git_reads_see_the_repo_inside_the_copy(container):
+    from stateframe.engine import kernel_impacted_suite
+    root = container.resolve()
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    (root / "pkg" / "mod.py").write_text("VALUE = 2\n")
+    (root / "new.py").write_text("")
+    expected = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                              capture_output=True, text=True, check=True).stdout
+    status = kernel_impacted_suite._run_git(root, "status", "--porcelain")
+    listed = kernel_impacted_suite._run_git(root, "ls-files")
+    assert status.returncode == 0, status.stderr
+    assert status.stdout == expected and " M pkg/mod.py" in status.stdout
+    assert listed.stdout.split() == ["pkg/mod.py"]
+    # The read ran in a copy: the live index and tree are untouched, the copy is gone.
+    assert (root / "pkg" / "mod.py").read_text() == "VALUE = 2\n"
+    assert _copies() == []
