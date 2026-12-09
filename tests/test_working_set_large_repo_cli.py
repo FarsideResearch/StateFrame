@@ -159,6 +159,9 @@ def _script() -> Script:
             {"tool": "run_tests", "arguments": {"target": "tests/test_workspace_retry.py"}},
             {"tool": "done", "arguments": {"summary": "Forwarded the workspace retry limit."}},
         ]},
+        # The shipped profile refuses the first done of a run once while specification obligations
+        # are open (the scripted endpoint authors no witnesses); the next done always submits.
+        {"tool": "done", "arguments": {"summary": "Forwarded the workspace retry limit."}, "required": False},
     ]})
 
 
@@ -172,15 +175,6 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
     assert sum(RETRY_FIELD in path.read_text() for path in sources) >= 60
 
     run_dir = tmp_path / "run"
-    # Spec witnesses and the test maker add side calls with no wire record, and open obligations make
-    # the engine refuse the first done once. None of that is about working-set paging, so this case
-    # runs without them and every provider request stays a main turn.
-    from stateframe import profiles
-    profile = tmp_path / "profile.json"
-    settings = profiles.load(profiles.LOCAL)
-    settings["STATEFRAME_SPEC_WITNESSES"] = "off"
-    settings["STATEFRAME_TESTMAKER"] = "off"
-    profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": settings}))
     script = _script()
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("STATEFRAME_")}
@@ -196,8 +190,7 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
         # at base load and let the 160 s base idle window bound stalls.
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", TASK,
-             "--profile", "r2hc3", "--profile", str(profile),
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", sys.executable, "--no-run-env", "--quiet"],
             env=environment, run_dir=run_dir, expected_seconds=scaled(160))
     finally:
@@ -226,7 +219,10 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
                         and re.search(r"\b\w+=PARTIAL\b", event["closure_receipt"])]
     assert not partial_closures, (partial_closures, diag)
 
-    assert len(main_requests) == 3, diag
+    # Three working turns, plus one confirming done after the designed one-time open-obligation refusal.
+    refusals = sum(event.get("kind") == "done_refused_open_obligations" for event in events)
+    assert refusals <= 1, diag
+    assert len(main_requests) == 3 + refusals, diag
     script.assert_consumed()
     read_paths = {event["identity"]["path"] for event in events
                   if event.get("kind") == "read_result" and event.get("status") in {"OK", "PAGE"}}
@@ -240,8 +236,11 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
     budgets = {event["body_sha256"]: event["measurement"] for event in events
                if event.get("kind") == "request_budget_final_wire"
                and event.get("status") == "READY" and isinstance(event.get("measurement"), dict)}
-    assert len(wires) == len(script.requests), diag
-    for path, request in zip(wires, script.requests, strict=True):
+    # Side calls (witness authoring, obligation extraction) are priced separately; the working-set
+    # contract here covers the main requests, which are the ones that carry the agent's tool menu.
+    main_wires = [path for path in wires if json.loads(path.read_bytes()).get("parallel_tool_calls") is True]
+    assert len(main_wires) == len(main_requests), diag
+    for path, request in zip(main_wires, main_requests, strict=True):
         wire = path.read_bytes()
         assert json.loads(wire) == request, path.name
         digest = "sha256:" + hashlib.sha256(wire).hexdigest()
