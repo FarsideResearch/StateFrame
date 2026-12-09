@@ -32,6 +32,8 @@ HOSTED_DELTA = {
     # is resent (measured Flash p99 152 s, max 875 s over 5331 sends).
     "STATEFRAME_REMOTE_SILENCE_CAP_S": "900",
 }
+# Hosted-only switches added after the R1 gate run: in the delta, absent from its launch environment.
+HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S",)
 
 
 def _document(name: str) -> dict:
@@ -265,7 +267,10 @@ def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
                     **{key: (None, hosted[key]) for key in SWITCHES_ADDED_AFTER_GATE_RUN},
                     **{key: (reference["profile_switches"][key], None) for key in SWITCHES_REMOVED_AFTER_GATE_RUN}}, diff
     environment = reference["environment"]
-    assert {key: environment.get(key) for key in HOSTED_DELTA} == HOSTED_DELTA
+    launch_delta = {key: value for key, value in HOSTED_DELTA.items()
+                    if key not in HOSTED_DELTA_ADDED_AFTER_GATE_RUN}
+    assert {key: environment.get(key) for key in launch_delta} == launch_delta
+    assert not set(HOSTED_DELTA_ADDED_AFTER_GATE_RUN) & set(environment)
     # The added switches sit at the local profile's values.
     assert {key: hosted[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN} == {
         key: profiles.load("r2hc3")[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN}
