@@ -35,6 +35,7 @@ sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures" / "parallel"))
 
 from barrier_endpoint import BarrierEndpoint  # noqa: E402
 from e2e_support import install_startup_hook, start_cli, tool_step  # noqa: E402
+from _timeouts import scaled  # noqa: E402
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -47,7 +48,8 @@ WINDOWS = ((1, 1000), (1001, 2000), (2001, 2100))
 # Scripted reads are cut into chunks that fit one read-tool page without a char clip (a 1,000-line
 # read clips near 11.5K chars and the continuation is then not scripted). Coverage still targets WINDOWS.
 READ_CHUNK_LINES = 500
-_WATCHDOG_SECONDS = 90
+# Worker startup clones a run env (a full copy without reflink); scale with the suite load multiplier.
+_WATCHDOG_SECONDS = scaled(90)
 _AF_UNIX_PATH_MAX = 104  # Conservative sun_path size; includes the terminating NUL.
 _STARTUP_GATE_SOURCE = """from __future__ import annotations
 import os
