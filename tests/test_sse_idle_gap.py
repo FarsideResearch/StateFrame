@@ -176,7 +176,10 @@ def test_silence_before_any_frame_is_a_pre_response_retry(tmp_path, first):
     assert time.monotonic() - started < scaled(10)
     assert response["choices"][0]["message"]["content"] == "second"
     assert received == [WIRE, WIRE]
-    assert not [e for e in events if e.get("possible_double_bill")]
+    flagged = [e for e in events if e.get("possible_double_bill")]
+    # 0.12.8e: once reply bytes (headers) arrived, a strict resend is always journaled as
+    # possibly billed. With no reply bytes at all the pre-response retry carries no flag.
+    assert bool(flagged) is (first != ["silent"])
     errors = [e for e in events if e["kind"] == "transport_error"]
     assert [e["error_type"] for e in errors] == ["StreamIdleGap"]
 
