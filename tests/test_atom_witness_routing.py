@@ -302,7 +302,7 @@ def _wire_scenario(tmp_path, *extra_steps, profile_source=ROOT, profile_switches
         AUTHOR,
         *extra_steps,
         DONE,
-    ], starter="return a + b", obligations="off",
+    ], starter="return a + b",
        profile_source=profile_source, profile_switches=profile_switches)
 
 
@@ -394,7 +394,7 @@ def test_atoms_never_swallow_unbound_decoupled_witness_red(tmp_path, monkeypatch
         AUTHOR,
         _step("read", path="pkg/core.py"),
         DONE,
-    ], starter="return a + b", obligations="off")
+    ], starter="return a + b")
 
     trace = enginecheck.run(replace(scenario, switches={DECOUPLED: "on", SWITCH: "on"}), tmp_path / "atoms-on")
 
