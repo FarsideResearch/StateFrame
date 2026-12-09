@@ -73,7 +73,7 @@ def test_restore_preserves_an_admitted_ledger_without_a_new_sidecall(tmp_path):
 
     restored = react_repair._initialize_spec_obligations(
         {"_bridge_ordinary_brief": RETRY_TASK}, tmp_path, runtime,
-        unexpected_sidecall, enabled=True,
+        unexpected_sidecall,
     )
 
     assert runtime.spec_obligations is restored
@@ -113,6 +113,18 @@ def _run(tmp_path: Path, repo: Path, task: str, script: Script, *flags: str,
     return run_dir, summary
 
 
+def _eager_witness_profile(tmp_path: Path, **switches: str) -> Path:
+    """Shipped profile on the eager blind-witness path (no decoupled or executed witnesses)."""
+    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    profile["switches"]["STATEFRAME_WITNESS_DECOUPLED"] = "off"
+    profile["switches"]["STATEFRAME_WITNESS_EXECUTION"] = "off"
+    profile["switches"]["STATEFRAME_DECOMP_ATOMS"] = "off"
+    profile["switches"].update(switches)
+    path = tmp_path / "eager-witness.json"
+    path.write_text(json.dumps(profile))
+    return path
+
+
 def _sidecalls(script: Script) -> list[str]:
     return [
         body["tool_choice"]["function"]["name"] for body in script.requests
@@ -123,6 +135,7 @@ def _sidecalls(script: Script) -> list[str]:
 
 
 def _spec_tool_offered(script: Script) -> bool:
+    """The model never sees a requirement-ledger tool; requirements feed host witnesses only."""
     return any(tool.get("function", {}).get("name") == "obligations"
                for body in script.requests for tool in body.get("tools", []))
 
@@ -199,10 +212,7 @@ def _retry_script(*, spec: bool, read_first: tuple[str, ...] = ()) -> Script:
 def test_history_trim_preserves_task_after_spec_system_message(tmp_path):
     repo = tmp_path / "project"
     _retry_project(repo, pytest_checks=True)
-    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    profile["switches"]["REACT_TRIM"] = "6"
-    profile_path = tmp_path / "short-history.json"
-    profile_path.write_text(json.dumps(profile))
+    profile_path = _eager_witness_profile(tmp_path, REACT_TRIM="6")
     script = _retry_script(spec=True, read_first=("retry.py", "tests/test_retry.py"))
 
     _, summary = _run(tmp_path, repo, RETRY_TASK, script, "--profile", str(profile_path),
@@ -236,7 +246,8 @@ def test_witness_authoring_cannot_rebind_changed_product_source(tmp_path):
         "model": "scripted", "steps": _retry_script(spec=True).steps, "tokenize": {"mode": "ok"},
     })
     run_dir, summary = _run(
-        tmp_path, repo, RETRY_TASK, script, "--apply-changes", expected_success=False,
+        tmp_path, repo, RETRY_TASK, script, "--apply-changes",
+        "--profile", str(_eager_witness_profile(tmp_path)), expected_success=False,
     )
 
     assert summary["engine_terminal"]["error_message"] == "workspace changed during witness authoring"
@@ -274,13 +285,8 @@ def test_rejected_done_after_witness_quarantine_dispatches_a_new_request(tmp_pat
             "summary": "Correct conversion for all nonnegative delays.",
         }})
     script = Script({"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}})
-    flags = ["--apply-changes"]
-    if done_is_submit == "off":
-        profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
-        profile["switches"]["STATEFRAME_DONE_IS_SUBMIT"] = "off"
-        profile_path = tmp_path / "legacy.json"
-        profile_path.write_text(json.dumps(profile))
-        flags.extend(("--profile", str(profile_path)))
+    switches = {"STATEFRAME_DONE_IS_SUBMIT": "off"} if done_is_submit == "off" else {}
+    flags = ["--apply-changes", "--profile", str(_eager_witness_profile(tmp_path, **switches))]
 
     # The legacy control ends after the recovery edit and recheck. It does not
     # need a second completion attempt to prove the first refusal can continue.
@@ -330,7 +336,8 @@ def test_author_wire_uses_property_labels(tmp_path):
     )
     script = _retry_script(spec=True)
 
-    _run(tmp_path, repo, RETRY_TASK, script, "--apply-changes")
+    _run(tmp_path, repo, RETRY_TASK, script, "--apply-changes",
+         "--profile", str(_eager_witness_profile(tmp_path)))
 
     (author_request,) = (
         request for request in script.requests
@@ -357,17 +364,17 @@ def test_multiple_public_requirements_use_automatically_discovered_pytest(tmp_pa
     repo = tmp_path / "repo"
     _retry_project(repo, pytest_checks=True)
     script = _retry_script(spec=True)
-    flags = ["--apply-changes"]
+    flags = ["--apply-changes", "--profile", str(_eager_witness_profile(tmp_path))]
     if explicit_on:
         config = tmp_path / "user.toml"
-        config.write_text("[checks]\nspec_obligations = true\nspec_witnesses = true\n")
+        config.write_text("[checks]\nspec_witnesses = true\n")
         config.chmod(0o600)
         flags.extend(("--config", str(config)))
 
     run_dir, summary = _run(tmp_path, repo, RETRY_TASK, script, *flags)
 
     assert _sidecalls(script) == ["spec_obligations_answer", "decide2_answer"]
-    assert _spec_tool_offered(script)
+    assert not _spec_tool_offered(script)
     assert "retry.py" in summary["applied_in_place"]
     assert summary["product_files_changed"] == ["retry.py"]
     assert NEW_RETURN in (repo / "retry.py").read_text()
@@ -379,11 +386,6 @@ def test_multiple_public_requirements_use_automatically_discovered_pytest(tmp_pa
         "O2": "tests/_witness/test_W_O2.py",
     }
     assert all(len(event["sha256"]) == 64 for event in authored)
-    reports = [event["report"] for event in events if event.get("kind") == "spec_obligations_final_report"]
-    assert reports
-    assert {key: row["status"] for key, row in reports[-1]["witnesses"].items()} == {
-        "O1": "passed", "O2": "passed",
-    }
 
 
 @pytest.mark.host_sandbox

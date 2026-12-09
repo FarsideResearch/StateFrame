@@ -4,8 +4,6 @@ from __future__ import annotations
 import json
 import math
 
-import pytest
-
 from stateframe.engine import kernel_spec_obligations as spec
 
 
@@ -34,14 +32,6 @@ def _row(
         "depends_on": list(depends_on),
         "files": list(files),
     }
-
-
-def test_enabled_is_default_off_and_reads_the_requested_switch() -> None:
-    assert spec.enabled({}) is False
-    assert spec.enabled({"STATEFRAME_SPEC_OBLIGATIONS": "on"}) is True
-    assert spec.enabled({"STATEFRAME_SPEC_OBLIGATIONS": "OFF"}) is False
-    with pytest.raises(ValueError, match="STATEFRAME_SPEC_OBLIGATIONS"):
-        spec.enabled({"STATEFRAME_SPEC_OBLIGATIONS": "sometimes"})
 
 
 def test_parse_keeps_dependencies_and_files_and_round_trips() -> None:

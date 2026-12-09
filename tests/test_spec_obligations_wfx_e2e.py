@@ -238,7 +238,6 @@ def _run_live(
     with monkeypatch.context() as patch:
         patch.setenv("HOME", str(home))
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
-        patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
         # Keep the script's interleaved author and solver turns.
         patch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "1")
@@ -410,23 +409,6 @@ def test_live_work_authors_reports_drops_and_requires_real_witness_receipts(
     )
     assert capacity_drop["reason"] == "ENOSPC"
     assert capacity_drop["detail"] == "workspace_copy_failed:ENOSPC"
-
-    merge_index = next(
-        index for index, event in enumerate(blocked.events)
-        if event.get("kind") == "spec_obligation_witness_triage_merged"
-    )
-    report_index = next(
-        index for index, event in enumerate(blocked.events)
-        if event.get("kind") == "spec_obligations_final_report"
-    )
-    assert merge_index < report_index, "triage must be merged before the final obligation report"
-    report = blocked.events[report_index]["report"]
-    assert isinstance(report, Mapping)
-    witnesses = report["witnesses"]
-    assert isinstance(witnesses, Mapping)
-    assert witnesses["O1"]["status"] == "witness dropped (setup)"
-    assert witnesses["O2"]["status"] == "witness dropped (capacity)"
-    assert witnesses["O3"]["status"] == "passed"
 
     green = _run_live(
         tmp_path,

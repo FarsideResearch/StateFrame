@@ -1,4 +1,4 @@
-"""Regression coverage for witness triage in the emitted obligation report."""
+"""Regression coverage for witness triage and quarantine."""
 from __future__ import annotations
 
 import ast
@@ -12,7 +12,6 @@ from kernel_live_projection import WorkspaceViewStore
 from kernel_request_reprepare import PreparationInput, RequestPreparationContractError
 
 from stateframe.engine import kernel_blind_witness as witness
-from stateframe.engine.kernel_obligation_ledger import Ledger
 from stateframe.engine.probes import react_repair
 
 
@@ -184,7 +183,7 @@ def _calls_named(node: ast.AST, name: str) -> list[ast.Call]:
     return sorted(calls, key=lambda call: call.lineno)
 
 
-def test_live_react_repair_triages_before_the_report_emitting_gate() -> None:
+def test_live_react_repair_triages_before_the_completion_gates() -> None:
     tree = ast.parse(Path(react_repair.__file__).read_text(encoding="utf-8"))
     work = _function(tree, "work")
     triage_completion = _function(tree, "_triage_blind_witness_completion")
@@ -194,46 +193,16 @@ def test_live_react_repair_triages_before_the_report_emitting_gate() -> None:
     assert len(triage_calls) == len(witness_gate_calls) == 1
     assert triage_calls[0].lineno < witness_gate_calls[0].lineno
 
-    # `done` submission and ordinary completion share the helper, but each must
-    # triage before its own obligation gate can emit a final report.
+    # `done` submission and ordinary completion share the helper; the ordinary
+    # completion site must triage before the in-world oracle gate runs.
     completion_sites = _calls_named(work, "_triage_blind_witness_completion")
     obligation_gates = _calls_named(work, "inworld_obligation_gate")
-    assert len(completion_sites) == len(obligation_gates) == 2
-    for completion, obligation_gate in zip(completion_sites, obligation_gates):
-        assert completion.lineno < obligation_gate.lineno
-        assert any(
-            keyword.arg == "witness_result"
-            and isinstance(keyword.value, ast.Name)
-            and keyword.value.id == "_witness_result"
-            for keyword in obligation_gate.keywords
-        )
-
-    live_gate = _function(tree, "inworld_obligation_gate")
-    spec_gate_calls = _calls_named(live_gate, "_spec_obligation_done_gate")
-    assert len(spec_gate_calls) == 1
-    assert any(
-        keyword.arg == "witness_result"
-        and isinstance(keyword.value, ast.Name)
-        and keyword.value.id == "witness_result"
-        for keyword in spec_gate_calls[0].keywords
-    )
-
-    spec_gate = _function(tree, "_spec_obligation_done_gate")
-    report_calls = [
-        call for call in _calls_named(spec_gate, "final_report")
-        if len(call.args) == 1
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == "witness_result"
-    ]
-    report_emissions = _calls_named(spec_gate, "emit_final_report")
-    assert len(report_calls) == len(report_emissions) == 2
-    assert all(
-        report.lineno < emission.lineno
-        for report, emission in zip(report_calls, report_emissions)
-    )
+    assert len(completion_sites) == 2
+    assert len(obligation_gates) == 1
+    assert completion_sites[-1].lineno < obligation_gates[0].lineno
 
 
-def test_setup_dropped_witness_is_in_emitted_live_obligation_report(
+def test_setup_dropped_witness_is_journaled_and_does_not_block_the_witness_gate(
     tmp_path: Path, monkeypatch,
 ) -> None:
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
@@ -285,26 +254,7 @@ def test_setup_dropped_witness_is_in_emitted_live_obligation_report(
     assert triage_result["dropped_invalid"] == ["O1"]
     assert witness.witness_gate(run_state, triage_result["receipts"]) == (True, (), "")
 
-    ledger = Ledger([obligation], journal=journal, repo_root=root)
-    gate_state: dict[str, object] = {}
-    decisions = [
-        react_repair.inworld_obligation_gate(
-            {}, (), (), spec_enabled=True, spec_ledger=ledger,
-            spec_gate_state=gate_state, journal=journal, witness_result=triage_result,
-        )
-        for _ in range(4)
-    ]
-
-    assert [allowed for allowed, _ in decisions] == [False, False, False, True]
     event_kinds = [kind for kind, _ in journal.events]
-    dropped_index = event_kinds.index("blind_witness_dropped")
-    merged_index = event_kinds.index("spec_obligation_witness_triage_merged")
-    report_index = event_kinds.index("spec_obligations_final_report")
-    assert dropped_index < merged_index < report_index
-    merged_event = journal.events[merged_index][1]
-    assert merged_event["statuses"]["O1"] == "witness dropped (setup)"
-    report_event = next(
-        fields for kind, fields in journal.events if kind == "spec_obligations_final_report")
-    report = report_event["report"]
-    assert report["UNMET"] == ["O1"]
-    assert report["witnesses"]["O1"]["status"] == "witness dropped (setup)"
+    assert "blind_witness_dropped" in event_kinds
+    dropped = next(fields for kind, fields in journal.events if kind == "blind_witness_dropped")
+    assert dropped["id"] == "O1" and dropped["reason"] == "setup"
