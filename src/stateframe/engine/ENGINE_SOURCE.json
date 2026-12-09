@@ -1,6 +1,6 @@
 {
  "dropped_lab_only": 1,
- "file_count": 974,
+ "file_count": 975,
  "files": {
   "architecture/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "architecture/domain_ids.py": "b0aefd60ec4b876a45ff77f2badfdf12a4902af02cbb6506398b46da368106fd",
@@ -554,6 +554,7 @@
   "kernel_prompt_cache.py": "ceb72b32e1d3a3e20b1a1959138c7a05b327ab4a65c3f617a8e4d10e44503927",
   "kernel_prompt_compact.py": "c6abe9d2dc30d4596504b10c3a6a15d95528eb20b0ee0c4d779264b7c241b222",
   "kernel_prompt_diet.py": "2a6b92a75df5a492b4bc380a6ee825d0f60e10bbca36ec7512960a4a73ff60a5",
+  "kernel_protected_test_hint.py": "65dfd23df7c5aa2fe15031edfce4954a1b1591d7a73915dca8af664bab30dc81",
   "kernel_protocol_spec.py": "edd68a272468332a01f9f03c02794a57754eb433e4234d47a218b7c0cf3d24ff",
   "kernel_provability.py": "28eec412421d66336a438feefcddae222082a9136f8b0e578f1f87db1f5d1285",
   "kernel_provider_adapter.py": "3ff16422a4cb0ee94444f303b3b0e9b3c8e99777d9256aa0a1793297c966c060",
@@ -919,7 +920,7 @@
   "probes/apply_corpus_fixes.py": "44c2d38791ee1d9324ad0e5bc220c14f5f575df376d52cffb5aa2e83674d7076",
   "probes/decoy_tools.py": "102f095ec4ec03373e3bd8d1ec4bfa67f6d095e287fe391cf4c903245fc2e529",
   "probes/history_compaction.py": "423365f33df49742af49bee817f9f411584f9cd3020822a7d9bc59a25c50e235",
-  "probes/react_repair.py": "85dc958216c82095375740319d28965df5f9bd30865ca45acf2ae71af401bd49",
+  "probes/react_repair.py": "9c9a9d83cbb4a6e3cf82f2f9f823b4d6dba42c0e6a3d4f53269f6cdf9847d5e9",
   "probes/real_repo_baseline.py": "e5474bf573e352c30a7627eef40b9c662d5e9f4a30767f1826b5ee1602a1851f",
   "probes/real_repo_baseline_v2.py": "a277bd3a8960063f19ebdaab112238cd708ed5a11617c131812dd04170af8b74",
   "probes/real_repo_baseline_v3.py": "c8f74af1ee88df6e70661ed87071610682f0aeaa9497b3f15a15d4dc281bfad6",
@@ -930,7 +931,7 @@
   "protected_tree_guard.py": "e854631fef2b5ea969128d810590fee2459c6ced911ff6ca6ff6aa279f3ab68b",
   "realtask_benchmark.py": "76bb5bca535d77fc6fb2b07409265bb56228b0cf0a7d7cd55592a2e6b329d328",
   "realtask_worker_receipts.py": "7f358362d2b839957f2541961ce11b6e65bcb26fa60e5f3d28de22144d47421f",
-  "release-manifest.json": "1703a596f51eb1f1585504dff8c2a60e90ee89fe360f35d40024d8720d077839",
+  "release-manifest.json": "bac35367ca9bbcaf18227e6578f31a34f99b0c5684093267c2f26a3a6b41a913",
   "repo_intel_core/__init__.py": "bec64b1a78edf7b15926245f1051f7cf0171e79f126467874208f464de8f324e",
   "repo_intel_core/background.py": "0bf87ace08aefd8b80c1ff1ef5f268df6242cede454988b25940edce5ec5b61e",
   "repo_intel_core/call_graph.py": "16f6908e7043c60acf82229294a3745b4563904ce19dec1956ae8ab1460c79b3",
@@ -948,7 +949,7 @@
   "spec_exec.py": "0a80d5488bc812718b4608e086c12c1b8999604cd075f01217eb9bf172424768",
   "swarm/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "swarm/client2.py": "1c029057700204299d1898b70a905714046f8abb987a62c16a46834b4609b35c",
-  "switch-registry.json": "df22369dce19fea646589bd9465fe7558b9cafdedbf230be2d585d668a653407",
+  "switch-registry.json": "118423cce15d1c8c0aeb480b8c5bd34f00f3b2dddab6c974a054f37eeaac22c6",
   "symbol_registry.py": "b03fed71ae8c40c9e4ea51a01f4393105ddcc64cbf197d0a0fbddfc997f0a6e3",
   "sys1/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "sys1/adapter.py": "633e61b3fcd43dc6a07d628a3c8eb4d4d1e54e53de078cbe9dd74ed677847ab1",
@@ -4910,7 +4911,7 @@
  "release_listed_but_absent_in_source": [],
  "release_manifest": "37f11a29d4ceccbc5ea3aa95d1e60249e41b93974fe1da74e347ccfad28f1374",
  "schema": "stateframe-engine-source/1",
- "shipped_hash": "e5165da98a1d1da23479cefb65c64d5cda354c80853130859c860e6062181df3",
+ "shipped_hash": "f4e18e260bf4b0bdbfc35b6f3536f9af2ad2034fbea22e0066b2663345ee96ac",
  "source_hash": "1a75f27c6197deed9df5acd441902846aced5fd358729dab308577e184a077c4",
  "source_tree": "37f11a29d4ceccbc5ea3aa95d1e60249e41b93974fe1da74e347ccfad28f1374"
 }

@@ -1622,12 +1622,15 @@ def _apply_revision_bound_insertion(
         path: pathlib.Path, new_str: str, target_ref: object, *,
         root: pathlib.Path, protected_paths: Sequence[object] = (),
         check_refs: Sequence[object] = (), public_brief: object = None,
-        model_read_revisions=None) -> str:
+        model_read_revisions=None, protected_hint_seen: set[str] | None = None) -> str:
     """Apply one host-issued module-boundary insertion without fuzzy matching."""
     if not isinstance(new_str, str) or not new_str.strip():
         return "insert_before REJECTED: new_str must contain authored source"
     if protected_test_path(path, protected_paths):
-        return "insert_before REJECTED: protected public test paths are immutable"
+        from kernel_protected_test_hint import with_first_refusal_hint
+        return with_first_refusal_hint(
+            "insert_before REJECTED: protected public test paths are immutable",
+            protected_hint_seen, path)
     try:
         from kernel_revision_bound_edit import EditAuthority, EditPlan, EditPlanError, compose_candidate
         if hasattr(target_ref, "to_dict"):
@@ -12518,6 +12521,8 @@ def work(d, *, resume=None):
                           {str(p) for p in root.rglob("test_*.py")} |
                           {str(p) for p in root.rglob("conftest.py")} |
                           {str(root / p) for p in d.get("public_check_paths", ())})
+        # Paths whose first protected-test refusal already carried the alternative hint (once per run).
+        protected_hint_seen: set[str] = set()
         _collection_guarded = (d.get("runner_kind", "pytest") == "pytest"
                                and d.get("protect_tests", "all") in {"task", "all"})
         _collection_plugins = ()
@@ -20476,7 +20481,10 @@ def work(d, *, resume=None):
                             and _hook_wiring_for_run.protected(_ep_path)):
                         return "REFUSED HOOK_FILE: hook definition or bundled input is read-only"
                     if protected_test_path(_ep_path, baseline_tests):
-                        return "NOT_EDITABLE: protected public test paths are immutable"
+                        from kernel_protected_test_hint import with_first_refusal_hint
+                        return with_first_refusal_hint(
+                            "NOT_EDITABLE: protected public test paths are immutable",
+                            protected_hint_seen, _ep_path)
                     if multifile:
                         _scope_widen(relative)
                     if _outside_edit_scope(relative):
@@ -20596,10 +20604,12 @@ def work(d, *, resume=None):
                         try:
                             _batch_path = resolve_tool_path(root, _batch_raw_path)
                             if protected_test_path(_batch_path, baseline_tests):
-                                _batch_reason = (
+                                from kernel_protected_test_hint import with_first_refusal_hint
+                                _batch_reason = with_first_refusal_hint(
                                     "NOT_EDITABLE: protected public test paths are immutable"
                                     if _edit_scope_widen_enabled() else
-                                    "protected public test paths are immutable")
+                                    "protected public test paths are immutable",
+                                    protected_hint_seen, _batch_path)
                             else:
                                 _batch_reason = model_read_revisions.refusal(
                                     root, _batch_path, operation="str_replace")
@@ -20787,7 +20797,8 @@ def work(d, *, resume=None):
                                 protected_paths=baseline_tests,
                                 check_refs=tool_insert_args.get("check_refs", ()),
                                 public_brief=_task_public_brief(d),
-                                model_read_revisions=model_read_revisions)
+                                model_read_revisions=model_read_revisions,
+                                protected_hint_seen=protected_hint_seen)
                     from kernel_action_identity import canonical_edit
                     _insert_attempt = canonical_edit(
                         bolt, p, dialect="insert_before", old="",
