@@ -572,10 +572,6 @@ SAFE_TAIL = frozenset({
     # Stream ended without a usage chunk: the spend is recorded as unknown, never zero. Audit only
     # (dispatch=False); calibration and budgets re-derive from the request body and later samples.
     "provider_usage_unknown",
-    # Host-side unit accounting facts journalled just before parallel_unit_terminal. They are
-    # derived from the unit's on-disk receipts (log truncations, killed sends), carry no authority,
-    # and no reader replays them; started/salvaged/terminal stay DOCUMENTED_REJECT for reconcile.
-    "parallel_unit_log_truncated", "parallel_unit_send_killed",
 }) | _CAPACITY_SAFE_TAIL
 CHALLENGE_BUDGET_SAFE_TAIL = frozenset({
     "challenge_budget_state", "done_challenge_once", "done_challenge_overridden",
@@ -1175,6 +1171,12 @@ DOCUMENTED_REJECT.update({
     ),
     "parallel_unit_salvaged": (
         "A salvaged subframe candidate is parent-call evidence that only the parallel host reconciles."
+    ),
+    "parallel_unit_log_truncated": (
+        "Subframe unit accounting is journaled only as the unit ends; only the parallel host reconciles it."
+    ),
+    "parallel_unit_send_killed": (
+        "A killed subframe send is unit accounting that only the parallel host reconciles, not tail restore."
     ),
     "parallel_unit_started": (
         "A started subframe unit is a live child whose state only the parallel host reconciles."
