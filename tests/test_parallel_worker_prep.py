@@ -64,24 +64,21 @@ _INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
 
 # Intended run-spec changes since the pinned release, applied to the released spec only when it is
 # compared with the candidate's. A "removed" row drops the named keys wherever they occur in the
-# released spec; an "added" row copies the candidate's value for the named keys into the released
-# spec at the same place. Each row names its commit and must match at least once; clear the list
+# released spec. Each row names its commit and must match at least once; clear the list
 # whenever the pin moves to a newer release.
 _INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = (
     # ee3ef58b: deleted the plan-observation, spec-obligations and convergence-observer settings.
     ("ee3ef58b", "removed", frozenset({
         "plan_observation_reasoning_budget_tokens", "estimate_planning_evidence_value",
         "spec_obligations", "convergence_observer", "convergence_observer_n"})),
-    # 493e3fea: streamed hosted requests end a dead stream on an idle gap.
-    ("493e3fea", "added", frozenset({"remote_idle_gap_s"})),
 )
 
 
-def _apply_intended_spec_changes(released: dict, candidate: dict) -> dict:
+def _apply_intended_spec_changes(released: dict) -> dict:
     """Return the released spec with the intended changes applied; fail on a stale row."""
     used = {commit: 0 for commit, _, _ in _INTENDED_SPEC_CHANGES}
 
-    def walk(old: object, new: object) -> object:
+    def walk(old: object) -> object:
         if not isinstance(old, dict):
             return old
         out = {}
@@ -91,16 +88,10 @@ def _apply_intended_spec_changes(released: dict, candidate: dict) -> dict:
                 for commit in dropped:
                     used[commit] += 1
                 continue
-            out[key] = walk(value, new.get(key) if isinstance(new, dict) else None)
-        if isinstance(new, dict):
-            for commit, kind, keys in _INTENDED_SPEC_CHANGES:
-                for key in keys:
-                    if kind == "added" and key in new and key not in out:
-                        out[key] = new[key]
-                        used[commit] += 1
+            out[key] = walk(value)
         return out
 
-    result = walk(released, candidate)
+    result = walk(released)
     stale = sorted(commit for commit, count in used.items() if not count)
     assert not stale, f"intended run-spec change rows never matched: {stale}"
     assert isinstance(result, dict)
@@ -2265,7 +2256,7 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     expected_spec = {**old_spec_a, "engine_source": candidate_build,
                      "environment": expected_environment, "environment_sources": expected_sources,
                      "provider_capabilities": expected_capabilities}
-    expected_spec = _apply_intended_spec_changes(expected_spec, new_spec)
+    expected_spec = _apply_intended_spec_changes(expected_spec)
     _assert_default_off_spec_parity(expected_spec, new_spec, old_a, endpoint_a, new_run, new_endpoint)
 
     planted_extra = {**new_spec, "planted_unexpected_spec_key": "must fail parity"}
@@ -2318,9 +2309,7 @@ def test_intended_wire_changes_rewrite_released_side_and_refuse_stale_rows(tmp_p
 
 
 def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows():
-    released = {"reasoning_budgets": {"plan_observation_reasoning_budget_tokens": 4, "plain": 1},
-                "settings": {"remote": {}}}
-    candidate = {"reasoning_budgets": {"plain": 1}, "settings": {"remote": {"remote_idle_gap_s": 120}}}
-    assert _apply_intended_spec_changes(released, candidate) == candidate
+    released = {"reasoning_budgets": {"plan_observation_reasoning_budget_tokens": 4, "plain": 1}}
+    assert _apply_intended_spec_changes(released) == {"reasoning_budgets": {"plain": 1}}
     with pytest.raises(AssertionError, match="ee3ef58b"):
-        _apply_intended_spec_changes({"settings": {"remote": {}}}, candidate)
+        _apply_intended_spec_changes({"reasoning_budgets": {"plain": 1}})
