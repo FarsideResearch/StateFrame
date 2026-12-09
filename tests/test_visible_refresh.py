@@ -970,6 +970,24 @@ def test_visible_cue_round_trips_final_cache_layout(queued_cue_request):
     assert semantic_messages(projected) == rows
 
 
+def test_visible_cue_is_placed_after_the_frame_tail(queued_cue_request):
+    from test_final_cache_layout import _body
+
+    capture, runtime, _, cue = queued_cue_request
+    rows = _body(exchange=True)["messages"]
+    suffix = [{"role": "user", "content": "Latest input."}]
+    rows[-3:-3] = suffix
+    capture._framefit5_newest_user_suffix = tuple(suffix)
+    before = list(rows)
+
+    assert kernel_visible_refresh.append_pending_cues(rows, runtime, request_id=capture.request_id)
+    # The cue is appended at the very end, after the frame tail, never in
+    # front of the newest user turn.
+    assert rows == [*before, cue]
+    assert rows.index(cue) > rows.index(suffix[0])
+    assert rows[-2] == before[-1]
+
+
 @pytest.mark.parametrize("stale", ["changed", "missing", "missing-cue-shaped"])
 def test_visible_cue_cannot_fill_a_stale_captured_suffix(queued_cue_request, stale):
     from kernel_final_wire_allocation import build_qualified_request
