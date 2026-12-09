@@ -18,6 +18,8 @@ import kernel_test_python
 from test_final_delivery_import_e2e import _GuardRuntime, _check_tree
 
 
+# Windows are a few seconds so a loaded host (load 200+) cannot stall the gaps
+# between real module starts, while the hung module sleeps far longer.
 @pytest.fixture
 def direct_child(monkeypatch):
     """Run the check child unsandboxed with this interpreter; the logic under test is the parent."""
@@ -57,15 +59,15 @@ def test_slow_walk_that_keeps_progressing_passes_under_a_tiny_idle_budget(
     runtime, package = _runtime(tmp_path, "step_0")
     for index in range(6):
         (package / f"step_{index}.py").write_text(
-            "import time\ntime.sleep(0.4)\n", encoding="utf-8")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "1.5")
+            "import time\ntime.sleep(0.8)\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "3")
 
     started = time.monotonic()
     outcome = final_delivery._run_product_check(runtime)
     elapsed = time.monotonic() - started
 
     # The walk outlasts the idle window several times over but never idles that long.
-    assert elapsed > 2.4, elapsed
+    assert elapsed > 4.8, elapsed
     assert outcome["status"] == "passed", outcome
     assert _events(runtime, "final_delivery_import_timeout") == []
 
@@ -74,21 +76,21 @@ def test_hung_module_times_out_on_the_idle_window_and_is_journaled(
         tmp_path, monkeypatch, direct_child):
     runtime, package = _runtime(tmp_path, "hung")
     (package / "hung.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
 
     started = time.monotonic()
     outcome = final_delivery._run_product_check(runtime)
     elapsed = time.monotonic() - started
 
-    assert elapsed < 15, elapsed
+    assert elapsed < 30, elapsed
     assert outcome["status"] == "timeout", outcome
     assert outcome["failing_module"] == "stateframe.hung"
-    assert outcome["error"] == "import of stateframe.hung made no progress for 0.5 s"
+    assert outcome["error"] == "import of stateframe.hung made no progress for 2 s"
     [event] = _events(runtime, "final_delivery_import_timeout")
     assert event["failing_module"] == "stateframe.hung"
     assert event["reason"] == "no_progress"
-    assert event["idle_budget_s"] == 0.5
-    assert event["elapsed_s"] >= 0.5
+    assert event["idle_budget_s"] == 2.0
+    assert event["elapsed_s"] >= 2.0
     assert "load_1m" in event
 
 
@@ -96,7 +98,7 @@ def test_hung_module_before_done_is_a_model_visible_red(
         tmp_path, monkeypatch, direct_child, restores):
     runtime, package = _runtime(tmp_path, "hung")
     (package / "hung.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
 
     final_delivery.observe_closed_action(runtime, {
         "step": 1, "tool": "str_replace", "result": "APPLIED",
@@ -107,7 +109,7 @@ def test_hung_module_before_done_is_a_model_visible_red(
 
     assert len(messages) == 1, messages
     assert "stateframe.hung" in messages[0]["content"]
-    assert "import of stateframe.hung made no progress for 0.5 s" in messages[0]["content"]
+    assert "import of stateframe.hung made no progress for 2 s" in messages[0]["content"]
     assert restores == []
 
 
@@ -116,7 +118,7 @@ def test_hung_module_at_submission_is_inconclusive_and_delivers_without_restore(
     runtime, package = _runtime(tmp_path, "hung")
     hung = package / "hung.py"
     hung.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
 
     assert final_delivery.prepare_submission(runtime) is False
     final_delivery.finalize_delivery(runtime, {"result": "DONE"}, None)
@@ -126,13 +128,13 @@ def test_hung_module_at_submission_is_inconclusive_and_delivers_without_restore(
     [inconclusive] = _events(runtime, "final_delivery_import_inconclusive")
     assert inconclusive["failing_module"] == "stateframe.hung"
     assert inconclusive["action"] == "deliver_as_is"
-    assert inconclusive["idle_budget_s"] == 0.5
+    assert inconclusive["idle_budget_s"] == 2.0
     [receipt] = _events(runtime, "final_delivery_import")
     assert receipt["status"] == "check_inconclusive"
     assert receipt["action"] == "deliver_as_is"
     assert receipt["failing_module"] == "stateframe.hung"
-    assert receipt["elapsed_s"] >= 0.5
-    assert receipt["idle_budget_s"] == 0.5
+    assert receipt["elapsed_s"] >= 2.0
+    assert receipt["idle_budget_s"] == 2.0
 
 
 def test_real_import_error_at_submission_still_restores(

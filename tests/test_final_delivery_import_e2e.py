@@ -813,14 +813,14 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
     root = tmp_path / "repo"
     package, _import_root = _check_tree(root)
     slow_module = package / "sleeping.py"
-    slow_module.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    slow_module.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
     runtime = _GuardRuntime(
         root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl",
         {"entry": {"path": "src/stateframe/sleeping.py"},
          "test_file_paths": [],
     })
     monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.4")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
     original_check = final_delivery._run_product_check
     check_calls = 0
 
@@ -837,11 +837,11 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
     elapsed = time.monotonic() - started
 
     state = final_delivery._state(runtime)
-    assert elapsed < 2.0, f"import timeout was not bounded: {elapsed:.2f}s"
+    assert elapsed < 20.0, f"import timeout was not bounded: {elapsed:.2f}s"
     assert state["timed_out"] is True
     assert state["latest_failure"]["failing_module"] == "stateframe.sleeping"
     # A hung module before done is a red the model can repair.
-    assert "import of stateframe.sleeping made no progress for 0.4 s" in state["notice_pending"]
+    assert "import of stateframe.sleeping made no progress for 2 s" in state["notice_pending"]
     assert state["repair_step"] == 2
 
     final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
