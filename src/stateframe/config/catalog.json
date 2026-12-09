@@ -25205,6 +25205,28 @@
     "cost_note": ""
   },
   {
+    "key": "remote_request_timeout_s",
+    "env": "STATEFRAME_REMOTE_REQUEST_TIMEOUT_S",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "float",
+    "choices": [],
+    "default": 900.0,
+    "meaning": "Hosted request silence limit seconds",
+    "help": "A request to a non-local endpoint that gets no reply within this many seconds is cancelled and resent once through the transport retry. 0 or off keeps only the general request limits. Local servers are never affected.",
+    "class": "internal",
+    "status": "on",
+    "reason": "Used by run internals or controlled integrations.",
+    "flip_release": null,
+    "since": "0.12.8",
+    "needs": [],
+    "section": 2,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "turn0_persist",
     "env": "STATEFRAME_TURN0_PERSIST",
     "cli": null,

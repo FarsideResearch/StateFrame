@@ -394,3 +394,106 @@ def test_child_reported_dns_failure_is_retried(monkeypatch, tmp_path):
     (response, _, _), _events = _send(tmp_path, ENDPOINT, dialect="openai-strict")
     assert response["choices"][0]["message"]["content"] == "second"
     assert wires == [WIRE, WIRE]
+
+
+@contextmanager
+def _silent_server(silent_posts):
+    """Read each POST fully, stay silent on the first `silent_posts`, then answer REPLY."""
+    received: list[bytes] = []
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if len(received) <= silent_posts:
+                release.wait(scaled(30))
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(REPLY)))
+            self.end_headers()
+            self.wfile.write(REPLY)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1/chat/completions", received
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=scaled(5))
+
+
+def _send_remote_capped(tmp_path, endpoint, *, dialect, cap):
+    """What send() passes for a hosted endpoint: timeouts clamped to the remote cap."""
+    journal = kernel_measurement.AuditJournal(tmp_path, "transport-silent", {})
+    capture = kernel_measurement.RequestCapture(journal, 1, "snapshot")
+    try:
+        result = capture._send_transport_with_retries(
+            BODY, WIRE, endpoint, "", admission=None, socket_timeout=cap,
+            deadline=time.monotonic() + scaled(20), wall_timeout=cap,
+            backend_identity={}, request_extensions={}, frozen_retry_only=True,
+            provider_dialect=dialect, remote_request_timeout=cap)
+        return result, _events(journal)
+    except kernel_measurement.HarnessTransportError as error:
+        error.events = _events(journal)
+        raise
+
+
+@pytest.mark.parametrize("dialect", ["llama.cpp", "openai-strict"])
+def test_silent_hosted_request_is_resent_within_the_remote_cap(tmp_path, dialect, monkeypatch):
+    monkeypatch.delenv("STATEFRAME_PER_REQUEST_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("REACT_REQUEST_TIMEOUT_S", raising=False)
+    cap = scaled(1)
+    with _silent_server(1) as (endpoint, received):
+        started = time.monotonic()
+        (response, _, _), events = _send_remote_capped(
+            tmp_path, endpoint, dialect=dialect, cap=cap)
+        elapsed = time.monotonic() - started
+    assert response["choices"][0]["message"]["content"] == "second"
+    assert received == [WIRE, WIRE]
+    assert elapsed < cap + scaled(5)
+    retries = _retry_events(events)
+    assert len(retries) == 1
+    flagged = [e for e in events if e.get("possible_double_bill")]
+    assert bool(flagged) is (dialect == "openai-strict")
+
+
+def test_strict_hosted_silence_resends_only_once(tmp_path, monkeypatch):
+    monkeypatch.delenv("STATEFRAME_PER_REQUEST_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("REACT_REQUEST_TIMEOUT_S", raising=False)
+    with _silent_server(5) as (endpoint, received):
+        with pytest.raises(kernel_measurement.HarnessTransportError):
+            _send_remote_capped(tmp_path, endpoint, dialect="openai-strict", cap=scaled(1))
+    assert received == [WIRE, WIRE]
+
+
+@pytest.mark.parametrize("endpoint,expected", [
+    ("http://127.0.0.1:8080/v1/chat/completions", None),
+    ("http://localhost:8080/v1/chat/completions", None),
+    ("http://[::1]:8080/v1/chat/completions", None),
+    ("https://api.deepinfra.com/v1/openai/chat/completions", 900.0),
+    ("http://10.0.0.5:8080/v1/chat/completions", 900.0),
+])
+def test_remote_request_timeout_applies_only_off_loopback(monkeypatch, endpoint, expected):
+    monkeypatch.delenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raising=False)
+    assert kernel_measurement.remote_request_timeout_seconds(endpoint) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [("off", None), ("0", None), ("300", 300.0)])
+def test_remote_request_timeout_setting(monkeypatch, raw, expected):
+    monkeypatch.setenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raw)
+    assert kernel_measurement.remote_request_timeout_seconds(
+        "https://api.deepinfra.com/v1/x") == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "nan", "soon"])
+def test_remote_request_timeout_rejects_bad_values(monkeypatch, raw):
+    monkeypatch.setenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raw)
+    with pytest.raises(ValueError):
+        kernel_measurement.remote_request_timeout_seconds("https://api.deepinfra.com/v1/x")

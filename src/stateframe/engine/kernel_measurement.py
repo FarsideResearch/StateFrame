@@ -14,6 +14,7 @@ import http.client
 import socket
 import ssl
 import json
+import ipaddress
 import math
 import os
 import platform
@@ -922,6 +923,40 @@ def timeout_retry_frozen_enabled() -> bool:
     if value not in {"on", "off"}:
         raise ValueError(f"{TIMEOUT_RETRY_FROZEN_ENV} must be 'on' or 'off'")
     return value == "on"
+
+
+REMOTE_REQUEST_TIMEOUT_ENV = "STATEFRAME_REMOTE_REQUEST_TIMEOUT_S"
+# Hosted providers answer non-streaming requests only after the whole generation, so silence
+# cannot tell a long reply from a dropped one.  Measured Flash sends (12-08, n=5331): p99 152 s,
+# max 875 s.  Four times p99 is ~610 s; the 900 s floor keeps every observed reply.
+DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS = 900.0
+
+
+def remote_request_timeout_seconds(endpoint: str) -> float | None:
+    """Per-request cap for a non-loopback endpoint; None for local servers or when set off."""
+    try:
+        host = urllib.parse.urlsplit(endpoint).hostname or ""
+    except ValueError:
+        host = ""
+    try:
+        local = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = host.lower() == "localhost"
+    if local:
+        return None
+    raw = os.environ.get(REMOTE_REQUEST_TIMEOUT_ENV, "").strip().lower()
+    if raw in {"off", "0"}:
+        return None
+    if not raw:
+        return DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError as error:
+        raise ValueError(
+            f"{REMOTE_REQUEST_TIMEOUT_ENV} must be 'off' or finite and positive") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{REMOTE_REQUEST_TIMEOUT_ENV} must be 'off' or finite and positive")
+    return seconds
 
 
 def ttft_retry_budget_enabled() -> bool:
@@ -3807,6 +3842,7 @@ class RequestCapture:
             frozen_retry_only: bool = False,
             provider_dialect: str = "llama.cpp",
             provider_usage: ProviderUsageObservation | None = None,
+            remote_request_timeout: float | None = None,
     ) -> tuple[dict, dict[str, object], int]:
         """Retry classified transport failures under the shared bounded policy."""
         from kernel_pilot import POLICY, ParentBudgetExhausted
@@ -3858,7 +3894,8 @@ class RequestCapture:
         explicit_transport_attempt_cap = (
             configured_attempts if os.environ.get(TRANSPORT_MAX_ATTEMPTS_ENV) is not None else None
         )
-        per_request_timeout_active = per_request_timeout_seconds() is not None
+        per_request_timeout_active = (per_request_timeout_seconds() is not None
+                                      or remote_request_timeout is not None)
         ttft_retry_budget_on = ttft_retry_budget_enabled()
         ttft_retry_budget_limit = (
             ttft_retry_budget_seconds() if ttft_retry_budget_on else None)
@@ -4619,6 +4656,12 @@ class RequestCapture:
                     run_deadline = attempt_started + queue_cap
                 else:
                     run_deadline = None  # no engine cap; the attempt deadline still bounds the send
+                if remote_request_timeout is not None:
+                    # A reachable hosted provider that stays silent is not "queued" forever: the
+                    # remote cap also ends its queue wait, so the attempt resends instead.
+                    hosted_cap = attempt_started + remote_request_timeout
+                    run_deadline = (hosted_cap if run_deadline is None
+                                    else min(run_deadline, hosted_cap))
                 if boundary_state is not None:
                     boundary_state.phase = "provider_transport"
                 # A transport or recording error can occur after usage was seen.
@@ -4716,12 +4759,18 @@ class RequestCapture:
                     and is_provider_request_timeout_error(exc))
                 if request_timed_out and not (model_format_failure or tool_call_truncated_by_limit):
                     transient = True
+                possible_double_bill = False
                 if (provider_dialect == "openai-strict" and http_status is None
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A timeout before response headers does not prove the POST was unsent.
-                    transient = False
-                possible_double_bill = False
+                    # Past the remote cap a silent hosted request is far likelier dropped than
+                    # still generating, so it resends exactly once, journaled as possibly billed.
+                    if (request_timed_out and remote_request_timeout is not None
+                            and attempt == 0 and transient):
+                        possible_double_bill = True
+                    else:
+                        transient = False
                 if (provider_dialect == "openai-strict" and http_status is None
                         and transient_error_class == "tls_record"
                         and not response_bytes_received
@@ -6749,6 +6798,14 @@ class RequestCapture:
             if per_request_timeout is not None:
                 socket_timeout = min(socket_timeout, per_request_timeout)
                 wall_timeout = min(wall_timeout, per_request_timeout)
+        remote_request_timeout = remote_request_timeout_seconds(endpoint)
+        if remote_request_timeout is not None:
+            # A hosted request that stays silent past the remote cap is cancelled and resent
+            # through the transport retry, instead of waiting out a long local-model cap.
+            socket_timeout = min(socket_timeout, remote_request_timeout)
+            wall_timeout = min(wall_timeout, remote_request_timeout)
+            if deadline is None:
+                deadline = time.monotonic() + request_queue_budget_seconds(wall_timeout)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if not math.isfinite(deadline):
@@ -8399,7 +8456,8 @@ class RequestCapture:
                     boundary_state=_boundary_state,
                     frozen_retry_only=_frozen_retry_only,
                     provider_dialect=provider_capabilities.dialect,
-                    provider_usage=provider_usage)
+                    provider_usage=provider_usage,
+                    remote_request_timeout=remote_request_timeout)
             finally:
                 from kernel_completion_owner import finish_request_submission
                 finish_request_submission(wire_truth_runtime, request_id=self.request_id)
