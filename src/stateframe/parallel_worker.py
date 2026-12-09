@@ -27,7 +27,7 @@ from .endpoint import CHAT_SUFFIX, EndpointError, normalize_base_url
 from .engine.kernel_parallel_admission import DirectorySnapshot
 from .engine.kernel_custom_tools import load_tool_files
 from .engine.kernel_parallel_records import UnitSpec
-from .engine.kernel_parallel_unit_accounting import LOG_TRUNCATION_FILE
+from .engine.kernel_parallel_unit_accounting import LOG_TRUNCATION_FILE, record_killed_inflight
 from .engine.kernel_tool_settings import ToolSettings, ToolSettingsError
 from .engine.kernel_exec_tracker import (ContainmentUnverified, Descendants, LaunchIdentity, ProcessIdentity,
                                           ProcessTable, capture_launch_identity,
@@ -1177,7 +1177,23 @@ class WorkerHandle:
                     raise ContainmentUnverified("subframe family exit could not be persisted") from error
             self.exit_code = code
             self.reader.join(timeout=cleanup_seconds())
+            if code != 0 or self.cancel_started is not None:
+                self._record_killed_sends(code)
             return code
+
+    def _record_killed_sends(self, code: int) -> None:
+        """Record requests the dead child authorized but never wrote to sends.jsonl.
+
+        The whole family is reaped, so no sends.jsonl writer remains. Best effort: a
+        failure here must not mask the exit, and the engine still derives the same
+        rows from the send ledger when it totals usage.
+        """
+        reason = ("timed_out" if self.timed_out else "cancelled" if self.cancel_started is not None
+                  else f"exit_code={code}")
+        try:
+            record_killed_inflight(self.run_dir, reason=reason)
+        except OSError as error:
+            self._log_error = f"killed-send record not written: {type(error).__name__}: {error}"[:300]
 
 
 # Per-child engine.log cap: a chatty or looping child must not fill the disk. The

@@ -4819,7 +4819,7 @@ def _parallel_summary(run: Path) -> dict[str, object]:
     degraded: list[dict[str, object]] = []
     totals = {"requests": 0, "physical_sends": 0, "prompt_tokens": 0, "completion_tokens": 0,
               "initial_frame_tokens": 0, "subframes": 0, "subframes_with_initial_frame_tokens": 0,
-              "subframes_with_wall": 0}
+              "subframes_with_wall": 0, "unknown_token_requests": 0, "tokens_lower_bound": False}
     parallel_walls: list[float] = []
     unit_walls: list[float] = []
     if root.is_symlink():
@@ -4902,12 +4902,16 @@ def _parallel_summary(run: Path) -> dict[str, object]:
                     "reason": outcome.reason, "usage": usage,
                     "requests": usage["requests"], "physical_sends": usage["physical_sends"],
                     "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
-                    "initial_frame_tokens": usage["initial_frame_tokens"], "wall_seconds": wall}
+                    "initial_frame_tokens": usage["initial_frame_tokens"], "wall_seconds": wall,
+                    "tokens_lower_bound": outcome.usage.tokens_lower_bound}
             call_subframes.append(subframe)
             subframes.append(subframe)
             totals["subframes"] += 1
-            for key in ("requests", "physical_sends", "prompt_tokens", "completion_tokens"):
+            for key in ("requests", "physical_sends", "prompt_tokens", "completion_tokens",
+                        "unknown_token_requests"):
                 totals[key] += usage[key]
+            # A killed in-flight request has unknown tokens: the token totals are only a floor.
+            totals["tokens_lower_bound"] = totals["unknown_token_requests"] > 0
             if usage["initial_frame_tokens"] is not None:
                 totals["initial_frame_tokens"] += usage["initial_frame_tokens"]
                 totals["subframes_with_initial_frame_tokens"] += 1
