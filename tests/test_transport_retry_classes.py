@@ -283,13 +283,54 @@ def test_salvaged_usage_from_partial_body_is_sanitized():
     assert kernel_bounded_http.salvage_partial_usage(b"not json") is None
 
 
-def test_strict_provider_retries_tls_only_once_reply_bytes_arrived(monkeypatch, tmp_path):
-    """Bytes received prove the POST was accepted, so the resend is explicit; none stays ambiguous."""
+def test_strict_provider_retries_tls_after_reply_bytes_and_pre_reply_once(monkeypatch, tmp_path):
+    """Reply bytes prove the POST was accepted, so the resend is explicit.  Without them the POST
+    may have been billed; one resend is still cheaper than a voided run, and it is journaled."""
     wires = _scripted_send(monkeypatch, [_mid_stream(ssl.SSLError(1, "bad record mac"))])
     (response, _, _), events = _send(tmp_path, ENDPOINT, dialect="openai-strict")
     assert response["choices"][0]["message"]["content"] == "second"
     assert wires == [WIRE, WIRE]
+    assert not any(e.get("possible_double_bill") for e in events)
+
+    (tmp_path / "once").mkdir()
+    (tmp_path / "twice").mkdir()
+    wires = _scripted_send(monkeypatch, [ssl.SSLError(1, "bad record mac")])
+    (response, _, _), events = _send(tmp_path / "once", ENDPOINT, dialect="openai-strict")
+    assert response["choices"][0]["message"]["content"] == "second"
+    assert wires == [WIRE, WIRE]
+    assert [r.get("possible_double_bill") for r in _retry_events(events)] == [True]
+
     wires = _scripted_send(monkeypatch, [ssl.SSLError(1, "bad record mac")] * 3)
     with pytest.raises(kernel_measurement.HarnessTransportError):
-        _send(tmp_path, ENDPOINT, dialect="openai-strict")
+        _send(tmp_path / "twice", ENDPOINT, dialect="openai-strict")
+    assert wires == [WIRE, WIRE]
+
+
+def _connect_time(reason):
+    import urllib.error
+
+    error = urllib.error.URLError(reason)
+    error.pre_response_failure = kernel_bounded_http._transient_tls(reason)
+    return error
+
+
+@pytest.mark.parametrize("dialect", ["llama.cpp", "openai-strict"])
+def test_connect_time_tls_failure_is_retried(monkeypatch, tmp_path, dialect):
+    wires = _scripted_send(monkeypatch, [_connect_time(ssl.SSLEOFError(8, "EOF in handshake"))] * 2)
+    (response, _, _), events = _send(tmp_path, ENDPOINT, dialect=dialect)
+    assert response["choices"][0]["message"]["content"] == "second"
+    assert wires == [WIRE] * 3
+    assert [r["error_class"] for r in _retry_events(events)] == ["tls_record"] * 2
+    assert not any(e.get("possible_double_bill") for e in events)
+
+
+@pytest.mark.parametrize("reason", [
+    ssl.SSLCertVerificationError(1, "certificate verify failed"),
+    ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number"),
+])
+def test_connect_time_permanent_tls_failure_is_not_retried(monkeypatch, tmp_path, reason):
+    assert kernel_bounded_http._transient_tls(reason) is False
+    wires = _scripted_send(monkeypatch, [_connect_time(reason)] * 3)
+    with pytest.raises(kernel_measurement.HarnessTransportError):
+        _send(tmp_path, ENDPOINT)
     assert wires == [WIRE]

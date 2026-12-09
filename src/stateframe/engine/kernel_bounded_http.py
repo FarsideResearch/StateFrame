@@ -220,6 +220,18 @@ _DETAIL_CREDENTIAL = re.compile(
 _DETAIL_BEARER = re.compile(r"(?i)\bbearer\s+[^\s,;]+")
 
 
+_TLS_PERMANENT_MARKERS = ("certificate verify failed", "certificate_verify_failed",
+                          "hostname mismatch", "wrong version number")
+
+
+def _transient_tls(reason: object) -> bool:
+    """A TLS failure that says nothing about the peer's identity or protocol (retry-safe)."""
+    if not isinstance(reason, ssl.SSLError) or isinstance(reason, ssl.SSLCertVerificationError):
+        return False
+    detail = f"{reason} {getattr(reason, 'reason', '') or ''}".casefold()
+    return not any(marker in detail for marker in _TLS_PERMANENT_MARKERS)
+
+
 def safe_transport_detail(error: BaseException | str, key: str = "") -> str | None:
     """Return a short diagnostic without destinations or credentials.
 
@@ -1789,9 +1801,13 @@ def _child() -> None:
         error.pre_response_failure = (
             tracker.first_response_at is None
             and all(attempt["http_status"] is None for attempt in attempts)
-            and isinstance(reason, (ConnectionRefusedError, ConnectionResetError,
-                                    ConnectionAbortedError, TimeoutError,
-                                    http.client.RemoteDisconnected))
+            and (isinstance(reason, (ConnectionRefusedError, ConnectionResetError,
+                                     ConnectionAbortedError, TimeoutError,
+                                     http.client.RemoteDisconnected))
+                 # urllib wraps only connect/send failures in URLError: a TLS error there means
+                 # the request never fully reached the server.  Certificate failures stay terminal
+                 # through the wire classifier.
+                 or (isinstance(error, urllib.error.URLError) and _transient_tls(reason)))
         )
         error.response_bytes_received = (
             getattr(error, "response_bytes_received", False) is True

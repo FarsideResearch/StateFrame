@@ -2891,6 +2891,10 @@ def _wire_failure_class(exc: BaseException, *, http_status: int | None,
     """
     if http_status is not None:
         return f"http_{http_status}" if http_status in _TRANSIENT_HTTP_STATUSES else None
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        # urllib wraps connect/send failures (TLS handshake included); classify the cause.
+        exc = exc.reason
+        error_type = type(exc).__name__
     if isinstance(exc, ssl.SSLCertVerificationError) or error_type in {
             "SSLCertVerificationError", "CertificateError"}:
         return None
@@ -4713,15 +4717,19 @@ class RequestCapture:
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A timeout before response headers does not prove the POST was unsent.
                     transient = False
+                possible_double_bill = False
                 if (provider_dialect == "openai-strict" and http_status is None
                         and transient_error_class == "tls_record"
                         and not response_bytes_received
                         and getattr(exc, "pre_response_failure", False) is not True
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A strict (billed) provider may have accepted a POST whose TLS layer died
-                    # before any reply bytes; that ambiguity stays terminal.  Once reply bytes
-                    # arrived the send is known to have been accepted, so the resend is explicit.
-                    transient = False
+                    # before any reply bytes.  A voided run costs far more than one possibly
+                    # double-billed request, so this ambiguity resends exactly once, journaled.
+                    if transient and attempt == 0:
+                        possible_double_bill = True
+                    else:
+                        transient = False
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
                     and transport_class == "contract"
@@ -5139,6 +5147,7 @@ class RequestCapture:
                     **({"error_class": transient_error_class}
                        if transient_error_class is not None else {}),
                     **({"backoff_s": delay} if retry_scheduled else {}),
+                    **({"possible_double_bill": True} if possible_double_bill else {}),
                     **discarded_usage_fields,
                     ttft_retry_index=ttft_retry_index,
                     ttft_retry_budget_seconds=ttft_retry_budget_limit,
@@ -5255,6 +5264,7 @@ class RequestCapture:
                         **({"error_class": transient_error_class}
                            if transient_error_class is not None else {}),
                         backoff_s=delay,
+                        **({"possible_double_bill": True} if possible_double_bill else {}),
                         request_bytes=len(wire),
                         payload_hash="sha256:" + hashlib.sha256(wire).hexdigest(),
                         retry_budget=("output_reserve" if output_reserve_retry_scheduled else
