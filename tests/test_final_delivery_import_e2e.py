@@ -91,7 +91,7 @@ def test_final_budget_stop_restores_latest_importable_checkpoint(tmp_path: Path)
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Set the package value, then stop at the two-turn limit.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "2", "--test-python", sys.executable,
         "--in-place", "--quiet",
     ]
@@ -173,7 +173,7 @@ def test_final_budget_stop_restores_when_unloaded_submodule_import_breaks(tmp_pa
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Update permissions, then stop at the two-turn limit.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "2", "--test-python", sys.executable,
         "--in-place", "--quiet",
     ]
@@ -401,7 +401,7 @@ def test_import_failure_is_shown_for_one_available_repair_turn(tmp_path: Path) -
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Set VALUE to 3 and repair any final import error.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "3", "--test-python", sys.executable,
         "--in-place", "--quiet",
     ]
@@ -472,7 +472,7 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Set VALUE to 3 and defer completion for any final import error.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "3", "--test-python", sys.executable,
         "--in-place", "--quiet",
     ]

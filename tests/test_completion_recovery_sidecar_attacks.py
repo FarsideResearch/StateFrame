@@ -752,7 +752,7 @@ def test_public_loopback_completion_run_needs_no_sidecar(tmp_path):
     }
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Review the small repository without changing any files.", "--endpoint", endpoint,
+        "--task", "Review the small repository without changing any files.", "--profile", "r2hc3", "--endpoint", endpoint,
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", "3", "--quiet",
     ]
@@ -808,7 +808,7 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
         return [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Run the declared check, repair any failure, and finish.",
-            "--target", "sample.py", "--endpoint", endpoint, "--model", "scripted",
+            "--target", "sample.py", "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable,
             "--check-cmd", "bash check.sh",
             "--max-turns", str(max_turns), "--quiet",

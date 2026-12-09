@@ -2037,7 +2037,7 @@ def _run_scripted_example(monkeypatch, example: str, task: str, work: Path,
     ))
     arguments = [
         "run", "--repo", str(repo), "--task", task,
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         "--quiet", "--json",
     ]
@@ -2154,7 +2154,7 @@ def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp
     profile = None
     if override is not None:
         profile = tmp_path / "bounded.json"
-        switches = {**profiles.load(profiles.DEFAULT), "REACT_REASONING_BUDGET_TOKENS": str(override)}
+        switches = {**profiles.load(profiles.LOCAL), "REACT_REASONING_BUDGET_TOKENS": str(override)}
         profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": switches}))
     original_probe = kernel_provider_dialect.bounded_json_probe
     failed_probes = []
@@ -2171,7 +2171,7 @@ def test_scripted_example_keeps_reasoning_controls_after_props_probe_timeout(tmp
     assert failed_probes, "the provider discovery timeout was not injected"
     assert requests
     # The shipped profile carries a finite thinking budget (0.11.12: 4096); the probe timeout must keep it.
-    expected = (int(profiles.load(profiles.DEFAULT)["REACT_REASONING_BUDGET_TOKENS"])
+    expected = (int(profiles.load(profiles.LOCAL)["REACT_REASONING_BUDGET_TOKENS"])
                 if override is None else override)
     assert all(request.get("reasoning_budget_tokens") == expected for request in requests), \
         [request.get("reasoning_budget_tokens") for request in requests]

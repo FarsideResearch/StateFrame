@@ -116,7 +116,7 @@ def test_t1_parallel_off_golden_wire_ignores_ambient(tmp_path, parallel_args, ki
     server = serve(script)
     command = [sys.executable, str(launcher), "run", "--repo", str(repo),
                "--task", "Set VALUE to 2 in value.py and check it with check.py.",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                "--run-dir", str(run), "--test-python", sys.executable,
                "--test-cmd", shlex.join((sys.executable, "check.py")),
                "--max-turns", "3", "--shell", "off",

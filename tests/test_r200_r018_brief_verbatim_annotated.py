@@ -298,7 +298,7 @@ def test_r018_brief_verbatim_annotated_off_request_bytes_match_pinned_099(
 def test_r018_brief_verbatim_annotated_switch_defaults_off(monkeypatch):
     from stateframe import profiles, runner
 
-    assert SWITCH not in profiles.load(profiles.DEFAULT)
+    assert SWITCH not in profiles.load(profiles.LOCAL)
     assert SWITCH not in runner.OPT_IN_RUNNER_DEFAULTS
     assert runner.OPT_IN_SWITCHES[SWITCH] == ("off", "on")
     assert SWITCH in runner.engine_switches(runner.ENGINE_DIR)

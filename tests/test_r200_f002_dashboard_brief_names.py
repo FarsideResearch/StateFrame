@@ -153,7 +153,7 @@ def _provider_requests(tree, work, setting=None, *, brief=BRIEF, reference=None,
         try:
             result = subprocess.run(
                 [sys.executable, "-c", LAUNCH, "run", "--repo", str(repo), "--task", brief,
-                 "--target", PATH, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                 "--target", PATH, "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                  "--max-turns", "2", "--runner-kind", "generic", "--shell", "off",
                  "--no-git-tool", "--quiet", *profile_args],

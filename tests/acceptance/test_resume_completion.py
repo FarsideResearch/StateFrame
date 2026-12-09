@@ -61,7 +61,7 @@ def _interrupted_run(tmp_path, *, network="none", script_name="resume.script.jso
         launched_after = time.time()
         runner = start_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", run_task,
-             "--endpoint", url, "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", PYTHON,
              "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "32", "--quiet",
@@ -269,7 +269,7 @@ def test_chat_task_resume_requires_host_authorization_again(tmp_path):
         started = time.time()
         chat = subprocess.Popen(
             [PYTHON, "-m", "stateframe", "chat", "--repo", str(repo), "--session-dir", str(session_dir),
-             "--endpoint", url, "--model", "scripted", "--max-turns", "32",
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--max-turns", "32",
              "--test-python", PYTHON, "--shell", "unrestricted", "--shell-sandbox", "off"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment(), start_new_session=True)

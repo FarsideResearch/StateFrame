@@ -187,7 +187,7 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
         # at base load and let the 160 s base idle window bound stalls.
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", TASK,
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", sys.executable, "--no-run-env", "--quiet"],
             env=environment, run_dir=run_dir, expected_seconds=scaled(160))
     finally:

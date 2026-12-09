@@ -165,7 +165,7 @@ def _cli_command(repo: Path, run: Path, url: str, *, max_turns: int = 8,
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Create and inspect app/gone.py, remove it, then fix and verify app/other.py.",
-        "--target", "app/other.py", "--endpoint", url, "--model", "scripted",
+        "--target", "app/other.py", "--profile", "r2hc3", "--endpoint", url, "--model", "scripted",
         "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", str(max_turns), "--quiet",
     ]

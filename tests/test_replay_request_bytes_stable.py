@@ -127,7 +127,7 @@ def test_two_full_replays_match_the_recorded_discount_request(tmp_path, monkeypa
     try:
         assert cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "2", "--quiet",
         ]) == 1
         capsys.readouterr()
@@ -163,7 +163,7 @@ def test_two_full_replays_match_the_recorded_discount_request(tmp_path, monkeypa
             assert cli.main([
                 "run", "--repo", str(second_repo),
                 "--task", "Fix the pricing code so the tests pass.",
-                "--endpoint", f"http://127.0.0.1:{second_server.server_port}/v1",
+                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{second_server.server_port}/v1",
                 "--model", "scripted", "--run-dir", str(second_run),
                 "--test-python", sys.executable, "--max-turns", "2", "--quiet",
             ]) == 1
@@ -198,7 +198,7 @@ def test_full_replay_reruns_intake_fixture_that_generates_workspace_file(
     try:
         assert cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "2", "--quiet",
         ]) == 1
         capsys.readouterr()

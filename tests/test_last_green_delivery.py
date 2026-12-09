@@ -43,7 +43,7 @@ def test_composed_budget_stop_exports_the_green_tree(tmp_path, monkeypatch):
     try:
         cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--python", sys.executable, "--test-python", sys.executable,
             "--max-turns", "5", "--quiet",
         ])

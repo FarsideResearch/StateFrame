@@ -105,7 +105,7 @@ def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry
     server, bodies = _serve_raw(script, capacity_retry=capacity_retry)
     run_dir = case / "run"
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-    common = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    common = ["--profile", "r2hc3", "--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Inspect app.py and contract.json to determine the decoder format.",

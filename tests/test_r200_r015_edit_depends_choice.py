@@ -109,7 +109,7 @@ def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
         options = {"cwd": tmp_path, "env": env, "stdout": subprocess.PIPE,
                    "stderr": subprocess.PIPE, "text": True}
         command = [*base_command, "run", *profile_args, "--repo", str(repo), "--task", TASK,
-                   "--target", "pricing.py", "--endpoint", url, "--model", script.model,
+                   "--target", "pricing.py", "--profile", "r2hc3", "--endpoint", url, "--model", script.model,
                    "--run-dir", str(run), "--test-cmd", "true", "--runner-kind", "generic",
                    "--test-python", sys.executable, "--no-run-env", "--quiet", "--json",
                    "--max-turns", str(len(script.steps) + 1)]

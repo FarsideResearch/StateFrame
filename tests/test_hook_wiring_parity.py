@@ -589,7 +589,7 @@ def _run_checkout(
             str(repo),
             "--task",
             "Fix the pricing code so the tests pass.",
-            "--endpoint",
+            "--profile", "r2hc3", "--endpoint",
             f"{origin}/v1",
             "--model",
             "scripted",
@@ -818,7 +818,7 @@ def _resume_checkout(checkout: Path, repo: Path, run: Path, launcher: Path,
         environment["STATEFRAME_FINAL_CACHE_LAYOUT"] = final_cache_layout
     command = [python, str(launcher), str(wrapper), str(trace), "run",
                "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-               "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
+               "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                "--test-python", sys.executable, "--max-turns", "16", "--quiet",
                *historical_profile_args(checkout, profile_reference, environment)]
     process = None

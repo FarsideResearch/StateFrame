@@ -60,7 +60,7 @@ def test_home_overlay_publishes_readable_request_bundle(tmp_path, monkeypatch, h
     profile = None
     extra_env = {}
     if home_source == "profile":
-        switches = runner.profiles.load(runner.profiles.DEFAULT)
+        switches = runner.profiles.load(runner.profiles.LOCAL)
         switches["STATEFRAME_HOME"] = str(home)
         profile = tmp_path / "profile.json"
         profile.write_text(json.dumps({

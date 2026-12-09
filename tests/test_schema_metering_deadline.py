@@ -610,7 +610,7 @@ raise SystemExit(engine["_run_cli"](sys.argv))
     posts_received = Event()
     with tokenizer(trickle="withhold", posts_received=posts_received) as (endpoint, schema_posts):
         assert cli.main(["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-                         "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
+                         "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                          "--test-python", sys.executable, "--no-run-env",
                          "--max-turns", "1", "--quiet"]) == 1
         wire = next((run / "wire").glob("*.request.json"))

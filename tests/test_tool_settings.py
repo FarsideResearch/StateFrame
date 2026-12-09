@@ -13,10 +13,10 @@ from stateframe import profiles
 
 def test_cli_modes_and_resume_flags():
     parser = build_parser()
-    run = parser.parse_args(["run", "--repo", ".", "--task", "fix", "--endpoint", "http://localhost:8080/v1",
+    run = parser.parse_args(["run", "--repo", ".", "--task", "fix", "--profile", "r2hc3", "--endpoint", "http://localhost:8080/v1",
                              "--model", "x", "--shell", "read-only", "--no-run-env", "--shell-allow", "rg"])
     assert run.shell == "read-only" and run.run_env is False and run.shell_allow == ["rg"]
-    chat = parser.parse_args(["chat", "--repo", ".", "--endpoint", "http://localhost:8080/v1", "--model", "x"])
+    chat = parser.parse_args(["chat", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://localhost:8080/v1", "--model", "x"])
     assert chat.shell_ask is True
     resume = parser.parse_args(["resume", "run", "--replay-external"])
     assert resume.replay_external is True
@@ -26,7 +26,7 @@ def test_cli_modes_and_resume_flags():
 
 def test_host_mode_requires_unrestricted_and_records_authorization(capsys):
     parser = build_parser()
-    base = ["run", "--repo", ".", "--task", "fix", "--endpoint", "http://localhost:8080/v1",
+    base = ["run", "--repo", ".", "--task", "fix", "--profile", "r2hc3", "--endpoint", "http://localhost:8080/v1",
             "--model", "x", "--shell-sandbox", "off"]
     endpoint = Endpoint.from_args("http://localhost:8080/v1", "x", None)
     with pytest.raises(ToolSettingsError, match="requires --shell unrestricted"):

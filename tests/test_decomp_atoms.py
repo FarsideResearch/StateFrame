@@ -227,7 +227,7 @@ def test_catalog_defaults_decomp_atoms_on():
 
 
 def test_shipped_profile_explicitly_enables_decomp_atoms():
-    assert profiles.load(profiles.DEFAULT)["STATEFRAME_DECOMP_ATOMS"] == "on"
+    assert profiles.load(profiles.LOCAL)["STATEFRAME_DECOMP_ATOMS"] == "on"
 
 
 @pytest.mark.parametrize("switch_value", [None, "off"], ids=["unset", "off"])

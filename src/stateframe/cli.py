@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from . import __version__, _startup_optimization_enabled, profiles
-from .endpoint import Endpoint, EndpointError, EndpointKeyEnvironmentError
+from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointKeyEnvironmentError
 
 _defer_subcommand_imports = _startup_optimization_enabled()
 if not _defer_subcommand_imports:
@@ -128,7 +128,7 @@ def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = Fal
     endpoint = command.add_argument("--endpoint", default=os.environ.get("STATEFRAME_ENDPOINT"),
                                     required=not defer_model and "STATEFRAME_ENDPOINT" not in os.environ,
                                     help="OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 "
-                                         "(default: $STATEFRAME_ENDPOINT)")
+                                         "(default: $STATEFRAME_ENDPOINT, else the profile's hosted endpoint)")
     endpoint.contract_default_kind = "runtime"
     endpoint.contract_required_unless_env = "STATEFRAME_ENDPOINT"
     model = command.add_argument("--model", default=os.environ.get("STATEFRAME_MODEL"),
@@ -608,6 +608,67 @@ def _default_tool_settings(command: str) -> ToolSettings:
     return _run_options(parser.parse_args(arguments), None).tool_settings
 
 
+ALLOW_REMOTE_ENV = "STATEFRAME_ALLOW_REMOTE_ENDPOINT"
+
+
+def _same_endpoint(left: str | None, right: str | None) -> bool:
+    from .endpoint import normalize_base_url
+
+    try:
+        return bool(left and right) and normalize_base_url(left) == normalize_base_url(right)
+    except EndpointError:
+        return False
+
+
+def _apply_host_defaults(args: argparse.Namespace, scope: ExitStack) -> set[str]:
+    """Fill endpoint, model and key variable from the selected profile's ``host`` table.
+
+    Flags, ``STATEFRAME_ENDPOINT``/``STATEFRAME_MODEL`` and a configuration file all win, because
+    they have already set the value by now. The provider key variable and the remote-endpoint
+    allowance belong to the profile's own endpoint only: another endpoint never inherits them.
+    The key is read from the environment alone, and is checked here, before any network call.
+    """
+    host = profiles.host_defaults(args.profile)
+    if host is None:
+        return set()
+    filled = set()
+    if args.endpoint is None:
+        args.endpoint = host["endpoint"]
+        filled.add("--endpoint")
+    if not _same_endpoint(args.endpoint, str(host["endpoint"])):
+        return filled  # another server: its model and credentials must be named explicitly
+    if args.model is None:
+        args.model = host["model"]
+        filled.add("--model")
+    if args.api_key_env is None:
+        name = str(host["api_key_env"])
+        if not os.environ.get(name, "").strip():
+            raise EndpointKeyEnvironmentError(
+                f"{name} is not set: export your provider key, or pass --profile {profiles.LOCAL} "
+                "--endpoint <local url> for a local model.")
+        args.api_key_env = name
+    if host.get("allow_remote_endpoint") and os.environ.get(ALLOW_REMOTE_ENV) != "1":
+        from .config.resolver import carrier_scope
+
+        scope.enter_context(carrier_scope({ALLOW_REMOTE_ENV: "1"}))
+    return filled
+
+
+def _allow_profile_remote_for_resume(args: argparse.Namespace, scope: ExitStack) -> None:
+    """A resumed hosted run keeps its profile's remote-endpoint allowance."""
+    from .config.resolver import carrier_scope
+
+    try:
+        spec = json.loads((Path(args.run_dir) / "spec.json").read_text(encoding="utf-8"))
+        host = profiles.host_defaults(str(spec.get("profile") or profiles.DEFAULT))
+        recorded = str(spec["chat_url"]).removesuffix(CHAT_SUFFIX)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return  # resume reports an unreadable run itself
+    if (host and host.get("allow_remote_endpoint") and os.environ.get(ALLOW_REMOTE_ENV) != "1"
+            and _same_endpoint(args.endpoint or recorded, str(host["endpoint"]))):
+        scope.enter_context(carrier_scope({ALLOW_REMOTE_ENV: "1"}))
+
+
 def _configure_run(args: argparse.Namespace, parser: argparse.ArgumentParser, scope: ExitStack,
                    *, chat_task: bool = False) -> dict | None:
     from .config.resolver import ConfigError, alias_carriers, carrier_scope, check_host_grant, resolve_for_run
@@ -621,9 +682,10 @@ def _configure_run(args: argparse.Namespace, parser: argparse.ArgumentParser, sc
     resolved = resolve_for_run(flags, os.environ, args.repo, safe_home(), path, library=False)
     if resolved is None:
         scope.enter_context(carrier_scope(alias_carriers(os.environ, flags)))
+        filled = _apply_host_defaults(args, scope)
         missing = [flag for flag, name in (("--endpoint", "STATEFRAME_ENDPOINT"),
                                             ("--model", "STATEFRAME_MODEL"))
-                   if flag not in flags and name not in os.environ]
+                   if flag not in flags and name not in os.environ and flag not in filled]
         if missing:
             message = "the following arguments are required: " + ", ".join(missing)
             if chat_task:
@@ -670,6 +732,7 @@ def _configure_run(args: argparse.Namespace, parser: argparse.ArgumentParser, sc
         args.endpoint = os.environ.get("STATEFRAME_ENDPOINT")
     if args.model is None:
         args.model = os.environ.get("STATEFRAME_MODEL")
+    _apply_host_defaults(args, scope)
     return record
 
 
@@ -690,7 +753,7 @@ def _chat_task_options(startup_args: argparse.Namespace, parser: argparse.Argume
                 raise RunError(refusal)
             endpoint = Endpoint.from_args(args.endpoint, args.model, args.api_key_env)
             options = _run_options(args, endpoint, warn=False)
-        except ValueError as error:
+        except (ValueError, EndpointKeyEnvironmentError) as error:
             raise RunError(str(error)) from error
         options._configuration_checked = True
         options._configuration = record
@@ -1134,6 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
                     args, "stateframe: refused: repeat both host flags exactly with: "
                     "stateframe resume RUN --shell unrestricted --shell-sandbox off")
             host_authorization = args.yolo or (args.shell, args.shell_sandbox) == ("unrestricted", "off")
+            _allow_profile_remote_for_resume(args, config_scope)
             summary = resume_run(args.run_dir, endpoint_url=args.endpoint, api_key_env=args.api_key_env,
                                  max_turns=args.max_turns, model=args.model,
                                  timeout_s=args.timeout, quiet=args.quiet or args.json,

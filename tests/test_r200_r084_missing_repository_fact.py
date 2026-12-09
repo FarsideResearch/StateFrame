@@ -177,7 +177,7 @@ def _run_args(python, launcher, repo, run, endpoint, *,
               task="Fix the pricing code so the tests pass.", model="scripted"):
     args = [python, str(launcher), "run", "--repo", str(repo), "--task",
             task, "--model", model,
-            "--endpoint", endpoint, "--run-dir", str(run), "--test-python", sys.executable,
+            "--profile", "r2hc3", "--endpoint", endpoint, "--run-dir", str(run), "--test-python", sys.executable,
             "--max-turns", "0", "--no-run-env", "--no-project-hooks", "--keep-checkpoints", "--quiet"]
     return args
 
@@ -441,7 +441,7 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
             result = subprocess.run(
                 [python, str(launcher), "run", "--repo", str(repo), "--task",
                  "Fix app.py so VALUE is 7.", "--model", "capacity-mock",
-                 "--endpoint", endpoint.url, "--run-dir", str(run), "--max-turns", "1",
+                 "--profile", "r2hc3", "--endpoint", endpoint.url, "--run-dir", str(run), "--max-turns", "1",
                  "--test-cmd", "python3 -m pytest -q tests/test_app.py",
                  "--runner-kind", "pytest", "--test-python", sys.executable,
                  "--target", "app.py", "--edit", "app.py", "--shell", "off",

@@ -131,7 +131,7 @@ def test_tiny_site_scripted_run_preserves_whole_stable_messages(tmp_path):
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Build the small static shop site described in the README.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run),
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, expected_seconds=RUN_TIMEOUT_SECONDS, run_dir=run)

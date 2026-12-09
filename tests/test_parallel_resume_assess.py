@@ -404,7 +404,7 @@ def test_parallel_summary_uses_serialized_result_usage_and_measured_wall_values(
 def test_cli_parallel_flag_defaults_and_round_trips_for_run_and_chat():
     from stateframe import profiles
 
-    assert "STATEFRAME_PARALLEL" not in profiles.load(profiles.DEFAULT)
+    assert "STATEFRAME_PARALLEL" not in profiles.load(profiles.LOCAL)
     parser = build_parser()
     for command, extra in (("run", ["--task", "fix the sample"]), ("chat", [])):
         base = [command, "--repo", ".", *extra, "--endpoint", "http://127.0.0.1:8080/v1", "--model", "local-model"]
@@ -417,7 +417,7 @@ def test_cli_parallel_flag_defaults_and_round_trips_for_run_and_chat():
         assert selected.parallel == "3"
         assert options.parallel_mode == "3"
 
-    nine = parser.parse_args(["chat", "--repo", ".", "--endpoint", "http://127.0.0.1/v1",
+    nine = parser.parse_args(["chat", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1/v1",
                               "--model", "x", "--parallel", "9", "--parallel-max", "16"])
     assert nine.parallel == "9"
     assert _run_options(nine, Endpoint.from_args(nine.endpoint, nine.model, None)).parallel_cli == {
@@ -426,12 +426,12 @@ def test_cli_parallel_flag_defaults_and_round_trips_for_run_and_chat():
     assert all(option["flag"] in help_text for option in PARALLEL_LIMIT_OPTIONS.values())
     assert all("unit" not in option["flag"].casefold() for option in PARALLEL_LIMIT_OPTIONS.values())
     assert "--parallel-max-units" not in help_text
-    renamed = parser.parse_args(["chat", "--repo", ".", "--endpoint", "http://127.0.0.1/v1",
+    renamed = parser.parse_args(["chat", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1/v1",
                                  "--model", "x", "--parallel-max-subframes", "9"])
     assert _run_options(renamed, Endpoint.from_args(renamed.endpoint, renamed.model, None)).parallel_cli == {
         "max_units": 9}
     with pytest.raises(SystemExit):
-        parser.parse_args(["chat", "--repo", ".", "--endpoint", "http://127.0.0.1/v1",
+        parser.parse_args(["chat", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1/v1",
                            "--model", "x", "--parallel-max-units", "9"])
 
 

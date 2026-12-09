@@ -108,7 +108,7 @@ def test_cli_disk_full_injected_before_provider_start(tmp_path, cli_environment,
     with scripted_provider([]) as (endpoint, trace):
         status = cli.main([
             "run", "--repo", str(repo), "--task", "Read answer.py.",
-            "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run), "--quiet",
+            "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run), "--quiet",
         ])
         trace.script.assert_consumed()
     assert status == 2
@@ -120,7 +120,7 @@ def test_cli_disk_full_injected_before_provider_start(tmp_path, cli_environment,
 
 
 def test_cli_shell_creates_and_scans_60000_files_mid_run(tmp_path, cli_environment):
-    profile_switches = profiles.load(profiles.DEFAULT)
+    profile_switches = profiles.load(profiles.LOCAL)
     disabled = {"STATEFRAME_SHIP_TREE_SMOKE", "STATEFRAME_GREEN_LOCK",
                 "STATEFRAME_GREEN_LOCK_REPAIR", "STATEFRAME_BEHAVIOR_WITNESS"}
     for key in profile_switches:

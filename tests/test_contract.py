@@ -458,7 +458,7 @@ def _run_case(tmp_path, name, files, steps, monkeypatch, capsys, *, flags=(), ch
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     shell_flags = () if "--yolo" in flags else ("--shell", "standard")
     turn_limit = len(steps) + 1 if max_turns is None else max_turns
-    argv = ["run", "--repo", str(repo), "--task", task, "--endpoint", endpoint,
+    argv = ["run", "--repo", str(repo), "--task", task, "--profile", "r2hc3", "--endpoint", endpoint,
             "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
             "--max-turns", str(turn_limit), "--no-run-env", "--keep-checkpoints", "--no-instructions",
             "--no-project-hooks", *shell_flags, "--quiet", "--json", *flags]
@@ -512,7 +512,7 @@ def _resume_case(tmp_path, monkeypatch, capsys, *, run_name="resume"):
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Run a small shell command before finishing. Do not edit any files.", "--endpoint", endpoint,
+        "--task", "Run a small shell command before finishing. Do not edit any files.", "--profile", "r2hc3", "--endpoint", endpoint,
                "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
                "--check-cmd", "true", "--max-turns", "3", "--no-run-env", "--keep-checkpoints",
                "--no-instructions", "--no-project-hooks", "--shell", "standard", "--quiet", "--json"]

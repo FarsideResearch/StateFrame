@@ -82,7 +82,7 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", _task(reference), "--endpoint", endpoint, "--model", "scripted",
+        "--task", _task(reference), "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
         "--run-dir", str(run), "--test-python", sys.executable,
         "--max-turns", "8", "--quiet",
     ]

@@ -246,7 +246,7 @@ def test_argument_diagnostics_redact_whole_invalid_values_in_text_stderr_and_jso
         )
         arguments = [
             "run", "--repo", str(tmp_path), "--task", "route redaction",
-            "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+            "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
             "--route", f"api_key_env=MODEL_API_KEY {secret}", "--json",
         ]
     else:
@@ -313,7 +313,7 @@ def test_review_blocker_route_camel_case_credential_field_is_masked(
     secret = "s3cr3t-PLACEHOLDER"
     arguments = [
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"accessToken={secret}",
     ]
     if json_errors:
@@ -345,7 +345,7 @@ def test_malformed_route_compact_credential_names_are_masked(
     secret = "s3cr3t-PLACEHOLDER"
     arguments = [
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"{field}{separator}{secret}",
     ]
     if json_errors:
@@ -379,7 +379,7 @@ def test_malformed_route_scans_credentials_inside_public_model_values(
     secret = "s3cr3t-PLACEHOLDER"
     arguments = [
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", field,
     ]
     if json_errors:
@@ -414,7 +414,7 @@ def test_malformed_route_masks_credential_headers_with_normalized_names(
     secret = "s3cr3t-PLACEHOLDER"
     arguments = [
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"model={header}={secret}",
     ]
     if json_errors:
@@ -442,7 +442,7 @@ def test_malformed_route_preserves_format_hint(monkeypatch, tmp_path, capsys):
 
     assert cli.main([
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"accessToken={secret}", "--json",
     ]) == 2
 
@@ -462,7 +462,7 @@ def test_malformed_route_masks_session_query_value(monkeypatch, tmp_path, capsys
 
     assert cli.main([
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"design=https://route.example.invalid/v1?session={secret}", "--json",
     ]) == 2
 
@@ -485,7 +485,7 @@ def test_malformed_route_keeps_noncredential_design_value(monkeypatch, tmp_path,
 
     assert cli.main([
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", "design=example", "--json",
     ]) == 2
 
@@ -620,7 +620,7 @@ def test_malformed_route_assignment_keeps_url_attached_to_reference_for_redactio
     secret = "s3cr3t-PLACEHOLDER"
     assert cli.main([
         "run", "--repo", str(tmp_path), "--task", "route redaction",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test-model",
         "--route", f"api_key_env=https://example.test/hooks/{secret}", "--json",
     ]) == 2
 
@@ -955,7 +955,7 @@ def _configured_redaction_run(monkeypatch, tmp_path, _redaction_offline_endpoint
     (repo / "README.md").write_text("offline redaction probe\n", encoding="utf-8")
     arguments = [
         "run", "--repo", str(repo), "--task", "Inspect this small repository.",
-        "--endpoint", _redaction_offline_endpoint, "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", _redaction_offline_endpoint, "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "1", "--quiet", "--json",
     ]
     return user_config, run_dir / "spec.json", arguments
@@ -1213,7 +1213,7 @@ def test_malformed_route_redacts_url_userinfo_in_text_and_json_errors(
 
     monkeypatch.setattr(cli, "run", lambda options, printer=print: runner._probe_routes(options, printer))
     assert cli.main([
-        "run", "--repo", str(tmp_path), "--task", "route redaction", "--endpoint",
+        "run", "--repo", str(tmp_path), "--task", "route redaction", "--profile", "r2hc3", "--endpoint",
         "http://127.0.0.1:8080/v1", "--model", "test-model", "--route", malformed, "--json",
     ]) == 2
 
@@ -1232,7 +1232,7 @@ def test_malformed_route_redacts_quoted_cookie_value_in_text_and_json_errors(
     secret = "s3cr3t-PLACEHOLDER"
     monkeypatch.setattr(cli, "run", lambda options, printer=print: runner._probe_routes(options, printer))
     arguments = [
-        "run", "--repo", str(tmp_path), "--task", "route redaction", "--endpoint",
+        "run", "--repo", str(tmp_path), "--task", "route redaction", "--profile", "r2hc3", "--endpoint",
         "http://127.0.0.1:8080/v1", "--model", "test-model", "--route",
         f'Cookie: sid="{secret}"',
     ]
@@ -1294,7 +1294,7 @@ def test_config_test_command_reaches_run_dispatch_unchanged(
     monkeypatch.setattr(cli, "run", capture_run)
 
     assert cli.main([
-        "run", "--repo", str(tmp_path), "--task", "config redaction", "--endpoint",
+        "run", "--repo", str(tmp_path), "--task", "config redaction", "--profile", "r2hc3", "--endpoint",
         "http://127.0.0.1:1/v1", "--model", "test-model", "--json",
     ]) == 0
 

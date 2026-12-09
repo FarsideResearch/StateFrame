@@ -24,7 +24,7 @@ When a provider request needs a fresh allocation, the engine checks the rebuilt 
 
 `STATEFRAME_PYTEST_EXPECTATIONS=on` lets the model add one optional prediction to a native `run_tests` call. For example, `"prediction": {"nodeid": "tests/test_math.py::test_add[small]", "outcome": "failed"}` predicts the outcome of that exact pytest node. Supported outcomes are `passed`, `failed`, and `skipped`. When a complete report from the bound check disagrees, the check’s tool result shows both outcomes on the next model request and `summary.json` lists them under `pytest_expectation_mismatches` with the check execution ID. Missing reports, incomplete runs, and absent nodes produce no mismatch. Predictions are advisory, use the existing check, and add no model turn or submission requirement. The default is `off`.
 
-- `--endpoint`, `--model` (or `STATEFRAME_ENDPOINT`, `STATEFRAME_MODEL`): the server and model. Loopback only unless `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`.
+- `--endpoint`, `--model` (or `STATEFRAME_ENDPOINT`, `STATEFRAME_MODEL`): the server and model. They default to the `hosted` profile's provider (see [Default hosted setup](#default-hosted-setup-and-the-local-profile)); with `--profile r2hc3` both are required. Loopback only unless `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, except the hosted profile's own endpoint.
 - `STATEFRAME_ENDPOINT_MAX_JSON_BYTES` (environment): positive byte limit for endpoint probe JSON bodies; defaults to 4 MiB. An oversized optional `/slots` reply is ignored with one warning that names its path and limit; an invalid setting is reported at startup.
 - `--check PATH` (repeatable): pytest files selected for the default check; for a generic command, extra existing check files to protect.
 - `--test-cmd COMMAND`: run repository tests before, during and after a task. Without it, StateFrame uses `python -m pytest -q` when conventionally named Python test modules (`test_*.py` or `*_test.py`) exist; other files under `tests/` do not select pytest by themselves. If no Python test or build check applies, StateFrame can use a package's direct `node --test` script. It launches Node directly for npm, Yarn or pnpm projects. The script can use Node's default discovery or name repository-relative JavaScript test files, with an optional TAP or spec reporter. All selected files must be covered by StateFrame's test inventory, which includes `*.test.js` and files under `test/`. Compound scripts and scripts with `pretest` or `posttest` hooks are skipped. A positive, failure-free Node test-count receipt earns `verified by tests` when the captured candidate changed files. A non-pytest command passes only on exit 0. Missing commands, exits 126/127 and timeouts do not pass. On Linux, when `--test-cmd` itself starts with `npm`, `npx`, `pnpm` or `yarn` from a Node installation outside the system directories, checks mount only that installation, read-only, and the run records it; StateFrame refuses instead when the installation is the home directory or a parent of it, a private or configuration directory, owned by someone else, or writable by a group or everyone.
@@ -129,6 +129,37 @@ unit stops further retries and records escalation. Advisory notices are shown on
 unit planner is active; escalation is recorded and the run stops either way.
 Do not enable this switch by default until a live A/B proves it. See
 [unit coalescing limitations](../../KNOWN_LIMITATIONS.md#opt-in-unit-coalescing-evidence-and-escalation).
+
+## Default hosted setup and the local profile
+
+The default `hosted` profile targets a hosted OpenAI-compatible provider. It carries every `r2hc3` switch unchanged, plus these launch defaults:
+
+| Setting | Value |
+|---|---|
+| Endpoint | `https://api.deepinfra.com/v1/openai` |
+| Model | the model id in the profile's `host` table |
+| API key variable | `DEEPINFRA_API_KEY` |
+| Remote endpoint | allowed for this endpoint only (no `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1` needed) |
+| `REACT_REASONING_EFFORT` / `REACT_SIDE_CALL_REASONING_EFFORT` | `low` / `none` |
+| Context window (`STATEFRAME_CONTEXT_TOKENS`) | 262,144 tokens |
+| Output tokens | 16,000 expected, 24,000 maximum, 4,096 reasoning budget |
+
+Export your provider key and run with no endpoint flags:
+
+```bash
+export DEEPINFRA_API_KEY=...   # your provider key; read from the environment only
+stateframe run --repo path/to/your-repo --task "..."
+```
+
+The key is never read from a file and never accepted on the command line; only the variable name is recorded in the run directory. If `DEEPINFRA_API_KEY` is unset or empty, StateFrame exits with status 2 before any network call and prints one line naming it. Flags, `STATEFRAME_ENDPOINT`, `STATEFRAME_MODEL` and a `--config` file all override the profile's endpoint and model. The key variable and the remote-endpoint allowance belong to the profile's own endpoint: when you point a run at another server, name its model, and its key variable if it needs one (`--api-key-env`), yourself. A remote server other than the default still needs `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`. Because `REACT_REASONING_EFFORT` and `REACT_SIDE_CALL_REASONING_EFFORT` are set in the profile, they take priority over the shell; use a custom profile file to change them.
+
+To run against a local server instead, select the local profile and name the endpoint and model:
+
+```bash
+stateframe run --profile r2hc3 --endpoint http://127.0.0.1:8080/v1 --model my-local-model --repo path/to/your-repo --task "..."
+```
+
+The `r2hc3` profile has no provider defaults, a 65,536-token window, and unchanged behavior. `stateframe resume` of a hosted run needs the same key variable set.
 
 ## Hosted and OpenAI-compatible endpoints
 

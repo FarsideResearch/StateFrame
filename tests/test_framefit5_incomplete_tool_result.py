@@ -299,7 +299,7 @@ def test_cli_bad_grep_scope_gets_a_result_before_the_next_request(tmp_path):
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Inspect the sample repository.", "--test-python", sys.executable,
-        "--check-cmd", "true", "--endpoint",
+        "--check-cmd", "true", "--profile", "r2hc3", "--endpoint",
         f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run), "--max-turns", "2", "--no-run-env", "--quiet",
     ]
@@ -638,7 +638,7 @@ def _unique_call_request_bytes(engine_root, repo, run_dir, profile_reference):
     }
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Inspect the sample repository.", "--check-cmd", "true", "--endpoint",
+        "--task", "Inspect the sample repository.", "--check-cmd", "true", "--profile", "r2hc3", "--endpoint",
         f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "4", "--no-run-env",
         "--test-python", sys.executable,

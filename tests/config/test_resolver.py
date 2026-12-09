@@ -926,7 +926,7 @@ def test_toml_project_instruction_modes_use_the_existing_lookup(monkeypatch, loc
 
     monkeypatch.setattr(runner, "_start_run", start)
     assert cli.main(["run", "--repo", str(project), "--task", "check", "--json", "--config", str(settings),
-                     "--model", "mock", "--endpoint", "http://127.0.0.1:8080/v1", *flags]) == 0
+                     "--model", "mock", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", *flags]) == 0
     assert observed == [expected]
 
 
@@ -949,7 +949,7 @@ def test_configured_frame_selection_ceiling_keeps_the_ordinary_prompt_budget(loc
     assert resolved is not None
     record = runner._configuration_record(resolved)
     assert record["environment"][runner.FRAME_CEILING_ENV] == "20000"
-    profile = profiles.load(profiles.DEFAULT)
+    profile = profiles.load(profiles.LOCAL)
     context, budget, _, sizing = runner.resolve_context(profile, environment=record["environment"])
     assert (context, budget) == (65536, 33344)
     assert all(name not in sizing for name in runner.HERO_SIZING_ENV)
@@ -999,7 +999,7 @@ def test_configured_run_uses_one_switch_profile_snapshot(monkeypatch, locations,
     def write_profile(temperature):
         _write(profile, json.dumps({
             "schema": "stateframe-product-profile/1",
-            "switches": {**profiles.load(profiles.DEFAULT), "REACT_TEMP": str(temperature)},
+            "switches": {**profiles.load(profiles.LOCAL), "REACT_TEMP": str(temperature)},
             "routes": {"roles": {"read": {"temperature": temperature}}},
         }))
 
@@ -1125,7 +1125,7 @@ def test_config_file_cannot_enable_web(monkeypatch, locations, capsys, source):
     monkeypatch.setattr(runner, "_start_run", lambda options, _: (
         grants.append(options.tool_settings.web) or {"exit_code": 0}))
     args = ["run", "--repo", str(project), "--task", "Inspect the project.", "--json",
-            "--endpoint", "http://localhost/v1", "--model", "test"]
+            "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test"]
     if source == "explicit":
         args += ["--config", str(operator)]
     if source == "project":
@@ -1237,7 +1237,7 @@ def test_shipped_configuration_resumes_replay_with_unchanged_turn_limit(
         _write(settings, "context_tokens = 65536\nroute_read_temperature = 0.3\n")
         route_flags = ["--route", "read.temperature=0.6"]
     else:
-        shutil.copyfile(profiles.profile_path(profiles.DEFAULT), profile)
+        shutil.copyfile(profiles.profile_path(profiles.LOCAL), profile)
         _write(settings, f"context_tokens = 65536\nswitch_profile = {json.dumps(str(profile))}\n")
     monkeypatch.delenv("STATEFRAME_ROUTE_READ_TEMPERATURE", raising=False)
     monkeypatch.delenv("STATEFRAME_CONTEXT_TOKENS", raising=False)
@@ -1263,7 +1263,7 @@ def test_shipped_configuration_resumes_replay_with_unchanged_turn_limit(
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
         process = subprocess.Popen(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Fix the pricing code so the tests pass.", "--endpoint", endpoint,
+             "--task", "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", endpoint,
              "--model", "scripted", "--max-turns", "16", "--run-dir", str(run), "--config",
              str(settings), "--test-python", sys.executable, "--quiet", *route_flags],
             env={**os.environ, "PYTHONPATH": str(ROOT / "src"), "HOME": str(home)},
@@ -1415,7 +1415,7 @@ def test_configured_route_cli_winner_survives_resume(monkeypatch, locations, leg
 
     monkeypatch.setattr(runner, "_start_run", start)
     assert cli.main(["run", "--repo", str(project), "--task", "check", "--config", str(settings),
-                     "--endpoint", "http://localhost/v1", "--model", "test",
+                     "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test",
                      "--route", "read.temperature=0.6", "--json"]) == 0
 
     def resume(path, *, _recorded_spec):

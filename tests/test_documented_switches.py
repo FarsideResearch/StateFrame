@@ -423,7 +423,7 @@ def test_test_interpreter_handoff_is_not_documented_as_a_shell_override(monkeypa
 
     args = cli.build_parser().parse_args([
         "run", "--repo", str(repo), "--task", "check",
-        "--endpoint", "http://localhost:8080", "--model", "local",
+        "--profile", "r2hc3", "--endpoint", "http://localhost:8080", "--model", "local",
     ])
     options = cli._run_options(args, None)
     options.runner_kind = "generic"

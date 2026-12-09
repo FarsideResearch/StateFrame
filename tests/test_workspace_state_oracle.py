@@ -93,7 +93,7 @@ def _oracle_run(tmp_path, monkeypatch, *, witness=None):
     with scripted_provider(steps) as (url, trace):
         result = cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", url, "--model", "scripted", "--run-dir", str(run), "--quiet",
+            "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run), "--quiet",
             "--test-python", sys.executable, "--no-run-env",
             "--shell", "read-only", "--max-turns", "8", "--timeout", "2400",
         ])

@@ -150,7 +150,7 @@ def run(scenario: Scenario, tmp_path: Path, *, source_root: Path | None = None) 
     arguments = [
         sys.executable, "-m", "stateframe", "run",
         "--repo", str(repo), "--task", scenario.task,
-        "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
         "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json",
         "--max-turns", str(scenario.max_turns), "--test-python", sys.executable,
         *scenario.cli_args,

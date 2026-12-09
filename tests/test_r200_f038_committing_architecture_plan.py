@@ -182,7 +182,7 @@ def _launch_args(tmp_path, checkout, tag, provider, *, allocator, value):
 
 def _run_command(args, run, repo, provider):
     return [*args, "run", "--repo", str(repo), "--task", TASK,
-            "--endpoint", provider.endpoint, "--model", "scripted", "--run-dir", str(run),
+            "--profile", "r2hc3", "--endpoint", provider.endpoint, "--model", "scripted", "--run-dir", str(run),
             "--test-python", sys.executable, "--no-run-env", "--max-turns", "16", "--quiet"]
 
 

@@ -5383,7 +5383,7 @@ def _configuration_carriers() -> set[str]:
     from .config.resolver import REASONING_BUDGET_CARRIERS
 
     return (set(engine_switches()) | REASONING_BUDGET_CARRIERS | set(SHELL_SETTINGS) | set(USER_ENV)
-            | set(profiles.load(profiles.DEFAULT)) | _ROUTE_CARRIERS.keys()
+            | set(profiles.load(profiles.LOCAL)) | _ROUTE_CARRIERS.keys()
             | {"REACT_STEPS", "REACT_SLOT_ID", "REACT_TEMP", "REACT_MAX_OUTPUT_TOKENS",
                "REACT_REQUEST_TIMEOUT_S", "STATEFRAME_HOME", "STATEFRAME_LOG_LEVEL",
                REQUIRED_TEST_LEDGER_ENV})

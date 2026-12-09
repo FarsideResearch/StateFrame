@@ -100,7 +100,7 @@ def test_profile_byte_wall_opt_ins_survive_runner_defaults(tmp_path, monkeypatch
 
     switches = ("STATEFRAME_A9_BYTE_WALL_RECOVERY", SWITCH)
     profile = tmp_path / "profile.json"
-    profile_switches = profiles.load(profiles.DEFAULT)
+    profile_switches = profiles.load(profiles.LOCAL)
     profile_switches.update({name: "on" for name in switches})
     profile.write_text(json.dumps({"schema": "stateframe-product-profile/1",
                                    "switches": profile_switches}),

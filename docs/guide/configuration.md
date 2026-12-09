@@ -128,7 +128,7 @@ An unset default means the setting has no built-in value.
 | `model` | Model identifier | `text` | `unset` | user | opt-in | No | Name served by the configured model endpoint. An operator selects which configured model receives the project data. |
 | `routes` | Per-step model settings file | `text` | `unset` | user | opt-in | No | Path to the file that selects model settings by step. Takes effect when explicitly configured. |
 | `slot` | Server slot | `min 0` | `unset` | user | opt-in | No | Select a specific model server slot. Use this setting when the default does not suit the run. |
-| `switch_profile` | Switch profile | `text` | `"r2hc3"` | user | on | No | Choose the shipped profile or an operator-controlled profile file. Use this setting when the default does not suit the run. |
+| `switch_profile` | Switch profile | `text` | `"hosted"` | user | on | No | Choose the shipped profile or an operator-controlled profile file. Use this setting when the default does not suit the run. |
 | `bind_quantity_reasoning_budget_tokens` | BIND_QUANTITY calls reasoning budget | `min -1` | `1024` | advanced | opt-in | No | The operator has its own 1024-token output ceiling. Tune this budget independently of the main solver turns. |
 | `decision_micro_reasoning_budget_tokens` | Decision micro calls reasoning budget | `min -1` | `0` | advanced | opt-in | No | The micro request keeps its thinking-off template and reasoning mode. Tune this budget independently of the main solver turns. |
 | `decision_work_reasoning_budget_tokens` | Decision work calls reasoning budget | `min -1` | `unset` | advanced | opt-in | No | When unset, the work request starts with its own max_tokens budget. Tune this budget independently of the main solver turns. |
@@ -260,7 +260,7 @@ An unset default means the setting has no built-in value.
 
 | Key | Meaning | Choices | Default | Class | Status | Project file | When to change |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `context_tokens` | Model context size | `integer` | `65536` | advanced | on | Yes | Total tokens available in the serving context, including space reserved for output. Use the actual capacity of the serving context. Available by default. Changing this limit changes the available input and response budgets. |
+| `context_tokens` | Model context size | `integer` | `262144` | advanced | on | Yes | Total tokens available in the serving context, including space reserved for output. Use the actual capacity of the serving context. Available by default. Changing this limit changes the available input and response budgets. |
 | `cross_file_index` | Cross-file symbol index | `"on", "off"` | `"off"` | advanced | opt-in | No | Build a read-only index of source symbols and their references. Takes effect when explicitly configured. |
 | `data_workspace` | Structured data evidence | `"off", "on"` | `"off"` | advanced | opt-in | No | Include structured evidence from the data workspace when preparing requests. Takes effect when explicitly configured. |
 | `deliver_requested_source_bytes` | Return the requested source bytes in bounded reads | `"off", "on"` | `"on"` | advanced | on | No | Disable to compare the earlier source selection behavior. Adjust when the selected run requires a different execution policy. |

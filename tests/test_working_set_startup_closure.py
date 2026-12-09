@@ -39,7 +39,7 @@ def first_request(tmp_path, monkeypatch):
         try:
             result = run_monitored(
                 [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
-                 "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                 "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
                  "--max-turns", "1", "--quiet", "--json"],
                 env=env, capture_output=True, text=True,

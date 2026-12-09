@@ -69,7 +69,7 @@ def test_cli_resume_divergence_guides_user_without_traceback(tmp_path, monkeypat
     server = serve(Script(json.loads((root / "examples/discount_bug.script.json").read_text())))
     try:
         assert cli.main(["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-                  "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+                  "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                   "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "1", "--quiet"]) == 1
         capsys.readouterr()
         assert list((run / "wire").glob("*.response.json"))

@@ -52,7 +52,7 @@ def test_hook_and_tool_paths_are_resolved_from_the_current_directory(tmp_path, m
     hook_path.write_text("{}", encoding="utf-8")
     tool_path.write_text("{}", encoding="utf-8")
     args = cli.build_parser().parse_args([
-        "run", "--repo", ".", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test",
+        "run", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test",
         "--task", "work", "--hooks", "hooks.json", "--tools", "tools.json",
     ])
 

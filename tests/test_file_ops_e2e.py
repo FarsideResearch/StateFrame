@@ -35,7 +35,7 @@ def _run(tmp_path, fixture, script, *, edit=(), task="Apply the requested module
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", task,
-            "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", sys.executable, "--max-turns", "16", "--in-place",
             "--quiet", *edit,
         ]
@@ -123,7 +123,7 @@ def test_existing_discount_demo(tmp_path):
         result = run_monitored([
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", sys.executable, "--max-turns", "16", "--quiet",
         ], capture_output=True, text=True, env=environment, expected_seconds=scaled(240), check=False)
         summary = json.loads((run_dir / "summary.json").read_text())

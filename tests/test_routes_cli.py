@@ -30,7 +30,7 @@ def test_config_init_writes_inactive_file_and_refuses_overwrite(tmp_path, capsys
 def test_cli_accepts_route_flags_on_run_chat_resume(tmp_path):
     parser = cli.build_parser()
     for command in ("run", "chat"):
-        args = [command, "--repo", str(tmp_path), "--endpoint", "http://127.0.0.1:8080/v1",
+        args = [command, "--repo", str(tmp_path), "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1",
                 "--model", "base", "--route", "read.model=small", "--routes", str(tmp_path / "r.toml")]
         if command == "run":
             args += ["--task", "fix"]

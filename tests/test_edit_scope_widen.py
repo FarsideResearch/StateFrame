@@ -360,7 +360,7 @@ def test_runner_and_cli_surface():
     assert not runner.edit_scope_widened({"environment": {}})
     registry = json.loads((Path(rr.__file__).parents[1] / "switch-registry.json").read_text())
     assert "STATEFRAME_EDIT_SCOPE_WIDEN" in json.dumps(registry)
-    base = ["run", "--repo", ".", "--task", "x", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m"]
+    base = ["run", "--repo", ".", "--task", "x", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m"]
     parser = cli.build_parser()
     assert parser.parse_args(base).edit_scope is None
     assert parser.parse_args([*base, "--edit-scope", "widen"]).edit_scope == "widen"
@@ -486,7 +486,7 @@ def test_acceptance_widened_run_resumes_by_replay(tmp_path):
         launched_after = time.time()
         runner = subprocess.Popen(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Fix the discount math in app/pricing.py.", "--endpoint", url,
+             "--task", "Fix the discount math in app/pricing.py.", "--profile", "r2hc3", "--endpoint", url,
              "--model", "scripted", "--run-dir", str(run_dir), "--test-python", PYTHON,
              "--test-cmd", "python -m unittest discover -s tests -q", "--max-turns", "32",
              "--quiet", "--shell", "off", "--edit", "app/pricing.py", "--edit-scope", "widen"],

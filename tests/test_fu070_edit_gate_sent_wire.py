@@ -241,7 +241,7 @@ def test_native_worker_applies_two_sent_disjoint_edits_and_parent_submits(tmp_pa
                         "STATEFRAME_HOME":isolated_stateframe_home()})
     command = [sys.executable, "-m", "stateframe", "run", "--config", str(config), "--repo", str(repo),
                "--task", "Update left.py VALUE to 3 and right.py VALUE to 4.", "--model", "scripted",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--check", check,
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--check", check,
                "--parallel", "1", "--parallel-min-subframes", "1", "--parallel-max-subframes", "1",
                "--parallel-subframe-max-requests", "3", "--slot", "0", "--parallel-slots", "1",
                "--protect-tests", "all", "--max-turns", "14", "--run-dir", str(run),

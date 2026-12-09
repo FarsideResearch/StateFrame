@@ -240,7 +240,7 @@ def test_r002_repair_turn_numeric_switch_defaults_off(monkeypatch):
     from stateframe import profiles, runner
 
     monkeypatch.delenv(SWITCH, raising=False)
-    assert SWITCH not in profiles.load(profiles.DEFAULT)
+    assert SWITCH not in profiles.load(profiles.LOCAL)
     assert SWITCH in runner.OPT_IN_SWITCHES
     assert SWITCH not in runner.resolve_opt_in_switches()
     monkeypatch.setenv(SWITCH, "off")

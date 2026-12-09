@@ -194,7 +194,7 @@ def test_scripted_run_with_empty_source_files_sends_its_first_request(
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Implement the item in the README.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--target", target,
              "--test-python", sys.executable, "--max-turns", "2", "--quiet"],
             env=environment, capture_output=True, text=True,

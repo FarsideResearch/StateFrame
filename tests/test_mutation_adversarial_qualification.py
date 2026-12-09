@@ -54,7 +54,7 @@ def test_mutation_platform_gate_refuses_non_linux_run_before_directory(tmp_path,
     run_dir = tmp_path / "run"
     code = cli.main([
         "run", "--repo", str(tmp_path), "--task", "report a result",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
         "--mutations", "prebuilt", "--run-dir", str(run_dir),
     ])
     error = capsys.readouterr().err
@@ -69,7 +69,7 @@ def test_mutation_platform_gate_refuses_environment_and_selftest(tmp_path, monke
     run_dir = tmp_path / "environment-run"
     code = cli.main([
         "run", "--repo", str(tmp_path), "--task", "report a result",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
         "--run-dir", str(run_dir),
     ])
     error = capsys.readouterr().err
@@ -88,7 +88,7 @@ def test_mutation_platform_gate_refuses_hook_attachments(tmp_path, monkeypatch, 
     run_dir = tmp_path / "hook-run"
     code = cli.main([
         "run", "--repo", str(tmp_path), "--task", "report a result",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
         "--mutations", "off", "--mutation-hook", "observer:session_end",
         "--run-dir", str(run_dir),
     ])
@@ -110,7 +110,7 @@ def test_mutations_off_is_unchanged_on_non_linux(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "run", run_without_mutations)
     code = cli.main([
         "run", "--repo", str(tmp_path), "--task", "report a result",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "fixture",
         "--mutations", "off", "--run-dir", str(tmp_path / "off-run"), "--json",
     ])
     from stateframe.runner import mutation_spec_options

@@ -376,7 +376,7 @@ def test_in_place_apply_receipt_is_durable_before_summary_publication(tmp_path, 
         endpoint=SimpleNamespace(public=lambda: {"model": "test"}),
         runner_kind="generic",
         in_place=True,
-        profile=runner.profiles.DEFAULT,
+        profile=runner.profiles.LOCAL,
     )
     identity = runner._capture_stateframe_home_identity(options)
     work = workcopy.WorkCopy(original=tmp_path / "repo", copy=tmp_path / "copy",

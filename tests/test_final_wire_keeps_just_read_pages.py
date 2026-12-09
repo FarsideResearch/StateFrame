@@ -61,7 +61,7 @@ def _run_tape(tmp_path: Path, turns: int, allocator: str, *, historical_source: 
     with TapeServer(script) as endpoint:
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", case["task"],
-            "--endpoint", endpoint.url, "--model", script["model"], "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", script["model"], "--run-dir", str(run_dir),
             "--test-python", "/usr/bin/python3", "--test-cmd", case["test_cmd"],
             "--runner-kind", "generic", "--protect-tests", "off",
             "--max-turns", str(turns), "--timeout", str(budget), "--quiet",

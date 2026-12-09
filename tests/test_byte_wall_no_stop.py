@@ -512,7 +512,7 @@ def _run(tmp_path, sources, task, steps, *, budget=None, interrupt_at=None, engi
     provider = Provider(steps, interrupt_at, exact=exact)
     server = _serve(provider, dense_tokens=dense_tokens)
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-    common = ["--endpoint", endpoint, "--quiet", "--json"]
+    common = ["--profile", "r2hc3", "--endpoint", endpoint, "--quiet", "--json"]
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
                "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                "--max-turns", str(max(min_turns, len(steps))), "--no-run-env", *common, *flags]

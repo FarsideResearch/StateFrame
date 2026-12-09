@@ -534,7 +534,7 @@ def test_hero_profile_reserves_output_in_endpoint_size():
 
     from stateframe import profiles, runner
 
-    switches = profiles.load(profiles.DEFAULT)
+    switches = profiles.load(profiles.LOCAL)
     assert switches["STATEFRAME_HERO_OUTPUT_TOKENS"] == "24000"
     context, prompt, _, sizing_env = runner.resolve_context(switches, environment={})
     size = resolve_endpoint_size(sizing_env)

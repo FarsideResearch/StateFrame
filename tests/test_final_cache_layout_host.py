@@ -143,7 +143,7 @@ def test_switch_off_bytes_match_base_release(tmp_path, baseline_checkout, exampl
         try:
             result = subprocess.run(
                 [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
-                 "--task", task, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                 "--task", task, "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run),
                  "--test-python", sys.executable, "--max-turns", "16", "--quiet",
                  *profile_args],
@@ -193,7 +193,7 @@ def _scripted_wire(tmp_path, label, layout, *, example="discount_bug",
         result = subprocess.run(
             [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
              "--task", task,
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run),
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS)
@@ -405,7 +405,7 @@ def test_scripted_final_sealed_wire_and_planted_violation(tmp_path):
         result = subprocess.run(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Fix the pricing code so the tests pass.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run),
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS)
@@ -581,7 +581,7 @@ def test_calibrated_over_limit_wire_trims_or_resumes_when_no_trim_remains(
     environment.pop("LLAMA_CPP_TOKENIZE_KEY_ENV", None)
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", task, "--endpoint", endpoint, "--model", "scripted",
+        "--task", task, "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
         "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--max-turns", "16", "--timeout", "3600", "--no-run-env", "--quiet", "--json",
     ]

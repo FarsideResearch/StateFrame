@@ -117,7 +117,7 @@ def _run_cli(mode: str, tmp_path: Path, monkeypatch, capsys, *, batch_done: bool
     with _GuardEndpoint(mode, batch_done=batch_done) as endpoint:
         status = cli.main([
             "run", "--repo", str(repo), "--task", "Change app.py VALUE from six to seven.",
-            "--endpoint", endpoint.url, "--model", "guard-fake", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "guard-fake", "--run-dir", str(run_dir),
             "--max-turns", "4", "--shell", "off", "--target", "app.py", "--edit", "app.py",
             "--test-python", sys.executable, "--check-cmd", check,
             "--no-project-hooks", "--no-instructions",

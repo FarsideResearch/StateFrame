@@ -172,7 +172,7 @@ def _environment(model_url: str, workspace: Path) -> dict[str, str]:
 def _task_tail(model_url: str) -> list[str]:
     return [
         "--repo", "repo", "--task", "Inspect the pricing module, make the requested fix, and verify it.",
-        "--endpoint", model_url, "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", model_url, "--model", "scripted",
         "--shell", "off", "--shell-network", "none",
     ]
 

@@ -207,7 +207,7 @@ def test_public_task_pages_are_captured_and_do_not_block_followup_actions(tmp_pa
     environment.pop("LLAMA_CPP_TOKENIZE_KEY_ENV", None)
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", f"@{task_file}", "--endpoint", endpoint, "--model", "scripted",
+        "--task", f"@{task_file}", "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
         "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--max-turns", "128", "--timeout", "3600", "--no-run-env", "--quiet", "--json",
     ]

@@ -76,7 +76,7 @@ def _scoped_run(work: Path) -> Path:
         result = subprocess.run(
             [sys.executable, str(launcher), "run", "--repo", str(repo),
              "--task", "Fix the pricing code so the tests pass.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, timeout=scaled(900))

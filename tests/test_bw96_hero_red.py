@@ -444,7 +444,7 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
             [
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                 "--task", case["task"], "--model", script.model,
-                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                 "--run-dir", str(run_dir), "--test-python", sys.executable,
                 "--max-turns", str(max_turns or len(script.steps) + 1),
                 "--no-run-env", "--quiet", "--json",

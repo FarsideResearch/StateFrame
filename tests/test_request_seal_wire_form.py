@@ -336,7 +336,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             command = [
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                 "--task", "Read app.py and tests/test_value.py; run the test and report VALUE.",
-                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                 "--model", script.model, "--run-dir", str(run), "--max-turns",
                 "32" if (inject_allocation_replan or source_revision_changes
                           or repeat_same_revision or prepare_source_revision_changes

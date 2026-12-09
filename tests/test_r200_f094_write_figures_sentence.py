@@ -111,7 +111,7 @@ def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
 
         def command(*args: str) -> list[str]:
             return [sys.executable, "-B", "-c", _CLI, str(checkout / "src/stateframe/runner.py"),
-                    *args, "--endpoint", endpoint, "--quiet"]
+                    *args, "--profile", "r2hc3", "--endpoint", endpoint, "--quiet"]
 
         first = None
         try:
@@ -217,7 +217,7 @@ def _caption_profile(tmp_path):
 
     profile = tmp_path / "caption-profile.json"
     profile.write_text(json.dumps({"schema": "stateframe-product-profile/1",
-                                   "switches": {**profiles.load(profiles.DEFAULT), SWITCH: "on"}}),
+                                   "switches": {**profiles.load(profiles.LOCAL), SWITCH: "on"}}),
                        encoding="utf-8")
     return profile
 

@@ -699,7 +699,7 @@ def capture(tree: Path, python: str, launcher: Path, script: Path,
         if not url.startswith("http://127.0.0.1:"):
             raise RuntimeError(f"unexpected scripted endpoint URL: {url!r}")
         command = [python, str(launcher), "run", "--repo", str(repo),
-            "--task", "Fix the pricing code so the tests pass.", "--endpoint", url,
+            "--task", "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", url,
             "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", test_python or python,
             "--test-cmd", "python -m unittest discover -s tests -q", "--max-turns", "32",

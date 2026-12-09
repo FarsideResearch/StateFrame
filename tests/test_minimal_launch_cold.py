@@ -138,7 +138,7 @@ def _run(tmp_path, monkeypatch, *, enabled, large=False):
     profile.write_text(json.dumps({
         "schema": "stateframe-product-profile/1",
         "switches": {
-            **profiles.load(profiles.DEFAULT),
+            **profiles.load(profiles.LOCAL),
             **{name: "on" if name in enabled else "off" for name in SWITCHES},
         },
     }))

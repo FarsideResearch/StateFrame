@@ -57,7 +57,7 @@ def _environment(*, shipped_profile: bool = False) -> dict[str, str]:
 
 def _command(tmp_path: Path, server, run: Path, *extra: str, task: str) -> list[str]:
     return [sys.executable, str(_launcher(tmp_path)), "run", "--repo", str(_repo(tmp_path)),
-            "--task", task, "--endpoint",
+            "--task", task, "--profile", "r2hc3", "--endpoint",
             f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable,
             "--max-turns", "12", "--shell", "off", "--quiet", *extra]

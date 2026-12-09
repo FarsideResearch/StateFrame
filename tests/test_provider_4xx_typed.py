@@ -192,7 +192,7 @@ def _run_cli(tmp_path: Path, statuses: tuple[int | None, ...], *,
         process = _run_process(
             [sys.executable, "-B", "-m", "stateframe", "run",
              "--repo", str(repo), "--task", _TASK_TEXT,
-             "--endpoint", endpoint.url, "--model", "provider-4xx-test",
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "provider-4xx-test",
              "--api-key-env", "SF_PROVIDER_TEST_KEY",
              "--run-dir", str(run_dir), "--max-turns", str(max_turns),
              "--test-python", sys.executable,
@@ -251,7 +251,7 @@ def _run_resume(tmp_path: Path, position: str, status: int, *, dialect: str):
         initial = start_monitored(
             [sys.executable, "-B", "-m", "stateframe", "run",
              "--repo", str(repo), "--task", _TASK_TEXT,
-             "--endpoint", endpoint.url, "--model", "provider-4xx-test",
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "provider-4xx-test",
              "--api-key-env", "SF_PROVIDER_TEST_KEY", "--run-dir", str(run_dir),
              "--max-turns", "4", "--test-python", sys.executable,
              "--shell", "off", "--no-project-hooks", "--no-instructions",
@@ -292,7 +292,7 @@ def _run_resume(tmp_path: Path, position: str, status: int, *, dialect: str):
             initial.close()
         resumed = _run_process(
             [sys.executable, "-B", "-m", "stateframe", "resume", str(run_dir),
-             "--endpoint", endpoint.url, "--model", "provider-4xx-test",
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "provider-4xx-test",
              "--api-key-env", "SF_PROVIDER_TEST_KEY", "--max-turns", "4",
              "--quiet", "--json"], run_dir, environment,
         )

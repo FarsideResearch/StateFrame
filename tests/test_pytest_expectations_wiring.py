@@ -76,7 +76,7 @@ def test_scripted_native_pass_then_submit(tmp_path, resume):
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), SWITCH: "on"}
     cli = [sys.executable, "-m", "stateframe"]
     command = [*cli, "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-               "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
+               "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                "--test-python", sys.executable, "--no-run-env", "--max-turns", "10", "--quiet"]
     process = None
     try:

@@ -129,7 +129,7 @@ def _run(checkout: Path, repo: Path, run: Path, example: str, stable_head: str,
         result = subprocess.run([
             sys.executable, str(launcher), str(wrapper), str(trace), str(trace) + ".child", "run",
             "--repo", str(repo), "--task", EXAMPLES[example],
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
             "--max-turns", "32", "--quiet", "--hooks", str(hooks), *profile_args,
         ], env=environment, capture_output=True, text=True, timeout=600)
@@ -286,7 +286,7 @@ def _resume_run(checkout: Path, repo: Path, run: Path, stable_head: str,
     child_pid = Path(str(trace) + ".child")
     command = [sys.executable, str(launcher), str(wrapper), str(trace), str(child_pid), "run",
                "--repo", str(repo), "--task", EXAMPLES["discount_bug"],
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "16",
                "--quiet", "--hooks", str(hooks), *profile_args]
     launched_at = time.time()

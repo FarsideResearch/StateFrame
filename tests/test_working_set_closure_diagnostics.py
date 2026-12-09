@@ -150,7 +150,7 @@ def test_cold_site_quoted_history_sends_without_expanding_historical_source_unit
         source = Path(__file__).resolve().parents[1] / "src"
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", brief,
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", "1", "--quiet", "--json"],
             env={**os.environ, "PYTHONPATH": str(source)}, capture_output=True, text=True,

@@ -65,7 +65,7 @@ def _run(tmp_path: Path, steps: list[dict], hooks: list[dict] | None, *,
                 str(repo),
                 "--task",
                 task,
-                "--endpoint",
+                "--profile", "r2hc3", "--endpoint",
                 f"http://127.0.0.1:{server.server_port}/v1",
                 "--model",
                 "scripted",
@@ -327,7 +327,7 @@ def test_six_event_lifecycle_survives_kill_and_resume(tmp_path):
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", "Inspect and update VALUE.", "--endpoint", endpoint,
+        "--task", "Inspect and update VALUE.", "--profile", "r2hc3", "--endpoint", endpoint,
         "--model", "scripted", "--run-dir", str(run), "--test-python",
         sys.executable, "--max-turns", "8", "--hooks", str(config), "--quiet",
     ]

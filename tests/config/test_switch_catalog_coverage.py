@@ -63,7 +63,7 @@ def _registry_profile_only() -> set[str]:
 
 @lru_cache(maxsize=1)
 def _engine_switch_names() -> frozenset[str]:
-    profile_path = profiles.profile_path(profiles.DEFAULT)
+    profile_path = profiles.profile_path(profiles.LOCAL)
     profile = json.loads(profile_path.read_text(encoding="utf-8"))["switches"]
     gap_switches = {
         *kernel_gap_switches.TRUTH_SWITCHES.values(),
@@ -85,7 +85,7 @@ def _engine_switch_names() -> frozenset[str]:
 
 def _registered_switch_names() -> frozenset[str]:
     """The actual run-switch registries, excluding unrelated environment metadata reads."""
-    profile_path = profiles.profile_path(profiles.DEFAULT)
+    profile_path = profiles.profile_path(profiles.LOCAL)
     profile = json.loads(profile_path.read_text(encoding="utf-8"))["switches"]
     gap_switches = {
         *kernel_gap_switches.TRUTH_SWITCHES.values(),
@@ -170,7 +170,7 @@ def test_shipped_profile_on_switches_appear_in_config_show_json(
     for name in _engine_switch_names():
         monkeypatch.delenv(name, raising=False)
 
-    profile_path = profiles.profile_path(profiles.DEFAULT)
+    profile_path = profiles.profile_path(profiles.LOCAL)
     profile = json.loads(profile_path.read_text(encoding="utf-8"))["switches"]
     assert cli.main(["config", "show", "--json"]) == 0
     shown = json.loads(capsys.readouterr().out)

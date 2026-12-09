@@ -157,7 +157,7 @@ def _run_case(
             completed = subprocess.run(
                 [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
                  "--task", task,
-                 "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                 "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run), "--quiet",
                  "--test-python", sys.executable, "--no-run-env", "--shell", "read-only",
                  "--max-turns", str(max_turns), *timeout_args],

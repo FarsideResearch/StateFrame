@@ -287,7 +287,7 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
     server = scripted_endpoint.serve(script)
     try:
         code = cli.main(["run", "--repo", str(repo), "--task", "Read the value.",
-                         "--run-dir", str(run_dir), "--model", "scripted", "--endpoint",
+                         "--run-dir", str(run_dir), "--model", "scripted", "--profile", "r2hc3", "--endpoint",
                          f"http://127.0.0.1:{server.server_port}/v1",
                          "--test-cmd", "python -m pytest -q -s tests/test_idle.py",
                          "--test-python", sys.executable, "--protect-tests", "task",

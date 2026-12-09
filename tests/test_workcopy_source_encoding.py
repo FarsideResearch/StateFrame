@@ -41,7 +41,7 @@ def test_hero_sends_complete_cp1252_python_source_on_send_one(tmp_path):
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Keep the legacy quote source intact.", "--target", "legacy.py",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", "2", "--quiet"],
             env=environment, capture_output=True, text=True,

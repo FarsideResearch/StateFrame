@@ -750,7 +750,7 @@ def test_r048_switch_on_reaches_scripted_provider(tmp_path, monkeypatch):
             [python, "-m", "stateframe", "run", "--repo", str(repo), "--run-dir", str(run),
              "--task", "Migrate Widget constructor callers from old to new.",
              "--edit", "factory.py", "--edit", "client.py",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             capture_output=True, text=True, timeout=scaled(240))
         failures = [row for row in measurement_events(run)

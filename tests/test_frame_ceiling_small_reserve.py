@@ -56,7 +56,7 @@ def test_runner_reports_profile_frame_ceiling_for_small_reserve(monkeypatch):
     monkeypatch.delenv("STATEFRAME_CEILING", raising=False)
     for name in (*runner.CONTEXT_ENV_NAMES, *runner.HERO_SIZING_ENV):
         monkeypatch.delenv(name, raising=False)
-    profile = profiles.load(profiles.DEFAULT)
+    profile = profiles.load(profiles.LOCAL)
     profile["STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS"] = "16000"
 
     context, prompt, _how, engine_env = runner.resolve_context(profile)

@@ -143,7 +143,7 @@ def test_complete_source_above_frame_estimate_reaches_provider_and_finishes(tmp_
             result = run_monitored([
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task",
                 "Fix apply_discount in shop/pricing.py. Keep two-decimal rounding and pass tests/test_pricing.py.",
-                "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                 "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "16",
                 "--no-run-env", "--quiet", "--json",
             ], env=env, run_dir=run, expected_seconds=600)

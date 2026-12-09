@@ -160,7 +160,7 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
     if resume != "checkpoint":
         env["STATEFRAME_CHECKPOINT"] = "off"
     cli = [sys.executable, "-c", DRIVER, view]
-    command = [*cli, "run", "--repo", str(repo), "--task", report, "--endpoint", endpoint,
+    command = [*cli, "run", "--repo", str(repo), "--task", report, "--profile", "r2hc3", "--endpoint", endpoint,
                "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                "--quiet"]
     if reference is not None:

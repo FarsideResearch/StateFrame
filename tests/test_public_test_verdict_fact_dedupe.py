@@ -1000,7 +1000,7 @@ def test_scripted_session_parity_within_same_build(tmp_path, monkeypatch):
         )
         args = [
             "run", "--repo", str(repo), "--task", "Read the fixture and validate it.",
-            "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json",
             "--max-turns", "8", "--runner-kind", "generic",
             "--test-cmd",

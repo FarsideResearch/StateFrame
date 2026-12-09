@@ -106,9 +106,9 @@ def test_reasoning_budget_key_and_only_reader():
 def _profile(path: Path, *, tree: Path | None = None, **switches: str) -> Path:
     """Shipped profile plus overrides; ``tree`` reads a pinned tree's own shipped profile."""
     if tree is None:
-        shipped = profiles.load(profiles.DEFAULT)
+        shipped = profiles.load(profiles.LOCAL)
     else:
-        source = tree / profiles.profile_path(profiles.DEFAULT).relative_to(ROOT)
+        source = tree / profiles.profile_path(profiles.LOCAL).relative_to(ROOT)
         shipped = json.loads(source.read_text(encoding="utf-8"))["switches"]
     path.write_text(json.dumps({
         "schema": "stateframe-product-profile/1",
@@ -421,7 +421,7 @@ def test_file_free_chat_task_keeps_explicit_side_flag(tmp_path, monkeypatch):
     args = parser.parse_args(["chat", "--repo", str(tmp_path), "--design-reasoning-budget-tokens", "512"])
     base = cli._run_options(args, None)
     options = replace(base, task="Read the source.")
-    budgets = runner._run_reasoning_budgets(options, profiles.load(profiles.DEFAULT))
+    budgets = runner._run_reasoning_budgets(options, profiles.load(profiles.LOCAL))
     assert budgets["design_reasoning_budget_tokens"]["source"] == "cli"
     assert budgets["design_reasoning_budget_tokens"]["value"] == 512
     assert budgets[KEY]["value"] == 4096

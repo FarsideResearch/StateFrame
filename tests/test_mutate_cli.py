@@ -25,7 +25,7 @@ def _endpoint() -> Endpoint:
 
 def _parser_args(*extra: str):
     return cli.build_parser().parse_args([
-        "run", "--repo", ".", "--task", "inspect this", "--endpoint",
+        "run", "--repo", ".", "--task", "inspect this", "--profile", "r2hc3", "--endpoint",
         "http://127.0.0.1:8080/v1", "--model", "test-model", *extra,
     ])
 
@@ -82,7 +82,7 @@ def test_run_and_chat_mutation_flags_map_to_run_options():
     assert options.mutation_audit == "digest"
 
     chat_args = cli.build_parser().parse_args([
-        "chat", "--repo", ".", "--endpoint", "http://127.0.0.1:8080/v1",
+        "chat", "--repo", ".", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1",
         "--model", "test-model", "--mutations", "prebuilt",
     ])
     assert cli._run_options(chat_args, _endpoint()).mutations == "prebuilt"
@@ -415,7 +415,7 @@ def test_cli_runner_mutation_options_reach_host_and_resume(
     (repo / "test_sample.py").write_text("def test_sample(): assert True\n", encoding="utf-8")
     run_dir = tmp_path / "run"
     argv = [
-        "run", "--repo", str(repo), "--task", "inspect sample.py", "--endpoint",
+        "run", "--repo", str(repo), "--task", "inspect sample.py", "--profile", "r2hc3", "--endpoint",
         "http://127.0.0.1:8080/v1", "--model", "test-model", "--run-dir", str(run_dir),
         *flags,
     ]

@@ -87,7 +87,7 @@ def _pageable_profile(directory):
 
 def _run_args(repo, run, url):
     return ["run", "--repo", str(repo), "--run-dir", str(run), "--model", "scripted",
-            "--endpoint", url, "--task", "Fix the pricing code so the tests pass.", "--quiet"]
+            "--profile", "r2hc3", "--endpoint", url, "--task", "Fix the pricing code so the tests pass.", "--quiet"]
 
 
 @pytest.mark.host_sandbox

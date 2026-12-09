@@ -201,7 +201,7 @@ def _scripted_real_run(repo: Path, run_dir: Path, after_prepare, *,
                 f"http://127.0.0.1:{server.server_port}/v1", "scripted",
                 api_key_env=api_key_env,
             ),
-            profile=str(profile or runner.profiles.DEFAULT),
+            profile=str(profile or runner.profiles.LOCAL),
             run_dir=run_dir,
             max_turns=4,
             test_python=sys.executable,
@@ -489,7 +489,7 @@ def test_profile_and_extra_env_homes_allow_all_verified_exports(
     profile: Path | None = None
     extra_env: dict[str, str] = {}
     if home_source == "profile":
-        switches = runner.profiles.load(runner.profiles.DEFAULT)
+        switches = runner.profiles.load(runner.profiles.LOCAL)
         switches["STATEFRAME_HOME"] = str(home)
         profile = tmp_path / "profile.json"
         profile.write_text(json.dumps({

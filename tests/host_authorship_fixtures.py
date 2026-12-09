@@ -97,7 +97,7 @@ def run_scripted_example(tmp_path: Path, example: str, mode: str | None, *, labe
         result = subprocess.run(
             [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
              "--task", EXAMPLE_TASKS[example],
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run),
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS)

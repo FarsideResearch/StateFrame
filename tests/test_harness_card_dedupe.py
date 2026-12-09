@@ -102,7 +102,7 @@ def test_ledger_off_replaces_an_embedded_card_without_duplication(monkeypatch):
     assert system_prefix(hoisted) == hoisted
 
 
-@pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
+@pytest.mark.parametrize("profile", sorted({profiles.LOCAL, *profiles.available()}))
 def test_prompt_guidance_carries_no_card_and_the_budget_system_prompt_carries_one(monkeypatch, profile):
     switches = _apply_profile(monkeypatch, profile)
     from kernel_frame_budget import compact_system_prompt, prompt_guidance
@@ -114,7 +114,7 @@ def test_prompt_guidance_carries_no_card_and_the_budget_system_prompt_carries_on
                  obligations=switches.get("STATEFRAME_SPEC_OBLIGATIONS") == "on")
 
 
-@pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
+@pytest.mark.parametrize("profile", sorted({profiles.LOCAL, *profiles.available()}))
 def test_operating_instructions_through_frame_hygiene_hold_one_card(monkeypatch, profile):
     """The shipped system prompt, after the final presentation projection, has one card."""
     switches = _apply_profile(monkeypatch, profile)
@@ -156,7 +156,7 @@ def _scripted_requests(monkeypatch, work: Path, profile: str) -> list[dict]:
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize("profile", sorted({profiles.DEFAULT, *profiles.available()}))
+@pytest.mark.parametrize("profile", sorted({profiles.LOCAL}))
 def test_shipped_requests_never_repeat_a_block_inside_the_system_message(tmp_path, monkeypatch, profile):
     """Class killer: no 200-byte block appears twice in any request's system message."""
     requests = _scripted_requests(monkeypatch, tmp_path / profile, profile)

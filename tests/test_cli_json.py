@@ -30,7 +30,7 @@ def test_json_cli_failure_paths_are_one_document(failure, tmp_path, monkeypatch,
     run_dir = tmp_path / "run"
     args = [
         "run", "--repo", str(repo), "--task", "Inspect app.py and verify its assertion.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--check-cmd", f"{sys.executable} app.py", "--max-turns", "4", "--json",
     ]
@@ -165,7 +165,7 @@ def test_cli_error_output_preserves_text_mode(error, json_mode, monkeypatch, cap
     monkeypatch.setattr(cli, "run", fail)
     flags = ["--json"] if json_mode else []
     status = cli.main([
-        "run", "--repo", ".", "--task", "Inspect", "--endpoint", "http://127.0.0.1:8080/v1",
+        "run", "--repo", ".", "--task", "Inspect", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1",
         "--model", "scripted", *flags,
     ])
     captured = capsys.readouterr()

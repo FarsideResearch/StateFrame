@@ -1,4 +1,4 @@
-"""Shipped switch profiles. ``r2hc3`` is the default: the r2HC3 effective manifest."""
+"""Shipped switch profiles. ``hosted`` is the default; ``r2hc3`` is the local-model profile."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,9 @@ from pathlib import Path
 from ..engine.kernel_route_budget import LEGACY_MODE_ENV, MODE_ENV, warn_legacy_switch
 
 HERE = Path(__file__).resolve().parent
-DEFAULT = "r2hc3"
+DEFAULT = "hosted"
+# The local-model profile: no provider defaults, endpoint and model are always explicit.
+LOCAL = "r2hc3"
 PRIVILEGED_PREFIXES = ("STATEFRAME_SHELL", "STATEFRAME_WEB", "STATEFRAME_TOOLS",
                        "STATEFRAME_HOST_MODE", "STATEFRAME_HOST_AUTHORIZATION",
                        "STATEFRAME_HOST_SANDBOX", "STATEFRAME_RUN_ENV", "STATEFRAME_GIT_TOOL",
@@ -52,6 +54,31 @@ def profile_switches(document: object, path: Path) -> dict[str, str]:
         raise ValueError("REFUSED LEAN_UNSUPPORTED: product runs require typed frames; "
                          "set STATEFRAME_LEAN=off and use the composed loop")
     return {str(k): str(v) for k, v in switches.items()}
+
+
+HOST_FIELDS = ("endpoint", "model", "api_key_env", "allow_remote_endpoint")
+
+
+def host_defaults(name: str) -> dict[str, object] | None:
+    """Provider defaults a profile may carry in its optional ``host`` table.
+
+    These are run-launch inputs (where the model is served and which environment variable
+    holds its key), not engine switches. Returns ``None`` for a profile without them.
+    """
+    path = profile_path(name)
+    if not path.is_file():
+        return None
+    host = json.loads(path.read_text()).get("host")
+    if host is None:
+        return None
+    if not isinstance(host, dict) or set(host) - set(HOST_FIELDS):
+        raise ValueError(f"{path.name}: host must be an object with only {', '.join(HOST_FIELDS)}")
+    for field in ("endpoint", "model", "api_key_env"):
+        if not isinstance(host.get(field), str) or not host[field].strip():
+            raise ValueError(f"{path.name}: host.{field} must be a non-empty string")
+    if not isinstance(host.get("allow_remote_endpoint", False), bool):
+        raise ValueError(f"{path.name}: host.allow_remote_endpoint must be true or false")
+    return dict(host)
 
 
 def load_routes(name: str) -> object:

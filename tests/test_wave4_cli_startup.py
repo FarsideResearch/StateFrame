@@ -158,7 +158,7 @@ def test_installed_startup_sends_through_bash_from_a_relocated_directory(tmp_pat
         command = [
             bash, "--noprofile", "--norc", "-c", 'exec "$@"', "bash", str(installed_python),
             "-I", "-B", "-m", "stateframe", "run", "--repo", str(repo), "--run-dir", str(run),
-            "--task", "Inspect sample.py.", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--task", "Inspect sample.py.", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--test-python", str(Path(python).resolve()),
             "--check-cmd", "true", "--max-turns", "1", "--quiet",
         ]
