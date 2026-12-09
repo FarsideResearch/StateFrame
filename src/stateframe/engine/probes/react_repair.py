@@ -19218,6 +19218,19 @@ def work(d, *, resume=None):
                             msgs, tool_call_id, observation, no_id_role="user",
                         ))
                         continue
+                    # Backstop: the once-per-run refusal of a done that would submit with spec obligations open.
+                    # Model dones under done-is-submit end in request_submission below and never reach
+                    # completion_decision, so the backstop has to be asked here.
+                    from kernel_done_open_obligations import done_open_obligations_finding
+                    _open_obligations = done_open_obligations_finding(measurement, True)
+                    if _open_obligations is not None:
+                        observation = str(_open_obligations["finding"]) + (
+                            "\n" + _jobs_stopped if _jobs_stopped else "")
+                        bolt.receipt("done", line, "open obligations", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, observation, no_id_role="user"))
+                        continue
                     # STATEFRAME_IMPACTED_SUITE (default off): the first submit-bound done carries the finish
                     # ritual (touched-module import check + impacted receipt). Information only; never refuses.
                     _osr_suffix = ""
