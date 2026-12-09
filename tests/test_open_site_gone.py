@@ -199,6 +199,7 @@ def _scripted_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             repo=repo, task="", endpoint=Endpoint.from_args(url, "scripted", None),
             max_turns=8, test_cmd="true", checks=["tests/test_ok.py"],
             target=OTHER, python=sys.executable, test_python=sys.executable,
+            profile="r2hc3",  # the default is the hosted 262144-token profile; the scripted slot is local
         )
         session = chat.Session(repo=repo, home=tmp_path / "session", base=base)
         session.start(printer=lambda _message: None)

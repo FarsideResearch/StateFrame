@@ -466,6 +466,7 @@ def test_chat_task_continues_after_an_unreadable_site(tmp_path, monkeypatch):
             repo=repo, task="", endpoint=Endpoint.from_args(url, script.model, None),
             max_turns=2, test_cmd="true", runner_kind="generic", target="app.py",
             python=sys.executable, no_project_hooks=True, quiet=True,
+            profile="r2hc3",  # the default is the hosted 262144-token profile; the scripted slot is local
         )
         session = Session(repo=repo, home=tmp_path / "session", base=options)
         session.start(printer=lambda *_args: None)
