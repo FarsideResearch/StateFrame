@@ -99,14 +99,23 @@ def test_run_sandboxed_timeout_removes_copy(container):
     assert _copies() == []
 
 
-def test_container_env_scrubs_credentials_and_keeps_tool_caches(container, tmp_path):
-    cache = tmp_path / "pipcache"
-    cache.mkdir()
-    env = {**os.environ, "OPENAI_API_KEY": "sk-test", "PIP_CACHE_DIR": str(cache)}
+def test_container_env_scrubs_credentials_and_keeps_tool_caches(container, monkeypatch, tmp_path):
+    # readonly_cache_dirs ignores /tmp paths (where tmp_path may live), so feed it directly:
+    # this test is about container mode using the same cache variables as the bwrap mounts.
+    from stateframe.engine import kernel_sandbox_env
+    seen: list[dict[str, str]] = []
+
+    def caches(base):
+        seen.append(dict(base))
+        return {"PIP_CACHE_DIR": "/srv/cache/pip"}
+
+    monkeypatch.setattr(kernel_sandbox_env, "readonly_cache_dirs", caches)
+    env = {**os.environ, "OPENAI_API_KEY": "sk-test"}
     _command, clean = kernel_test_isolation.isolated_command(
         ["true"], container, env, readonly_workspace=False)
     assert "OPENAI_API_KEY" not in clean
-    assert clean["PIP_CACHE_DIR"] == str(cache.resolve())
+    assert clean["PIP_CACHE_DIR"] == "/srv/cache/pip"
+    assert seen and seen[0].get("HOME") == env.get("HOME")
     assert clean["HOME"] == str(container.resolve() / ".test-tmp")
 
 
