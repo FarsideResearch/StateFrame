@@ -19218,6 +19218,18 @@ def work(d, *, resume=None):
                             msgs, tool_call_id, observation, no_id_role="user",
                         ))
                         continue
+                    # Skeptic audit: same reason as below, the submit path never reaches completion_decision.
+                    from kernel_v46_mechanism_wiring import done_submit_skeptic_finding
+                    _skeptic = done_submit_skeptic_finding(measurement, True)
+                    if _skeptic is not None:
+                        observation = (str(_skeptic.get("finding", "skeptic finding")) + "\nnext: "
+                                       + str(_skeptic.get("next_action", "run the failing check"))
+                                       + ("\n" + _jobs_stopped if _jobs_stopped else ""))
+                        bolt.receipt("done", line, "skeptic", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, observation, no_id_role="user"))
+                        continue
                     # Backstop: the once-per-run refusal of a done that would submit with spec obligations open.
                     # Model dones under done-is-submit end in request_submission below and never reach
                     # completion_decision, so the backstop has to be asked here.
