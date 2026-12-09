@@ -333,7 +333,12 @@ def _assert_micrograph_off_parity(tmp_path, monkeypatch, pre_stitch_source, pack
         if name not in {"STATEFRAME_MENU_AVAILABILITY_TAIL", "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE"}
     }, monkeypatch, package_root=pre_stitch_source)
     # The pre-stitch tree predates the truthful green-candidate wording: only that sentence may differ.
-    baseline = rewrite_reference_wires(baseline, candidate)
+    try:
+        baseline = rewrite_reference_wires(baseline, candidate)
+    except AssertionError:
+        # A difference beyond the claim sentence (an injected wire regression): leave the reference
+        # raw so the parity assertion below reports the first differing byte.
+        pass
     _assert_same_wire(baseline, candidate, f"pre-stitch {PRE_STITCH[:8]}", "current with historical switches")
 
 
