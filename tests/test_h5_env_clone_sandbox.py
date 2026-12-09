@@ -15,6 +15,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from _portable import TRUE
 
 from _timeouts import scaled
 from stateframe.engine import kernel_env_seed
@@ -31,7 +32,7 @@ def _bwrap_usable() -> bool:
     exe = shutil.which("bwrap")
     if exe is None:
         return False
-    return subprocess.run([exe, "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"],
+    return subprocess.run([exe, "--unshare-all", "--ro-bind", "/", "/", "--", TRUE],
                           capture_output=True).returncode == 0
 
 
