@@ -1,6 +1,6 @@
 {
  "dropped_lab_only": 1,
- "file_count": 978,
+ "file_count": 979,
  "files": {
   "architecture/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "architecture/domain_ids.py": "b0aefd60ec4b876a45ff77f2badfdf12a4902af02cbb6506398b46da368106fd",
@@ -900,6 +900,7 @@
   "kernel_workspace_candidate.py": "8585bb0521948546867388e9d2be0f98fdef12d91d06260cca737d9e5d87b932",
   "kernel_workspace_checkpoint.py": "a166cbaf346065c572efa92583c78de98a195dc7ad13cf273fec089118b30b13",
   "kernel_workspace_consumers.py": "f1f1bafe3225aeae332a43b0a97d4ab972aad66b6c76e2498f59b677125608e5",
+  "kernel_workspace_copy.py": "1cb13e3f91ce34d9e48d8b78c9abd5e9ade3259d152ca5cd5e59850344565bc6",
   "kernel_workspace_feed.py": "1e49169e92d2f66588119055c2b1e4d249c4a16f0d56aefad1502a9a1210ab41",
   "kernel_workspace_index.py": "363c99d280ba2172d47f41f93371cddc2e8cce2e6f82694baf05d37d9927db2b",
   "kernel_workspace_objects.py": "f20d42444d8624bbd6a5f4e91170feca56ccb9a453f73e648608652b1dc1989b",
@@ -934,7 +935,7 @@
   "protected_tree_guard.py": "e854631fef2b5ea969128d810590fee2459c6ced911ff6ca6ff6aa279f3ab68b",
   "realtask_benchmark.py": "76bb5bca535d77fc6fb2b07409265bb56228b0cf0a7d7cd55592a2e6b329d328",
   "realtask_worker_receipts.py": "7f358362d2b839957f2541961ce11b6e65bcb26fa60e5f3d28de22144d47421f",
-  "release-manifest.json": "f4f57078c540d294ac8800c3938d74d3cdd6f266a81fb5e067a5923aef6af24b",
+  "release-manifest.json": "1f75e8c626e5ee6ebb20c9742ca1e91c6227e9c570ba65266bf7b21a7c406c41",
   "repo_intel_core/__init__.py": "bec64b1a78edf7b15926245f1051f7cf0171e79f126467874208f464de8f324e",
   "repo_intel_core/background.py": "0bf87ace08aefd8b80c1ff1ef5f268df6242cede454988b25940edce5ec5b61e",
   "repo_intel_core/call_graph.py": "16f6908e7043c60acf82229294a3745b4563904ce19dec1956ae8ab1460c79b3",
@@ -952,7 +953,7 @@
   "spec_exec.py": "0a80d5488bc812718b4608e086c12c1b8999604cd075f01217eb9bf172424768",
   "swarm/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "swarm/client2.py": "1c029057700204299d1898b70a905714046f8abb987a62c16a46834b4609b35c",
-  "switch-registry.json": "1e584f2f82a81f32dcbd323a0dea3ec94500358063ec11475901a64cc72d5d85",
+  "switch-registry.json": "f407587bcd3cacbf1895726cd1c0ec054cfb83d58714923244dfa91fccf5f64f",
   "symbol_registry.py": "b03fed71ae8c40c9e4ea51a01f4393105ddcc64cbf197d0a0fbddfc997f0a6e3",
   "sys1/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "sys1/adapter.py": "633e61b3fcd43dc6a07d628a3c8eb4d4d1e54e53de078cbe9dd74ed677847ab1",
@@ -4914,7 +4915,7 @@
  "release_listed_but_absent_in_source": [],
  "release_manifest": "37f11a29d4ceccbc5ea3aa95d1e60249e41b93974fe1da74e347ccfad28f1374",
  "schema": "stateframe-engine-source/1",
- "shipped_hash": "ba373969644d32203cb3dfd8f89ff5e44ca7054235d14ca63c6df76c898c2ee2",
+ "shipped_hash": "23e06ecf33d87bd4af08f1039ff688950d84db58e8aae05822cef55402c43d8a",
  "source_hash": "1a75f27c6197deed9df5acd441902846aced5fd358729dab308577e184a077c4",
  "source_tree": "37f11a29d4ceccbc5ea3aa95d1e60249e41b93974fe1da74e347ccfad28f1374"
 }

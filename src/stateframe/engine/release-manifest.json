@@ -898,6 +898,7 @@
   "kernel_workspace_candidate.py": "8585bb0521948546867388e9d2be0f98fdef12d91d06260cca737d9e5d87b932",
   "kernel_workspace_checkpoint.py": "a166cbaf346065c572efa92583c78de98a195dc7ad13cf273fec089118b30b13",
   "kernel_workspace_consumers.py": "f1f1bafe3225aeae332a43b0a97d4ab972aad66b6c76e2498f59b677125608e5",
+  "kernel_workspace_copy.py": "1cb13e3f91ce34d9e48d8b78c9abd5e9ade3259d152ca5cd5e59850344565bc6",
   "kernel_workspace_feed.py": "1e49169e92d2f66588119055c2b1e4d249c4a16f0d56aefad1502a9a1210ab41",
   "kernel_workspace_index.py": "363c99d280ba2172d47f41f93371cddc2e8cce2e6f82694baf05d37d9927db2b",
   "kernel_workspace_objects.py": "f20d42444d8624bbd6a5f4e91170feca56ccb9a453f73e648608652b1dc1989b",
