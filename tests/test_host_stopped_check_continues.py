@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from http.server import ThreadingHTTPServer
 from threading import Thread
 
@@ -77,10 +80,7 @@ def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
         if max_turns is not None:
             command.extend(("--max-turns", str(max_turns)))
         command.extend(("--no-run-env", "--quiet"))
-        result = subprocess.run(
-            command,
-            env=environment, capture_output=True, text=True, timeout=RUN_TIMEOUT_SECONDS,
-        )
+        result = _run_while_progressing(command, environment, run)
     finally:
         server.shutdown()
         server.server_close()
@@ -90,6 +90,43 @@ def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
                 for path in sorted((run / "wire").glob("*.request.json"))]
     terminal = json.loads((run / "engine-result.json").read_bytes())["result"]
     return run, repo, result, script, requests, terminal, measurement_events(run)
+
+
+def _run_progress_mark(run):
+    """Bytes the engine has written under its run dir; any growth is progress."""
+    total = 0
+    for path in (run / "wire", run / "worker", run / "checks"):
+        if path.is_dir():
+            for child in path.rglob("*"):
+                try:
+                    total += child.stat().st_size if child.is_file() else 0
+                except OSError:
+                    pass
+    return total
+
+
+def _run_while_progressing(command, environment, run):
+    """Run the engine until it exits; kill it only after a full window without
+    new run-dir output. Total length is legitimately unbounded (the repeated
+    stop case needs dozens of stopped checks, each slower under load)."""
+    process = subprocess.Popen(command, env=environment, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+    reader = Thread(target=lambda: setattr(process, "_out", process.communicate()), daemon=True)
+    reader.start()
+    mark, last_change = -1, time.monotonic()
+    while reader.is_alive():
+        reader.join(timeout=2)
+        current = _run_progress_mark(run)
+        if current != mark:
+            mark, last_change = current, time.monotonic()
+        elif time.monotonic() - last_change > RUN_TIMEOUT_SECONDS:
+            os.killpg(process.pid, signal.SIGKILL)
+            reader.join()
+            raise subprocess.TimeoutExpired(command, RUN_TIMEOUT_SECONDS,
+                                            *getattr(process, "_out", ("", "")))
+    stdout, stderr = process._out
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 @pytest.mark.host_sandbox
