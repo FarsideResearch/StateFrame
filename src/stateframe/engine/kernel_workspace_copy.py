@@ -48,9 +48,20 @@ def copies_base() -> Path:
         info = os.lstat(base)
     except OSError as error:
         raise WorkspaceCopyError(f"workspace copy directory unavailable: {error}") from error
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not _is_private_base(base):
         raise WorkspaceCopyError("workspace copy directory is not a private directory of this user")
     return base
+
+
+def _is_private_base(path: Path) -> bool:
+    """True for a real per-uid copies directory owned by this user and closed to others."""
+    if path.name != f"{_PREFIX}-{os.getuid()}":
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
 
 
 def _process_start(pid: int) -> str | None:
@@ -96,12 +107,10 @@ def tree_of(copy_dir: Path) -> Path:
 
 def discard(copy_dir: Path) -> None:
     """Remove one copy. Never follows symlinks; only paths inside our own base."""
-    copy_dir = Path(copy_dir)
-    try:
-        base = copies_base()
-    except WorkspaceCopyError:
-        return
-    if copy_dir.parent != base or not copy_dir.name.startswith(_COPY_PREFIX):
+    copy_dir = Path(os.path.abspath(copy_dir))
+    # Validate the copy structurally, not against tempfile.gettempdir(): the launcher runs
+    # with TMPDIR pointed into the copy, so its temp dir is not the engine's.
+    if not copy_dir.name.startswith(_COPY_PREFIX) or not _is_private_base(copy_dir.parent):
         return
 
     def make_writable(function, path, _info):  # noqa: ANN001 - shutil callback

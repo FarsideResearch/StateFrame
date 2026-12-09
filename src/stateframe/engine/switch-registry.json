@@ -1,6 +1,6 @@
 {
  "schema": "stateframe-switch-registry/1",
- "sources_sha256": "sha256:d3b95619a69b14519fc0bef6590b09263fcb58ec53dd737c0039e94aa6134d1b",
+ "sources_sha256": "sha256:8115b649e96b3a1f32e89a444ced80241395a18aff926b7865e335de5db98294",
  "switches": [
   "REACT_SIDE_CALL_REASONING_EFFORT",
   "STATEFRAME_",
