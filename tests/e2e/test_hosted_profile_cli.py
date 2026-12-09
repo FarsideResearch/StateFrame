@@ -22,15 +22,30 @@ ROOT = Path(__file__).resolve().parents[2]
 SENTINEL = "sentinel-key-value-0123456789abcdef"
 # Built from fragments so this file does not itself mention the id.
 MODEL_ID = "deepseek-ai/" + "DeepSeek-V4-" + "Flash-0731"
-# Top-level params (everything but messages and tools) of the first main-loop request of the reference
-# hosted runs, from their wire records.
-REFERENCE_MAIN_REQUEST = {
-    "model": MODEL_ID, "max_tokens": 24000, "temperature": 1.0, "reasoning_effort": "low",
-    "parallel_tool_calls": True, "tool_choice": "auto", "seed": 120801,
-}
-# The only permitted differences (reference, ours). The reference run pinned its per-run sampling seed
-# at launch; the shipped profile carries its own fixed seed, which is not a reference setting.
+# The R1 gate run (fl-r2s1-perms) recorded its effective settings; this fixture is its spec environment,
+# its profile switches and the top-level params of its first main-loop request (wire 0003; 0001-0002 are side calls).
+REFERENCE = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text())
+REFERENCE_MAIN_REQUEST = REFERENCE["first_main_request"]
+# The only permitted request difference (reference, ours): the reference pinned its per-run sampling seed at launch.
 DOCUMENTED_DIFFERENCES = {"seed": (120801, 924103)}
+# Environment keys that legitimately differ from the reference run, with the reason.
+ENVIRONMENT_DIFFERENCES = {
+    "REACT_SEED": "the reference pinned its per-run seed; the shipped profile carries its own",
+    "REACT_STEPS": "this test passes --max-turns 8; the reference passed 80",
+    "DS_URL": "this test targets a loopback mock; the reference targeted the hosted endpoint",
+    "STATEFRAME_ALLOW_REMOTE_ENDPOINT": "set only for a remote endpoint; the mock is loopback",
+    "STATEFRAME_HOME": "per-run state directory",
+    "STATEFRAME_PROBLEMS_FILE": "per-run path",
+    "STATEFRAME_REPO_CACHE_DIR": "per-run path",
+    "STATEFRAME_RUNNER_HOME_IDENTITY": "per-run home identity",
+    "STATEFRAME_RUN_DIR": "carried by the reference launcher, not by the run command",
+    "STATEFRAME_SKILL_SETTINGS_FILE": "per-run path",
+    "STATEFRAME_TOOL_SETTINGS_FILE": "per-run path",
+    "STATEFRAME_TEST_PYTHON": "interpreter path of the machine",
+    "CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC": "launcher wall-clock allowance of the reference",
+    "STATEFRAME_RUN_TIME_ALLOWANCE_S": "launcher wall-clock allowance of the reference",
+    "STATEFRAME_RUN_WALL_SECONDS": "launcher wall-clock allowance of the reference",
+}
 pytestmark = pytest.mark.host_sandbox
 
 
@@ -88,12 +103,18 @@ def test_default_profile_run_reaches_the_engine_and_never_stores_the_key(tmp_pat
     assert {request["reasoning_effort"] for request in script.requests} == {"low"}
     assert {request["max_tokens"] for request in script.requests} == {24000}
     # Param parity with the reference run: every top-level param but messages and tools.
-    first = {key: value for key, value in script.requests[0].items() if key not in ("messages", "tools")}
+    main = next(r for r in script.requests if "parallel_tool_calls" in r)
+    first = {key: value for key, value in main.items() if key not in ("messages", "tools")}
     diff = {key: (REFERENCE_MAIN_REQUEST.get(key), first.get(key))
             for key in sorted(set(first) | set(REFERENCE_MAIN_REQUEST))
             if first.get(key) != REFERENCE_MAIN_REQUEST.get(key)}
     assert diff == DOCUMENTED_DIFFERENCES, diff
     spec = json.loads((run_dir / "spec.json").read_text())
+    # Full settings parity: every environment variable the engine receives, against the reference run's record.
+    reference_env, our_env = REFERENCE["environment"], spec["environment"]
+    env_diff = {key: (reference_env.get(key), our_env.get(key))
+                for key in sorted(set(reference_env) | set(our_env)) if reference_env.get(key) != our_env.get(key)}
+    assert set(env_diff) == set(ENVIRONMENT_DIFFERENCES), json.dumps(env_diff, indent=1)
     assert spec["profile"] == "hosted"
     assert spec["api_key_env"] == "DEEPINFRA_API_KEY"
     assert spec["environment"]["REACT_REASONING_EFFORT"] == "low"
