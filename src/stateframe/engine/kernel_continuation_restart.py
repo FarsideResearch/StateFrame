@@ -1408,6 +1408,12 @@ DOCUMENTED_REJECT.update({
     "final_delivery_import_error": (
         "A delivery check raised after it may already have changed repair state or activated a candidate."
     ),
+    "final_delivery_import_timeout": (
+        "A stopped import check changes repair state and the delivery verdict for the current tree."
+    ),
+    "final_delivery_import_inconclusive": (
+        "A timed-out check fixed the delivery verdict: the current tree ships without a restore."
+    ),
     "final_delivery_import_repair_turn": (
         "The worker consumes a pending repair notice and may defer completion for another turn."
     ),
