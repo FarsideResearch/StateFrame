@@ -273,6 +273,15 @@ def _pin_off_cache_switches(switches: dict[str, str]) -> dict[str, str]:
     return switches
 
 
+_RETIRED_NEVER_ACTING_SWITCHES = (
+    "STATEFRAME_GAPS_FAILURE_CARDS",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE",
+    "STATEFRAME_GAPS_NAVIGATION",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS",
+)
+
+
 def _write_off_cache_profile(
         tmp_path: Path, *, released_profile: Path | None = None, switch_overrides: dict[str, str] | None = None,
 ) -> Path:
@@ -283,6 +292,11 @@ def _write_off_cache_profile(
     # candidate creates a journal event for a setting this wire case does not use.
     if released_profile is not None and switches.get("STATEFRAME_READ_LOCKOUT") == "off":
         del switches["STATEFRAME_READ_LOCKOUT"]
+    if released_profile is not None:
+        # 438803d2 removed these never-acting switches; the candidate refuses to seal a request
+        # while the historical profile still names them, and the historical engine ignores them.
+        for name in _RETIRED_NEVER_ACTING_SWITCHES:
+            switches.pop(name, None)
     if switch_overrides:
         switches.update(switch_overrides)
     path = tmp_path / "r2hc3-off.json"
