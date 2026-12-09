@@ -679,9 +679,9 @@ def _frame_ceiling_floor_room(body, meter, source_first, context_tokens, prompt_
         body, meter, source_first=True, context_tokens=context_tokens, prompt_budget=uncapped)
     # Same byte authority the ordinary snapshot uses (see with_source_request_budget), but never
     # above the request byte cap the final seal enforces: a floor that cannot fit takes the refusal.
-    from kernel_request_budget import FREE_STAGE, HARD_MAX_REQUEST_BYTES, stage_budget
-    byte_room = min(offline if calibrated else exact, HARD_MAX_REQUEST_BYTES,
-                    stage_budget(FREE_STAGE).max_request_bytes)
+    import kernel_request_budget as request_budget
+    byte_room = min(offline if calibrated else exact, request_budget.HARD_MAX_REQUEST_BYTES,
+                    request_budget.DEFAULT_MAX_REQUEST_BYTES)
     return (tokens, byte_room) if tokens > prompt_limit else None
 
 
