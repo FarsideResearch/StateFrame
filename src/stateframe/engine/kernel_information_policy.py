@@ -29,7 +29,7 @@ PUBLIC_FIELDS = {
     "allowed_product_paths", "scoped_edits", "scope_source", "allow_new_files", "new_file_roots",
     "entry", "working_path", "_skip_db", "_oracle_preflight",
     "runner_kind", "test_command", "declared_check_files", "protected_test_paths", "protect_tests",
-    "test_file_paths", "required_large_source_paths", "task_authorized_test_edits",
+    "test_file_paths", "required_large_source_paths",
     "test_wrong_selectors", "test_wrong_sources", "test_wrong_hashes",
     "test_wrong_keyword", "test_wrong_mark", "test_wrong_failed_nodes",
     "visible_acceptance_cases", "visible_collection_args", "visible_selection_error", "visible_target_path",

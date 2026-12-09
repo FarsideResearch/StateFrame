@@ -12,11 +12,6 @@ import shutil
 import stat
 import tempfile
 
-try:
-    from . import kernel_task_test_unlock as _unlock
-except ImportError:  # loaded as a top-level engine module
-    import kernel_task_test_unlock as _unlock
-
 
 def _test_path(relative: str) -> Path:
     path = Path(relative)
@@ -51,29 +46,19 @@ def changed_original_tests(root: Path, expected: Mapping[str, str]) -> list[str]
 ORIGINAL_TESTS_CHANGED = "ORIGINAL_TESTS_CHANGED"
 
 
-def authorized_test_integrity(root: Path, row: Mapping[str, object]) -> str:
-    """Per-test check for files the task unlocked: unnamed tests must stay byte-identical."""
-    records = row.get(_unlock.RECORD_KEY)
-    if records is None and isinstance(row.get("public_row"), Mapping):
-        records = row["public_row"].get(_unlock.RECORD_KEY)
-    return _unlock.integrity_message(root, records)
-
-
 def original_test_integrity(root: Path, row: Mapping[str, object]) -> str:
     expected = row.get("original_test_hashes")
-    changed = (changed_original_tests(root.resolve(), expected)
-               if isinstance(expected, Mapping) and expected else [])
-    if changed:
-        return (f"{ORIGINAL_TESTS_CHANGED}: restore the original test bytes before verifying or submitting: "
-                + ", ".join(changed))
-    return authorized_test_integrity(root, row)
+    if not isinstance(expected, Mapping) or not expected:
+        return ""
+    changed = changed_original_tests(root.resolve(), expected)
+    if not changed:
+        return ""
+    return (f"{ORIGINAL_TESTS_CHANGED}: restore the original test bytes before verifying or submitting: "
+            + ", ".join(changed))
 
 
 def original_test_refusal(root: Path, row: Mapping[str, object]) -> str:
-    mode = row.get("protect_tests", "all")
-    if mode == "all":
-        return original_test_integrity(root, row)
-    return authorized_test_integrity(root, row) if mode == "task" else ""
+    return original_test_integrity(root, row) if row.get("protect_tests", "all") == "all" else ""
 
 
 def runtime_original_test_refusal(runtime: object) -> str:

@@ -7,7 +7,6 @@ overflow is a presentation fault, not an attempt outcome.
 """
 from __future__ import annotations
 
-import kernel_task_test_unlock as _task_test_unlock
 from kernel_step_limits import parse_step_limit, reached, remaining as limit_remaining
 import kernel_frame_routes as _frame_routes
 from kernel_routing_schema import ROUTING_SCHEMA_ENV as _ROUTING_SCHEMA_ENV_SOURCE
@@ -6684,19 +6683,10 @@ class StateFrameRuntime:
                 for relative in owner.task_row.get("protected_test_paths", ())
                 for path in (Path(owner.root) / str(relative),) if path.is_file()}
         else:
-            _unlocked = {str((Path(owner.root) / name).resolve()) for name in
-                         _task_test_unlock.authorized_paths(
-                             getattr(owner, "task_row", {}).get(_task_test_unlock.RECORD_KEY)
-                             if isinstance(getattr(owner, "task_row", None), Mapping) else None)}
             self.protected_tests = {
                 path.resolve(): digest(path.read_bytes().hex())
                 for pattern in ("test_*.py", "conftest.py")
-                for path in Path(owner.root).rglob(pattern)
-                if path.is_file() and str(path.resolve()) not in _unlocked}
-        if isinstance(getattr(owner, "task_row", None), Mapping):
-            for _record in _task_test_unlock.receipt(
-                    owner.task_row.get(_task_test_unlock.RECORD_KEY)):
-                self.journal.emit("protected_test_unlocked_by_task", dispatch=False, **_record)
+                for path in Path(owner.root).rglob(pattern) if path.is_file()}
         self._action_before: tuple[Path, str] | None = None
         self._post_edit_before: tuple[Path, str | None] | None = None
         self._post_edit_baseline_import = None

@@ -16,7 +16,6 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .engine import kernel_task_test_unlock as unlock
 from .engine.kernel_secret_paths import is_secret_file
 from .task_file_scope import TaskFileScopeError, parse_task_file_scope
 from .workcopy import WorkCopy, WorkCopyError
@@ -362,9 +361,6 @@ def editable_large_files(work: WorkCopy, row: dict[str, object]) -> set[str]:
             and not is_test_file(path) and not path.startswith(test_roots)}
 
 
-TASK_UNLOCK_KEY = unlock.RECORD_KEY
-
-
 def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
               target: str | None = None, task_id: str | None = None,
               edit_paths: list[str] | None = None, runner_kind: str = "pytest",
@@ -411,11 +407,8 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
         locked_tests = set(declared_checks) | command_tests
     else:
         locked_tests = set()
-    unlocked = _task_unlocked_tests(task, work, locked_tests) if protect_tests != "off" else []
-    unlocked_paths = {str(record["file"]) for record in unlocked}
-    locked_tests -= unlocked_paths
     all_product = {path: text for path, text in texts.items()
-                   if path not in locked_tests and path not in unlocked_paths
+                   if path not in locked_tests
                    and ((path not in public_tests and not path.startswith("tests/"))
                         or (protect_tests != "all" and path in test_files))}
     if target is not None:
@@ -460,9 +453,6 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     if entry is None:
         raise TaskRowError("could not pick a public starting file; name an output path in --task "
                            "or pass --target for an existing product file")
-    for path in sorted(unlocked_paths):
-        # Named by the task as tests to update or remove: editable, with the rest guarded.
-        product[path] = (work.copy / path).read_text(encoding="utf-8")
     new_roots = [entry.split("/", 1)[0]] if entry and entry not in product else []
     # Product roots: each top-level directory, plus each top-level file by name (the engine
     # matches a root either exactly or as a directory prefix; "." would match nothing).
@@ -496,25 +486,11 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     }
     if named:
         row["task_file_scope"] = list(named)
-    if unlocked:
-        row[TASK_UNLOCK_KEY] = unlocked
     if protect_tests != "all":
         row.update(protect_tests=protect_tests,
                    test_file_paths=sorted(test_files),
                    protected_test_paths=sorted(locked_tests))
     return row
-
-
-def _task_unlocked_tests(task: str, work: WorkCopy, locked: set[str]) -> list[dict[str, object]]:
-    """Locked test files the task orders updated or removed (see kernel_task_test_unlock)."""
-    sources = {}
-    for path in sorted(locked):
-        if path.endswith(".py"):
-            try:
-                sources[path] = (work.copy / path).read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-    return unlock.authorize(task, sources) if sources else []
 
 
 def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
