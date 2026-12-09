@@ -174,3 +174,45 @@ def test_passing_recheck_drops_a_pending_import_failure_notice(tmp_path, monkeyp
     final_delivery.deliver_notice(runtime, messages, messages)
 
     assert messages == [], "a repaired import failure still reached the next request"
+
+
+def _collect_tree(tmp_path: Path, bodies: dict[str, str]) -> tuple[_GuardRuntime, Path]:
+    runtime, _package = _runtime(tmp_path, "__init__")
+    root = runtime.owner.root
+    tests = root / "tests"
+    tests.mkdir()
+    for name, body in bodies.items():
+        (tests / name).write_text(body, encoding="utf-8")
+    runtime.owner.task_row["test_file_paths"] = [f"tests/{name}" for name in sorted(bodies)]
+    return runtime, root
+
+
+def test_slow_collection_that_keeps_progressing_passes_under_a_small_idle_window(
+        tmp_path, monkeypatch, direct_child):
+    body = "import time\ntime.sleep(0.8)\n\ndef test_ok():\n    assert True\n"
+    runtime, _root = _collect_tree(tmp_path, {f"test_step_{index}.py": body for index in range(6)})
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "3")
+
+    outcome = final_delivery._run_product_check(runtime)
+
+    assert outcome["checks"]["collect"]["status"] == "passed", outcome
+    assert outcome["status"] == "passed", outcome
+
+
+def test_hung_collection_times_out_on_the_idle_window_naming_the_file(
+        tmp_path, monkeypatch, direct_child):
+    runtime, _root = _collect_tree(tmp_path, {
+        "test_hung.py": "import time\ntime.sleep(60)\n\ndef test_ok():\n    assert True\n"})
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
+
+    started = time.monotonic()
+    outcome = final_delivery._run_product_check(runtime)
+
+    assert time.monotonic() - started < 30
+    collect = outcome["checks"]["collect"]
+    assert collect["status"] == "timeout", outcome
+    assert collect["reason"] == "no_progress", outcome
+    assert collect["summary"] == "collection of tests/test_hung.py made no progress for 2 s"
+    [event] = _events(runtime, "final_delivery_import_timeout")
+    assert event["phase"] == "collect"
+    assert event["idle_budget_s"] == 2.0
