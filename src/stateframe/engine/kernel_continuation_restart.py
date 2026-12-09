@@ -434,6 +434,7 @@ SAFE_TAIL = frozenset({
     "route_proposal_preserved", "token_estimate_fallback",
     # Size estimates that let a request go out: audit only, no state depends on them.
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
+    "done_refused_open_obligations",  # Audit of a once-per-run refusal; the flag and repair live in memory.
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
     # A required floor sent above the frame ceiling: audit only; a resumed attempt re-derives

@@ -12310,6 +12310,22 @@ class StateFrameRuntime:
                 )
                 self._last_completion_decision = decision
                 return decision
+            # Once per run: a done that would submit with spec obligations still open.
+            from kernel_done_open_obligations import done_open_obligations_finding
+            open_finding = done_open_obligations_finding(self, bool(admissible))
+            if open_finding is not None:
+                from kernel_verdict import CompletionDecision as OpenObligationsDecision, REFUSED as OPEN_REFUSED
+                decision = OpenObligationsDecision(
+                    OPEN_REFUSED, self._completion_basis(), accepted=False,
+                    reason_codes=(str(open_finding["reason_code"]),),
+                    detail=str(open_finding["finding"]),
+                    repair_action={
+                        "tool": "run_tests", "arguments": {},
+                        "reason": str(open_finding["next_action"]),
+                    },
+                )
+                self._last_completion_decision = decision
+                return decision
             from kernel_done_is_submit_authority import ownerless_early_done_refusal
             early_refusal = ownerless_early_done_refusal(
                 self,
