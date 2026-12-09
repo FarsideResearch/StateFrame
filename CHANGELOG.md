@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.8 (2026-12-09)
 
 - HTTP 529 (provider overloaded) is now retried like a 429: the request was refused before any work, so it waits with the same bounded backoff (Retry-After honoured), is journaled as `provider_rate_limited` with `http_status` 529 and never counts as billed. A 529 used to end the run on its first occurrence.
 - On a strict (billed) provider, a resend after reply bytes arrived (a TLS error, reset or incomplete read mid-reply) is now journaled with `possible_double_bill` and the request's `request_sha256`, like the pre-reply resends. The discarded attempt's usage still counts in spend.
