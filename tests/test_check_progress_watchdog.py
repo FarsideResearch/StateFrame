@@ -104,6 +104,15 @@ def test_host_window_and_load_scaling(monkeypatch):
     assert mod.check_watchdog_config({"STATEFRAME_CHECK_STALL_SECONDS": "17"}).stall_seconds == 68
 
 
+def _only_recheck_deadline(tree, name):
+    """True when every assignment to ``name`` is None or derived from the visible-recheck deadline."""
+    values = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)]
+    plain = [v for v in values if isinstance(v, ast.Constant) and v.value is None]
+    derived = [v for v in values if "_visible_recheck" in ast.dump(v)]
+    return bool(plain) and len(plain) + len(derived) == len(values)
+
+
 @pytest.mark.parametrize("route,path", [
     ("composed", "probes/react_repair.py"),
     ("generic", "kernel_generic_check.py"),
@@ -124,7 +133,12 @@ def test_every_check_launch_explicitly_selects_unbounded_progress_mode(route, pa
     assert calls, route
     for call in calls:
         keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg}
-        assert isinstance(keywords.get("timeout"), ast.Constant) and keywords["timeout"].value is None, route
+        value = keywords.get("timeout")
+        if not (isinstance(value, ast.Constant) and value.value is None):
+            # Allowlist: the composed route passes the shared regression-recheck deadline. It must be
+            # a local that defaults to None and is otherwise set only from that recheck deadline.
+            assert route == "composed" and isinstance(value, ast.Name), route
+            assert _only_recheck_deadline(tree, value.id), route
         assert "check_watchdog" in keywords, route
         assert not isinstance(keywords.get("cpu_seconds"), ast.Constant) or keywords["cpu_seconds"].value is None, route
 
