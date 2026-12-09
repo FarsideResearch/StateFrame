@@ -19,11 +19,11 @@ from typing import Callable
 
 if __package__:
     from .kernel_pid_liveness import pid_alive
-    from .kernel_safe_paths import safe_home
+    from .kernel_safe_paths import safe_expanduser, safe_home
     from .kernel_turn_work_counters import count_work
 else:
     from kernel_pid_liveness import pid_alive
-    from kernel_safe_paths import safe_home
+    from kernel_safe_paths import safe_expanduser, safe_home
     from kernel_turn_work_counters import count_work
 
 
@@ -62,9 +62,9 @@ def _shared_store(event: Callable[[dict], None] | None) -> Path | None:
     raw = os.environ.get(SEED_ROOT_VARIABLE, "").strip()
     if not raw:
         return None
-    root = Path(raw).expanduser()
     reason = None
     try:
+        root = safe_expanduser(raw)
         if not root.is_absolute():
             reason = "not absolute"
         else:
@@ -76,7 +76,7 @@ def _shared_store(event: Callable[[dict], None] | None) -> Path | None:
                 reason = "not owned by this user"
             elif info.st_mode & 0o022:
                 reason = "writable by other users"
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         reason = f"unusable ({type(error).__name__})"
     if reason is not None:
         _emit(event, {"event": "env_seed_root_rejected", "reason": reason})

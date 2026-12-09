@@ -120,7 +120,7 @@ def sweep_scratch(roots: list[str | os.PathLike[str]] | None = None, *, apply: b
     state_home = safe_expanduser(home) if home is not None else stateframe_home()
     selected = [safe_expanduser(Path(root)).resolve() for root in roots] if roots else [default_runs_home()]
     from .engine.kernel_env_seed import SEED_ROOT_VARIABLE
-    shared = Path(os.environ[SEED_ROOT_VARIABLE]).expanduser() / "env-seeds" \
+    shared = safe_expanduser(os.environ[SEED_ROOT_VARIABLE].strip()) / "env-seeds" \
         if os.environ.get(SEED_ROOT_VARIABLE, "").strip() else None
     runs: list[Path] = []
     for root in selected:
