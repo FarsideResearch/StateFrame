@@ -400,7 +400,7 @@ def test_import_walk_timeout_during_static_check_is_nonblocking(monkeypatch, tmp
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 1),
                                         output=passed)
 
-    monkeypatch.setattr(subprocess, "run", timed_out)
+    monkeypatch.setattr(final_delivery, "_run_child", timed_out)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), (), terminal=False)
     assert outcome["status"] == "skipped", outcome
@@ -514,7 +514,7 @@ def test_static_timeout_still_collects_a_deleted_visible_test(monkeypatch, tmp_p
             command, 4, stdout="",
             stderr="FileNotFoundError: tests/test_deleted.py\nno tests collected\n")
 
-    monkeypatch.setattr(subprocess, "run", run_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_child)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), ("tests/test_deleted.py",), terminal=False)
 
@@ -568,9 +568,10 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         return real_monotonic() + (11.0 if clock["exhausted"] else 0.0)
 
     monkeypatch.setattr(time, "monotonic", logical_monotonic)
-    real_run = subprocess.run
+    real_run = final_delivery._run_child
     calls: list[list[str]] = []
     requested_timeouts: list[float] = []
+    idle_windows: list[float | None] = []
     timed_out_output: list[bytes | str] = []
 
     def run_real_child(command: list[str], *args, **kwargs):
@@ -578,6 +579,7 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         run_kwargs = dict(kwargs)
         requested_timeout = run_kwargs.pop("timeout")
         requested_timeouts.append(requested_timeout)
+        idle_windows.append(run_kwargs.get("idle_timeout"))
         actual_timeout = min(requested_timeout, 5.0) if len(calls) == 1 else requested_timeout
         monkeypatch.setattr(time, "monotonic", real_monotonic)
         try:
@@ -591,12 +593,13 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         finally:
             monkeypatch.setattr(time, "monotonic", logical_monotonic)
 
-    monkeypatch.setattr(subprocess, "run", run_real_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_real_child)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path / "src",),
         ("tests/test_visible.py",), terminal=False)
 
-    assert 9.9 <= requested_timeouts[0] <= 10.0, requested_timeouts
+    # The default 10 s budget is the import child's idle window, not its wall.
+    assert idle_windows[0] == 10.0, idle_windows
     output = timed_out_output[0]
     output_bytes = output.encode() if isinstance(output, str) else output
     assert b"fixture.broken" in output_bytes, timed_out_output

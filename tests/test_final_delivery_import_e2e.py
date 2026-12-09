@@ -714,7 +714,7 @@ def test_final_check_runs_through_restricted_check_sandbox(tmp_path, monkeypatch
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-secret")
     monkeypatch.setenv("HTTP_PROXY", "http://host-proxy.invalid")
 
@@ -840,8 +840,9 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
     assert elapsed < 2.0, f"import timeout was not bounded: {elapsed:.2f}s"
     assert state["timed_out"] is True
     assert state["latest_failure"]["failing_module"] == "stateframe.sleeping"
-    assert state["notice_pending"] is None
-    assert state["repair_step"] is None
+    # A hung module before done is a red the model can repair.
+    assert "import of stateframe.sleeping made no progress for 0.4 s" in state["notice_pending"]
+    assert state["repair_step"] == 2
 
     final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
 
@@ -849,9 +850,10 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
                   if kind == "final_delivery_import"]
     assert check_calls == 1
     assert len(deliveries) == 1
-    assert deliveries[0]["status"] == "timeout"
+    assert deliveries[0]["status"] == "check_inconclusive"
+    assert deliveries[0]["action"] == "deliver_as_is"
     assert deliveries[0]["failing_module"] == "stateframe.sleeping"
-    assert "import check timed out" in deliveries[0]["error"]
+    assert "made no progress" in deliveries[0]["error"]
 
 
 def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch):
@@ -871,7 +873,7 @@ def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch)
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
 
     result = final_delivery._run_check(
         runtime, root, "stateframe", (import_root,), (), terminal=True)
@@ -901,16 +903,16 @@ def test_static_timeout_does_not_hide_a_reported_import_failure(tmp_path, monkey
     observed_timeouts: list[float] = []
 
     def timed_out(command, **options):
-        observed_timeouts.append(options["timeout"])
+        observed_timeouts.append(options["idle_timeout"])
         raise subprocess.TimeoutExpired(
             command, options["timeout"], output="\n".join(
                 (failure, passed, static_started)).encode())
 
-    monkeypatch.setattr(subprocess, "run", timed_out)
+    monkeypatch.setattr(final_delivery, "_run_child", timed_out)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), ())
 
-    assert observed_timeouts and 9.0 < observed_timeouts[0] <= 10.0
+    assert observed_timeouts == [10.0]
     assert outcome["status"] == "failed", outcome
     assert outcome["failing_module"] == "fixture.broken", outcome
     assert outcome["checks"]["import"]["status"] == "failed", outcome
@@ -950,7 +952,7 @@ def test_static_timeout_after_repair_clears_the_previous_import_failure(
                 passed + "\n" + static_started).encode())
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", run_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_child)
     monkeypatch.setattr(
         final_delivery, "_run_product_check",
         lambda _runtime, **_kwargs: final_delivery._run_check(
@@ -1058,7 +1060,7 @@ def test_visible_collection_clears_pytest_addopts_and_config_addopts(tmp_path, m
 
     monkeypatch.setenv("PYTEST_ADDOPTS", "tests/test_undeclared.py")
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
 
     result = final_delivery._run_check(
         runtime, root, "stateframe", (import_root,), ("tests/test_visible.py",))
@@ -1325,7 +1327,7 @@ def test_final_delivery_rechecks_when_engine_deadline_prevented_child_start(
         child_runs.append(command)
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(final_delivery.subprocess, "run", complete_child)
+    monkeypatch.setattr(final_delivery, "_run_child", complete_child)
 
     failure = final_delivery._run_product_check(runtime)
 
