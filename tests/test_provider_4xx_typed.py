@@ -405,10 +405,30 @@ def test_server_faults_keep_the_current_retry_schedule(
     assert errors[0].get("retry_scheduled") is True, errors[0]
     assert len(retries) == 1, retries
     from kernel_pilot import POLICY
-    assert retries[0].get("retry_delay_seconds") == POLICY.transport_delay(1), retries[0]
+    # Commit 2e90e9e6 jitters ordinary transport backoff by 0.75x to 1.25x of the policy step.
+    base = POLICY.transport_delay(1)
+    assert 0.75 * base <= retries[0].get("retry_delay_seconds") <= 1.25 * base, retries[0]
 
 
-@pytest.mark.parametrize("status", [408, 422])
+def test_backoff_jitter_scales_only_the_delay_never_the_request(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The jitter draw (2e90e9e6) reaches the retry sleep and journal, never the resent bytes."""
+    import kernel_measurement
+    from kernel_pilot import POLICY
+    sentinel = 0.0123456
+    monkeypatch.setattr(kernel_measurement.random, "uniform", lambda low, high: sentinel)
+    monkeypatch.setattr(kernel_measurement.time, "sleep", lambda seconds: None)
+    exit_code, summary, events, output, requests = _run_cli(
+        tmp_path, (503, None), success_tool="done")
+    retries = [row for row in events if row.get("kind") == "provider_transport_retry"]
+    assert exit_code == 0 and len(retries) == 1, output
+    assert retries[0].get("retry_delay_seconds") == pytest.approx(POLICY.transport_delay(1) * sentinel)
+    assert len(requests) >= 2 and requests[0] == requests[1], summary
+    assert str(sentinel) not in repr(requests)
+    assert str(POLICY.transport_delay(1) * sentinel) not in repr(requests)
+
+
+@pytest.mark.parametrize("status", [422])
 def test_other_contract_statuses_keep_the_harness_error_text(tmp_path: Path, status: int) -> None:
     exit_code, summary, events, output, requests = _run_cli(tmp_path, (status, None))
     assert exit_code == 2 and len(requests) == 1, output
@@ -420,6 +440,17 @@ def test_other_contract_statuses_keep_the_harness_error_text(tmp_path: Path, sta
     assert "provider returned" not in terminal["error_message"]
     assert not [row for row in events if row.get("kind") == "provider_error"]
     assert not [row for row in events if row.get("kind") == "turn_contract_rebuilt"]
+
+
+def test_request_timeout_408_resends_the_same_request(tmp_path: Path) -> None:
+    """Commit 2e90e9e6: a 408 means the server never began the work, so it retries in policy."""
+    exit_code, summary, events, output, requests = _run_cli(
+        tmp_path, (408, None), success_tool="done")
+    errors = [row for row in events if row.get("kind") == "transport_error"]
+    assert len(errors) == 1 and errors[0].get("http_status") == 408, errors
+    assert errors[0].get("retry_scheduled") is True, errors[0]
+    assert exit_code == 0 and summary["engine_result"] == "SUBMITTED", output
+    assert len(requests) >= 2 and requests[0] == requests[1], summary
 
 
 @pytest.mark.parametrize(("body", "detail"), [
