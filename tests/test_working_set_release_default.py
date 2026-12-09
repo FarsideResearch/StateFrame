@@ -13,7 +13,7 @@ OFF_BASE = "56af0dc6d6c7b632808070e137b9d95f66db882e"
 
 def test_shipped_profile_defaults_on_and_shell_can_opt_out(monkeypatch):
     monkeypatch.delenv(SWITCH, raising=False)
-    environment = profiles.load(profiles.DEFAULT)
+    environment = profiles.load(profiles.LOCAL)
     environment.update(runner.resolve_opt_in_switches())
     assert environment[SWITCH] == "on"
     monkeypatch.setenv(SWITCH, "off")

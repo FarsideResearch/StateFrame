@@ -122,7 +122,7 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
     elif resume == "checkpoint":
         env["STATEFRAME_CHECKPOINT_EVERY"] = "1"
     cli = [sys.executable, "-m", "stateframe"]
-    options = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    options = ["--profile", "r2hc3", "--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
     profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
     command = [*cli, "run", "--repo", str(repo), "--run-dir", str(run),
                "--target", "producer.py", "--task", "Inspect the callback delivery wiring.",

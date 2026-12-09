@@ -87,6 +87,7 @@ ASSET_PROVENANCE: dict[str, tuple[str, str]] = {
         "Repository-authored unit metadata", "Root license"
     ),
     "profiles/r2hc3.json": ("Repository-authored runtime profile", "Root license"),
+    "profiles/hosted.json": ("Repository-authored runtime profile", "Root license"),
 }
 
 

@@ -74,7 +74,7 @@ def _trace(work, mode, *, early=False):
         patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
         reference_profile = work.parent / "reference-profile.json"
         if mode == "release":
-            reference_profile.write_text(json.dumps(profiles.load(profiles.DEFAULT)))
+            reference_profile.write_text(json.dumps(profiles.load(profiles.LOCAL)))
         else:
             patch.setenv(SWITCH, mode)
             # Exercise the same release profile on each side. Later defaults

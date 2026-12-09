@@ -70,7 +70,7 @@ def test_cli_in_place_preserves_preexisting_scratch_when_witness_is_enabled(tmp_
     try:
         status = cli.main([
             "run", "--repo", str(repo), "--task", "Update selection.py.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--in-place", "--no-project-hooks", "--no-instructions",
             "--no-run-env", "--test-python", sys.executable,
             "--check-cmd", "python check.py", "--target", "selection.py", "--max-turns", "1", "--quiet",

@@ -260,7 +260,7 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
     server = _serve(provider, dense_tokens=False)
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     run = tmp_path / "run"
-    common = ["--endpoint", endpoint, "--quiet", "--json"]
+    common = ["--profile", "r2hc3", "--endpoint", endpoint, "--quiet", "--json"]
     profile_args = []
     if frame_ceiling is not None:
         profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())

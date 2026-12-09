@@ -174,7 +174,7 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
         endpoint.server.RequestHandlerClass = Handler
         result = subprocess.run(
             [sys.executable, "-B", "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Fix the bug in app.py.", "--endpoint", endpoint.url,
+             "--task", "Fix the bug in app.py.", "--profile", "r2hc3", "--endpoint", endpoint.url,
              "--model", "capacity-mock", "--run-dir", str(run), "--max-turns", "1",
              "--test-cmd", "python3 -m pytest -q tests/test_app.py", "--runner-kind", "pytest",
              "--test-python", sys.executable, "--target", "app.py", "--edit", "app.py",

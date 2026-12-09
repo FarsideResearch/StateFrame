@@ -458,7 +458,7 @@ def test_timeout_run_killed_mid_run_resumes_faithfully(tmp_path, checkpoint):
         launched_after = time.time()
         process = start_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Fix the pricing code so the tests pass.", "--endpoint", endpoint,
+             "--task", "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", endpoint,
              "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", "16", "--timeout", "3600", "--quiet"],
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

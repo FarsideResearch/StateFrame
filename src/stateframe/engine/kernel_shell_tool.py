@@ -46,12 +46,12 @@ SHELL_SCHEMA = {"type": "function", "function": {
 
 def workspace_identity(manifest: Manifest) -> str:
     """Tape identity follows workcopy scope, without weakening effect inspection."""
-    from stateframe.workcopy import _ignored
+    from stateframe.workcopy import _ignored, dirs_ignored
 
     authoritative = {}
     for relative, entry in manifest.items():
         parts = PurePosixPath(relative).parts
-        if (any(_ignored(part, True) for part in parts[:-1])
+        if (dirs_ignored(parts[:-1])
                 or _ignored(parts[-1], entry.kind == "dir")):
             continue
         authoritative[relative] = entry

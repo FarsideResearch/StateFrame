@@ -94,7 +94,7 @@ def _run_degenerating_case(work: Path) -> Case:
         process = run_monitored(
             [sys.executable, "-B", "-m", "stateframe", "run",
              "--repo", str(repo), "--task", "Fix app.py so VALUE is 7.",
-             "--endpoint", endpoint.url, "--model", "capacity-mock",
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "capacity-mock",
              "--run-dir", str(run), "--max-turns", "1",
              "--test-cmd", "python3 -m pytest -q tests/test_app.py",
              "--runner-kind", "pytest", "--test-python", test_python,

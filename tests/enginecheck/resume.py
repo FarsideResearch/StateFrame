@@ -188,7 +188,7 @@ def _engine_arguments(scenario: Scenario, repo: Path, run_dir: Path, url: str) -
     return [
         sys.executable, "-m", "stateframe", "run",
         "--repo", str(repo), "--task", scenario.task,
-        "--endpoint", url,
+        "--profile", "r2hc3", "--endpoint", url,
         "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json",
         "--max-turns", str(scenario.max_turns), "--test-python", sys.executable,
         *scenario.cli_args,

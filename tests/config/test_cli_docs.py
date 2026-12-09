@@ -374,7 +374,7 @@ def test_show_and_diff_report_the_runner_derived_prompt_budget(monkeypatch, tmp_
     path.write_text("[context]\ncontext_tokens = 40000\n")
     from stateframe import profiles
 
-    profile = profiles.load(profiles.DEFAULT)
+    profile = profiles.load(profiles.LOCAL)
     budget = runner.resolve_context({**profile, "STATEFRAME_CONTEXT_TOKENS": "40000"}, environment={})[1]
     assert budget == 20352
     for command in ("show", "diff"):
@@ -463,7 +463,7 @@ def test_keep_checkpoints_uses_boolean_for_cleanup(monkeypatch, tmp_path, value,
     monkeypatch.setattr(runner, "_start_run", lambda options, printer:
                         seen.append(options.keep_checkpoints) or {"exit_code": 0})
     args = ["run", "--repo", str(tmp_path), "--task", "check", "--config", str(path),
-            "--endpoint", "http://localhost/v1", "--model", "test", "--json"]
+            "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test", "--json"]
     assert cli.main(args + ([value] if value.startswith("--") else [])) == 0
     assert seen[0] is expected
 
@@ -499,7 +499,7 @@ def test_cli_aliases_conflict_at_the_same_precedence(monkeypatch, tmp_path, caps
     monkeypatch.setattr(runner, "_start_run", lambda options, printer:
                         seen.append(options.check_cmd) or {"exit_code": 0})
     args = ["run", "--repo", str(tmp_path), "--task", "check",
-            "--endpoint", "http://localhost/v1", "--model", "test", "--json"]
+            "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test", "--json"]
     assert cli.main([*args, "--check-cmd", "make", "--check-command", "ninja"]) == 2
     failure = capsys.readouterr()
     assert "--check-command and --check-cmd" in failure.err
@@ -527,7 +527,7 @@ def test_file_supplies_cli_only_timeout_and_credential_reference(monkeypatch, tm
 
     monkeypatch.setattr(runner, "_start_run", start)
     assert cli.main(["run", "--repo", str(tmp_path), "--task", "check", "--config", str(path),
-                     "--endpoint", "http://localhost/v1", "--model", "test", "--json"]) == 0
+                     "--profile", "r2hc3", "--endpoint", "http://localhost/v1", "--model", "test", "--json"]) == 0
 
 
 def test_default_init_preserves_an_existing_routes_file(monkeypatch, tmp_path):
@@ -644,7 +644,7 @@ def test_chat_reloads_project_config_for_each_task(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "safe_home", lambda: tmp_path)
     monkeypatch.setattr(chat, "repl", repl)
     monkeypatch.setattr(runner, "_start_run", start)
-    assert cli.main(["chat", "--repo", str(repo), "--endpoint", "http://localhost", "--model", "test",
+    assert cli.main(["chat", "--repo", str(repo), "--profile", "r2hc3", "--endpoint", "http://localhost", "--model", "test",
                      "--session-dir", str(tmp_path / "session")]) == 0
     assert seen == [2, 4]
 

@@ -152,7 +152,7 @@ def scripted_startup(tmp_path, startup_script):
                 command = [
                     sys.executable, "-B", *launcher, "run", "--repo", str(repo),
                     "--run-dir", str(run), "--task", task,
-                    "--endpoint", endpoint, "--model", "scripted",
+                    "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
                     "--test-python", str(Path(sys.executable).resolve()),
                     "--check-cmd", "true", "--max-turns", str(turns),
                     "--keep-checkpoints", "--quiet", *profile_args,
@@ -160,7 +160,7 @@ def scripted_startup(tmp_path, startup_script):
             elif action == "resume":
                 command = [
                     sys.executable, "-B", *launcher, "resume", str(run),
-                    "--endpoint", endpoint, "--max-turns", str(turns),
+                    "--profile", "r2hc3", "--endpoint", endpoint, "--max-turns", str(turns),
                     "--keep-checkpoints", "--quiet",
                 ]
             else:
@@ -348,7 +348,7 @@ def test_shipped_layout_and_startup_switch_keep_host_marker_out_of_wire(
             extra_env={"STATEFRAME_FINAL_CACHE_LAYOUT": layout, "STATEFRAME_PAGE_LOG": "off"},
         )
         spec = json.loads((run / "spec.json").read_bytes())
-        assert spec["profile"] == profiles.DEFAULT
+        assert spec["profile"] == profiles.LOCAL
         assert spec["environment"]["STATEFRAME_HOME"] == str(home)
         assert spec["environment"]["STATEFRAME_FINAL_CACHE_LAYOUT"] == layout
         assert "STATEFRAME_SEND1_WAVE4" not in spec["environment"]
@@ -503,7 +503,7 @@ def test_disabled_launch_uses_no_pilot_modules_and_matches_enabled_wire(tmp_path
                            STATEFRAME_HOME=str(home))
                 command = [sys.executable, str(launcher), "run", "--repo", str(repo),
                            "--run-dir", str(run), "--task", "Inspect sample.py.",
-                           "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                           "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                            "--model", "scripted", "--test-python", python,
                            "--check-cmd", "true", "--max-turns", "1", "--quiet"]
                 process = run_monitored(command, env=env, run_dir=run,

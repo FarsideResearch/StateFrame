@@ -100,7 +100,7 @@ def test_bundled_llama_wire_matches_normalization_input_and_its_seal(
         with sandbox_test_python(sys.executable) as test_python:
             process = run_monitored(
                 [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
-                 "--task", task, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                 "--task", task, "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                  "--model", "scripted", "--run-dir", str(run), "--test-python", test_python,
                  "--max-turns", "16", "--quiet"],
                 env=environment, expected_seconds=scaled(600), run_dir=run,

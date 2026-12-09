@@ -38,7 +38,7 @@ def _repo(path: Path) -> Path:
 def _profile(work: Path, **switches: str) -> str:
     path = work / "profile.json"
     path.write_text(json.dumps({"schema": "stateframe-product-profile/1",
-                                "switches": {**profiles.load(profiles.DEFAULT), **switches}}))
+                                "switches": {**profiles.load(profiles.LOCAL), **switches}}))
     return str(path)
 
 
@@ -244,7 +244,7 @@ def test_resume_replays_applied_file_create_before_done(tmp_path):
     with Endpoint(second) as endpoint:
         resumed = run_monitored(
             [sys.executable, "-m", "stateframe", "resume", str(run_dir),
-             "--endpoint", endpoint.url, "--model", "scripted", "--quiet"],
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--quiet"],
             capture_output=True, text=True, env=environment(),
             expected_seconds=scaled(240), check=False)
 

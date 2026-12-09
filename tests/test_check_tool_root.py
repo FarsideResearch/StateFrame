@@ -305,7 +305,7 @@ def test_full_run_mounts_the_root_and_no_request_names_it(tmp_path, home, repo):
             result = subprocess.run(
                 [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                  "--run-dir", str(tmp_path / "run"), "--task", "Set a to 2 in app.py",
-                 "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+                 "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                  "--test-cmd", "npm test", "--target", "app.py", "--max-turns", "6",
                  "--test-python", sys.executable],
                 env=env, cwd=tmp_path, capture_output=True, text=True)

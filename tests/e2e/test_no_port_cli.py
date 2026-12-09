@@ -50,7 +50,7 @@ def test_unavailable_namespace_limitation_reaches_run_summary(tmp_path: Path, mo
             "run", "--repo", str(repo), "--task", "Inspect the database namespace function.",
             "--target", "db.py", "--check", "test_db.py",
             "--test-python", sys.executable,
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run_dir), "--max-turns", "4", "--quiet",
         ])
     finally:

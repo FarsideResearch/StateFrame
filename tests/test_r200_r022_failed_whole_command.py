@@ -144,7 +144,7 @@ def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",), reference=None
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Check the configuration failure and update config.py.",
              "--target", "config.py", "--test-cmd", "python3 -B verify.py",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--no-run-env",
              "--max-turns", str(len(steps)), "--quiet", *parity_profile],
             env=env, capture_output=True, text=True, expected_seconds=240,

@@ -341,7 +341,7 @@ def test_public_loopback_long_task_route_and_reaches_done(
     environment.pop("LLAMA_CPP_TOKENIZE_KEY_ENV", None)
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-        "--task", f"@{task_file}", "--endpoint", endpoint, "--model", "scripted",
+        "--task", f"@{task_file}", "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
         "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--max-turns", "16", "--timeout", "3600", "--no-run-env", "--quiet", "--json",
     ]
@@ -469,7 +469,7 @@ def test_native_whole_task_uses_hero_reserve_only_when_negotiable(tmp_path, mode
     try:
         completed = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", f"@{task_file}", "--endpoint", endpoint, "--model", "scripted",
+             "--task", f"@{task_file}", "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", sys.executable,
              "--max-turns", "10", "--no-run-env", "--quiet", "--json"],
             env=environment, run_dir=run_dir, check=False, expected_seconds=120,

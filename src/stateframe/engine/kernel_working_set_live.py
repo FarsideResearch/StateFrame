@@ -357,6 +357,29 @@ def hero_output_reserve_limits(snapshot, *, frame_ceiling=None):
             "minimum_output_tokens": minimum, "margin_tokens": margin}
 
 
+def frame_ceiling_floor_limit(snapshot):
+    """Prompt limit of a certified required-floor request that rides above a frame ceiling.
+
+    The certificate is the witness: ordinary preparation certifies at the
+    ceiling-bound budget, so a snapshot certified at exactly the context-derived
+    budget can only come from the floor exception.
+    """
+    from kernel_request_budget import ENDPOINT_SIZE
+
+    uncapped = ENDPOINT_SIZE.uncapped_prompt_budget
+    if (uncapped is None or not getattr(snapshot, "source_first", False)
+            or type(getattr(snapshot, "context_limit", None)) is not int
+            or type(getattr(snapshot, "expected_output_tokens", None)) is not int):
+        return None
+    reserve = snapshot.output_reserve + snapshot.safety_reserve
+    if not ENDPOINT_SIZE.budget_explicit:
+        reserve += snapshot.expected_output_tokens
+    wide = min(uncapped, snapshot.context_limit - reserve)
+    if wide > ENDPOINT_SIZE.prompt_budget and snapshot.prompt_limit == wide:
+        return wide
+    return None
+
+
 def hero_send_prompt_limit(capture, ordinary_limit, candidate_limit=None, *, output_tokens=None,
                            marker=None, require_marker=False, frame_ceiling=None):
     """Select the single certified HERO prompt ceiling shared by seal and retries."""
@@ -367,6 +390,9 @@ def hero_send_prompt_limit(capture, ordinary_limit, candidate_limit=None, *, out
     limits = hero_output_reserve_limits(snapshot, frame_ceiling=frame_ceiling)
     fitted = candidate_limit if type(candidate_limit) is int and candidate_limit >= 0 else None
     selected = min(ordinary_limit, fitted) if fitted is not None else ordinary_limit
+    floor_limit = frame_ceiling_floor_limit(snapshot)
+    if floor_limit is not None:
+        return min(fitted, floor_limit) if fitted is not None else floor_limit
     capture_marker = getattr(capture, "_hero_output_reserve_reduced", None)
     if marker is None and not require_marker:
         marker = capture_marker
@@ -410,6 +436,24 @@ def _emit_output_reserve_reduced_once(capture, event):
             return
         emitted.add(request_id)
     journal.emit("output_reserve_reduced", **event)
+
+
+def _emit_ceiling_floor_exceeded_once(capture, event):
+    """Journal one frame-ceiling override per distinct certified request body."""
+    journal = capture.journal
+    seen = getattr(journal, "_frame_ceiling_floor_exceeded", None)
+    if not isinstance(seen, set):
+        seen = set()
+        try:
+            journal._frame_ceiling_floor_exceeded = seen
+        except (AttributeError, TypeError):
+            seen = None
+    key = (event["request_id"], event["body_sha256"])
+    if seen is not None:
+        if key in seen:
+            return
+        seen.add(key)
+    journal.emit("frame_ceiling_exceeded_for_required_floor", **event)
 
 
 def read_admission_measure(runtime, *, exact_above=None, tokenizer_identity=None):
@@ -603,13 +647,33 @@ def source_request_context(body, runtime, detected_context_tokens):
     return active, context
 
 
-def working_set_limits(body, meter, *, source_first=False, context_tokens=None):
+def working_set_limits(body, meter, *, source_first=False, context_tokens=None, prompt_budget=None):
     from kernel_request_budget import FREE_STAGE, _lean_request_limits
 
     options = {"source_first": source_first, "context_tokens": context_tokens}
+    if prompt_budget is not None:
+        options["prompt_budget"] = prompt_budget
     offline, prompt = _lean_request_limits(body, FREE_STAGE, meter=meter, **options)
     exact, _ = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **options)
     return offline, exact, prompt
+
+
+def _frame_ceiling_floor_room(body, meter, source_first, context_tokens, prompt_limit,
+                              calibrated):
+    """Room above a frame ceiling that only a REQUIRED floor may use, else None.
+
+    The ceiling caps optional content. When the ceiling lowered the budget, the
+    context-derived budget (or the explicit one) bounds the required floor alone.
+    """
+    from kernel_request_budget import ENDPOINT_SIZE
+
+    uncapped = ENDPOINT_SIZE.uncapped_prompt_budget
+    if not source_first or uncapped is None or ENDPOINT_SIZE.expected_output_tokens is None:
+        return None
+    offline, exact, tokens = working_set_limits(
+        body, meter, source_first=True, context_tokens=context_tokens, prompt_budget=uncapped)
+    # Same byte authority the ordinary snapshot uses (see with_source_request_budget).
+    return (tokens, offline if calibrated else exact) if tokens > prompt_limit else None
 
 
 def with_source_request_budget(snapshot, *, byte_cap, prompt_limit, context_tokens):
@@ -752,6 +816,13 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     provider_ratio = provider_bytes_per_token(meter, body)
     offline_bytes, exact_bytes, prompt_limit = working_set_limits(
         body, meter, source_first=source_first, context_tokens=context_tokens)
+
+    # A provider-reported context limit (capacity retry) is a measured wall: the floor
+    # may not ride above it, so a floor that cannot fit takes the resumable refusal.
+    floor_exception = (None if getattr(capture, "_capacity_retry_limits", None) is not None
+                       else _frame_ceiling_floor_room(
+                           body, meter, source_first, context_tokens, prompt_limit,
+                           provider_ratio is not None))
 
     original_plan = (candidate_source_plan(capture, runtime)
                      if _original_plan is None else _original_plan)
@@ -1271,7 +1342,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
             offline_byte_limit=offline_bytes,
             reduced_prompt_limit=reduced_prompt_limit,
-            done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None))
+            done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None),
+            floor_exception=floor_exception)
         if isinstance(result, Blocked):
             retry_original = retry_source_tokens and result.proof is None
             if (blocked is None or retry_original) and (chain_recovery or chain_degrade):
@@ -1681,6 +1753,15 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 "output_tokens": output,
             }
             _emit_output_reserve_reduced_once(capture, reduced_event)
+    if (source_first and floor_exception is not None and chain_recovered is None
+            and certificate.snapshot.prompt_limit == floor_exception[0]
+            and measured.prompt_tokens > min(prompt_limit, snapshot.prompt_limit)):
+        _emit_ceiling_floor_exceeded_once(capture, {
+            "request_id": capture.request_id, "step": capture.step,
+            "body_sha256": certificate.body_sha256, "floor_tokens": measured.prompt_tokens,
+            "ceiling_tokens": prompt_limit, "context_budget_tokens": floor_exception[0],
+            "measurement_method": measured.method, "dispatch": False,
+        })
     retry_binds = (limits is not None and (limits.max_prompt_tokens < prompt_limit
                    or limits.max_request_bytes < measured_byte_limit))
     capture.journal.emit("working_set_capacity", request_id=capture.request_id,

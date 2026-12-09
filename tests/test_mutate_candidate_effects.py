@@ -213,7 +213,7 @@ def _writer_run(tmp_path: Path, *extra: str, max_turns: int = 20,
     try:
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Append to notes.",
-             "--target", "reader.py", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--target", "reader.py", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--quiet", "--max-turns", str(max_turns),
              "--test-python", sys.executable, "--mutation-write", "notes.txt",
              "--check", "test_notes.py", *extra],

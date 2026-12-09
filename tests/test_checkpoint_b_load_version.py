@@ -179,7 +179,7 @@ def _interrupted_checkpoint(tmp_path: Path, producer: str):
     try:
         runner = subprocess.Popen(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", TASK,
-             "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", str(test_python), "--max-turns", "32", "--shell", "off", "--quiet",
              "--keep-checkpoints"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

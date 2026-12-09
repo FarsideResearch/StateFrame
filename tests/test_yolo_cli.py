@@ -45,7 +45,7 @@ def _script() -> Script:
 
 def _run_args(repo: Path, run: Path, url: str, *extra: str) -> list[str]:
     return ["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
+            "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
             "--no-instructions", "--no-project-hooks", "--no-run-env", "--test-python", sys.executable,
             *extra]
 
@@ -81,7 +81,7 @@ def _execute(repo: Path, run: Path, script: Script, *extra: str, json_mode: bool
 ])
 def test_yolo_explicit_values_are_tracked_and_reported(tmp_path, option, value, conflicts, host_access):
     result = _cli(["run", "--repo", str(tmp_path / "missing"), "--task", "Inspect.",
-                   "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted",
+                   "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted",
                    "--yolo", option, value])
     assert result.returncode == 2
     if host_access:
@@ -242,7 +242,7 @@ def test_yolo_is_not_inferred_from_environment_profile_repo_instructions_or_task
             (root / ".stateframe" / "config.json").write_text('{"yolo":true}', encoding="utf-8")
         endpoint = "http://example.invalid/v1" if root.name == "config-only" else "http://127.0.0.1:1/v1"
         args = ["run", "--repo", str(root), "--task", task,
-                "--endpoint", endpoint, "--model", "scripted",
+                "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
                 "--run-dir", str(tmp_path / f"injection-{index}"), *flags]
         result = _cli(args, env=_environment({**environment,
                                               "STATEFRAME_HOME": str(tmp_path / f"home-{index}")}))
@@ -254,7 +254,7 @@ def test_yolo_is_not_inferred_from_environment_profile_repo_instructions_or_task
             assert result.returncode == 2
 
     after_separator = _cli(["run", "--repo", str(missing_repo), "--task", "Fix. --yolo",
-                            "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--", "--yolo"])
+                            "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--", "--yolo"])
     assert after_separator.returncode == 2
     assert WARNING not in after_separator.stderr
 
@@ -285,11 +285,11 @@ def test_yolo_resume_requires_cli_marker_and_chat_accepts_flag(tmp_path):
     repo = tmp_path / "chat-repo"
     _repo(repo)
     session = tmp_path / "session"
-    chat = _cli(["chat", "--repo", str(repo), "--endpoint", "http://127.0.0.1:1/v1",
+    chat = _cli(["chat", "--repo", str(repo), "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1",
                  "--model", "scripted", "--session-dir", str(session), "--yolo"],
                 env=_environment({"STATEFRAME_HOME": str(tmp_path / "chat-home")}))
     assert "unrecognized arguments: --json" in _cli([
-        "chat", "--repo", str(repo), "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--json"
+        "chat", "--repo", str(repo), "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--json"
     ]).stderr
     assert "unrecognized arguments: --yolo" not in chat.stderr
     assert chat.returncode != 2 or "input" in chat.stdout.lower()

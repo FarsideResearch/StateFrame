@@ -32,7 +32,7 @@ def _capture(repo: Path, run: Path, launcher: Path, script_path: Path,
         result = subprocess.run(
             [sys.executable, str(launcher), "run", "--repo", str(repo),
              "--task", "Complete the example task and run its checks.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--test-python", str(python),
              "--test-cmd", "python -m unittest discover -s tests -q",
              "--run-env", "--max-turns", "32", "--quiet"],

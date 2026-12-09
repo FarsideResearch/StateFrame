@@ -461,7 +461,7 @@ def test_scripted_run_catalog_file_facts_authored_reader_and_cleanup(tmp_path):
     before_leftovers = snapshot_leftovers(runtime_parent)
     command = [sys.executable, "-m", "stateframe", "run", "--mutations", "authored", "--repo", str(repo),
                "--task", "Read report.odd with a small authored reader and report its value.",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                "--model", "scripted", "--run-dir", str(run), "--quiet",
                "--max-turns", "20", "--test-python", sys.executable]
     try:
@@ -532,7 +532,7 @@ def test_scripted_failed_check_then_authoring_reentry_seals_and_finishes(tmp_pat
     before = snapshot_leftovers(runtime_parent)
     command = [sys.executable, "-m", "stateframe", "run", "--mutations", "authored",
                "--repo", str(repo), "--task", "Run checks for main.py and inspect the first failure.",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                "--run-dir", str(run), "--max-turns", "12", "--test-python", sys.executable,
                "--quiet"]
     try:
@@ -589,7 +589,7 @@ def test_stale_parallel_tool_call_during_authoring_refused_through_work(tmp_path
     run = tmp_path / "run"
     command = [sys.executable, "-m", "stateframe", "run", "--mutations", "authored",
                "--repo", str(repo), "--task", "Inspect app.py with a mutation.",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                "--run-dir", str(run), "--max-turns", "6", "--test-python", sys.executable, "--quiet"]
     try:
         subprocess.run(command, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
@@ -678,7 +678,7 @@ def test_scripted_run_sqlite_input_survives_sigkill_resume_and_cleans_mutation_r
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", "Read app.db with sqlite_peek, then report.odd with a slow authored reader.",
                "--target", "reader.py",
-               "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
+               "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                "--quiet", "--max-turns", "20", "--test-python", sys.executable]
     launched_at = time.time()
     process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,

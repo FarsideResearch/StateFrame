@@ -227,7 +227,7 @@ def _assert_injection_ok(tmp_path: Path, minimum_saves: int = 0) -> None:
 def _run_command(launcher: Path, repo: Path, run_dir: Path, endpoint: str, *,
                  run_env: bool = False) -> list[str]:
     return [PYTHON, str(launcher), "run", "--repo", str(repo), "--task", TASK,
-            "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "32", "--shell", "read-only" if run_env else "off",
             "--keep-checkpoints", "--quiet",

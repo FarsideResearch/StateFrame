@@ -436,6 +436,12 @@ SAFE_TAIL = frozenset({
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
+    # A required floor sent above the frame ceiling: audit only; a resumed attempt re-derives
+    # the floor and the room from the snapshot and the verified context.
+    "frame_ceiling_exceeded_for_required_floor",
+    # Optional work deferred to keep one submission request in hand: the latch is in-memory and
+    # a resumed attempt re-evaluates headroom from its own meter, so no state depends on it.
+    "optional_work_deferred_for_submission",
     "witness_red_reshow_shed",  # A missing re-show leaves its request flag pending.
     # Decoupled witness audit records: the witness state checkpoint carries every decision.
     "witness_decoupled_ignored", "witness_done_open", "witness_repair_verified",
@@ -447,6 +453,8 @@ SAFE_TAIL = frozenset({
     # They describe an unsent candidate; submission has its own journal record.
     "framefit_action_coverage_degraded", "framefit_prior_context_degraded",
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
+    # Audit copy of a raised output window; resume rebuilds the streak from the response records.
+    "length_stop_budget_raised",
     "context_verified",  # Endpoint capacity is checked again on live requests.
     "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority
@@ -982,6 +990,10 @@ DOCUMENTED_REJECT.update({
         "Fork-A admitted a candidate in its separate portfolio journal; worker resume does not restore it."
     ),
     "done_deferred": "Deferring done queues evidence for the next solver request.",
+    "done_export_gap_disclosed": (
+        "Accepting done with a disclosed export gap sets runtime receipt state after the checkpoint; "
+        "resume must recompute it."
+    ),
     "done_offered_after_green": (
         "The final completion-tool surface was derived after the checkpoint and has no restore contract."
     ),

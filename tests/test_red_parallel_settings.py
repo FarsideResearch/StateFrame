@@ -36,7 +36,7 @@ def _run_cli_through_prepare(
     tests.mkdir()
     (tests / "test_sample.py").write_text("def test_sample():\n    assert True\n", encoding="utf-8")
 
-    switches = profiles.load(profiles.DEFAULT)
+    switches = profiles.load(profiles.LOCAL)
     expected = None
     if setting is not None:
         key, expected = setting

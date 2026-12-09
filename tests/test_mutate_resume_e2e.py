@@ -114,7 +114,7 @@ def test_mutation_run_checkpoints_and_resumes_after_engine_sigkill(tmp_path):
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", "Read sample.txt with file_facts, then report.odd with a slow authored reader.",
-               "--target", "reader.py", "--endpoint", endpoint, "--model", "scripted",
+               "--target", "reader.py", "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
                "--run-dir", str(run), "--quiet", "--max-turns", "20", "--test-python", sys.executable]
     launched_at = time.time()
     process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,
@@ -285,7 +285,7 @@ def _crash_after(tmp_path: Path, steps: list[dict], ready, *, extra_args: tuple[
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", task, "--target", "reader.py",
-               "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run), "--quiet",
+               "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run), "--quiet",
                "--max-turns", "20", "--test-python", sys.executable, *extra_args]
     launched_at = time.time()
     process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,

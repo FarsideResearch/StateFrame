@@ -52,7 +52,7 @@ def test_cli_shows_completed_summary_when_final_diff_is_refused(
 
     result = cli.main([
         "run", "--repo", str(tmp_path), "--task", "verify completed summary",
-        "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test",
+        "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:8080/v1", "--model", "test",
     ])
     output = capsys.readouterr().out
 

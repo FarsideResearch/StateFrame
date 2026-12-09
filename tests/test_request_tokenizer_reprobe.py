@@ -514,7 +514,7 @@ def _run_compact_edit_replay(
             [
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                 "--task", "Fix the pricing code so the tests pass.",
-                "--endpoint", endpoint.url, "--model", "allocation-replay-model",
+                "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "allocation-replay-model",
                 "--run-dir", str(run_dir), "--test-python", sys.executable,
                 "--shell-read", str(source_root), "--slot", "1", "--max-turns", "20",
                 "--timeout", str(engine_timeout), "--quiet", "--python", str(wrapper), *profile_args,

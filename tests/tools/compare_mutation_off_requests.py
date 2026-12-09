@@ -81,7 +81,7 @@ def capture(tree: Path, python: str, launcher: Path, example: str, repo: Path,
             raise RuntimeError("scripted endpoint did not start")
         url = endpoint.stdout.readline().strip()
         command = [python, str(launcher), "run", "--repo", str(repo), "--task", task,
-                   "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+                   "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
                    "--test-python", python, "--test-cmd", test_cmd,
                    "--max-turns", "1" if resume else "32",
                    "--no-run-env", "--quiet", *profile_args]

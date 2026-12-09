@@ -197,11 +197,14 @@ def _elided_read_page(content: str) -> str:
 @transaction
 def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
                      strict_prompt_limit=False, offline_byte_limit=None,
-                     reduced_prompt_limit=None, done_dispatch_outcome=None, carried_first=False):
+                     reduced_prompt_limit=None, done_dispatch_outcome=None, carried_first=False,
+                     floor_exception=None):
     """Price the required envelope, then recent source, then older context.
 
     ``carried_first`` is the retry used only when the ordinary order shed a
     carried block: it admits carried rows before optional source growth.
+    ``floor_exception`` is ``(prompt_tokens, bytes)`` of room above a frame
+    ceiling. Only the minimum required envelope may use it, never optional rows.
     """
     fixed = json.loads(snapshot.fixed_body)
     original_tools = fixed.get("tools")
@@ -493,6 +496,29 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         cap = value.byte_cap
         if measured.method == "verified_byte_bound" and offline_byte_limit is not None:
             cap = min(cap, offline_byte_limit)
+        if (floor_exception is not None and measured.contract_valid
+                and measured.protected_capacity_valid
+                and measured.method in ("tokenize", "calibrated_bytes")
+                and (measured.prompt_tokens > value.prompt_limit or size > cap)
+                and measured.prompt_tokens <= floor_exception[0] and size <= floor_exception[1]):
+            # The frame ceiling caps optional content. This minimum is the
+            # required floor and the verified context holds it: reprice that
+            # same candidate at the wider room and stop (no optional growth).
+            wide = replace(value, prompt_limit=floor_exception[0], byte_cap=floor_exception[1])
+            wide_candidate = render_assignment(wide, modes)
+            wide_measured = _fit_measurement(wide, wide_candidate, measure, strict_prompt_limit=False)
+            if wide_measured is not None:
+                trial = Trial(wide_candidate.certificate.assignment_digest,
+                              wide_candidate.certificate.body_sha256, len(wide_candidate.wire),
+                              wide_measured, ())
+                prepared = PreparedCandidate(wide_candidate, wide_measured, len(surface_wire),
+                                             wide.byte_cap, (trial,), False)
+                return prepared, source_omissions(snapshot, prepared) + [
+                    slot_bytes(f"message:{index}", "message", len(json.dumps(row).encode()),
+                               len(json.dumps(rows[index]).encode()) if index in rows else 0,
+                               role=row.get("role"))
+                    for index, row in enumerate(messages) if rows.get(index) != row
+                ], tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
         proof = None
         token_cap = (reduced_prompt_limit if not strict_prompt_limit and type(reduced_prompt_limit) is int
                      and reduced_prompt_limit > value.prompt_limit else value.prompt_limit)
@@ -516,6 +542,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                     original_task=original_task, strict_prompt_limit=True,
                     offline_byte_limit=offline_byte_limit,
                     done_dispatch_outcome=done_dispatch_outcome,
+                    floor_exception=floor_exception,
                 )
             if measured.prompt_tokens > token_cap:
                 proof = MandatoryEnvelopeProof(wire, cap, (("fixed", size),),
@@ -709,7 +736,8 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                 snapshot, measure=measure, frame_index=frame_index, newest_suffix=newest_suffix,
                 original_task=original_task, strict_prompt_limit=strict_prompt_limit,
                 offline_byte_limit=offline_byte_limit, reduced_prompt_limit=reduced_prompt_limit,
-                done_dispatch_outcome=done_dispatch_outcome, carried_first=True)
+                done_dispatch_outcome=done_dispatch_outcome, carried_first=True,
+                floor_exception=floor_exception)
             if isinstance(retried[0], PreparedCandidate) and all(
                     json.dumps(row["content"])[1:-1].encode() in retried[0].wire for row in shed):
                 return retried

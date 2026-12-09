@@ -98,7 +98,7 @@ def test_seeded_engine_crash_is_persisted_typed_and_not_success(tmp_path, monkey
     try:
         status = cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{script.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{script.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run_dir), "--python", str(_seeded_python(tmp_path)),
             "--test-python", sys.executable, "--max-turns", "4", "--quiet",
         ])

@@ -95,7 +95,7 @@ def _run(tmp_path: Path, repo: Path, task: str, script: Script, *flags: str,
     try:
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", task, "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--task", task, "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--test-python", sys.executable, "--run-dir", str(run_dir),
              "--max-turns", str(max_turns), "--run-timeout-seconds", "180", "--no-run-environment",
              "--quiet", "--json", *flags],

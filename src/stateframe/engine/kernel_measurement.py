@@ -2592,6 +2592,8 @@ class ProviderRateLimitError(HarnessTransportError):
                          relay_error=None, transport_class="capacity",
                          server_error=server_error, attempt_reasons=attempt_reasons,
                          retry_after_s=retry_after_s)
+        # Typed quota refusal: the one visible form of a provider-side spending ceiling.
+        self.quota_exhausted = bool(quota_exhausted)
         message = ("provider quota exhausted (HTTP 429)" if quota_exhausted
                    else "provider rate limit (HTTP 429)")
         self.args = (message,)
@@ -8399,6 +8401,10 @@ class RequestCapture:
             )
             if cutoff is not None:
                 response_extensions[REASONING_CUTOFF_SOURCE] = cutoff
+            from kernel_length_stop_budget import SOURCE_KEY as LENGTH_STOP_SOURCE, response_source
+            length_stop = response_source(self, response)
+            if length_stop is not None:
+                response_extensions[LENGTH_STOP_SOURCE] = length_stop
             if os.environ.get("STATEFRAME_DEGENERATION_GUARD", "off").strip().lower() == "on":
                 response_extensions["logical_token_accounting"] = {
                     "prompt_tokens": self.v43g_logical_prompt_tokens,
@@ -8614,6 +8620,9 @@ class RequestCapture:
             self.response_event_id = received["event_id"]
             if cutoff is not None:
                 remember_reasoning_cutoff(self.journal, received)
+            if length_stop is not None:
+                from kernel_length_stop_budget import remember as remember_length_stop
+                remember_length_stop(self.journal, received)
             self.transport_attempt_id = sent["event_id"]
             choice = response["choices"][0]
             if isinstance(choice, Mapping):

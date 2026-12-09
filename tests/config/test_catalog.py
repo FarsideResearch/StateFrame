@@ -206,7 +206,7 @@ def test_catalog_records_effective_protected_tests_default():
     from stateframe import profiles
 
     entry = catalog.by_env("STATEFRAME_PROTECT_TESTS")
-    assert entry.default == profiles.load(profiles.DEFAULT)["STATEFRAME_PROTECT_TESTS"] == "off"
+    assert entry.default == profiles.load(profiles.LOCAL)["STATEFRAME_PROTECT_TESTS"] == "off"
 
 
 def test_telemetry_detail_default_comes_from_catalog(monkeypatch):

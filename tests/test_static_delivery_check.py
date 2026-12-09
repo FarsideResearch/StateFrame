@@ -193,7 +193,7 @@ def test_done_refuses_importable_but_statically_broken_package(tmp_path: Path) -
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Review the permissions package and finish only when it is sound.",
-        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
         "--run-dir", str(run_dir), "--max-turns", "4", "--test-python", sys.executable,
         "--quiet",
     ]

@@ -23,7 +23,7 @@ def _inventory(root: Path) -> dict[str, Stamp]:
     entries = {}
     for directory, dirs, files, fd in os.fwalk(root, onerror=fail, follow_symlinks=False):
         prefix = Path(directory).relative_to(root)
-        dirs[:] = [name for name in dirs if name != ".test-tmp" and not _ignored(name, True)]
+        dirs[:] = [name for name in dirs if name != ".test-tmp" and not _ignored(name, True, Path(directory).name)]
         for name in files:
             if not _ignored(name, False):
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)

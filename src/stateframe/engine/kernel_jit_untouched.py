@@ -85,7 +85,7 @@ def _product_modules(root: Path) -> Iterator[str]:
 
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(name for name in dirs if name.casefold() not in _SKIP_DIRS
-                         and not name.startswith(".") and not _ignored(name, True))
+                         and not name.startswith(".") and not _ignored(name, True, Path(directory).name))
         for name in sorted(files):
             if name.startswith((".", "test_")) or name.endswith("_test.py") or name == "conftest.py":
                 continue

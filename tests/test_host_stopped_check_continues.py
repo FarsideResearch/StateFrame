@@ -67,7 +67,7 @@ def _run_cli_case(tmp_path, steps, *, checkout=ROOT, max_turns=6,
         command = [
             sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
             "--task", "Fix the discount in shop/pricing.py.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
         ]
         if profile_reference is not None:

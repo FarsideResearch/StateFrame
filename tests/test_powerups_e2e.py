@@ -56,7 +56,7 @@ def _run(tmp_path, steps, *flags):
                 str(repo),
                 "--task",
                 "Inspect pkg/value.py and run the tests. Do not modify any files.",
-                "--endpoint",
+                "--profile", "r2hc3", "--endpoint",
                 f"http://127.0.0.1:{server.server_port}/v1",
                 "--model",
                 "scripted",

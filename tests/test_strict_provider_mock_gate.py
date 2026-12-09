@@ -161,7 +161,7 @@ def _run_forced_subframes(
         command = [
             str(engine_python), "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Update left.py and right.py in separate subframes.",
-            "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run),
+            "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run),
             "--max-turns", "32", "--parallel", "2", "--shell", "off",
             "--python", str(engine_python), "--test-python", str(engine_python), "--quiet",
         ]

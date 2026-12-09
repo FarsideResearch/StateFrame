@@ -756,7 +756,7 @@ def test_discovery_resume_replays_each_pending_request_without_writes(
         launched_after = time.time()
         runner = start_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", DISCOVERY_TASK,
-             "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--max-turns", "32", "--quiet", "--shell", "off"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(),
             start_new_session=True, expected_seconds=scaled(600), step="discovery interruption",

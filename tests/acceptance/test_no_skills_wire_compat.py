@@ -92,7 +92,7 @@ def _run_tree(root: Path, case: Path, repo: Path, script: Path, *,
     with Endpoint(script) as endpoint:
         result = run_monitored(
             [python, str(launcher), "run", "--repo", str(repo),
-             "--task", "Change app value and verify it", "--endpoint", endpoint.url,
+             "--task", "Change app value and verify it", "--profile", "r2hc3", "--endpoint", endpoint.url,
              "--model", "scripted", "--run-dir", str(run_dir), "--test-python", PYTHON,
              "--test-cmd", "python -m unittest discover -s tests -q", "--max-turns", "8",
              "--shell", "off", "--quiet"],

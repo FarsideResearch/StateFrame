@@ -535,7 +535,7 @@ def _public_exact_case(work, recovery, baseline_profile):
         encoding="utf-8",
     )
     switches = (json.loads(baseline_profile.read_bytes())["switches"] if recovery
-                else profiles.load(profiles.DEFAULT))
+                else profiles.load(profiles.LOCAL))
     switches["STATEFRAME_CEILING"] = "33344"
     if recovery:
         # Compare the original byte-policy incident under its original profile.

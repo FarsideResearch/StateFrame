@@ -167,7 +167,7 @@ class Chat:
                          STATEFRAME_N_CTX="65536", **settings)
         child_env["PYTHONPATH"] += os.pathsep + str(ROOT / "tests")
         args = [PYTHON, "-m", "acceptance.test_chat_reattach", command, "--repo", str(self.repo),
-                "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--target", "app.py"]
+                "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted", "--target", "app.py"]
         if "WIRE_CAPTURE" not in settings:
             args.append("--no-run-env")  # The simulated task executor needs no project interpreter.
         if attach:

@@ -100,7 +100,7 @@ def _run_case(tmp_path: Path, monkeypatch, *, failure_body: bytes) -> tuple[Path
     try:
         cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--quiet", "--test-python", sys.executable,
             "--no-run-env", "--shell", "read-only", "--max-turns", "4", "--timeout", "240",
         ])

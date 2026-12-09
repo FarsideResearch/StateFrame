@@ -1325,6 +1325,16 @@ def before_completion(runtime: object, admissible: bool, kwargs: Mapping[str, ob
                 "finding": "typed state gate could not be evaluated",
                 "next_action": "answer the active typed gate",
             }
+    return skeptic_before_completion(runtime, admissible)
+
+
+def skeptic_before_completion(runtime: object, admissible: bool) -> dict[str, object] | None:
+    """Skeptic-only completion audit (no depgraph/S47/qgate gates).
+
+    Called by before_completion on the ordinary path and directly by the
+    DONE_IS_SUBMIT path, which returns before before_completion is reached.
+    Refusal is bounded: ``_v46_skeptic_refused`` allows one refusal per run.
+    """
     if not enabled("skeptic"):
         return None
     if admissible:
@@ -1383,6 +1393,36 @@ def before_completion(runtime: object, admissible: bool, kwargs: Mapping[str, ob
     }
     _notice(runtime, f"[skeptic] {finding['finding']}; next={finding['next_action']}")
     return finding
+
+
+def done_submit_skeptic_finding(runtime: object, admissible: bool) -> dict[str, object] | None:
+    """Skeptic audit for the DONE_IS_SUBMIT path, once per candidate binding.
+
+    That path returns before before_completion, so the skeptic would never act.
+    Fail-open like the ordinary hook; the refusal itself is bounded by
+    ``_v46_skeptic_refused``.
+    """
+    if not admissible or getattr(runtime, "_v46_skeptic_running", False):
+        return None
+    binding = getattr(runtime, "binding", None)
+    try:
+        key = repr(binding() if callable(binding) else None)
+    except Exception:  # noqa: BLE001 - binding is only a dedupe key
+        key = "unbound"
+    if getattr(runtime, "_v46_skeptic_done_submit_key", None) == key:
+        return None
+    runtime._v46_skeptic_done_submit_key = key
+    try:
+        runtime._v46_skeptic_running = True
+        return skeptic_before_completion(runtime, admissible)
+    except Exception as error:  # noqa: BLE001 - advisory mechanism
+        try:
+            _mechanism_error(runtime, "before_completion", "skeptic_done_submit", error)
+        except Exception:  # noqa: BLE001 - never let reporting break done
+            pass
+        return None
+    finally:
+        runtime._v46_skeptic_running = False
 
 
 def _attempt_record(runtime: object, terminal_result: Mapping[str, object]) -> dict[str, object]:

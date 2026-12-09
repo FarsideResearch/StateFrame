@@ -15,17 +15,17 @@ Point StateFrame at your server, then run these from the unpacked package direct
 ```bash
 export STATEFRAME_ENDPOINT=http://127.0.0.1:8080/v1
 export STATEFRAME_MODEL=my-local-model
-stateframe run --repo examples/discount_bug --task "Discounts are charged wrong at checkout: a 25% discount on an 80.00 order should cost 60.00, and a 100% discount should be free. Fix the pricing code so the tests pass."
-stateframe run --repo examples/tiny_site --task "Build a small static shop site in site/: index.html with a header, a list of 3 product cards (name, price, button) and a footer; styles.css linked from index.html with a simple card layout; app.js linked from index.html that adds a click handler to each button showing the product name; plus products.json holding the 3 products, with app.js rendering the cards from it. Make tests/test_site.py pass."
+stateframe run --profile r2hc3 --repo examples/discount_bug --task "Discounts are charged wrong at checkout: a 25% discount on an 80.00 order should cost 60.00, and a 100% discount should be free. Fix the pricing code so the tests pass."
+stateframe run --profile r2hc3 --repo examples/tiny_site --task "Build a small static shop site in site/: index.html with a header, a list of 3 product cards (name, price, button) and a footer; styles.css linked from index.html with a simple card layout; app.js linked from index.html that adds a click handler to each button showing the product name; plus products.json holding the 3 products, with app.js rendering the cards from it. Make tests/test_site.py pass."
 stateframe inspect <run-dir> --send 2 --frame
-stateframe chat --repo path/to/your-repo
+stateframe chat --profile r2hc3 --repo path/to/your-repo
 ```
 
 The server-visible action list grows as actions first appear, but each step still controls which actions can run. To restore per-step lists, set `STATEFRAME_STABLE_TOOL_HEAD=off` in the shell before starting StateFrame.
 
 Each run prints its run directory; pass it to `stateframe inspect`. There is no time limit: stop any run with Ctrl-C.
 
-This example uses a local server. For a hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
+With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
 
 For an optional closing check based on the task's own sentences, set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell before starting StateFrame. It is off by default. See [the running guide](docs/guide/running.md#closing-check-requirement-recheck) for when the check applies and its measured results.
 
@@ -33,7 +33,7 @@ Mutation helpers are optional and off by default, and currently require Linux. F
 
 ```bash
 stateframe mutations selftest
-stateframe run --repo examples/discount_bug \
+stateframe run --profile r2hc3 --repo examples/discount_bug \
   --task "Use the file_facts helper to report the size and line count of shop/pricing.py." \
   --mutations prebuilt --mutation-read 'shop/pricing.py'
 ```
@@ -52,7 +52,7 @@ can include the file and line reached by the check.
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:
 
 ```bash
-stateframe run --repo examples/parallel_fixes \
+stateframe run --profile r2hc3 --repo examples/parallel_fixes \
   --task "Repair the pricing calculations and include tax in checkout." \
   --parallel 2
 ```

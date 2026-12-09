@@ -171,7 +171,7 @@ def test_strict_normal_cli_reports_completion_or_transport_fault(tmp_path, stall
         process = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Read app.py and report VALUE without changing files.",
-             "--endpoint", endpoint, "--model", "strict-mock", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", endpoint, "--model", "strict-mock", "--run-dir", str(run_dir),
              "--max-turns", "8", "--quiet"],
             cwd=ROOT, env=environment, capture_output=True, text=True,
             expected_seconds=60, run_dir=run_dir, check=False,

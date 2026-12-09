@@ -48,7 +48,7 @@ def environment(*, identity_epoch=None):
 def command(repo, run, url, flags=()):
     return [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Inspect the requested shell results, fix VALUE if needed, and verify with run_tests.",
-            "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
+            "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
             "--test-python", sys.executable, "--max-turns", "16", "--quiet", *flags]
 
 

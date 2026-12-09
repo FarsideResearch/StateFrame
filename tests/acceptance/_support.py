@@ -251,7 +251,7 @@ def run_case(tmp_path: Path, script: str, *, repo_name: str = "simple_repo",
     with Endpoint(Path(script), force_missing_tool=force_missing_tool) as endpoint:
         process = run_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
-             "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON,
              *(["--test-cmd", "python -m unittest discover -s tests -q"] if default_test_cmd else []),
              "--max-turns", "32",

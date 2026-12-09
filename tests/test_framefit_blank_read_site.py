@@ -274,7 +274,7 @@ def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, 
         result = subprocess.run([
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Inspect app.py and report VALUE.",
-            "--target", "app.py", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
+            "--target", "app.py", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
             "--model", script.model, "--run-dir", str(run_dir), *profile_args,
             "--max-turns", "2", "--runner-kind", "generic", "--test-cmd", "true",
             "--quiet", "--json",
@@ -401,7 +401,7 @@ def test_resume_from_read_journal_builds_the_next_request(tmp_path, monkeypatch)
         process = start_monitored([
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Inspect app.py and report VALUE.",
-            "--target", "app.py", "--endpoint", url, "--model", script.model,
+            "--target", "app.py", "--profile", "r2hc3", "--endpoint", url, "--model", script.model,
             "--run-dir", str(run_dir), "--max-turns", "2", "--keep-checkpoints",
             "--runner-kind", "generic", "--test-cmd", "true", "--quiet", "--json",
         ], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, run_dir=run_dir,

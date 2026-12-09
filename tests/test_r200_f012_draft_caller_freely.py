@@ -278,7 +278,7 @@ def _env(switch):
 
 def _launch(python, launcher, wrapper, run, trace, endpoint, repo):
     return [python, str(launcher), str(wrapper), str(trace), "run",
-            "--repo", str(repo), "--task", TASK, "--endpoint", endpoint, "--model", "scripted",
+            "--repo", str(repo), "--task", TASK, "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "16",
             "--no-run-env", "--quiet"]
 

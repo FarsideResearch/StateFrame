@@ -198,7 +198,7 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
     with FlipTapeServer(script, sticky=sticky) as endpoint:
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-            "--task", task, "--endpoint", endpoint.url,
+            "--task", task, "--profile", "r2hc3", "--endpoint", endpoint.url,
             "--model", str(settings.get("model") or "allocation-replay-model"),
             "--run-dir", str(run_dir), "--test-python", sys.executable,
             "--shell-read", str(source_root), "--slot", str(slot),

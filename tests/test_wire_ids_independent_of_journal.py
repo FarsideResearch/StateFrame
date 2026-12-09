@@ -244,7 +244,7 @@ def _run_scripted(monkeypatch, tmp_path: Path, name: str, mode: str,
     endpoint = serve(script)
     arguments = [
         "run", "--repo", str(repo), "--task", "Read the README and validate the fixture.",
-        "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
+        "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
         "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json",
         "--max-turns", "8", "--runner-kind", "generic",
         "--test-cmd", "python -m unittest discover -s tests -q",

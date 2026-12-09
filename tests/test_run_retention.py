@@ -130,7 +130,7 @@ def test_env_switches_are_host_settings_and_cli_exposes_retention(tmp_path, monk
     monkeypatch.setenv("STATEFRAME_ENV_SEED", "copy")
     assert not ({"STATEFRAME_KEEP_RUN_ENV", "STATEFRAME_ENV_SEED"} & set(runner.resolve_opt_in_switches()))
     run_args = build_parser().parse_args([
-        "run", "--repo", str(tmp_path), "--task", "task", "--endpoint", "http://localhost:8080/v1",
+        "run", "--repo", str(tmp_path), "--task", "task", "--profile", "r2hc3", "--endpoint", "http://localhost:8080/v1",
         "--model", "local", "--keep-run-env"])
     assert run_args.keep_run_env is True
     resume_args = build_parser().parse_args(["resume", str(tmp_path), "--keep-run-env"])

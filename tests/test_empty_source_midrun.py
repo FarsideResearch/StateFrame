@@ -195,7 +195,7 @@ def _scripted_run(tmp_path, *, env_overrides=None, slots=None):
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", fixture["task"],
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--target", fixture["target"],
              "--test-python", sys.executable, "--max-turns", "30", "--quiet"],
             env=environment, capture_output=True, text=True,

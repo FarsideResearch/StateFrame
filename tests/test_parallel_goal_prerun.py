@@ -55,7 +55,7 @@ def _run(tmp_path: Path, steps: list[dict[str, object]], *, extra_args: tuple[st
         environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = allocator
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", task,
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                "--model", "scripted", "--run-dir", str(run),
                "--test-python", shutil.which("python3") or sys.executable,
                # The outer check runs inside bwrap, which cannot exec a uv venv interpreter

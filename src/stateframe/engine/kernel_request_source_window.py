@@ -4003,19 +4003,29 @@ def verify_final_source_delivery(
         remember_ranges(path, window_range_values, message_index, content)
     # A retained capture can be a generated user row. Only its certified
     # physical carrier has native read-page authority in that role.
-    capture_by_index = {w.message_index: w for w in verified_capture_witnesses if w.mode == "FULL"}
+    # A ranged read nested in a whole-file carrier shares its message index, so
+    # keep every witness per index; any one that validates the page accepts it.
+    capture_by_index: dict[int, list[CarrierWitness]] = {}
+    for captured in verified_capture_witnesses:
+        if captured.mode == "FULL":
+            capture_by_index.setdefault(captured.message_index, []).append(captured)
     for message_index, message in enumerate(messages):
         if not isinstance(message, Mapping):
             continue
-        witness = None
+        candidates: tuple[CarrierWitness | None, ...] = (None,)
         if str(message.get("role", "")) != "tool":
-            witness = capture_by_index.get(message_index)
-            if (witness is None or message.get("role") != "user"
+            indexed = capture_by_index.get(message_index, [])
+            if (not indexed or message.get("role") != "user"
                     or message_index >= len(wire_messages) or wire_messages[message_index] != message):
                 continue
-        read_page = _read_page_source_range(
-            message.get("content"), source_map, declared_revisions, witness=witness,
-        )
+            candidates = tuple(indexed)
+        read_page = None
+        for witness in candidates:
+            read_page = _read_page_source_range(
+                message.get("content"), source_map, declared_revisions, witness=witness,
+            )
+            if read_page is not None:
+                break
         if read_page is not None:
             read_path, read_range, source_from_page = read_page
             if source_from_page is not None:

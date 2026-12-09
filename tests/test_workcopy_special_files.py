@@ -437,7 +437,7 @@ def test_real_cli_run_applies_regular_change_and_leaves_repository_fifo_alone(
     try:
         result = cli.main([
             "run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable, "--no-run-env",
             "--no-project-hooks", "--in-place", "--quiet",
         ])

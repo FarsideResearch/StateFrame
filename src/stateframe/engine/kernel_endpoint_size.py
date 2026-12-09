@@ -33,6 +33,10 @@ class EndpointSize:
     budget_explicit: bool = False
     expected_output_tokens: int | None = None
     minimum_output_tokens: int | None = None
+    # The context-derived (or explicit) budget before a frame ceiling lowered it.
+    # None when no ceiling lowered the budget. A request's REQUIRED floor may use
+    # this room; optional content stays under ``prompt_budget``.
+    uncapped_prompt_budget: int | None = None
 
     def run_config(self) -> dict[str, int | bool]:
         return {"context_tokens": self.context_tokens,
@@ -94,13 +98,20 @@ def resolve_endpoint_size(environment: Mapping[str, str] | None = None) -> Endpo
     # request ceiling. A configured frame ceiling can be tighter than HERO's
     # output-reserve budget; let the working-set fitter cut optional scaffolding
     # to that shared limit before dispatch.
+    uncapped = None
     if hero and FRAME_CEILING_ENV in source:
-        budget = min(budget, _positive_integer(
-            FRAME_CEILING_ENV, source[FRAME_CEILING_ENV]))
+        ceiling = _positive_integer(FRAME_CEILING_ENV, source[FRAME_CEILING_ENV])
+        if ceiling < budget:
+            uncapped = budget
+        budget = min(budget, ceiling)
     # An explicit prompt ceiling can spend the historical prompt allocation.
     # The provider can stop generation at the context boundary.
     if hero and budget_set:
         maximum = max(maximum, legacy_maximum)
+    if uncapped is not None:
+        uncapped = min(uncapped, maximum)
+        if uncapped <= budget:
+            uncapped = None
     if context_set or budget_set or hero:
         # The task-dependent protected minimum is measured on the assembled
         # candidate by FrameFit5; its selection ceiling is not that minimum.
@@ -113,7 +124,8 @@ def resolve_endpoint_size(environment: Mapping[str, str] | None = None) -> Endpo
                              f"{context - maximum} tokens. Set it to at most "
                              f"{maximum} or unset it.")
     return EndpointSize(context, budget, output, thinking, safety,
-                        context_set or budget_set, budget_set, expected, minimum_output)
+                        context_set or budget_set, budget_set, expected, minimum_output,
+                        uncapped)
 
 
 def hero_expected_output_for_context(expected: int, context: int) -> int:

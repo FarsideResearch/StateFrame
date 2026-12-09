@@ -102,7 +102,7 @@ def test_run_reports_endpoint_key_environment_error(
     }
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(tmp_path),
-        "--task", "Inspect the repository.", "--endpoint", "http://127.0.0.1:1/v1",
+        "--task", "Inspect the repository.", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1",
         "--model", "scripted", flag, value,
     ]
     if json_errors:

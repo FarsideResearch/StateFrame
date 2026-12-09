@@ -503,7 +503,7 @@ def _run_case(
         parent_timeout = scaled(parent_timeout)
         command = [
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
-            "--endpoint", endpoint.url,
+            "--profile", "r2hc3", "--endpoint", endpoint.url,
             "--model", str(recorded_settings.get("model") or "allocation-replay-model"),
             "--run-dir", str(run_dir), "--test-python", sys.executable,
             "--shell-read", str(source_root),

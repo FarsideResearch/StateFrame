@@ -47,7 +47,7 @@ def run_cli(tmp_path, monkeypatch, capsys, endpoint):
         monkeypatch.setattr(runner, "drive", drive)
         exit_code = cli.main([
             "run", "--repo", str(repo), "--task", "Review the sample", "--target", _SOURCE,
-            "--run-dir", str(run), "--endpoint", endpoint, "--model", "scripted",
+            "--run-dir", str(run), "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
             "--shell", "off", "--no-project-hooks", "--max-turns", "1", "--in-place", "--json",
         ])
         output = capsys.readouterr()

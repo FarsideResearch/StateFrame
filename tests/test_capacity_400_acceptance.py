@@ -211,7 +211,7 @@ def _run_case(
             [sys.executable, "-B", "-m", "stateframe", "run",
              *hook_args, *profile_args,
              "--repo", str(repo), "--task", task,
-             "--endpoint", endpoint.url, "--model", "capacity-mock",
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "capacity-mock",
              "--run-dir", str(run), "--max-turns", str(max_turns),
              "--test-cmd", "python3 -m pytest -q tests/test_app.py",
              "--runner-kind", "pytest",

@@ -235,13 +235,13 @@ def test_resume_refuses_changed_or_missing_instructions(tmp_path, monkeypatch, c
 def test_cli_flags(tmp_path):
     from stateframe import cli
     parser = cli.build_parser()
-    args = parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m", "--no-instructions"])
+    args = parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m", "--no-instructions"])
     assert args.no_instructions is True and args.instructions is None
-    bare = parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--endpoint", "http://127.0.0.1:1/v1",
+    bare = parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1",
                               "--model", "m", "--instructions"])
     assert bare.instructions == "auto"
     with pytest.raises(SystemExit):
-        parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m",
+        parser.parse_args(["run", "--repo", str(tmp_path), "--task", "t", "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "m",
                            "--no-instructions", "--instructions", "x.md"])
 
 
@@ -263,7 +263,7 @@ def _scripted_run(tmp_path: Path, name: str, agents_text: str | None, *extra: st
         url = endpoint.stdout.readline().strip()
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task",
-             "Fix the pricing code so the tests pass.", "--endpoint", url, "--model", "scripted",
+             "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", url, "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", sys.executable, "--quiet", *extra],
             capture_output=True, text=True, env=environment, expected_seconds=scaled(300), check=False)
         summary = json.loads((run_dir / "summary.json").read_text())

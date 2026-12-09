@@ -340,7 +340,7 @@ def test_work_delivers_scoped_truth_for_one_of_two_declared_checks(tmp_path):
     try:
         result = subprocess.run(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Inspect and update VALUE.", "--endpoint",
+             "--task", "Inspect and update VALUE.", "--profile", "r2hc3", "--endpoint",
              f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", "3", "--quiet"],

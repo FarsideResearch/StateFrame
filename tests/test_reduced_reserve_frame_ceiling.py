@@ -52,7 +52,9 @@ def _fail_first_prepare_at_step(step: int):
 
 
 def _run_source_turn(tmp_path, monkeypatch, *, ceiling: int, tokens: object,
-                     rebuild_step: int | None = None):
+                     rebuild_step: int | None = None,
+                     slots: list[int] | None = None,
+                     expected_output_tokens: int = 36_000):
     monkeypatch.setenv("STATEFRAME_CEILING", str(ceiling))
     import kernel_request_kind
 
@@ -60,11 +62,12 @@ def _run_source_turn(tmp_path, monkeypatch, *, ceiling: int, tokens: object,
     return _run_live_turn(
         tmp_path, monkeypatch, _work_copy(tmp_path),
         task_id=f"reduced-{ceiling}-{tokens}-{rebuild_step}",
-        expected_output_tokens=36_000,
+        expected_output_tokens=expected_output_tokens,
         prepare_input_hook=_declare_required_source,
         prepare_hook=(_fail_first_prepare_at_step(rebuild_step)
                       if rebuild_step is not None else None),
         measure_prompt_tokens=tokens,
+        slots=slots,
         script_steps=[{"tool": "done", "arguments": {}}],
         max_steps=1,
         stop_after=None,

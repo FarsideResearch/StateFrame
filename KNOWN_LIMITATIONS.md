@@ -8,6 +8,12 @@ Independent test authors can see declared Python parameter types. Untyped argume
 
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
+## Hosted default model
+
+Since 0.12.7 the default profile sends requests to a hosted OpenAI-compatible provider. The task text and the source files the engine selects for each request leave your machine and reach that provider, and usage is billed to your provider account. Credential folders such as `.ssh`, `.aws` and `.gnupg` are never copied into the run workspace, but other files in the workspace can be sent. To keep everything on your machine, run with `--profile r2hc3` and a local endpoint.
+
+On large repositories a run can still stop before its first request when the files the task needs do not fit the request budget, and a very large test suite can exceed the bound on a check command. Both stop with a message naming the limit.
+
 ## Retired completion and edit experiments
 
 On older builds that still offer `STATEFRAME_BOUNDED_EDITS`, leave it off. Pairing it with `STATEFRAME_REQUIREMENT_RECHECK=clauses_diff` could hit `SOURCE_SNAPSHOT_UNSTABLE` during low-budget request recovery and lower the pass rate on some tasks, sometimes sharply. Bounded edits alone performed worse than the pair and applied only to Python `str_replace` edits, not whole-file writes or shell edits.

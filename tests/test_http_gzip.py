@@ -497,7 +497,7 @@ def test_default_profile_cli_run_sends_large_request_without_gzip(tmp_path):
             # The task is capped at 4096 characters; system, tools and frame already carry about 30 KB,
             # so a task near the cap puts the first request over the 32 KiB compression threshold.
             "--task", "Check this repository. Do not modify any files. " + "x" * 4_000,
-            "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+            "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", sys.executable, "--max-turns", "4", "--quiet",
         ], env=env, capture_output=True, text=True, expected_seconds=scaled(240))

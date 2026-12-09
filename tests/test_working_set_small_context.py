@@ -39,7 +39,7 @@ def test_allocator_on_16k_context_runs_or_stops_typed(tmp_path, max_turns):
         completed = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Fix the pricing code so the tests pass.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
              "--max-turns", str(max_turns), "--quiet", "--json"],
             env=environment, run_dir=run, expected_seconds=600, step="16k working-set run")

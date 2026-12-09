@@ -83,7 +83,7 @@ def test_public_cli_routes_first_plan_send_to_second_endpoint(tmp_path):
     with Endpoint(default_script) as default, Endpoint(cheap_script) as cheap:
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Inspect app.py",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "3", "--quiet", "--route", f"plan.endpoint={cheap.url}",
             "--route", "plan.model=cheap", "--route", f"read.endpoint={cheap.url}",
@@ -116,7 +116,7 @@ def test_failed_check_replans_then_read_action_returns_to_read_route(tmp_path):
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Run tests/test_pricing.py, then inspect shop/pricing.py twice.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--max-turns", "3", "--quiet",
             "--route", f"plan.endpoint={plan.url}", "--route", "plan.model=plan",
         ], capture_output=True, text=True, env=environment(), expected_seconds=scaled(300), check=False)
@@ -149,7 +149,7 @@ def test_read_edit_reply_is_discarded_and_reasked_on_default(tmp_path):
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Read app.py, then create accepted.txt containing right model.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "5", "--quiet", "--route", f"plan.endpoint={cheap.url}",
             "--route", "plan.model=cheap", "--route", f"read.endpoint={cheap.url}",
@@ -226,7 +226,7 @@ def test_killed_second_leg_replays_first_leg_and_verifies_pending_bytes(tmp_path
         process = start_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Create accepted.txt containing right model.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "3", "--quiet", *routes], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, env=environment(), start_new_session=True,
@@ -275,7 +275,7 @@ def test_routed_crash_boundary_replays_with_same_route_and_request_bytes(tmp_pat
         process = start_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Create accepted.txt containing right.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--python", str(crash_python), "--test-python", PYTHON,
             "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "3", "--quiet", *routes], stdout=subprocess.PIPE,
@@ -331,7 +331,7 @@ def test_escalation_without_second_response_allowance_stops_before_dispatch(tmp_
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Create accepted.txt containing right.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "1", "--quiet", "--route", f"plan.endpoint={cheap.url}",
             "--route", "plan.model=cheap"], capture_output=True, text=True,
@@ -369,7 +369,7 @@ def test_routed_tokenizer_survives_sealing_on_a_separate_server(tmp_path):
                        "--route", f"{role}.tokenizer={tok.url}"]
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Inspect app.py",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
             "--max-turns", "2", "--quiet", *routes], capture_output=True, text=True,
             env=environment(), expected_seconds=scaled(240), check=False)
@@ -391,7 +391,7 @@ def _default_wire(tmp_path: Path, monkeypatch, name: str, *extra: str) -> tuple[
     run_dir = tmp_path / name
     with Endpoint(ROOT / "examples" / "discount_bug.script.json") as server:
         code = cli.main(["run", "--repo", str(tmp_path / "discount_bug"), "--task",
-                         "Fix the pricing code so the tests pass.", "--endpoint", server.url,
+                         "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", server.url,
                          "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json", *extra])
     assert code == 0, name
     return ([_RECEIPT.sub(rb"\1<RECEIPT>", path.read_bytes())
@@ -480,7 +480,7 @@ def test_routed_generic_shell_check_escalates_edit_and_passes(tmp_path):
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Read app.sh, fix its value, and run sh check.sh.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-cmd", "sh check.sh", "--runner-kind", "generic", "--target", "app.sh",
             "--max-turns", "8", "--quiet", *_route_flags(cheap)],
             capture_output=True, text=True, env=environment(), expected_seconds=scaled(300), check=False)
@@ -544,7 +544,7 @@ def test_routed_protect_all_refuses_escalated_test_edit(tmp_path):
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Read the existing test, fix value.py, and run the test.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-python", PYTHON, "--test-cmd", "python -m pytest -q tests/test_value.py",
             "--protect-tests", "all", "--target", "value.py", "--max-turns", "10",
             "--quiet", *_route_flags(cheap)], capture_output=True, text=True,
@@ -588,7 +588,7 @@ def test_routed_hook_runs_once_for_escalated_edit_and_context_reaches_each_route
         process = run_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Read app.sh, fix its value, and run sh check.sh.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--test-cmd", "sh check.sh", "--runner-kind", "generic", "--target", "app.sh",
             "--hooks", str(config), "--max-turns", "8", "--quiet", *_route_flags(cheap)],
             capture_output=True, text=True, env=environment(), expected_seconds=scaled(300), check=False)
@@ -640,7 +640,7 @@ def test_routed_hooks_resume_after_discard_replays_tape_without_skipped_check(tm
         process = start_monitored([
             PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Read app.sh, fix its value, and run sh check.sh.",
-            "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
+            "--profile", "r2hc3", "--endpoint", default.url, "--model", "scripted", "--run-dir", str(run_dir),
             "--python", str(crash_python), "--test-cmd", "sh check.sh",
             "--runner-kind", "generic", "--target", "app.sh", "--hooks", str(config),
             "--max-turns", "8", "--quiet", *_route_flags(cheap)],

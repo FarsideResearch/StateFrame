@@ -19,7 +19,7 @@ from kernel_tool_call_loop_breaker import UnboundedProgressWatch
 
 
 def test_shipped_profile_numbers_repeated_read_and_charges_batch_once(tmp_path, monkeypatch):
-    _assert_repeated_read_batch(tmp_path, monkeypatch, allocator=profiles.load(profiles.DEFAULT)[
+    _assert_repeated_read_batch(tmp_path, monkeypatch, allocator=profiles.load(profiles.LOCAL)[
         "STATEFRAME_WORKING_SET_ALLOCATOR"])
 
 
@@ -28,7 +28,7 @@ def test_pageable_repeat_notices_still_charge_only_one_batch(tmp_path, monkeypat
 
 
 def _assert_repeated_read_batch(tmp_path, monkeypatch, *, allocator):
-    switches = profiles.load(profiles.DEFAULT)
+    switches = profiles.load(profiles.LOCAL)
     assert switches["STATEFRAME_F4"] == "on"
     assert switches["STATEFRAME_FRAMEFIT"] == "on"
     assert switches["STATEFRAME_CODE_BOOKMARKS"] == "on"

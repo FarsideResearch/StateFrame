@@ -176,7 +176,7 @@ def test_tests_only_repo_can_submit_declared_output(tmp_path, protection):
         result = run_monitored(
             [python, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Create output/result.txt. Make tests/test_output.py pass.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--test-python", sys.executable, "--run-dir", str(run),
              *(["--protect-tests", "all"] if protection == "all" else [])],
             capture_output=True, text=True, expected_seconds=240, env=environment,

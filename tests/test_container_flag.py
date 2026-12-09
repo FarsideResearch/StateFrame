@@ -15,7 +15,7 @@ DETECTED = boundary.Detection("container", ("mount:docker",), {"pid": "402653300
 
 def _run_args(repo: Path, *extra: str) -> list[str]:
     return ["run", "--repo", str(repo), "--task", "Inspect the project.",
-            "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted",
+            "--profile", "r2hc3", "--endpoint", "http://127.0.0.1:1/v1", "--model", "scripted",
             "--no-instructions", "--no-project-hooks", "--json", *extra]
 
 

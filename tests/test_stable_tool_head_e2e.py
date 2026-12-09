@@ -38,7 +38,7 @@ def _run(tmp_path: Path, switch: str | None) -> tuple[subprocess.CompletedProces
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Fix the pricing code so the tests pass.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
             env=environment, capture_output=True, text=True, expected_seconds=240)
         script.assert_consumed()

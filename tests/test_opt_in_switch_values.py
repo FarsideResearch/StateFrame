@@ -37,7 +37,7 @@ def test_opt_in_values_match_protocol_spec():
 def test_evictfix_profile_on_requires_shell_opt_in(tmp_path, monkeypatch, shell_value, mode, evicted):
     switch = "STATEFRAME_EVICTFIX"
     profile = tmp_path / "profile.json"
-    switches = {**profiles.load(profiles.DEFAULT), switch: "on"}
+    switches = {**profiles.load(profiles.LOCAL), switch: "on"}
     profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": switches}),
                        encoding="utf-8")
     repo = tmp_path / "repo"

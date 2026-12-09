@@ -1714,7 +1714,7 @@ def _product_roots(row: Mapping[str, object]) -> tuple[str, ...]:
 
 def _is_product_path(relative: str, row: Mapping[str, object]) -> bool:
     """Keep product snapshots out of tests, probes, scratch, and cache trees."""
-    from stateframe.workcopy import _ignored
+    from stateframe.workcopy import _ignored, dirs_ignored
     try:
         from build_tasks.multifile_row import normalize_repo_path
         path = normalize_repo_path(relative, field="product snapshot path")
@@ -1741,7 +1741,7 @@ def _is_product_path(relative: str, row: Mapping[str, object]) -> bool:
         return False
     if pathlib.PurePosixPath(path).suffix in {".pyc", ".pyo"}:
         return False
-    if any(_ignored(part, True) for part in parts[:-1]) or _ignored(parts[-1], False):
+    if dirs_ignored(parts[:-1]) or _ignored(parts[-1], False):
         return False
     if (parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
             or parts[-1] == "conftest.py"):
@@ -1811,12 +1811,12 @@ def _edit_scope_widen_refusal(root: pathlib.Path, relative: object, row: Mapping
         return "path is not a regular file"
     if info.st_nlink != 1:
         return "path has hard links"
-    from stateframe.workcopy import _ignored
+    from stateframe.workcopy import _ignored, dirs_ignored
     parts = pathlib.PurePosixPath(path).parts
     if (any(part in {"__pycache__", ".pytest_cache", ".git", ".test-tmp",
                     "tests", "test", "probes", "scratch", "tmp", "private",
-                    "hidden_tests"} or _ignored(part, True) for part in parts[:-1])
-            or _ignored(parts[-1], False)
+                    "hidden_tests"} for part in parts[:-1])
+            or dirs_ignored(parts[:-1]) or _ignored(parts[-1], False)
             or parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
             or parts[-1] == "conftest.py"):
         return "path is not a product source file"
@@ -8650,6 +8650,23 @@ def _blind_witness_author_side_call(
     return provider(body, side_call_contract=contract)
 
 
+def _guarded_decide2_choice(measurement, body, api, key, *, side_call_contract=None):
+    """Decide2 side call that yields the last request to verification/submission after green.
+
+    A typed budget refusal is recorded (it stops further optional work) and re-raised for the
+    caller's existing fail-open handling; it is never retried as a transport failure.
+    """
+    from kernel_optional_work import note_refusal, require_optional_work
+
+    require_optional_work(measurement, "decide2")
+    try:
+        return _capture_decide2_choice(
+            measurement, body, api, key, side_call_contract=side_call_contract)
+    except Exception as error:
+        note_refusal(measurement, "decide2", error)
+        raise
+
+
 def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=None):
     """Bind the auxiliary choice to its request identity and transport policy."""
     from kernel_blind_witness import active_author_attempt
@@ -8950,6 +8967,12 @@ def _run_testmaker(measurement: object, row: Mapping[str, object], brief: str,
         return 0
 
     from kernel_testmaker import fire
+    from kernel_optional_work import optional_work_allowed
+
+    # A new generation run is optional post-green work; a running one is only drained.
+    if (getattr(measurement, "_testmaker_run", None) is None
+            and not optional_work_allowed(measurement, site="testmaker_start")):
+        return 0
 
     ready_path = (_testmaker_ready_root / f"{boundary}-{trigger}.json"
                   if _testmaker_ready_root is not None and boundary is not None else None)
@@ -8984,7 +9007,11 @@ def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
 
     def provider(body: dict[str, object]) -> str:
         from kernel_measurement import AuditJournal, RequestCapture
+        from kernel_optional_work import note_refusal, require_optional_work, unmetered_call
         from kernel_request_kind import bind_auxiliary, isolated_auxiliary_runtime
+
+        # Every generation and retry is optional: after green the last request stays free.
+        require_optional_work(measurement, "testmaker")
 
         nonlocal journal
         if journal is None:
@@ -8996,8 +9023,14 @@ def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
         request = dict(body) | slot_fields
         if model:
             request["model"] = model
-        with isolated_auxiliary_runtime(capture):
-            choice = capture.send(request, api, key)
+        # This worker thread has no parent meter, so count the call against headroom here.
+        with unmetered_call(measurement):
+            try:
+                with isolated_auxiliary_runtime(capture):
+                    choice = capture.send(request, api, key)
+            except Exception as error:
+                note_refusal(measurement, "testmaker", error)
+                raise
         message = choice.get("message") if isinstance(choice, Mapping) else None
         content = message.get("content") if isinstance(message, Mapping) else None
         if not isinstance(content, str) or not content.strip():
@@ -13195,6 +13228,9 @@ def work(d, *, resume=None):
             startup_schema_budget=_agent_tools.startup_schema_budget if _agent_tools is not None else None)
         measurement.stateframe_spec_obligations_mode = "on" if _spec_obligations_on else "off"
         measurement._composed_dispatch_decoys = active_decoy_names
+        # The done gate reads the task text to confirm task-named exports exist.
+        measurement._issue_task_text = str(
+            d.get("_bridge_ordinary_brief") or d.get("msg") or d.get("symptom") or "")
         if _report_chronology is not None:
             bolt._report_chronology = _report_chronology
         _migration_site_partition = migration_site_partition_enabled()
@@ -13369,7 +13405,7 @@ def work(d, *, resume=None):
         measurement.decision_budget = _budget
         measurement.continuation_limits = _budget
         def _decide2_choice(body, *, side_call_contract=None):
-            return _capture_decide2_choice(
+            return _guarded_decide2_choice(
                 measurement, body, API, KEY, side_call_contract=side_call_contract)
 
         def _decide2_provider(body, *, side_call_contract=None):
@@ -18876,6 +18912,9 @@ def work(d, *, resume=None):
                     if deferred is not None:
                         observation = (kernel_done_deferral.RED_NOTICE if deferred["reds"]
                                        else kernel_done_deferral.CLAUSE_NOTICE)
+                        if deferred.get("exports"):
+                            observation = "\n".join(
+                                [kernel_done_deferral.EXPORT_NOTICE, *deferred["exports"]])
                         measurement.observe("done", observation)
                         msgs.append(_tool_reply_for_call(
                             msgs, tool_call_id, observation, no_id_role="user",

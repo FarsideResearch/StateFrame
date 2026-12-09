@@ -512,7 +512,7 @@ def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkey
     monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "-1")
     monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
-    profile = json.loads(profiles.profile_path(profiles.DEFAULT).read_bytes())
+    profile = json.loads(profiles.profile_path(profiles.LOCAL).read_bytes())
     # Exercise cutoff recovery with an unbounded request before the reserve can cap it.
     profile["switches"]["STATEFRAME_ANSWER_RESERVE"] = "off"
     profile_path = tmp_path / "unbounded-profile.json"

@@ -289,7 +289,7 @@ def _run_and_resume(python, target, run, provider, *, tmp_path, stable_tool_head
     command = [python, "-B", "-c", LAUNCH]
     profile_args = ["--profile", str(profile)] if profile is not None else []
     process = subprocess.Popen([*command, "run", "--repo", str(target), "--run-dir", str(run),
-                                "--task", TASK, "--target", "shop/pricing.py", "--endpoint", endpoint,
+                                "--task", TASK, "--target", "shop/pricing.py", "--profile", "r2hc3", "--endpoint", endpoint,
                                 "--model", "scripted", "--test-python", sys.executable,
                                 "--max-turns", "16", *profile_args, "--quiet"],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

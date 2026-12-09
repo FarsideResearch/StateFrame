@@ -219,9 +219,13 @@ def stage_budget(stage: str) -> StageRequestBudget:
 def _lean_request_limits(
         body: Mapping[str, object], stage: str, *, exact_tokenizer: bool = False,
         source_first: bool = False, context_tokens: int | None = None,
-        meter: RequestTokenMeter | None = None,
+        meter: RequestTokenMeter | None = None, prompt_budget: int | None = None,
 ) -> tuple[int, int]:
-    """Use serialized output allocation to reserve matching prompt room."""
+    """Use serialized output allocation to reserve matching prompt room.
+
+    ``prompt_budget`` replaces the endpoint budget for one derivation (the
+    required-floor room above a frame ceiling); the context reserve still applies.
+    """
     stage_limit = min(stage_budget(stage).max_request_bytes, HARD_MAX_REQUEST_BYTES)
     calibrated = None
     if not exact_tokenizer and meter is not None:
@@ -235,7 +239,8 @@ def _lean_request_limits(
         reserve = hero_margin_for_context(context)
         if not ENDPOINT_SIZE.budget_explicit:
             reserve += hero_expected_output_for_context(expected, context)
-        prompt_tokens = max(0, min(ENDPOINT_SIZE.prompt_budget, context - reserve))
+        prompt_tokens = max(0, min(ENDPOINT_SIZE.prompt_budget if prompt_budget is None
+                                   else prompt_budget, context - reserve))
         if calibrated is not None:
             return provider_byte_limit(prompt_tokens, calibrated), prompt_tokens
         byte_limit = (min(ENDPOINT_VERIFIED_MAX_REQUEST_BYTES,

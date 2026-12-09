@@ -146,7 +146,7 @@ def test_changed_skill_refuses_resume_before_attempt_archive(tmp_path):
     with Endpoint(first_script) as endpoint:
         first = run_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Change app value",
-             "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
              "--max-turns", "1", "--skill", str(selected), "--quiet"],
             capture_output=True, text=True, env=environment(), expected_seconds=scaled(240), check=False)
@@ -180,7 +180,7 @@ def test_unchanged_skill_resume_rebuilds_loaded_body(tmp_path, first_mode, resum
         launched_after = time.time()
         runner = start_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Change app value",
-             "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
              "--max-turns", "8", "--skill", str(selected), "--quiet"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(),
@@ -264,7 +264,7 @@ def test_limit_change_requires_external_consent_with_or_without_skills(tmp_path,
     with Endpoint(calls) as endpoint:
         first = run_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Check app value",
-             "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
              "--max-turns", "1", "--shell-network", "full", "--quiet", *flags],
             capture_output=True, text=True, env=environment(), expected_seconds=scaled(240), check=False)
@@ -303,7 +303,7 @@ def test_changed_step_limit_restarts_skill_run_live(tmp_path):
     with Endpoint(calls) as endpoint:
         first = run_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Change app value",
-             "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
              "--max-turns", "1", "--skill", str(selected), "--quiet"],
             capture_output=True, text=True, env=environment(), expected_seconds=scaled(240), check=False)
@@ -384,7 +384,7 @@ def test_changed_skill_command_executable_refuses_call(tmp_path):
         url = server.stdout.readline().strip()
         runner = start_monitored(
             [PYTHON, "-m", "stateframe", "run", "--repo", str(repo), "--task", "Check command change",
-             "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
+             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run_dir),
              "--test-python", PYTHON, "--test-cmd", "python -m unittest discover -s tests -q",
              "--max-turns", "8", "--skill", str(selected), "--trust-skill-tools", "--quiet"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(),

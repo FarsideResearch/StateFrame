@@ -45,7 +45,7 @@ def test_parallel_suggest_on_first_wire(tmp_path: Path) -> None:
     })
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", "Check independent a.py and b.py against their own tests.",
-               "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+               "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                "--model", "scripted", "--run-dir", str(run),
                "--test-python", sys.executable,
                "--test-cmd", shlex.join((sys.executable, "-m", "pytest", "-q",

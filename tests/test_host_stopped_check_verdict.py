@@ -539,7 +539,7 @@ def test_stalled_check_is_model_visible_as_unresolved(tmp_path, monkeypatch):
         result = subprocess.run(
             [sys.executable, str(launcher), str(wrapper), "run", "--repo", str(repo),
              "--task", "Fix the pricing code so the tests pass.", "--run-dir", str(run_dir),
-             "--model", "scripted", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--model", "scripted", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--test-python", sys.executable, "--max-turns", "8", "--no-run-env", "--quiet"],
             env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
             capture_output=True, text=True, check=False,

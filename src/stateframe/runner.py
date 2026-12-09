@@ -1256,6 +1256,9 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
+    "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
+    "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR": (),  # whole number 1 to 4, default 2
+    "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
@@ -1539,6 +1542,14 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
                 )
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(parallelism)
+            continue
+        if name in {"STATEFRAME_LENGTH_STOP_BUDGET_FACTOR", "STATEFRAME_LENGTH_STOP_TAIL_CHARS"}:
+            low, high = (1, 4) if name.endswith("_FACTOR") else (0, 8000)
+            if not (raw.isascii() and raw.isdecimal()) or not low <= int(raw) <= high:
+                raise RunError(f"{name}={raw!r} must be a whole number from {low} to {high}")
+            if name not in engine_switches(engine_dir):
+                raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
+            chosen[name] = str(int(raw))
             continue
         if name in {"STATEFRAME_STABLE_WIRE_HEADROOM", "STATEFRAME_TESTMAKER_MAX_TOKENS"}:
             value = _positive_int(name, raw)
@@ -1880,6 +1891,10 @@ def resolve_context(profile_env: dict[str, str] | None = None, engine_dir: Path 
                f"budget derived from the {engine_size.output_tokens:,}-token output reservation"
                if raw[HERO_OUTPUT_ENV] else
                f"budget derived from slot at {DEFAULT_PROMPT_BUDGET}/{DEFAULT_CONTEXT_TOKENS}")
+        uncapped = getattr(engine_size, "uncapped_prompt_budget", None)
+        if isinstance(uncapped, int) and uncapped > budget:
+            how += (f"; the frame ceiling ({FRAME_CEILING_ENV}) lowered it from {uncapped:,} to {budget:,} "
+                    f"tokens, and a required floor above it may use that room")
         if raw[HERO_OUTPUT_ENV]:
             handed[HERO_OUTPUT_ENV] = str(engine_size.output_tokens)
         return slot, budget, how, handed
@@ -5273,7 +5288,7 @@ def candidate_digest(root: Path, *, file_digests: dict[str, str] | None = None) 
     for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=scan_error):
         here = Path(directory)
         dirnames[:] = sorted(name for name in dirnames
-                             if not workcopy._ignored(name, True) and not (here / name).is_symlink())
+                             if not workcopy._ignored(name, True, here.name) and not (here / name).is_symlink())
         for name in sorted(filenames):
             path = here / name
             if path.is_symlink() or workcopy._ignored(name, False):
@@ -5368,7 +5383,7 @@ def _configuration_carriers() -> set[str]:
     from .config.resolver import REASONING_BUDGET_CARRIERS
 
     return (set(engine_switches()) | REASONING_BUDGET_CARRIERS | set(SHELL_SETTINGS) | set(USER_ENV)
-            | set(profiles.load(profiles.DEFAULT)) | _ROUTE_CARRIERS.keys()
+            | set(profiles.load(profiles.LOCAL)) | _ROUTE_CARRIERS.keys()
             | {"REACT_STEPS", "REACT_SLOT_ID", "REACT_TEMP", "REACT_MAX_OUTPUT_TOKENS",
                "REACT_REQUEST_TIMEOUT_S", "STATEFRAME_HOME", "STATEFRAME_LOG_LEVEL",
                REQUIRED_TEST_LEDGER_ENV})

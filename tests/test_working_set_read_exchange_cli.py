@@ -237,7 +237,7 @@ def _run_reads(tmp_path, sources, steps, budget=None, *, resume_after=None, prof
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     command = [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                "--task", "Review sample.py and report whether its rows are consistent.",
-               "--endpoint", endpoint, "--model", "scripted",
+               "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
                "--run-dir", str(run), "--test-python", sys.executable,
                "--max-turns", str(len(steps)), "--no-run-env", "--quiet", "--json"]
     if profile is not None:
@@ -246,7 +246,7 @@ def _run_reads(tmp_path, sources, steps, budget=None, *, resume_after=None, prof
         if isinstance(script, PausingReadScript):
             _interrupt_read_run(command, script, run, env)
             command = [sys.executable, "-m", "stateframe", "resume", str(run),
-                       "--endpoint", endpoint, "--keep-checkpoints", "--quiet", "--json"]
+                       "--profile", "r2hc3", "--endpoint", endpoint, "--keep-checkpoints", "--quiet", "--json"]
         completed = run_monitored(command, env=env, run_dir=run, expected_seconds=180,
                                   step="read exchange")
     finally:
@@ -562,7 +562,7 @@ def test_tool_menu_over_twelve_sends(tmp_path, budget, source_lines):
     from stateframe import profiles
 
     profile = tmp_path / "profile.json"
-    settings = profiles.load(profiles.DEFAULT)
+    settings = profiles.load(profiles.LOCAL)
     settings["KERNEL_GENERATED_ARTIFACTS"] = "0"
     profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": settings}))
     sources = {path: "".join(f"# row {line:04d} " + chr(97 + index) * 108 + "\n"
@@ -819,7 +819,7 @@ def test_read_exchange_continues(tmp_path, budget, form):
         completed = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Review sample.py and report whether its rows are consistent.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(tmp_path / "run"), "--test-python", sys.executable,
              "--max-turns", str(turn_limit), "--no-run-env", "--quiet", "--json", *check],
             env=env, run_dir=tmp_path / "run", expected_seconds=120, step="continued read exchange",

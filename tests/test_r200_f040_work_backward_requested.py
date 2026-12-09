@@ -161,7 +161,7 @@ def test_f040_work_backward_requested_switch_defaults_off(monkeypatch):
 
     monkeypatch.delenv(SWITCH, raising=False)
     assert not outcome_milestones_enabled()
-    assert SWITCH not in profiles.load(profiles.DEFAULT)
+    assert SWITCH not in profiles.load(profiles.LOCAL)
     assert runner.OPT_IN_SWITCHES[SWITCH] == ("off", "on")
     assert SWITCH not in runner.resolve_opt_in_switches()
     for setting in ("off", "on"):

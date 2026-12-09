@@ -26,7 +26,7 @@ from typing import Callable, Collection, Iterator, Mapping
 
 from . import _startup_optimization_enabled
 from .engine.kernel_edit_merge import ConflictHunk, MergeApplied, MergeConflict, merge_texts
-from .engine.kernel_secret_paths import SECRET_DIRS, is_secret_file
+from .engine.kernel_secret_paths import SECRET_DIRS, is_secret_dir, is_secret_file
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = _READ_FLAGS | os.O_DIRECTORY
@@ -183,7 +183,7 @@ def _copy_bytes(original: Path, max_file_bytes: int) -> int:
     for directory, dirnames, filenames in os.walk(original, followlinks=False):
         here = Path(directory)
         dirnames[:] = [name for name in dirnames
-                       if not _copy_ignored(name, True) and not (here / name).is_symlink()]
+                       if not _copy_ignored(name, True, here.name) and not (here / name).is_symlink()]
         for name in filenames:
             if _copy_ignored(name, False):
                 continue
@@ -478,25 +478,31 @@ def copy_tree_checked(source: Path, destination: Path, *, work: WorkCopy | None 
         raise
 
 
-def _ignored(name: str, is_dir: bool) -> bool:
+def _ignored(name: str, is_dir: bool, parent: str = "") -> bool:
+    """Copy exclusion for one name; `parent` is its directory's name so (.config, gcloud) style stores match."""
     if not name.isascii():
         try:
             name.encode("utf-8")
         except UnicodeEncodeError:
             return True  # not valid UTF-8: no request, journal or patch can name it
     if is_dir:
-        return name in IGNORE_DIRS or name.casefold() in SECRET_DIRS or name.endswith(".egg-info")
+        return name in IGNORE_DIRS or is_secret_dir(name, parent) or name.endswith(".egg-info")
     return is_secret_file(name) or any(fnmatch.fnmatch(name, pattern) for pattern in IGNORE_GLOBS)
 
 
 _copy_ignored = _ignored
 
 
+def dirs_ignored(parts) -> bool:
+    """True when any directory component (each judged with its parent's name) is excluded."""
+    return any(_ignored(part, True, parts[i - 1] if i else "") for i, part in enumerate(parts))
+
+
 def frame_source_path_allowed(path: str) -> bool:
     """Use the copy's exclusion rules for source added after the copy was made."""
     parts = path.split("/") if isinstance(path, str) else []
     return bool(parts and all(part not in {"", ".", ".."} for part in parts)
-                and not any(_ignored(part, True) for part in parts[:-1])
+                and not dirs_ignored(parts[:-1])
                 and not _ignored(parts[-1], False))
 
 
@@ -544,7 +550,7 @@ def _walk_source(
             except OSError as error:
                 onerror(path, error)
                 continue
-            children = sorted(name for name in children if not _ignored(name, True))
+            children = sorted(name for name in children if not _ignored(name, True, path.name))
             yield path, sorted(files), fd
             pending.extend((path / name, fd) for name in reversed(children))
     finally:
@@ -682,7 +688,7 @@ def changed_files(work: WorkCopy) -> dict[str, str]:
     for directory, dirnames, filenames in os.walk(work.copy, followlinks=False, onerror=scan_error):
         here = Path(directory)
         dirnames[:] = sorted(name for name in dirnames
-                             if not _ignored(name, True) and not (here / name).is_symlink())
+                             if not _ignored(name, True, here.name) and not (here / name).is_symlink())
         for name in sorted(filenames):
             path = here / name
             if path.is_symlink() or _ignored(name, False):
@@ -823,7 +829,7 @@ def apply_files(work: WorkCopy, files: dict[str, bytes | None], *, declared: set
         if rel not in declared and rel in work.baseline:
             continue
         # Test/tool litter (caches, bytecode, junk) is never product output, even if the engine captured it.
-        if any(_ignored(part, True) for part in Path(rel).parts[:-1]) or _ignored(Path(rel).name, False):
+        if dirs_ignored(Path(rel).parts[:-1]) or _ignored(Path(rel).name, False):
             continue
         try:
             with _parent_fd(work.copy, rel) as parent:

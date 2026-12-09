@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from stateframe.profiles import DEFAULT as DEFAULT_PROFILE
+from stateframe.profiles import LOCAL as DEFAULT_PROFILE
 from stateframe.scripted_endpoint import Script, serve
 from _timeouts import scaled
 from engine_run import start_monitored
@@ -140,7 +140,7 @@ def _run(
         str(repo),
         "--task",
         "Change VALUE from one to three and verify the test.",
-        "--endpoint",
+        "--profile", "r2hc3", "--endpoint",
         f"http://127.0.0.1:{server.server_port}/v1",
         "--model",
         "scripted",
@@ -219,7 +219,7 @@ def test_prompt_submit_refusal_exits_two_without_starting_child(tmp_path):
         str(repo),
         "--task",
         "Do not start until the review is complete.",
-        "--endpoint",
+        "--profile", "r2hc3", "--endpoint",
         f"http://127.0.0.1:{server.server_port}/v1",
         "--model",
         "scripted",

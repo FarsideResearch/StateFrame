@@ -41,7 +41,7 @@ def test_prebuilt_run_without_step_limit_submits(tmp_path):
         run = tmp_path / "run"
         result = subprocess.run([sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", task,
                                  "--test-cmd", test_cmd, "--test-python", sys.executable,
-                                 "--mutations", "prebuilt", "--endpoint", url, "--model", "scripted",
+                                 "--mutations", "prebuilt", "--profile", "r2hc3", "--endpoint", url, "--model", "scripted",
                                  "--run-dir", str(run), "--quiet"],
                                 env=environment, capture_output=True, text=True, timeout=600)
         summary = json.loads((run / "summary.json").read_text())

@@ -232,7 +232,7 @@ def _communicate(process, *, step, timeout):
 def _run_command(launcher, repo, run, endpoint, bundle):
     return [sys.executable, "-B", str(launcher), "run", "--repo", str(repo),
             "--run-dir", str(run), "--task", "Check the rendered bar chart and keep the export verified.",
-            "--model", "scripted", "--endpoint", endpoint, "--test-python", sys.executable,
+            "--model", "scripted", "--profile", "r2hc3", "--endpoint", endpoint, "--test-python", sys.executable,
             "--no-run-env", "--quiet", *(["--hooks", str(bundle)] if bundle else [])]
 
 
@@ -383,7 +383,7 @@ def test_f070_off_request_bytes_match_base_with_ordinary_hook_output(
 
 @pytest.mark.host_sandbox
 def test_f070_off_preserves_default_clearing_lines(tmp_path, tmp_path_factory):
-    assert profiles.load(profiles.DEFAULT)["STATEFRAME_JIT_CLEARING_LINES"] == "on"
+    assert profiles.load(profiles.LOCAL)["STATEFRAME_JIT_CLEARING_LINES"] == "on"
     repo, _ = _fixture(tmp_path)
     base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
     run = tmp_path / "run"
@@ -399,7 +399,7 @@ def test_f070_off_preserves_default_clearing_lines(tmp_path, tmp_path_factory):
 def test_f070_turn_captions_central_switch_defaults_off(tmp_path, monkeypatch):
     monkeypatch.delenv(SWITCH, raising=False)
     assert SWITCH in runner.OPT_IN_SWITCHES and SWITCH in runner.engine_switches()
-    assert SWITCH not in profiles.load(profiles.DEFAULT)
+    assert SWITCH not in profiles.load(profiles.LOCAL)
     assert SWITCH not in runner.resolve_opt_in_switches()
     repo, bundle = _fixture(tmp_path)
     hooks = load_hook_files([bundle], shell_network="none", repo=repo)
