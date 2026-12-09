@@ -244,17 +244,23 @@ def compose_final_user_message(
     extra = list(additions)
     if any(not isinstance(content, str) for content in extra):
         raise FinalMessageError("volatile additions must be text")
-    if greenfact_text and any(greenfact_text in content for content in extra):
+    # A non-empty greenfact_text enables handling of every GREENFACT variant (one is chosen per request).
+    if greenfact_text:
+        from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix
+        variants = GREENFACT_TEXTS
+    else:
+        variants = ()
+    if any(text in content for text in variants for content in extra):
         raise FinalMessageError("GREENFACT cannot be duplicated by a volatile addition")
-    green_occurrences = sum(content.count(greenfact_text) for content in contents) if greenfact_text else 0
+    green_occurrences = sum(content.count(text) for text in variants for content in contents)
     greenfact = ""
     if green_occurrences:
-        suffix_indexes = [index for index, content in enumerate(contents) if content.endswith(greenfact_text)]
+        suffix_indexes = [index for index, content in enumerate(contents) if greenfact_suffix(content)]
         if green_occurrences != 1 or len(suffix_indexes) != 1:
             raise FinalMessageError("GREENFACT must be a unique exact suffix of one current V message")
         index = suffix_indexes[0]
-        contents[index] = contents[index][:-len(greenfact_text)]
-        greenfact = greenfact_text
+        greenfact = greenfact_suffix(contents[index])
+        contents[index] = contents[index][:-len(greenfact)]
     contents = _deduplicate_authority_pin(contents, extra)
     final_content = "\n\n".join([*contents, *extra]) + greenfact
     output = copy.deepcopy(body)

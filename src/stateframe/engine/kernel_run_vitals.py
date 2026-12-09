@@ -126,11 +126,11 @@ def _greenfact_suffix_present(payload: object) -> bool:
     messages = body.get("messages") if body is not None else None
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)):
         return False
-    from kernel_greenfact import GREENFACT_TEXT
+    from kernel_greenfact import greenfact_suffix
     for message in reversed(messages):
         if isinstance(message, Mapping) and message.get("role") == "user":
             content = message.get("content")
-            return isinstance(content, str) and content.endswith(GREENFACT_TEXT)
+            return isinstance(content, str) and bool(greenfact_suffix(content))
     return False
 
 

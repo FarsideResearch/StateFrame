@@ -462,7 +462,7 @@ def _cacheable_frame_content(original: str, cacheable: object) -> str:
 
 def _project_final_cache_layout(body):
     from kernel_cache_layout_view import FINAL_LAYOUT_NAME, semantic_messages
-    from kernel_greenfact import GREENFACT_TEXT
+    from kernel_greenfact import greenfact_suffix
     from kernel_stateframe_framefit5 import VOLATILE_TAIL_MARKER, _validated_exchange_and_volatile_tail
     from kernel_stateframe_page_log import _partition_authority, _payload_has_authority_keys
     from kernel_stateframe_final_message import AUTHORITY_OVERLAY_HEADER
@@ -521,7 +521,7 @@ def _project_final_cache_layout(body):
     original = final.get("content")
     if not isinstance(original, str) or not original.startswith(VOLATILE_TAIL_MARKER):
         raise ValueError("final cache layout lost the volatile tail")
-    green = GREENFACT_TEXT if original.endswith(GREENFACT_TEXT) else ""
+    green = greenfact_suffix(original)
     prefix = original[:-len(green)] if green else original
     if AUTHORITY_OVERLAY_HEADER in prefix or "[CONTINUATION LIMITS |" in prefix:
         raise ValueError("final cache layout has duplicate authority text")
