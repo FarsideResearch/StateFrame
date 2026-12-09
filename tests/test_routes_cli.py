@@ -435,7 +435,7 @@ def test_resume_refuses_recorded_extra_env_tokenizer_before_route_probes(tmp_pat
     (repo / "test_app.py").write_text("from app import value\ndef test_value(): assert value == 1\n")
     options = runner.RunOptions(
         repo=repo, task="task", endpoint=Endpoint(default, "base"), run_dir=tmp_path / "run",
-        route_cli=[f"read.endpoint={small}", "read.model=small"],
+        profile="r2hc3", route_cli=[f"read.endpoint={small}", "read.model=small"],
         extra_env={"LLAMA_CPP_TOKENIZE_URL": default + "/tokenize"},
     )
     options._routes = runner._resolve_routes(options)
@@ -830,7 +830,8 @@ def test_resume_run_skips_unproven_pending_across_endpoint_moves_and_refusal(tmp
         (repo / "test_app.py").write_text("from app import value\ndef test_value(): assert value == 1\n")
         run = tmp_path / "run"
         options = runner.RunOptions(repo=repo, task="Inspect app.py", endpoint=Endpoint(default, "base"),
-                                    run_dir=run, route_cli=[f"read.endpoint={original}", "read.model=small"])
+                                    run_dir=run, profile="r2hc3",
+                                    route_cli=[f"read.endpoint={original}", "read.model=small"])
         runner._probe_routes(options, lambda *_: None)
         runner.prepare(options)
 
@@ -960,7 +961,8 @@ def test_three_resumes_skip_unproven_pending_through_chained_endpoint_and_model_
         (repo / "test_app.py").write_text("from app import value\ndef test_value(): assert value == 1\n")
         run = tmp_path / "run"
         options = runner.RunOptions(repo=repo, task="Inspect app.py", endpoint=Endpoint(default, "base"),
-                                    run_dir=run, route_cli=[f"read.endpoint={original}", "read.model=small"])
+                                    run_dir=run, profile="r2hc3",
+                                    route_cli=[f"read.endpoint={original}", "read.model=small"])
         runner._probe_routes(options, lambda *_: None)
         runner.prepare(options)
         physical = kernel_bounded_http.request_bytes
@@ -1046,7 +1048,7 @@ def test_unrouted_resume_never_prints_skipped_check(tmp_path, servers, monkeypat
     (repo / "test_app.py").write_text("from app import value\ndef test_value(): assert value == 1\n")
     run = tmp_path / "run"
     runner.prepare(runner.RunOptions(repo=repo, task="Inspect app.py", endpoint=Endpoint(default, "base"),
-                                     run_dir=run))
+                                     run_dir=run, profile="r2hc3"))
     monkeypatch.setattr(runner, "_execute", lambda *_args: {"result": "INTERRUPTED"})
     printed = []
     runner.resume_run(run, printer=printed.append)
