@@ -826,3 +826,87 @@ def test_symlink_restore_without_saved_target_names_the_path(tmp_path):
     after = scan(root, exclude=lambda _: False)
     with pytest.raises(EffectError, match="pytest-current"):
         reconcile(root, before, after, _deny_all(), empty, None)
+
+
+def test_restored_link_text_is_byte_exact_relative_form(tmp_path):
+    root = tmp_path / "workspace"
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "x").write_text("x", encoding="ascii")
+    os.symlink("../../x", root / "a" / "b" / "up")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (root / "a" / "b" / "up").unlink()
+    os.symlink("/abs/elsewhere", root / "a" / "b" / "up")
+    after = scan(root, exclude=lambda _: False)
+    reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(root / "a" / "b" / "up") == "../../x"
+    assert os.fsencode(os.readlink(root / "a" / "b" / "up")) == b"../../x"
+
+
+def test_restore_never_follows_current_link_to_outside_target(tmp_path):
+    root, base = _symlink_workspace(tmp_path)
+    (base / "plain.txt").write_text("orig", encoding="ascii")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.txt").write_text("external", encoding="ascii")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (base / "pytest-current").unlink()
+    os.symlink(outside, base / "pytest-current")
+    (base / "plain.txt").unlink()
+    os.symlink(outside / "victim.txt", base / "plain.txt")
+    after = scan(root, exclude=lambda _: False)
+    reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(base / "pytest-current") == "pytest-0"
+    assert not (base / "plain.txt").is_symlink()
+    assert (base / "plain.txt").read_text(encoding="ascii") == "orig"
+    assert sorted(p.name for p in outside.iterdir()) == ["victim.txt"]
+    assert (outside / "victim.txt").read_text(encoding="ascii") == "external"
+
+
+def test_precall_escaping_link_is_restored_as_is(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    os.symlink("../../outside-thing", root / "esc")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (root / "esc").unlink()
+    after = scan(root, exclude=lambda _: False)
+    reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(root / "esc") == "../../outside-thing"
+
+
+def test_escaping_link_with_mismatched_store_bytes_is_refused(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    os.symlink("safe", root / "esc")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    # The saved bytes for this digest are replaced by an escaping target.
+    saved = store._path(before["esc"].digest)
+    os.chmod(saved, 0o644)
+    saved.write_bytes(b"/etc")
+    (root / "esc").unlink()
+    after = scan(root, exclude=lambda _: False)
+    with pytest.raises(EffectError):
+        reconcile(root, before, after, _deny_all(), store, None)
+    assert not os.path.lexists(root / "esc")
+
+
+def test_precall_link_swapped_for_populated_directory_is_fully_removed(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, root / "slot")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (root / "slot").unlink()
+    (root / "slot" / "deep").mkdir(parents=True)
+    (root / "slot" / "f.txt").write_text("1", encoding="ascii")
+    (root / "slot" / "deep" / "g.txt").write_text("2", encoding="ascii")
+    after = scan(root, exclude=lambda _: False)
+    reconcile(root, before, after, _deny_all(), store, None)
+    assert (root / "slot").is_symlink()
+    assert os.readlink(root / "slot") == str(outside)
+    assert list(outside.iterdir()) == []
