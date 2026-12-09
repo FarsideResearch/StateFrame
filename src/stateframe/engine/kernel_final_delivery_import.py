@@ -1022,6 +1022,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if outcome.get("status") == "passed":
         state["latest_failure"] = None
         state["notice_delivered"] = False
+        state["notice_pending"] = None
         state.pop("terminal_restore", None)
         _capture_checkpoint(runtime, state, record)
         return
