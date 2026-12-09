@@ -98,12 +98,13 @@ def test_run_sandboxed_timeout_removes_copy(container):
 
 
 def test_container_env_scrubs_credentials_and_keeps_tool_caches(container, tmp_path):
-    cache = tmp_path / "cache"
-    env = {**os.environ, "OPENAI_API_KEY": "sk-test", "XDG_CACHE_HOME": str(cache)}
+    cache = tmp_path / "pipcache"
+    cache.mkdir()
+    env = {**os.environ, "OPENAI_API_KEY": "sk-test", "PIP_CACHE_DIR": str(cache)}
     _command, clean = kernel_test_isolation.isolated_command(
         ["true"], container, env, readonly_workspace=False)
     assert "OPENAI_API_KEY" not in clean
-    assert clean["XDG_CACHE_HOME"] == str(cache)
+    assert clean["PIP_CACHE_DIR"] == str(cache.resolve())
     assert clean["HOME"] == str(container.resolve() / ".test-tmp")
 
 
