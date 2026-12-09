@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.9 (2026-12-09)
 
 - Fixed: with the final-delivery import check on and a response turn limit, a failing or hung import on the last turn journaled a `final_delivery_import_repair_turn` for a turn that could never run (for example `repair_step=2` under `--max-turns 2`). The repair-turn guard compared response steps with the tool-call cap; it now uses the response limit under a response budget. The red notice itself and request bytes are unchanged.
 - Fixed: on a heavily loaded host a run could end with `ShellCleanupFailed` ("supervisor did not answer within ...") although the sandbox supervisor was still working. Supervisor replies, control-channel close and engine teardown now wait while the supervisor or engine shows progress and fail only after a window with none; a user-requested stop keeps its fixed limit.
