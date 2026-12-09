@@ -45,7 +45,8 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the change. Never relax the byte comparison instead.
 # - The live released-vs-candidate comparison applies _INTENDED_WIRE_CHANGES to the released
 #   side only: one commit-cited row per intended change, each row must match at least once, and
-#   the list is cleared whenever the pin moves.
+#   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
+#   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
 _OFF_RELEASE_VERSION = "0.12.8"
 _OFF_RELEASE_COMMIT = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
@@ -59,6 +60,51 @@ _INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
     # 87560503: the front-door contract notice points at the task instead of restating it.
     ("87560503", re.compile(rb"(\[contract\] PROCEED: goal=)[^;]*;"), rb"\1the task above;"),
 )
+
+
+# Intended run-spec changes since the pinned release, applied to the released spec only when it is
+# compared with the candidate's. A "removed" row drops the named keys wherever they occur in the
+# released spec; an "added" row copies the candidate's value for the named keys into the released
+# spec at the same place. Each row names its commit and must match at least once; clear the list
+# whenever the pin moves to a newer release.
+_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = (
+    # ee3ef58b: deleted the plan-observation, spec-obligations and convergence-observer settings.
+    ("ee3ef58b", "removed", frozenset({
+        "plan_observation_reasoning_budget_tokens", "estimate_planning_evidence_value",
+        "spec_obligations", "convergence_observer", "convergence_observer_n"})),
+    # 493e3fea: streamed hosted requests end a dead stream on an idle gap.
+    ("493e3fea", "added", frozenset({"remote_idle_gap_s"})),
+)
+
+
+def _apply_intended_spec_changes(released: dict, candidate: dict) -> dict:
+    """Return the released spec with the intended changes applied; fail on a stale row."""
+    used = {commit: 0 for commit, _, _ in _INTENDED_SPEC_CHANGES}
+
+    def walk(old: object, new: object) -> object:
+        if not isinstance(old, dict):
+            return old
+        out = {}
+        for key, value in old.items():
+            dropped = [c for c, kind, keys in _INTENDED_SPEC_CHANGES if kind == "removed" and key in keys]
+            if dropped:
+                for commit in dropped:
+                    used[commit] += 1
+                continue
+            out[key] = walk(value, new.get(key) if isinstance(new, dict) else None)
+        if isinstance(new, dict):
+            for commit, kind, keys in _INTENDED_SPEC_CHANGES:
+                for key in keys:
+                    if kind == "added" and key in new and key not in out:
+                        out[key] = new[key]
+                        used[commit] += 1
+        return out
+
+    result = walk(released, candidate)
+    stale = sorted(commit for commit, count in used.items() if not count)
+    assert not stale, f"intended run-spec change rows never matched: {stale}"
+    assert isinstance(result, dict)
+    return result
 
 
 def _apply_intended_wire_changes(run_dir: Path, out_dir: Path) -> Path:
@@ -2219,6 +2265,7 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     expected_spec = {**old_spec_a, "engine_source": candidate_build,
                      "environment": expected_environment, "environment_sources": expected_sources,
                      "provider_capabilities": expected_capabilities}
+    expected_spec = _apply_intended_spec_changes(expected_spec, new_spec)
     _assert_default_off_spec_parity(expected_spec, new_spec, old_a, endpoint_a, new_run, new_endpoint)
 
     planted_extra = {**new_spec, "planted_unexpected_spec_key": "must fail parity"}
@@ -2268,3 +2315,12 @@ def test_intended_wire_changes_rewrite_released_side_and_refuse_stale_rows(tmp_p
     (released / "0001.request.json").write_bytes(b'{"c": "no notice"}')
     with pytest.raises(AssertionError, match="87560503"):
         _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out2")
+
+
+def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows():
+    released = {"reasoning_budgets": {"plan_observation_reasoning_budget_tokens": 4, "plain": 1},
+                "settings": {"remote": {}}}
+    candidate = {"reasoning_budgets": {"plain": 1}, "settings": {"remote": {"remote_idle_gap_s": 120}}}
+    assert _apply_intended_spec_changes(released, candidate) == candidate
+    with pytest.raises(AssertionError, match="ee3ef58b"):
+        _apply_intended_spec_changes({"settings": {"remote": {}}}, candidate)
