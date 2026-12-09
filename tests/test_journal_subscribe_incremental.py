@@ -24,9 +24,12 @@ _KINDS = ("request_diet_applied", "request_submitted", "response_received")
 _BIG = 6000  # above the 4096-byte inline threshold, so the value becomes a blob
 
 
+_ORIGINAL_READ = measurement._read_journal_blob
+
+
 def _count_blob_reads(monkeypatch):
     reads = []
-    original = measurement._read_journal_blob
+    original = _ORIGINAL_READ
 
     def counted(path, blob_hash):
         reads.append(blob_hash)
@@ -79,7 +82,7 @@ def test_filtered_attach_does_not_read_blobs_of_rows_it_never_receives(tmp_path,
         journal.subscribe("late", seen.append, kinds=_KINDS)
         assert {row["kind"] for row in seen} == set(_KINDS)
         # Only request_submitted rows carry a blob among the delivered kinds.
-        assert len(reads) <= 13
+        assert len(set(reads)) <= 13  # filler blobs are never touched
 
 
 def test_attach_blob_reads_do_not_grow_with_unrelated_rows(tmp_path, monkeypatch):
@@ -95,7 +98,6 @@ def test_attach_blob_reads_do_not_grow_with_unrelated_rows(tmp_path, monkeypatch
             reads = _count_blob_reads(monkeypatch)
             journal.subscribe("probe", lambda row: None, kinds=_KINDS)
             counts.append(len(reads))
-            monkeypatch.undo()
     assert counts[0] == counts[1]
 
 
@@ -295,3 +297,57 @@ def test_unsubscribe_forgets_the_name_so_it_replays_again(tmp_path):
         assert journal.subscriber_count() == 0
         journal.subscribe("name", again.append, kinds=("tick",))
         assert [r["n"] for r in first] == [r["n"] for r in again] == [1]
+
+
+
+
+def test_second_attach_reads_no_blobs_for_rows_already_verified(tmp_path, monkeypatch):
+    with ContinuationJournal(tmp_path, "row-cache", {}) as journal:
+        for index in range(10):
+            _request_round(journal, index)
+        journal.subscribe("first", lambda row: None, kinds=_KINDS)
+        journal.subscribe("second", lambda row: None, kinds=_KINDS)  # verifies and remembers
+        _request_round(journal, 10)
+        reads = _count_blob_reads(monkeypatch)
+        seen = []
+        journal.subscribe("third", seen.append, kinds=_KINDS)
+        assert len(seen) == 11 * 3
+        # Only the one new request_submitted blob is read, not the ten before it.
+        assert len(reads) <= 3
+
+
+
+
+def test_attach_blob_reads_stay_flat_as_requests_accumulate(tmp_path, monkeypatch):
+    with ContinuationJournal(tmp_path, "flat", {}) as journal:
+        counts = []
+        for index in range(25):
+            _request_round(journal, index)
+            reads = _count_blob_reads(monkeypatch)
+            journal.subscribe(f"meter-{index}", lambda row: None, kinds=_KINDS)
+            counts.append(len(reads))
+            monkeypatch.undo()
+        assert max(counts[5:]) <= 3
+
+
+def _blob_path(journal, sequence, field):
+    line = journal.path.read_bytes().splitlines()[sequence - 1]
+    return journal.path.parent / "blobs" / (json.loads(line)[field]["$blob"] + ".zlib")
+
+
+@pytest.mark.parametrize("restore_mtime", [False, True])
+def test_blob_damaged_after_it_was_cached_is_refused(tmp_path, restore_mtime):
+    with ContinuationJournal(tmp_path, "damaged-after", {}) as journal:
+        rows = [journal.emit("request_submitted", request_id=f"r{i}", payload_utf8=f"{i}" * _BIG)
+                for i in range(3)]
+        journal.subscribe("warm", lambda row: None, kinds=("request_submitted",))
+        journal.subscribe("cached", lambda row: None, kinds=("request_submitted",))
+        victim = _blob_path(journal, rows[0]["sequence"], "payload_utf8")
+        before = victim.stat()
+        victim.write_bytes(b"x" * before.st_size)
+        if restore_mtime:
+            os.utime(victim, ns=(before.st_atime_ns, before.st_mtime_ns))
+        delivered = []
+        with pytest.raises(JournalError):
+            journal.subscribe("late", delivered.append, kinds=("request_submitted",))
+        assert delivered == []

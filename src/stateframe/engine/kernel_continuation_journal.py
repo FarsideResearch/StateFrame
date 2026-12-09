@@ -32,6 +32,7 @@ from pathlib import Path
 
 from kernel_continuation_menu_authority import EDIT_TOOLS
 
+import kernel_measurement
 from kernel_measurement import (
     AuditJournal, HostSpanRecorder, JOURNAL_BLOB_THRESHOLD_BYTES, canonical_bytes, digest,
     externalize_journal_fields, startup_pilot_enabled, profile_host_span, profiled_journal_span,
@@ -44,6 +45,7 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 MEMBOUND_ENV = "SF_LAB_RECORD_CACHE"
 RECORD_CACHE_LIMIT = 2048
 RECORD_CACHE_BYTE_LIMIT = 512 * 1024
+REPLAY_ROW_CACHE_BYTE_LIMIT = 64 * 1024 * 1024
 RECORD_SUFFIX_CACHE_LIMIT = 16
 RECORD_SUFFIX_CACHE_BYTE_LIMIT = 1024 * 1024
 MAX_FRAMEFIT_RECEIPT_RECORDS = 1024
@@ -819,13 +821,18 @@ class _ReplayIndex:
     data: never checkpointed, rebuilt by the first replay after a restore.
     """
 
-    __slots__ = ("through", "size", "digest", "kinds")
+    __slots__ = ("through", "size", "digest", "kinds", "rows", "row_bytes")
 
     def __init__(self) -> None:
         self.through = 0
         self.size = 0
         self.digest = hashlib.sha256(b"").digest()
         self.kinds: dict[str, list[int]] = {}
+        # sequence -> (hydrated row, blob file signatures, logical bytes). A row is
+        # only reused while its line is inside the re-proven prefix and every blob
+        # file it depends on still has the stat identity it had when verified.
+        self.rows: OrderedDict[int, tuple[dict, tuple, int]] = OrderedDict()
+        self.row_bytes = 0
 
 
 @dataclass(frozen=True)
@@ -2475,18 +2482,91 @@ class ContinuationJournal(AuditJournal):
     def _replay_rows(self, sequences: Sequence[int]) -> Iterator[dict]:
         """Hydrate only the planned rows.
 
-        Every delivered row is checked against its stored line and blobs on disk,
-        as the full pass did. A row still in the live suffix is then delivered in
-        its published key order, matching what ranged replay hands out.
+        Every delivered row is checked against its stored line and blobs, as the
+        full pass did: a row verified by an earlier replay is reused only while the
+        proven prefix still covers its line and each blob file keeps the stat
+        identity it had when verified, otherwise it is read and verified again. A
+        row still in the live suffix is then delivered in its published key order,
+        matching what ranged replay hands out.
         """
+        index = self.__dict__.get("_replay_index")
         for sequence in sequences:
             self.assert_owner()
-            verified = next(self._indexed_records(sequence, sequence))
+            entry = index.rows.get(sequence) if index is not None else None
+            if entry is not None and self._replay_blobs_current(entry[1]):
+                index.rows.move_to_end(sequence)
+                verified = entry[0]
+            else:
+                if entry is not None:
+                    index.row_bytes -= index.rows.pop(sequence)[2]
+                verified = next(self._indexed_records(sequence, sequence))
+                if index is not None:
+                    self._remember_replay_row(index, sequence, verified)
             cache_start = getattr(self, "_record_cache_start", 0)
             if cache_start + len(self._record_cache) == self._sequence and sequence > cache_start:
                 yield self._record_cache[sequence - 1 - cache_start]
             else:
                 yield verified
+
+    @staticmethod
+    def _blob_hashes(value: object, found: set[str]) -> None:
+        if isinstance(value, dict):
+            reference = value.get("$blob")
+            if isinstance(reference, str) and len(value) == 2:
+                found.add(reference)
+                return
+            for item in value.values():
+                ContinuationJournal._blob_hashes(item, found)
+        elif isinstance(value, list):
+            for item in value:
+                ContinuationJournal._blob_hashes(item, found)
+
+    def _blob_signature(self, hashes: Iterable[str]) -> tuple | None:
+        """Stat identity (incl. ctime, which a writer cannot set) of loose blob files."""
+        blob_dir = self.path.parent / "blobs"
+        signature = []
+        for blob_hash in sorted(hashes):
+            try:
+                info = os.lstat(blob_dir / f"{blob_hash}.zlib")
+            except OSError:
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            signature.append((blob_hash, info.st_ino, info.st_size,
+                              info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(signature)
+
+    def _replay_blobs_current(self, signature: tuple) -> bool:
+        return not signature or self._blob_signature(
+            [item[0] for item in signature]) == signature
+
+    def _remember_replay_row(self, index: _ReplayIndex, sequence: int, row: dict) -> None:
+        """Keep a verified row whose blobs (nested ones included) are all loose files."""
+        try:
+            start = self._record_offsets[sequence - 1]
+            end = (self._record_offsets[sequence] if sequence < self._sequence else self._size)
+            envelope = json.loads(os.pread(self._fd, end - start, start))
+            pending: set[str] = set()
+            self._blob_hashes(envelope, pending)
+            closure: set[str] = set()
+            size = end - start
+            while pending:
+                blob_hash = pending.pop()
+                if blob_hash in closure:
+                    continue
+                closure.add(blob_hash)
+                encoded = kernel_measurement._read_journal_blob(self.path, blob_hash)
+                size += len(encoded)
+                self._blob_hashes(json.loads(encoded), pending)
+            signature = self._blob_signature(closure)
+        except (OSError, ValueError):
+            return
+        if signature is None or size > REPLAY_ROW_CACHE_BYTE_LIMIT:
+            return
+        index.rows[sequence] = (row, signature, size)
+        index.row_bytes += size
+        while index.row_bytes > REPLAY_ROW_CACHE_BYTE_LIMIT:
+            index.row_bytes -= index.rows.popitem(last=False)[1][2]
 
     def _hydrate_record(self, line: bytes, envelope: dict, blob_cache: dict) -> dict:
         # The caller has independently verified these exact stored bytes.
