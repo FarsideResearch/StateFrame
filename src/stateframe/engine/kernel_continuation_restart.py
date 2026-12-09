@@ -625,7 +625,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         bestofn_winner_applied bind_quantity_execution bind_quantity_receipt bind_quantity_request
         boot_read_offered boundary_check_bound boundary_check_dispute boundary_compiler_error
         boundary_contract_cell_bound boundary_contract_recovery_finished boundary_contract_recovery_reprepared
-        boundary_contract_recovery_started boundary_field_rejected boundary_nonjson_value_tagged
+        boundary_contract_recovery_started boundary_contract_reused boundary_field_rejected boundary_nonjson_value_tagged
         boundary_recovery_final_source_menu_checked boundary_recovery_menu_conflict boundary_recovery_terminal
         guaranteed_floor_recovery
         bounded_locate_fired branch_failed branch_finished branch_started budget_configured budget_failure
@@ -809,7 +809,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         provider_boundary_contract_asserted provider_boundary_contract_decided provider_boundary_contract_error
         provider_capability_refused provider_dialect provider_feature_degraded provider_malformed_response
         provider_queue_wait provider_rate_limited provider_request_timeout provider_transport_retry
-        provider_transport_retry_aborted provider_validate_reuse_shadow_mismatch
+        provider_transport_retry_aborted
         ps_counterexamples_fired ps_invariants_fired ps_minimize_fired ps_minimize_rejected ps_minimize_skipped
         ps_router_fired public_probe_executed public_probe_quarantined public_probe_rerun_unavailable
         public_probe_reviewed public_probe_validity public_review_admission public_review_advice_selected
