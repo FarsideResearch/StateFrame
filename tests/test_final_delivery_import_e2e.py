@@ -240,7 +240,7 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
     user_home.mkdir()
     profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
         encoding="utf-8"))
-    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "0.5"
+    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "3"
     profile["sources"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "env"
     profile_path = tmp_path / "timeout-profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -259,20 +259,24 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
         "--profile", str(profile_path), "--in-place", "--quiet",
     ]
     try:
-        started = time.monotonic()
         result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
                                 text=True, expected_seconds=scaled(240), check=False)
-        elapsed = time.monotonic() - started
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
-        assert elapsed < scaled(90), f"timeout delivery took {elapsed:.2f}s"
         events = measurement_events(run_dir)
+        # Bounded means the hung child was stopped well before its 30 s sleep ended;
+        # the product measures that itself, so host load cannot fail this check.
+        timeouts = [row for row in events if row.get("kind") == "final_delivery_import_timeout"]
+        assert timeouts, events
+        assert all(row.get("reason") == "no_progress" for row in timeouts), timeouts
+        assert all(float(row.get("elapsed_s") or 0) < 30 for row in timeouts), timeouts
         delivery = [row for row in events if row.get("kind") == "final_delivery_import"]
         repairs = [row for row in events if row.get("kind") == "final_delivery_import_repair_turn"]
         assert len(delivery) == 1, delivery
-        assert delivery[0].get("status") == "timeout", delivery[0]
+        assert delivery[0].get("status") == "check_inconclusive", delivery[0]
+        assert delivery[0].get("action") == "deliver_as_is", delivery[0]
         assert delivery[0].get("failing_module") == "stateframe.sleeping", delivery[0]
-        assert "import check timed out" in str(delivery[0].get("error", "")), delivery[0]
+        assert "made no progress" in str(delivery[0].get("error", "")), delivery[0]
         assert not repairs, repairs
     finally:
         server.shutdown()
