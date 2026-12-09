@@ -947,6 +947,26 @@ def remote_silence_cap_seconds() -> float | None:
     return seconds
 
 
+REMOTE_IDLE_GAP_ENV = "STATEFRAME_REMOTE_IDLE_GAP_S"
+DEFAULT_REMOTE_IDLE_GAP_SECONDS = 120.0
+
+
+def remote_idle_gap_seconds() -> float:
+    """Idle gap that ends a streamed hosted reply: no SSE frame or keepalive for this long.
+
+    It replaces the remote silence cap for streamed requests. A live provider sends tokens or
+    keepalives continuously, so a long generation is never cut; only a dead stream goes silent.
+    """
+    raw = os.environ.get(REMOTE_IDLE_GAP_ENV, str(DEFAULT_REMOTE_IDLE_GAP_SECONDS))
+    try:
+        seconds = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{REMOTE_IDLE_GAP_ENV} must be finite and positive") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{REMOTE_IDLE_GAP_ENV} must be finite and positive")
+    return seconds
+
+
 def ttft_retry_budget_enabled() -> bool:
     """Keep relay TTFT retries outside the ordinary transport attempt budget by default."""
     value = os.environ.get(TTFT_RETRY_BUDGET_ENV, "on").strip().lower()
@@ -3836,8 +3856,15 @@ class RequestCapture:
             provider_dialect: str = "llama.cpp",
             provider_usage: ProviderUsageObservation | None = None,
             remote_request_timeout: float | None = None,
+            stream_idle_gap: float | None = None,
     ) -> tuple[dict, dict[str, object], int]:
-        """Retry classified transport failures under the shared bounded policy."""
+        """Retry classified transport failures under the shared bounded policy.
+
+        ``stream_idle_gap`` (streamed hosted requests) replaces the remote silence cap: the
+        reply is read as SSE, every frame renews the gap, and the first byte must arrive
+        within it. A gap before any frame retries as pre-response; a gap mid-stream discards
+        the partial reply (keeping its usage) and resends once, journaled possible_double_bill.
+        """
         from kernel_pilot import POLICY, ParentBudgetExhausted
         from kernel_boundary_recovery import enabled as boundary_recovery_enabled
         import kernel_one_snapshot_preparation as _one_snapshot
@@ -4124,6 +4151,8 @@ class RequestCapture:
                     ttft_retry_deadline if attempt_deadline is None
                     else min(attempt_deadline, ttft_retry_deadline))
             attempt_timeout = min(socket_timeout, attempt_wall_timeout)
+            if stream_idle_gap is not None:
+                attempt_timeout = min(attempt_timeout, stream_idle_gap)
             permit = None
             if parent is not None:
                 if attempt > 0:
@@ -4649,7 +4678,12 @@ class RequestCapture:
                     run_deadline = attempt_started + queue_cap
                 else:
                     run_deadline = None  # no engine cap; the attempt deadline still bounds the send
-                if remote_request_timeout is not None:
+                stream_kwargs: dict[str, object] = {}
+                if stream_idle_gap is not None:
+                    # The idle gap bounds the queue wait: the first byte must arrive within it.
+                    # It is not a total, so a live stream of any length is never cut.
+                    stream_kwargs = {"stream": True, "first_byte_gap": stream_idle_gap}
+                elif remote_request_timeout is not None:
                     # A reachable hosted provider that stays silent is not "queued" forever: the
                     # remote cap also ends its queue wait, so the attempt resends instead.
                     hosted_cap = attempt_started + remote_request_timeout
@@ -4672,7 +4706,8 @@ class RequestCapture:
                         endpoint_origin=origin, dispatch=False),
                     **({"route_meta": self.frame_route.record(),
                         "route_allow_remote": bool(self.frame_route.settings.get("allow_remote"))}
-                       if _frame_routes.ROUTES_ACTIVE and getattr(self, "frame_route", None) is not None else {}))
+                       if _frame_routes.ROUTES_ACTIVE and getattr(self, "frame_route", None) is not None else {}),
+                    **stream_kwargs)
             except Exception as exc:
                 elapsed_ns = time.perf_counter_ns() - started
                 error_type, http_status, relay_error = _transport_metadata(exc)
@@ -4753,7 +4788,18 @@ class RequestCapture:
                 if request_timed_out and not (model_format_failure or tool_call_truncated_by_limit):
                     transient = True
                 possible_double_bill = False
-                if (provider_dialect == "openai-strict" and http_status is None
+                stream_idle = stream_idle_gap is not None and error_type == "StreamIdleGap"
+                if stream_idle:
+                    if getattr(exc, "stream_started", False) is True:
+                        # Mid-stream: the provider was generating, so a resend may bill twice.
+                        # Resend exactly once; the partial reply's usage is kept below.
+                        transient = attempt == 0 and not (
+                            model_format_failure or tool_call_truncated_by_limit)
+                        possible_double_bill = transient
+                    else:
+                        # No frame arrived: a pre-response silence, retried like the remote cap.
+                        transient = not (model_format_failure or tool_call_truncated_by_limit)
+                elif (provider_dialect == "openai-strict" and http_status is None
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A timeout before response headers does not prove the POST was unsent.
@@ -5451,6 +5497,13 @@ class RequestCapture:
                 else:
                     from kernel_visible_refresh import note_cue_delivery
                 note_cue_delivery(runtime, final_wire_body.get("messages", ()))
+            if stream_idle_gap is not None and not isinstance(response.get("usage"), Mapping):
+                # No final usage chunk: the reply's spend is unknown (never counted as zero).
+                self.journal.emit(
+                    "provider_usage_unknown", producer="kernel_measurement",
+                    fact_owner="HOST", request_id=self.request_id, step=self.step,
+                    transport_attempt_id=sent["event_id"], reason="stream_usage_chunk_missing",
+                    dispatch=False)
             if provider_dialect == "openai-strict":
                 from kernel_request_budget import _request_token_meter
 
@@ -6801,6 +6854,9 @@ class RequestCapture:
                 socket_timeout = min(socket_timeout, per_request_timeout)
                 wall_timeout = min(wall_timeout, per_request_timeout)
         remote_request_timeout = remote_silence_cap_seconds()
+        # True when the total deadline below exists only because of the remote silence cap: a
+        # streamed request drops it, since its idle gap (not a total) is what ends a dead stream.
+        remote_cap_total_deadline = False
         if remote_request_timeout is not None:
             # A request that stays silent past the profile's silence cap is cancelled and resent
             # through the transport retry, instead of waiting out a long local-model cap.
@@ -6808,6 +6864,7 @@ class RequestCapture:
             wall_timeout = min(wall_timeout, remote_request_timeout)
             if deadline is None:
                 deadline = time.monotonic() + request_queue_budget_seconds(wall_timeout)
+                remote_cap_total_deadline = True
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if not math.isfinite(deadline):
@@ -8445,10 +8502,14 @@ class RequestCapture:
             if _boundary_state is not None:
                 _boundary_state.phase = "provider_transport_validation"
                 _boundary_state.body_digest = "sha256:" + hashlib.sha256(wire).hexdigest()
+            # The stream flag is part of the sealed body (enforce_provider_body), so the sealed
+            # wire, request_sha256 and the sent bytes are one and the same.
+            streamed = (provider_capabilities.streaming and body.get("stream") is True)
             try:
                 return self._send_transport_with_retries(
                     body, wire, endpoint, key, admission=admission,
-                    socket_timeout=socket_timeout, deadline=deadline,
+                    socket_timeout=socket_timeout,
+                    deadline=None if streamed and remote_cap_total_deadline else deadline,
                     wall_timeout=wall_timeout, backend_identity=backend_identity,
                     request_extensions=request_extensions,
                     kv_chunk_reuse_transport=kv_chunk_reuse_transport,
@@ -8459,7 +8520,8 @@ class RequestCapture:
                     frozen_retry_only=_frozen_retry_only,
                     provider_dialect=provider_capabilities.dialect,
                     provider_usage=provider_usage,
-                    remote_request_timeout=remote_request_timeout)
+                    remote_request_timeout=remote_request_timeout,
+                    stream_idle_gap=remote_idle_gap_seconds() if streamed else None)
             finally:
                 from kernel_completion_owner import finish_request_submission
                 finish_request_submission(wire_truth_runtime, request_id=self.request_id)

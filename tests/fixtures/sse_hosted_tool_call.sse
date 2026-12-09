@@ -1,0 +1,10 @@
+data: {"service_tier":null,"id":"chatcmpl-RzTqHoXEPCsvVEdGQ1pkK3ym","object":"chat.completion.chunk","created":1796810735,"model":"hosted-model","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"service_tier":"default","id":"chatcmpl-65679d8f-554b-4802-bf65-3aeffc28d0f4","object":"chat.completion.chunk","created":1796810735,"model":"hosted-model","choices":[{"index":0,"delta":{"role":"assistant","content":"\n\n","reasoning_content":null,"tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"service_tier":"default","id":"chatcmpl-65679d8f-554b-4802-bf65-3aeffc28d0f4","object":"chat.completion.chunk","created":1796810735,"model":"hosted-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_01e788b128164c2ca22a72ac","function":{"arguments":"{\"a\":2,\"b\":3}","name":"add"},"type":"function"}]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"service_tier":"default","id":"chatcmpl-RzTqHoXEPCsvVEdGQ1pkK3ym","object":"chat.completion.chunk","created":1796810735,"model":"hosted-model","choices":[],"usage":{"prompt_tokens":295,"total_tokens":354,"completion_tokens":59,"estimated_cost":0.000028320000000000003,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":null}}}
+
+data: [DONE]
+

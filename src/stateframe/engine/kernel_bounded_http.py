@@ -83,6 +83,42 @@ class ResponseStallTimeout(TimeoutError):
         self.seconds_stalled = seconds_stalled
 
 
+class StreamIdleGap(TimeoutError):
+    """A streamed reply went silent (no SSE frame or keepalive) for the idle gap.
+
+    ``stream_started`` is True once a data frame arrived: the provider was generating, so a
+    resend may bill twice. Before that the gap is a pre-response silence.
+    """
+
+    def __init__(self, seconds_idle: float, *, stream_started: bool) -> None:
+        phase = "mid-stream" if stream_started else "before the first frame"
+        super().__init__(f"HTTP stream idle for {seconds_idle}s {phase}")
+        self.seconds_idle = seconds_idle
+        self.stream_started = stream_started
+
+
+# A streamed body carries per-chunk framing; the assembled reply still obeys MAX_RESPONSE_BYTES.
+MAX_STREAM_BYTES = 4 * MAX_RESPONSE_BYTES
+_SSE_CONTENT_TYPE = "text/event-stream"
+
+
+def _sse_module():
+    # Imported lazily: the isolated child adds this directory to sys.path only in __main__.
+    if __package__:
+        from . import kernel_sse_reply
+    else:
+        import kernel_sse_reply
+    return kernel_sse_reply
+
+
+def _sse_has_data_frame(raw: bytes) -> bool:
+    return _sse_module().has_data_frame(raw)
+
+
+def _sse_assemble(raw: bytes) -> dict[str, object]:
+    return _sse_module().assemble_sse_reply(raw)
+
+
 class BoundedTransportError(ConnectionError):
     """Safe child-process transport metadata, without response bodies or headers."""
 
@@ -1020,6 +1056,17 @@ def _child_transport_error(diagnostic: bytes, key: str, endpoint: str) -> Except
                 and isinstance(stalled, (int, float)) and math.isfinite(stalled)
                 and stalled >= 0):
             return SendStallTimeout(sent, total, float(stalled), _safe_origin(endpoint))
+    if kind == "StreamIdleGap":
+        idle = failure.get("seconds_idle")
+        gap = StreamIdleGap(
+            float(idle) if isinstance(idle, (int, float)) and math.isfinite(idle) and idle > 0
+            else 0.0, stream_started=failure.get("stream_started") is True)
+        gap.response_bytes_received = failure.get("response_bytes_received") is True
+        gap.pre_response_failure = failure.get("pre_response_failure") is True
+        gap.partial_usage = (salvage_partial_usage(
+            json.dumps({"usage": failure["partial_usage"]}).encode())
+            if isinstance(failure.get("partial_usage"), dict) else None)
+        return gap
     if kind == "RequestBodyDeadlineTimeout":
         return TimeoutError("HTTP request deadline exceeded before body completion")
     if kind == "ResponseStallTimeout":
@@ -1093,12 +1140,20 @@ def request_bytes(wire: bytes, endpoint: str, key: str, *,
                   record_attempts: Callable[[list[dict[str, object]]], None] | None = None,
                   record_queue_wait: Callable[[float, int, str], None] | None = None,
                   before_attempt: Callable[[int], None] | None = None,
-                  send_index: int | None = None) -> bytes:
+                  send_index: int | None = None,
+                  stream: bool = False,
+                  first_byte_gap: float | None = None) -> bytes:
     """Bound the full HTTP operation and abort it after provider liveness is lost.
 
     ``deadline`` None = no per-request elapsed cap: a streaming response is only ended by
     ``socket_timeout`` idle silence, ``run_deadline``/queue cap, or provider liveness.
+    ``stream`` reads a ``text/event-stream`` reply frame by frame (socket_timeout is then the
+    idle gap) and returns it assembled into the non-streamed reply JSON.
+    ``first_byte_gap`` bounds the wait for the first response byte after the body is sent
+    (streamed requests: the idle gap also bounds the provider queue wait).
     """
+    if first_byte_gap is not None and (not math.isfinite(first_byte_gap) or first_byte_gap <= 0):
+        raise ValueError("invalid first-byte gap")
     if send_index is not None and (type(send_index) is not int or send_index < 1):
         raise ValueError("send index must be a positive integer")
     if ((deadline is not None and not math.isfinite(deadline))
@@ -1128,7 +1183,10 @@ def request_bytes(wire: bytes, endpoint: str, key: str, *,
                    "send_stall_seconds": send_stall_seconds(), "report_body_sent": True,
                    "gzip": request_gzip_enabled(),
                    **({"route_allow_remote": route_allow_remote} if route_meta is not None else {}),
-                   **({"send_index": send_index} if send_index is not None else {})}
+                   **({"send_index": send_index} if send_index is not None else {}),
+                   **({"stream": True} if stream else {}),
+                   **({"first_byte_gap": first_byte_gap}
+                      if first_byte_gap is not None else {})}
     authority_parent, authority_child = socket.socketpair() if before_attempt is not None else (None, None)
     if authority_child is not None:
         packet_data["authority_fd"] = authority_child.fileno()
@@ -1293,6 +1351,9 @@ class _AbortiveConnectionTracker:
         self.hard_deadline: float | None = None  # None = no total cap (see _hard_deadline)
         self.socket_timeout = 0.0
         self.response_deadline = 0.0
+        # Streamed requests only: the first response byte must arrive within this many seconds
+        # of the body being sent (the idle gap).
+        self.first_byte_gap: float | None = None
         self.first_response_at: float | None = None
         self.send_stall_seconds = DEFAULT_SEND_STALL_S
         self.report_body_sent = False
@@ -1475,9 +1536,18 @@ class _AbortiveConnectionMixin:
         response_deadline = self._tracker.request_deadline
         if active_socket is not None:
             # select(timeout=None) waits for the first byte; the parent's liveness probe ends a dead peer.
-            remaining = _time_left(self._tracker.hard_deadline, time.monotonic())
+            now = time.monotonic()
+            remaining = _time_left(self._tracker.hard_deadline, now)
+            first_byte_left = self._tracker.first_byte_gap
+            idle_binds = first_byte_left is not None and (
+                remaining is None or first_byte_left < remaining)
+            if idle_binds:
+                remaining = first_byte_left
             if ((remaining is not None and remaining <= 0)
-                    or not select.select([active_socket], [], [], remaining)[0]):
+                    or not select.select([active_socket], [], [], max(0.0, remaining)
+                                         if remaining is not None else None)[0]):
+                if idle_binds:
+                    raise StreamIdleGap(self._tracker.socket_timeout, stream_started=False)
                 raise TimeoutError("HTTP absolute deadline exceeded before response")
             arrived_at = time.monotonic()
             # A reset or EOF also makes select readable. For plain HTTP, peek so
@@ -1610,7 +1680,8 @@ class _AbortiveHTTPSHandler(urllib.request.HTTPSHandler):
 
 def _read_response_body(
         response: object, tracker: _AbortiveConnectionTracker, *,
-        deadline: float, socket_timeout: float, max_bytes: int) -> bytes:
+        deadline: float, socket_timeout: float, max_bytes: int,
+        sse: bool = False) -> bytes:
     """Read at most max_bytes plus one byte.
 
     ``deadline`` bounds the wait for the next bytes. Every non-empty chunk is progress and renews
@@ -1633,6 +1704,8 @@ def _read_response_body(
             reader, read_once, tracker, data, deadline=deadline,
             socket_timeout=socket_timeout, max_bytes=max_bytes)
     except Exception as error:
+        if sse:
+            error.stream_started = _sse_has_data_frame(bytes(data))
         # The partial content is dropped by the caller's retry; its reported usage is not.
         usage = salvage_partial_usage(bytes(data))
         if usage is not None and getattr(error, "partial_usage", None) is None:
@@ -1709,6 +1782,12 @@ def _child() -> None:
         raise ValueError("HTTP child packet has an invalid total deadline")
     tracker.hard_deadline = None if hard_deadline is None else float(hard_deadline)
     tracker.socket_timeout = packet["socket_timeout"]
+    first_byte_gap = packet.get("first_byte_gap")
+    if first_byte_gap is not None:
+        if (isinstance(first_byte_gap, bool) or not isinstance(first_byte_gap, (int, float))
+                or not math.isfinite(first_byte_gap) or first_byte_gap <= 0):
+            raise ValueError("HTTP child packet has an invalid first-byte gap")
+        tracker.first_byte_gap = float(first_byte_gap)
     tracker.send_stall_seconds = packet.get("send_stall_seconds", DEFAULT_SEND_STALL_S)
     tracker.report_body_sent = packet.get("report_body_sent") is True
     if __package__:
@@ -1727,6 +1806,7 @@ def _child() -> None:
     authority = socket.socket(fileno=packet["authority_fd"]) if "authority_fd" in packet else None
     response_complete = False
     attempts: list[dict[str, object]] = []
+    stream_flags: dict[str, bool] = {}
 
     def send(data: bytes, headers: dict[str, str]) -> bytes:
         import hashlib
@@ -1753,6 +1833,12 @@ def _child() -> None:
             open_timeout = packet["socket_timeout"] if remaining is None else remaining
             with opener.open(request, timeout=open_timeout) as response:
                 attempt["http_status"] = response.status
+                content_type = (response.headers.get("Content-Type") or "").split(";")[0]
+                if (packet.get("stream") is True
+                        and content_type.strip().lower() == _SSE_CONTENT_TYPE):
+                    result = _read_sse_reply(response, tracker, packet["socket_timeout"])
+                    tracker.finish_all()
+                    return result
                 if response.length is not None and response.length > MAX_RESPONSE_BYTES:
                     raise ValueError("HTTP response exceeds bounded transport limit")
                 result = _read_response_body(
@@ -1788,6 +1874,37 @@ def _child() -> None:
             if isinstance(error.reason, (SendStallTimeout, RequestBodyDeadlineTimeout)):
                 raise error.reason from error
             raise
+
+    def _read_sse_reply(response: object, tracker: _AbortiveConnectionTracker,
+                        idle_gap: float) -> bytes:
+        """Read a streamed reply; every received byte (keepalives too) renews the idle gap."""
+        try:
+            raw = _read_response_body(
+                response, tracker, deadline=tracker.response_deadline,
+                socket_timeout=idle_gap, max_bytes=MAX_STREAM_BYTES, sse=True)
+        except (ResponseStallTimeout, TimeoutError) as error:
+            hard = tracker.hard_deadline
+            if isinstance(error, ResponseStallTimeout) or hard is None or time.monotonic() < hard:
+                gap = StreamIdleGap(idle_gap, stream_started=getattr(
+                    error, "stream_started", False) is True)
+                gap.partial_usage = getattr(error, "partial_usage", None)
+                raise gap from error
+            raise
+        if len(raw) > MAX_STREAM_BYTES:
+            raise ValueError("HTTP response exceeds bounded transport limit")
+        try:
+            reply = _sse_assemble(raw)
+        except _sse_module().SseProtocolError as error:
+            failure = ConnectionResetError(str(error))
+            failure.stream_started = _sse_has_data_frame(raw)
+            failure.partial_usage = salvage_partial_usage(raw)
+            raise failure from error
+        if "usage" not in reply:
+            stream_flags["usage_missing"] = True
+        assembled = json.dumps(reply).encode()
+        if len(assembled) > MAX_RESPONSE_BYTES:
+            raise ValueError("HTTP response exceeds bounded transport limit")
+        return assembled
 
     def on_refused(_error: urllib.error.HTTPError) -> bool:
         if time.monotonic() >= tracker.request_deadline:
@@ -1834,6 +1951,7 @@ def _child() -> None:
     if (attempts and "authority_fd" in packet) or len(attempts) > 1 or tracker.first_response_at is not None:
         sys.stderr.write(json.dumps({
             **({"transport_attempts": attempts} if (attempts and "authority_fd" in packet) or len(attempts) > 1 else {}),
+            **({"stream_usage_missing": True} if stream_flags.get("usage_missing") else {}),
             "first_response_at": tracker.first_response_at}))
     sys.stdout.buffer.write(data)
 
@@ -1912,6 +2030,11 @@ if __name__ == "__main__":
                                          if isinstance(error, SendStallTimeout) else {}),
                                       **({"seconds_stalled": error.seconds_stalled}
                                          if isinstance(error, ResponseStallTimeout) else {}),
+                                      **({"seconds_idle": error.seconds_idle}
+                                         if isinstance(error, StreamIdleGap) else {}),
+                                      **({"stream_started": True}
+                                         if getattr(error, "stream_started", False) is True
+                                         else {}),
                                      **({"transport_attempts": error.transport_attempts}
                                         if hasattr(error, "transport_attempts") else {})}))
         raise SystemExit(1) from None

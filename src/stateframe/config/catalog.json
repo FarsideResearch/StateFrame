@@ -15751,6 +15751,28 @@
     "cost_note": ""
   },
   {
+    "key": "remote_idle_gap_s",
+    "env": "STATEFRAME_REMOTE_IDLE_GAP_S",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "float",
+    "choices": [],
+    "default": 120.0,
+    "meaning": "Streamed hosted request idle gap seconds",
+    "help": "A streamed hosted reply that receives no frame or keepalive for this many seconds is cancelled. Silence before the first frame resends like the silence limit; silence mid-stream resends once and is journaled as possibly billed twice. It also bounds the wait for the first response byte. Replaces the hosted silence limit for streamed requests.",
+    "class": "internal",
+    "status": "on",
+    "reason": "Used by run internals or controlled integrations.",
+    "flip_release": null,
+    "since": "0.12.9",
+    "needs": [],
+    "section": 2,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "remote_silence_cap_s",
     "env": "STATEFRAME_REMOTE_SILENCE_CAP_S",
     "cli": null,
