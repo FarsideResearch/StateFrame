@@ -172,13 +172,14 @@ def test_resume_replays_the_same_rows_through_either_path(tmp_path, monkeypatch)
                                     expected_head=head) as journal:
         first, second, slow = [], [], []
         journal.subscribe("first", first.append, kinds=_KINDS)   # builds the proof
+        first_rows = list(first)
         _request_round(journal, 6)
         journal.subscribe("second", second.append, kinds=_KINDS)  # uses the proof
         monkeypatch.setattr(journal, "_replay_index_plan", lambda *a, **k: None)
         journal.subscribe("slow", slow.append, kinds=_KINDS)
-        assert first == live
+        assert first_rows == live
         assert second == slow
-        assert second[:len(first)] == first
+        assert second[:len(first_rows)] == first_rows
 
 
 def test_changed_prefix_is_refused_not_trusted(tmp_path):

@@ -2414,14 +2414,20 @@ class ContinuationJournal(AuditJournal):
         return sorted(sequence for kind in kinds for sequence in index.kinds.get(kind, ()))
 
     def _replay_rows(self, sequences: Sequence[int]) -> Iterator[dict]:
-        """Hydrate only the planned rows: live suffix cache first, then verified disk reads."""
+        """Hydrate only the planned rows.
+
+        Every delivered row is checked against its stored line and blobs on disk,
+        as the full pass did. A row still in the live suffix is then delivered in
+        its published key order, matching what ranged replay hands out.
+        """
         for sequence in sequences:
             self.assert_owner()
+            verified = next(self._indexed_records(sequence, sequence))
             cache_start = getattr(self, "_record_cache_start", 0)
             if cache_start + len(self._record_cache) == self._sequence and sequence > cache_start:
                 yield self._record_cache[sequence - 1 - cache_start]
             else:
-                yield from self._indexed_records(sequence, sequence)
+                yield verified
 
     def _hydrate_record(self, line: bytes, envelope: dict, blob_cache: dict) -> dict:
         # The caller has independently verified these exact stored bytes.
