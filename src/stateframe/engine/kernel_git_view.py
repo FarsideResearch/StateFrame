@@ -31,40 +31,37 @@ def hardened_git_env(home: str) -> dict[str, str]:
 
 def hardened_workspace_git(root: Path | str, *args: str) -> list[str]:
     """git argv for a read on a workspace checkout whose .git/config is untrusted."""
-    # A relative hooksPath would resolve inside the (model-writable) worktree; use /dev/null.
-    return ["git", "-C", str(root), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
-            "-c", f"core.hooksPath={os.devnull}", *args]
+    # Repo config is model-writable: neutralize every command-naming key we can override
+    # (a relative hooksPath would also resolve inside the worktree, hence /dev/null).
+    overrides = [flag for setting in _NEUTRALIZE for flag in ("-c", setting)]
+    return ["git", "-C", str(root), "--no-pager", "--no-optional-locks", *overrides, *args]
 
 
-# Config keys that make git run a command (directly, via attributes, or for transports and
-# credentials). Includes are refused outright rather than resolved: an included file can live
-# anywhere and be swapped between the check and the read.
+# Config keys whose command can run during a workspace read (status refreshes run clean
+# filters and process filters; textconv/external diff and merge drivers run when diffs or
+# merges happen) and that a command-line -c cannot reliably neutralize (filter and diff
+# drivers are named by attributes; includes pull in files that can live anywhere). Refused.
+# Everything else that names a command (hooksPath, pagers, credential helpers, sshCommand,
+# protocol allow-lists, fsmonitor) cannot fire on status/ls-files/rev-parse and is also
+# overridden by hardened_workspace_git, so it is neutralized rather than refused: husky and
+# lefthook repos set core.hooksPath in .git/config.
 _COMMAND_KEYS = re.compile(
     r"(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command)|diff\.external|"
-    r"merge\..+\.driver|core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|"
-    r"alternaterefscommand)|pager\..+|credential(\..+)?\.helper|protocol(\..+)?\.allow|"
-    r"gpg(\..+)?\.program|sequence\.editor|uploadpack\.packobjectshook|include\.path|"
-    r"includeif\..+\.path)\Z")
-_OFF = frozenset({"false", "no", "off", "0", ""})
+    r"merge\..+\.driver|include\.path|includeif\..+\.path)\Z")
+# Applied to every workspace read: these override repo config for anything that names a command.
+_NEUTRALIZE = ("core.fsmonitor=false", f"core.hooksPath={os.devnull}", "core.pager=cat",
+               "core.sshCommand=false", "credential.helper=", "protocol.allow=never",
+               "protocol.ext.allow=never", "core.askPass=false", "diff.external=")
 
 
 def command_config_keys(listing: str) -> list[str]:
-    """Keys in a `git config --null --list` listing that can make git run a command.
-
-    core.fsmonitor/hooksPath set to an off value, and remote URLs, are judged by value:
-    an `ext::` URL runs a command on fetch.
-    """
-    found: list[str] = []
+    """Keys in a `git config --null --list` listing that would run a command we cannot neutralize."""
+    found: set[str] = set()
     for entry in listing.split("\0"):
-        key, _, value = entry.partition("\n")
-        key = key.lower()
-        if not key:
-            continue
-        if key in {"core.fsmonitor"} and value.strip().lower() in _OFF:
-            continue
-        if _COMMAND_KEYS.match(key) or (key.startswith("remote.") and value.lstrip().startswith("ext::")):
-            found.append(key)
-    return sorted(set(found))
+        key = entry.partition("\n")[0].lower()
+        if key and _COMMAND_KEYS.match(key):
+            found.add(key)
+    return sorted(found)
 
 
 class GitRequestError(ValueError):

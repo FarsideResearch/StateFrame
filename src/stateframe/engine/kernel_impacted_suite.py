@@ -86,32 +86,77 @@ def _sandboxed_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
                           errors="replace", timeout=30, check=False)
 
 
-def _run_git(root: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
-    """A git read on the workspace, behind the read-only offline sandbox.
+class GitConfigRefused(OSError):
+    """The workspace repository config names a command git could run during our reads."""
 
-    The workspace repository is model-writable, so its config can name commands (filters,
-    textconv, fsmonitor, includes, ...). Git runs sandboxed with an allowlisted env, and a
-    repo whose config names any command is refused outright. OSError on refusal or when no
-    sandbox can start; callers treat git as unavailable and never run it bare.
-    """
+    def __init__(self, keys: list[str]) -> None:
+        super().__init__("workspace git config names commands: " + ", ".join(keys))
+        self.keys = tuple(keys)
+
+
+def _refused_config_keys(root: Path) -> list[str]:
+    """Command keys in the workspace repo config; OSError when the repo cannot be judged."""
     if __package__:
         from .kernel_git_view import command_config_keys
     else:
         from kernel_git_view import command_config_keys
-    root = Path(root)
     dot_git = root / ".git"
     if dot_git.is_symlink() or (dot_git.exists() and not dot_git.is_dir()):
-        raise OSError("workspace .git is not a plain directory")
+        raise GitConfigRefused([".git (not a plain directory)"])
+    keys: list[str] = []
     for name in ("config", "config.worktree"):
         if not (dot_git / name).exists():
             continue
         listing = _sandboxed_git(root, "config", "--file", f".git/{name}", "--no-includes",
                                  "--null", "--list")
         if listing.returncode != 0:
-            raise OSError(f"workspace git {name} is unreadable")
-        if keys := command_config_keys(listing.stdout):
-            raise OSError(f"workspace git {name} names commands: " + ", ".join(keys))
+            raise GitConfigRefused([f".git/{name} (unreadable)"])
+        keys += command_config_keys(listing.stdout)
+    return sorted(set(keys))
+
+
+def workspace_git_refusal(root: Path | str) -> tuple[str, ...]:
+    """Why the impacted-suite git reads refuse this workspace (offending keys); () when they don't."""
+    try:
+        return tuple(_refused_config_keys(Path(root)))
+    except GitConfigRefused as error:
+        return error.keys
+    except OSError:
+        return ()
+
+
+def _run_git(root: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
+    """A git read on the workspace, behind the read-only offline sandbox.
+
+    The workspace repository is model-writable. Git runs sandboxed with an allowlisted env and
+    command-naming keys overridden; a repo whose config names a command we cannot override
+    (filters, diff drivers, includes) is refused with GitConfigRefused. OSError on refusal or
+    when no sandbox can start; callers treat git as unavailable and never run it bare.
+    """
+    root = Path(root)
+    if keys := _refused_config_keys(root):
+        raise GitConfigRefused(keys)
     return _sandboxed_git(root, *args)
+
+
+GIT_REFUSED_EVENT = "impacted_suite_git_refused"
+
+
+def _git_refusal_note(root: Path, runtime: object | None) -> str | None:
+    """Loud record when the git reads were refused: journal event, warning log, receipt line."""
+    keys = workspace_git_refusal(root)
+    if not keys:
+        return None
+    _LOG.warning("impacted suite: workspace git config refused (%s); git reads skipped", ", ".join(keys))
+    journal = getattr(runtime, "journal", None)
+    if journal is not None:
+        try:
+            journal.emit(GIT_REFUSED_EVENT, keys=list(keys), skipped="impacted_suite_git_reads",
+                         dispatch=False)
+        except Exception:  # the receipt line below still carries the refusal
+            _LOG.exception("impacted suite: could not journal the git refusal")
+    return (f"Impacted suite: workspace git config names commands ({', '.join(keys)}); git reads "
+            "skipped, every original test treated as impacted.")
 
 
 def _git_tracked_paths(root: Path) -> list[str] | None:
@@ -668,10 +713,12 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
     if refusal := original_test_refusal(root, row):
         return refusal
     touched = touched_since_base(root)
+    note = None
     if touched is None:
         # Unknown change set: every product module counts as touched (all tests impacted).
         touched = [rel for rel in _workspace_py_files(Path(root)) if not rel.startswith(_TESTS_PREFIX)]
-    return impacted_receipt(
+        note = _git_refusal_note(root, runtime)
+    receipt = impacted_receipt(
         root, executable, touched,
         cache_dir=default_cache_dir(root),
         base_pass_set=_runtime_base_pass_ids(runtime),
@@ -679,6 +726,12 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
         **({"original_tests": row["original_test_hashes"], "protect_tests": row.get("protect_tests", "all")}
            if row.get("original_test_hashes") else {}),
     )
+    if note is None:
+        return receipt
+    if receipt is None:
+        return note
+    header, sep, rest = receipt.partition("\n")  # keep the receipt header first
+    return _fit(header + "\n" + note + sep + rest)
 
 
 def carry_receipt(receipt: str) -> str:
