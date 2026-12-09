@@ -787,3 +787,91 @@ def test_shipped_profile_turns_the_stop_on_with_forty():
     switches = json.loads(profiles.profile_path(profiles.DEFAULT).read_bytes())["switches"]
     assert switches[ps.MODE_ENV] == "on"
     assert switches[ps.WINDOW_ENV] == "40"
+
+
+# --- green gate: the window arms only after the first visible green ---------------------------
+
+def _green_runtime(**fields):
+    return _runtime(**fields)
+
+
+def test_a_frozen_pre_green_plateau_never_stops(on, monkeypatch, tmp_path):
+    """A run building toward its first pass (checks red, product and reds frozen) is not a plateau."""
+    monkeypatch.setenv(ps.WINDOW_ENV, "4")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    runtime = _runtime()
+    runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "BEHAVIOR_FAIL"))
+    for count in range(0, 30):
+        if count:
+            _answer(runtime, count)
+        assert ps.check(runtime, root) is False
+    assert runtime.system_outcome is None
+    assert not [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
+
+
+def test_no_executed_check_never_arms(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "4")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    runtime = _runtime()
+    for count in range(0, 30):
+        if count:
+            _answer(runtime, count)
+        assert ps.check(runtime, root) is False
+
+
+def test_a_post_green_plateau_stops_a_full_window_after_first_green(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "4")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    runtime = _runtime()
+    runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "BEHAVIOR_FAIL"))
+    fired = None
+    for count in range(0, 40):
+        if count:
+            _answer(runtime, count)
+        if count == 10:
+            runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "PASS"))
+        if ps.check(runtime, root):
+            fired = count
+            break
+    assert fired == 14
+    (stop,) = [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
+    assert stop["request_index"] == 15 and stop["last_product_change_req"] == 10
+
+
+def test_a_red_after_first_green_does_not_disarm(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "4")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    runtime = _runtime()
+    runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "PASS"))
+    fired = None
+    for count in range(0, 40):
+        if count:
+            _answer(runtime, count)
+        if count == 2:
+            runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "BEHAVIOR_FAIL"))
+        if ps.check(runtime, root):
+            fired = count
+            break
+    assert fired == 6
+
+
+def test_the_armed_flag_survives_a_snapshot_and_old_snapshots_are_armed():
+    window = ps.PlateauWindow(4)
+    window.observe(0, "h", (), green=False)
+    restored = ps.PlateauWindow.from_snapshot(window.snapshot())
+    assert restored is not None and restored.armed is False
+    legacy = window.snapshot()
+    legacy.pop("armed")
+    assert ps.PlateauWindow.from_snapshot(legacy).armed is True
+    bad = window.snapshot()
+    bad["armed"] = "yes"
+    assert ps.PlateauWindow.from_snapshot(bad) is None
+
+
+def test_checks_green_needs_a_run_and_no_latest_red():
+    assert ps.checks_green(SimpleNamespace(test_receipts=[])) is False
+    assert ps.checks_green(SimpleNamespace(test_receipts=[_receipt("a", "PASS")])) is True
+    assert ps.checks_green(SimpleNamespace(test_receipts=[
+        _receipt("a", "PASS"), _receipt("b", "BEHAVIOR_FAIL")])) is False
+    assert ps.checks_green(SimpleNamespace(test_receipts=[
+        _receipt("a", "BEHAVIOR_FAIL"), _receipt("a", "PASS")])) is True
