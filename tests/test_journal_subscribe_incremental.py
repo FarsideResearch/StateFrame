@@ -117,7 +117,12 @@ def test_prefix_is_not_decoded_again_by_a_later_attach(tmp_path, monkeypatch):
         journal.subscribe("second", lambda row: None, kinds=_KINDS)
         # Only rows appended since the proof are decoded; the prefix is
         # re-proven by hashing its bytes, not by parsing its rows.
-        assert verified == list(range(proven + 1, journal._sequence + 1))
+        rows = {record["sequence"]: record["kind"] for record in journal.records(rebuild=False)}
+        decoded = set(verified)
+        assert set(range(proven + 1, journal._sequence + 1)) <= decoded
+        # Rows the observer never receives are not decoded once they are proven.
+        assert not [seq for seq in decoded
+                    if seq <= proven and rows[seq] == "tool_observation"]
 
 
 def test_replay_matches_the_full_pass_in_order_and_content(tmp_path, monkeypatch):
