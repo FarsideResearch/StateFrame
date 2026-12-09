@@ -32,6 +32,11 @@ BUILDER_USERS = {
     "engine/kernel_exec_supervisor.py::Supervisor.start",
     "engine/kernel_execution_policy.py::_prepared",
     "engine/kernel_execution_policy.py::sandboxed_popen",
+    # Builds only; every caller (impacted-suite pytest, git reads and import check, original-suite
+    # receipt) launches with subprocess.run in the same thread and waits for the child.
+    "engine/kernel_sandbox_env.py::sandboxed_workspace_command",
+    # Launches with subprocess.run in the same thread and waits (with timeout) for the child.
+    "engine/kernel_final_delivery_import.py::_run_check",
     "engine/kernel_mcp_driver.py::converse",
     "engine/kernel_probe.py::_run_child",
     "engine/kernel_public_probe_execution.py::execute_probe",
