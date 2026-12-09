@@ -427,7 +427,7 @@
   "kernel_lossless_store_paging.py": "70e7b7f1ad0c6dcea88eeb27ccc7c3cac22b00f37b2e83779708e9b513ed7f2f",
   "kernel_mcp_driver.py": "14a192b6eacb6d589a8904b4885b7e04ab984a9397de5dc597b40ae15f2ff246",
   "kernel_mcp_tools.py": "be22278cbe3b92978533515b5eb99456c9670d88996988673fcaef9c33b818a5",
-  "kernel_measurement.py": "f2b629feec677fc0ad7342e2a5d9dde907f097391410066ae9bcc2934611fb53",
+  "kernel_measurement.py": "7477554615153a88c1d113d413a405585890d22c4d9c72c7cd27f9511e8f5ee2",
   "kernel_mechanism_admission.py": "f8fcbf4afb8775a2cebadccbe43f337c6eddb8835145551b9ae59433b85beb0c",
   "kernel_memfix_history.py": "e953ac3b6b7c74b053564dcc48d61071d0f9a39c1c0c3126145209a3139a131a",
   "kernel_memory_isolation.py": "f40c54c9e8286484a14a83c602a1b190c8759a3e450ec118b419fbc3f25d55d9",

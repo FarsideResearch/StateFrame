@@ -4776,6 +4776,11 @@ class RequestCapture:
                         possible_double_bill = True
                     else:
                         transient = False
+                if (provider_dialect == "openai-strict" and transient
+                        and response_bytes_received):
+                    # Reply bytes prove the strict (billed) provider accepted and generated for
+                    # this POST, so any resend bills it again.  Journal every such resend.
+                    possible_double_bill = True
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
                     and transport_class == "contract"

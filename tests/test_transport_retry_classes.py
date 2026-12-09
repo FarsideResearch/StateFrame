@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import http.client
 import json
 import ssl
@@ -284,13 +285,26 @@ def test_salvaged_usage_from_partial_body_is_sanitized():
 
 
 def test_strict_provider_retries_tls_after_reply_bytes_and_pre_reply_once(monkeypatch, tmp_path):
-    """Reply bytes prove the POST was accepted, so the resend is explicit.  Without them the POST
-    may have been billed; one resend is still cheaper than a voided run, and it is journaled."""
-    wires = _scripted_send(monkeypatch, [_mid_stream(ssl.SSLError(1, "bad record mac"))])
+    """Reply bytes prove the POST was accepted and billed, so the resend bills it again: it is
+    journaled as possibly double-billed and the discarded attempt's usage stays in spend.
+    Without reply bytes the POST may have been billed; one resend is still cheaper than a
+    voided run, and it is journaled."""
+    usage = {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107, "cost": 0.25}
+    failure = _mid_stream(ssl.SSLError(1, "bad record mac"))
+    failure.partial_usage = usage
+    wires = _scripted_send(monkeypatch, [failure])
     (response, _, _), events = _send(tmp_path, ENDPOINT, dialect="openai-strict")
     assert response["choices"][0]["message"]["content"] == "second"
     assert wires == [WIRE, WIRE]
-    assert not any(e.get("possible_double_bill") for e in events)
+    flagged = [e for e in events if e.get("possible_double_bill")]
+    assert flagged and all(
+        e["request_sha256"] == hashlib.sha256(WIRE).hexdigest() for e in flagged)
+    assert [r.get("possible_double_bill") for r in _retry_events(events)] == [True]
+    vitals = RunVitalsAccumulator()
+    for event in events:
+        vitals.observe(event)
+    assert vitals._provider_cost.known == 1
+    assert float(vitals._provider_cost.total) == 0.25
 
     (tmp_path / "once").mkdir()
     (tmp_path / "twice").mkdir()
@@ -304,6 +318,24 @@ def test_strict_provider_retries_tls_after_reply_bytes_and_pre_reply_once(monkey
     with pytest.raises(kernel_measurement.HarnessTransportError):
         _send(tmp_path / "twice", ENDPOINT, dialect="openai-strict")
     assert wires == [WIRE, WIRE]
+
+
+@pytest.mark.parametrize("make", [
+    lambda: ConnectionResetError(104, "reset"),
+    lambda: http.client.IncompleteRead(b"par", 10),
+])
+def test_strict_resend_after_reply_bytes_is_flagged_for_reset_and_incomplete_read(
+        monkeypatch, tmp_path, make):
+    wires = _scripted_send(monkeypatch, [_mid_stream(make())])
+    (response, _, _), events = _send(tmp_path, ENDPOINT, dialect="openai-strict")
+    assert wires == [WIRE, WIRE]
+    assert [r.get("possible_double_bill") for r in _retry_events(events)] == [True]
+
+
+def test_non_strict_resend_after_reply_bytes_is_not_flagged(monkeypatch, tmp_path):
+    _scripted_send(monkeypatch, [_mid_stream(ConnectionResetError(104, "reset"))])
+    (_, _, _), events = _send(tmp_path, ENDPOINT)
+    assert not any(e.get("possible_double_bill") for e in events)
 
 
 def _connect_time(reason):
