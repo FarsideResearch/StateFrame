@@ -286,3 +286,20 @@ def test_source_digest_cache_recomputes_when_a_file_changes(tmp_path, monkeypatc
     assert kernel_env_seed._cached_source_digest(source, cache) != after
     assert len(calls) == 3
     assert not list(cache.parent.glob("*.tmp"))
+
+
+def test_tilde_seed_root_without_a_home_is_rejected_not_a_crash(tmp_path, monkeypatch):
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(kernel_env_seed.os, "getuid", lambda: 2**31 - 5)
+    monkeypatch.setenv(kernel_env_seed.SEED_ROOT_VARIABLE, "~/seeds")
+    events = []
+    assert kernel_env_seed.store_for(tmp_path, events.append) == tmp_path / "env-seeds"
+    assert events and events[0]["event"] == "env_seed_root_rejected"
+
+
+def test_scratch_sweep_tilde_seed_root_without_a_home_does_not_crash(tmp_path, monkeypatch):
+    from stateframe import scratch_sweep
+    monkeypatch.setenv(kernel_env_seed.SEED_ROOT_VARIABLE, "~/seeds")
+    monkeypatch.setenv("HOME", "")
+    with pytest.raises(RuntimeError, match="home directory"):
+        scratch_sweep.sweep_scratch([tmp_path], home=tmp_path / "h", printer=lambda _line: None)
