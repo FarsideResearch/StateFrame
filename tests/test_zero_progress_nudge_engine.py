@@ -136,6 +136,9 @@ def test_resume_after_the_nudge_does_not_repeat_it(tmp_path):
     server = serve(script)
     run = tmp_path / "interrupted"
     env = _environment()
+    # Background checkpoint writers skip a boundary while the previous one is still writing (loaded hosts),
+    # so the number of saves is timing-dependent; synchronous saves make one save per step deterministic.
+    env["STATEFRAME_CHECKPOINT_ASYNC"] = "off"
     process = None
     try:
         profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())

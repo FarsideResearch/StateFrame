@@ -58,9 +58,16 @@ def _wait_for_checkpoint_sends(run, process, *, minimum, deadline):
                 event = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if (isinstance(event, dict) and event.get("event") == "checkpoint_saved"
-                    and type(event.get("sends")) is int and event["sends"] >= minimum):
-                return
+            if isinstance(event, dict) and event.get("event") == "checkpoint_saved":
+                sends = event.get("sends")
+                if type(sends) is not int and isinstance(event.get("dir"), str):
+                    # Synchronous saves do not carry the send count; the checkpoint's own metadata does.
+                    try:
+                        sends = json.loads((run / "checkpoints" / event["dir"] / "checkpoint.json").read_text())["sends"]
+                    except (OSError, ValueError, KeyError):
+                        sends = None
+                if type(sends) is int and sends >= minimum:
+                    return
         assert process.poll() is None, "engine exited before the required checkpoint was saved"
         remaining = deadline - time.monotonic()
         assert remaining > 0, f"checkpoint with at least {minimum} sends was not saved"
@@ -121,6 +128,9 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         env["STATEFRAME_CHECKPOINT"] = "off"
     elif resume == "checkpoint":
         env["STATEFRAME_CHECKPOINT_EVERY"] = "1"
+        # A background writer still busy at a boundary skips that save, and the engine then blocks on the
+        # pending request, so the sends=2 checkpoint may never exist. Synchronous saves cannot be skipped.
+        env["STATEFRAME_CHECKPOINT_ASYNC"] = "off"
     cli = [sys.executable, "-m", "stateframe"]
     options = ["--profile", "r2hc3", "--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
     profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
