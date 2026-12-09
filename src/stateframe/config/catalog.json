@@ -15759,7 +15759,7 @@
     "replaced_by": null,
     "type": "float",
     "choices": [],
-    "default": null,
+    "default": 900.0,
     "meaning": "Hosted request silence limit seconds",
     "help": "A request that gets no reply within this many seconds is cancelled and resent once through the transport retry, also ending any provider queue wait. Set by the hosted profile; unset keeps only the general request limits.",
     "class": "internal",
