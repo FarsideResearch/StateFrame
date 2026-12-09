@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, TextIO
 
 if __package__:
     from .cache_metrics import SIDE_SENDS, send_usage
+    from . import orphan_reaper as _orphan_reaper
     from .engine import kernel_reason_log as _reason_log
     from .engine.kernel_prompt_accounting import usage_call_kind
     from .engine.kernel_pid_liveness import start_time as _process_start_time
@@ -45,6 +46,7 @@ else:  # Executed by path under the selected project interpreter.
     # imports used by subframes must belong to this child and its adjacent engine.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from cache_metrics import SIDE_SENDS, send_usage
+    import orphan_reaper as _orphan_reaper
     from engine import kernel_reason_log as _reason_log
     from engine.kernel_prompt_accounting import usage_call_kind
     from engine.kernel_pid_liveness import start_time as _process_start_time
@@ -1708,12 +1710,52 @@ def _adopt_orphan_workers() -> None:
     if sys.platform == "linux":
         import ctypes
 
-        # Adopt grandchildren even if they created their own session. Reaping
-        # is deferred until stop, when the regular process owners have closed.
+        # Adopt grandchildren even if they created their own session. Adopted
+        # orphans are reaped during the run; children the engine started stay
+        # with their owners, and teardown reaps whatever is left.
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
             _reason_log.emit_reason("degrade", "engine_subreaper_unavailable", "engine_child",
                                     "cannot adopt orphaned engine workers",
                                     os.strerror(ctypes.get_errno()), journal=False, level="WARN")
+            return
+        _orphan_reaper.start(on_error=lambda error: _reason_log.emit_reason(
+            "degrade", "engine_orphan_reap_failed", "engine_child",
+            "adopted engine workers are not reaped until stop",
+            f"{type(error).__name__}: {error}"[:240], journal=False, level="WARN"))
+
+
+_SURVIVOR_CMDLINE_CHARS = 160
+
+
+def _survivor_detail(pid: int) -> str:
+    """One survivor as 'pid N state S wchan W cmd ...', with home and cwd paths shortened."""
+    def read(name: str) -> bytes:
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as handle:
+                return handle.read()
+        except OSError:
+            return b""
+
+    stat = read("stat")
+    state = stat.rsplit(b")", 1)[1].split()[0].decode(errors="replace") if b")" in stat else "?"
+    wchan = read("wchan").decode(errors="replace").strip() or "-"
+    command = read("cmdline").replace(b"\0", b" ").decode(errors="replace").strip() or "?"
+    for prefix, short in ((os.getcwd(), "."), (os.path.expanduser("~"), "~")):
+        if prefix and prefix != "/":
+            command = command.replace(prefix, short)
+    if len(command) > _SURVIVOR_CMDLINE_CHARS:
+        command = command[:_SURVIVOR_CMDLINE_CHARS] + "..."
+    return f"pid {pid} state {state} wchan {wchan} cmd {command}"
+
+
+def _report_survivors(pids: list[int]) -> str:
+    summary = "engine workers survived teardown: " + "; ".join(
+        _survivor_detail(pid) for pid in sorted(pids))
+    # One line per run: the reason log keeps only the first occurrence of a cause.
+    _reason_log.emit_reason("invariant", "engine_worker_survived_teardown", "engine_child",
+                            f"{len(pids)} engine worker(s) survived teardown", summary,
+                            journal=False, level="ERROR")
+    return summary
 
 
 def _reap_workers() -> None:
@@ -1722,6 +1764,7 @@ def _reap_workers() -> None:
     else:
         from engine.kernel_exec_tracker import Descendants, ProcessTable
 
+    _orphan_reaper.stop()
     pid = os.getpid()
     table = ProcessTable()
     family = Descendants(pid, table)
@@ -1729,10 +1772,15 @@ def _reap_workers() -> None:
     kill_until = term_until + _WORKER_KILL_SECONDS
     signalled = set()
     escalated = False
+    live: list = []
     while True:
         now = time.monotonic()
         if now >= kill_until:
-            raise RuntimeError("engine workers survived teardown")
+            # Zombies are not workers: only processes still running count as survivors.
+            survivors = [row.pid for row in live if not getattr(row, "zombie", False)]
+            if survivors:
+                raise RuntimeError(_report_survivors(survivors))
+            return
         rows = table.snapshot()
         live = [row for row in family.update(rows) if row.pid != pid]
         while True:
