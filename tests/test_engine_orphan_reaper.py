@@ -1,7 +1,9 @@
 """The engine reaps adopted orphans during the run without stealing any owner's exit status."""
+import os
 import subprocess
 import sys
 from pathlib import Path
+import textwrap
 from textwrap import dedent
 
 import pytest
@@ -174,3 +176,38 @@ def test_teardown_survivor_report_names_pid_and_command():
     assert f"pid {lines['PID'].strip()}" in message, message
     assert "stuck-worker-marker" in message, message
     assert "state " in message and "wchan " in message, message
+
+
+# Engine-level path: _child._adopt_orphan_workers() alone reaps an adopted grandchild mid-run.
+def test_engine_subreaper_reaps_adopted_orphans_during_the_run(tmp_path):
+    if sys.platform != "linux":
+        pytest.skip("subreaper is linux-only")
+    script = textwrap.dedent("""
+        import os, sys, time
+        from stateframe import _child
+        _child._adopt_orphan_workers()
+        mid = os.fork()
+        if mid == 0:
+            if os.fork() == 0:
+                time.sleep(0.2)
+                os._exit(0)
+            os._exit(0)
+        os.waitpid(mid, 0)
+        time.sleep(1.5)
+        zombies = []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                stat = open(f"/proc/{name}/stat").read()
+            except OSError:
+                continue
+            fields = stat.rsplit(")", 1)[1].split()
+            if fields[0] == "Z" and int(fields[1]) == os.getpid():
+                zombies.append(int(name))
+        print(len(zombies))
+    """)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip().splitlines()[-1] == "0"
