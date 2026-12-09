@@ -196,7 +196,9 @@ Under the fallback, post-exit memory verification has no wall-clock cap. If a pr
 
 ## Environment seed storage
 
-The `STATEFRAME_ENV_SEED_MAX_GB` cap is soft: the newest seed and seeds in use can keep the store above it. On Linux, a seed whose files are still hard-linked into a run environment cannot be evicted until that run is removed with `stateframe gc`.
+The `STATEFRAME_ENV_SEED_MAX_GB` cap is soft: the newest seed and seeds in use can keep the store above it.
+
+Run environments are cloned from the seed with reflinks where the filesystem has them and as full copies elsewhere, so a run's environment never shares a file with the seed. On a filesystem without reflinks each run therefore pays the full size of its environment in disk. `STATEFRAME_ENV_SEED_ROOT` (an absolute directory you own that others cannot write to) shares one seed store across runs on the host; a path that fails those checks is rejected and the per-run store is used. A run refuses to start when free disk is under 1.2 times the seed size plus 64 MiB, and says how much it needed. `stateframe gc --scratch` removes the environment, seed copies and repo-intel cache of runs that are verifiably dead and idle for at least 48 hours; it is a dry run unless you add `--apply`.
 
 ## Hosted OpenAI-compatible endpoints
 
@@ -205,6 +207,12 @@ Without either a llama.cpp-shaped `GET /props` response, a populated, typed `GET
 The llama.cpp `/tokenize` endpoint is used only when the tokenizer origin is identified as llama.cpp by `/props` or a populated, typed `/slots` response, or explicitly selected with `STATEFRAME_PROVIDER=llama.cpp`. Strict hosted generation endpoints use the request meter's calibrated byte estimate unless `LLAMA_CPP_TOKENIZE_URL` points to a separate tokenizer origin that meets that condition; the estimate can be less exact than tokenization by the model server.
 
 Hosted endpoints cannot use prompt-cache reuse, KV chunk reuse, self-plan prefill, true prompt continuation, routed static slots, history-compaction cache/slot, or public-review `cache_prompt` unless `/props` or a typed `/slots` response proves the selected origin is llama.cpp, or the operator explicitly sets `STATEFRAME_PROVIDER=llama.cpp`. The shipped profile's automatic prompt-cache pin degrades when `/slots` is unproven and does not block an otherwise valid request; StateFrame reports the reason in the CLI summary and journal. Selecting an actual cache request or slot still requires proof. Study capacity preflight is restricted to a loopback llama.cpp endpoint; template-conformance `/apply-template` calls require llama.cpp dialect proof. Any slot ID or save/restore/erase operation still needs a successful `/slots` proof and a reported slot ID. History compaction with `cache_prompt=true` also needs an explicitly selected slot reported by `/slots`. Unsupported selections fail with a typed capability error rather than silently changing behavior. The override trusts the operator's dialect choice; it does not prove slot support. No slot ID is invented.
+
+## Journal attach and transport retries (0.12.8)
+
+- The first time a per-request observer (such as the token meter) attaches to a run journal, StateFrame still makes one full verifying pass over the journal. Later attaches reuse rows already verified, so the cost stays near flat, but that first pass grows with the length of the run, and a changed journal prefix forces the full pass again.
+- Against a strict OpenAI-compatible provider, a TLS failure that arrives before any reply bytes can mean the provider already accepted the request. StateFrame resends it once rather than void the run, and records `possible_double_bill` on that attempt in the journal. In that case the provider may bill the request twice. A second such failure ends the attempt.
+- The plateau stop (40 main requests with no product change and no newly red check) ends the run as `STALLED` and delivers the live workspace without picking a best state. A run that is only slow, but still changing files or turning checks red, is not stopped by it.
 
 ## Request-compatible digest residual
 

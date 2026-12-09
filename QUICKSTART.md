@@ -40,6 +40,10 @@ stateframe run --profile r2hc3 --repo examples/discount_bug \
 
 `authored` also lets a run submit helper units for sandboxed validation. Network and write access need separate `--mutation-network` and `--mutation-write` grants. See the [mutation units guide](docs/guide/mutations.md) for the available controls and limits.
 
+## Large repositories
+
+In a repository with more than 200 source files, name the files the change may touch with `--target` and `--edit`. Without them, StateFrame ranks the files by how well they match the task and the checks, picks up to 12, and prints the list. If the checks plus the editable files are too big to send whole, the files your checks import and the task names go in full and the rest stay editable but are listed by size, so the model reads them on demand. If even the top-ranked file cannot fit the request limit, the run stops before sending anything instead of cutting it. A run that goes 40 main requests without changing a product file or turning a check newly red stops as `STALLED` and delivers the workspace as it is. See [Real repositories](README.md#real-repositories).
+
 ## Review or apply a result
 
 Open `final.diff` in the run directory to review the result. Add `--apply-changes`

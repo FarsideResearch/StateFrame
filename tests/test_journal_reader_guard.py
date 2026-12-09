@@ -20,6 +20,15 @@ ALLOWLIST = {
         "wait_for_saved reads run_dir/checkpoints/events.jsonl live; this is the checkpoint "
         "event log, not a measurement journal (rel330b c8031fe)."
     ),
+    "test_h5_env_clone.py::test_provision_fails_closed_on_low_space_and_journals_a_vital_event": (
+        "reads run_dir/vital-events.jsonl, the vital event log, not a measurement journal."
+    ),
+    "test_h5_env_clone.py::test_other_run_env_errors_turn_the_env_off_loudly": (
+        "reads run_dir/vital-events.jsonl, the vital event log, not a measurement journal."
+    ),
+    "test_best_checkpoint.py::test_plateau_detection_reads_live_and_sealed_journals_and_fails_closed": (
+        "writes a sealed events.jsonl.xz fixture (and a corrupt one) for the plateau reader; no read."
+    ),
 }
 
 
@@ -203,8 +212,8 @@ def test_journal_bytes_missing_file_raises(tmp_path):
 def test_test_sources_use_the_shared_measurement_reader():
     violations = _raw_measurement_reads(TESTS)
     assert violations == [], f"read measurement journals through tests/_journal.py: {violations}"
-    assert len(ALLOWLIST) == 1
-    assert next(iter(ALLOWLIST.values()))
+    assert len(ALLOWLIST) == 4
+    assert all(ALLOWLIST.values())
 
 
 def test_planted_raw_events_glob_is_caught(tmp_path):

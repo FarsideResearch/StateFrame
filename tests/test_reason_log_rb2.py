@@ -77,7 +77,11 @@ def test_lean_history_mutation_logs_invariant_error_once(stream):
 def _seal_self(**overrides):
     fields = dict(request_id="req-1", deadline=None)
     fields.update(overrides)
-    return SimpleNamespace(**fields)
+    stub = SimpleNamespace(**fields)
+    # validate() delegates the full check to the instance; bind the real method to the stub.
+    stub._validate_full = lambda capture, runtime, body=None: seal.QualifiedRequest._validate_full(
+        stub, capture, runtime, body)
+    return stub
 
 
 def test_seal_identity_violation_is_error_once(stream):

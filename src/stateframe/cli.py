@@ -475,6 +475,11 @@ def build_parser(*, json_errors: bool = False, doctor_only: bool = False,
                         help="also reclaim unfinished runs and print that resume will be lost")
     gc_cmd.add_argument("--prune-seeds", action="store_true", default=None,
                         help="with explicit roots, also prune environment seeds unused for --older-than days")
+    gc_cmd.add_argument("--scratch", action="store_true",
+                        help="only sweep rebuildable scratch (env, seed copies, repo-intel cache) of dead runs "
+                             "idle for 48 h or more; dry run unless --apply")
+    gc_cmd.add_argument("--scratch-min-hours", type=float, default=48.0,
+                        help="idle hours before a dead run's scratch qualifies (never below 48)")
     gc_cmd.add_argument("--json", action="store_true", help="print the inventory as JSON")
 
     rehydrate_cmd = commands.add_parser("rehydrate", help="rebuild a run's Python environment")
@@ -1157,6 +1162,15 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.flush()
             else:
                 print(out)
+            return 0
+        if args.command == "gc" and args.scratch:
+            from .scratch_sweep import sweep_scratch
+            messages = []
+            result = sweep_scratch(args.roots or None, apply=args.apply, min_idle_hours=args.scratch_min_hours,
+                                   printer=messages.append if args.json else print)
+            if args.json:
+                result["messages"] = messages
+                print(json.dumps(result, indent=1, sort_keys=True))
             return 0
         if args.command == "gc":
             from .storage_gc import run_gc

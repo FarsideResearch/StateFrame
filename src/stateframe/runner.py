@@ -905,13 +905,13 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                  protected_test_hashes: dict[str, str] | None = None,
                  original_test_parent: Path | None = None,
                  execution_boundary: dict[str, object] | None = None,
-                 check_tool_root: str | None = None) -> dict[str, object]:
+                 check_tool_root: str | None = None, site: str = "check") -> dict[str, object]:
     """Check a throwaway copy through the engine policy in a fresh interpreter.
 
     ``test_python``: the interpreter the command runs, handed to an engine that reads STATEFRAME_TEST_PYTHON so its
     sandbox admits it (None for an older engine, which would refuse the unknown setting)."""
     try:
-        return outer_checks.run(command, cwd, python=python, timeout_s=timeout_s,
+        result = outer_checks.run(command, cwd, python=python, timeout_s=timeout_s,
                                 deadline=deadline, test_env=validate_test_env(test_env or {}),
                                 pytest_plugins=pytest_plugins, test_python=test_python,
                                 runner_kind=runner_kind, capture_output=capture_output,
@@ -926,6 +926,15 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                                 **({"check_tool_root": check_tool_root} if check_tool_root else {}))
     except (outer_checks.OuterCheckError, OSError) as error:
         raise RunError(str(error)) from error
+    bounded = result.get("check_argv_bounded") if isinstance(result, dict) else None
+    if isinstance(bounded, dict):
+        # Only over-bound selections are reported; small checks keep their journals unchanged.
+        _reason_log.emit_reason("invariant", f"check_argv_bounded_{site}", "runner",
+                                "check selection moved to an args file",
+                                "the selection exceeded the execution argv bound", level="INFO",
+                                site=site, targets=bounded.get("targets"),
+                                mode=bounded.get("mode"), argfile_sha256=bounded.get("argfile_sha256"))
+    return result
 
 
 # A cold interpreter importing pytest inside a fresh sandbox can take tens of seconds on a loaded
@@ -1258,7 +1267,10 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
     "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
     "STATEFRAME_LENGTH_STOP_BUDGET_FACTOR": (),  # whole number 1 to 4, default 2
+    "STATEFRAME_PLATEAU_STOP": ("off", "on"),  # stop cleanly after a window of main requests with no product change and no new red
+    "STATEFRAME_PLATEAU_STOP_WINDOW": (),  # whole number 1 to 1000, default 40
     "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
+    "STATEFRAME_SCOPED_REQUIRED": ("off", "on"),
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
@@ -1441,6 +1453,7 @@ _PROFILE_RUNNER_DEFAULTS = {
     "STATEFRAME_BYTE_WALL_DEGRADE": "off",
     "STATEFRAME_TESTMAKER": "on",
     "STATEFRAME_VISIBLE_NO_BREAK": "on",
+    "STATEFRAME_PLATEAU_STOP": "on",
 }
 OPT_IN_RUNNER_DEFAULTS = {
     "STATEFRAME_EVICTFIX": "legacy",
@@ -1547,6 +1560,13 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
             low, high = (1, 4) if name.endswith("_FACTOR") else (0, 8000)
             if not (raw.isascii() and raw.isdecimal()) or not low <= int(raw) <= high:
                 raise RunError(f"{name}={raw!r} must be a whole number from {low} to {high}")
+            if name not in engine_switches(engine_dir):
+                raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
+            chosen[name] = str(int(raw))
+            continue
+        if name == "STATEFRAME_PLATEAU_STOP_WINDOW":
+            if not (raw.isascii() and raw.isdecimal()) or not 1 <= int(raw) <= 1000:
+                raise RunError(f"{name}={raw!r} must be a whole number from 1 to 1000")
             if name not in engine_switches(engine_dir):
                 raise RunError(f"{name} is set, but this engine does not support it; unset it to run")
             chosen[name] = str(int(raw))
@@ -4618,7 +4638,8 @@ def _best_checkpoint_candidate(run: Path, baseline: Path, spec: dict, terminal: 
     sealed = (outcomes.sealed_artifact_digest(terminal) is not None
               or (isinstance(submission, dict) and submission.get("stored") is True))
     if (not best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=sealed)
-            or not best_checkpoint.capture_paths(run)):
+            or not best_checkpoint.capture_paths(run)
+            or best_checkpoint.plateau_stopped(run)):
         return final_candidate(run)
     try:
         _, files, report = best_checkpoint.choose(
@@ -4666,7 +4687,7 @@ def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dic
                 test_python=_outer_test_python(options), pytest_plugins=options.pytest_plugins,
                 runner_kind=options.runner_kind, check_settings=check_settings,
                 required_test_ledger=pytest, protected_test_hashes=spec.get("original_test_hashes"),
-                execution_boundary=execution_boundary, **_check_tool_option(spec))
+                execution_boundary=execution_boundary, site="checkpoint", **_check_tool_option(spec))
         except RunError:
             return None
         if result.get("execution_complete") is False or result.get("protected_test_tampered"):
@@ -4756,7 +4777,9 @@ def _journal_usage_sends(run: Path) -> list[dict[str, object]]:
                 accounting = event.get("accounting")
                 accounting = accounting if isinstance(accounting, dict) else {}
                 if event.get("kind") != "response_received" and not (
-                        event.get("kind") == "degeneration_detected" and "usage_sources" in accounting):
+                        event.get("kind") in {"degeneration_detected", "transport_error"}
+                        and event.get("discarded_response") is True
+                        and "usage_sources" in accounting):
                     continue
                 response = event.get("response")
                 response = {"usage": accounting.get("raw_usage"), "timings": accounting.get("raw_timings"),
@@ -6611,7 +6634,8 @@ def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, t
         return final_candidate(run), revision, reason, None
 
     report = None
-    if score_captures and best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=False):
+    if (score_captures and best_checkpoint.enabled(spec.get("best_checkpoint"), sealed=False)
+            and not best_checkpoint.plateau_stopped(run)):
         try:
             _, _, report = best_checkpoint.choose(
                 run, work.snapshot or work.original, test_runner,

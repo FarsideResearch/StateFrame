@@ -1,16 +1,10 @@
-"""Minimal final-boundary hooks for the five lane C mechanisms."""
+"""Minimal final-boundary hooks for the witness and behavior-witness projections."""
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
 
-from kernel_gap_failure_cards import build_failure_card, render_failure_card
-from kernel_gap_hypothesis_recovery import (
-    continuity_projection, recover_hypothesis, render_recovery,
-)
-from kernel_gap_navigation import build_index, locate, render_navigation
-from kernel_gap_surface_coverage import reduce_coverage, render_coverage
-from kernel_gap_switches import any_enabled, emit, guidance_enabled, truth_enabled
+from kernel_gap_switches import any_enabled, emit, truth_enabled
 from kernel_gap_witnesses import render_witness_suite, run_witnesses
 
 
@@ -38,7 +32,7 @@ def apply_gap_request_hooks(runtime: object, frame: Mapping[str, object],
     journal = getattr(runtime, "journal", None)
     revision = str(getattr(runtime, "product_revision", ""))
     blocks: list[str] = []
-    audit: dict[str, object] = {"request_id": str(request_id), "truth": [], "guidance": False}
+    audit: dict[str, object] = {"request_id": str(request_id), "truth": []}
 
     cases = getattr(runtime, "gap_witness_cases", ())
     invoke = getattr(runtime, "gap_witness_invoke", None)
@@ -51,39 +45,6 @@ def apply_gap_request_hooks(runtime: object, frame: Mapping[str, object],
         blocks.append(render_witness_suite(suite))
         audit["truth"].append("witnesses")
 
-    if truth_enabled("STATEFRAME_GAPS_NAVIGATION"):
-        index = getattr(runtime, "gap_navigation_index", None)
-        if index is None:
-            sources = getattr(runtime, "gap_navigation_sources", {})
-            if isinstance(sources, Mapping) and sources:
-                index = build_index(sources, revision=revision, journal=journal)
-        query = str(getattr(runtime, "gap_navigation_query", "") or "")
-        rendered = render_navigation(locate(
-            index, query, journal=journal,
-        ) if index is not None and query else None)
-        if rendered:
-            blocks.append(rendered)
-            audit["truth"].append("navigation")
-
-    if truth_enabled("STATEFRAME_GAPS_FAILURE_CARDS"):
-        failure = getattr(runtime, "gap_failure_evidence", None)
-        if isinstance(failure, Mapping):
-            card = build_failure_card(failure, journal=journal,
-                                      symbol_index=getattr(runtime, "gap_symbol_index", None))
-            rendered = render_failure_card(card)
-            if rendered:
-                blocks.append(rendered)
-                audit["truth"].append("failure_cards")
-
-    if truth_enabled("STATEFRAME_GAPS_SURFACE_COVERAGE"):
-        bindings = getattr(runtime, "gap_surface_bindings", ())
-        receipts = getattr(runtime, "gap_surface_receipts", ())
-        if bindings:
-            report = reduce_coverage(bindings, receipts, current_revision=revision,
-                                     journal=journal)
-            blocks.append(render_coverage(report))
-            audit["truth"].append("surface_coverage")
-
     if behavior_on:
         from kernel_behavior_witness import request_block
         decision = getattr(runtime, "_last_completion_decision", None)
@@ -92,28 +53,6 @@ def apply_gap_request_hooks(runtime: object, frame: Mapping[str, object],
         if block:
             blocks.append(block)
             audit["truth"].append("behavior_witness")
-
-    selected_model = str(model_name or getattr(runtime, "model_name", "")
-                         or os.environ.get("STATEFRAME_MODEL_NAME", ""))
-    if guidance_enabled(selected_model):
-        state = getattr(runtime, "gap_hypothesis_state", None)
-        observation = getattr(runtime, "gap_hypothesis_observation", None)
-        candidates = getattr(runtime, "gap_hypothesis_candidates", ())
-        if isinstance(state, Mapping) and isinstance(observation, Mapping):
-            recovery = recover_hypothesis(state, observation, candidates,
-                                          model_name=selected_model, journal=journal)
-            rendered = render_recovery(recovery)
-            if rendered:
-                store = getattr(runtime, "decision_continuity", None)
-                sync = getattr(store, "sync_organ_projection", None)
-                if recovery is not None and callable(sync):
-                    try:
-                        sync(continuity_projection(recovery),
-                             existing_refs=observation.get("evidence_refs", ()))
-                    except Exception:  # noqa: BLE001 - advisory sync is fail-open
-                        pass
-                blocks.append(rendered)
-                audit["guidance"] = True
 
     blocks = [block for block in blocks if block]
     if not blocks:
@@ -129,7 +68,7 @@ def apply_gap_request_hooks(runtime: object, frame: Mapping[str, object],
     outgoing.append({"role": "user", "content": content})
     emit(journal, "gaps_runtime_projection", producer=PRODUCER, enabled_value=True,
          request=str(request_id), truth_count=len(audit["truth"]),
-         guidance=bool(audit["guidance"]), projected_tokens=_approx_tokens(content))
+         guidance=False, projected_tokens=_approx_tokens(content))
     return outgoing, audit
 
 

@@ -46,12 +46,16 @@ _PRIVATE_MARKERS = re.compile(
     r"(?i)(?:grader|graders|gold|private|hidden|oracle|sentinel|"
     r"expected[_ -]?patch|grade[_ -]?history|task[_ -]?id|report[_ -]?text)"
 )
+# Secret-like and tool-state names are private at any depth.
 _PRIVATE_PATH_PARTS = frozenset({
     ".git", ".stateframe",
-    "__pycache__", "node_modules", "dist", "build", "coverage",
+    "__pycache__", "node_modules",
     "grader", "graders", "gold", "private", "hidden", "hidden_tests", "backups",
-    "evaluator", "evaluators", "oracle", "sentinel", "reports",
+    "evaluator", "evaluators", "oracle", "sentinel",
 })
+# Build/output names are private only as the first path component: a nested
+# package directory such as ``pkg/reports`` is ordinary product source.
+_TOP_LEVEL_PRIVATE_PATH_PARTS = frozenset({"reports", "build", "dist", "coverage", "target"})
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,8 @@ def public_path(path: object) -> str | None:
     normalized = "/".join(raw_parts)
     parts = normalized.split("/")
     if any(part.casefold() in _PRIVATE_PATH_PARTS or part.startswith(".") for part in parts):
+        return None
+    if parts[0].casefold() in _TOP_LEVEL_PRIVATE_PATH_PARTS:
         return None
     return normalized
 

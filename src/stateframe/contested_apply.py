@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .engine.kernel_original_tests import pinned_sources
-from .test_runners import original_test_paths
+from .test_runners import bound_command_text, check_argv_module, original_test_paths
 
 
 class GuardFailed(ValueError):
@@ -60,6 +60,11 @@ def review(*, parent: Path, candidate: Path, original_hashes: Mapping[str, str],
         if new_failures:
             raise GuardFailed("G4", f"new test failed: {new_failures[0]}")
 
+    helper = check_argv_module()
+    try:
+        bounded_command = bound_command_text(command, candidate)  # a declared command that cannot be bounded fails closed here
+    except helper.CheckArgvUnbounded as error:
+        raise GuardFailed("G4", str(error)) from error
     check_unrelated(declared_failures)
     baseline_declared = _outcomes(before, "G4", "baseline command")
     if before.get("passed") is not True or not baseline_declared:
@@ -73,8 +78,12 @@ def review(*, parent: Path, candidate: Path, original_hashes: Mapping[str, str],
 
     def census(root: Path, modules: set[str], *, hashes: Mapping[str, str],
                pinned: bool = False) -> dict:
-        args = [python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=",
-                "--", *sorted(modules)]
+        helper = check_argv_module()
+        prefix = [python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=", "--"]
+        try:
+            args = helper.bounded_argv(prefix, sorted(modules), root).argv
+        except helper.CheckArgvUnbounded as error:
+            raise GuardFailed("G4", str(error)) from error
         return run_check(shlex.join(args), root, test_env=census_env,
                          protected_test_hashes=hashes, original_test_parent=parent if pinned else None)
 
@@ -109,7 +118,7 @@ def review(*, parent: Path, candidate: Path, original_hashes: Mapping[str, str],
     if pinned.keys() != authored.keys():
         raise GuardFailed("G4", "new test IDs changed between the pinned and edited suites")
 
-    edited_declared = run_check(command, candidate, test_env=test_env, protected_test_hashes=authored_hashes)
+    edited_declared = run_check(bounded_command, candidate, test_env=test_env, protected_test_hashes=authored_hashes)
     edited_selection = _outcomes(edited_declared, "G2", "edited command")
     if red := sorted(node for node in declared_failures if edited_selection.get(node) != "passed"):
         raise GuardFailed("G2", f"edited original did not pass declared check: {red[0]}")

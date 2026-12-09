@@ -136,6 +136,10 @@ RANDOM_CALL_ALLOWLIST = {
         "uuid.uuid4": (
             2, "Creates host profiling/runtime IDs; provider request IDs use content_wire_id."
         ),
+        "random.uniform": (
+            1, "Transport-retry backoff jitter (commit 2e90e9e6): scales only the sleep delay between "
+               "retries and the journaled backoff_s; the body and wire id are rebuilt without it."
+        ),
     },
     "src/stateframe/engine/kernel_mutate_build.py": {
         "uuid.uuid4": (

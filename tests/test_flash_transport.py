@@ -136,7 +136,8 @@ def test_existing_timeout_retry_uses_same_wire_when_permitted(
     assert [event["retry_scheduled"] for event in errors] == [True]
 
 
-def test_ssl_error_with_unknown_submission_is_terminal(monkeypatch, tmp_path):
+def test_ssl_error_with_unknown_submission_resends_once_then_is_terminal(monkeypatch, tmp_path):
+    """Ruled 0.12.8: a strict pre-reply TLS failure resends once, journaled as possibly billed."""
     monkeypatch.setenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", "3")
     calls = []
 
@@ -148,8 +149,10 @@ def test_ssl_error_with_unknown_submission_is_terminal(monkeypatch, tmp_path):
     journal = kernel_measurement.AuditJournal(tmp_path, "flash-ssl", {})
     with pytest.raises(kernel_measurement.HarnessTransportError):
         send(journal, "https://127.0.0.1:1/v1/chat/completions")
-    assert calls == [WIRE]
-    assert_terminal_attempt(_events(journal), "SSLError")
+    assert calls == [WIRE, WIRE]
+    events = _events(journal)
+    retries = [e for e in events if e["kind"] == "provider_transport_retry"]
+    assert len(retries) == 1 and retries[0].get("possible_double_bill") is True
 
 
 @pytest.mark.parametrize("stall_after", [None, 1], ids=["healthy", "deadline"])

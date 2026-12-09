@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import inspect
 import json
 import math
 import os
@@ -945,6 +946,13 @@ def _exact_token_count_cache_enabled() -> bool:
     return os.environ.get("STATEFRAME_EXACT_TOKEN_COUNT_CACHE", "").strip().casefold() in {
         "1", "true", "yes", "on",
     }
+
+
+def _accepts_weak_observers(subscribe: object) -> bool:
+    try:
+        return "weak" in inspect.signature(subscribe).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class RequestTokenMeter:
@@ -2031,9 +2039,13 @@ class RequestTokenMeter:
             self._emit_fallback()
             return
         try:
+            # The journal reaps this subscription when the meter is collected, so
+            # per-request meters do not accumulate as live subscribers.
+            options = {"weak": True} if _accepts_weak_observers(subscribe) else {}
             subscribe(
                 self._subscriber_name, self.observe_record,
                 kinds=("request_diet_applied", "request_submitted", "response_received"),
+                **options,
             )
         except Exception as error:
             self._record_observer_failure("journal_subscribe", error)

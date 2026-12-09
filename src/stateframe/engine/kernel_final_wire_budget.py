@@ -456,6 +456,16 @@ def reconcile_frozen_budget(capture, runtime, body, *, frozen_inputs=None,
                       "meter": meter}
     offline_limit, token_limit = _lean_request_limits(body, FREE_STAGE, **budget_options)
     verified_limit = _lean_request_limits(body, FREE_STAGE, exact_tokenizer=True, **budget_options)[0]
+    from kernel_request_budget import ENDPOINT_SIZE
+    uncapped = ENDPOINT_SIZE.uncapped_prompt_budget
+    if (source_first and uncapped is not None and snapshot.prompt_limit > token_limit):
+        # The certificate priced a required floor above the frame ceiling (see
+        # _frame_ceiling_floor_room); bind it to the same verified context room.
+        offline_limit, wide_tokens = _lean_request_limits(
+            body, FREE_STAGE, prompt_budget=uncapped, **budget_options)
+        verified_limit = _lean_request_limits(
+            body, FREE_STAGE, exact_tokenizer=True, prompt_budget=uncapped, **budget_options)[0]
+        token_limit = min(wide_tokens, snapshot.prompt_limit)
     byte_limit = verified_limit if method in {"tokenize", "verified_byte_bound"} else offline_limit
     if ceilings is not None:
         byte_limit = ceilings.exact_cap(byte_limit)

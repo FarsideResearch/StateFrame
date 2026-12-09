@@ -12,7 +12,7 @@ from .engine.kernel_exec_capability import (
     SYSTEM_SHELL_PATHS, PathInventoryStamps, current_path_authority_fingerprint,
     path_authority_fingerprint, path_directory_stamp, path_executable_roots,
 )
-from .engine.kernel_run_env import RunEnvError, create_run_env
+from .engine.kernel_run_env import RunEnvError, RunEnvSpaceError, create_run_env
 from .storage_gc import _write_json_atomic
 
 
@@ -216,6 +216,37 @@ def path_authority() -> tuple[list[str], list[str]]:
     return list(map(str, directories)), snapshot["roots"]
 
 
+VITAL_EVENTS_FILE = "vital-events.jsonl"
+# Settings that shape the run environment clone; the effective values are journaled with the clone.
+ENV_CLONE_SETTINGS = ("STATEFRAME_ENV_SEED_ROOT",)
+
+
+def record_vital_event(run_dir: Path, event: dict) -> None:
+    """Append one host-side vital event (a run capability was lost or a start aborted) to the run directory."""
+    line = json.dumps({"vital": True, **event}, sort_keys=True) + "\n"
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(run_dir / VITAL_EVENTS_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(descriptor, line.encode())
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        print(f"warning: vital event could not be recorded: {error}", file=sys.stderr)
+
+
+def _journal_clone_settings(run_dir: Path) -> None:
+    """Add the effective clone settings to env-seed.json (written by create_run_env for seeded clones)."""
+    path = run_dir / "env-seed.json"
+    try:
+        record = json.loads(path.read_text())
+        record["settings"] = {name: os.environ.get(name) for name in ENV_CLONE_SETTINGS}
+        _write_json_atomic(path, record)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass  # No seed record (system python or copy mode): nothing to annotate.
+
+
 def provision(options, run_dir: Path, spec: dict) -> None:
     from .runner import use_run_env_python
 
@@ -241,15 +272,20 @@ def provision(options, run_dir: Path, spec: dict) -> None:
             spec["shell_path_snapshot"] = snapshot
     if settings.run_env and settings.shell != "off":
         source = spec.setdefault("run_env_source_python", options._test_python)
-        workspace_objects = spec.get("environment", {}).get("STATEFRAME_WORKSPACE_OBJECTS") == "on"
         try:
             environment = create_run_env(
                 run_dir, Path(source), source_repo=Path(spec["repo"]),
                 authorized_read_roots=tuple(Path(path).resolve(strict=True) for path in settings.shell_read),
-                allow_source_tree=getattr(options, "allow_source_tree", False),
-                # Object checkpoint trees cannot retain hardlinks that reach outside the run.
-                allow_seed_hardlinks=not workspace_objects)
+                allow_source_tree=getattr(options, "allow_source_tree", False))
+        except RunEnvSpaceError as error:
+            # Fail closed: a run that cannot get its environment must not start half-provisioned.
+            record_vital_event(run_dir, {"event": "run_env_start_aborted", "reason": "insufficient_disk_space",
+                                         "detail": str(error)})
+            print(f"run start aborted: {error}", file=sys.stderr)
+            raise
         except RunEnvError as error:
+            record_vital_event(run_dir, {"event": "run_env_off", "reason": "run_env_error",
+                                         "detail": str(error)})
             print(f"run environment off: {error}; dependency installs will not persist for checks",
                   file=sys.stderr)
             settings = replace(settings, run_env=False)
@@ -258,6 +294,7 @@ def provision(options, run_dir: Path, spec: dict) -> None:
             settings_file = run_dir / "tool-settings.json"
             _write_json_atomic(settings_file, settings.as_dict(), mode=0o600)
         else:
+            _journal_clone_settings(run_dir)
             use_run_env_python(options, environment)
             spec["run_env"] = {"root": str(environment.root), "kind": environment.kind,
                                "env": dict(environment.env),

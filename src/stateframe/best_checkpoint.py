@@ -11,6 +11,7 @@ import ast
 import base64
 import contextlib
 import json
+import lzma
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,29 @@ def enabled(value: object, *, sealed: bool) -> bool:
     if sealed:
         return False
     return str(value if value is not None else "off").strip().lower() == "on"
+
+
+def plateau_stopped(run: Path) -> bool:
+    """True when the run's engine journal recorded a plateau stop.
+
+    A plateau stop delivers the live workspace, so selection must not replace it. Only that
+    journaled event counts; other stalled runs keep their selection. An unreadable journal
+    is treated as no plateau stop.
+    """
+    from .engine.kernel_journal_store import journal_paths, open_journal
+
+    try:
+        for path in journal_paths(Path(run) / "worker" / "measurement-runs"):
+            with open_journal(path) as source:
+                for line in source:
+                    if '"plateau_stop"' not in line:
+                        continue
+                    record = json.loads(line)
+                    if isinstance(record, dict) and record.get("kind") == "plateau_stop":
+                        return True
+    except (OSError, UnicodeError, ValueError, EOFError, lzma.LZMAError):
+        return False
+    return False
 
 
 def capture_paths(run: Path) -> list[Path]:

@@ -65,6 +65,39 @@ def pid_alive(pid: int, *, platform: str = sys.platform, proc: Path = PROC) -> b
     return not (platform.startswith("linux") and linux_zombie(pid, proc))
 
 
+def start_time(pid: int, proc: Path = PROC) -> int | None:
+    """Process start time in clock ticks since boot (/proc/<pid>/stat field 22), or None when unreadable."""
+    try:
+        data = (proc / str(pid) / "stat").read_bytes()
+    except OSError:
+        return None
+    _, separator, rest = data.rpartition(b")")
+    fields = rest.split()
+    if not separator or len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def identity_alive(pid: int, recorded_start: int, proc: Path = PROC) -> bool | None:
+    """Whether the process recorded as (pid, start time) still runs; None when /proc cannot decide.
+
+    A reused pid has a different start time, so it counts as dead. Zombies count as dead.
+    """
+    if pid <= 0 or not (proc / "self" / "stat").exists():
+        return None
+    if not (proc / str(pid)).exists():
+        return False
+    if linux_zombie(pid, proc):
+        return False
+    current = start_time(pid, proc)
+    if current is None:
+        return None
+    return current == recorded_start
+
+
 def group_alive(pgid: int, *, platform: str = sys.platform, proc: Path = PROC) -> bool:
     """Whether a process group has a live member, excluding Linux zombie-only groups."""
     if pgid <= 0:
@@ -82,4 +115,4 @@ def group_alive(pgid: int, *, platform: str = sys.platform, proc: Path = PROC) -
     return True
 
 
-__all__ = ["group_alive", "linux_zombie", "pid_alive"]
+__all__ = ["group_alive", "identity_alive", "linux_zombie", "pid_alive", "start_time"]

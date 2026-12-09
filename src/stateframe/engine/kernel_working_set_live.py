@@ -54,9 +54,14 @@ def certified_source_frame_fits(body, prepared, ceiling):
     certificate = prepared.rendered.certificate
     snapshot = certificate.snapshot
     measured = prepared.measurement
+    # A snapshot wider than the frame ceiling exists only for an admitted required
+    # floor (see _frame_ceiling_floor_room); its bound is that verified room.
+    floor_room = snapshot.prompt_limit > ceiling
+    exact = measured.method == "tokenize" and bool(measured.tokenizer_identity)
     if (not snapshot.source_first or snapshot.frame_limit is not None
-            or measured.method != "tokenize" or not measured.tokenizer_identity
-            or not 0 < measured.prompt_tokens <= min(ceiling, snapshot.prompt_limit)):
+            or not (exact or (floor_room and measured.method == "calibrated_bytes"))
+            or not 0 < measured.prompt_tokens <= (snapshot.prompt_limit if floor_room
+                                                  else min(ceiling, snapshot.prompt_limit))):
         return False
     if not any(trial.body_sha256 == certificate.body_sha256
                and trial.assignment_digest == certificate.assignment_digest
@@ -672,8 +677,12 @@ def _frame_ceiling_floor_room(body, meter, source_first, context_tokens, prompt_
         return None
     offline, exact, tokens = working_set_limits(
         body, meter, source_first=True, context_tokens=context_tokens, prompt_budget=uncapped)
-    # Same byte authority the ordinary snapshot uses (see with_source_request_budget).
-    return (tokens, offline if calibrated else exact) if tokens > prompt_limit else None
+    # Same byte authority the ordinary snapshot uses (see with_source_request_budget), but never
+    # above the request byte cap the final seal enforces: a floor that cannot fit takes the refusal.
+    import kernel_request_budget as request_budget
+    byte_room = min(offline if calibrated else exact, request_budget.HARD_MAX_REQUEST_BYTES,
+                    request_budget.DEFAULT_MAX_REQUEST_BYTES)
+    return (tokens, byte_room) if tokens > prompt_limit else None
 
 
 def with_source_request_budget(snapshot, *, byte_cap, prompt_limit, context_tokens):
@@ -784,6 +793,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         message_omissions, prepare_omission, slot_bytes,
         source_omissions, with_notice,
     )
+    import kernel_scoped_required as scoped_required
     from kernel_stable_wire_ownership import request_frame_index
     from kernel_read_receipts import (
         enabled as working_set_enabled, hero_source_evidence_enabled,
@@ -912,6 +922,9 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     if limits is not None:
         snapshot = replace(snapshot, byte_cap=min(snapshot.byte_cap, limits.max_request_bytes),
                            prompt_limit=min(snapshot.prompt_limit, limits.max_prompt_tokens))
+    if scoped_required.enabled() and snapshot.hero_source_evidence:
+        # Later turns start from the selection an earlier block produced.
+        snapshot = scoped_required.apply_memo(runtime, snapshot, capture, plan)
     from kernel_working_set_windows import frozen_enclosing_guards
     guards = frozen_enclosing_guards(snapshot, plan,
                                      getattr(runtime, "_empirical_frame_sources", {}))
@@ -920,10 +933,19 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     measure = live_measure(meter)
     if source_first:
         measure_candidate = measure
+        def floor_room_holds(measured, wire):
+            # A required floor admitted above the frame ceiling stays calibrated
+            # only while the exception can actually admit it (tokens and bytes
+            # within its verified room). Anything else keeps the byte-bound
+            # fallback exactly as before.
+            return (floor_exception is not None
+                    and 0 < measured.prompt_tokens <= floor_exception[0]
+                    and len(wire) <= floor_exception[1])
 
         def measure(wire):
             measured = measure_candidate(wire)
-            if measured.method == "calibrated_bytes" and len(wire) > offline_bytes:
+            if (measured.method == "calibrated_bytes" and len(wire) > offline_bytes
+                    and not floor_room_holds(measured, wire)):
                 rejected_limits.add("calibrated_bytes")
                 return replace(measured, method="verified_byte_bound")
             if measured.prompt_tokens > snapshot.prompt_limit:
@@ -1291,7 +1313,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 and any(slot.kind == "task_source" for slot in frozen.sources))
 
     def fail_open(reason, *, blocked=None):
-        nonlocal chain_recovered
+        nonlocal chain_recovered, snapshot
         mandatory_source = has_mandatory_source(snapshot)
         frame_ceiling = getattr(runtime, "frame_ceiling", None)
         reserve_limits = hero_output_reserve_limits(snapshot, frame_ceiling=frame_ceiling)
@@ -1336,14 +1358,37 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                     if exact.method == "tokenize" and exact.tokenizer_identity == count.tokenizer_identity:
                         return exact
                 return count
-        result, dropped, suffix = prepare_omission(
-            omission_snapshot, measure=omission_measure, frame_index=frame_index,
-            newest_suffix=getattr(capture, "_framefit5_newest_user_suffix", ()),
-            original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
-            offline_byte_limit=offline_bytes,
-            reduced_prompt_limit=reduced_prompt_limit,
-            done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None),
-            floor_exception=floor_exception)
+        def ordinary_measure(wire):
+            # Without the floor exception a calibrated estimate above the ordinary byte room
+            # is not trusted (the live measure keeps it only for an exception floor).
+            count = omission_measure(wire)
+            if count.method == "calibrated_bytes" and len(wire) > offline_bytes:
+                return replace(count, method="verified_byte_bound")
+            return count
+
+        def omission_trial(candidate, *, exception=floor_exception):
+            return prepare_omission(
+                candidate, measure=omission_measure if exception is not None else ordinary_measure,
+                frame_index=frame_index,
+                newest_suffix=getattr(capture, "_framefit5_newest_user_suffix", ()),
+                original_task=original_task_text(capture), strict_prompt_limit=limits is not None,
+                offline_byte_limit=offline_bytes,
+                reduced_prompt_limit=reduced_prompt_limit,
+                done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None),
+                floor_exception=exception)
+
+        result, dropped, suffix = omission_trial(omission_snapshot)
+        if (isinstance(result, Blocked) and result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP
+                and scoped_required.enabled() and has_mandatory_source(snapshot)):
+            narrowed = scoped_required.narrow(
+                runtime, capture, snapshot, omission_snapshot, omission_trial,
+                is_blocked=lambda value: isinstance(value, Blocked),
+                task_text=original_task_text(capture),
+                # A narrowed floor is ours to size: fit it inside the ordinary ceiling first.
+                ordinary_trial=(lambda candidate: omission_trial(candidate, exception=None))
+                if floor_exception is not None else None)
+            if narrowed is not None:
+                snapshot, (result, dropped, suffix) = narrowed
         if isinstance(result, Blocked):
             retry_original = retry_source_tokens and result.proof is None
             if (blocked is None or retry_original) and (chain_recovery or chain_degrade):
@@ -1637,6 +1682,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             # Optional context never invalidates the already qualified control.
             pass
     selected_snapshot = prepared.rendered.certificate.snapshot
+    scoped_required.emit_fitting(runtime, capture, selected_snapshot)
     if working_set_enabled() and chain_recovered is None and selected_snapshot.guaranteed_floor:
         reserve = (hero_output_reserve_limits(snapshot, frame_ceiling=getattr(runtime, "frame_ceiling", None))
                    if _fit_output_for_seal and limits is None else None)

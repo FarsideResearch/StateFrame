@@ -36,6 +36,7 @@ if __package__:
     from .cache_metrics import SIDE_SENDS, send_usage
     from .engine import kernel_reason_log as _reason_log
     from .engine.kernel_prompt_accounting import usage_call_kind
+    from .engine.kernel_pid_liveness import start_time as _process_start_time
     from .engine.kernel_safe_paths import safe_home
     from .skills import SkillError, skills_digest, verify_records
     from .state_dirs import private_directory, wire_stem
@@ -46,6 +47,7 @@ else:  # Executed by path under the selected project interpreter.
     from cache_metrics import SIDE_SENDS, send_usage
     from engine import kernel_reason_log as _reason_log
     from engine.kernel_prompt_accounting import usage_call_kind
+    from engine.kernel_pid_liveness import start_time as _process_start_time
     from engine.kernel_safe_paths import safe_home
     from skills import SkillError, skills_digest, verify_records
     from state_dirs import private_directory, wire_stem
@@ -1667,7 +1669,21 @@ def hold_engine_lock(run: Path):
     handle.truncate()
     handle.write(str(os.getpid()) + "\n")
     handle.flush()
+    _record_engine_identity(run)
     return handle
+
+
+ENGINE_IDENTITY_FILE = ".engine.identity.json"
+
+
+def _record_engine_identity(run: Path) -> None:
+    """Record this engine's pid and /proc start time so a sweeper can tell it from a reused pid."""
+    pid = os.getpid()
+    payload = json.dumps({"pid": pid, "start_time": _process_start_time(pid)}).encode()
+    try:
+        atomic_bytes(run / ENGINE_IDENTITY_FILE, payload)
+    except OSError:
+        pass  # Best effort: the lock itself stays authoritative.
 
 
 TEARDOWN_GRACE_SECONDS = 8.0

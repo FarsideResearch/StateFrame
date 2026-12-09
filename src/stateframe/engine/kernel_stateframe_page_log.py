@@ -58,6 +58,7 @@ _STATIC_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 _GREEN_CLAIM_MARKERS = (
     "[host] All tests pass on the current candidate.",
+    "[host] The public check passes on the current candidate;",
     "[host] Current candidate passes all tests.",
 )
 
@@ -694,17 +695,24 @@ def _validated_tail_contents(
         if not isinstance(content, str):
             raise PageLogError("volatile tail contains non-text user content")
         contents.append(content)
-    green_occurrences = sum(content.count(greenfact) for content in contents) if greenfact else 0
+    # A non-empty ``greenfact`` enables matching of every GREENFACT variant; the matched one is returned.
+    from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix as _suffix
+    variants = tuple(dict.fromkeys((greenfact, *GREENFACT_TEXTS))) if greenfact else ()
+
+    def greenfact_suffix(content: str) -> str:
+        return _suffix(content, greenfact) if variants else ""
+    green_occurrences = sum(content.count(text) for text in variants for content in contents)
     if not green_occurrences:
         return contents, ""
     suffix_indexes = [
-        index for index, content in enumerate(contents) if content.endswith(greenfact)
+        index for index, content in enumerate(contents) if greenfact_suffix(content)
     ]
     if green_occurrences != 1 or len(suffix_indexes) != 1:
         raise PageLogError("GREENFACT is not a unique exact suffix of one current user tail")
     index = suffix_indexes[0]
-    contents[index] = contents[index][:-len(greenfact)]
-    return contents, greenfact
+    matched = greenfact_suffix(contents[index])
+    contents[index] = contents[index][:-len(matched)]
+    return contents, matched
 
 
 def _record_logical_page(
@@ -1181,7 +1189,7 @@ def _project_request_once(
     if measure_token_policy and token_meter is None:
         raise PageLogError("exact request token meter is required")
     from kernel_stateframe_frame_append import materialize_payload, _same
-    from kernel_greenfact import GREENFACT_TEXT
+    from kernel_greenfact import GREENFACT_TEXT, GREENFACT_TEXTS, greenfact_suffix
 
     if measure_token_policy:
         measured = getattr(token_meter, "measure", None)
@@ -1424,20 +1432,22 @@ def _project_request_once(
     if green:
         final_messages = projected.get("messages")
         final = final_messages[-1] if isinstance(final_messages, list) and final_messages else None
-        if not isinstance(final, Mapping) or not str(final.get("content") or "").endswith(GREENFACT_TEXT):
+        if not isinstance(final, Mapping) or not greenfact_suffix(str(final.get("content") or "")):
             raise PageLogError("final V message does not end with the exact GREENFACT suffix")
-        if sum(str(message.get("content") or "").count(GREENFACT_TEXT)
+        if sum(str(message.get("content") or "").count(text)
+               for text in GREENFACT_TEXTS
                for message in final_messages if isinstance(message, Mapping)) != 1:
             raise PageLogError("GREENFACT must appear exactly once in the final request")
     for message in log:
         content = str(message.get("content") or "")
-        if GREENFACT_TEXT in content or any(marker in content for marker in _GREEN_CLAIM_MARKERS):
+        if any(text in content for text in GREENFACT_TEXTS) or any(
+                marker in content for marker in _GREEN_CLAIM_MARKERS):
             raise PageLogError("GREENFACT claim survived in the append-only log")
     frame_contents = [
         _message_content(message)
         for message in (cache_projection.state.base_message, *cache_projection.state.delta_messages)
     ]
-    if any(GREENFACT_TEXT in content for content in frame_contents):
+    if any(text in content for text in GREENFACT_TEXTS for content in frame_contents):
         raise PageLogError("GREENFACT suffix cannot be stored in StateFrame base or deltas")
 
     state = PageLogState(

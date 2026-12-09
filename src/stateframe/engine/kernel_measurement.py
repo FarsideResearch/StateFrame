@@ -11,10 +11,14 @@ import functools
 import hashlib
 import heapq
 import http.client
+import socket
+import ssl
 import json
+import ipaddress
 import math
 import os
 import platform
+import random
 import stat
 import tempfile
 import threading
@@ -919,6 +923,28 @@ def timeout_retry_frozen_enabled() -> bool:
     if value not in {"on", "off"}:
         raise ValueError(f"{TIMEOUT_RETRY_FROZEN_ENV} must be 'on' or 'off'")
     return value == "on"
+
+
+REMOTE_SILENCE_CAP_ENV = "STATEFRAME_REMOTE_SILENCE_CAP_S"
+
+
+def remote_silence_cap_seconds() -> float | None:
+    """Cap on a request's silence before it is cancelled and resent; None when unset (no cap).
+
+    Hosted profiles set it: a hosted provider answers a non-streaming request only after the
+    whole generation, so silence cannot tell a long reply from a dropped one.  Local-model
+    profiles leave it unset, because their long generations are what their own caps allow.
+    """
+    raw = os.environ.get(REMOTE_SILENCE_CAP_ENV)
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{REMOTE_SILENCE_CAP_ENV} must be finite and positive") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{REMOTE_SILENCE_CAP_ENV} must be finite and positive")
+    return seconds
 
 
 def ttft_retry_budget_enabled() -> bool:
@@ -2582,20 +2608,25 @@ class ProviderHTTPError(HarnessTransportError):
         self.args = (f"provider returned HTTP {self.http_status} ({description}){hint}",)
 
 
+# Statuses a provider sends to refuse a request before doing any work: 429 (rate limited) and
+# 529 (overloaded).  Both are retried with the same bounded backoff and never bill.
+RATE_LIMIT_STATUSES = frozenset({429, 529})
+
+
 class ProviderRateLimitError(HarnessTransportError):
-    """A terminal 429 outcome, kept under the provider transport failure projection."""
+    """A terminal 429/529 outcome, kept under the provider transport failure projection."""
 
     def __init__(self, *, attempts: int, error_type: str, server_error: str | None,
                  attempt_reasons: Sequence[Mapping[str, object]], quota_exhausted: bool,
-                 retry_after_s: float | None = None) -> None:
-        super().__init__(attempts=attempts, error_type=error_type, http_status=429,
+                 retry_after_s: float | None = None, http_status: int = 429) -> None:
+        super().__init__(attempts=attempts, error_type=error_type, http_status=http_status,
                          relay_error=None, transport_class="capacity",
                          server_error=server_error, attempt_reasons=attempt_reasons,
                          retry_after_s=retry_after_s)
         # Typed quota refusal: the one visible form of a provider-side spending ceiling.
         self.quota_exhausted = bool(quota_exhausted)
-        message = ("provider quota exhausted (HTTP 429)" if quota_exhausted
-                   else "provider rate limit (HTTP 429)")
+        message = (f"provider quota exhausted (HTTP {http_status})" if quota_exhausted
+                   else f"provider rate limit (HTTP {http_status})")
         self.args = (message,)
 
 
@@ -2769,8 +2800,8 @@ def _await_witness_retry(capture: object, retry_at: float, deadline: float | Non
     now = time.monotonic()
     if blocked_reason is None and (deadline is None or max(now, retry_at) < deadline):
         delay = max(0.0, retry_at - now)
-        if delay > 0 and http_status == 429 and RATE_LIMIT_NOTICE is not None:
-            RATE_LIMIT_NOTICE(http_status=429, retry_delay_seconds=delay)
+        if delay > 0 and http_status in RATE_LIMIT_STATUSES and RATE_LIMIT_NOTICE is not None:
+            RATE_LIMIT_NOTICE(http_status=http_status, retry_delay_seconds=delay)
         _wait_interruptibly(capture, delay)
         if deadline is None or time.monotonic() < deadline:
             return True
@@ -2870,6 +2901,47 @@ def _tool_call_truncation_marker(
     return marker, max_tokens
 
 
+_TLS_TRANSIENT_TYPES = frozenset({
+    "SSLError", "SSLEOFError", "SSLZeroReturnError", "SSLSyscallError"})
+_CONNECTION_TRANSIENT_TYPES = frozenset({
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "RemoteDisconnected"})
+_TLS_PERMANENT_MARKERS = ("certificate verify failed", "certificate_verify_failed",
+                          "hostname mismatch", "wrong version number")
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504, 529})
+
+
+def _wire_failure_class(exc: BaseException, *, http_status: int | None,
+                           error_type: str) -> str | None:
+    """Name the transient wire-level failure class, or None when it is not one.
+
+    These failures say nothing about the model or the request, and resending the same
+    chat completion is safe for correctness, so they retry even after response bytes
+    arrived. Certificate failures are deterministic and never retry.
+    """
+    if http_status is not None:
+        return f"http_{http_status}" if http_status in _TRANSIENT_HTTP_STATUSES else None
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        # urllib wraps connect/send failures (TLS handshake included); classify the cause.
+        exc = exc.reason
+        error_type = type(exc).__name__
+    if isinstance(exc, ssl.SSLCertVerificationError) or error_type in {
+            "SSLCertVerificationError", "CertificateError"}:
+        return None
+    if isinstance(exc, ssl.SSLError) or error_type in _TLS_TRANSIENT_TYPES:
+        detail = f"{exc} {getattr(exc, 'error_detail', '') or ''}".casefold()
+        return None if any(m in detail for m in _TLS_PERMANENT_MARKERS) else "tls_record"
+    if (isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                         http.client.RemoteDisconnected))
+            or error_type in _CONNECTION_TRANSIENT_TYPES):
+        return "connection_reset"
+    if isinstance(exc, http.client.IncompleteRead) or error_type == "IncompleteRead":
+        return "incomplete_read"
+    if (isinstance(exc, socket.gaierror)
+            and getattr(exc, "errno", None) == getattr(socket, "EAI_AGAIN", object())):
+        return "dns_temporary"
+    return None
+
+
 def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
                          http_status: int | None, relay_error: str | None,
                          error_type: str, transport_class: str | None = None,
@@ -2888,7 +2960,11 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return False
     if (http_status is None
             and getattr(exc, "response_bytes_received", False) is True):
-        return False
+        # Mid-stream: only a named transient wire failure may resend.  Its partial reply is
+        # discarded by the retry loop (never journaled as a reply, never delivered), so the
+        # resend cannot double-deliver; anything unclassified stays terminal.
+        return _wire_failure_class(
+            exc, http_status=None, error_type=error_type) is not None
     if (http_status is None
             and getattr(exc, "pre_response_failure", False) is True):
         return True
@@ -2901,6 +2977,11 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return True
     if http_status == 502 and relay_error == "upstream_timeout":
         return True
+    if http_status == 408 and relay_error != "downstream_disconnect":
+        # A request timeout means the server never began the work, so the resend is safe at
+        # any elapsed time.  Gateway 5xx keep the fast-only rule below: a slow one may have
+        # run a long generation upstream, and resending would silently double that spend.
+        return True
     if http_status in {500, 502, 503, 504}:
         # Only a FAST 5xx is a provable transient blip.  A slow one may have done
         # the work upstream, so resending is ambiguous; it stays terminal.
@@ -2912,10 +2993,24 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return False
     return (
         relay_error == "upstream_reset"
-        or error_type in {"ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
-                          "RemoteDisconnected"}
-        or isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+        or _wire_failure_class(exc, http_status=None, error_type=error_type) is not None
     )
+
+
+_RETRY_AFTER_GATEWAY_STATUSES = frozenset({408, 502, 503, 504})
+
+
+def _discarded_attempt_accounting(capture: object, partial_usage: object) -> dict[str, object]:
+    """Journal fields that keep a discarded attempt's reported usage in the spend totals."""
+    if not isinstance(partial_usage, Mapping) or not partial_usage:
+        return {}
+    from kernel_prompt_accounting import usage_call_kind
+    accounting = backend_accounting(
+        {"usage": dict(partial_usage)}, call_kind=usage_call_kind(capture, None),
+        provider_usage=ProviderUsageObservation())
+    if "usage_sources" not in accounting:
+        return {}
+    return {"accounting": accounting, "discarded_response": True}
 
 
 TRANSPORT_MAX_ATTEMPTS_ENV = "STATEFRAME_TRANSPORT_MAX_ATTEMPTS"
@@ -3740,6 +3835,7 @@ class RequestCapture:
             frozen_retry_only: bool = False,
             provider_dialect: str = "llama.cpp",
             provider_usage: ProviderUsageObservation | None = None,
+            remote_request_timeout: float | None = None,
     ) -> tuple[dict, dict[str, object], int]:
         """Retry classified transport failures under the shared bounded policy."""
         from kernel_pilot import POLICY, ParentBudgetExhausted
@@ -3791,7 +3887,8 @@ class RequestCapture:
         explicit_transport_attempt_cap = (
             configured_attempts if os.environ.get(TRANSPORT_MAX_ATTEMPTS_ENV) is not None else None
         )
-        per_request_timeout_active = per_request_timeout_seconds() is not None
+        per_request_timeout_active = (per_request_timeout_seconds() is not None
+                                      or remote_request_timeout is not None)
         ttft_retry_budget_on = ttft_retry_budget_enabled()
         ttft_retry_budget_limit = (
             ttft_retry_budget_seconds() if ttft_retry_budget_on else None)
@@ -4552,6 +4649,12 @@ class RequestCapture:
                     run_deadline = attempt_started + queue_cap
                 else:
                     run_deadline = None  # no engine cap; the attempt deadline still bounds the send
+                if remote_request_timeout is not None:
+                    # A reachable hosted provider that stays silent is not "queued" forever: the
+                    # remote cap also ends its queue wait, so the attempt resends instead.
+                    hosted_cap = attempt_started + remote_request_timeout
+                    run_deadline = (hosted_cap if run_deadline is None
+                                    else min(run_deadline, hosted_cap))
                 if boundary_state is not None:
                     boundary_state.phase = "provider_transport"
                 # A transport or recording error can occur after usage was seen.
@@ -4573,6 +4676,8 @@ class RequestCapture:
             except Exception as exc:
                 elapsed_ns = time.perf_counter_ns() - started
                 error_type, http_status, relay_error = _transport_metadata(exc)
+                transient_error_class = _wire_failure_class(
+                    exc, http_status=http_status, error_type=error_type)
                 from kernel_bounded_http import (
                     capacity_400_reason, transport_class as _classify_transport,
                 )
@@ -4595,7 +4700,7 @@ class RequestCapture:
                     learn_context_limit(
                         self.journal, endpoint, str(body.get("model") or ""), key,
                         reported_context_limit(server_error_body))
-                rejected_429 = http_status == 429
+                rejected_429 = http_status in RATE_LIMIT_STATUSES
                 rate_limited = rejected_429 and capacity_reason is None
                 model_format_failure = (
                     not rate_limited and matched_reason == LLAMA_FORMAT_FAILURE_REASON)
@@ -4617,6 +4722,8 @@ class RequestCapture:
                     author_attempt.budget.rate_limits = rate_limit_count
                     author_attempt.budget.deadline = deadline
                 retry_after_s = _retry_after_value(exc)
+                gateway_retry_after = (
+                    http_status in _RETRY_AFTER_GATEWAY_STATUSES and retry_after_s is not None)
                 quota_exhausted = rate_limited and _provider_quota_exhausted(server_error_body)
                 submission_state = "rejected" if rejected_429 else getattr(
                     exc, "submission_state", "unknown")
@@ -4645,11 +4752,35 @@ class RequestCapture:
                     and is_provider_request_timeout_error(exc))
                 if request_timed_out and not (model_format_failure or tool_call_truncated_by_limit):
                     transient = True
+                possible_double_bill = False
                 if (provider_dialect == "openai-strict" and http_status is None
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A timeout before response headers does not prove the POST was unsent.
-                    transient = False
+                    # Past the remote cap a silent hosted request is far likelier dropped than
+                    # still generating, so it resends exactly once, journaled as possibly billed.
+                    if (request_timed_out and remote_request_timeout is not None
+                            and attempt == 0 and transient):
+                        possible_double_bill = True
+                    else:
+                        transient = False
+                if (provider_dialect == "openai-strict" and http_status is None
+                        and transient_error_class == "tls_record"
+                        and not response_bytes_received
+                        and getattr(exc, "pre_response_failure", False) is not True
+                        and submission_state not in {"not_sent", "not_submitted"}):
+                    # A strict (billed) provider may have accepted a POST whose TLS layer died
+                    # before any reply bytes.  A voided run costs far more than one possibly
+                    # double-billed request, so this ambiguity resends exactly once, journaled.
+                    if transient and attempt == 0:
+                        possible_double_bill = True
+                    else:
+                        transient = False
+                if (provider_dialect == "openai-strict" and transient
+                        and response_bytes_received):
+                    # Reply bytes prove the strict (billed) provider accepted and generated for
+                    # this POST, so any resend bills it again.  Journal every such resend.
+                    possible_double_bill = True
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
                     and transport_class == "contract"
@@ -4728,8 +4859,12 @@ class RequestCapture:
                 backoff_delay = (
                     0.0 if request_timed_out or relay_error == "relay_ttft_timeout" else
                     configured_backoff if configured_backoff is not None else
+                    # Exponential steps from the policy; ordinary transport failures are jittered so
+                    # concurrent runs hitting one upstream blip do not retry in lockstep (a
+                    # provider's 429 pacing stays exact).
                     POLICY.transport_delay(
                         rate_limit_count if rate_limited else max(1, ordinary_attempt_count))
+                    * (1.0 if rate_limited else random.uniform(0.75, 1.25))
                 )
                 delay = (
                     _ttft_retry_delay_seconds(int(ttft_retry_index))
@@ -4737,7 +4872,7 @@ class RequestCapture:
                 )
                 if rate_limited:
                     delay = max(backoff_delay, retry_after_s or 0.0)
-                elif http_status == 503 and transient and retry_after_s is not None:
+                elif gateway_retry_after and transient:
                     delay = max(backoff_delay, retry_after_s)
                 retry_deadline = deadline
                 if ttft_retry_deadline is not None:
@@ -4766,7 +4901,7 @@ class RequestCapture:
                     else retry_deadline - time.monotonic()
                 )
                 if (author_attempt is not None
-                        and (rate_limited or (http_status == 503 and retry_after_s is not None))):
+                        and (rate_limited or gateway_retry_after)):
                     # Each author capture makes one physical send. Carry the provider's
                     # wait and its budget into the next author round. The ordinary 5xx
                     # timing cutoff must not change the number of author attempts.
@@ -5025,6 +5160,10 @@ class RequestCapture:
                         "fact_owner": "HOST",
                         "dispatch": False,
                     })
+                # The partial reply is dropped, never journaled or delivered; only the usage the
+                # provider reported for this discarded attempt is kept so spend stays honest.
+                discarded_usage_fields = _discarded_attempt_accounting(
+                    self, getattr(exc, "partial_usage", None))
                 error = self.journal.emit(
                     "transport_error", request_id=self.request_id,
                     transport_attempt_id=sent["event_id"], step=self.step,
@@ -5055,7 +5194,14 @@ class RequestCapture:
                         "quota_exhausted": quota_exhausted}
                        if rate_limited else {}),
                     **({"retry_after_s": retry_after_s}
-                       if http_status == 503 and retry_after_s is not None else {}),
+                       if gateway_retry_after else {}),
+                    **({"error_class": transient_error_class}
+                       if transient_error_class is not None else {}),
+                    **({"backoff_s": delay} if retry_scheduled else {}),
+                    **({"possible_double_bill": True,
+                        "request_sha256": hashlib.sha256(wire).hexdigest()}
+                       if possible_double_bill else {}),
+                    **discarded_usage_fields,
                     ttft_retry_index=ttft_retry_index,
                     ttft_retry_budget_seconds=ttft_retry_budget_limit,
                     cumulative_ttft_wait_seconds=cumulative_ttft_wait,
@@ -5143,7 +5289,7 @@ class RequestCapture:
                             "provider_rate_limited",
                             producer="kernel_measurement", fact_owner="HOST",
                             request_id=self.request_id, step=self.step,
-                            transport_attempt=attempt + 1, http_status=429,
+                            transport_attempt=attempt + 1, http_status=http_status,
                             retry_delay_seconds=delay,
                             **({"retry_after_s": retry_after_s}
                                if retry_after_s is not None else {}),
@@ -5152,7 +5298,7 @@ class RequestCapture:
                             retry_scheduled=True, dispatch=False,
                         )
                         if RATE_LIMIT_NOTICE is not None:
-                            RATE_LIMIT_NOTICE(http_status=429, retry_delay_seconds=delay)
+                            RATE_LIMIT_NOTICE(http_status=http_status, retry_delay_seconds=delay)
                     if ttft_retry:
                         ttft_retry_count += 1
                     self.journal.emit(
@@ -5168,6 +5314,12 @@ class RequestCapture:
                         http_status=http_status,
                         relay_error=relay_error,
                         retry_delay_seconds=delay,
+                        **({"error_class": transient_error_class}
+                           if transient_error_class is not None else {}),
+                        backoff_s=delay,
+                        **({"possible_double_bill": True,
+                        "request_sha256": hashlib.sha256(wire).hexdigest()}
+                       if possible_double_bill else {}),
                         request_bytes=len(wire),
                         payload_hash="sha256:" + hashlib.sha256(wire).hexdigest(),
                         retry_budget=("output_reserve" if output_reserve_retry_scheduled else
@@ -5187,7 +5339,7 @@ class RequestCapture:
                     )
                     if capacity_retry_scheduled or output_reserve_retry_scheduled:
                         _wait_for_transport_retry(delay)
-                    elif rate_limited or (http_status == 503 and retry_after_s is not None):
+                    elif rate_limited or gateway_retry_after:
                         _wait_interruptibly(self, delay)
                     else:
                         time.sleep(delay)
@@ -5258,7 +5410,7 @@ class RequestCapture:
                         server_error=server_error_body,
                         attempt_reasons=attempt_reasons,
                         quota_exhausted=quota_exhausted,
-                        retry_after_s=retry_after_s) from exc
+                        retry_after_s=retry_after_s, http_status=http_status) from exc
                 raise _transport_error_class(relay_error)(
                     attempts=attempt + 1, error_type=error_type,
                     http_status=http_status, relay_error=relay_error,
@@ -6648,6 +6800,14 @@ class RequestCapture:
             if per_request_timeout is not None:
                 socket_timeout = min(socket_timeout, per_request_timeout)
                 wall_timeout = min(wall_timeout, per_request_timeout)
+        remote_request_timeout = remote_silence_cap_seconds()
+        if remote_request_timeout is not None:
+            # A request that stays silent past the profile's silence cap is cancelled and resent
+            # through the transport retry, instead of waiting out a long local-model cap.
+            socket_timeout = min(socket_timeout, remote_request_timeout)
+            wall_timeout = min(wall_timeout, remote_request_timeout)
+            if deadline is None:
+                deadline = time.monotonic() + request_queue_budget_seconds(wall_timeout)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if not math.isfinite(deadline):
@@ -8298,7 +8458,8 @@ class RequestCapture:
                     boundary_state=_boundary_state,
                     frozen_retry_only=_frozen_retry_only,
                     provider_dialect=provider_capabilities.dialect,
-                    provider_usage=provider_usage)
+                    provider_usage=provider_usage,
+                    remote_request_timeout=remote_request_timeout)
             finally:
                 from kernel_completion_owner import finish_request_submission
                 finish_request_submission(wire_truth_runtime, request_id=self.request_id)
@@ -8405,6 +8566,10 @@ class RequestCapture:
             length_stop = response_source(self, response)
             if length_stop is not None:
                 response_extensions[LENGTH_STOP_SOURCE] = length_stop
+            from kernel_plateau_stop import SOURCE_KEY as PLATEAU_SOURCE, response_source as plateau_source
+            plateau_count = plateau_source(self, response)
+            if plateau_count is not None:
+                response_extensions[PLATEAU_SOURCE] = plateau_count
             if os.environ.get("STATEFRAME_DEGENERATION_GUARD", "off").strip().lower() == "on":
                 response_extensions["logical_token_accounting"] = {
                     "prompt_tokens": self.v43g_logical_prompt_tokens,
@@ -8623,6 +8788,9 @@ class RequestCapture:
             if length_stop is not None:
                 from kernel_length_stop_budget import remember as remember_length_stop
                 remember_length_stop(self.journal, received)
+            if plateau_count is not None:
+                from kernel_plateau_stop import remember as remember_plateau_count
+                remember_plateau_count(self.journal, received)
             self.transport_attempt_id = sent["event_id"]
             choice = response["choices"][0]
             if isinstance(choice, Mapping):

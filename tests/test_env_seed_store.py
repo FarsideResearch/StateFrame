@@ -21,6 +21,8 @@ def _source(tmp_path: Path) -> Path:
     (site / "RECORD").write_text("demo.py,,\n")
     package = site.parent / "demo.py"
     package.write_text("value = 1\n")
+    # Large binary payloads are the only seed files a run clone hardlinks.
+    (site.parent / "native.so").write_bytes(b"\x7fELF" + b"value = 1\n" + bytes(range(256)) * 80)
     (source / "bin").mkdir()
     (source / "bin/python").symlink_to(sys.executable)
     (source / "bin/tool").write_text(f"#!{source}/bin/python\n")
@@ -142,34 +144,26 @@ def test_seed_preserves_empty_directories_and_directory_symlinks(tmp_path, monke
     assert not list(seed.parent.glob("quarantine-*"))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
-def test_fallback_hardlink_is_read_only_and_run_replacement_is_private(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="inode identity is Linux specific")
+def test_clone_never_shares_an_inode_with_the_seed(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(kernel_env_seed, "_reflink", lambda *_args: False)
     source = _source(tmp_path)
     run = tmp_path / "run"
     seed = kernel_env_seed.clone(source, run, source / "bin/python", None, ())
-    relative = "lib/python3.11/site-packages/demo.py"
+    relative = "lib/python3.11/site-packages/native.so"
     shared = run / relative
-    assert shared.stat().st_ino == (seed / relative).stat().st_ino
-    assert not shared.stat().st_mode & 0o222
-    if os.geteuid() != 0:
-        result = subprocess.run([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).open('a').write('bad')", str(shared)],
-                                capture_output=True, text=True)
-        assert result.returncode != 0 and "PermissionError" in result.stderr
-    subprocess.run(["sed", "-i", "s/value = 1/value = 2/", str(shared)], check=True)
-    assert shared.read_text() == "value = 2\n"
-    assert (seed / relative).read_text() == "value = 1\n"
-    replacement = shared.with_name("replacement")
-    replacement.write_text("changed\n")
-    replacement.replace(shared)
-    assert shared.read_text() == "changed\n"
-    assert (seed / relative).read_text() == "value = 1\n"
+    assert shared.stat().st_ino != (seed / relative).stat().st_ino
+    original = (seed / relative).read_bytes()
+    shared.chmod(0o644)
+    shared.write_bytes(b"edited")
+    assert (seed / relative).read_bytes() == original
+    assert kernel_env_seed._valid(seed, seed.name)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="hardlink fallback is Linux specific")
 @pytest.mark.parametrize("workspace_objects", ["on", "off"])
-def test_provisioned_object_checkpoint_env_has_no_seed_hardlinks(tmp_path, monkeypatch, workspace_objects):
+def test_provisioned_env_is_a_private_copy_with_or_without_object_checkpoints(tmp_path, monkeypatch, workspace_objects):
     from stateframe import shell_host
     from stateframe.engine.kernel_tool_settings import ToolSettings
     from stateframe.runner import RunOptions
@@ -193,13 +187,14 @@ def test_provisioned_object_checkpoint_env_has_no_seed_hardlinks(tmp_path, monke
     shell_host.provision(options, run, spec)
 
     seed = Path(json.loads((run / "env-seed.json").read_text())["path"])
-    relative = "lib/python3.11/site-packages/demo.py"
+    relative = "lib/python3.11/site-packages/native.so"
     package = run / "env" / relative
-    assert package.samefile(seed / relative) == (workspace_objects == "off")
-    if workspace_objects == "on":
-        assert package.stat().st_nlink == 1
-        package.write_text("value = 2\n")
-        assert (seed / relative).read_text() == "value = 1\n"
+    assert not package.samefile(seed / relative)
+    assert package.stat().st_nlink == 1
+    replacement = package.with_name("replacement")
+    replacement.write_text("value = 2\n")
+    replacement.replace(package)
+    assert b"value = 1" in (seed / relative).read_bytes()
 
 
 @pytest.mark.host_sandbox
@@ -291,3 +286,20 @@ def test_source_digest_cache_recomputes_when_a_file_changes(tmp_path, monkeypatc
     assert kernel_env_seed._cached_source_digest(source, cache) != after
     assert len(calls) == 3
     assert not list(cache.parent.glob("*.tmp"))
+
+
+def test_tilde_seed_root_without_a_home_is_rejected_not_a_crash(tmp_path, monkeypatch):
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(kernel_env_seed.os, "getuid", lambda: 2**31 - 5)
+    monkeypatch.setenv(kernel_env_seed.SEED_ROOT_VARIABLE, "~/seeds")
+    events = []
+    assert kernel_env_seed.store_for(tmp_path, events.append) == tmp_path / "env-seeds"
+    assert events and events[0]["event"] == "env_seed_root_rejected"
+
+
+def test_scratch_sweep_tilde_seed_root_without_a_home_does_not_crash(tmp_path, monkeypatch):
+    from stateframe import scratch_sweep
+    monkeypatch.setenv(kernel_env_seed.SEED_ROOT_VARIABLE, "~/seeds")
+    monkeypatch.setenv("HOME", "")
+    with pytest.raises(RuntimeError, match="home directory"):
+        scratch_sweep.sweep_scratch([tmp_path], home=tmp_path / "h", printer=lambda _line: None)

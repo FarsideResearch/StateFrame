@@ -98,7 +98,7 @@
     },
     {
       "name": "gc",
-      "flags": "--apply --help --include-unfinished --json --keep-last= --older-than= --prune-seeds -h",
+      "flags": "--apply --help --include-unfinished --json --keep-last= --older-than= --prune-seeds --scratch --scratch-min-hours= -h",
       "exit_codes": [
         0,
         2,

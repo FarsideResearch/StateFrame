@@ -87,12 +87,22 @@ def _install_clock(python_dir: Path, shim_dir: Path, *, base: float, scale: floa
     return wrapper
 
 
+def _remove_tree(path: Path) -> None:
+    """Delete a tree that may hold a sealed env seed (its directories carry no write bits)."""
+    for directory, dirs, _ in os.walk(path, topdown=True, followlinks=False):
+        for name in [".", *dirs]:
+            entry = Path(directory) / name
+            if not entry.is_symlink():
+                entry.chmod(stat.S_IMODE(entry.lstat().st_mode) | stat.S_IRWXU)
+    shutil.rmtree(path)
+
+
 def _capture(work: Path, python: Path, *, scale: float, shift: float, tz: str,
              base: float) -> tuple[bytes, ...]:
     repo, run, home = work / "repo", work / "run", work / "home"
     for stale in (repo, run, home):
         if stale.exists():
-            shutil.rmtree(stale)
+            _remove_tree(stale)
     shutil.copytree(ROOT / "examples" / "discount_bug", repo)
     home.mkdir()
     launcher = work / "fixed-seed-run.py"

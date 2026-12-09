@@ -215,8 +215,6 @@ def _engine_switch_rows(entries: Iterable[Entry], profile_info: object,
                        Path(profile_path).resolve() == profiles.profile_path(profiles.DEFAULT).resolve())
     gap_names = {
         *kernel_gap_switches.TRUTH_SWITCHES.values(),
-        kernel_gap_switches.GUIDANCE_SWITCH,
-        kernel_gap_switches.GUIDANCE_MODELS,
     }
     names = set(runner.engine_switches()) | set(runner.OPT_IN_SWITCHES) | gap_names
     names.update(name for name in profile_values if isinstance(name, str))

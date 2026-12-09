@@ -24,6 +24,7 @@ from test_jit_wire_delivery_e2e import (
     scripted_http_server,
 )
 from tools.compare_no_mcp_requests import write_launcher
+from tools.greenfact_reference import rewrite_reference_wires
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler
@@ -135,6 +136,11 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     if source == ROOT:
         # This fixture replaces the witness producer and exercises its wire contract.
         document["switches"]["STATEFRAME_VISIBLE_NO_BREAK"] = "off"
+    if source == ROOT:
+        # A pinned older profile may still list switches removed from this engine.
+        for removed in ("FAILURE_CARDS", "GUIDANCE_MODELS", "HYPOTHESIS_GUIDANCE",
+                        "NAVIGATION", "SURFACE_COVERAGE"):
+            document["switches"].pop(f"STATEFRAME_GAPS_{removed}", None)
     profile.write_text(json.dumps(document))
     launcher = tmp_path / "fixed-seed-run.py"
     write_launcher(launcher)
@@ -251,7 +257,8 @@ def test_witness_execution_off_preserves_base_wire(tmp_path, tmp_path_factory):
                               profile_source=reference)
         base, _ = base_run.result()
         off, events = off_run.result()
-    assert off == base
+    # The base tree predates the truthful green-candidate wording: only that sentence may differ.
+    assert off == rewrite_reference_wires(base, off)
     assert not _events(events, "witness_red_delivered")
     assert not _events(events, "witness_red_shed")
     assert not _events(events, "test_witness_marked")

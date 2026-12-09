@@ -19,11 +19,11 @@ from typing import Callable
 
 if __package__:
     from .kernel_pid_liveness import pid_alive
-    from .kernel_safe_paths import safe_home
+    from .kernel_safe_paths import safe_expanduser, safe_home
     from .kernel_turn_work_counters import count_work
 else:
     from kernel_pid_liveness import pid_alive
-    from kernel_safe_paths import safe_home
+    from kernel_safe_paths import safe_expanduser, safe_home
     from kernel_turn_work_counters import count_work
 
 
@@ -32,6 +32,73 @@ DEFAULT_MAX_GB = 10
 _DECIMAL_GB = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
 _SEED_KEY = re.compile(r"[0-9a-f]{64}\Z")
 _TEMPORARY = re.compile(r"\.[0-9a-f]{64}\.tmp-([0-9]+)-[0-9]+\Z")
+SEED_ROOT_VARIABLE = "STATEFRAME_ENV_SEED_ROOT"
+# Free space a clone needs beyond the seed's bytes: the seed size times this factor plus a fixed margin.
+FREE_SPACE_FACTOR = 1.2
+FREE_SPACE_MARGIN = 64 * 1024 * 1024
+
+
+class EnvSpaceError(OSError):
+    """The run environment cannot be created because the disk is too full (fail closed, never a partial env)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(errno.ENOSPC, message)
+
+
+def _emit(event: Callable[[dict], None] | None, payload: dict) -> None:
+    if event is not None:
+        try:
+            event(payload)
+        except Exception:
+            pass  # Journaling must never turn a clone into a failure.
+
+
+def _shared_store(event: Callable[[dict], None] | None) -> Path | None:
+    """The host-level seed store named by STATEFRAME_ENV_SEED_ROOT, or None when unset or unsafe.
+
+    A shared store is a trust boundary: every run on the host clones from it, so it must be a real
+    directory owned by this user that nobody else can write to.
+    """
+    raw = os.environ.get(SEED_ROOT_VARIABLE, "").strip()
+    if not raw:
+        return None
+    reason = None
+    try:
+        root = safe_expanduser(raw)
+        if not root.is_absolute():
+            reason = "not absolute"
+        else:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = os.lstat(root)
+            if not stat.S_ISDIR(info.st_mode):
+                reason = "not a real directory"
+            elif hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                reason = "not owned by this user"
+            elif info.st_mode & 0o022:
+                reason = "writable by other users"
+    except (OSError, RuntimeError) as error:
+        reason = f"unusable ({type(error).__name__})"
+    if reason is not None:
+        _emit(event, {"event": "env_seed_root_rejected", "reason": reason})
+        return None
+    return root / "env-seeds"
+
+
+def store_for(home: Path, event: Callable[[dict], None] | None = None) -> Path:
+    """The env-seeds directory: the shared host store when configured and safe, else under ``home``."""
+    return _shared_store(event) or home / "env-seeds"
+
+
+def require_free_space(path: Path, needed: int, what: str) -> None:
+    """Raise EnvSpaceError unless the filesystem holding ``path`` has needed*1.2 + margin free."""
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    required = int(needed * FREE_SPACE_FACTOR) + FREE_SPACE_MARGIN
+    free = shutil.disk_usage(probe).free
+    if free < required:
+        raise EnvSpaceError(f"not enough free disk space for {what} at {path}: "
+                            f"need {required} bytes, {free} bytes free")
 
 
 def _digest(path: Path) -> str:
@@ -181,30 +248,47 @@ def _inventory(root: Path) -> tuple[dict[str, dict], list[str]]:
     return files, directories
 
 
+def _seed_listing(seed: Path) -> tuple[set[str], list[str]]:
+    """Relative names of every non-directory entry (symlinks included, seed.json excluded) and every real directory."""
+    names: set[str] = set()
+    directories: list[str] = []
+    root = os.fspath(seed)
+    cut = len(root) + 1
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs:
+            full = os.path.join(directory, name)
+            if os.path.islink(full):
+                names.add(full[cut:])
+            else:
+                directories.append(full[cut:])
+        for name in files:
+            if name != "seed.json":
+                names.add(os.path.join(directory, name)[cut:])
+    return names, directories
+
+
 def _valid(seed: Path, key: str) -> bool:
     try:
         manifest = json.loads((seed / "seed.json").read_text())
         if manifest.get("key") != key or not isinstance(manifest.get("files"), dict):
             return False
         files = manifest["files"]
-        actual_names = {path.relative_to(seed).as_posix() for path in seed.rglob("*")
-                        if (path.is_symlink() or not path.is_dir()) and path.name != "seed.json"}
+        actual_names, actual_directories = _seed_listing(seed)
         if actual_names != set(files):
             return False
-        if sorted(manifest.get("directories", ())) != sorted(
-                path.relative_to(seed).as_posix() for path in seed.rglob("*")
-                if path.is_dir() and not path.is_symlink()):
+        if sorted(manifest.get("directories", ())) != sorted(actual_directories):
             return False
+        root = os.fspath(seed)
         for relative, expected in files.items():
-            path = seed / relative
-            info = path.lstat()
+            path = os.path.join(root, relative)
+            info = os.lstat(path)
             if "link" in expected:
                 if not stat.S_ISLNK(info.st_mode) or os.readlink(path) != expected["link"]:
                     return False
             elif (not stat.S_ISREG(info.st_mode)
                   or stat.S_IMODE(info.st_mode) != (expected["mode"] & ~0o222)
                   or ((info.st_size != expected["size"] or info.st_mtime_ns != expected["mtime_ns"])
-                      and _digest(path) != expected["sha256"])):
+                      and _digest(Path(path)) != expected["sha256"])):
                 return False
         return True
     except (OSError, ValueError, KeyError, TypeError):
@@ -226,29 +310,51 @@ def _fsync_tree(root: Path) -> None:
             os.close(fd)
 
 
-def _reflink(source: Path, target: Path) -> bool:
+def _reflink(source: Path | str, target: Path | str) -> bool:
     if sys.platform != "linux":
         return False
+    old = new = -1
     try:
-        with source.open("rb") as old, target.open("xb") as new:
-            fcntl.ioctl(new.fileno(), FICLONE, old.fileno())
+        old = os.open(source, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        new = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+        fcntl.ioctl(new, FICLONE, old)
         shutil.copystat(source, target)
         return True
     except OSError:
-        target.unlink(missing_ok=True)
+        if new >= 0:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
         return False
+    finally:
+        for descriptor in (old, new):
+            if descriptor >= 0:
+                os.close(descriptor)
 
 
 def _private(relative: str) -> bool:
-    path = Path(relative)
-    return (path.parts[0] != "lib" or "cache" in path.parts
-            or path.suffix in {".pth", ".egg-link"}
-            or path.name.startswith("__editable___")
-            or "__pycache__" in path.parts)
+    parts = relative.split("/")
+    name = parts[-1]
+    return (parts[0] != "lib" or "cache" in parts
+            or name.endswith((".pth", ".egg-link"))
+            or name.startswith("__editable___")
+            or "__pycache__" in parts)
+
+
+def clone_mode(counts: dict[str, int]) -> str:
+    """Which clone mode a host got: reflink (copy on write, distinct inodes) or copy. Never shared inodes."""
+    return "reflink" if counts["reflinked"] else "copy"
 
 
 def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
-                 directories: list[str], *, allow_hardlinks: bool) -> None:
+                 directories: list[str]) -> dict:
+    """Clone the seed tree: symlink, else reflink, else byte copy. No file ever shares an inode with the seed.
+
+    Returns per-method counts. A reflink that fails once on a non-empty file (no support, other
+    filesystem) is not retried for the rest of the tree.
+    """
+    counts = {"files": len(files), "reflinked": 0, "copied": 0, "symlinks": 0, "bytes_copied": 0}
     if sys.platform == "darwin":
         result = subprocess.run(["cp", "-c", "-R", str(seed), str(destination)],
                                 capture_output=True, check=False)
@@ -257,33 +363,41 @@ def _clone_files(seed: Path, destination: Path, files: dict[str, dict],
             for relative, row in files.items():
                 if "mode" in row:
                     (destination / relative).chmod(row["mode"])
-            return
+            counts["reflinked"] = counts["files"]
+            counts["mode"] = clone_mode(counts)
+            return counts
         if destination.exists():
             shutil.rmtree(destination)
     destination.mkdir()
+    base, root = os.fspath(destination), os.fspath(seed)
     for relative in directories:
-        (destination / relative).mkdir(parents=True, exist_ok=True)
+        os.makedirs(os.path.join(base, relative), exist_ok=True)
+    reflink_ok = True
     for relative, row in files.items():
-        source, target = seed / relative, destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
+        source, target = os.path.join(root, relative), os.path.join(base, relative)
         if "link" in row:
-            target.symlink_to(row["link"])
-        elif _reflink(source, target):
-            target.chmod(row["mode"])
-        elif not allow_hardlinks or _private(relative) or not _link(source, target):
-            shutil.copy2(source, target)
-            target.chmod(row["mode"])
+            os.symlink(row["link"], target)
+            counts["symlinks"] += 1
+            continue
+        if reflink_ok:
+            if _reflink(source, target):
+                os.chmod(target, row["mode"])
+                counts["reflinked"] += 1
+                continue
+            if row.get("size", 0) > 0:
+                reflink_ok = False
+        shutil.copy2(source, target)
+        os.chmod(target, row["mode"])
+        counts["copied"] += 1
+        counts["bytes_copied"] += row.get("size", 0)
+    counts["mode"] = clone_mode(counts)
+    return counts
 
 
-def _link(source: Path, target: Path) -> bool:
-    # A seed store on another filesystem (EXDEV) or one refusing links falls back to a private copy.
-    try:
-        os.link(source, target)
-        return True
-    except OSError as error:
-        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP):
-            raise
-        return False
+def clone_seed_tree(seed: Path, destination: Path) -> dict:
+    """Clone a verified seed directory into ``destination`` with the run-clone policy (rehydrate uses this)."""
+    manifest = json.loads((seed / "seed.json").read_text())
+    return _clone_files(seed, destination, manifest["files"], manifest["directories"])
 
 
 def _tree_bytes(root: Path) -> int:
@@ -381,6 +495,16 @@ def _make_tree_writable(root: Path) -> None:
             if not path.is_symlink():
                 path.chmod(stat.S_IMODE(path.lstat().st_mode) | stat.S_IWUSR | stat.S_IXUSR)
     root.chmod(stat.S_IMODE(root.lstat().st_mode) | stat.S_IWUSR | stat.S_IXUSR)
+
+
+def _make_dirs_read_only(root: Path) -> None:
+    """Strip write bits from every seed directory so entries cannot be added or unlinked in place."""
+    for directory, dirs, _ in os.walk(root, topdown=False, followlinks=False):
+        for name in dirs:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                path.chmod(stat.S_IMODE(path.lstat().st_mode) & ~0o222)
+    root.chmod(stat.S_IMODE(root.lstat().st_mode) & ~0o222)
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -544,9 +668,13 @@ def _cap_bytes(event: Callable[[dict], None] | None) -> int:
 
 def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path | None,
           authorized_roots: tuple[Path, ...], *,
-          allow_hardlinks: bool = True,
-          event: Callable[[dict], None] | None = None) -> Path:
-    """Build or verify one seed under a per-key lock, then clone it into a new run env."""
+          event: Callable[[dict], None] | None = None,
+          stats: dict | None = None) -> Path:
+    """Build or verify one seed under a per-key lock, then clone it into a new run env.
+
+    ``stats``, when given, receives the seed key and store, whether this call built the seed, the
+    clone method counts and the elapsed seconds.
+    """
     configured = os.environ.get("STATEFRAME_HOME")
     if configured:
         home = Path(configured)
@@ -555,10 +683,12 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
         if user_home is None:
             raise OSError("cannot find the StateFrame home: set HOME or STATEFRAME_HOME")
         home = user_home / ".stateframe"
+    started = time.perf_counter()
+    built = False
     inputs = _key_inputs(source, interpreter, source_repo, authorized_roots,
                          home / "cache" / "env-seed-source-digest.json")
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    store = home / "env-seeds"
+    store = store_for(home, event)
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     seed = store / key
     with (store / f".{key}.lock").open("a+b") as lock:
@@ -571,6 +701,7 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
                        "quarantine": quarantined.name})
         if not seed.exists():
             temporary = store / f".{key}.tmp-{os.getpid()}-{time.time_ns()}"
+            require_free_space(store, _tree_bytes(source), "the environment seed")
             try:
                 shutil.copytree(source, temporary, symlinks=True)
                 if _source_digest(source) != inputs["relocation"]["source_sha256"]:
@@ -584,6 +715,7 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
                      "directories": directories}, sort_keys=True))
                 _fsync_tree(temporary)
                 _write_seed_bytes(seed, sum(row["size"] for row in files.values() if "size" in row))
+                _make_dirs_read_only(temporary)
                 temporary.rename(seed)
                 fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
                 try:
@@ -591,15 +723,23 @@ def clone(source: Path, destination: Path, interpreter: Path, source_repo: Path 
                 finally:
                     os.close(fd)
             except BaseException:
+                try:
+                    _make_tree_writable(temporary)
+                except OSError:
+                    pass
                 shutil.rmtree(temporary, ignore_errors=True)
                 try:
                     (store / f".{key}.bytes").unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
+            built = True
         manifest = json.loads((seed / "seed.json").read_text())
-        _clone_files(seed, destination, manifest["files"], manifest["directories"],
-                     allow_hardlinks=allow_hardlinks)
+        require_free_space(destination.parent, _seed_bytes(seed), "the run environment")
+        counts = _clone_files(seed, destination, manifest["files"], manifest["directories"])
+        if stats is not None:
+            stats.update(key=key, store=str(store), built=built,
+                         seconds=round(time.perf_counter() - started, 3), **counts)
         # The seed directory's mtime records its last use; gc prunes only long-unused seeds.
         os.utime(seed)
     evict_to_cap(store, _cap_bytes(event), key, event)

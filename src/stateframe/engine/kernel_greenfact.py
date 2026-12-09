@@ -14,11 +14,31 @@ import hashlib
 import os
 from collections.abc import Callable
 
-GREENFACT_TEXT = ("\n\n[host] All tests pass on the current candidate. Calling done now will submit it. "
-                  "Further edits will require re-running tests.")
-GREENFACT_SHA256 = "d2c2c045587d7567948ba51f4b77fabe6580e406ebc353c7e89146119f99a6bc"
+# Two variants, chosen per request from what the host actually ran. FULL is the original, measured text and is
+# used only when a whole-suite run is known green on the current candidate; PUBLIC (the default) claims only
+# what the public check established.
+GREENFACT_TEXT_FULL = ("\n\n[host] All tests pass on the current candidate. Calling done now will submit it. "
+                       "Further edits will require re-running tests.")
+GREENFACT_TEXT_PUBLIC = ("\n\n[host] The public check passes on the current candidate; other tests in the suite may "
+                         "still fail. Calling done now will submit it. Further edits will require re-running tests.")
+GREENFACT_TEXT = GREENFACT_TEXT_PUBLIC  # default variant; also the longest, so it prices the reserved suffix
+GREENFACT_TEXTS = (GREENFACT_TEXT_PUBLIC, GREENFACT_TEXT_FULL)
+GREENFACT_SHA256 = "385525ece9bbe18adc81b2744854c3eab8f67caaa55c1c8b9fe04a97c403a194"
+GREENFACT_FULL_SHA256 = "d2c2c045587d7567948ba51f4b77fabe6580e406ebc353c7e89146119f99a6bc"
 MODE_ENV = "STATEFRAME_GREENFACT"
 EVENT = "done_fact_rendered"
+
+
+def greenfact_suffix(content: object, extra: str = "") -> str:
+    """The GREENFACT variant that ends ``content`` ("" when none does).
+
+    ``extra`` is a caller-supplied text that also counts (checked first).
+    """
+    if isinstance(content, str):
+        for text in ((extra,) if extra else ()) + GREENFACT_TEXTS:
+            if content.endswith(text):
+                return text
+    return ""
 
 
 def enabled() -> bool:
@@ -53,6 +73,76 @@ def _revision_set(runtime: object | None, journal: object | None, name: str) -> 
         except (AttributeError, TypeError):
             continue
     return None
+
+
+def _receipt_selectors(row: object) -> list[str]:
+    """Selector strings a recorded test receipt ran (``selectors``, ``selector_scope`` or ``selector``)."""
+    if not isinstance(row, dict) and not hasattr(row, "get"):
+        return []
+    out: list[str] = []
+    for key in ("selectors", "selector_scope", "selector"):
+        value = row.get(key)
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, (list, tuple)):
+            out.extend(str(item) for item in value)
+        if out:
+            break
+    return out
+
+
+def _is_whole_suite_selector(selector: str, root: object, declared: list[str]) -> bool:
+    """True for ``.`` or a directory that contains every declared public check (never a file or node id)."""
+    from pathlib import Path
+
+    text = selector.strip()
+    if "::" in text:
+        return False
+    if text in {"", ".", "./"}:
+        return True
+    if root is None or not declared:
+        return False
+    try:
+        base = Path(root).resolve()
+        target = (base / text).resolve()
+        if not target.is_dir() or not target.is_relative_to(base):
+            return False
+        return all(
+            (base / str(item).split("::", 1)[0]).resolve().is_relative_to(target) for item in declared)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def full_suite_green(runtime: object | None) -> bool:
+    """True only when a whole-suite run passed, stable, on the CURRENT binding.
+
+    The public check (the declared failing-to-passing ids) turning green says nothing about the rest of the
+    suite, so a receipt for a file, a node id or a ``-k`` filter never counts.
+    """
+    if runtime is None:
+        return False
+    try:
+        current = runtime.binding()  # type: ignore[attr-defined]
+        receipts = list(getattr(runtime, "test_receipts", ()) or ())
+        root = getattr(getattr(runtime, "owner", None), "root", None)
+        declared = [str(item) for item in runtime.required_public_selectors()]  # type: ignore[attr-defined]
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    for row in receipts:
+        if not hasattr(row, "get"):
+            continue
+        if (type(row.get("exit_code")) is not int or row.get("exit_code") != 0
+                or row.get("binding_stable") is not True
+                or row.get("binding") != current or row.get("after_binding") != current):
+            continue
+        if any(_is_whole_suite_selector(item, root, declared) for item in _receipt_selectors(row)):
+            return True
+    return False
+
+
+def select_greenfact_text(runtime: object | None) -> str:
+    """The claim the host can back: the original wording only for a known-green whole suite."""
+    return GREENFACT_TEXT_FULL if full_suite_green(runtime) else GREENFACT_TEXT_PUBLIC
 
 
 def _emit(journal: object | None, kind: str, **fields: object) -> None:
@@ -169,9 +259,13 @@ def maybe_append_greenfact(
             reason="non_string_content", turn=turn)
         return False
 
-    already_present = content.endswith(GREENFACT_TEXT)
+    text = select_greenfact_text(runtime)
+    present = greenfact_suffix(content)
+    already_present = present == text
     if not already_present:
-        last["content"] = content + GREENFACT_TEXT
+        # A reserved placeholder of the other variant is swapped for the right claim.
+        base = content[:-len(present)] if present else content
+        last["content"] = base + text
         if validate is not None:
             try:
                 accepted = validate()
@@ -191,6 +285,8 @@ def maybe_append_greenfact(
     return not already_present
 
 
-assert hashlib.sha256(GREENFACT_TEXT.encode("utf-8")).hexdigest() == GREENFACT_SHA256
+assert hashlib.sha256(GREENFACT_TEXT_PUBLIC.encode("utf-8")).hexdigest() == GREENFACT_SHA256
+assert hashlib.sha256(GREENFACT_TEXT_FULL.encode("utf-8")).hexdigest() == GREENFACT_FULL_SHA256
 
-__all__ = ["GREENFACT_TEXT", "GREENFACT_SHA256", "EVENT", "MODE_ENV", "enabled", "maybe_append_greenfact"]
+__all__ = ["GREENFACT_TEXT", "GREENFACT_TEXT_PUBLIC", "GREENFACT_TEXT_FULL", "GREENFACT_TEXTS", "GREENFACT_SHA256",
+           "GREENFACT_FULL_SHA256", "greenfact_suffix", "full_suite_green", "select_greenfact_text", "EVENT", "MODE_ENV", "enabled", "maybe_append_greenfact"]

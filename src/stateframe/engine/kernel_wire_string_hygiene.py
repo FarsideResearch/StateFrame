@@ -295,7 +295,29 @@ def _first_violation(value: object, path: str) -> WireStringViolation | None:
     return None
 
 
+# One send checks the same serialized wire at several boundaries; the verdict is a pure function of
+# the bytes, so the latest result is kept as one immutable pair (a thread sees a whole pair or none).
+_LAST_RESULT: tuple[bytes, WireStringViolation | None] | None = None
+
+
+def _reset_memo() -> None:
+    global _LAST_RESULT
+    _LAST_RESULT = None
+
+
 def first_wire_string_violation(wire: bytes) -> WireStringViolation | None:
+    """Return the first NUL or unpaired surrogate path of a serialized wire, parsing each wire once."""
+    global _LAST_RESULT
+    last = _LAST_RESULT
+    if last is not None and (last[0] is wire or last[0] == wire):
+        return last[1]
+    result = _first_wire_string_violation_uncached(wire)
+    if isinstance(wire, bytes):
+        _LAST_RESULT = (wire, result)
+    return result
+
+
+def _first_wire_string_violation_uncached(wire: bytes) -> WireStringViolation | None:
     """Parse serialized JSON and return its first NUL or unpaired surrogate path."""
     try:
         body = json.loads(wire)

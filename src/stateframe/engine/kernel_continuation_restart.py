@@ -434,6 +434,7 @@ SAFE_TAIL = frozenset({
     "route_proposal_preserved", "token_estimate_fallback",
     # Size estimates that let a request go out: audit only, no state depends on them.
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
+    "done_refused_open_obligations",  # Audit of a once-per-run refusal; the flag and repair live in memory.
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
     # A required floor sent above the frame ceiling: audit only; a resumed attempt re-derives
@@ -455,6 +456,9 @@ SAFE_TAIL = frozenset({
     "max_tokens_fitted", "output_reserve_reduced", "working_set_recertified",
     # Audit copy of a raised output window; resume rebuilds the streak from the response records.
     "length_stop_budget_raised",
+    # Plateau stop: audit copies. Resume rebuilds the count from response records and the window
+    # from the latest plateau_window record; the stop itself ends the attempt.
+    "plateau_stop", "plateau_window", "plateau_stop_error",
     "context_verified",  # Endpoint capacity is checked again on live requests.
     "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority
@@ -475,11 +479,16 @@ SAFE_TAIL = frozenset({
     "read_admission",  # audit only; the delivered page already carries its cursor
     "working_set_prepared",  # proved candidate; submission owns lifecycle transitions
     "working_set_capacity",
+    # The scoped required selection is recomputed from the scope and budget on every request.
+    "scoped_required_selected", "scoped_required_unfit", "frame_ceiling_exceeded_for_required_floor",
+    # Audit of a deferred optional call; the policy is recomputed from the meter on every request.
+    "optional_work_deferred_for_submission",
     # Preparation audits are rebuilt from the frozen inputs. The submission
     # event owns any degradation that changes working-set state.
     "working_set_degrade_receipt", "working_set_optional_evidence_dropped", "working_set_omission",
     # Preparation diagnostics only; certification/submission retain authority.
     "final_cache_layout_failed_open", "context_claim_reconciled",
+    "source_unit_withheld",  # audit only; preparation re-derives the withheld selection
     # Frame-fit preparation audits (dispatch=False); the request is re-derived on replay.
     "frame_layout_reserve_released", "frame_minimum_exhausted",
     "working_set_shadow_plan",  # observational candidate proof, never dispatch authority
@@ -617,7 +626,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         bestofn_winner_applied bind_quantity_execution bind_quantity_receipt bind_quantity_request
         boot_read_offered boundary_check_bound boundary_check_dispute boundary_compiler_error
         boundary_contract_cell_bound boundary_contract_recovery_finished boundary_contract_recovery_reprepared
-        boundary_contract_recovery_started boundary_field_rejected boundary_nonjson_value_tagged
+        boundary_contract_recovery_started boundary_contract_reused boundary_field_rejected boundary_nonjson_value_tagged
         boundary_recovery_final_source_menu_checked boundary_recovery_menu_conflict boundary_recovery_terminal
         guaranteed_floor_recovery
         bounded_locate_fired branch_failed branch_finished branch_started budget_configured budget_failure

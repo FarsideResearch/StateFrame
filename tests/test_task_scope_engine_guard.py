@@ -15,6 +15,7 @@ from kernel_edit_handles import DeliveredSpan, SpanKind, mint_handles
 from kernel_edit_source_tool import EditProtocolRunState, execute_edit_source
 from kernel_plain_contracts import EditAuthority
 from kernel_plain_hooks import HookSettings, PlainHooks
+from kernel_protected_test_hint import PROTECTED_TEST_HINT
 from kernel_plain_host import PlainHost
 from stateframe.task_row import build_row
 from stateframe.workcopy import create
@@ -238,7 +239,9 @@ def test_protected_handle_keeps_its_reason(tmp_path, monkeypatch, scoped):
                                  scoped=scoped, handles=True, protected=("notes.py",))
     assert "NOT_EDITABLE" in reply
     assert "OUTSIDE_TASK_SCOPE" not in reply
-    assert json.loads(reply)["detail"] == "NOT_EDITABLE: protected public test paths are immutable"
+    # The first refusal of a protected path also carries the one-time alternative hint.
+    assert json.loads(reply)["detail"] == (
+        "NOT_EDITABLE: protected public test paths are immutable " + PROTECTED_TEST_HINT)
     assert snapshots[0] == snapshots[1]
 
 

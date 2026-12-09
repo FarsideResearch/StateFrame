@@ -83,14 +83,14 @@ def test_lean_budget_keeps_the_empty_target_required_and_planned(tmp_path, monke
     assert capture._lean_required_source_paths == ("app/a.py", empty)
 
 
-def test_disallowed_zero_byte_path_raises(tmp_path):
+def test_disallowed_zero_byte_path_is_withheld_not_fatal(tmp_path):
     plan, root = _plan(tmp_path, "app/__init__.py")
     bad = ".env"
     (root / bad).write_text("")
     plan["source_contents"][bad] = ""
     plan["revisions"][bad] = source_revision("")
-    with pytest.raises(FrameAllocationReplanNeeded):
-        frame_source_snapshot(_runtime(root), plan)
+    sources = frame_source_snapshot(_runtime(root), plan)
+    assert bad not in sources and bad not in plan["source_contents"]
 
 
 def test_stale_cache_for_now_empty_path_is_not_silently_overwritten(tmp_path):

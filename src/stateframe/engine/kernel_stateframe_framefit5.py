@@ -15,7 +15,7 @@ from kernel_stateframe_f4 import (
     HANDOFF_HEADER, escape_state_marker_data, latest_complete_tool_exchange,
 )
 from kernel_stateframe_envelope import STATE_HEADER, serialize_stateframe_payload
-from kernel_greenfact import GREENFACT_TEXT
+from kernel_greenfact import GREENFACT_TEXT, greenfact_suffix
 from kernel_wire_stability import VOLATILE_TAIL_MARKER
 from kernel_frame_request_allocation import (
     FrameRequestAllocation,
@@ -2470,7 +2470,7 @@ def _viable_pair_working_set_fits(runtime, capture, body, source_plan, meter) ->
     tail = body["messages"][-1]
     if not isinstance(tail.get("content"), str):
         return False
-    if not tail["content"].endswith(GREENFACT_TEXT):
+    if not greenfact_suffix(tail["content"]):
         tail["content"] += GREENFACT_TEXT  # reserve the later conditional host fact
     context = copy.copy(runtime)
     context._request_source_closure = _source_plan_with_deferred_omissions(
@@ -3683,9 +3683,9 @@ def _project_report_footnotes(
     def with_projection(fact: str | None) -> object:
         addition = "\n\n" + fact if fact else ""
         if isinstance(base, str):
-            return base + addition + (GREENFACT_TEXT if green else "")
+            return base + addition + green
         return [*base, *([{"type": "text", "text": addition}] if addition else []),
-                *([{"type": "text", "text": GREENFACT_TEXT}] if green else [])]
+                *([{"type": "text", "text": green}] if green else [])]
 
     if base != bare:
         tail["content"] = with_projection(None)
@@ -3726,16 +3726,17 @@ def _split_marker_string(content: str) -> object | None:
     if not content.startswith(VOLATILE_TAIL_MARKER):
         raise FrameFit5Error("volatile tail message lost its marker")
     tail = content[len(VOLATILE_TAIL_MARKER):]
-    if tail.endswith(GREENFACT_TEXT):
-        prefix = tail[:-len(GREENFACT_TEXT)].lstrip("\r\n")
-        return prefix + GREENFACT_TEXT
+    green = greenfact_suffix(tail)
+    if green:
+        prefix = tail[:-len(green)].lstrip("\r\n")
+        return prefix + green
     tail = tail.lstrip("\r\n")
     return tail or None
 
 
 def _strip_report_denominators_panel(content: str) -> str:
     """Remove only a complete host-generated report panel from a volatile tail."""
-    green = GREENFACT_TEXT if content.endswith(GREENFACT_TEXT) else ""
+    green = greenfact_suffix(content)
     without_green = content.removesuffix(green)
     prefix, marker, rest = without_green.partition(_REPORT_PANEL)
     if not marker:
@@ -3789,12 +3790,17 @@ def _split_volatile_tail_content(content: object) -> object | None:
     raise FrameFit5Error("volatile tail content has an unsupported shape")
 
 
-def _split_host_greenfact(content: object) -> tuple[object, int]:
-    """Separate GREENFACT from the already identified host volatile tail."""
+def _split_host_greenfact(content: object) -> tuple[object, str]:
+    """Separate GREENFACT from the already identified host volatile tail.
+
+    Returns the exact suffix text that was removed ("" when none), so the same
+    variant is restored byte for byte.
+    """
     if isinstance(content, str):
-        if content.endswith(GREENFACT_TEXT):
-            return content[:-len(GREENFACT_TEXT)], 1
-        return content, 0
+        green = greenfact_suffix(content)
+        if green:
+            return content[:-len(green)], green
+        return content, ""
     if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
         parts = copy.deepcopy(list(content))
         for index in range(len(parts) - 1, -1, -1):
@@ -3802,9 +3808,10 @@ def _split_host_greenfact(content: object) -> tuple[object, int]:
             text = part if isinstance(part, str) else (
                 part.get("text") if isinstance(part, Mapping) else None
             )
-            if not isinstance(text, str) or not text.endswith(GREENFACT_TEXT):
+            green = greenfact_suffix(text) if isinstance(text, str) else ""
+            if not green:
                 continue
-            stripped = text[:-len(GREENFACT_TEXT)]
+            stripped = text[:-len(green)]
             if isinstance(part, str):
                 if stripped:
                     parts[index] = stripped
@@ -3816,9 +3823,9 @@ def _split_host_greenfact(content: object) -> tuple[object, int]:
                 parts[index] = updated
             else:
                 del parts[index]
-            return parts, 1
-        return parts, 0
-    return content, 0
+            return parts, green
+        return parts, ""
+    return content, ""
 
 
 def effect_consumer_tail(content: object, fact: str | None) -> str | None:
@@ -3827,7 +3834,7 @@ def effect_consumer_tail(content: object, fact: str | None) -> str | None:
 
     if not isinstance(content, str) or not content.startswith(VOLATILE_TAIL_MARKER):
         return None
-    green = GREENFACT_TEXT if content.endswith(GREENFACT_TEXT) else ""
+    green = greenfact_suffix(content)
     text = content.removesuffix(green) if green else content
     parts = text.split("\n\n")
     retained = []
@@ -3847,11 +3854,16 @@ def effect_consumer_tail(content: object, fact: str | None) -> str | None:
 
 
 def _volatile_tail_content(
-        marker_payload: object | None, wire_facts: Sequence[str], greenfact_count: int,
+        marker_payload: object | None, wire_facts: Sequence[str], greenfact_count: int | str,
         micrograph_fact: str | None = None,
 ) -> object:
-    if greenfact_count not in {0, 1}:
-        raise FrameFit5Error("final frame-only request contains duplicate GREENFACT tails")
+    # The exact GREENFACT variant text, or a legacy 0/1 flag (1 = the default text).
+    if isinstance(greenfact_count, str):
+        greenfact_text = greenfact_count
+    else:
+        if greenfact_count not in {0, 1}:
+            raise FrameFit5Error("final frame-only request contains duplicate GREENFACT tails")
+        greenfact_text = GREENFACT_TEXT if greenfact_count else ""
     structured_payload = (
         marker_payload is not None
         and not isinstance(marker_payload, str)
@@ -3866,8 +3878,8 @@ def _volatile_tail_content(
         content = VOLATILE_TAIL_MARKER
         if chunks:
             content += "\n\n" + "\n\n".join(chunks)
-        if greenfact_count:
-            content += GREENFACT_TEXT
+        if greenfact_text:
+            content += greenfact_text
         return content
 
     has_payload = bool(marker_payload)
@@ -3886,8 +3898,8 @@ def _volatile_tail_content(
     )
     if micrograph_fact is not None:
         content_parts.append({"type": "text", "text": "\n\n" + micrograph_fact})
-    if greenfact_count:
-        content_parts.append({"type": "text", "text": GREENFACT_TEXT})
+    if greenfact_text:
+        content_parts.append({"type": "text", "text": greenfact_text})
     return content_parts
 
 
@@ -3934,7 +3946,7 @@ def _attach_report_denominators(
             if remaining < 0:
                 return
             encoded_rows.append(encoded)
-        green = GREENFACT_TEXT if content.endswith(GREENFACT_TEXT) else ""
+        green = greenfact_suffix(content)
         enriched = content.removesuffix(green) + _REPORT_PANEL + "[" + ",".join(encoded_rows) + "]" + green
         body = {**original, "tools": surface["tools"],
                 "messages": [*messages[:-1], {**tail, "content": enriched}]}
@@ -4017,7 +4029,7 @@ def _report_denominators_fit(
     tail = body["messages"][-1]
     if not isinstance(tail.get("content"), str):
         return False
-    if not tail["content"].endswith(GREENFACT_TEXT):
+    if not greenfact_suffix(tail["content"]):
         tail["content"] += GREENFACT_TEXT
     key, endpoint = request_tokenizer_credentials(capture)
     endpoint = endpoint or getattr(capture, "_tokenize_endpoint", None)
@@ -4087,7 +4099,7 @@ def _remove_arithmetic_units(tail: dict[str, object]) -> bool:
 
     def strip(value: str) -> str:
         # Generated advice is one paragraph in the host-owned tail.
-        before_green = value.removesuffix(GREENFACT_TEXT)
+        before_green = value.removesuffix(greenfact_suffix(value))
         parts = before_green.split("\n\n")
         return ("\n\n".join(part for part in parts if not is_advisory(part))
                 + value[len(before_green):])
@@ -4180,7 +4192,7 @@ def plan_observation_tail(messages: Sequence[dict], line: str, *, add: bool) -> 
     if not add:
         tail["content"] = content.replace(block, "")
     elif block not in content:
-        position = len(content) - (len(GREENFACT_TEXT) if greenfacts else 0)
+        position = len(content) - (len(greenfacts))
         tail["content"] = content[:position] + block + content[position:]
     return result
 
@@ -4440,16 +4452,18 @@ def finalize_frame_only_wire_order(
             continue
         wire_fact = _regenerated_wire_fact(message)
         if wire_fact is not None:
-            content = wire_fact.removesuffix(GREENFACT_TEXT)
-            greenfact_count += content != wire_fact
+            fact_green = greenfact_suffix(wire_fact)
+            content = wire_fact[:-len(fact_green)] if fact_green else wire_fact
+            if fact_green:
+                if greenfact_count:
+                    raise FrameFit5Error("final frame-only request contains duplicate GREENFACT tails")
+                greenfact_count = fact_green
             # Wire facts can carry an earlier projection on a separate line.
             wire_facts.append(_strip_projection_lines(content) if micrograph_fact is not None
                               else content)
             continue
         ordinary_messages.append(message)
 
-    if greenfact_count not in {0, 1}:
-        raise FrameFit5Error("final frame-only request contains duplicate GREENFACT tails")
     volatile_tail = copy.deepcopy(marker_message)
     volatile_tail["content"] = _volatile_tail_content(
         marker_payload, wire_facts, greenfact_count, micrograph_fact,

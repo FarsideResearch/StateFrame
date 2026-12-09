@@ -18,6 +18,7 @@ from probes import react_repair
 from stateframe.scripted_endpoint import Script, make_handler
 from test_jit_wire_delivery_e2e import _scripted_design, scripted_http_server
 from tools.compare_no_mcp_requests import write_launcher
+from tools.greenfact_reference import rewrite_reference_wires
 from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -331,6 +332,13 @@ def _assert_micrograph_off_parity(tmp_path, monkeypatch, pre_stitch_source, pack
         name: value for name, value in common.items()
         if name not in {"STATEFRAME_MENU_AVAILABILITY_TAIL", "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE"}
     }, monkeypatch, package_root=pre_stitch_source)
+    # The pre-stitch tree predates the truthful green-candidate wording: only that sentence may differ.
+    try:
+        baseline = rewrite_reference_wires(baseline, candidate)
+    except AssertionError:
+        # A difference beyond the claim sentence (an injected wire regression): leave the reference
+        # raw so the parity assertion below reports the first differing byte.
+        pass
     _assert_same_wire(baseline, candidate, f"pre-stitch {PRE_STITCH[:8]}", "current with historical switches")
 
 

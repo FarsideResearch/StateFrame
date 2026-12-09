@@ -104,9 +104,9 @@ def _final_layout(messages):
             or not isinstance(overlay.get("fields"), list)
             or _payload_has_authority_keys(base, final=True)):
         raise CacheLayoutError("final cache layout authority is malformed")
-    from kernel_greenfact import GREENFACT_TEXT
-    green = GREENFACT_TEXT if encoded[consumed:] == GREENFACT_TEXT else ""
-    if encoded[consumed:] not in {"", GREENFACT_TEXT}:
+    from kernel_greenfact import GREENFACT_TEXTS
+    green = encoded[consumed:] if encoded[consumed:] in GREENFACT_TEXTS else ""
+    if encoded[consumed:] not in {"", *GREENFACT_TEXTS}:
         raise CacheLayoutError("final cache layout has an unrecognized overlay suffix")
     system_end = next((i for i, row in enumerate(messages) if row.get("role") != "system"), len(messages))
     if (system_end < 1 or system_end + 1 > state_index
@@ -290,7 +290,7 @@ def inspect_layout(messages):
     if messages[-1].get("name") == FINAL_LAYOUT_NAME:
         state_index, payload, _canonical, _index_map = _final_layout(messages)
         return state_index, payload, frozenset(), state_index
-    from kernel_greenfact import GREENFACT_TEXT
+    from kernel_greenfact import greenfact_suffix
     from kernel_stateframe_page_log import (
         _page_index_content, _payload_has_authority_keys, _restore_authority, _authority_path,
     )
@@ -355,7 +355,7 @@ def inspect_layout(messages):
     remainder = encoded[consumed:]
     expected = _page_index_content(pages)
     if remainder != ("\n\n" + expected if expected else "") + (
-            GREENFACT_TEXT if content.endswith(GREENFACT_TEXT) else ""):
+            greenfact_suffix(content)):
         raise CacheLayoutError("cache page index differs from replayed log")
     paths = [row.get("path") for row in overlay["fields"] if isinstance(row, Mapping)]
     if len(paths) != len(overlay["fields"]) or len({json.dumps(p) for p in paths}) != len(paths):
@@ -398,8 +398,8 @@ def semantic_messages(messages):
             view[index] = {"role": "user", "content": ""}
     # The current authority now lives in the typed frame in this validation
     # view. It remains ONLY in [V] in the physical wire.
-    from kernel_greenfact import GREENFACT_TEXT
-    green = GREENFACT_TEXT if view[-1]["content"].endswith(GREENFACT_TEXT) else ""
+    from kernel_greenfact import greenfact_suffix
+    green = greenfact_suffix(view[-1]["content"])
     view[-1]["content"] = view[-1]["content"].split(AUTHORITY_OVERLAY_HEADER + "\n", 1)[0].rstrip() + green
     return view
 
