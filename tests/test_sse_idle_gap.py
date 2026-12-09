@@ -366,3 +366,16 @@ def test_bounded_http_child_assembles_a_streamed_reply_end_to_end():
     assert reply["object"] == "chat.completion"
     assert reply["choices"][0]["message"] == {"role": "assistant", "content": "hello"}
     assert reply["usage"] == USAGE
+
+
+@pytest.mark.parametrize("first", [["hold"], [b": keepalive\n\n", "hold"]],
+                         ids=["headers-only", "keepalive-only"])
+def test_flagged_pre_frame_idle_resends_once_then_terminal(tmp_path, first):
+    with (_sse_server([first]) as (endpoint, received),
+          pytest.raises(kernel_measurement.HarnessTransportError) as caught):
+        _send_streamed(tmp_path, endpoint, idle_gap=scaled(0.5))
+    assert received == [WIRE, WIRE]
+    assert caught.value.error_type == "StreamIdleGap"
+    flagged = [e for e in caught.value.events
+               if e["kind"] == "provider_transport_retry" and e.get("possible_double_bill")]
+    assert len(flagged) == 1

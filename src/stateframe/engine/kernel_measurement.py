@@ -3920,6 +3920,8 @@ class RequestCapture:
         ttft_retry_budget_limit = (
             ttft_retry_budget_seconds() if ttft_retry_budget_on else None)
         timeout_retry_used = False
+        # One possibly double-billed resend per request, whatever retry class flagged it.
+        double_bill_resend_used = False
         timeout_retry_attempt: int | None = None
         attempt_reasons: list[dict[str, object]] = []
         provider_permit: object | None = None
@@ -4790,15 +4792,11 @@ class RequestCapture:
                 possible_double_bill = False
                 stream_idle = stream_idle_gap is not None and error_type == "StreamIdleGap"
                 if stream_idle:
-                    if getattr(exc, "stream_started", False) is True:
-                        # Mid-stream: the provider was generating, so a resend may bill twice.
-                        # Resend exactly once; the partial reply's usage is kept below.
-                        transient = attempt == 0 and not (
-                            model_format_failure or tool_call_truncated_by_limit)
-                        possible_double_bill = transient
-                    else:
-                        # No frame arrived: a pre-response silence, retried like the remote cap.
-                        transient = not (model_format_failure or tool_call_truncated_by_limit)
+                    # Retryable either way. Mid-stream the provider was generating, so the resend
+                    # is flagged below (reply bytes) and capped by the one double-bill resend;
+                    # the partial reply's usage is kept. Silence with no reply bytes retries
+                    # unflagged, like the remote cap.
+                    transient = not (model_format_failure or tool_call_truncated_by_limit)
                 elif (provider_dialect == "openai-strict" and http_status is None
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):
@@ -4827,6 +4825,13 @@ class RequestCapture:
                     # Reply bytes prove the strict (billed) provider accepted and generated for
                     # this POST, so any resend bills it again.  Journal every such resend.
                     possible_double_bill = True
+                if possible_double_bill:
+                    if double_bill_resend_used:
+                        # Only one possibly double-billed resend per request: the next one is terminal.
+                        transient = False
+                        possible_double_bill = False
+                    elif transient:
+                        double_bill_resend_used = True
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
                     and transport_class == "contract"
