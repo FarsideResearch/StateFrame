@@ -32,8 +32,39 @@ def hardened_git_env(home: str) -> dict[str, str]:
 def hardened_workspace_git(root: Path | str, *args: str) -> list[str]:
     """git argv for a read on a workspace checkout whose .git/config is untrusted."""
     # A relative hooksPath would resolve inside the (model-writable) worktree; use /dev/null.
-    return ["git", "-C", str(root), "--no-pager", "-c", "core.fsmonitor=false",
+    return ["git", "-C", str(root), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
             "-c", f"core.hooksPath={os.devnull}", *args]
+
+
+# Config keys that make git run a command (directly, via attributes, or for transports and
+# credentials). Includes are refused outright rather than resolved: an included file can live
+# anywhere and be swapped between the check and the read.
+_COMMAND_KEYS = re.compile(
+    r"(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command)|diff\.external|"
+    r"merge\..+\.driver|core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|"
+    r"alternaterefscommand)|pager\..+|credential(\..+)?\.helper|protocol(\..+)?\.allow|"
+    r"gpg(\..+)?\.program|sequence\.editor|uploadpack\.packobjectshook|include\.path|"
+    r"includeif\..+\.path)\Z")
+_OFF = frozenset({"false", "no", "off", "0", ""})
+
+
+def command_config_keys(listing: str) -> list[str]:
+    """Keys in a `git config --null --list` listing that can make git run a command.
+
+    core.fsmonitor/hooksPath set to an off value, and remote URLs, are judged by value:
+    an `ext::` URL runs a command on fetch.
+    """
+    found: list[str] = []
+    for entry in listing.split("\0"):
+        key, _, value = entry.partition("\n")
+        key = key.lower()
+        if not key:
+            continue
+        if key in {"core.fsmonitor"} and value.strip().lower() in _OFF:
+            continue
+        if _COMMAND_KEYS.match(key) or (key.startswith("remote.") and value.lstrip().startswith("ext::")):
+            found.append(key)
+    return sorted(set(found))
 
 
 class GitRequestError(ValueError):

@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -79,26 +80,44 @@ def _workspace_git(root: Path | str, *args: str) -> list[str]:
     return hardened_workspace_git(root, *args)
 
 
-def _git_env() -> dict[str, str]:
+def _sandboxed_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    command, env = _sandboxed(_workspace_git(root, *args), root, sys.executable)
+    return subprocess.run(command, cwd=root, env=env, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=30, check=False)
+
+
+def _run_git(root: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
+    """A git read on the workspace, behind the read-only offline sandbox.
+
+    The workspace repository is model-writable, so its config can name commands (filters,
+    textconv, fsmonitor, includes, ...). Git runs sandboxed with an allowlisted env, and a
+    repo whose config names any command is refused outright. OSError on refusal or when no
+    sandbox can start; callers treat git as unavailable and never run it bare.
+    """
     if __package__:
-        from .kernel_git_view import hardened_git_env
+        from .kernel_git_view import command_config_keys
     else:
-        from kernel_git_view import hardened_git_env
-    return hardened_git_env(os.devnull)
+        from kernel_git_view import command_config_keys
+    root = Path(root)
+    dot_git = root / ".git"
+    if dot_git.is_symlink() or (dot_git.exists() and not dot_git.is_dir()):
+        raise OSError("workspace .git is not a plain directory")
+    for name in ("config", "config.worktree"):
+        if not (dot_git / name).exists():
+            continue
+        listing = _sandboxed_git(root, "config", "--file", f".git/{name}", "--no-includes",
+                                 "--null", "--list")
+        if listing.returncode != 0:
+            raise OSError(f"workspace git {name} is unreadable")
+        if keys := command_config_keys(listing.stdout):
+            raise OSError(f"workspace git {name} names commands: " + ", ".join(keys))
+    return _sandboxed_git(root, *args)
 
 
 def _git_tracked_paths(root: Path) -> list[str] | None:
     """Tracked paths under tests/ via git, or None when git cannot answer."""
     try:
-        completed = subprocess.run(
-            _workspace_git(root, "ls-files", "-z", "--", "tests"),
-            env=_git_env(),
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
+        completed = _run_git(root, "ls-files", "-z", "--", "tests")
     except (OSError, subprocess.SubprocessError):
         return None
     if completed.returncode != 0:
@@ -597,16 +616,10 @@ def touched_since_base(root: Path | str) -> list[str] | None:
     try:
         # Only a repository rooted AT the workspace counts: a parent checkout would report
         # someone else's paths and change set.
-        top = subprocess.run(
-            _workspace_git(root, "rev-parse", "--show-toplevel"), env=_git_env(),
-            capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-        )
+        top = _run_git(root, "rev-parse", "--show-toplevel")
         if top.returncode != 0 or Path(top.stdout.strip()).resolve() != Path(root).resolve():
             return None
-        completed = subprocess.run(
-            _workspace_git(root, "status", "--porcelain", "-z", "--untracked-files=all"),
-            env=_git_env(), capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-        )
+        completed = _run_git(root, "status", "--porcelain", "-z", "--untracked-files=all")
     except (OSError, subprocess.SubprocessError):
         return None
     if completed.returncode != 0:

@@ -41,9 +41,9 @@ ALLOWLIST: dict[str, int] = {
     "kernel_execution_policy.py": 2,
     "kernel_final_delivery_import.py": 1,  # Launches the read-only sandbox argv built by isolated_command.
     "kernel_hook_driver.py": 1,
-    # Impacted-suite checks: hardened git reads (ls-files, rev-parse, status), the xdist import probe, and the
+    # Impacted-suite checks: sandboxed git reads (one helper), the xdist import probe, and the
     # impacted pytest run and touched-module imports, which launch read-only sandbox argv (kernel_sandbox_env).
-    "kernel_impacted_suite.py": 6,
+    "kernel_impacted_suite.py": 4,
     "kernel_mcp_driver.py": 1,
     "kernel_mutate_exec.py": 1,
     "kernel_mutate_store.py": 1,
