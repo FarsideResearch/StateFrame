@@ -108,6 +108,7 @@ def test_first_changed_public_green_enables_step_execution_and_open_done(tmp_pat
         AUTHOR,
         _step("read", path="pkg/core.py"),
         DONE,
+        DONE,  # the first done is refused once by the open-obligations backstop
     ], starter="return a + b", obligations="off")
     trace = enginecheck.run(replace(scenario, switches={
         SWITCH: "on", "STATEFRAME_VISIBLE_NO_BREAK": "off",
@@ -129,16 +130,19 @@ def test_first_changed_public_green_enables_step_execution_and_open_done(tmp_pat
     assert passes[0]["sequence"] < changed_pass["sequence"] < start["sequence"]
     author, = _events(trace, "blind_witness_author_request")
     executions = _events(trace, "fixture_witness_step")
-    assert len(executions) == 2
+    # The open O1 witness makes the one-time backstop refuse the first done, which costs one more step.
+    assert len(_events(trace, "done_refused_open_obligations")) == 1
+    assert len(executions) == 3
     assert trace.events.index(start) < trace.events.index(author) < trace.events.index(executions[0])
 
     delivered, = _events(trace, "witness_red_delivered")
     assert delivered["obligation_id"] == "O1"
     assert any(b"[generated check, failing]" in raw and b"negative operand" in raw
                for raw in trace.requests)
-    at_done, = _events(trace, "witness_done_open")
-    assert at_done["open_ids"] == ["O1"]
-    assert at_done["pending_reds"] == []
+    first_done, second_done = _events(trace, "witness_done_open")
+    for at_done in (first_done, second_done):
+        assert at_done["open_ids"] == ["O1"]
+        assert at_done["pending_reds"] == []
     assert b"blind acceptance witnesses are incomplete" not in b"".join(trace.requests)
     assert json.loads((trace.run_dir / "engine-result.json").read_text())["result"]["result"] == "SUBMITTED"
 
