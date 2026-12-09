@@ -102,14 +102,15 @@ def test_no_original_assertion_means_no_reuse():
 
 
 def test_an_assertion_for_another_request_is_not_cited():
-    capture, runtime, _, calls, full = _fixture()
+    capture, runtime, journal, calls, full = _fixture(asserts=False)
+    runtime._completion_owner_last_boundary_assertion = {
+        "request_id": "req-0", "boundary": reuse.QUALIFIED_BOUNDARY,
+        "decision_digest": CONTRACT, "sequence": 1}
     seal, body = _seal(), json.loads(_wire())
-    _run(seal, capture, runtime, body, full)
-    runtime._completion_owner_last_boundary_assertion["request_id"] = "req-0"
-    capture._provider_validate_reuse_pass = None
-    _run(seal, capture, runtime, body, full)
+    for _ in range(2):
+        _run(seal, capture, runtime, body, full)
     assert calls["full"] == 2
-    assert capture._provider_validate_reuse_pass is None
+    assert not [e for e in journal.events if e["kind"] == reuse.REUSED_KIND]
 
 
 def test_a_reuse_record_that_cannot_be_written_validates_in_full():
