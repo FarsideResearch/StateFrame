@@ -150,3 +150,27 @@ def test_real_import_error_at_submission_still_restores(
     assert _events(runtime, "final_delivery_import_inconclusive") == []
     [receipt] = _events(runtime, "final_delivery_import")
     assert receipt["status"] == "restored"
+
+
+def test_passing_recheck_drops_a_pending_import_failure_notice(tmp_path, monkeypatch):
+    runtime, _package = _runtime(tmp_path, "models")
+    outcomes = iter((
+        {"status": "failed", "failing_module": "stateframe.models",
+         "error": "NameError: name 'missing' is not defined", "checks": {}},
+        {"status": "passed", "failing_module": None, "error": "", "checks": {}},
+    ))
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.setattr(final_delivery, "_run_product_check",
+                        lambda _runtime, **_kwargs: next(outcomes))
+    monkeypatch.setattr(final_delivery, "_capture_checkpoint",
+                        lambda _runtime, _state, record: f"checkpoint-{record['step']}")
+    for step in (1, 2):
+        final_delivery.observe_closed_action(runtime, {
+            "step": step, "tool": "str_replace", "result": "APPLIED",
+            "changes": [{"path": "src/stateframe/models.py", "role": "product"}],
+        }, [])
+
+    messages: list[dict] = []
+    final_delivery.deliver_notice(runtime, messages, messages)
+
+    assert messages == [], "a repaired import failure still reached the next request"
