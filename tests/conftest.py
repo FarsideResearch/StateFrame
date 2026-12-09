@@ -21,9 +21,20 @@ for path in (ROOT / "tests", ROOT / "src", ROOT / "src" / "stateframe" / "engine
     sys.path.insert(0, str(path))
 
 from _timeouts import scaled  # noqa: E402
+import src_tree_guard  # noqa: E402
 import serial_lane_plugin  # noqa: E402 -- pytest adds tests/ to sys.path when importing the root conftest
 
 pytest_plugins = ("must_run_plugin", "_orphan_guard")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _src_tree_stays_clean():
+    """No test may leave new untracked or ignored files under src/ (run output belongs in tmp_path)."""
+    repo = Path(__file__).resolve().parents[1]
+    before = src_tree_guard.src_tree_paths(repo)
+    yield
+    leaked = src_tree_guard.new_src_paths(repo, before)
+    assert not leaked, f"tests wrote under src/: {leaked[:20]}"
 
 
 @pytest.fixture(autouse=True, scope="session")
