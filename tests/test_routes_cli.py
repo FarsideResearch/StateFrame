@@ -811,6 +811,10 @@ def test_resume_refuses_malformed_recorded_routes(servers, monkeypatch, tmp_path
         runner.resume_run(tmp_path, endpoint=endpoint, printer=lambda *_: None)
 
 
+# The scripted endpoint refuses (409) a request that offers no callable function, so physical sends carry one.
+OFFERED_TOOLS = [{"type": "function", "function": {"name": "done", "parameters": {"type": "object"}}}]
+
+
 def test_resume_run_skips_unproven_pending_across_endpoint_moves_and_refusal(tmp_path, monkeypatch):
     scripts = [Script({"model": model}) for model in ("base", "small", "small", "small")]
     active = []
@@ -835,7 +839,7 @@ def test_resume_run_skips_unproven_pending_across_endpoint_moves_and_refusal(tmp
         runner._probe_routes(options, lambda *_: None)
         runner.prepare(options)
 
-        request = b'{"model": "small", "messages": []}'
+        request = json.dumps({"model": "small", "messages": [], "tools": OFFERED_TOOLS}).encode()
 
         def route(url):
             return {"role": "read", "scope": "run", "unit_class": None,
@@ -985,7 +989,7 @@ def test_three_resumes_skip_unproven_pending_through_chained_endpoint_and_model_
             stem.with_suffix(".route.json").write_text(json.dumps(route(url, model)))
             stem.with_suffix(".request.json").write_bytes(body)
 
-        initial = b'{"model": "small", "messages": []}'
+        initial = json.dumps({"model": "small", "messages": [], "tools": OFFERED_TOOLS}).encode()
         _child.install_wire_recorder(run, Endpoint(default, "base").chat_url,
                                      routed_endpoints={route(original, "small")["endpoint"]})
         recorded_responses = [send(initial, original, "small") for _ in range(2)]
@@ -1004,7 +1008,7 @@ def test_three_resumes_skip_unproven_pending_through_chained_endpoint_and_model_
                                           route_changes=resume_spec.get("route_changes"))
             _child.install_wire_recorder(run_dir, spec["chat_url"], replayer=replay,
                                          routed_endpoints={route(url, model)["endpoint"]})
-            body = json.dumps({"model": model, "messages": []}).encode()
+            body = json.dumps({"model": model, "messages": [], "tools": OFFERED_TOOLS}).encode()
             count = (1, 2, 3)[index]
             responses = [send(body, url, model) for _ in range(count)]
             assert responses[:min(count, 2)] == recorded_responses[:min(count, 2)]
