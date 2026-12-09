@@ -172,6 +172,15 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
     assert sum(RETRY_FIELD in path.read_text() for path in sources) >= 60
 
     run_dir = tmp_path / "run"
+    # Spec witnesses and the test maker add side calls with no wire record, and open obligations make
+    # the engine refuse the first done once. None of that is about working-set paging, so this case
+    # runs without them and every provider request stays a main turn.
+    from stateframe import profiles
+    profile = tmp_path / "profile.json"
+    settings = profiles.load(profiles.LOCAL)
+    settings["STATEFRAME_SPEC_WITNESSES"] = "off"
+    settings["STATEFRAME_TESTMAKER"] = "off"
+    profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": settings}))
     script = _script()
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("STATEFRAME_")}
@@ -187,7 +196,8 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
         # at base load and let the 160 s base idle window bound stalls.
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", TASK,
-             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--profile", "r2hc3", "--profile", str(profile),
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run_dir), "--test-python", sys.executable, "--no-run-env", "--quiet"],
             env=environment, run_dir=run_dir, expected_seconds=scaled(160))
     finally:
