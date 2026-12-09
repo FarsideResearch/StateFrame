@@ -1430,6 +1430,9 @@ DOCUMENTED_REJECT.update({
     "final_delivery_import_repair_turn": (
         "The worker consumes a pending repair notice and may defer completion for another turn."
     ),
+    "impacted_suite_git_refused": (
+        "A refused workspace git config widens the impacted suite to every original test and changes the receipt."
+    ),
     "jit_clauses_computed": (
         "The first-edit path and selected paragraphs are marked seen before the block is queued."
     ),
