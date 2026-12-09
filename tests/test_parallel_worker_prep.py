@@ -18,6 +18,7 @@ import pytest
 
 from _hero_profile import historical_profile_args
 from engine_run import run_monitored
+from _timeouts import scaled
 from tools.pinned_tree import pinned_tree
 from stateframe.engine.kernel_parallel_admission import DirectorySnapshot
 from stateframe.engine.kernel_parallel import _snapshot
@@ -1308,6 +1309,13 @@ def test_unscoped_worker_projection_is_byte_identical_to_base(tmp_path):
 
 
 @pytest.mark.host_sandbox
+def _log_tail(path, lines=40):
+    try:
+        return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
+    except OSError as error:
+        return f"<worker log unreadable: {error}>"
+
+
 def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_path, tmp_path_factory):
     from stateframe.scripted_endpoint import Script, serve
 
@@ -1355,7 +1363,13 @@ def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_pat
         prepare_worker(spec, spec_path, run_dir, snapshot, parent_spec=parent_spec)
 
         handle = launch_worker(run_dir, 1)
-        assert handle.reap(timeout=_scaled_test_timeout(60)) is not None
+        # The reap window follows both the engine timeout and the suite's load scale.
+        reap_window = max(_scaled_test_timeout(60), scaled(60))
+        if handle.reap(timeout=reap_window) is None:
+            # A loaded host can slow the worker past the reap window; say so plainly so a
+            # timeout is never read as a credential failure.
+            pytest.fail("worker timeout (not a credential result); worker log tail:\n"
+                        + _log_tail(handle.log_path))
 
         assert script.chat_authorized, "worker did not reach the provider"
         assert all(script.chat_authorized), "worker sent an incorrect provider credential"
