@@ -18,7 +18,11 @@ cut: a frozen red set before green is the model working, not a plateau. The firs
 state arms the window for good; a later red does not disarm it. A workspace where no check has run
 counts as before (product changes alone hold the window open).
 
-The stop reuses the existing ``stalled`` terminal. A plateau marks the runtime first so the
+The stop reuses the existing ``stalled`` terminal. Side work: a stop is deferred while TestMaker generation or witness authoring is still pending
+(see kernel_side_work). The window keeps its state, so the stop fires at the first boundary after
+that work resolves, and a ``plateau_stop_deferred`` event records each change of the pending set.
+
+A plateau marks the runtime first so the
 hard-budget-only policy keeps the outcome instead of turning it into an advisory.
 
 State is plain data in the journal. Every main response records its running count on its
@@ -44,6 +48,7 @@ SOURCE_KEY = "plateau_main_requests"
 STOP_EVENT = "plateau_stop"
 WINDOW_EVENT = "plateau_window"
 ERROR_EVENT = "plateau_stop_error"
+DEFERRED_EVENT = "plateau_stop_deferred"
 PRODUCER = "kernel_plateau_stop"
 STOP_OUTCOME = "stalled"
 PLATEAU_FLAG = "_plateau_stopped"
@@ -58,6 +63,7 @@ _MAX_ID_CHARS = 240
 _STATE_ATTR = "_plateau_main_requests_state"
 _WINDOW_ATTR = "_plateau_window_state"
 _ERROR_ATTR = "_plateau_error_reported"
+_DEFERRED_ATTR = "_plateau_deferred_pending"
 _DIGEST_CACHE_ATTR = "_plateau_digest_cache"
 
 _VISIBLE_SOURCE = "visible_regression"
@@ -406,6 +412,21 @@ def check(runtime: object, root: str | Path) -> bool:
         emit(WINDOW_EVENT, producer=PRODUCER, state=window.snapshot(), dispatch=False)
     if stop is None:
         return False
+    # Side work the stop would cut (TestMaker clauses, witness authoring) is still in flight: let it
+    # land, and the unchanged window fires at the first boundary after it resolves.
+    from kernel_side_work import pending_side_work
+
+    pending = pending_side_work(runtime, lambda error: _report_error(runtime, error))
+    if pending:
+        if getattr(journal, _DEFERRED_ATTR, None) != pending:
+            try:
+                setattr(journal, _DEFERRED_ATTR, pending)
+            except (AttributeError, TypeError):
+                pass
+            if callable(emit):
+                emit(DEFERRED_EVENT, producer=PRODUCER, dispatch=False,
+                     pending=list(pending), request_index=stop["request_index"])
+        return False
     # Mark the runtime first: the hard-budget-only policy keeps a stalled outcome only for a plateau.
     setattr(runtime, PLATEAU_FLAG, True)
     runtime.system_outcome = STOP_OUTCOME
@@ -415,7 +436,7 @@ def check(runtime: object, root: str | Path) -> bool:
 
 
 __all__ = [
-    "DEFAULT_WINDOW", "ERROR_EVENT", "MODE_ENV", "PLATEAU_FLAG", "PlateauWindow", "SOURCE_KEY",
+    "DEFAULT_WINDOW", "DEFERRED_EVENT", "ERROR_EVENT", "MODE_ENV", "PLATEAU_FLAG", "PlateauWindow", "SOURCE_KEY",
     "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled",
     "file_hashes", "main_requests", "mode", "product_hash", "red_ids", "remember",
     "response_source", "window_size",
