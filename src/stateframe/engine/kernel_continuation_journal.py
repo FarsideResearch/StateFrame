@@ -789,6 +789,24 @@ class _ReplayBlobCache(OrderedDict):
             self.bytes -= removed[0]
 
 
+class _ReplayIndex:
+    """Verified durable prefix of one writer plus a kind -> sequences map.
+
+    The digest covers the exact journal bytes [0, size). A later replay re-proves
+    that prefix by hashing its bytes (C speed) and decodes only rows appended
+    since, instead of parsing and blob-resolving every row. Process-local derived
+    data: never checkpointed, rebuilt by the first replay after a restore.
+    """
+
+    __slots__ = ("through", "size", "digest", "kinds")
+
+    def __init__(self) -> None:
+        self.through = 0
+        self.size = 0
+        self.digest = hashlib.sha256(b"").digest()
+        self.kinds: dict[str, list[int]] = {}
+
+
 @dataclass(frozen=True)
 class _WriterRow:
     offset: int
@@ -1338,6 +1356,7 @@ class ContinuationJournal(AuditJournal):
             writer_rows = (() if legacy_mode or _STARTUP_WRITER_ROWS is None
                            else _verified_writer_rows(self))
             startup_records = None
+            planned = None
             if writer_rows:
                 matches = [row for row in writer_rows
                            if selected is None or row.envelope["kind"] in selected]
@@ -1363,9 +1382,21 @@ class ContinuationJournal(AuditJournal):
                 self._ensure_record_index()
                 final_cursor = self._sequence
             else:
-                final_cursor = 0
-                for record in self.records(rebuild=False):
-                    final_cursor = int(record["sequence"])
+                if selected is not None:
+                    # Filtered observers only need their own rows. The prefix is
+                    # re-proven by its bytes and only the rows they receive are
+                    # hydrated, instead of resolving every blob on every attach.
+                    planned = self._replay_index_plan(
+                        selected | ({_OBSERVER_FAILURE_KIND} if advance_audit is not None
+                                    else frozenset()))
+                if planned is not None:
+                    final_cursor = self._sequence
+                else:
+                    final_cursor = 0
+                    for record in self.records(rebuild=False):
+                        final_cursor = int(record["sequence"])
+                    if selected is not None:
+                        self._extend_replay_index(create=True)
             # Bounded mode validates the full stream before delivery. Legacy mode
             # validates it during indexed delivery; both paths stream in bounded
             # windows without retaining a second set of rows.
@@ -1399,12 +1430,15 @@ class ContinuationJournal(AuditJournal):
                 first_cursor = 0 if legacy_mode else resume_cursor
                 # Filter before observer isolation; _notify_isolated makes
                 # the sole delivered-row copy.
-                pages = (startup_records,) if startup_records is not None else (
-                    self._indexed_records(start + 1, min(final_cursor, start + page_size))
-                    if legacy_mode else self._record_range(
-                        start, min(final_cursor, start + page_size), detached=False)
-                    for start in range(first_cursor, final_cursor, page_size)
-                )
+                if startup_records is None and not legacy_mode and planned is not None:
+                    pages = (self._replay_rows([q for q in planned if q > resume_cursor]),)
+                else:
+                    pages = (startup_records,) if startup_records is not None else (
+                        self._indexed_records(start + 1, min(final_cursor, start + page_size))
+                        if legacy_mode else self._record_range(
+                            start, min(final_cursor, start + page_size), detached=False)
+                        for start in range(first_cursor, final_cursor, page_size)
+                    )
                 for records in pages:
                     for record in records:
                         sequence = int(record["sequence"])
@@ -2274,8 +2308,8 @@ class ContinuationJournal(AuditJournal):
                     if record is not None:
                         yield record
 
-    def _resolve_indexed_line(self, line: bytes, sequence: int, blob_cache: dict, *,
-                              kinds: frozenset[str] | None = None) -> dict | None:
+    def _verified_indexed_envelope(self, line: bytes, sequence: int) -> dict:
+        """Check one stored line against the in-memory index; blobs stay unresolved."""
         if len(line) > MAX_RECORD_BYTES or not line.endswith(b"\n"):
             raise JournalError("oversize or torn indexed journal record")
         try:
@@ -2298,6 +2332,11 @@ class ContinuationJournal(AuditJournal):
                 or record.get("record_hash") != digest(
                     {key: value for key, value in record.items() if key != "record_hash"})):
             raise JournalError("indexed journal hash or lineage mismatch")
+        return record
+
+    def _resolve_indexed_line(self, line: bytes, sequence: int, blob_cache: dict, *,
+                              kinds: frozenset[str] | None = None) -> dict | None:
+        record = self._verified_indexed_envelope(line, sequence)
         if kinds is not None and record["kind"] not in kinds:
             return None
         try:
@@ -2307,6 +2346,82 @@ class ContinuationJournal(AuditJournal):
         if not isinstance(resolved, dict):
             raise JournalError("indexed journal blob did not resolve to an object")
         return resolved
+
+    def _extend_replay_index(self, create: bool = False) -> _ReplayIndex | None:
+        """Re-prove the indexed prefix by its bytes, decode only the new tail.
+
+        Returns the index covering the whole durable stream, or None when the
+        prefix changed or the stream is not exactly what the writer indexed; the
+        caller then takes the full validating pass, which raises as before.
+        """
+        index = self.__dict__.get("_replay_index")
+        if index is None:
+            if not create:
+                return None
+            index = _ReplayIndex()
+        if (index.through > self._sequence or index.size > self._size
+                or len(self._record_hashes) != self._sequence
+                or len(self._record_offsets) != self._sequence
+                or (self._sequence and self._record_hashes[-1] != self._head)):
+            self.__dict__.pop("_replay_index", None)
+            return None
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                reader, writer = os.fstat(handle.fileno()), os.fstat(self._fd)
+                if ((reader.st_dev, reader.st_ino) != (writer.st_dev, writer.st_ino)
+                        or not stat.S_ISREG(reader.st_mode) or reader.st_size != self._size):
+                    raise JournalError("journal replaced while proving replay prefix")
+                hasher = hashlib.sha256()
+                remaining = index.size
+                while remaining:
+                    chunk = handle.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        raise JournalError("journal prefix shorter than its proof")
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+                if hasher.digest() != index.digest:
+                    raise JournalError("journal prefix changed since it was proven")
+                additions: list[tuple[str, int]] = []
+                sequence = index.through
+                while sequence < self._sequence:
+                    sequence += 1
+                    if handle.tell() != self._record_offsets[sequence - 1]:
+                        raise JournalError("indexed journal offset mismatch")
+                    line = handle.readline(MAX_RECORD_BYTES + 1)
+                    record = self._verified_indexed_envelope(line, sequence)
+                    hasher.update(line)
+                    additions.append((record["kind"], sequence))
+                if handle.tell() != self._size or handle.read(1):
+                    raise JournalError("journal has bytes outside the indexed rows")
+            self.assert_owner()
+        except (JournalError, OSError):
+            self.__dict__.pop("_replay_index", None)
+            return None
+        for kind, sequence in additions:
+            index.kinds.setdefault(kind, []).append(sequence)
+        index.through, index.size, index.digest = self._sequence, self._size, hasher.digest()
+        self._replay_index = index
+        return index
+
+    def _replay_index_plan(self, kinds: frozenset[str]) -> list[int] | None:
+        """Ascending sequences of the wanted kinds, or None to use the full pass."""
+        if self._replaying or self._record_cache_limit is None:
+            return None
+        index = self._extend_replay_index()
+        if index is None:
+            return None
+        return sorted(sequence for kind in kinds for sequence in index.kinds.get(kind, ()))
+
+    def _replay_rows(self, sequences: Sequence[int]) -> Iterator[dict]:
+        """Hydrate only the planned rows: live suffix cache first, then verified disk reads."""
+        for sequence in sequences:
+            self.assert_owner()
+            cache_start = getattr(self, "_record_cache_start", 0)
+            if cache_start + len(self._record_cache) == self._sequence and sequence > cache_start:
+                yield self._record_cache[sequence - 1 - cache_start]
+            else:
+                yield from self._indexed_records(sequence, sequence)
 
     def _hydrate_record(self, line: bytes, envelope: dict, blob_cache: dict) -> dict:
         # The caller has independently verified these exact stored bytes.
