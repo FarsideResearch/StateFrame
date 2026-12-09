@@ -40,7 +40,6 @@ PENDING_RELEASE_SELECTION: dict[str, int] = {
     "tests/test_fu070_offparity_gates.py": 6,  # pending release-owner selection
     # parity tests added for 0.12.7; the release owner approved leaving them unselected for this release
     "tests/test_frame_ceiling_required_floor.py": 1,
-    "tests/test_hosted_default_profile.py": 1,
     "tests/test_hook_wiring_parity.py": 1,  # test_no_hooks_real_shaped_llama_keeps_automatic_pin_and_release_bytes
     "tests/test_ledger_pin_delivery.py": 1,  # pending release-owner selection
     "tests/test_parallel_worker_prep.py": 3,  # merged-main comparison + summary/result-bytes parity guards await selection
@@ -78,6 +77,10 @@ PENDING_RELEASE_SELECTION: dict[str, int] = {
     "tests/test_workspace_consumer_parity.py": 6,  # workspace provider/cache/shell consumer cases have no approved cells
     "tests/test_ws_scan_digest_memo.py": 1,  # mixed manifest parity has no approved release-matrix cell
     "tests/test_ws_start_bytes_reuse.py": 1,  # start-copy snapshot parity has no approved release-matrix cell
+    # 0.12.8 picks, pending must_run cells (release owner OK, 12-09).
+    "tests/test_check_argv_bound_sites.py": 1,  # pytest argument-file pick
+    "tests/test_plateau_stop.py": 1,  # plateau stop pick
+    "tests/test_scoped_required.py": 1,  # scoped required selection pick
 }
 
 # Reviewed shell-lint findings: (path, rule, statement text) -> why it is not a false pass.
