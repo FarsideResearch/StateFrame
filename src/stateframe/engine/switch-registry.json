@@ -1,10 +1,6 @@
 {
  "schema": "stateframe-switch-registry/1",
-<<<<<<< HEAD
- "sources_sha256": "sha256:f540af513b084268a0e1267b222e7a856103ba6faf715fa0ef2cd3985beda554",
-=======
- "sources_sha256": "sha256:5eed3967575a6fd17635c9645e9d3370be47093e02e0c8dfed95e183a9eac436",
->>>>>>> ffdc03cc (Classify the done-skip, skeptic-skip, usage-unknown and parallel-unit journal kinds for resume)
+ "sources_sha256": "sha256:a08dec28dad7a1e91edb98be4ffb4b20ba93a899231ade7b9357e3a26ea93fba",
  "switches": [
   "REACT_SIDE_CALL_REASONING_EFFORT",
   "STATEFRAME_",
