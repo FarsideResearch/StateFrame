@@ -49,6 +49,8 @@ def test_v46_notices_get_receipts_for_the_solver_wire(tmp_path: Path, mode: str)
         assert not delivered and not missed
         return
     assert len(rendered) == 2, (rendered, detail)
+    # The task is already on the wire once; the contract notice must not restate it.
+    assert all("Adjust the calculation in pkg/core.py." not in event["notice"] for event in rendered)
     assert all(any(event["notice"].startswith(prefix) for event in rendered) for prefix in prefixes)
 
     if mode == "missed":

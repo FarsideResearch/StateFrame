@@ -391,7 +391,8 @@ def task_start(runtime: object, row: Mapping[str, object], root: Path) -> None:
             })
             _notice(
                 runtime,
-                f"[contract] {contract['verdict']}: goal={_clip(contract['goal'], 130)}; "
+                # The goal is the task text, already on the wire once; point to it, never restate it.
+                f"[contract] {contract['verdict']}: goal=the task above; "
                 f"done={','.join(str(x) for x in contract['done_criteria'][:3])}; "
                 f"assumption={_clip(contract['assumptions'][0], 150)}{question_line}",
             )
