@@ -253,7 +253,6 @@ def test_waiting_for_shared_permit_can_outlast_the_old_admission_window(tmp_path
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("stall,cpu", [("1.5", "40"), ("nan", "40"), ("1.5", "-1")])
 def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path, monkeypatch, capsys, stall, cpu):
-    from _timeouts import scaled
     from stateframe import cli, scripted_endpoint
 
     repo = tmp_path / "repo"
@@ -281,6 +280,9 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
     ]}
     # Once its three actions finish, this server repeats done. A stalled check
     # cannot authorize submission, so bound the run to its actual script.
+    # No wall-clock --timeout: the run is bounded by --max-turns and each check
+    # by the no-progress watchdog under test. A fixed 180 s deadline expired
+    # under host load (continuation_deadline_exhausted, no summary.json).
     turns = len(document["steps"])
     script = scripted_endpoint.Script(document)
     invalid = stall == "nan" or cpu == "-1"
@@ -291,7 +293,7 @@ def test_cli_reports_stalled_checks_without_selecting_partial_failures(tmp_path,
                          f"http://127.0.0.1:{server.server_port}/v1",
                          "--test-cmd", "python -m pytest -q -s tests/test_idle.py",
                          "--test-python", sys.executable, "--protect-tests", "task",
-                         "--max-turns", str(turns), "--timeout", str(scaled(180)),
+                         "--max-turns", str(turns),
                          "--no-run-env", *(["--json"] if invalid else [])])
     finally:
         server.shutdown()
