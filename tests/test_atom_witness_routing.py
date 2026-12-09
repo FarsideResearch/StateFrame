@@ -26,9 +26,6 @@ from tools.pinned_tree import pinned_tree
 
 PATH = "tests/_witness/test_W_O1.py"
 NODE = f"{PATH}::test_value"
-# The repair rewrites the guard rather than deleting it, so the final tree differs from the
-# starter and the done gate that needs a changed file stays out of the way.
-REPAIRED_GUARD = "if a < 0:\n        return a + b\n    "
 ATOM = "A1"
 SWITCH = "STATEFRAME_DECOMP_ATOMS"
 CHECK = "from sample import value\n\ndef test_value():\n    assert value() == 1\n"
@@ -40,6 +37,7 @@ BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
 @pytest.fixture
 def rail(tmp_path, monkeypatch):
     monkeypatch.setenv(SWITCH, "on")
+    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
     monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
     monkeypatch.setenv("STATEFRAME_WITNESS_DECOUPLED", "off")
@@ -304,7 +302,7 @@ def _wire_scenario(tmp_path, *extra_steps, profile_source=ROOT, profile_switches
         AUTHOR,
         *extra_steps,
         DONE,
-    ], starter="return a + b",
+    ], starter="return a + b", obligations="off",
        profile_source=profile_source, profile_switches=profile_switches)
 
 
@@ -327,7 +325,7 @@ def execute_current(root, state, journal, **kwargs):
     monkeypatch.setattr(enginecheck, "ROOT", package_root)
     scenario = _wire_scenario(tmp_path, _step(
         "str_replace", path="pkg/core.py", old_str='if a < 0:\n        raise ValueError("negative operand")\n    ',
-        new_str=REPAIRED_GUARD,
+        new_str="",
     ))
     scenario = replace(scenario, switches={"STATEFRAME_WITNESS_DECOUPLED": "on", SWITCH: "on"})
     trace = enginecheck.run(scenario, tmp_path / "route")
@@ -396,7 +394,7 @@ def test_atoms_never_swallow_unbound_decoupled_witness_red(tmp_path, monkeypatch
         AUTHOR,
         _step("read", path="pkg/core.py"),
         DONE,
-    ], starter="return a + b")
+    ], starter="return a + b", obligations="off")
 
     trace = enginecheck.run(replace(scenario, switches={DECOUPLED: "on", SWITCH: "on"}), tmp_path / "atoms-on")
 
@@ -419,7 +417,7 @@ def test_done_defers_each_time_for_delivered_unbound_witness_red(tmp_path, visib
     if visible_no_break is not None:
         switches["STATEFRAME_VISIBLE_NO_BREAK"] = visible_no_break
     repair = _step("str_replace", path="pkg/core.py",
-                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str=REPAIRED_GUARD)
+                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str="")
     scenario = replace(scenario, switches=switches, steps=[*scenario.steps, DONE, repair, DONE])
     trace = enginecheck.run(scenario, tmp_path / "deferral")
 
@@ -444,7 +442,7 @@ def test_done_defers_each_time_for_delivered_unbound_witness_red(tmp_path, visib
 @pytest.mark.host_sandbox
 def test_done_does_not_defer_for_repaired_unbound_witness_red(tmp_path):
     repair = _step("str_replace", path="pkg/core.py",
-                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str=REPAIRED_GUARD)
+                   old_str='if a < 0:\n        raise ValueError("negative operand")\n    ', new_str="")
     scenario = _wire_scenario(tmp_path, _step("read", path="pkg/core.py"), repair)
     trace = enginecheck.run(replace(scenario, switches={
         SWITCH: "on",
