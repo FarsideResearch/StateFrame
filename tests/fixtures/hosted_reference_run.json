@@ -2,7 +2,7 @@
  "environment": {
   "CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC": "1021820.288422579",
   "CROSSRUN_MEMORY": "0",
-  "DS_MODEL": "deepseek-ai/DeepSeek-V4-Flash-0731",
+  "DS_MODEL": "@MODEL@",
   "DS_URL": "https://api.deepinfra.com/v1/openai/chat/completions",
   "FACT_COMPILER": "0",
   "FAIR_BRIEF": "0",
@@ -465,7 +465,7 @@
  },
  "first_main_request": {
   "max_tokens": 24000,
-  "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+  "model": "@MODEL@",
   "parallel_tool_calls": true,
   "reasoning_effort": "low",
   "seed": 120801,

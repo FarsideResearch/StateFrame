@@ -24,7 +24,7 @@ SENTINEL = "sentinel-key-value-0123456789abcdef"
 MODEL_ID = "deepseek-ai/" + "DeepSeek-V4-" + "Flash-0731"
 # The R1 gate run (fl-r2s1-perms) recorded its effective settings; this fixture is its spec environment,
 # its profile switches and the top-level params of its first main-loop request (wire 0003; 0001-0002 are side calls).
-REFERENCE = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text())
+REFERENCE = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text().replace("@MODEL@", MODEL_ID))
 REFERENCE_MAIN_REQUEST = REFERENCE["first_main_request"]
 # The only permitted request difference (reference, ours): the reference pinned its per-run sampling seed at launch.
 DOCUMENTED_DIFFERENCES = {"seed": (120801, 924103)}

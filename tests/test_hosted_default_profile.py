@@ -248,7 +248,7 @@ def test_default_profile_with_no_environment_equals_the_reference_settings(launc
 
 def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
     """The reference run's resolved profile (R1 gate run) plus its launch settings is exactly the hosted profile."""
-    reference = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text())
+    reference = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text().replace("@MODEL@", MODEL_ID))
     hosted = profiles.load("hosted")
     diff = {key: (reference["profile_switches"].get(key), hosted.get(key))
             for key in sorted(set(reference["profile_switches"]) | set(hosted))
