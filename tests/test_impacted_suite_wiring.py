@@ -127,6 +127,23 @@ def test_ritual_reports_touched_module_that_fails_to_import(tmp_path: Path) -> N
     assert "SyntaxError" in receipt
 
 
+@pytest.mark.host_sandbox
+def test_ritual_import_check_cannot_write_the_workspace(tmp_path: Path) -> None:
+    """Importing a touched script-like module must not mutate the files being delivered."""
+    root = _git_repo(tmp_path / "repo")
+    _write(root / "pkg" / "script.py", """\
+        from pathlib import Path
+
+        Path("pkg/mod.py").write_text("VALUE = 99\\n")
+        Path("generated.txt").write_text("side effect\\n")
+    """)
+
+    kis.finish_ritual_receipt(root, sys.executable)
+
+    assert (root / "pkg" / "mod.py").read_text() == "VALUE = 1\n"
+    assert not (root / "generated.txt").exists()
+
+
 def test_ritual_clean_tree_has_no_import_line(tmp_path: Path) -> None:
     root = _git_repo(tmp_path / "repo")
     _write(root / "pkg" / "mod.py", "VALUE = 5\n")
