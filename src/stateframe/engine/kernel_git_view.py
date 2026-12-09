@@ -16,6 +16,26 @@ _REF = re.compile(r"(?:refs/)?[A-Za-z0-9_./-]+(?:[~^][0-9]*)*\Z")
 _MAX_OUTPUT = 64 * 1024
 
 
+# Repository config is untrusted (a workspace .git can be written by the model): these
+# overrides keep fsmonitor, hooks and pagers from running commands for read-only git calls.
+HARDENING_FLAGS: tuple[str, ...] = ("--no-pager", "-c", "core.fsmonitor=false",
+                                    "-c", "core.hooksPath=empty-hooks")
+
+
+def hardened_git_env(home: str) -> dict[str, str]:
+    """Environment for git reads: no system/global config, no prompts, no optional locks."""
+    return {"PATH": os.defpath, "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C", "HOME": home}
+
+
+def hardened_workspace_git(root: Path | str, *args: str) -> list[str]:
+    """git argv for a read on a workspace checkout whose .git/config is untrusted."""
+    # A relative hooksPath would resolve inside the (model-writable) worktree; use /dev/null.
+    return ["git", "-C", str(root), "--no-pager", "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}", *args]
+
+
 class GitRequestError(ValueError):
     """A git request is unsafe or outside the read-only surface."""
 
@@ -191,10 +211,8 @@ class GitView:
         return view
 
     def env(self) -> dict[str, str]:
-        return {"PATH": os.defpath, "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.workspace),
-                "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0",
-                "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C", "HOME": str(self.git_dir / "scratch-home")}
+        return {**hardened_git_env(str(self.git_dir / "scratch-home")),
+                "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.workspace)}
 
     def _scope(self) -> list[str]:
         # Git pathspec exclusions are a first barrier; filter_output is the second.
@@ -221,8 +239,7 @@ class GitView:
         extra = set(params) - allowed
         if extra:
             raise GitRequestError(f"unsupported {action} parameters: {', '.join(sorted(extra))}")
-        base = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace}",
-                "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=empty-hooks"]
+        base = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace}", *HARDENING_FLAGS]
         if action in {"status", "diff"}:
             against = params.get("against", "baseline")
             if against not in {"baseline", "HEAD"}:

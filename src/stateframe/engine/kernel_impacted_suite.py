@@ -70,11 +70,29 @@ def _is_original_test(relpath: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+def _workspace_git(root: Path | str, *args: str) -> list[str]:
+    """Hardened git argv: the workspace .git/config is model-writable (fsmonitor/hooks)."""
+    if __package__:
+        from .kernel_git_view import hardened_workspace_git
+    else:
+        from kernel_git_view import hardened_workspace_git
+    return hardened_workspace_git(root, *args)
+
+
+def _git_env() -> dict[str, str]:
+    if __package__:
+        from .kernel_git_view import hardened_git_env
+    else:
+        from kernel_git_view import hardened_git_env
+    return hardened_git_env(os.devnull)
+
+
 def _git_tracked_paths(root: Path) -> list[str] | None:
     """Tracked paths under tests/ via git, or None when git cannot answer."""
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--", "tests"],
+            _workspace_git(root, "ls-files", "-z", "--", "tests"),
+            env=_git_env(),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -558,14 +576,14 @@ def touched_since_base(root: Path | str) -> list[str] | None:
         # Only a repository rooted AT the workspace counts: a parent checkout would report
         # someone else's paths and change set.
         top = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            _workspace_git(root, "rev-parse", "--show-toplevel"), env=_git_env(),
             capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         if top.returncode != 0 or Path(top.stdout.strip()).resolve() != Path(root).resolve():
             return None
         completed = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+            _workspace_git(root, "status", "--porcelain", "-z", "--untracked-files=all"),
+            env=_git_env(), capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
