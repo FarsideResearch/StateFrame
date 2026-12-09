@@ -136,6 +136,7 @@ def test_orphan_churn_never_exhausts_rlimit_nproc():
         print("SPAWNED 300")
         os._exit(0)
         """, timeout=60)
+    print(result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
     if "SKIP" in result.stdout:
         pytest.skip(result.stdout.strip())
