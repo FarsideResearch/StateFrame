@@ -39,7 +39,6 @@ def test_local_public_export_failure_reaches_the_model_and_can_be_fixed(tmp_path
             _step("done", summary="Exported the public report creator and verified its tests."),
         ],
         switches={
-            "STATEFRAME_SPEC_OBLIGATIONS": "off",
             "STATEFRAME_SPEC_WITNESSES": "off",
         },
         max_turns=8,

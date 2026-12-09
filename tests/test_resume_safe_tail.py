@@ -258,18 +258,6 @@ def test_census_events_from_killed_worker_are_admitted_for_resume() -> None:
         assert rejection_reason(kind) is None, kind
 
 
-@pytest.mark.parametrize("kind", (
-    "plan_observation_proposal",
-    "plan_observation_selected",
-    "plan_observation_delivered",
-    "plan_observation_commitment",
-))
-def test_plan_observation_events_are_admitted_for_resume(kind: str) -> None:
-    assert kind in restart.SAFE_TAIL
-    assert kind not in restart.DOCUMENTED_REJECT
-    assert restart.resume_tail_rejection_reason([{"kind": kind}]) is None
-
-
 def test_real_repro_neighbor_has_a_named_reconciliation_reason() -> None:
     rejection_reason = getattr(restart, "resume_event_rejection_reason", None)
     assert callable(rejection_reason), "resume must expose its event-kind decision"

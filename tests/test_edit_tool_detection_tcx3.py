@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import kernel_convergence_observer as convergence
 import kernel_frame_routes as routes
 from probes.react_repair import parse_dsml_tool_calls
 
@@ -14,37 +13,6 @@ from probes.react_repair import parse_dsml_tool_calls
 @pytest.fixture(params=["str_replace", "edit_source", "rewrite_source"])
 def editor(request):
     return request.param
-
-
-def test_convergence_resets_repeat_streak_after_an_applied_edit(editor):
-    runtime = SimpleNamespace(stateframe_convergence_observer_mode="on")
-    applied = {"tool": editor, "status": "APPLIED", "byte_changed": True}
-
-    assert convergence.observe_closed_action(runtime, editor, "", receipt=applied) is None
-    assert convergence.observe_closed_action(runtime, editor, "", receipt=applied) is None
-    assert convergence.decision(runtime) is None
-
-
-def test_convergence_retains_an_alternate_edit_route(editor):
-    runtime = SimpleNamespace(stateframe_convergence_observer_mode="on")
-    refused = {"tool": "edit", "status": "REJECTED"}
-    convergence.observe_closed_action(runtime, "edit", "", receipt=refused)
-    decision = convergence.observe_closed_action(runtime, "edit", "", receipt=refused)
-    assert decision is not None
-    assert decision.clearing_route == ("str_replace", "edit", "read_check_receipt")
-
-    tools = [{"function": {"name": name}} for name in ("edit", editor, "done")]
-    assert convergence.apply_menu(runtime, tools) == tools[1:]
-
-
-def test_convergence_uses_edit_repair_order_for_rejected_edits(editor):
-    runtime = SimpleNamespace(stateframe_convergence_observer_mode="on")
-    rejected = {"tool": editor, "status": "REJECTED"}
-    convergence.observe_closed_action(runtime, editor, "", receipt=rejected)
-    decision = convergence.observe_closed_action(runtime, editor, "", receipt=rejected)
-
-    assert decision is not None
-    assert decision.clearing_route == ("str_replace", "edit", "read_check_receipt")
 
 
 def test_routing_escalates_edits_in_mixed_calls(editor, monkeypatch):

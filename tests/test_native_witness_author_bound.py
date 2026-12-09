@@ -62,26 +62,27 @@ def test_native_witness_budget_preserves_solver_and_ownership(tmp_path, monkeypa
     )
     witness_mode = "off" if arm == "off" else "on"
     profile["switches"].update({
-        # This exercises the coupled rail even after 6dfd965a made it opt-in.
-        "STATEFRAME_SPEC_OBLIGATIONS": "on",
+        # Witness authoring is opt-in and starts after the first edited public green.
         "STATEFRAME_SPEC_WITNESSES": witness_mode,
         # Keep the high-cap arm independent of the solver default lowered by e7ba4268.
         "STATEFRAME_HERO_OUTPUT_TOKENS": "48000",
     })
     profile_path = tmp_path / "profile.json"
     profile_path.write_text(json.dumps(profile))
-    steps = [
+    # Witness extraction and authoring only run with witnesses on. Authoring starts
+    # on the first public green of an edited tree, after a baseline public check.
+    steps = [] if arm == "off" else [
         {"tool": "spec_obligations_answer", "arguments": {"obligations": _obligations()}},
     ]
-    if arm != "off":
-        steps.append({"tool": "decide2_answer", "arguments": {"source": _SOURCE}})
     steps.extend([
-        {"tool": "obligations", "arguments": {"op": "list"}},
+        {"tool": "run_tests", "arguments": {"target": _CHECK}},
         {"tool": "str_replace", "arguments": {
             "path": "counter.py", "old_str": "COUNT = 1", "new_str": "COUNT = 2",
         }},
-        {"tool": "run_tests", "arguments": {"target": _CHECK}},
     ])
+    if arm != "off":
+        steps.append({"tool": "decide2_answer", "arguments": {"source": _SOURCE}})
+    steps.append({"tool": "run_tests", "arguments": {"target": _CHECK}})
     if arm == "truncated":
         monkeypatch.setattr("enginecheck.serve", _serve_with_length)
         steps.append({"tool": "read", "arguments": {"path": "counter.py"}})
@@ -107,7 +108,7 @@ def test_native_witness_budget_preserves_solver_and_ownership(tmp_path, monkeypa
             extraction.append(request)
         else:
             ordinary.append((request, raw))
-    assert len(extraction) == 1
+    assert len(extraction) == (0 if arm == "off" else 1)
     assert len(ordinary) >= 4
     assert any(body.get("max_tokens", 0) > 8_192 for body, _ in ordinary)
     assert any(e.get("kind") == "test_subprocess_completed" and e.get("exit_code") == 0

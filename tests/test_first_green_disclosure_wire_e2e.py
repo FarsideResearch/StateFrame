@@ -57,7 +57,6 @@ def test_first_green_disclosure_reaches_next_solver_request(tmp_path: Path) -> N
         "STATEFRAME_AUTO_VERIFY": "on",
         "STATEFRAME_FIRST_GREEN_DISCLOSURE": "on",
         "STATEFRAME_DESIGN_CALL": "off",
-        "STATEFRAME_SPEC_OBLIGATIONS": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",
         "STATEFRAME_BEHAVIOR_WITNESS": "off",

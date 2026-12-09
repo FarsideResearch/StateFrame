@@ -381,7 +381,6 @@ def test_hook_falls_back_to_last_capture_when_baseline_unclean(tmp_path):
 def _e2e_profile(tmp_path):
     document = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
     document["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
-    document["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "off"
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(document))
     return path

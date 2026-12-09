@@ -12,8 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from kernel_obligation_ledger import Ledger
-from probes.react_repair import _refresh_spec_obligations
+from kernel_witness_execution import current_verdicts, execute_current
 
 
 class Journal:
@@ -36,23 +35,10 @@ def rail(tmp_path, monkeypatch):
     witness_dir.mkdir(parents=True)
     public = tmp_path / "tests" / "test_public.py"
     public.write_text("def test_public():\n    assert True\n", encoding="utf-8")
-    suite = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--ignore=tests/_witness", "tests/"],
-        cwd=tmp_path, capture_output=True, text=True, check=True,
-        env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONDONTWRITEBYTECODE": "1"},
-    )
     records = {}
     runtime = SimpleNamespace(journal=Journal(), _blind_witness_state={
         "blind_witnesses": records,
     })
-    bolt = SimpleNamespace(_receipts=[{
-        "kind": "test", "intent": "tests/", "result_class": "PARTIAL_PASS", "turn": 1,
-    }])
-    runtime._check_output_receipts = {"suite": {
-        "selector": "tests/", "selector_scope": ["tests"], "status": "PASS",
-        "stdout": suite.stdout,
-    }}
-    obligations = {}
 
     def add(ident, source, name=None, text="Return a result."):
         name = name or f"test_{ident}_behavior"
@@ -60,23 +46,10 @@ def rail(tmp_path, monkeypatch):
         (tmp_path / path).write_text(source, encoding="utf-8")
         records[ident] = {"path": path, "sha256": hashlib.sha256(source.encode()).hexdigest(),
                           "status": "authored"}
-        obligations[ident] = {"id": ident, "clause": "intro", "obligation": text,
-                              "check": "Check the result.",
-                              "source": {"clause": "intro", "quote": "Return a result."}}
         return f"{path}::{name}"
 
     def refresh():
-        if not hasattr(runtime, "spec_obligations"):
-            rows = [
-                obligations.get(f"O{i}", {
-                    "id": f"O{i}", "clause": "intro", "obligation": f"Unrelated requirement {i}.",
-                    "check": "Check the result.", "source": {"clause": "intro", "quote": "Return a result."},
-                })
-                for i in range(1, max(int(ident[1:]) for ident in obligations) + 1)
-            ]
-            runtime.spec_obligations = Ledger(rows)
-            runtime._blind_witness_state["spec_obligations"] = {"obligations": rows}
-        _refresh_spec_obligations({}, tmp_path, bolt, runtime)
+        execute_current(tmp_path, runtime._blind_witness_state, runtime.journal)
 
     return SimpleNamespace(add=add, refresh=refresh, product=product, runtime=runtime, root=tmp_path)
 
@@ -86,7 +59,9 @@ def _executions(rail):
 
 
 def _credited(rail, ident):
-    return ident not in {item["id"] for item in rail.runtime.spec_obligations.open_items()}
+    rows = [row for row in current_verdicts(rail.runtime._blind_witness_state)
+            if row.obligation_id == ident]
+    return bool(rows) and all(row.outcome == "pass" for row in rows)
 
 
 @pytest.mark.host_sandbox
@@ -321,15 +296,6 @@ def test_workspace_failure_leaves_witness_open_and_retries(rail, monkeypatch):
     assert _credited(rail, "O1")
 
 
-def test_switch_off_preserves_suite_credit(rail, monkeypatch):
-    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
-    rail.add("O98", "from sample import result\n"
-             "def test_O98_behavior():\n    assert result() == 1\n")
-    rail.refresh()
-    assert _credited(rail, "O98")
-    assert _executions(rail) == []
-
-
 def test_shared_contract_imports_without_engine_path_bootstrap():
     source = Path(__file__).resolve().parents[1] / "src"
     child = """
@@ -377,15 +343,13 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
                 "new_str": "return 2",
             }},
             {"tool": "run_tests", "arguments": {"target": "tests/"}},
-            {"tool": "obligations", "arguments": {"op": "list"}},
             {"tool": "done", "arguments": {"summary": "Repaired and confirmed the public result."}},
         ],
         switches={
-            "STATEFRAME_SPEC_OBLIGATIONS": "on",
             "STATEFRAME_SPEC_WITNESSES": "on",
         },
         cli_args=("--no-run-environment", "--apply-changes"),
-        max_turns=7,
+        max_turns=6,
     )
     # a82a296a introduced witness execution. Compare with its immediate parent.
     base = pinned_tree("8622c459ffc858a37808b0cb2d89bce84b70ca42", tmp_path_factory)
@@ -416,14 +380,6 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
         off_run = runs.submit(enginecheck.run, execution_off, tmp_path / "candidate")
         baseline, candidate = base_run.result(), off_run.result()
 
-    def witness_discharges(trace):
-        return [row["event"] for row in trace.events
-                if row.get("kind") == "spec_obligation_ledger_event"
-                and row["event"].get("op") == "discharge"
-                and row["event"]["test"].startswith("tests/_witness/")]
-
-    assert witness_discharges(baseline)
-    assert witness_discharges(candidate) == witness_discharges(baseline)
     assert not any(event["kind"] == "witness_executed" for event in candidate.events)
     assert candidate.requests == baseline.requests
     for trace in (baseline, candidate):

@@ -399,7 +399,7 @@ def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
         PYTHONPATH=os.pathsep.join((str(ROOT / "src"), str(ROOT / "src/stateframe/engine"))),
         STATEFRAME_HOME=isolated_stateframe_home(),
         STATEFRAME_PROMPT_BUDGET_TOKENS=str(budget),
-        STATEFRAME_SPEC_OBLIGATIONS="off", STATEFRAME_SPEC_WITNESSES="off",
+        STATEFRAME_SPEC_WITNESSES="off",
     )
     endpoint = f"http://127.0.0.1:{server.server_port}"
     environment["LLAMA_CPP_TOKENIZE_URL"] = f"{endpoint}/tokenize"

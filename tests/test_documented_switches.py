@@ -75,7 +75,9 @@ TEST_FIXTURE_ONLY = {"STATEFRAME_RECORDED_WIRE"}
 RETIRED = {"STATEFRAME_EDIT_NTURN_RUN_BUDGET_SECONDS"}
 # Removed switches: no engine code reads them and no profile sets them. Older CHANGELOG entries still name them as
 # history, so they are exempt from the check. Nothing may register them (see test_retired_switch_is_not_registered_anywhere).
-RETIRED_SWITCHES = {"STATEFRAME_READ_LOCKOUT", "STATEFRAME_FRESH_EYES", "STATEFRAME_BOUNDED_EDITS"}
+RETIRED_SWITCHES = {"STATEFRAME_READ_LOCKOUT", "STATEFRAME_FRESH_EYES", "STATEFRAME_BOUNDED_EDITS",
+                    "STATEFRAME_SPEC_OBLIGATIONS", "STATEFRAME_PLAN_OBSERVATION_VALUE",
+                    "STATEFRAME_CONVERGENCE_OBSERVER", "STATEFRAME_CONVERGENCE_OBSERVER_N"}
 # Internal repair-probe inputs set by the runner child (runner.py:1231, _child.py:1641), not user switches;
 # only named in a historical rename note in CHANGELOG.md.
 INTERNAL_PROBE_INPUTS = {"STATEFRAME_SOURCE_REPO_PRIMARY", "STATEFRAME_SOURCE_REPO_SECONDARY"}

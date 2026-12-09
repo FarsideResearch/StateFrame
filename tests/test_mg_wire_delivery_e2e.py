@@ -96,7 +96,6 @@ def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: py
     document["switches"].update({
         "STATEFRAME_AUTO_VERIFY": "on",
         "STATEFRAME_DESIGN_CALL": "off",
-        "STATEFRAME_SPEC_OBLIGATIONS": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",
         "STATEFRAME_BEHAVIOR_WITNESS": "off",

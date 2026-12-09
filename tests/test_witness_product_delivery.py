@@ -124,32 +124,6 @@ def test_native_coding_delivery_keeps_solver_authored_tests(tmp_path: Path) -> N
     assert WITNESS.encode() not in patch
 
 
-@pytest.mark.host_sandbox
-def test_native_fallback_with_only_witness_activity_has_empty_patch(tmp_path: Path) -> None:
-    clause = "Return the stable public count as 2."
-    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "on"
-    profile_path = tmp_path / "profile.json"
-    profile_path.write_text(json.dumps(profile))
-    trace = enginecheck.run(enginecheck.Scenario(
-        files={"counter.py": b"COUNT = 2\n", CHECK: USER_TEST_SOURCE},
-        task=f"{clause} Preserve the separate count status as ready.",
-        steps=[
-            _step("spec_obligations_answer", obligations=[_obligation("O1", clause, "counter.py")]),
-            AUTHOR,
-            _step("read", path="counter.py"),
-        ],
-        max_turns=1,
-        cli_args=("--profile", str(profile_path), "--no-run-environment", "--check", CHECK),
-    ), tmp_path)
-    assert any(row.get("kind") == "blind_witness_authored" and row.get("path") == WITNESS for row in trace.events)
-    assert (trace.run_dir / "final.diff").read_bytes() == b""
-    summary = json.loads((trace.run_dir / "summary.json").read_bytes())
-    assert summary["engine_result"] != "SUBMITTED"
-    assert summary["files_changed"] == []
-    assert summary["candidate_files_written"] == []
-
-
 def _host_write() -> dict[str, str]:
     return {
         "event": "blind_witness_authored", "id": "O1", "path": WITNESS,

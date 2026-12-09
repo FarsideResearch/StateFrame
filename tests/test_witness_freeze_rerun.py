@@ -49,7 +49,6 @@ def workspace(tmp_path, monkeypatch):
     # The shipped profile turns the coupled execution rail off.
     monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     run_dir = tmp_path / "run"
     root = run_dir / "workspace"
     root.mkdir(parents=True)
@@ -231,18 +230,16 @@ def test_checkpoint_round_trip_recovers_only_the_authored_digest(workspace, sour
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize(("switch", "witnesses", "obligations"), [
-    (None, "on", "off"), ("off", "on", "off"), ("other", "on", "off"),
-    ("on", "off", "off"), ("on", "on", "on"),
+@pytest.mark.parametrize(("switch", "witnesses"), [
+    (None, "on"), ("off", "on"), ("other", "on"), ("on", "off"),
 ])
-def test_inactive_switch_keeps_legacy_execution(workspace, monkeypatch, switch, witnesses, obligations):
+def test_inactive_switch_keeps_legacy_execution(workspace, monkeypatch, switch, witnesses):
     root, _, journal = workspace
     if switch is None:
         monkeypatch.delenv("STATEFRAME_WITNESS_DECOUPLED")
     else:
         monkeypatch.setenv("STATEFRAME_WITNESS_DECOUPLED", switch)
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", witnesses)
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", obligations)
     monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "on")
     assert decoupled() is (switch == "on")
     state = journal.run_state

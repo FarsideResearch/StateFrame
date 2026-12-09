@@ -98,7 +98,6 @@ def _profile(tmp_path: Path, value: str | None) -> Path:
     # Pinned: these tests measure the recheck alone; the spec ledger and blind-witness liveness have their
     # own e2e in tests/test_blind_witness_author_failed.py.
     document["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
-    document["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "off"
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(document))
     return path

@@ -12,7 +12,6 @@ from test_witness_execution import Journal
 def run_witness(tmp_path, monkeypatch, request):
     monkeypatch.setenv("STATEFRAME_WITNESS_DECOUPLED", request.param)
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "on")
     path = "tests/_witness/test_W_O1.py"
     witness = tmp_path / path

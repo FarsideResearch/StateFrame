@@ -401,7 +401,6 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, responses, max_turns
 
     monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
     monkeypatch.setenv("STATEFRAME_ENDPOINT_REQUEST_FORMAT", "llama.cpp")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
     profile = json.loads(profiles.profile_path(profiles.LOCAL).read_bytes())
     profile["switches"][lsb.MODE_ENV] = switch

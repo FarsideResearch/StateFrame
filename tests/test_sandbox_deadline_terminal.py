@@ -245,7 +245,7 @@ def test_deadline_after_a_valid_notice_seals_the_partial_candidate(tmp_path):
     # separately governed spec witnesses and their independent provider calls.
     rel_profile = "stateframe/profiles/r2hc3.json"
     original = json.loads((scripted.ROOT / "src" / rel_profile).read_bytes())
-    original["switches"].update(STATEFRAME_SPEC_OBLIGATIONS="off", STATEFRAME_SPEC_WITNESSES="off")
+    original["switches"].update(STATEFRAME_SPEC_WITNESSES="off")
     profile_root = tmp_path / "profiles"
     profile = profile_root / rel_profile
     profile.parent.mkdir(parents=True)
