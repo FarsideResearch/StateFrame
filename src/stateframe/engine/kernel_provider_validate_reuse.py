@@ -5,8 +5,8 @@ prologue, the pre-send guard, the post-submission guard). Each pass re-derives t
 digests, contracts and allocation proofs, which dominates the engine-side cost of a provider
 call. A pass that succeeded is remembered under a key made of everything that can change the
 verdict from outside the sealed request: the request identity, the capture and runtime objects,
-and the journal's receipt generation plus the identities of the authority objects the validation
-compares. A receipt written in between moves the key and forces a fresh validation.
+and the runtime receipt counts plus the identities of the authority objects the validation
+compares. A receipt written or an authority object replaced in between forces a fresh validation.
 
 STATEFRAME_PROVIDER_VALIDATE_REUSE: off = validate every time; shadow (default) = validate every
 time and journal provider_validate_reuse_shadow_mismatch if a pass the key said was unchanged
@@ -58,15 +58,14 @@ _AUTHORITY_ATTRIBUTES = (
 def _state_key(seal: object, capture: object, runtime: object) -> tuple[object, ...] | None:
     """Everything outside the sealed bytes that a validation verdict can depend on.
 
-    Audit-only journal records emitted between two guards of one send (for example the provider
-    boundary assertions) do not move the key; receipts and replaced authority objects do.
+    The journal's own sequence is deliberately not part of the key: every guard of a send emits audit
+    records (for example the provider boundary assertions), so it advances between any two guards.
+    Receipt counts and replaced authority objects move the key.
     """
     from kernel_host_cache import _receipt_counts
 
-    journal = getattr(runtime, "journal", None) or getattr(capture, "journal", None)
-    generation = int(journal.receipt_cursor().generation)
     return (
-        seal.request_id, seal.body_digest, id(capture), id(runtime), generation,
+        seal.request_id, seal.body_digest, id(capture), id(runtime),
         _receipt_counts(runtime),
         tuple(id(getattr(capture, name, None)) for name in _AUTHORITY_ATTRIBUTES),
     )

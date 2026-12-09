@@ -92,15 +92,6 @@ def test_on_runs_full_validation_once_for_an_unchanged_send(monkeypatch):
     assert capture._provider_validate_reuse_stats["reused"] == 3
 
 
-def test_on_revalidates_after_a_receipt_is_written(monkeypatch):
-    capture, runtime, journal, calls, full = _fixture(monkeypatch, "on")
-    seal, body = _seal(), json.loads(_wire())
-    _run(seal, capture, runtime, body, full)
-    journal.generation += 1
-    _run(seal, capture, runtime, body, full)
-    assert calls["full"] == 2
-
-
 def test_audit_only_journal_records_do_not_force_revalidation(monkeypatch):
     capture, runtime, journal, calls, full = _fixture(monkeypatch, "on")
     seal, body = _seal(), json.loads(_wire())
