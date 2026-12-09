@@ -236,6 +236,63 @@ def _launch_unit_progress(process, table: ProcessTable) -> tuple | None:
             sum(row.zombie for row in members.values()))
 
 
+class NoProgressWindow:
+    """Continuously observed no-progress time of a process's launch unit.
+
+    Same evidence rules as the check watchdog: a changed fingerprint (CPU ticks, member
+    set, zombies) or an explicit note_progress() resets the window; only short intervals
+    between two valid, unchanged samples count as inactivity; unknown samples and late
+    gaps neither count nor erase it. A PID whose start identity no longer matches reads
+    as unknown, and the next valid sample restarts the window from scratch.
+    """
+
+    def __init__(self, process, *, max_gap: float = 3 * CLOSE_SAMPLE_SECONDS,
+                 clock=time.monotonic) -> None:
+        self._process = process
+        self._table = ProcessTable()
+        self._clock = clock
+        self._max_gap = max_gap
+        self._previous: tuple | None = None
+        self._valid_at: float | None = None
+        self.idle = 0.0
+        self.samples = 0
+        self.unknown_since: float | None = None
+        self.last: tuple | None = None
+
+    @property
+    def observable(self) -> bool:
+        return isinstance(getattr(self._process, "pid", None), int)
+
+    def note_progress(self) -> None:
+        self.idle = 0.0
+        self.samples = 0
+
+    def sample(self) -> tuple | None:
+        now = self._clock()
+        current = _launch_unit_progress(self._process, self._table) if self.observable else None
+        if current is None:
+            if self.unknown_since is None:
+                self.unknown_since = now
+            return None
+        self.unknown_since = None
+        previous, self._previous = self._previous, current
+        valid_at, self._valid_at = self._valid_at, now
+        self.last = current
+        if previous is None or current != previous:
+            self.note_progress()
+        elif valid_at is not None and 0 <= now - valid_at <= self._max_gap:
+            self.idle += now - valid_at
+            self.samples += 1
+        return current
+
+    def stalled(self, window: float) -> bool:
+        """True after a full window of observed inactivity, or of nothing but unknowns."""
+        if self.idle >= window:
+            return True
+        return (self.unknown_since is not None
+                and self._clock() - self.unknown_since >= window)
+
+
 def _await_supervisor_progress(process) -> tuple[int, tuple] | None:
     """Wait for the supervisor to exit while its launch unit keeps making progress.
 
@@ -564,22 +621,14 @@ class ExecSession:
             payload = json.dumps({**request, "rid": self._next_rid}, separators=(",", ":")).encode() + b"\n"
             if len(payload) > 1 << 20:
                 raise ValueError("execution control request exceeds 1 MiB")
+            gettimeout = getattr(self._control, "gettimeout", None)
+            window = gettimeout() if gettimeout is not None else None
+            progress = NoProgressWindow(self._process)
             try:
                 self._control.sendall(payload)
                 while True:
                     if b"\n" not in self._receive:
-                        try:
-                            part = self._control.recv(65536)
-                        except socket.timeout as error:
-                            load, cpus = _host_load()
-                            seconds = self._control.gettimeout()
-                            emit_timeout("exec_session", what="supervisor rpc",
-                                         why="execution supervisor did not answer",
-                                         deadline_s=seconds, cause_key="rpc_timeout")
-                            raise self._supervisor_error(
-                                f"execution supervisor did not answer within {seconds:g} s "
-                                f"(host load {load:g} on {cpus} CPUs); retry when the machine is less busy "
-                                "or raise STATEFRAME_EXEC_RPC_SECONDS") from error
+                        part = self._recv_with_progress(window, progress)
                         if not part:
                             raise self._supervisor_error(
                                 f"execution supervisor exited; inspect {self._directory / 'supervisor.log'}",
@@ -601,6 +650,57 @@ class ExecSession:
                 raise self._supervisor_error(
                     f"execution supervisor communication failed: {error}",
                     lost=error.errno in {errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED}) from error
+
+    def _rpc_timeout_error(self, window: float | None) -> ExecSessionError:
+        load, cpus = _host_load()
+        emit_timeout("exec_session", what="supervisor rpc",
+                     why="execution supervisor did not answer",
+                     deadline_s=window, cause_key="rpc_timeout")
+        seconds = "an unbounded wait" if window is None else f"{window:g} s"
+        return self._supervisor_error(
+            f"execution supervisor did not answer within {seconds} "
+            f"(host load {load:g} on {cpus} CPUs); retry when the machine is less busy "
+            "or raise STATEFRAME_EXEC_RPC_SECONDS")
+
+    def _recv_with_progress(self, window: float | None, progress: NoProgressWindow) -> bytes:
+        """Receive control bytes; give up only on a lost supervisor or a no-progress window.
+
+        A slow supervisor on a starved host still burns CPU or changes its launch unit; it
+        is never declared dead on elapsed time. Without an observable supervisor PID the
+        wait falls back to one fixed window of silence, and that fallback is journaled.
+        """
+        settimeout = getattr(self._control, "settimeout", None)
+        if window is None or settimeout is None:
+            try:
+                return self._control.recv(65536)
+            except socket.timeout as error:
+                raise self._rpc_timeout_error(window) from error
+        if not progress.observable:
+            emit_timeout("exec_session", what="supervisor rpc",
+                         why="supervisor pid unknown; fixed rpc window",
+                         deadline_s=window, level="INFO", cause_key="rpc_timeout_unobserved")
+        slice_seconds = max(0.01, min(window, CLOSE_SAMPLE_SECONDS))
+        started = time.monotonic()
+        try:
+            while True:
+                settimeout(slice_seconds)
+                try:
+                    part = self._control.recv(65536)
+                except socket.timeout:
+                    part = None
+                if part is not None:
+                    return part
+                if progress.observable:
+                    if self._process.poll() is not None:
+                        return b""  # the caller reports the existing lost/exited error
+                    progress.sample()
+                    if not progress.stalled(window):
+                        continue
+                elif time.monotonic() - started < window:
+                    continue
+                raise self._rpc_timeout_error(window)
+        finally:
+            settimeout(window)
 
     def _spawn(self, argv, cap, *, cwd=None, stdin=None, mounts=None,
                armable_wall_s=None) -> JobHandle:
@@ -838,15 +938,23 @@ class ExecSession:
         """
         if self._control is None:
             return True
-        deadline = time.monotonic() + rpc_timeout_seconds()
+        window = rpc_timeout_seconds()
+        progress = NoProgressWindow(self._process)
+        started = time.monotonic()
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or self._process.poll() is not None:
-                return self._process.poll() is not None
+            if self._process.poll() is not None:
+                return True
+            if progress.observable:
+                progress.sample()
+                if progress.stalled(window):
+                    return False
+            elif time.monotonic() - started >= window:
+                return False
             try:
-                self._control.settimeout(min(remaining, 0.5))
+                self._control.settimeout(CLOSE_SAMPLE_SECONDS)
                 if not self._control.recv(65536):
                     return True
+                progress.note_progress()
             except socket.timeout:
                 continue
             except OSError:

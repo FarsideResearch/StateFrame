@@ -366,3 +366,18 @@ def test_lookup_timeout_keeps_completed_sites_and_misses(tmp_path, monkeypatch, 
         release.set()
     assert result == {sites[0].key: target, sites[1].key: None}
     assert "salvaged 2/3" in caplog.text
+
+
+def test_busy_teardown_after_engine_end_is_not_killed_on_elapsed_time(tmp_path, monkeypatch):
+    """A teardown that keeps burning CPU past the window is alive, not stuck."""
+    assert _drive(tmp_path, monkeypatch, f"""
+        import time
+        from pathlib import Path
+        Path("engine-result.json").write_text({json.dumps(RECEIPT)!r})
+        print({END!r}, flush=True)
+        end = time.monotonic() + {scaled(0.3) * 4!r}
+        while time.monotonic() < end:
+            pass
+        Path("teardown-finished").touch()
+        """) == 0
+    assert (tmp_path / "teardown-finished").exists()

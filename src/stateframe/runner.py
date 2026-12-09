@@ -4146,9 +4146,20 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                 watchdog.start()
             output = _EngineOutput(process.stdout.fileno(), process.stdout.encoding)
             drain_until = None
+            # After engine_end the engine is killed only once its process tree shows no
+            # progress for ENGINE_TEARDOWN_SECONDS; a slow teardown on a loaded host is alive.
+            teardown = None
+            next_teardown_sample = 0.0
             from .engine.kernel_exec_tracker import child_exited_unreaped
             while True:
                 exited = child_exited_unreaped(process)
+                if teardown is not None and not exited:
+                    if time.monotonic() >= next_teardown_sample:
+                        teardown.sample()
+                        next_teardown_sample = time.monotonic() + TEARDOWN_SAMPLE_SECONDS
+                    if (drain_until is not None and time.monotonic() >= drain_until
+                            and not teardown.stalled(ENGINE_TEARDOWN_SECONDS)):
+                        drain_until = next_teardown_sample
                 if drain_until is None and (exited or timed_out.is_set()):
                     if parallel_supervisor is not None:
                         parallel_supervisor.cancel_all("parent engine child exited")
@@ -4189,6 +4200,9 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                                 watchdog.cancel()
                             until = time.monotonic() + ENGINE_TEARDOWN_SECONDS
                             drain_until = until if drain_until is None else min(drain_until, until)
+                            if teardown is None:
+                                from .engine.kernel_exec_session import NoProgressWindow
+                                teardown = NoProgressWindow(process)
                     if cache_writer is not None and event.get("kind") == "request_sealed":
                         cache_writer.seal()
                     _warn_checkpoint_event(event, checkpoint_warned)
@@ -4240,6 +4254,7 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
 
 OUTPUT_DRAIN_SECONDS = 10.0
 ENGINE_TEARDOWN_SECONDS = 5.0
+TEARDOWN_SAMPLE_SECONDS = 0.5
 
 
 def _result_generation(path: Path) -> tuple[int, int, int] | None:
