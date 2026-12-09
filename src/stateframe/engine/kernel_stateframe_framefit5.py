@@ -2007,7 +2007,9 @@ def attach_typed_state(
     if report_rows:
         # Optional derived data goes to the volatile tail after evidence fitting.
         result["report_denominators"] = report_rows
-    result.pop("open_edit_site", None)
+    # With no next site, keep the anchor the inventory was planned from. Dropping
+    # it lets a later _next_sites (allocation validation, floor replan) fall
+    # through to an older ledger read and find a site the plan never had.
     site = typed_state.get("next_site")
     if isinstance(site, Mapping):
         result["open_edit_site"] = copy.deepcopy(dict(site))
@@ -5184,10 +5186,9 @@ def _refresh_framefit5_sources(
 
     if isinstance(action_context, dict) and frame_request_allocation is None:
         action_context["framefit5"] = copy.deepcopy(current_frame)
+        # No next site: keep the planning anchor so the inventory stays stable.
         if isinstance(next_site, Mapping):
             action_context["open_edit_site"] = copy.deepcopy(dict(next_site))
-        else:
-            action_context.pop("open_edit_site", None)
 
 
 def _validated_exchange_and_volatile_tail(
