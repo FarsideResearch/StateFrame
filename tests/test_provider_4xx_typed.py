@@ -410,22 +410,33 @@ def test_server_faults_keep_the_current_retry_schedule(
     assert 0.75 * base <= retries[0].get("retry_delay_seconds") <= 1.25 * base, retries[0]
 
 
-def test_backoff_jitter_scales_only_the_delay_never_the_request(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The jitter draw (2e90e9e6) reaches the retry sleep and journal, never the resent bytes."""
-    import kernel_measurement
-    from kernel_pilot import POLICY
-    sentinel = 0.0123456
-    monkeypatch.setattr(kernel_measurement.random, "uniform", lambda low, high: sentinel)
-    monkeypatch.setattr(kernel_measurement.time, "sleep", lambda seconds: None)
-    exit_code, summary, events, output, requests = _run_cli(
-        tmp_path, (503, None), success_tool="done")
-    retries = [row for row in events if row.get("kind") == "provider_transport_retry"]
-    assert exit_code == 0 and len(retries) == 1, output
-    assert retries[0].get("retry_delay_seconds") == pytest.approx(POLICY.transport_delay(1) * sentinel)
-    assert len(requests) >= 2 and requests[0] == requests[1], summary
-    assert str(sentinel) not in repr(requests)
-    assert str(POLICY.transport_delay(1) * sentinel) not in repr(requests)
+def test_backoff_jitter_scales_only_the_delay_never_the_request() -> None:
+    """The jitter draw (2e90e9e6) feeds `backoff_delay` and only `delay`, never request bytes.
+
+    The engine runs in a subprocess, so the draw cannot be patched from here; this checks the
+    data flow of the one `random.uniform` call instead.
+    """
+    import ast
+    source = (Path(__file__).resolve().parents[1] / "src" / "stateframe" / "engine"
+              / "kernel_measurement.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def enclosing_assign_targets(node: ast.AST) -> set[str]:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, ast.Assign):
+                return {t.id for t in node.targets if isinstance(t, ast.Name)}
+        return set()
+
+    draws = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "uniform"
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "random"]
+    assert len(draws) == 1
+    assert enclosing_assign_targets(draws[0]) == {"backoff_delay"}
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name)
+            and n.id == "backoff_delay" and isinstance(n.ctx, ast.Load)]
+    assert uses and {t for use in uses for t in enclosing_assign_targets(use)} == {"delay"}
 
 
 @pytest.mark.parametrize("status", [422])
