@@ -512,8 +512,16 @@ def _run_check(
     import_command = [interpreter, "-c", import_code]
     collect_args = ["--collect-only", "-q", "-p", "no:cacheprovider",
                     "-o", "addopts=", *visible_tests]
-    collect_code = ("import sys; sys.path[:0] = " + repr(import_paths)
-                    + "; import pytest; raise SystemExit(pytest.main(" + repr(collect_args) + "))")
+    # The plugin reports each collector as it starts, so collection is progress-timed too.
+    collect_code = "\n".join((
+        "import json, sys",
+        f"sys.path[:0] = {import_paths!r}",
+        "import pytest",
+        "class _StateframeCollectProgress:",
+        "    def pytest_collectstart(self, collector):",
+        "        print(json.dumps({'stateframe_final_delivery_import': {'event': 'collecting', 'module': collector.nodeid or '.'}}), flush=True)",
+        f"raise SystemExit(pytest.main({collect_args!r}, plugins=[_StateframeCollectProgress()]))",
+    ))
     collect_command = [interpreter, "-c", collect_code]
     results: dict[str, object] = {"import": None, "collect": None}
     child_timed_out = False
@@ -569,8 +577,8 @@ def _run_check(
                               "summary": "no visible test paths were declared"}
             continue
         if phase == "collect":
-            # Collection reports no per-module progress, so it keeps a fresh wall window.
-            check_deadline = monotonic() + timeout_budget
+            # Collection gets its own walk ceiling; progress records drive its idle window.
+            check_deadline = monotonic() + _MAX_IMPORT_WALL_S
         timeout = _remaining()
         if timeout <= 0:
             results[phase] = {
@@ -604,7 +612,7 @@ def _run_check(
                 break
             completed = _run_child(
                 sandboxed_command, cwd=root, env=sandboxed_environment, timeout=timeout,
-                idle_timeout=timeout_budget if phase == "import" else None,
+                idle_timeout=timeout_budget,
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
             protocol = _protocol(completed.stdout)
@@ -657,11 +665,6 @@ def _run_check(
                     "status": "timeout", "findings": [],
                     "summary": "static delivery child exceeded its bounded timeout",
                 }
-                if visible_tests:
-                    check_deadline = monotonic() + timeout_budget
-                    run_remaining = _remaining_check_time(terminal=terminal)
-                    if run_remaining is not None:
-                        check_deadline = min(check_deadline, monotonic() + run_remaining)
             else:
                 if phase == "import" and static_enabled:
                     results["static"] = {
@@ -675,6 +678,8 @@ def _run_check(
                         _text(error.stdout), phase=phase))
                     status = "failed"
                 else:
+                    collecting = next((row for row in reversed(protocol)
+                                       if row.get("event") == "collecting"), None)
                     failing_module = (
                         str(progress_record.get("module"))
                         if phase == "import" and progress_record is not None
@@ -684,6 +689,10 @@ def _run_check(
                         failure_summary = (
                             f"import of {failing_module} made no progress for "
                             f"{timeout_budget:g} s")
+                    elif phase == "collect" and reason == "no_progress":
+                        target = (collecting or {}).get("module") or "visible tests"
+                        failure_summary = (
+                            f"collection of {target} made no progress for {timeout_budget:g} s")
                     else:
                         failure_summary = (
                             f"{phase} check timed out while importing {progress_record.get('module')}"
@@ -700,7 +709,7 @@ def _run_check(
                     results[phase].update({
                         "reason": getattr(error, "reason", "deadline"),
                         "elapsed_s": round(float(getattr(error, "elapsed", 0.0) or 0.0), 2),
-                        "idle_budget_s": timeout_budget if phase == "import" else None,
+                        "idle_budget_s": timeout_budget,
                         "wall_budget_s": round(float(error.timeout or 0.0), 2),
                         "load_1m": _load_1m(),
                     })

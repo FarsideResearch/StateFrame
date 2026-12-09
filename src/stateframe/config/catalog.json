@@ -4859,7 +4859,7 @@
     },
     "default": 10.0,
     "meaning": "Idle window for one delivery import check",
-    "help": "Seconds the import walk may go without starting another module before it is stopped, clamped to 0.1 through 300; a slow walk that keeps progressing is never stopped by it. Collection gets the same number of seconds as a wall window. A timeout is journaled with module, elapsed and budget and does not trigger a retry.",
+    "help": "Seconds the import walk may go without starting another module before it is stopped, clamped to 0.1 through 300; a slow walk that keeps progressing is never stopped by it. Visible-test collection uses the same idle window per collector started. A timeout is journaled with module, elapsed and budget and does not trigger a retry.",
     "class": "advanced",
     "status": "on",
     "reason": "Custom profile only. Adjust for slow import graphs.",
