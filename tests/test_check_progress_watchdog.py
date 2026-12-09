@@ -61,15 +61,14 @@ def test_idle_window_stops_once_and_boundary_progress_wins():
     assert [name for name, _ in events].count("execution_stopped") == 1
 
 
-@pytest.mark.parametrize("gap", ["missing", "pid_reuse", "counter_reset", "delayed"])
-def test_unknown_or_discontinuous_samples_restart_full_window(gap):
+@pytest.mark.parametrize("gap", ["pid_reuse", "counter_reset"])
+def test_discontinuous_samples_restart_full_window(gap):
     mod = watchdog_module()
     watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
     assert not watch.observe(0, snapshot(8))
     assert not watch.observe(.5, snapshot(8))
-    value = None if gap == "missing" else snapshot(0 if gap == "counter_reset" else 8,
-                                                 start=99 if gap == "pid_reuse" else 10)
-    now = 20 if gap == "delayed" else 1
+    value = snapshot(0 if gap == "counter_reset" else 8, start=99 if gap == "pid_reuse" else 10)
+    now = 1
     assert not watch.observe(now, value)
     # A fresh valid baseline starts only after the gap.
     baseline = now + .5
@@ -77,6 +76,25 @@ def test_unknown_or_discontinuous_samples_restart_full_window(gap):
     for offset in (.5, 1, 1.5):
         assert not watch.observe(baseline + offset, snapshot(8))
     assert watch.observe(baseline + 2, snapshot(8))
+
+
+@pytest.mark.parametrize("gap", ["missing", "delayed"])
+def test_unknown_or_late_samples_neither_count_nor_erase_inactivity(gap):
+    mod = watchdog_module()
+    watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
+    for now in (0, .5, 1):
+        assert not watch.observe(now, snapshot(8))
+    # 1 s observed. The unknown or late sample adds nothing...
+    now = 1.5 if gap == "missing" else 20
+    assert not watch.observe(now, None if gap == "missing" else snapshot(8))
+    # ...and the observed second survives. After an unknown sample the next
+    # valid one covers both short intervals through cumulative counters; a
+    # late sample contributes nothing, so a full observed second is needed.
+    if gap == "missing":
+        assert watch.observe(2, snapshot(8))
+        return
+    assert not watch.observe(now + .5, snapshot(8))
+    assert watch.observe(now + 1, snapshot(8))
 
 
 def test_exiting_child_cannot_erase_accumulated_cpu():
@@ -734,3 +752,33 @@ def test_macos_cpu_sample_is_identity_checked_and_never_synthesized(monkeypatch)
     assert mod.process_snapshot(table, [row]).cpu[(42, row.start)] == 27
     table.identity = lambda pid: ProcessIdentity(42, 1, 42, 42, (99, 0), False)
     assert mod.process_snapshot(table, [row]) is None
+
+
+def test_starved_sampling_still_accumulates_observed_inactivity():
+    """A host so loaded that every other sample is late or unknown must still
+    stop a check whose CPU counters never move: gaps are not counted as
+    inactivity, but they no longer erase the inactivity already observed."""
+    mod = watchdog_module()
+    watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
+    now, stopped = 0.0, False
+    for step in range(200):
+        value = None if step % 3 == 2 else snapshot(8)
+        now += mod.MAX_SAMPLE_GAP + 1 if step % 3 == 1 else mod.SAMPLE_SECONDS
+        if watch.observe(now, value):
+            stopped = True
+            break
+    assert stopped and watch.stop_cause == "no_progress"
+    # Only observed, continuous intervals count: well past the 2 s window in
+    # wall time, but never sooner than the window in observed time.
+    assert now > 2 * (mod.MAX_SAMPLE_GAP + 1)
+
+
+def test_progress_across_a_gap_still_renews():
+    mod = watchdog_module()
+    watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
+    for now in (0, .5, 1, 1.5):
+        assert not watch.observe(now, snapshot(8))
+    assert not watch.observe(10, snapshot(9))
+    for now in (10.5, 11, 11.5):
+        assert not watch.observe(now, snapshot(9))
+    assert watch.observe(12, snapshot(9))

@@ -1,7 +1,12 @@
 """Host-observed check progress and conservative inactivity evidence.
 
-A clock schedules observations; it never supplies progress. Unknown telemetry or
-an observation gap invalidates the entire unchanged-evidence window.
+A clock schedules observations; it never supplies progress. Inactivity is the sum
+of short, continuous intervals between valid samples whose cumulative CPU
+counters did not move. Unknown telemetry and observation gaps are never counted
+as inactivity, but they do not erase inactivity already observed either: on a
+starved host most windows contain a late sample, and erasing on every one would
+let a hung check run forever. Broken identity evidence (PID reuse, regressed
+counters) still restarts the whole window.
 """
 from __future__ import annotations
 
@@ -211,7 +216,8 @@ class CheckWatchdog:
         self._output = 0
         self._work = 0
         self._sample_at: float | None = None
-        self._unchanged_since: float | None = None
+        self._idle_seconds = 0.0
+        self._valid_at: float | None = None
         self.stop_cause: str | None = None
         self._terminal_emitted = False
         self._unsupervised_since: float | None = None
@@ -231,7 +237,6 @@ class CheckWatchdog:
         if previous_time is not None and now - previous_time < SAMPLE_SECONDS:
             return False
         self._sample_at = now
-        continuous = previous_time is not None and 0 <= now - previous_time <= MAX_SAMPLE_GAP
         kind = None
         if output_bytes > self._output:
             kind = "output"
@@ -241,6 +246,7 @@ class CheckWatchdog:
         self._work = max(self._work, completed_work)
         previous = self._previous
         valid = current is not None and bool(current.cpu)
+        discontinuity = False
         if valid:
             values = dict(current.cpu)
             # Same PID with a different start identity, or a regressed CPU
@@ -253,6 +259,8 @@ class CheckWatchdog:
             if discontinuity:
                 valid = False
                 self._previous = None
+                self._valid_at = None
+                self._idle_seconds = 0.0
             else:
                 # Accumulate positive deltas by identity, never subtract CPU of
                 # exiting children. Storage is bounded by the active family.
@@ -264,8 +272,6 @@ class CheckWatchdog:
                 if previous is not None and values.keys() != previous.keys():
                     kind = kind or "members"
                 self._previous = values
-        else:
-            self._previous = None
         if valid or kind is not None:
             self._unsupervised_since = None
         elif self._unsupervised_since is None:
@@ -285,16 +291,21 @@ class CheckWatchdog:
                 self.config.on_progress(self.progress_sequence, kind)
             except Exception:
                 pass
-        if previous_time is not None and not continuous:
-            self._previous = None
-            self._unchanged_since = None
+        if kind is not None:
+            self._idle_seconds = 0.0
+        if not valid:
+            # Unknown: neither inactivity nor a reset. The next valid sample's
+            # cumulative counters still cover this interval.
             return False
-        if not valid or previous is None or kind is not None:
-            self._unchanged_since = now if valid else None
+        valid_before, self._valid_at = self._valid_at, now
+        if kind is not None or previous is None or valid_before is None:
             return False
-        if self._unchanged_since is None:
-            self._unchanged_since = now
-        if now - self._unchanged_since >= self.config.stall_seconds:
+        interval = now - valid_before
+        if 0 <= interval <= MAX_SAMPLE_GAP:
+            # Only continuously observed unchanged time counts; a late sample
+            # proves no progress but contributes no inactivity of its own.
+            self._idle_seconds += interval
+        if self._idle_seconds >= self.config.stall_seconds:
             self.stop_cause = "no_progress"
         return self.stop_cause is not None
 
