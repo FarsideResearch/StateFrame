@@ -9,6 +9,7 @@
 - The completion skeptic now runs on the submit-on-done path, which previously returned before it was reached. It audits once per candidate revision, can refuse a done claim that conflicts with a recorded red check once per run, and journals `skeptic_fired` or `skeptic_cleared_by_reused_verification`.
 - Accept a read-page carrier on the final wire when any of its capture witnesses validates it. A ranged or symbol read nested in a whole-file page no longer hides the whole-page proof, which ended runs with a missing final wire proof. A carrier no witness validates still fails.
 - The default switch profile is now `hosted`: the `r2hc3` switches plus a hosted OpenAI-compatible provider's endpoint, model and `DEEPINFRA_API_KEY` key variable, low reasoning effort with side calls off, a 262,144-token context window and the 16,000/24,000 output limits. `stateframe run` with no endpoint flags uses it, allows that remote endpoint without `STATEFRAME_ALLOW_REMOTE_ENDPOINT`, and exits with status 2 before any network call when the key variable is unset or empty. The key is read from the environment only. Pass `--profile r2hc3` for the unchanged local-model profile; `--endpoint`, `--model`, `--api-key-env`, `--config` and `STATEFRAME_ENDPOINT`/`STATEFRAME_MODEL` still override the profile.
+- After a provider reports a smaller context and the request is refit, a required floor that no longer fits now ends in a resumable blocked refusal instead of a transport failure.
 
 ## 0.12.6 (2026-12-05)
 

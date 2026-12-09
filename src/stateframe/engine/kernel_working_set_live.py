@@ -817,8 +817,12 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     offline_bytes, exact_bytes, prompt_limit = working_set_limits(
         body, meter, source_first=source_first, context_tokens=context_tokens)
 
-    floor_exception = _frame_ceiling_floor_room(
-        body, meter, source_first, context_tokens, prompt_limit, provider_ratio is not None)
+    # A provider-reported context limit (capacity retry) is a measured wall: the floor
+    # may not ride above it, so a floor that cannot fit takes the resumable refusal.
+    floor_exception = (None if getattr(capture, "_capacity_retry_limits", None) is not None
+                       else _frame_ceiling_floor_room(
+                           body, meter, source_first, context_tokens, prompt_limit,
+                           provider_ratio is not None))
 
     original_plan = (candidate_source_plan(capture, runtime)
                      if _original_plan is None else _original_plan)
