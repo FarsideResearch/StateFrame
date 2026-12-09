@@ -11,6 +11,7 @@ import functools
 import hashlib
 import heapq
 import http.client
+import socket
 import ssl
 import json
 import math
@@ -2907,6 +2908,9 @@ def _wire_failure_class(exc: BaseException, *, http_status: int | None,
         return "connection_reset"
     if isinstance(exc, http.client.IncompleteRead) or error_type == "IncompleteRead":
         return "incomplete_read"
+    if (isinstance(exc, socket.gaierror)
+            and getattr(exc, "errno", None) == getattr(socket, "EAI_AGAIN", object())):
+        return "dns_temporary"
     return None
 
 

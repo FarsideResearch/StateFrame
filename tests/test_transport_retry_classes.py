@@ -334,3 +334,63 @@ def test_connect_time_permanent_tls_failure_is_not_retried(monkeypatch, tmp_path
     with pytest.raises(kernel_measurement.HarnessTransportError):
         _send(tmp_path, ENDPOINT)
     assert wires == [WIRE]
+
+
+def _dns_failure(errno_name):
+    import socket
+    return socket.gaierror(getattr(socket, errno_name), "Temporary failure in name resolution")
+
+
+def test_transient_dns_classifier_accepts_only_eai_again():
+    import socket
+    assert kernel_bounded_http._transient_dns(_dns_failure("EAI_AGAIN")) is True
+    assert kernel_bounded_http._transient_dns(_dns_failure("EAI_NONAME")) is False
+    assert kernel_bounded_http._transient_dns(ConnectionError("x")) is False
+    assert kernel_measurement._wire_failure_class(
+        _dns_failure("EAI_AGAIN"), http_status=None, error_type="gaierror") == "dns_temporary"
+    assert kernel_measurement._wire_failure_class(
+        _dns_failure("EAI_NONAME"), http_status=None, error_type="gaierror") is None
+    del socket
+
+
+@pytest.mark.parametrize("dialect", ["llama.cpp", "openai-strict"])
+def test_temporary_dns_failure_is_retried(monkeypatch, tmp_path, dialect):
+    import urllib.error
+    reason = _dns_failure("EAI_AGAIN")
+    error = urllib.error.URLError(reason)
+    error.pre_response_failure = kernel_bounded_http._transient_dns(reason)
+    wires = _scripted_send(monkeypatch, [error] * 2)
+    (response, _, _), events = _send(tmp_path, ENDPOINT, dialect=dialect)
+    assert response["choices"][0]["message"]["content"] == "second"
+    assert wires == [WIRE] * 3
+    assert not any(e.get("possible_double_bill") for e in events)
+
+
+def test_permanent_dns_failure_is_not_retried(monkeypatch, tmp_path):
+    import urllib.error
+    reason = _dns_failure("EAI_NONAME")
+    error = urllib.error.URLError(reason)
+    error.pre_response_failure = kernel_bounded_http._transient_dns(reason)
+    wires = _scripted_send(monkeypatch, [error] * 3)
+    with pytest.raises(kernel_measurement.HarnessTransportError):
+        _send(tmp_path, ENDPOINT)
+    assert wires == [WIRE]
+
+
+def test_child_marks_temporary_dns_as_pre_response(monkeypatch):
+    """The real child path: urlopen raising URLError(gaierror EAI_AGAIN) sets the flag."""
+    import inspect
+    src = inspect.getsource(kernel_bounded_http)
+    assert "_transient_dns(reason)" in src.split("error.pre_response_failure = (", 1)[1].split("error.response_bytes_received", 1)[0]
+
+
+def test_child_reported_dns_failure_is_retried(monkeypatch, tmp_path):
+    """Live shape (send 76): the child's URLError(gaierror) arrives as BoundedTransportError."""
+    error = kernel_bounded_http.BoundedTransportError(
+        error_type="URLError", http_status=None, relay_error=None,
+        error_detail="[Errno -3] Temporary failure in name resolution",
+        pre_response_failure=True)
+    wires = _scripted_send(monkeypatch, [error])
+    (response, _, _), _events = _send(tmp_path, ENDPOINT, dialect="openai-strict")
+    assert response["choices"][0]["message"]["content"] == "second"
+    assert wires == [WIRE, WIRE]

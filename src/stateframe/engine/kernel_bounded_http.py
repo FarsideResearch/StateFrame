@@ -232,6 +232,15 @@ def _transient_tls(reason: object) -> bool:
     return not any(marker in detail for marker in _TLS_PERMANENT_MARKERS)
 
 
+def _transient_dns(reason: object) -> bool:
+    """A temporary name-resolution failure (EAI_AGAIN): no connection was made, resend is safe.
+
+    Permanent lookups (unknown host, no address) stay terminal: retrying cannot change them.
+    """
+    return (isinstance(reason, socket.gaierror)
+            and getattr(reason, "errno", None) == getattr(socket, "EAI_AGAIN", object()))
+
+
 def safe_transport_detail(error: BaseException | str, key: str = "") -> str | None:
     """Return a short diagnostic without destinations or credentials.
 
@@ -1807,7 +1816,8 @@ def _child() -> None:
                  # urllib wraps only connect/send failures in URLError: a TLS error there means
                  # the request never fully reached the server.  Certificate failures stay terminal
                  # through the wire classifier.
-                 or (isinstance(error, urllib.error.URLError) and _transient_tls(reason)))
+                 or (isinstance(error, urllib.error.URLError)
+                     and (_transient_tls(reason) or _transient_dns(reason))))
         )
         error.response_bytes_received = (
             getattr(error, "response_bytes_received", False) is True
