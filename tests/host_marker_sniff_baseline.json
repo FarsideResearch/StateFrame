@@ -207,6 +207,7 @@
   "kernel_working_set_snapshot.py::freeze_preparation",
   "kernel_working_set_snapshot_compat.py::snapshot_semantic_messages",
   "kernel_working_set_windows.py::frozen_embedded_windows",
+  "kernel_working_set_windows.py::whole_task_windows",
   "probes/react_repair.py::_enforce_unit_first_request"
  ]
 }
