@@ -944,11 +944,12 @@ def remote_request_timeout_seconds(endpoint: str) -> float | None:
         local = host.lower() == "localhost"
     if local:
         return None
-    raw = os.environ.get(REMOTE_REQUEST_TIMEOUT_ENV, "").strip().lower()
+    raw = os.environ.get(
+        REMOTE_REQUEST_TIMEOUT_ENV,
+        str(DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS),
+    ).strip().lower()
     if raw in {"off", "0"}:
         return None
-    if not raw:
-        return DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS
     try:
         seconds = float(raw)
     except ValueError as error:
@@ -5200,7 +5201,9 @@ class RequestCapture:
                     **({"error_class": transient_error_class}
                        if transient_error_class is not None else {}),
                     **({"backoff_s": delay} if retry_scheduled else {}),
-                    **({"possible_double_bill": True} if possible_double_bill else {}),
+                    **({"possible_double_bill": True,
+                        "request_sha256": hashlib.sha256(wire).hexdigest()}
+                       if possible_double_bill else {}),
                     **discarded_usage_fields,
                     ttft_retry_index=ttft_retry_index,
                     ttft_retry_budget_seconds=ttft_retry_budget_limit,
@@ -5317,7 +5320,9 @@ class RequestCapture:
                         **({"error_class": transient_error_class}
                            if transient_error_class is not None else {}),
                         backoff_s=delay,
-                        **({"possible_double_bill": True} if possible_double_bill else {}),
+                        **({"possible_double_bill": True,
+                        "request_sha256": hashlib.sha256(wire).hexdigest()}
+                       if possible_double_bill else {}),
                         request_bytes=len(wire),
                         payload_hash="sha256:" + hashlib.sha256(wire).hexdigest(),
                         retry_budget=("output_reserve" if output_reserve_retry_scheduled else

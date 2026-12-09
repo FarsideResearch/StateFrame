@@ -462,6 +462,8 @@ def test_silent_hosted_request_is_resent_within_the_remote_cap(tmp_path, dialect
     assert len(retries) == 1
     flagged = [e for e in events if e.get("possible_double_bill")]
     assert bool(flagged) is (dialect == "openai-strict")
+    import hashlib
+    assert all(e["request_sha256"] == hashlib.sha256(WIRE).hexdigest() for e in flagged)
 
 
 def test_strict_hosted_silence_resends_only_once(tmp_path, monkeypatch):
