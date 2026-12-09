@@ -252,7 +252,7 @@
   "kernel_effect_application.py": "5ca83a6cc97055ae2ae6d35dcdb16e659f136df64207e34e01ae5ce2c0dfd7dd",
   "kernel_effect_boundary.py": "fafcf021848c4e7984e0a2ee88b824fafe4a738db5b77bc60b41101b44d911eb",
   "kernel_effect_liveness.py": "74c339a7bedbf0a344068afd38c03a2edab80a81a70d9a380b790f1c3e6aeef4",
-  "kernel_effects.py": "846a6dcb3805c932ac8a84b8a4fcbbf46b9081bd0f5d733218214de8d78b6771",
+  "kernel_effects.py": "d89fbfead8733cd2a34c6c23f3b4a2c768831a5e2db813ebfd1d8c6747a9e93c",
   "kernel_empirical_fixes.py": "2a6408f8962d60d34f29d0e5a2d8655e4195251efa8cc794a761ef2534a83fd6",
   "kernel_endpoint_size.py": "4310e1d47ea49f77922a623df87178481c1512d5a38d11fc8216671c8ab37846",
   "kernel_entry_authority.py": "2117611049c742546ebc9b0e75490b94e3c8e45dfb4e4398ba6fa74c10bc846f",
