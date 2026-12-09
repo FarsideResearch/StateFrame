@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.7 (2026-12-09)
 
 - Credential folders are no longer copied into the run workspace: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.azure`, `.docker`, `.password-store`, `.config/gcloud` and `.config/gh` are skipped at any depth, so a remote model cannot read private keys or cloud credentials from the copy. Template files such as `.env.example` are still copied.
 - A frame ceiling no longer blocks a request whose required floor the verified context can hold. The ceiling still caps optional content; when the required floor alone exceeds it but fits the context-derived (or explicit) prompt budget, the request is sent with the floor only and a `frame_ceiling_exceeded_for_required_floor` event records the floor, ceiling and context budget. A floor above the context budget still stops as before, and the run's budget line now says when a frame ceiling lowered the budget.
@@ -10,6 +10,8 @@
 - Accept a read-page carrier on the final wire when any of its capture witnesses validates it. A ranged or symbol read nested in a whole-file page no longer hides the whole-page proof, which ended runs with a missing final wire proof. A carrier no witness validates still fails.
 - The default switch profile is now `hosted`: the `r2hc3` switches plus a hosted OpenAI-compatible provider's endpoint, model and `DEEPINFRA_API_KEY` key variable, low reasoning effort with side calls off, a 262,144-token context window and the 16,000/24,000 output limits. `stateframe run` with no endpoint flags uses it, allows that remote endpoint without `STATEFRAME_ALLOW_REMOTE_ENDPOINT`, and exits with status 2 before any network call when the key variable is unset or empty. The key is read from the environment only. Pass `--profile r2hc3` for the unchanged local-model profile; `--endpoint`, `--model`, `--api-key-env`, `--config` and `STATEFRAME_ENDPOINT`/`STATEFRAME_MODEL` still override the profile.
 - After a provider reports a smaller context and the request is refit, a required floor that no longer fits now ends in a resumable blocked refusal instead of a transport failure.
+- Visible failure cues (the latest failing check and what it named) now sit just before the newest user turn instead of after the frame tail, so the model reads them with the request it is answering.
+- When a witness test cannot even import because a module is missing a name the task asks for, done is refused and the reply lists every missing task-named export from that module. After three refusals on an unchanged set the run may submit, with the gap disclosed in the result.
 
 ## 0.12.6 (2026-12-05)
 
