@@ -12,7 +12,8 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux orphan adoption")
 
 _PRELUDE = """
-import os, signal, subprocess, sys, time
+import functools, os, signal, subprocess, sys, time
+print = functools.partial(print, flush=True)
 sys.path.insert(0, sys.argv[1])
 from stateframe import _child
 
