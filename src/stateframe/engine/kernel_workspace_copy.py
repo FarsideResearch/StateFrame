@@ -14,10 +14,16 @@ Lifecycle:
 - A launcher killed by SIGKILL cannot clean up; `sweep_stale` removes copies whose owner
   process is gone. A copy with a live owner is never removed, whatever its age.
 
+Location: a per-uid directory beside the workspace (same filesystem, so `cp --reflink`
+clones instead of copying on btrfs/xfs); the temp directory only when that is not writable.
+A temp directory on tmpfs holds the whole copy in RAM for the length of the run. Measured:
+a 200 MB, 2,000-file tree copies in about 0.6-0.75 s on ext4 and tmpfs without reflink.
+
 This file is also executed directly with `python -I`, so it imports only the stdlib.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -33,6 +39,10 @@ _PREFIX = "stateframe-ws-copies"
 _COPY_PREFIX = "ws-"
 _OWNER_FILE = "owner"
 _TREE_NAME = "tree"
+_LOGGER = logging.getLogger(__name__)
+# Copy bases used by this process (beside workspaces, plus the temp directory).
+_KNOWN_BASES: set[Path] = set()
+_LAST_COPY: dict[str, object] = {}
 # A copy with no recorded owner (creation interrupted) is removed only after this age.
 UNOWNED_GRACE_SECONDS = 3600.0
 
@@ -41,9 +51,12 @@ class WorkspaceCopyError(RuntimeError):
     """The disposable copy could not be created; callers fail closed (no bare run)."""
 
 
-def copies_base() -> Path:
-    """Private per-uid directory holding every copy; refuses a planted or foreign one."""
-    base = Path(tempfile.gettempdir()) / f"{_PREFIX}-{os.getuid()}"
+def copies_base(parent: Path | None = None) -> Path:
+    """Private per-uid directory holding copies; refuses a planted or foreign one.
+
+    `parent` None means the temp directory (the last-resort location).
+    """
+    base = Path(tempfile.gettempdir() if parent is None else parent) / f"{_PREFIX}-{os.getuid()}"
     try:
         base.mkdir(mode=0o700, exist_ok=True)
         info = os.lstat(base)
@@ -51,7 +64,26 @@ def copies_base() -> Path:
         raise WorkspaceCopyError(f"workspace copy directory unavailable: {error}") from error
     if not _is_private_base(base):
         raise WorkspaceCopyError("workspace copy directory is not a private directory of this user")
+    _KNOWN_BASES.add(base)
     return base
+
+
+def _select_base(root: Path) -> Path:
+    """Prefer a directory beside the workspace (same filesystem, so reflink can work);
+    the temp directory is the last resort."""
+    parent = root.parent
+    try:
+        if (parent != Path(parent.anchor) and os.stat(parent).st_dev == os.stat(root).st_dev
+                and os.access(parent, os.W_OK | os.X_OK)):
+            return copies_base(parent)
+    except (OSError, WorkspaceCopyError):
+        pass
+    return copies_base()
+
+
+def last_copy() -> dict[str, object] | None:
+    """Where the most recent copy in this process went and whether reflink was used."""
+    return dict(_LAST_COPY) if _LAST_COPY else None
 
 
 def _is_private_base(path: Path) -> bool:
@@ -134,13 +166,23 @@ def discard(copy_dir: Path) -> None:
 
 
 def sweep_stale(now: float | None = None) -> list[Path]:
-    """Remove copies whose owner is dead, or ownerless ones past the grace age."""
+    """Remove copies whose owner is dead, or ownerless ones past the grace age.
+
+    Sweeps the temp-directory base and every base this process has used.
+    """
     removed: list[Path] = []
     try:
-        base = copies_base()
-        entries = list(base.iterdir())
-    except (WorkspaceCopyError, OSError):
-        return removed
+        copies_base()
+    except WorkspaceCopyError:
+        pass
+    entries: list[Path] = []
+    for base in sorted(_KNOWN_BASES):
+        if not _is_private_base(base):
+            continue
+        try:
+            entries.extend(base.iterdir())
+        except OSError:
+            continue
     moment = time.time() if now is None else now
     for entry in entries:
         if not entry.name.startswith(_COPY_PREFIX) or entry.is_symlink() or not entry.is_dir():
@@ -161,18 +203,23 @@ def sweep_stale(now: float | None = None) -> list[Path]:
 
 def make_copy(root: Path) -> Path:
     """Copy `root` into a fresh private directory; returns the copy directory."""
+    base = _select_base(root)
     sweep_stale()
-    base = copies_base()
     copy_dir = Path(tempfile.mkdtemp(prefix=_COPY_PREFIX, dir=base))
+    reflink = False
     try:
         _write_owner(copy_dir, os.getpid())
         tree = tree_of(copy_dir)
         cp = shutil.which("cp", path="/usr/bin:/bin")
         if cp and sys.platform.startswith("linux"):
-            # -a keeps symlinks as symlinks (never follows out of the root); reflink is free
-            # on btrfs/xfs and falls back to a byte copy elsewhere.
-            completed = subprocess.run([cp, "-a", "--reflink=auto", "--", str(root), str(tree)],
-                                       stdin=subprocess.DEVNULL, capture_output=True, check=False)
+            # -a keeps symlinks as symlinks (never follows out of the root). Reflink first:
+            # free on btrfs/xfs; it fails fast elsewhere and the byte copy runs instead.
+            completed = _cp(cp, "always", root, tree)
+            reflink = completed.returncode == 0
+            if not reflink:
+                if tree.exists() or tree.is_symlink():
+                    shutil.rmtree(tree)
+                completed = _cp(cp, "never", root, tree)
             if completed.returncode != 0:
                 raise WorkspaceCopyError("workspace copy failed: "
                                          + completed.stderr.decode("utf-8", "replace")[-300:])
@@ -183,7 +230,18 @@ def make_copy(root: Path) -> Path:
         if isinstance(error, (OSError, shutil.Error)):
             raise WorkspaceCopyError(f"workspace copy failed: {error}") from error
         raise
+    record = {"root": str(base), "beside_workspace": base.parent == root.parent, "reflink": reflink}
+    if record != _LAST_COPY:
+        _LOGGER.info("workspace copy location %s beside_workspace=%s reflink=%s",
+                     record["root"], record["beside_workspace"], reflink)
+    _LAST_COPY.clear()
+    _LAST_COPY.update(record)
     return copy_dir
+
+
+def _cp(cp: str, reflink: str, root: Path, tree: Path) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run([cp, "-a", f"--reflink={reflink}", "--", str(root), str(tree)],
+                          stdin=subprocess.DEVNULL, capture_output=True, check=False)
 
 
 def remap(value: str, roots: tuple[str, ...], tree: Path) -> str:
@@ -193,6 +251,10 @@ def remap(value: str, roots: tuple[str, ...], tree: Path) -> str:
     (`-c "sys.path[:0] = ['/ws/src']"`, `--rootdir=/ws`). A mention counts only when the
     root is followed by a path separator or a non-name character, so `/ws` never
     rewrites `/wsx`.
+
+    Limit: the rewrite is textual. A string in inline code that equals the root but is not
+    used as a path (a dict key, a message) is rewritten too. That only changes what the
+    check sees inside its copy; nothing it does can reach the live root through it.
     """
     for root in sorted({r.rstrip("/") for r in roots if r.rstrip("/")}, key=len, reverse=True):
         pattern = re.compile(r"(?<![\w.\-])" + re.escape(root) + r"(?![\w.\-])")

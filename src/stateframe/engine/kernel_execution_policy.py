@@ -113,6 +113,8 @@ class CapabilityReport:
     # How readonly_workspace=True is honored: "readonly" (sandbox mounts the root read-only),
     # "copy" (container mode: the command runs in a disposable copy), "none" (no execution).
     workspace_isolation: str = "none"
+    # Copy mode only: where copies go and whether the last one was a reflink clone.
+    workspace_copy: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -127,6 +129,7 @@ class CapabilityReport:
             "output_bounded": self.output_bounded,
             "reason": self.reason,
             "workspace_isolation": self.workspace_isolation,
+            "workspace_copy": self.workspace_copy,
         }
 
 
@@ -208,7 +211,22 @@ def capability_report() -> CapabilityReport:
                 "workspace runs use a disposable copy" if container
                 else "; ".join(reasons) if reasons else None),
         workspace_isolation=("none" if not available else "copy" if container else "readonly"),
+        workspace_copy=_workspace_copy_status() if container else None,
     )
+
+
+def _workspace_copy_status() -> str:
+    """Copy location policy plus what the most recent copy in this process used."""
+    if __package__:
+        from .kernel_workspace_copy import last_copy
+    else:
+        from kernel_workspace_copy import last_copy
+    policy = "beside the workspace when writable on the same filesystem, else the temp directory"
+    record = last_copy()
+    if record is None:
+        return f"{policy}; no copy made yet"
+    where = "beside the workspace" if record["beside_workspace"] else "temp directory (tmpfs costs RAM)"
+    return f"{policy}; last copy: {where} at {record['root']}, reflink={'yes' if record['reflink'] else 'no'}"
 
 
 def discard_workspace_copy(copy_dir: Path) -> None:

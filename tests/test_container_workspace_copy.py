@@ -36,7 +36,9 @@ def container(monkeypatch, tmp_path):
 
 
 def _copies() -> list[Path]:
-    return [p for p in workspace_copy.copies_base().iterdir() if p.name.startswith("ws-")]
+    workspace_copy.copies_base()
+    return [p for base in workspace_copy._KNOWN_BASES if base.exists()
+            for p in base.iterdir() if p.name.startswith("ws-")]
 
 
 def test_capability_report_says_copy_and_no_network_cut(container):
@@ -59,7 +61,7 @@ def test_isolated_command_readonly_write_does_not_reach_live_root(container):
     assert (root / "pkg" / "mod.py").read_text() == "VALUE = 1\n"
     assert not (root / "relative.txt").exists()
     ran_in = Path(completed.stdout.strip())
-    assert ran_in != root and workspace_copy.copies_base() in ran_in.parents
+    assert ran_in != root and ran_in.parent.parent.name.startswith("stateframe-ws-copies-")
     assert not ran_in.exists() and _copies() == []
 
 
@@ -216,3 +218,59 @@ def test_launcher_sigkill_takes_command_down_and_sweep_removes_copy(container, t
     assert workspace_copy._process_start(command_pid) is None
     assert copy_dir.exists()
     assert workspace_copy.sweep_stale() == [copy_dir]
+
+
+def test_copy_lands_beside_the_workspace_and_report_says_where(container):
+    root = container.resolve()
+    copy_dir = workspace_copy.make_copy(root)
+    try:
+        assert copy_dir.parent == root.parent / f"stateframe-ws-copies-{os.getuid()}"
+        record = workspace_copy.last_copy()
+        assert record["beside_workspace"] is True and isinstance(record["reflink"], bool)
+        status = kernel_execution_policy.capability_report().workspace_copy
+        assert "beside the workspace at" in status and "reflink=" in status
+    finally:
+        workspace_copy.discard(copy_dir)
+    assert not copy_dir.exists()
+
+
+def test_copy_falls_back_to_temp_when_beside_is_not_writable(container, monkeypatch):
+    root = container.resolve()
+    real_access = os.access
+    monkeypatch.setattr(workspace_copy.os, "access",
+                        lambda path, mode: False if Path(path) == root.parent else real_access(path, mode))
+    copy_dir = workspace_copy.make_copy(root)
+    try:
+        assert copy_dir.parent == workspace_copy.copies_base()
+        assert workspace_copy.last_copy()["beside_workspace"] is False
+        assert "last copy: temp directory" in kernel_execution_policy.capability_report().workspace_copy
+    finally:
+        workspace_copy.discard(copy_dir)
+
+
+def test_root_inside_an_unrelated_string_literal_stays_in_the_copy(container):
+    root = container.resolve()
+    code = (f"import json; d = {{{str(root)!r}: 1}}; "
+            "open('note.txt', 'w').write(json.dumps(d)); print(json.dumps(d))")
+    command, env = kernel_test_isolation.isolated_command(
+        [sys.executable, "-c", code], root, dict(os.environ), readonly_workspace=True)
+    completed = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                               timeout=60, check=False)
+    assert completed.returncode == 0, completed.stderr
+    # The key was rewritten to the copy path (documented limit); the live root is untouched.
+    assert str(root) not in completed.stdout and "stateframe-ws-copies-" in completed.stdout
+    assert not (root / "note.txt").exists() and _copies() == []
+
+
+def test_sandboxed_workspace_command_uses_the_copy_in_container_mode(container):
+    from stateframe.engine.kernel_sandbox_env import sandboxed_workspace_command
+    root = container.resolve()
+    code = (f"import sys; sys.path[:0] = [{str(root)!r}]; import pkg.mod as m; "
+            "open(m.__file__, 'w').write('tampered')")
+    command, env = sandboxed_workspace_command([sys.executable, "-c", code], root, dict(os.environ),
+                                               selected_python=sys.executable)
+    completed = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                               timeout=60, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert (root / "pkg" / "mod.py").read_text() == "VALUE = 1\n"
+    assert _copies() == []
