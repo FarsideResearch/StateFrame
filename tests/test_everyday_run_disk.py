@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 import _stateframe_home
-from _journal import measurement_blob
+from _journal import measurement_events
 import test_checkpoint_b_resume_fidelity as resume_proof
 from _timeouts import scaled
 from fixtures.process_signals import wait_for_checkpoint_saved
@@ -186,7 +186,10 @@ def test_five_send_allocation(tmp_path, monkeypatch, private_copy, tables):
 
 
 @pytest.mark.host_sandbox
-def test_unscoped_library_default_proves_whole_source_overflow(tmp_path, monkeypatch):
+def test_unscoped_library_default_dispatches_a_ranked_subset_when_whole_source_overflows(tmp_path, monkeypatch):
+    # The whole-source floor of this library still exceeds the cap, but since 0.12.8 (scoped-required
+    # selection, c0a52c5a and 6ff56add) the request no longer stops: the files the public check and task
+    # reach stay in full and the rest stay editable and navigable, so the run dispatches.
     repo, run = tmp_path / "repo", tmp_path / "run"
     _fixture(repo)
     for key in tuple(os.environ):
@@ -201,31 +204,16 @@ def test_unscoped_library_default_proves_whole_source_overflow(tmp_path, monkeyp
     finally:
         server.shutdown()
         server.server_close()
-    assert status != 0 and not script.requests
-    assert not list((run / "wire").glob("*.request.json"))
-    terminal = json.loads((run / "summary.json").read_bytes())["engine_terminal"]
-    assert terminal["result"] == "BLOCKED" and terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
-    suspension = terminal["suspension"]
-    proof = suspension["proof"]
-    wire = json.loads(measurement_blob(run, suspension["minimum_policy_candidate_ref"])).encode()
-    assert hashlib.sha256(wire).hexdigest() == proof["body_sha256"]
-    assert len(wire) == proof["mandatory_bytes"] == suspension["floor_bytes"]
-    assert proof["mandatory_only"] and proof["verified"]
-    assert (len(wire) > proof["byte_cap"]
-            or proof.get("measured_tokens", 0) > proof.get("token_cap", 0))
-    contents = [message.get("content") or "" for message in json.loads(wire)["messages"]]
-    # All 17 library modules are actual workspace sources, alongside the
-    # product and public check. Verify the claimed floor carries their bytes.
-    expected = [*repo.joinpath("packaging").rglob("*.py"), *repo.joinpath("shop").rglob("*.py"),
-                repo / "tests/test_pricing.py"]
-    for path in expected:
-        label = f"[Current source: {path.relative_to(repo).as_posix()}]"
-        source = path.read_text(encoding="utf-8")
-        if source:
-            assert any(text.startswith(label + "\n") and source in text for text in contents)
-        else:
-            assert label + " (empty file)\n" in contents
-    _gate({"blocked": storage_gc.run_allocation(run, seed_root=home / "env-seeds")})
+    assert status == 0 and script.requests
+    events = measurement_events(run)
+    assert not [e for e in events if e.get("kind") == "working_set_blocked"]
+    selected = [e for e in events if e.get("kind") == "scoped_required_selected"][-1]
+    assert selected["floor_bytes_before"] > selected["cap"] >= selected["floor_bytes_after"]
+    assert "shop/pricing.py" in selected["admitted"] or "tests/test_pricing.py" in selected["admitted"]
+    assert selected["navigable"]
+    library = {p.relative_to(repo).as_posix() for p in repo.joinpath("packaging").rglob("*.py")}
+    assert library <= {*selected["admitted"], *selected["navigable"], *selected["paged"]}
+    _gate({"dispatched": storage_gc.run_allocation(run, seed_root=home / "env-seeds")})
 
 
 @pytest.mark.host_sandbox
