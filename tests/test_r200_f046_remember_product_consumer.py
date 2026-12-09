@@ -132,7 +132,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         # pending request, so the sends=2 checkpoint may never exist. Synchronous saves cannot be skipped.
         env["STATEFRAME_CHECKPOINT_ASYNC"] = "off"
     cli = [sys.executable, "-m", "stateframe"]
-    options = ["--profile", "r2hc3", "--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    connection = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    options = ["--profile", "r2hc3", *connection]
     profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
     command = [*cli, "run", "--repo", str(repo), "--run-dir", str(run),
                "--target", "producer.py", "--task", "Inspect the callback delivery wiring.",
@@ -165,7 +166,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
                                 require_checkpoint_saved=resume == "checkpoint")
             release.set()
             process.communicate(timeout=scaled(30))
-            result = subprocess.run([*cli, "resume", str(run), *options], capture_output=True,
+            # resume reuses the run's recorded profile and does not accept --profile.
+            result = subprocess.run([*cli, "resume", str(run), *connection], capture_output=True,
                                     timeout=scaled(180), **subprocess_args)
             assert len(received) == 4, result.stdout + result.stderr
             assert received[-1] == pending
