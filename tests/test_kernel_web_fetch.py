@@ -179,3 +179,43 @@ def test_total_deadline_catches_slow_drip(server):
 def test_handler_refusal():
     text, fields = handle_web_call(WebPolicy(()), {"url": 5})
     assert not fields["ok"] and "refused" in text
+
+
+@pytest.mark.parametrize("url", (
+    "http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://10.1.2.3/",
+    "http://192.168.1.1/", "http://[fc00::1]/", "http://[::1]/",
+))
+def test_private_address_refused_without_any_connection(monkeypatch, url):
+    attempts = []
+
+    def trap(*args, **kwargs):
+        attempts.append(args)
+        raise AssertionError("a connection was attempted to a non-public address")
+
+    monkeypatch.setattr(socket.socket, "connect", trap)
+    monkeypatch.setattr(socket.socket, "connect_ex", trap)
+    monkeypatch.setattr(socket, "create_connection", trap)
+    result = fetch(url, WebPolicy(()))
+    assert not result.ok
+    assert "non-public address" in result.refusal
+    assert attempts == []
+
+
+def test_loopback_listener_sees_no_connection():
+    """A live loopback listener must never receive a connection from a refused fetch."""
+    accepted = []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(0.5)
+    port = listener.getsockname()[1]
+    try:
+        result = fetch(f"http://127.0.0.1:{port}/", WebPolicy((), allowed_ports=(port,)))
+        try:
+            accepted.append(listener.accept())
+        except TimeoutError:
+            pass
+    finally:
+        listener.close()
+    assert not result.ok and "non-public address" in result.refusal
+    assert accepted == []
