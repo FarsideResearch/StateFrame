@@ -4792,11 +4792,14 @@ class RequestCapture:
                 possible_double_bill = False
                 stream_idle = stream_idle_gap is not None and error_type == "StreamIdleGap"
                 if stream_idle:
-                    # Retryable either way. Mid-stream the provider was generating, so the resend
-                    # is flagged below (reply bytes) and capped by the one double-bill resend;
-                    # the partial reply's usage is kept. Silence with no reply bytes retries
-                    # unflagged, like the remote cap.
+                    # Retryable, and on strict always possibly billed: mid-stream the provider was
+                    # generating (the partial reply's usage is kept), and a silent POST may still
+                    # have been accepted (0.12.8 silence ruling, as on the remote cap path). The
+                    # central double-bill cap below allows exactly one such resend.
                     transient = not (model_format_failure or tool_call_truncated_by_limit)
+                    if (provider_dialect == "openai-strict"
+                            and submission_state not in {"not_sent", "not_submitted"}):
+                        possible_double_bill = transient
                 elif (provider_dialect == "openai-strict" and http_status is None
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):

@@ -177,9 +177,10 @@ def test_silence_before_any_frame_is_a_pre_response_retry(tmp_path, first):
     assert response["choices"][0]["message"]["content"] == "second"
     assert received == [WIRE, WIRE]
     flagged = [e for e in events if e.get("possible_double_bill")]
-    # 0.12.8e: once reply bytes (headers) arrived, a strict resend is always journaled as
-    # possibly billed. With no reply bytes at all the pre-response retry carries no flag.
-    assert bool(flagged) is (first != ["silent"])
+    # Strict: a silent or frameless POST may still be billed (0.12.8 silence ruling), so the
+    # one resend is always journaled as possibly billed, with the request sha.
+    assert flagged and all(e["request_sha256"] == kernel_measurement.hashlib.sha256(
+        WIRE).hexdigest() for e in flagged)
     errors = [e for e in events if e["kind"] == "transport_error"]
     assert [e["error_type"] for e in errors] == ["StreamIdleGap"]
 
@@ -379,3 +380,14 @@ def test_flagged_pre_frame_idle_resends_once_then_terminal(tmp_path, first):
     flagged = [e for e in caught.value.events
                if e["kind"] == "provider_transport_retry" and e.get("possible_double_bill")]
     assert len(flagged) == 1
+
+
+def test_two_silent_pre_frame_gaps_resend_once_flagged_then_terminal(tmp_path):
+    with (_sse_server([["silent"]]) as (endpoint, received),
+          pytest.raises(kernel_measurement.HarnessTransportError) as caught):
+        _send_streamed(tmp_path, endpoint, idle_gap=scaled(0.5))
+    assert received == [WIRE, WIRE]
+    assert caught.value.error_type == "StreamIdleGap"
+    retries = [e for e in caught.value.events if e["kind"] == "provider_transport_retry"]
+    assert len(retries) == 1 and retries[0]["possible_double_bill"] is True
+    assert retries[0]["request_sha256"] == kernel_measurement.hashlib.sha256(WIRE).hexdigest()
