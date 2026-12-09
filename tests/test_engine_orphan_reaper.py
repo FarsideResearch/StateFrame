@@ -34,12 +34,17 @@ def zombie_children():
 def orphan(delay=0.0):
     # child forks a grandchild and exits first; the grandchild is adopted and exits later
     if (launcher := os.fork()) == 0:
-        if os.fork() == 0:
+        try:
+            grandchild = os.fork()
+        except BlockingIOError:
+            os._exit(11)
+        if grandchild == 0:
             if delay:
                 time.sleep(delay)
-            os._exit(0)
         os._exit(0)
-    os.waitpid(launcher, 0)
+    _, status = os.waitpid(launcher, 0)
+    if os.waitstatus_to_exitcode(status) == 11:
+        raise BlockingIOError("launcher could not fork its worker")
 
 _child._adopt_orphan_workers()
 """
