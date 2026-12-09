@@ -749,3 +749,80 @@ def test_object_linked_while_it_is_read_is_not_corrupt(tmp_path, monkeypatch):
         effects._verify_fd(fd, hashlib.sha256(b"x" * (3 << 20)).hexdigest())
     finally:
         os.close(fd)
+
+
+def _symlink_workspace(tmp_path, target="pytest-0"):
+    root = tmp_path / "workspace"
+    base = root / ".test-tmp" / "pytest-of-x"
+    (base / "pytest-0").mkdir(parents=True)
+    (base / "pytest-0" / "keep.txt").write_text("kept", encoding="ascii")
+    os.symlink(target, base / "pytest-current")
+    (root / "app.py").write_text("x = 1\n", encoding="ascii")
+    return root, base
+
+
+def _deny_all():
+    return policy(scope=lambda _: False, new=lambda _: False)
+
+
+def test_rotated_precall_symlink_is_restored_and_new_dir_removed(tmp_path):
+    root, base = _symlink_workspace(tmp_path)
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    # What a test runner does: new numbered dir, link moved onto it.
+    (base / "pytest-1").mkdir()
+    (base / "pytest-current").unlink()
+    os.symlink("pytest-1", base / "pytest-current")
+    after = scan(root, exclude=lambda _: False)
+    result = reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(base / "pytest-current") == "pytest-0"
+    assert not (base / "pytest-1").exists()
+    assert (base / "pytest-0" / "keep.txt").read_text(encoding="ascii") == "kept"
+    assert result.manifest == before
+
+
+def test_deleted_precall_symlink_is_restored(tmp_path):
+    root, base = _symlink_workspace(tmp_path)
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (base / "pytest-current").unlink()
+    after = scan(root, exclude=lambda _: False)
+    result = reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(base / "pytest-current") == "pytest-0"
+    assert result.manifest == before
+
+
+def test_precall_symlink_replaced_by_regular_file_is_restored_as_symlink(tmp_path):
+    root, base = _symlink_workspace(tmp_path)
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (base / "pytest-current").unlink()
+    (base / "pytest-current").write_text("not a link", encoding="ascii")
+    after = scan(root, exclude=lambda _: False)
+    result = reconcile(root, before, after, _deny_all(), store, None)
+    assert (base / "pytest-current").is_symlink()
+    assert os.readlink(base / "pytest-current") == "pytest-0"
+    assert result.manifest == before
+
+
+def test_dangling_precall_symlink_is_restored_as_is(tmp_path):
+    root, base = _symlink_workspace(tmp_path, target="missing-dir")
+    store = ContentStore(tmp_path / "run")
+    before = snapshot(root, store)
+    (base / "pytest-current").unlink()
+    os.symlink("pytest-0", base / "pytest-current")
+    after = scan(root, exclude=lambda _: False)
+    result = reconcile(root, before, after, _deny_all(), store, None)
+    assert os.readlink(base / "pytest-current") == "missing-dir"
+    assert not (base / "pytest-current").exists()
+    assert result.manifest == before
+
+
+def test_symlink_restore_without_saved_target_names_the_path(tmp_path):
+    root, base = _symlink_workspace(tmp_path)
+    before = scan(root, exclude=lambda _: False)
+    empty = ContentStore(tmp_path / "empty-run")
+    (base / "pytest-current").unlink()
+    after = scan(root, exclude=lambda _: False)
+    with pytest.raises(EffectError, match="pytest-current"):
+        reconcile(root, before, after, _deny_all(), empty, None)
