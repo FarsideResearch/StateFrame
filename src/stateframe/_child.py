@@ -1680,16 +1680,10 @@ def _record_engine_identity(run: Path) -> None:
     """Record this engine's pid and /proc start time so a sweeper can tell it from a reused pid."""
     pid = os.getpid()
     payload = json.dumps({"pid": pid, "start_time": _process_start_time(pid)}).encode()
-    temporary = run / f"{ENGINE_IDENTITY_FILE}.{pid}.tmp"
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(descriptor, payload)
-        finally:
-            os.close(descriptor)
-        os.replace(temporary, run / ENGINE_IDENTITY_FILE)
+        atomic_bytes(run / ENGINE_IDENTITY_FILE, payload)
     except OSError:
-        temporary.unlink(missing_ok=True)  # Best effort: the lock itself stays authoritative.
+        pass  # Best effort: the lock itself stays authoritative.
 
 
 TEARDOWN_GRACE_SECONDS = 8.0
