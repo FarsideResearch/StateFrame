@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -425,7 +426,19 @@ def test_no_stopped_check_keeps_request_bytes_equal_to_head(tmp_path, baseline_c
     assert base_requests and current_requests
     assert not any(event.get("execution_stop") for event in (*base_events, *current_events)
                    if event.get("kind") == "test_subprocess_completed")
-    assert base_wires == current_wires
+    assert [_front_door_goal_as_of_head(wire) for wire in base_wires] == current_wires
+
+
+# 62fb5c54 ("Point the front-door contract notice at the task instead of
+# restating it") deliberately changed the [contract] notice from goal=<task>
+# to goal=the task above, so a baseline release from before that commit
+# differs from HEAD by exactly this rewrite. It is applied only to the
+# baseline; every other byte must still match.
+_PRE_62FB5C54_GOAL = re.compile(rb"(\[contract\] [A-Z_]+: goal=)(?!the task above;).*?(; done=)")
+
+
+def _front_door_goal_as_of_head(wire):
+    return _PRE_62FB5C54_GOAL.sub(rb"\1the task above\2", wire)
 
 
 _EFFECT_BINDING = {
