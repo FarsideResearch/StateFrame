@@ -15,6 +15,7 @@ import pytest
 
 from _journal import measurement_events
 from _timeouts import scaled
+from engine_run import run_monitored
 from acceptance._support import Endpoint, PYTHON, environment, read_requests, run_case
 from engine_run import start_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
@@ -785,10 +786,10 @@ def test_discovery_resume_replays_each_pending_request_without_writes(
         resume_steps = steps[pause_at - 1:]
         resume_script = _script(tmp_path / "resume-remaining.script.json", resume_steps)
         with Endpoint(resume_script) as resumed_endpoint:
-            resumed = subprocess.run(
+            resumed = run_monitored(
                 [PYTHON, "-m", "stateframe", "resume", str(run_dir),
                  "--endpoint", resumed_endpoint.url, "--model", "scripted", "--quiet"],
-                capture_output=True, text=True, env=environment(), timeout=scaled(300), check=False,
+                capture_output=True, text=True, env=environment(), expected_seconds=scaled(300), check=False,
             )
         output = resumed.stdout + resumed.stderr
         assert resumed.returncode != 2, output

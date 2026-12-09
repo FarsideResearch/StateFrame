@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import run_monitored
 import kernel_final_delivery_import as final_delivery
 import kernel_test_isolation
 from stateframe.scripted_endpoint import Script, serve
@@ -37,14 +38,14 @@ def _product_check(
         "stateframe.__path__, stateframe.__name__ + '.')); "
         "tuple(map(importlib.import_module, modules))"
     )
-    imported = subprocess.run(
+    imported = run_monitored(
         [sys.executable, "-c", import_code], cwd=repo, env=environment,
-        capture_output=True, text=True, timeout=scaled(20), check=False)
-    collected = subprocess.run(
+        capture_output=True, text=True, expected_seconds=scaled(20), check=False)
+    collected = run_monitored(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
          "tests/test_visible.py"],
         cwd=repo, env=environment, capture_output=True, text=True,
-        timeout=scaled(30), check=False)
+        expected_seconds=scaled(30), check=False)
     return imported, collected
 
 
@@ -96,8 +97,8 @@ def test_final_budget_stop_restores_latest_importable_checkpoint(tmp_path: Path)
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
 
@@ -178,8 +179,8 @@ def test_final_budget_stop_restores_when_unloaded_submodule_import_breaks(tmp_pa
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
@@ -259,8 +260,8 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
     ]
     try:
         started = time.monotonic()
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         elapsed = time.monotonic() - started
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
@@ -336,8 +337,8 @@ def test_intermediate_timeout_is_rechecked_after_corrective_edit(tmp_path: Path)
         "--profile", str(profile_path), "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         workspace = run_dir / "workspace"
@@ -406,8 +407,8 @@ def test_import_failure_is_shown_for_one_available_repair_turn(tmp_path: Path) -
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         assert len(script.requests) == 3, script.requests
@@ -477,8 +478,8 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode in {0, 1}, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         assert len(script.requests) == 3, script.requests
@@ -565,8 +566,8 @@ def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) ->
             "--profile", str(profile_path), "--in-place", "--quiet",
         ]
         try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
+            result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
             assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
             script.assert_consumed()
             assert len(script.request_bytes) == 2, script.request_bytes
@@ -644,8 +645,8 @@ def test_import_guard_off_matches_release_head_request_bytes(
             "--test-python", sys.executable, "--profile", str(profile_path), "--in-place", "--quiet",
         ]
         try:
-            result = subprocess.run(command, cwd=source_root, env=environment,
-                                    capture_output=True, text=True, timeout=scaled(240), check=False)
+            result = run_monitored(command, cwd=source_root, env=environment,
+                                    capture_output=True, text=True, expected_seconds=scaled(240), check=False)
             assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
             script.assert_consumed()
             summary = json.loads(

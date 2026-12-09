@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 from dataclasses import replace
 
@@ -13,6 +12,7 @@ import pytest
 from _journal import measurement_blob, measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import run_monitored
 from test_capacity_400_acceptance import CapacityEndpoint
 from kernel_context_floor import context_floor
 from kernel_endpoint_size import resolve_endpoint_size
@@ -172,7 +172,7 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
                     super().do_POST()
 
         endpoint.server.RequestHandlerClass = Handler
-        result = subprocess.run(
+        result = run_monitored(
             [sys.executable, "-B", "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Fix the bug in app.py.", "--profile", "r2hc3", "--endpoint", endpoint.url,
              "--model", "capacity-mock", "--run-dir", str(run), "--max-turns", "1",
@@ -180,7 +180,7 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
              "--test-python", sys.executable, "--target", "app.py", "--edit", "app.py",
              "--shell", "off", "--no-project-hooks", "--no-instructions", "--timeout", "180",
              "--quiet", "--json"], env=environment, cwd=ROOT, capture_output=True,
-            text=True, timeout=scaled(240),
+            text=True, expected_seconds=scaled(240),
         )
         requests = tuple(endpoint.requests)
     summary = json.loads((run / "summary.json").read_text())

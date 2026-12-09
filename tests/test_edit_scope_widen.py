@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from _timeouts import scaled
+from engine_run import run_monitored
 from probes import react_repair as rr
 from probes.react_repair import (EDIT_SCOPE_WIDEN_CAP, EDIT_SCOPE_WIDENED_KEY, FileSet,
                                  _edit_scope_widen_refusal, _widen_edit_scope)
@@ -530,10 +531,10 @@ def test_acceptance_widened_run_resumes_by_replay(tmp_path):
     spec = json.loads((run_dir / "spec.json").read_text())
     assert spec["environment"]["STATEFRAME_EDIT_SCOPE_WIDEN"] == "on"
     with Endpoint(_remaining_script(tmp_path)) as remaining:
-        resumed = subprocess.run(
+        resumed = run_monitored(
             [PYTHON, "-m", "stateframe", "resume", str(run_dir), "--endpoint", remaining.url,
              "--model", "scripted", "--quiet"], capture_output=True, text=True,
-            env=environment(), timeout=scaled(300), check=False)
+            env=environment(), expected_seconds=scaled(300), check=False)
     output = resumed.stdout + resumed.stderr
     assert resumed.returncode == 0, output
     assert "checkpoint: engine state restored" not in output

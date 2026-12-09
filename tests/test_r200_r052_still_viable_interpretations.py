@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from _timeouts import scaled
+from engine_run import run_monitored
 from kernel_stateframe_runtime import ViableAlternatives, viable_alternatives_enabled
 from _hero_profile import historical_profile_args
 from tools.pinned_tree import pinned_tree
@@ -143,8 +144,8 @@ def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry
 
                 pre_resume_check(run_dir, bodies, measurement_events(run_dir))
             command = [sys.executable, "-m", "stateframe", "resume", str(run_dir), *common]
-        result = subprocess.run(command, env=env, cwd=case, capture_output=True, text=True,
-                                timeout=scaled(180), check=False)
+        result = run_monitored(command, env=env, cwd=case, capture_output=True, text=True,
+                                expected_seconds=scaled(180), check=False)
     finally:
         if interrupt:
             script.release.set()

@@ -250,6 +250,7 @@ def _scripted_read_repo(tmp_path: Path, shape: str):
 def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, context_mode=None,
                             profile_root=None, tokenizer_available=False):
     from _timeouts import scaled
+    from engine_run import run_monitored
     from stateframe.scripted_endpoint import Script, serve
 
     repo, read = _scripted_read_repo(tmp_path, shape)
@@ -271,7 +272,7 @@ def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, 
     run_dir = tmp_path / "run"
     _isolate_profile_environment(monkeypatch, tmp_path)
     try:
-        result = subprocess.run([
+        result = run_monitored([
             sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
             "--task", "Inspect app.py and report VALUE.",
             "--target", "app.py", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
@@ -279,7 +280,7 @@ def _scripted_open_site_run(tmp_path, monkeypatch, shape, *, checkout=CHECKOUT, 
             "--max-turns", "2", "--runner-kind", "generic", "--test-cmd", "true",
             "--quiet", "--json",
         ], env={**os.environ, "PYTHONPATH": str(checkout / "src")}, cwd=tmp_path,
-            capture_output=True, text=True, timeout=scaled(180))
+            capture_output=True, text=True, expected_seconds=scaled(180))
     finally:
         endpoint.shutdown()
         endpoint.server_close()
@@ -370,6 +371,7 @@ def test_valid_site_request_bytes_match_base(tmp_path, tmp_path_factory, monkeyp
 
 def test_resume_from_read_journal_builds_the_next_request(tmp_path, monkeypatch):
     from _timeouts import scaled
+    from engine_run import run_monitored
     from engine_run import start_monitored
     from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
     from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
@@ -421,10 +423,10 @@ def test_resume_from_read_journal_builds_the_next_request(tmp_path, monkeypatch)
                             deadline=deadline, what="post-read interruption")
         release.set()
         process.communicate(timeout=scaled(60))
-        resumed = subprocess.run([
+        resumed = run_monitored([
             sys.executable, "-m", "stateframe", "resume", str(run_dir), "--endpoint", url,
             "--model", script.model, "--quiet", "--json",
-        ], env=env, capture_output=True, text=True, timeout=scaled(180))
+        ], env=env, capture_output=True, text=True, expected_seconds=scaled(180))
         assert (run_dir / "wire/0002.response.json").is_file(), resumed.stdout + resumed.stderr
     finally:
         release.set()

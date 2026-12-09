@@ -15,6 +15,7 @@ import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import EngineRunTimeout, run_monitored
 from stateframe.scripted_endpoint import Script, serve
 from tools.pinned_tree import pinned_tree
 import kernel_final_delivery_import as final_delivery
@@ -139,9 +140,9 @@ def _run_scripted_engine(
     ]
     try:
         try:
-            result = subprocess.run(command, cwd=engine_root, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
-        except subprocess.TimeoutExpired:
+            result = run_monitored(command, cwd=engine_root, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
+        except EngineRunTimeout:
             pytest.fail(f"scripted {label} run did not reach its terminal response", pytrace=False)
         script.assert_consumed()
         return result, list(script.request_bytes), measurement_events(run_dir), run_dir
@@ -199,9 +200,9 @@ def test_done_refuses_importable_but_statically_broken_package(tmp_path: Path) -
     ]
     try:
         try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
-        except subprocess.TimeoutExpired:
+            result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
+        except EngineRunTimeout:
             pytest.fail("scripted permission turn loop did not reach the repaired done response",
                         pytrace=False)
         assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
@@ -467,9 +468,9 @@ def test_static_delivery_check_off_matches_absent_profile_request_bytes(tmp_path
         ]
         try:
             try:
-                result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                        text=True, timeout=scaled(240), check=False)
-            except subprocess.TimeoutExpired:
+                result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                        text=True, expected_seconds=scaled(240), check=False)
+            except EngineRunTimeout:
                 pytest.fail(f"static switch {mode} run did not reach its done response",
                             pytrace=False)
             assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]

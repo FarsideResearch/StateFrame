@@ -19,6 +19,7 @@ import kernel_completion_authority as authority_module
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import run_monitored
 from fixtures.process_signals import signal_run_owned
 from stateframe.scripted_endpoint import Script, serve
 
@@ -757,8 +758,8 @@ def test_public_loopback_completion_run_needs_no_sidecar(tmp_path):
         "--max-turns", "3", "--quiet",
     ]
     try:
-        result = subprocess.run(
-            command, env=env, capture_output=True, text=True, timeout=scaled(180),
+        result = run_monitored(
+            command, env=env, capture_output=True, text=True, expected_seconds=scaled(180),
         )
     finally:
         server.shutdown()
@@ -816,25 +817,25 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
 
     try:
         if resume_before_second_recovery:
-            initial = subprocess.run(
+            initial = run_monitored(
                 run_command(2), env=env, capture_output=True, text=True,
-                timeout=scaled(180),
+                expected_seconds=scaled(180),
             )
             assert len(script.requests) == 2, (
                 "initial attempt should stop after the first recovery result",
                 initial.stdout, initial.stderr,
             )
-            resumed = subprocess.run(
+            resumed = run_monitored(
                 [sys.executable, "-m", "stateframe", "resume", str(run),
                  "--endpoint", endpoint, "--model", "scripted", "--max-turns", "3",
                  "--quiet"],
-                env=env, capture_output=True, text=True, timeout=scaled(180),
+                env=env, capture_output=True, text=True, expected_seconds=scaled(180),
             )
             result = resumed
         else:
-            result = subprocess.run(
+            result = run_monitored(
                 run_command(3), env=env, capture_output=True, text=True,
-                timeout=scaled(180),
+                expected_seconds=scaled(180),
             )
     finally:
         server.shutdown()

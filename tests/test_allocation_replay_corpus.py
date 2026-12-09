@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -20,7 +19,8 @@ import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
-from engine_run import EngineRunTimeout, run_monitored
+from engine_run import run_monitored
+from engine_run import EngineRunTimeout
 from tests.tape_server import TapeServer
 
 
@@ -422,9 +422,9 @@ def test_request_capped_engine_python_runs_extra_bootstrap_before_main(tmp_path)
         ),
     )
     child = _source_root() / "stateframe" / "_child.py"
-    result = subprocess.run(
+    result = run_monitored(
         [str(wrapper), "-B", str(child), str(tmp_path / "unused-run")],
-        capture_output=True, text=True, timeout=scaled(15), check=False,
+        capture_output=True, text=True, expected_seconds=scaled(15), check=False,
     )
     assert result.returncode == 0, result.stderr
     assert marker.read_text(encoding="ascii") == "ready"
