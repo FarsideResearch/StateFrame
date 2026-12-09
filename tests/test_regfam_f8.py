@@ -41,7 +41,6 @@ PENDING_RELEASE_SELECTION: dict[str, int] = {
     # parity tests added for 0.12.7; the release owner approved leaving them unselected for this release
     "tests/test_frame_ceiling_required_floor.py": 1,
     "tests/test_hosted_default_profile.py": 1,
-    "tests/test_task_authorized_test_edits.py": 1,
     "tests/test_hook_wiring_parity.py": 1,  # test_no_hooks_real_shaped_llama_keeps_automatic_pin_and_release_bytes
     "tests/test_ledger_pin_delivery.py": 1,  # pending release-owner selection
     "tests/test_parallel_worker_prep.py": 3,  # merged-main comparison + summary/result-bytes parity guards await selection
