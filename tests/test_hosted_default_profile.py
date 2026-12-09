@@ -202,14 +202,6 @@ def test_local_profile_is_unchanged(launched, clean_env, capsys):
     assert code == 2 and "STATEFRAME_ALLOW_REMOTE_ENDPOINT=1" in output.err
 
 
-def test_local_profile_file_is_byte_identical_to_the_release_before_the_hosted_default():
-    base = subprocess.run(["git", "-C", str(ROOT), "show", "8a0c4ae0:src/stateframe/profiles/r2hc3.json"],
-                          capture_output=True, check=False)
-    if base.returncode != 0:
-        pytest.skip("base revision unavailable")
-    assert (profiles.HERE / "r2hc3.json").read_bytes() == base.stdout
-
-
 def test_model_id_is_only_the_profile_config_value():
     """No docs, CLI code or tests added for the hosted default name the model."""
     model = str(profiles.host_defaults("hosted")["model"])
@@ -246,6 +238,14 @@ def test_default_profile_with_no_environment_equals_the_reference_settings(launc
         "https://api.deepinfra.com/v1/openai", MODEL_ID, KEY_ENV)
 
 
+# 0.12.8 switch changes after the 0.12.7 gate run (the local profile changed too; hosted follows it).
+SWITCHES_ADDED_AFTER_GATE_RUN = ("STATEFRAME_SCOPED_REQUIRED", "STATEFRAME_PLATEAU_STOP",
+                                 "STATEFRAME_PLATEAU_STOP_WINDOW")
+SWITCHES_REMOVED_AFTER_GATE_RUN = ("STATEFRAME_GAPS_FAILURE_CARDS", "STATEFRAME_GAPS_GUIDANCE_MODELS",
+                                   "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE", "STATEFRAME_GAPS_NAVIGATION",
+                                   "STATEFRAME_GAPS_SURFACE_COVERAGE")
+
+
 def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
     """The reference run's resolved profile (R1 gate run) plus its launch settings is exactly the hosted profile."""
     reference = json.loads((ROOT / "tests" / "fixtures" / "hosted_reference_run.json").read_text().replace("@MODEL@", MODEL_ID))
@@ -256,6 +256,12 @@ def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
     # The reference launch supplied effort, side-call effort and context through its environment and
     # settings file, and pinned its own seed; the hosted profile carries them.
     assert diff == {**{key: (None, value) for key, value in HOSTED_DELTA.items()},
-                    "REACT_SEED": ("120801", hosted["REACT_SEED"])}, diff
+                    "REACT_SEED": ("120801", hosted["REACT_SEED"]),
+                    **{key: (None, hosted[key]) for key in SWITCHES_ADDED_AFTER_GATE_RUN},
+                    **{key: (reference["profile_switches"][key], None) for key in SWITCHES_REMOVED_AFTER_GATE_RUN}}, diff
     environment = reference["environment"]
     assert {key: environment.get(key) for key in HOSTED_DELTA} == HOSTED_DELTA
+    # The added switches sit at the local profile's values.
+    assert {key: hosted[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN} == {
+        key: profiles.load("r2hc3")[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN}
+    assert not set(SWITCHES_REMOVED_AFTER_GATE_RUN) & set(hosted)
