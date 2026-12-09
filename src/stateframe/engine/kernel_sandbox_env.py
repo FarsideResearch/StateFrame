@@ -66,7 +66,7 @@ def readonly_cache_dirs(base: Mapping[str, str]) -> dict[str, str]:
     for name, default in _CACHE_VARS:
         raw = base.get(name) or str(Path(home) / default)
         path = Path(raw).expanduser()
-        if path.is_absolute() and path.is_dir() and not str(path).startswith("/tmp"):
+        if path.is_absolute() and path.is_dir():
             found[name] = str(path.resolve())
     return found
 
@@ -78,7 +78,13 @@ def with_readonly_caches(command: list[str], caches: Mapping[str, str]) -> list[
     extra: list[str] = []
     for name, path in sorted(caches.items()):
         extra += ["--ro-bind", path, path, "--setenv", name, path]
-    return [command[0], *extra, *command[1:]]
+    # Mount after bwrap's private /tmp tmpfs, or a cache under /tmp would be hidden by it.
+    at = 1
+    for index in range(1, len(command) - 1):
+        if command[index] == "--tmpfs" and command[index + 1] == "/tmp":
+            at = index + 2
+            break
+    return [*command[:at], *extra, *command[at:]]
 
 
 def sandboxed_workspace_command(argv: list[str], root: Path, base: Mapping[str, str], *,

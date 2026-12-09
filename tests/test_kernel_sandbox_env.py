@@ -48,3 +48,19 @@ def test_caches_mount_read_only_on_bwrap_only(tmp_path: Path) -> None:
     assert with_readonly_caches(["/usr/bin/bwrap", "--unshare-all", "py"], caches) == [
         "/usr/bin/bwrap", "--ro-bind", path, path, "--setenv", "TREE_SITTER_DIR", path, "--unshare-all", "py"]
     assert with_readonly_caches(["sandbox-exec", "-p", "x", "py"], caches) == ["sandbox-exec", "-p", "x", "py"]
+    # After the private /tmp, so caches under /tmp (tmp_path on many hosts) stay visible.
+    assert with_readonly_caches(["bwrap", "--tmpfs", "/tmp", "--ro-bind", "/w", "/w", "py"], caches) == [
+        "bwrap", "--tmpfs", "/tmp", "--ro-bind", path, path, "--setenv", "TREE_SITTER_DIR", path,
+        "--ro-bind", "/w", "/w", "py"]
+
+
+def test_caches_under_tmp_are_kept(tmp_path: Path) -> None:
+    from kernel_sandbox_env import readonly_cache_dirs
+
+    cache = Path("/tmp") / f"sbx-cache-{tmp_path.name}"
+    cache.mkdir(exist_ok=True)
+    try:
+        assert readonly_cache_dirs({"HOME": "/nonexistent", "PIP_CACHE_DIR": str(cache)}) == {
+            "PIP_CACHE_DIR": str(cache.resolve())}
+    finally:
+        cache.rmdir()

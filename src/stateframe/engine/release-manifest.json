@@ -666,7 +666,7 @@
   "kernel_safe_paths.py": "4a4a38172115efd0013df87812311c81254e4f2cfd22ff7c7a9c38f2a65c88c5",
   "kernel_safe_probe.py": "64a62ff247a0efd45cfaa194b5dc2dbf344c160e28fae564131f1c90fb2efd9e",
   "kernel_same_shape_sweep.py": "24260a27c2e2eb424137a2cc0e4ed6d91fd21dcc664d0bcb479bb6bd19aab686",
-  "kernel_sandbox_env.py": "688e5977d8086b396569b5eaf7643a5ae156fa1bb4036237dbe54bc87d65199f",
+  "kernel_sandbox_env.py": "0392ceedeafe9cd802d0661f83e1abb2f9f5030eff8b5c38b6f863d17d6bc96e",
   "kernel_sbpl.py": "4016f036677ea0f3eb5907fd5a25539a654efdc88ca61e9e18ad34bf748c1798",
   "kernel_scope_lock.py": "8d98dc99a0b32ea708ab17f0f6d478c427adc83b0d1ef12a1d30dd4dbee13ade",
   "kernel_scope_receipt.py": "437e86879fa22f181fe0b3a55acab1eb7b870f6fafc186db322a6ba50e3d46bc",
