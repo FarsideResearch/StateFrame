@@ -990,6 +990,10 @@ DOCUMENTED_REJECT.update({
         "Fork-A admitted a candidate in its separate portfolio journal; worker resume does not restore it."
     ),
     "done_deferred": "Deferring done queues evidence for the next solver request.",
+    "done_export_gap_disclosed": (
+        "Accepting done with a disclosed export gap sets runtime receipt state after the checkpoint; "
+        "resume must recompute it."
+    ),
     "done_offered_after_green": (
         "The final completion-tool surface was derived after the checkpoint and has no restore contract."
     ),

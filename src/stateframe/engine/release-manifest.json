@@ -177,7 +177,7 @@
   "kernel_continuation_executive.py": "b6b84b2e58e583e582f74db87664fb1f039caa8cedd516031e04314e5339c10a",
   "kernel_continuation_journal.py": "877abaaff4507de4666aeb8c2e4356f4be2dd5d8b5c61ca557dc8162492e5bd6",
   "kernel_continuation_menu_authority.py": "d5f11b27f423c820d512381fce584e51adf0bcbb6ffb7dd2fc30a0fb7e8e2182",
-  "kernel_continuation_restart.py": "0aacd1a2b9b3c808c5cf63f65a8872115af100e02d98847535b3f85cbfab9c35",
+  "kernel_continuation_restart.py": "bd8f3a48e81706cc6e042bd8495bf3e4d4bedfc5877b6913c7104860733b9271",
   "kernel_continuation_retention.py": "0f03f5c77a885814daf52bbf76afc5f3162bbef7e72fcab1868f771d2adc277b",
   "kernel_continuation_runtime.py": "b5d0e88a933acba60cee12237df7ea3abd1506032652939f6320dad888ad262a",
   "kernel_continuation_source.py": "12ff87addf1f6bcbdb173b875273136231f172ebce3b48c516605fd4e868bd6c",
