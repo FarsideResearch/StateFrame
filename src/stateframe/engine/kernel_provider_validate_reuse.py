@@ -5,8 +5,8 @@ prologue, the pre-send guard, the post-submission guard). Each pass re-derives t
 digests, contracts and allocation proofs, which dominates the engine-side cost of a provider
 call. A pass that succeeded is remembered under a key made of everything that can change the
 verdict from outside the sealed request: the request identity, the capture and runtime objects,
-and the journal's durable sequence and receipt generation. Any journal emit in between moves the
-key, so the post-submission guard (which runs after the submission records) always revalidates.
+and the journal's receipt generation plus the identities of the authority objects the validation
+compares. A receipt written in between moves the key and forces a fresh validation.
 
 STATEFRAME_PROVIDER_VALIDATE_REUSE: off = validate every time; shadow (default) = validate every
 time and journal provider_validate_reuse_shadow_mismatch if a pass the key said was unchanged
@@ -44,15 +44,31 @@ def _stats(capture: object) -> dict[str, int]:
     return stats
 
 
+# Capture attributes a validation compares against the sealed authority. An identity change means the
+# runtime replaced the object, so the remembered pass no longer describes it.
+_AUTHORITY_ATTRIBUTES = (
+    "frame_request_allocation", "_request_measurement", "request_action_contract",
+    "_request_source_closure_override", "request_source_final_delivery",
+    "request_budget_final_wire", "final_tool_surface", "framefit5_product_validation",
+    "owner_presentation", "release_precomposed_host_text", "_working_set_certificate",
+    "_request_token_meter", "_qualified_adapter", "request_kind",
+)
+
+
 def _state_key(seal: object, capture: object, runtime: object) -> tuple[object, ...] | None:
-    """Everything outside the sealed bytes that a validation verdict can depend on."""
+    """Everything outside the sealed bytes that a validation verdict can depend on.
+
+    Audit-only journal records emitted between two guards of one send (for example the provider
+    boundary assertions) do not move the key; receipts and replaced authority objects do.
+    """
+    from kernel_host_cache import _receipt_counts
+
     journal = getattr(runtime, "journal", None) or getattr(capture, "journal", None)
-    cursor = journal.receipt_cursor()
+    generation = int(journal.receipt_cursor().generation)
     return (
-        seal.request_id, seal.body_digest, id(capture), id(runtime),
-        int(cursor.sequence), int(cursor.generation),
-        id(getattr(capture, "frame_request_allocation", None)),
-        id(getattr(capture, "_request_measurement", None)),
+        seal.request_id, seal.body_digest, id(capture), id(runtime), generation,
+        _receipt_counts(runtime),
+        tuple(id(getattr(capture, name, None)) for name in _AUTHORITY_ATTRIBUTES),
     )
 
 

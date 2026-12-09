@@ -92,14 +92,34 @@ def test_on_runs_full_validation_once_for_an_unchanged_send(monkeypatch):
     assert capture._provider_validate_reuse_stats["reused"] == 3
 
 
-@pytest.mark.parametrize("change", ["sequence", "generation"])
-def test_on_revalidates_after_journal_state_moves(monkeypatch, change):
+def test_on_revalidates_after_a_receipt_is_written(monkeypatch):
     capture, runtime, journal, calls, full = _fixture(monkeypatch, "on")
     seal, body = _seal(), json.loads(_wire())
     _run(seal, capture, runtime, body, full)
-    setattr(journal, change, getattr(journal, change) + 1)
+    journal.generation += 1
     _run(seal, capture, runtime, body, full)
     assert calls["full"] == 2
+
+
+def test_audit_only_journal_records_do_not_force_revalidation(monkeypatch):
+    capture, runtime, journal, calls, full = _fixture(monkeypatch, "on")
+    seal, body = _seal(), json.loads(_wire())
+    _run(seal, capture, runtime, body, full)
+    journal.emit("provider_boundary_contract_asserted")
+    _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 1
+
+
+def test_on_revalidates_after_receipts_or_authority_objects_change(monkeypatch):
+    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+    seal, body = _seal(), json.loads(_wire())
+    runtime.test_receipts = []
+    _run(seal, capture, runtime, body, full)
+    runtime.test_receipts.append("green")
+    _run(seal, capture, runtime, body, full)
+    capture.request_action_contract = {"replaced": True}
+    _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 3
 
 
 def test_on_revalidates_a_mutated_body_and_fails_closed(monkeypatch):
