@@ -808,7 +808,7 @@ def test_a_frozen_pre_green_plateau_never_stops(on, monkeypatch, tmp_path):
     root = _tree(tmp_path / "w", {"a.py": "x"})
     runtime = _runtime()
     runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "BEHAVIOR_FAIL"))
-    for count in range(0, 30):
+    for count in range(30):
         if count:
             _answer(runtime, count)
         assert ps.check(runtime, root) is False
@@ -822,7 +822,7 @@ def test_no_executed_check_keeps_the_product_only_rule(on, monkeypatch, tmp_path
     root = _tree(tmp_path / "w", {"a.py": "x"})
     runtime = _runtime()
     fired = None
-    for count in range(0, 30):
+    for count in range(30):
         if count:
             _answer(runtime, count)
         if ps.check(runtime, root):
@@ -837,7 +837,7 @@ def test_a_post_green_plateau_stops_a_full_window_after_first_green(on, monkeypa
     runtime = _runtime()
     runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "BEHAVIOR_FAIL"))
     fired = None
-    for count in range(0, 40):
+    for count in range(40):
         if count:
             _answer(runtime, count)
         if count == 10:
@@ -856,7 +856,7 @@ def test_a_red_after_first_green_does_not_disarm(on, monkeypatch, tmp_path):
     runtime = _runtime()
     runtime.test_receipts.append(_receipt("tests/visible/test_v.py", "PASS"))
     fired = None
-    for count in range(0, 40):
+    for count in range(40):
         if count:
             _answer(runtime, count)
         if count == 2:

@@ -416,6 +416,7 @@ def check(runtime: object, root: str | Path) -> bool:
 
 __all__ = [
     "DEFAULT_WINDOW", "ERROR_EVENT", "MODE_ENV", "PLATEAU_FLAG", "PlateauWindow", "SOURCE_KEY",
-    "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled", "file_hashes",
-    "main_requests", "mode", "product_hash", "red_ids", "remember", "response_source", "window_size",
+    "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled",
+    "file_hashes", "main_requests", "mode", "product_hash", "red_ids", "remember",
+    "response_source", "window_size",
 ]
