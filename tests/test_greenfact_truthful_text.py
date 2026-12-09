@@ -94,3 +94,17 @@ def test_reserved_placeholder_of_the_other_variant_is_swapped(tmp_path, armed):
     messages = [{"role": "user", "content": "Task." + GREENFACT_TEXT_PUBLIC}]
     assert maybe_append_greenfact(messages, runtime, request_id="r2") is True
     assert messages[0]["content"] == "Task." + GREENFACT_TEXT_FULL
+
+
+def test_a_caller_supplied_greenfact_text_still_counts_with_the_host_variants():
+    assert greenfact_suffix("body GREEN", "GREEN") == "GREEN"
+    assert greenfact_suffix("body" + GREENFACT_TEXT_FULL, "GREEN") == GREENFACT_TEXT_FULL
+    assert greenfact_suffix("body GREEN") == ""
+
+
+def test_the_two_variants_differ_only_in_the_claim_sentence():
+    old, new = (t.split(" Calling done now", 1) for t in (GREENFACT_TEXT_FULL, GREENFACT_TEXT_PUBLIC))
+    assert old[1] == new[1]
+    assert old[0].replace("All tests pass on the current candidate.",
+                          "The public check passes on the current candidate; other tests in the suite may still fail."
+                          ) == new[0]

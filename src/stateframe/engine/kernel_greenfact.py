@@ -29,10 +29,13 @@ MODE_ENV = "STATEFRAME_GREENFACT"
 EVENT = "done_fact_rendered"
 
 
-def greenfact_suffix(content: object) -> str:
-    """The GREENFACT variant that ends ``content`` ("" when none does)."""
+def greenfact_suffix(content: object, extra: str = "") -> str:
+    """The GREENFACT variant that ends ``content`` ("" when none does).
+
+    ``extra`` is a caller-supplied text that also counts (checked first).
+    """
     if isinstance(content, str):
-        for text in GREENFACT_TEXTS:
+        for text in ((extra,) if extra else ()) + GREENFACT_TEXTS:
             if content.endswith(text):
                 return text
     return ""

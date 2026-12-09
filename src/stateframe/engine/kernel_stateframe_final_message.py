@@ -246,10 +246,15 @@ def compose_final_user_message(
         raise FinalMessageError("volatile additions must be text")
     # A non-empty greenfact_text enables handling of every GREENFACT variant (one is chosen per request).
     if greenfact_text:
-        from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix
-        variants = GREENFACT_TEXTS
+        from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix as _suffix
+        # The caller's own text plus every host variant.
+        variants = tuple(dict.fromkeys((greenfact_text, *GREENFACT_TEXTS)))
     else:
         variants = ()
+
+    def greenfact_suffix(content: str) -> str:
+        return _suffix(content, greenfact_text) if variants else ""
+
     if any(text in content for text in variants for content in extra):
         raise FinalMessageError("GREENFACT cannot be duplicated by a volatile addition")
     green_occurrences = sum(content.count(text) for text in variants for content in contents)

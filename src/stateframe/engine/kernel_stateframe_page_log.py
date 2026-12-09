@@ -696,8 +696,11 @@ def _validated_tail_contents(
             raise PageLogError("volatile tail contains non-text user content")
         contents.append(content)
     # A non-empty ``greenfact`` enables matching of every GREENFACT variant; the matched one is returned.
-    from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix
-    variants = GREENFACT_TEXTS if greenfact else ()
+    from kernel_greenfact import GREENFACT_TEXTS, greenfact_suffix as _suffix
+    variants = tuple(dict.fromkeys((greenfact, *GREENFACT_TEXTS))) if greenfact else ()
+
+    def greenfact_suffix(content: str) -> str:
+        return _suffix(content, greenfact) if variants else ""
     green_occurrences = sum(content.count(text) for text in variants for content in contents)
     if not green_occurrences:
         return contents, ""
