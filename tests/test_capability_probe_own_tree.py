@@ -105,3 +105,40 @@ def test_receipt_with_repo_map_on_emits_no_repo_map_event(tmp_path, monkeypatch,
                         '"repo_map_ast": {"enabled": true, "detail": "1 languages: python"}}'))
     runner._probe_capabilities(_options(tmp_path))
     assert "fallback:repo_map_ast_unavailable" not in reason_log.run_summary()["by_cause"]
+
+
+def test_own_import_root_is_the_directory_holding_this_package():
+    import stateframe
+    from stateframe import _own_tree
+
+    assert Path(_own_tree.own_import_root()) == Path(stateframe.__file__).resolve().parent.parent
+
+
+def test_own_import_root_of_a_zipapp_is_the_archive(tmp_path):
+    import sys
+    import zipfile
+
+    import stateframe
+
+    package = Path(stateframe.__file__).resolve().parent
+    archive = tmp_path / "app.pyz"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name in ("__init__.py", "_own_tree.py"):
+            bundle.write(package / name, f"stateframe/{name}")
+    code = "from stateframe._own_tree import own_import_root; print(own_import_root())"
+    out = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(archive)!r}); {code}"],
+                         capture_output=True, text=True, check=True, cwd=tmp_path)
+    root = out.stdout.strip()
+    assert root == str(archive)
+    from stateframe._own_tree import PRELUDE, OWN_TREE_FLAG
+    probe = PRELUDE + "import stateframe; print(stateframe.__file__)"
+    out = subprocess.run([sys.executable, "-I", "-c", probe, OWN_TREE_FLAG, root],
+                         capture_output=True, text=True, check=True, cwd=tmp_path)
+    assert out.stdout.strip().startswith(str(archive) + "/stateframe/")
+
+
+def test_otel_companion_worker_imports_the_same_tree():
+    from stateframe._own_tree import own_import_root
+    from stateframe.otel.companion import worker_environment
+
+    assert worker_environment({})["PYTHONPATH"] == own_import_root()

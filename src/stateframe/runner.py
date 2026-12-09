@@ -59,6 +59,7 @@ from .storage_gc import _fsync_directory, _write_json_atomic
 from . import best_checkpoint
 # The candidate/checkpoint codecs are also loaded by the standalone engine.
 from .best_checkpoint import workspace_engine_imports as _workspace_engine_imports
+from ._own_tree import own_tree_command
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -2009,6 +2010,7 @@ import importlib
 import importlib.metadata
 import io
 import json
+import os
 
 def check(module, distribution, attribute=None):
     try:
@@ -2033,9 +2035,15 @@ yaml = check("yaml", "PyYAML")
 install_error = None
 try:  # the product's per-language grammar packages, exposed under the pack's module name
     from stateframe import ts_grammars
+    own_root = globals().get("STATEFRAME_OWN_ROOT")
+    if own_root is not None and not os.path.abspath(ts_grammars.__file__).startswith(
+            os.path.join(os.path.abspath(own_root), "")):
+        raise ImportError("grammar adapter outside the engine tree")
     adapter = ts_grammars.install_as_language_pack()
 except Exception as error:
     adapter, install_error = False, type(error).__name__
+    if isinstance(error, ModuleNotFoundError) and error.name:
+        install_error += " (" + error.name + ")"
 if install_error is not None:
     # Never fall back to an importable bundle: only the audited grammar packages are ever used.
     repo_map = {"enabled": False, "detail": "grammar install failed: " + install_error}
@@ -2072,7 +2080,9 @@ def _probe_capabilities(options: RunOptions) -> dict[str, object]:
         # -P omits cwd from imports without hiding user-site packages that the
         # engine child can use. The allowlisted environment also drops PYTHONPATH.
         probe_env = {k: v for k, v in os.environ.items() if k in PASS_ENV}
-        command = [options.python, "-P", "-B", "-c", _CAPABILITY_PROBE]
+        # The probe imports the running engine's own stateframe tree (see _own_tree), never one
+        # from the workspace or a different install.
+        command = own_tree_command(options.python, ("-P", "-B"), _CAPABILITY_PROBE)
         if options._execution_boundary is None:
             probe = subprocess.run(command, cwd=PACKAGE, env=probe_env,
                                    capture_output=True, text=True, check=False,
@@ -2105,6 +2115,13 @@ def _probe_capabilities(options: RunOptions) -> dict[str, object]:
                                 type(error).__name__, level="WARN")
         receipt = {key: {"enabled": None, "detail": "probe unavailable: " + type(error).__name__}
                    for key in labels}
+    repo_map = receipt["repo_map_ast"]
+    if repo_map["enabled"] is False:
+        # Loud and typed: a missing repo map AST is a quality drop, never a silent receipt line.
+        _reason_log.emit_reason("fallback", "repo_map_ast_unavailable", "runner",
+                                "repo map AST unavailable; engine uses the text-scan repo map",
+                                " ".join(repo_map["detail"].split())[:240], level="WARN",
+                                python=options.python)
     parts = []
     for key, label in labels.items():
         item = receipt[key]
