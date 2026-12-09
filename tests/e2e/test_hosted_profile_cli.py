@@ -30,6 +30,7 @@ REFERENCE_MAIN_REQUEST = REFERENCE["first_main_request"]
 DOCUMENTED_DIFFERENCES = {"seed": (120801, 924103)}
 # Environment keys that legitimately differ from the reference run, with the reason.
 AFTER_GATE = "0.12.8 switch changes after the 0.12.7 gate run"
+HOSTED_ONLY_AFTER_GATE = "0.12.8 hosted-only setting after the 0.12.7 gate run (absent from r2hc3)"
 ENVIRONMENT_DIFFERENCES = {
     "STATEFRAME_SCOPED_REQUIRED": AFTER_GATE,
     "STATEFRAME_PLATEAU_STOP": AFTER_GATE,
@@ -39,6 +40,7 @@ ENVIRONMENT_DIFFERENCES = {
     "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": AFTER_GATE,
     "STATEFRAME_GAPS_NAVIGATION": AFTER_GATE,
     "STATEFRAME_GAPS_SURFACE_COVERAGE": AFTER_GATE,
+    "STATEFRAME_REMOTE_SILENCE_CAP_S": HOSTED_ONLY_AFTER_GATE,
     "REACT_SEED": "the reference pinned its per-run seed; the shipped profile carries its own",
     "REACT_STEPS": "this test passes --max-turns 8; the reference passed 80",
     "DS_URL": "this test targets a loopback mock; the reference targeted the hosted endpoint",
@@ -130,6 +132,11 @@ def test_default_profile_run_reaches_the_engine_and_never_stores_the_key(tmp_pat
         if reason == AFTER_GATE:
             expected = (reference_env.get(name), local.get(name))
             assert env_diff[name] == expected, (name, env_diff[name], expected)
+    hosted = json.loads((ROOT / "src/stateframe/profiles/hosted.json").read_text())["switches"]
+    for name, reason in ENVIRONMENT_DIFFERENCES.items():
+        if reason == HOSTED_ONLY_AFTER_GATE:
+            expected = (reference_env.get(name), hosted[name])
+            assert name not in local and env_diff[name] == expected, (name, env_diff[name], expected)
     assert spec["profile"] == "hosted"
     assert spec["api_key_env"] == "DEEPINFRA_API_KEY"
     assert spec["environment"]["REACT_REASONING_EFFORT"] == "low"
