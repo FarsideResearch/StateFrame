@@ -23,10 +23,11 @@ FAKE = dedent("""
     rid = json.loads(data.partition(b"\\n")[0])["rid"]
     if mode == "exit":
         os._exit(3)
+    if mode == "idle":
+        time.sleep(hold)  # one sleep: no wakeups that would tick CPU time
     end = time.monotonic() + hold
-    while time.monotonic() < end:
-        if mode == "idle":
-            time.sleep(0.05)
+    while mode == "busy" and time.monotonic() < end:
+        pass
     peer.sendall(json.dumps({"rid": rid, "value": "answered"}).encode() + b"\\n")
     time.sleep(60)
 """)
