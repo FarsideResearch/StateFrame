@@ -416,7 +416,11 @@ def check(runtime: object, root: str | Path) -> bool:
     # land, and the unchanged window fires at the first boundary after it resolves.
     from kernel_side_work import pending_side_work
 
-    pending = pending_side_work(runtime, lambda error: _report_error(runtime, error))
+    try:
+        pending = pending_side_work(runtime, lambda error: _report_error(runtime, error))
+    except Exception as error:  # noqa: BLE001 - a broken reader never holds a run open
+        _report_error(runtime, error)
+        pending = ()
     if pending:
         if getattr(journal, _DEFERRED_ATTR, None) != pending:
             try:
