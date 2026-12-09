@@ -925,38 +925,25 @@ def timeout_retry_frozen_enabled() -> bool:
     return value == "on"
 
 
-REMOTE_REQUEST_TIMEOUT_ENV = "STATEFRAME_REMOTE_REQUEST_TIMEOUT_S"
-# Hosted providers answer non-streaming requests only after the whole generation, so silence
-# cannot tell a long reply from a dropped one.  Measured Flash sends (12-08, n=5331): p99 152 s,
-# max 875 s.  Four times p99 is ~610 s; the 900 s floor keeps every observed reply.
-DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS = 900.0
+REMOTE_SILENCE_CAP_ENV = "STATEFRAME_REMOTE_SILENCE_CAP_S"
 
 
-def remote_request_timeout_seconds(endpoint: str) -> float | None:
-    """Per-request cap for a non-loopback endpoint; None for local servers or when set off."""
-    try:
-        host = urllib.parse.urlsplit(endpoint).hostname or ""
-    except ValueError:
-        host = ""
-    try:
-        local = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = host.lower() == "localhost"
-    if local:
-        return None
-    raw = os.environ.get(
-        REMOTE_REQUEST_TIMEOUT_ENV,
-        str(DEFAULT_REMOTE_REQUEST_TIMEOUT_SECONDS),
-    ).strip().lower()
-    if raw in {"off", "0"}:
+def remote_silence_cap_seconds() -> float | None:
+    """Cap on a request's silence before it is cancelled and resent; None when unset (no cap).
+
+    Hosted profiles set it: a hosted provider answers a non-streaming request only after the
+    whole generation, so silence cannot tell a long reply from a dropped one.  Local-model
+    profiles leave it unset, because their long generations are what their own caps allow.
+    """
+    raw = os.environ.get(REMOTE_SILENCE_CAP_ENV)
+    if raw is None:
         return None
     try:
         seconds = float(raw)
     except ValueError as error:
-        raise ValueError(
-            f"{REMOTE_REQUEST_TIMEOUT_ENV} must be 'off' or finite and positive") from error
+        raise ValueError(f"{REMOTE_SILENCE_CAP_ENV} must be finite and positive") from error
     if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{REMOTE_REQUEST_TIMEOUT_ENV} must be 'off' or finite and positive")
+        raise ValueError(f"{REMOTE_SILENCE_CAP_ENV} must be finite and positive")
     return seconds
 
 
@@ -6803,9 +6790,9 @@ class RequestCapture:
             if per_request_timeout is not None:
                 socket_timeout = min(socket_timeout, per_request_timeout)
                 wall_timeout = min(wall_timeout, per_request_timeout)
-        remote_request_timeout = remote_request_timeout_seconds(endpoint)
+        remote_request_timeout = remote_silence_cap_seconds()
         if remote_request_timeout is not None:
-            # A hosted request that stays silent past the remote cap is cancelled and resent
+            # A request that stays silent past the profile's silence cap is cancelled and resent
             # through the transport retry, instead of waiting out a long local-model cap.
             socket_timeout = min(socket_timeout, remote_request_timeout)
             wall_timeout = min(wall_timeout, remote_request_timeout)

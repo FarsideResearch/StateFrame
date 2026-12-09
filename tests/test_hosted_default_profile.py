@@ -28,6 +28,9 @@ HOSTED_DELTA = {
     "REACT_REASONING_EFFORT": "low",
     "REACT_SIDE_CALL_REASONING_EFFORT": "none",
     "STATEFRAME_CONTEXT_TOKENS": "262144",
+    # Hosted replies arrive only after the whole generation: a silent request past this
+    # is resent (measured Flash p99 152 s, max 875 s over 5331 sends).
+    "STATEFRAME_REMOTE_SILENCE_CAP_S": "900",
 }
 
 

@@ -475,27 +475,32 @@ def test_strict_hosted_silence_resends_only_once(tmp_path, monkeypatch):
     assert received == [WIRE, WIRE]
 
 
-@pytest.mark.parametrize("endpoint,expected", [
-    ("http://127.0.0.1:8080/v1/chat/completions", None),
-    ("http://localhost:8080/v1/chat/completions", None),
-    ("http://[::1]:8080/v1/chat/completions", None),
-    ("https://api.deepinfra.com/v1/openai/chat/completions", 900.0),
-    ("http://10.0.0.5:8080/v1/chat/completions", 900.0),
-])
-def test_remote_request_timeout_applies_only_off_loopback(monkeypatch, endpoint, expected):
-    monkeypatch.delenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raising=False)
-    assert kernel_measurement.remote_request_timeout_seconds(endpoint) == expected
+@pytest.mark.parametrize("raw,expected", [(None, None), ("900", 900.0), ("300", 300.0)])
+def test_remote_silence_cap_setting(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(kernel_measurement.REMOTE_SILENCE_CAP_ENV, raising=False)
+    else:
+        monkeypatch.setenv(kernel_measurement.REMOTE_SILENCE_CAP_ENV, raw)
+    assert kernel_measurement.remote_silence_cap_seconds() == expected
 
 
-@pytest.mark.parametrize("raw,expected", [("off", None), ("0", None), ("300", 300.0)])
-def test_remote_request_timeout_setting(monkeypatch, raw, expected):
-    monkeypatch.setenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raw)
-    assert kernel_measurement.remote_request_timeout_seconds(
-        "https://api.deepinfra.com/v1/x") == expected
-
-
-@pytest.mark.parametrize("raw", ["-1", "nan", "soon"])
-def test_remote_request_timeout_rejects_bad_values(monkeypatch, raw):
-    monkeypatch.setenv(kernel_measurement.REMOTE_REQUEST_TIMEOUT_ENV, raw)
+@pytest.mark.parametrize("raw", ["0", "-1", "nan", "soon"])
+def test_remote_silence_cap_rejects_bad_values(monkeypatch, raw):
+    monkeypatch.setenv(kernel_measurement.REMOTE_SILENCE_CAP_ENV, raw)
     with pytest.raises(ValueError):
-        kernel_measurement.remote_request_timeout_seconds("https://api.deepinfra.com/v1/x")
+        kernel_measurement.remote_silence_cap_seconds()
+
+
+def test_r2hc3_keeps_its_request_timeouts_against_a_non_loopback_endpoint(monkeypatch):
+    """A LAN or rented GPU box is non-loopback; r2hc3's long local caps must stay intact."""
+    from stateframe import profiles
+    switches = profiles.load("r2hc3")
+    assert kernel_measurement.REMOTE_SILENCE_CAP_ENV not in switches
+    for name in (kernel_measurement.REMOTE_SILENCE_CAP_ENV, "STATEFRAME_PER_REQUEST_TIMEOUT_S",
+                 "REACT_REQUEST_TIMEOUT_S"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in switches.items():
+        monkeypatch.setenv(name, value)
+    assert kernel_measurement.remote_silence_cap_seconds() is None
+    expected = float(switches["STATEFRAME_PER_REQUEST_TIMEOUT_S"])
+    assert kernel_measurement.request_timeouts() == (expected, expected)
