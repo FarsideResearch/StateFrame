@@ -22,6 +22,7 @@ for path in (ROOT / "tests", ROOT / "src", ROOT / "src" / "stateframe" / "engine
 
 from _timeouts import scaled  # noqa: E402
 import src_tree_guard  # noqa: E402
+import extras_plugin  # noqa: E402
 import serial_lane_plugin  # noqa: E402 -- pytest adds tests/ to sys.path when importing the root conftest
 
 pytest_plugins = ("must_run_plugin", "_orphan_guard")
@@ -255,10 +256,12 @@ def pytest_configure(config):
         "markers", "host_sandbox: starts an OS sandbox (sandbox-exec/bwrap) or a local socket service")
     config.addinivalue_line(
         "markers", "expected_installer_leak: the test leaks _child installer state on purpose; the guard restores it")
+    extras_plugin.configure(config)
     serial_lane_plugin.configure_serial_lane(config)
 
 
 def pytest_collection_modifyitems(items, config):
+    extras_plugin.collect(items, config)
     serial_lane_plugin.collect_serial_lane_items(items, config)
 
 
@@ -277,6 +280,7 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    extras_plugin.terminal_summary(terminalreporter, config)
     serial_lane_plugin.terminal_summary(terminalreporter, exitstatus, config)
 
 
