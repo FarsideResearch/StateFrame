@@ -1,0 +1,150 @@
+"""The import check times out on a hung module, never on a slow walk that keeps progressing.
+
+A timeout before done is a red the model can fix; a timeout at submission is
+inconclusive: the work ships as is and nothing is restored. Only a real import
+exception restores the latest passing checkpoint.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import kernel_final_delivery_import as final_delivery
+import kernel_test_isolation
+import kernel_test_python
+from test_final_delivery_import_e2e import _GuardRuntime, _check_tree
+
+
+@pytest.fixture
+def direct_child(monkeypatch):
+    """Run the check child unsandboxed with this interpreter; the logic under test is the parent."""
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
+    monkeypatch.delenv("STATEFRAME_STATIC_DELIVERY_CHECK", raising=False)
+    monkeypatch.delenv("CAPABILITY_ATTEMPT_DEADLINE_MONOTONIC", raising=False)
+    monkeypatch.setattr(kernel_test_python, "selected_test_python", lambda: sys.executable)
+    monkeypatch.setattr(
+        kernel_test_isolation, "isolated_command",
+        lambda command, _root, environment, **_options: (command, environment))
+
+
+@pytest.fixture
+def restores(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        final_delivery, "_restore_checkpoint",
+        lambda *_args, **_kwargs: calls.append("restore") or ("checkpoint-1", "ACTIVATED"))
+    return calls
+
+
+def _runtime(tmp_path: Path, entry: str) -> tuple[_GuardRuntime, Path]:
+    root = tmp_path / "repo"
+    package, _import_root = _check_tree(root)
+    runtime = _GuardRuntime(
+        root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl",
+        {"entry": {"path": f"src/stateframe/{entry}.py"}, "test_file_paths": []})
+    return runtime, package
+
+
+def _events(runtime: _GuardRuntime, kind: str) -> list[dict[str, object]]:
+    return [fields for event, fields in runtime.journal.events if event == kind]
+
+
+def test_slow_walk_that_keeps_progressing_passes_under_a_tiny_idle_budget(
+        tmp_path, monkeypatch, direct_child):
+    runtime, package = _runtime(tmp_path, "step_0")
+    for index in range(6):
+        (package / f"step_{index}.py").write_text(
+            "import time\ntime.sleep(0.4)\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "1.5")
+
+    started = time.monotonic()
+    outcome = final_delivery._run_product_check(runtime)
+    elapsed = time.monotonic() - started
+
+    # The walk outlasts the idle window several times over but never idles that long.
+    assert elapsed > 2.4, elapsed
+    assert outcome["status"] == "passed", outcome
+    assert _events(runtime, "final_delivery_import_timeout") == []
+
+
+def test_hung_module_times_out_on_the_idle_window_and_is_journaled(
+        tmp_path, monkeypatch, direct_child):
+    runtime, package = _runtime(tmp_path, "hung")
+    (package / "hung.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+
+    started = time.monotonic()
+    outcome = final_delivery._run_product_check(runtime)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 15, elapsed
+    assert outcome["status"] == "timeout", outcome
+    assert outcome["failing_module"] == "stateframe.hung"
+    assert outcome["error"] == "import of stateframe.hung made no progress for 0.5 s"
+    [event] = _events(runtime, "final_delivery_import_timeout")
+    assert event["failing_module"] == "stateframe.hung"
+    assert event["reason"] == "no_progress"
+    assert event["idle_budget_s"] == 0.5
+    assert event["elapsed_s"] >= 0.5
+    assert "load_1m" in event
+
+
+def test_hung_module_before_done_is_a_model_visible_red(
+        tmp_path, monkeypatch, direct_child, restores):
+    runtime, package = _runtime(tmp_path, "hung")
+    (package / "hung.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+
+    final_delivery.observe_closed_action(runtime, {
+        "step": 1, "tool": "str_replace", "result": "APPLIED",
+        "changes": [{"path": "src/stateframe/hung.py", "role": "product"}],
+    }, [])
+    messages: list[dict] = []
+    final_delivery.deliver_notice(runtime, messages, messages)
+
+    assert len(messages) == 1, messages
+    assert "stateframe.hung" in messages[0]["content"]
+    assert "import of stateframe.hung made no progress for 0.5 s" in messages[0]["content"]
+    assert restores == []
+
+
+def test_hung_module_at_submission_is_inconclusive_and_delivers_without_restore(
+        tmp_path, monkeypatch, direct_child, restores):
+    runtime, package = _runtime(tmp_path, "hung")
+    hung = package / "hung.py"
+    hung.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.5")
+
+    assert final_delivery.prepare_submission(runtime) is False
+    final_delivery.finalize_delivery(runtime, {"result": "DONE"}, None)
+
+    assert restores == []
+    assert hung.read_text(encoding="utf-8") == "import time\ntime.sleep(60)\n"
+    [inconclusive] = _events(runtime, "final_delivery_import_inconclusive")
+    assert inconclusive["failing_module"] == "stateframe.hung"
+    assert inconclusive["action"] == "deliver_as_is"
+    assert inconclusive["idle_budget_s"] == 0.5
+    [receipt] = _events(runtime, "final_delivery_import")
+    assert receipt["status"] == "check_inconclusive"
+    assert receipt["action"] == "deliver_as_is"
+    assert receipt["failing_module"] == "stateframe.hung"
+    assert receipt["elapsed_s"] >= 0.5
+    assert receipt["idle_budget_s"] == 0.5
+
+
+def test_real_import_error_at_submission_still_restores(
+        tmp_path, monkeypatch, direct_child, restores):
+    runtime, package = _runtime(tmp_path, "broken")
+    (package / "broken.py").write_text("from .missing import VALUE\n", encoding="utf-8")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "5")
+
+    assert final_delivery.prepare_submission(runtime) is True
+    final_delivery.finalize_delivery(runtime, {"result": "DONE"}, None)
+
+    assert restores == ["restore"]
+    assert _events(runtime, "final_delivery_import_inconclusive") == []
+    [receipt] = _events(runtime, "final_delivery_import")
+    assert receipt["status"] == "restored"
