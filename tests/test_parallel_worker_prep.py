@@ -44,11 +44,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 # - When an intended wire change lands between cuts, recapture in its own commit that names
 #   the change. Never relax the byte comparison instead.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-# 6649f1a0 is the final 0.12.8 tree before its release commit; swap in the release sha.
 _OFF_RELEASE_VERSION = "0.12.8"
-_OFF_RELEASE_COMMIT = "6649f1a0537e58bc9449c9e01c31ab20a282cca9"  # StateFrame 0.12.8 (pre-release tree)
+_OFF_RELEASE_COMMIT = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_6649f1a0"
+_OFF_WIRE_FIXTURE = "off_wire_main_3bdb42fd"
 
 
 def _engine_timeout_seconds() -> int:
