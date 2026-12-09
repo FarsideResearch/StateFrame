@@ -681,16 +681,9 @@ def _product_modules(touched: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _import_env(root: Path) -> dict[str, str]:
-    """Environment that makes both src-layout and flat-root modules importable."""
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    roots = [str(root / "src"), str(root)] if (root / "src").is_dir() else [str(root)]
-    existing = env.get("PYTHONPATH")
-    if existing:
-        roots.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(roots)
-    return env
+def _import_roots(root: Path) -> list[str]:
+    """Import roots that make both src-layout and flat-root modules importable."""
+    return [str(root / "src"), str(root)] if (root / "src").is_dir() else [str(root)]
 
 
 def _last_error_line(stderr: str) -> str:
@@ -703,13 +696,27 @@ def _last_error_line(stderr: str) -> str:
 def _import_failure(root: Path, executable: str, dotted: str) -> str | None:
     """Last error line when `import <dotted>` fails; None when it imports.
 
-    Raises OSError when the interpreter cannot launch (the caller skips the check).
+    Importing runs module top-level code, so it runs behind the read-only workspace sandbox:
+    a script-like module cannot rewrite the files being delivered. Raises OSError when the
+    sandbox or interpreter cannot launch (the caller skips the check, never runs unsandboxed).
     """
+    from kernel_test_isolation import isolated_command
+
+    if not os.access(executable, os.X_OK):
+        raise FileNotFoundError(executable)
+    code = f"import sys; sys.path[:0] = {_import_roots(root)!r}; import {dotted}"
+    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        command, sandbox_env = isolated_command(
+            [executable, "-c", code], root, environment,
+            readonly_workspace=True, selected_python=executable)
+    except RuntimeError as error:
+        raise OSError(str(error)) from error
     try:
         completed = subprocess.run(
-            [executable, "-c", f"import {dotted}"],
+            command,
             cwd=root,
-            env=_import_env(root),
+            env=sandbox_env,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
