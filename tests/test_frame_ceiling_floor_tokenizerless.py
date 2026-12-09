@@ -23,9 +23,27 @@ def _big_work_copy(tmp_path, source_bytes: int):
     return create(repository, tmp_path / "big-source-copy")
 
 
+def _bind_request_byte_limits(monkeypatch) -> None:
+    """Re-derive the import-time byte limits from this test's own context setting.
+
+    kernel_request_budget fixes HARD_MAX_REQUEST_BYTES and its siblings from the environment
+    of whichever test imported it first, so a floor sized for a 262144-token context was clamped
+    to an earlier test's smaller context when the two shared a process.
+    """
+    import kernel_endpoint_size as size
+    import kernel_request_budget as budget
+
+    legacy = size._legacy_endpoint_size(size.resolve_endpoint_size())
+    limit = int(legacy.prompt_budget * budget.ENDPOINT_REQUEST_BYTES_PER_TOKEN)
+    for name in ("ENDPOINT_MAX_REQUEST_BYTES", "DEFAULT_MAX_REQUEST_BYTES",
+                 "S3_MAX_REQUEST_BYTES", "HARD_MAX_REQUEST_BYTES"):
+        monkeypatch.setattr(budget, name, limit)
+
+
 def _run(tmp_path, monkeypatch, *, context: int, source_bytes: int):
     monkeypatch.setenv("STATEFRAME_CONTEXT_TOKENS", str(context))
     monkeypatch.setenv("STATEFRAME_CEILING", str(CEILING))
+    _bind_request_byte_limits(monkeypatch)
     import kernel_request_kind
 
     monkeypatch.setattr(kernel_request_kind, "guard_physical_send", lambda *a, **k: None)
@@ -81,3 +99,19 @@ def test_tokenizerless_floor_under_ceiling_is_silent(
     assert requests
     assert not _events(events, EVENT)
     assert _events(events, "working_set_capacity")[-1]["prompt_tokens"] <= CEILING
+
+
+def test_tokenizerless_floor_dispatches_after_another_test_fixed_a_smaller_byte_limit(
+        tmp_path, monkeypatch, shipped_runtime_profile):
+    import kernel_request_budget as budget
+
+    # What a 65536-token test leaves behind when it imports the module first.
+    for name in ("ENDPOINT_MAX_REQUEST_BYTES", "HARD_MAX_REQUEST_BYTES"):
+        monkeypatch.setattr(budget, name, 82_026)
+    _o, events, requests, _c, _w = _run(
+        tmp_path, monkeypatch, context=262_144, source_bytes=270_000)
+
+    assert requests, [(e.get("kind"), e.get("reason_code")) for e in events]
+    exceeded, = _events(events, EVENT)
+    assert exceeded["measurement_method"] == "calibrated_bytes"
+    assert budget.HARD_MAX_REQUEST_BYTES > 82_026
