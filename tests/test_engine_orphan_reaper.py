@@ -100,23 +100,31 @@ def test_orphan_churn_never_exhausts_rlimit_nproc():
         if os.geteuid() == 0:
             print("SKIP root ignores RLIMIT_NPROC")
             os._exit(0)
-        uid = os.getuid()
-        tasks = 0
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f"/proc/{entry}/status") as handle:
-                    status = dict(line.split(":", 1) for line in handle if ":" in line)
-            except OSError:
-                continue
-            if int(status["Uid"].split()[1]) == uid:
-                tasks += int(status.get("Threads", "1"))
         soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
-        limit = tasks + 96
+
+        def fork_ok(cap):
+            # The kernel counts tasks per user namespace, so measure the live count by probing.
+            resource.setrlimit(resource.RLIMIT_NPROC, (cap, hard))
+            try:
+                pid = os.fork()
+            except BlockingIOError:
+                return False
+            finally:
+                resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+            if pid == 0:
+                os._exit(0)
+            os.waitpid(pid, 0)
+            return True
+
+        low, high = 1, 1 << 20
+        while low < high:
+            middle = (low + high) // 2
+            low, high = (low, middle) if fork_ok(middle) else (middle + 1, high)
+        limit = low + 96
         if hard != resource.RLIM_INFINITY and hard < limit:
             print("SKIP hard limit too low")
             os._exit(0)
+        print("LIMIT", limit)
         resource.setrlimit(resource.RLIMIT_NPROC, (limit, hard))
         for index in range(300):
             try:
