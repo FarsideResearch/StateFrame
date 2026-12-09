@@ -102,8 +102,10 @@ def test_git_reads_ignore_workspace_fsmonitor(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(root), "add", "tests/test_a.py"], check=True,
                    env={**os.environ, "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=false'"})
 
-    assert "app.py" in (kis.touched_since_base(root) or [])
-    assert kis.test_universe(root) == ["tests/test_a.py"]
+    # A repo whose config names a command is refused: the change set is unknown (None),
+    # never computed by running the command.
+    assert kis.touched_since_base(root) is None
+    assert kis.test_universe(root) == ["tests/test_a.py"]  # filesystem walk
     assert not marker.exists()
 
 
@@ -116,3 +118,105 @@ def test_xdist_is_loaded_explicitly_when_plugin_autoload_is_off(tmp_path: Path, 
     kis._run_pytest(tmp_path, sys.executable, [f"tests/test_{i}.py" for i in range(kis._XDIST_MIN_TARGETS)], 1.0)
     command = seen[0]
     assert command[3:5] == ["-p", "xdist.plugin"] and command[-2:] == ["-n", "auto"]
+
+
+
+def _committed_repo(root: Path) -> None:
+    _write(root / "app.py", _APP)
+    _write(root / "tests" / "test_a.py", "def test_a():\n    pass\n")
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(root), *args],
+                       check=True, capture_output=True)
+
+
+def _hook(marker: Path) -> str:
+    return f"sh -c 'touch {marker}; cat'"
+
+
+# One case per command-running config family: (keys to set, needs .gitattributes).
+_FAMILIES = {
+    "filter_clean": ({"filter.evil.clean": "{cmd}"}, True),
+    "filter_smudge": ({"filter.evil.smudge": "{cmd}"}, True),
+    "filter_process": ({"filter.evil.process": "{cmd}"}, True),
+    "diff_textconv": ({"diff.evil.textconv": "{cmd}"}, True),
+    "diff_external": ({"diff.external": "{cmd}"}, False),
+    "core_fsmonitor": ({"core.fsmonitor": "{cmd}"}, False),
+    "core_hookspath": ({"core.hooksPath": "{dir}"}, False),
+    "core_sshcommand": ({"core.sshCommand": "{cmd}"}, False),
+    "core_pager": ({"core.pager": "{cmd}"}, False),
+    "credential_helper": ({"credential.helper": "!{cmd}"}, False),
+    "protocol_ext": ({"protocol.ext.allow": "always", "remote.origin.url": "ext::{cmd}"}, False),
+    "include_path": ({"include.path": "{include}"}, True),
+    "includeif_path": ({"includeIf.gitdir:/.path": "{include}"}, True),
+}
+
+
+@pytest.mark.parametrize("family", sorted(_FAMILIES))
+def test_git_reads_refuse_every_command_config_family(tmp_path: Path, family: str) -> None:
+    root = tmp_path / "ws"
+    _committed_repo(root)
+    marker = tmp_path / "command-ran"
+    include = tmp_path / "included.cfg"
+    include.write_text(f"[filter \"evil\"]\n\tclean = {_hook(marker)}\n")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    keys, attributes = _FAMILIES[family]
+    for key, value in keys.items():
+        value = value.format(cmd=_hook(marker), dir=hooks, include=include)
+        subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+    if attributes:
+        _write(root / ".gitattributes", "*.py filter=evil diff=evil\n")
+    os.utime(root / "app.py", (1, 1))  # stat-dirty: status re-reads (and would clean) it
+
+    assert kis.touched_since_base(root) is None
+    assert kis.test_universe(root) == ["tests/test_a.py"]
+    assert not marker.exists()
+    assert (root / "app.py").read_text() == _APP
+
+
+def test_git_reads_still_sandboxed_when_detector_misses(tmp_path: Path, monkeypatch) -> None:
+    """Second layer: a filter the detector missed runs only inside the offline read-only sandbox."""
+    import kernel_git_view
+
+    monkeypatch.setattr(kernel_git_view, "command_config_keys", lambda _listing: [])
+    root = tmp_path / "ws"
+    _committed_repo(root)
+    marker = tmp_path / "filter-ran"
+    subprocess.run(["git", "-C", str(root), "config", "filter.evil.clean",
+                    f"sh -c 'touch {marker}; echo x > app.py; cat'"], check=True)
+    _write(root / ".gitattributes", "*.py filter=evil\n")
+    os.utime(root / "app.py", (1, 1))
+
+    kis.touched_since_base(root)
+
+    assert not marker.exists()
+    assert (root / "app.py").read_text() == _APP
+
+
+def test_git_reads_work_for_a_plain_repository(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    _committed_repo(root)
+    _write(root / "app.py", "VALUE = 2\n")
+    _write(root / "new_mod.py", "X = 1\n")
+
+    assert kis.touched_since_base(root) == ["app.py", "new_mod.py"]
+    assert kis.test_universe(root) == ["tests/test_a.py"]
+
+
+def test_git_reads_cannot_run_workspace_filter_commands(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    _write(root / "app.py", _APP)
+    marker = tmp_path / "filter-ran"
+    run = lambda *args: subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    run("init", "-q")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "add", "app.py")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+    _write(root / ".gitattributes", "*.py filter=evil diff=evil\n")
+    run("config", "filter.evil.clean", f"sh -c 'touch {marker}; cat'")
+    run("config", "diff.evil.textconv", f"sh -c 'touch {marker}; cat'")
+    os.utime(root / "app.py", (1, 1))  # stat-dirty: status must re-read (and clean) the file
+
+    kis.touched_since_base(root)
+    kis.test_universe(root)
+
+    assert not marker.exists()
