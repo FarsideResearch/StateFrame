@@ -127,9 +127,15 @@ def _original_suite_receipt(root_path, executable, timeout_s, row):
         executable, "-m", "pytest", "tests", f"--ignore={_IGNORED_WITNESS_PATH}",
         "-p", "no:cacheprovider", "-q", "-rfE", "--no-header",
     ]
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if __package__:
+        from .kernel_sandbox_env import sandboxed_workspace_command
+    else:
+        from kernel_sandbox_env import sandboxed_workspace_command
     try:
+        # Read-only workspace sandbox + allowlisted env (no delivered-file writes, no network,
+        # no engine credentials). No sandbox -> no receipt; never run unsandboxed.
+        command, env = sandboxed_workspace_command(command, Path(root_path), os.environ,
+                                                   selected_python=executable)
         completed = subprocess.run(
             command,
             cwd=root_path,

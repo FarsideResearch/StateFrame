@@ -41,14 +41,14 @@ ALLOWLIST: dict[str, int] = {
     "kernel_execution_policy.py": 2,
     "kernel_final_delivery_import.py": 1,  # Launches the read-only sandbox argv built by isolated_command.
     "kernel_hook_driver.py": 1,
-    # Host-side impacted-suite checks: git index/root reads, git status, the xdist import probe, the impacted
-    # pytest run and touched-module imports run workspace code on the host, as in 0.12.0 (documented limitation).
+    # Impacted-suite checks: hardened git reads (ls-files, rev-parse, status), the xdist import probe, and the
+    # impacted pytest run and touched-module imports, which launch read-only sandbox argv (kernel_sandbox_env).
     "kernel_impacted_suite.py": 6,
     "kernel_mcp_driver.py": 1,
     "kernel_mutate_exec.py": 1,
     "kernel_mutate_store.py": 1,
     "kernel_mutate_sweep.py": 1,
-    "kernel_original_suite_receipt.py": 1,  # Host-side original-suite pytest run (documented limitation).
+    "kernel_original_suite_receipt.py": 1,  # Launches the read-only sandbox argv (kernel_sandbox_env).
     "kernel_read_first_suite.py": 1,  # Host-side pytest over the starter snapshot (documented limitation).
     "kernel_test_isolation.py": 3,
     "kernel_unit_policy.py": 4,
