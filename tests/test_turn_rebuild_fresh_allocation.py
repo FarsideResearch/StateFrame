@@ -127,6 +127,8 @@ def _run_live_turn(
     monkeypatch.setattr(react_repair, "MODEL", "scripted")
     monkeypatch.setattr(react_repair, "KEY", "")
     monkeypatch.setattr(react_repair, "MAX_STEPS", max_steps)
+    # Bind the worker dir like a real run: unbound, continuation workspaces default beside the engine.
+    monkeypatch.setattr(react_repair, "POC", run_dir / "worker")
     endpoint_size_module = importlib.import_module("kernel_endpoint_size")
     endpoint_size = endpoint_size_module.resolve_endpoint_size()
     legacy_endpoint_size = endpoint_size_module._legacy_endpoint_size(endpoint_size)

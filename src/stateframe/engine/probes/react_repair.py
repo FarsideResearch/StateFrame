@@ -106,6 +106,18 @@ def _results_dir() -> pathlib.Path:
         root = POC / "results"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _continuation_workspaces_dir() -> pathlib.Path:
+    """Parent of this worker's continuation workspaces (worker/continuation-workspaces).
+
+    Real runs rebind POC to the run's worker dir, which resume and checkpoint restore read back.
+    If POC is still the package engine dir (probe or test helper invoked without a run dir), use
+    a per-user temp dir so no workspace (repo checkout, allocation.json) lands under the package.
+    """
+    if POC == _PACKAGE_POC:
+        return pathlib.Path(tempfile.gettempdir()) / f"stateframe-continuation-{os.getuid()}"
+    return POC / "continuation-workspaces"
 logger = logging.getLogger(__name__)
 
 
@@ -10820,8 +10832,8 @@ def work(d, *, resume=None):
         from kernel_continuation_workspace import ContinuationWorkspace
         from kernel_measurement import digest
         continuation_workspace = (ContinuationWorkspace.create(
-            POC / "continuation-workspaces", task_digest=digest(d)) if resume is None else
-            resume.open_workspace(POC / "continuation-workspaces", task_digest=digest(d)))
+            _continuation_workspaces_dir(), task_digest=digest(d)) if resume is None else
+            resume.open_workspace(_continuation_workspaces_dir(), task_digest=digest(d)))
         sbox = continuation_workspace.directory
     else:
         sbox = pathlib.Path(tempfile.mkdtemp(prefix="react_"))

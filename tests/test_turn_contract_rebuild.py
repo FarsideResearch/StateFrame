@@ -84,6 +84,8 @@ def _run_live_turn(
     monkeypatch.setattr(runtime_type, "__init__", scoped_init)
     monkeypatch.setattr(runtime_type, "prepare", controlled_prepare)
     monkeypatch.setattr(react_repair, "MAX_STEPS", 1)
+    # Bind the worker dir like a real run: unbound, continuation workspaces default beside the engine.
+    monkeypatch.setattr(react_repair, "POC", run_dir / "worker")
 
     script = Script({
         "model": "scripted",
