@@ -7,7 +7,12 @@ from tools.digest_class_guard import scan_source, scan_tree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ALLOWLIST = {}
+ALLOWLIST = {
+    # Per-path SHA-256 map, not one concatenated tree digest. The only unframed value is a symlink's
+    # "link:" + target, which can equal a regular file holding those bytes at the same path; it only
+    # feeds the plateau progress signal (a missed change delays a stop, never ships bytes).
+    "stateframe/engine/kernel_plateau_stop.py:file_hashes": "plateau progress signal; per-path digests",
+}
 
 # The ten digest-family sites proven to collide on 0.3.18; the guard must flag every one
 # of them on an unfixed tree (run against e19c325 in the release evidence).
