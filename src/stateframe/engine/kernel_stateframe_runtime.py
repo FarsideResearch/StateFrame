@@ -7286,9 +7286,13 @@ class StateFrameRuntime:
         return os.environ.get("STATEFRAME_TURN_PANELS") == "on"
 
     def _decision_panel_authority(self) -> tuple[object, ...]:
+        from kernel_context_scope import scope_binding_value
+
+        # The tuple is hashed as canonical JSON: a bound scope projects to its stable grant text.
         return (
             str(getattr(self.owner, "sha", "") or self.owner.root),
-            getattr(self.journal, "config_hash", None), getattr(self, "context_scope", None),
+            getattr(self.journal, "config_hash", None),
+            scope_binding_value(getattr(self, "context_scope", None)),
             self.journal.manifest.get("environment_revision"),
             getattr(self.owner, "workspace_revision", None),
             getattr(self.owner, "current_step", None),
