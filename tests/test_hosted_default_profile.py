@@ -1,6 +1,8 @@
 """The default profile targets a hosted OpenAI-compatible model; the local profile stays selectable."""
 from __future__ import annotations
 
+import hashlib
+
 import json
 import socket
 import subprocess
@@ -265,3 +267,12 @@ def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
     assert {key: hosted[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN} == {
         key: profiles.load("r2hc3")[key] for key in SWITCHES_ADDED_AFTER_GATE_RUN}
     assert not set(SWITCHES_REMOVED_AFTER_GATE_RUN) & set(hosted)
+
+
+# The local profile is the "unchanged" profile local users rely on. Any edit to r2hc3.json must be
+# deliberate: update this pin in the same change and say why. Pinned at 0.12.8.
+LOCAL_PROFILE_SHA256 = "5e2dfe5237b8398bd5558c27272b2d79d0045df320a8e60d98bd92953e93b944"
+
+
+def test_local_profile_bytes_are_pinned():
+    assert hashlib.sha256((profiles.HERE / "r2hc3.json").read_bytes()).hexdigest() == LOCAL_PROFILE_SHA256
