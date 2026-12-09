@@ -32,6 +32,18 @@ from test_working_set_prepare import snapshot
 from tools.pinned_tree import pinned_tree
 
 
+def _resume_args(args):
+    """Resume reuses the run's recorded settings and takes no --profile."""
+    out, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--profile":
+            skip = True
+        else:
+            out.append(arg)
+    return out
+
 def _native_read(raw, **options):
     args = {"path": "wide.py", **options}
     page = deliver_source(raw, args["path"], 0, args=args)
@@ -523,7 +535,7 @@ def _run(tmp_path, sources, task, steps, *, budget=None, interrupt_at=None, engi
         if interrupt_at is not None:
             _interrupt(command, env, run, provider, timeout=timeout)
             command = [sys.executable, "-m", "stateframe", "resume", str(run),
-                       "--keep-checkpoints", *common]
+                       "--keep-checkpoints", *_resume_args(common)]
         output, error = _complete(command, env, run, timeout=timeout)
     finally:
         server.shutdown()

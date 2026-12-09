@@ -21,6 +21,18 @@ from test_byte_wall_no_stop import (
 )
 
 
+def _resume_args(args):
+    """Resume reuses the run's recorded settings and takes no --profile."""
+    out, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--profile":
+            skip = True
+        else:
+            out.append(arg)
+    return out
+
 def test_over_cap_read_quote_requires_exact_revision_and_keeps_other_replies():
     raw = ("value = " + repr("λ" * 3000) + "\n").encode()
     snapshot, _ = _native_read(raw)
@@ -277,7 +289,7 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
         if interrupt_at is not None:
             _interrupt(command, env, run, provider, timeout=timeout)
             command = [sys.executable, "-m", "stateframe", "resume", str(run),
-                       "--keep-checkpoints", *common]
+                       "--keep-checkpoints", *_resume_args(common)]
         output, error = _complete(command, env, run, timeout=timeout)
     finally:
         server.shutdown()
