@@ -313,18 +313,40 @@ def _store_receipt(cache_dir: Path | str, key: str, receipt: str) -> None:
 def _run_pytest(root: Path, executable: str, targets: list[str], budget_s: float) -> subprocess.CompletedProcess[str]:
     """Run pytest on `targets`. Raises TimeoutExpired / OSError for the caller to map."""
     command = build_command(executable, targets, xdist_available(executable))
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if "-n" in command and _plugin_autoload_off():
+        # Plugin autoload is off inside the sandbox unless the host declared installed
+        # plugins; load xdist explicitly so `-n auto` stays a valid argument.
+        command[3:3] = ["-p", "xdist.plugin"]
+    # Test code runs behind the read-only workspace sandbox with an allowlisted env: it
+    # cannot rewrite delivered files, reach the network, or read engine credentials.
+    # OSError when the sandbox cannot start (caller skips; never runs unsandboxed).
+    sandboxed, sandbox_env = _sandboxed(command, root, executable)
     return subprocess.run(
-        command,
+        sandboxed,
         cwd=root,
-        env=env,
+        env=sandbox_env,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         timeout=budget_s,
         check=False,
     )
+
+
+def _plugin_autoload_off() -> bool:
+    if __package__:
+        from .kernel_test_isolation import host_task_pytest_plugins
+    else:
+        from kernel_test_isolation import host_task_pytest_plugins
+    return host_task_pytest_plugins() != "installed"
+
+
+def _sandboxed(command: list[str], root: Path, executable: str) -> tuple[list[str], dict[str, str]]:
+    if __package__:
+        from .kernel_sandbox_env import sandboxed_workspace_command
+    else:
+        from kernel_sandbox_env import sandboxed_workspace_command
+    return sandboxed_workspace_command(command, root, os.environ, selected_python=executable)
 
 
 def _node_id(listed_line: str) -> str:
@@ -718,18 +740,8 @@ def _import_failure(root: Path, executable: str, dotted: str) -> str | None:
     a script-like module cannot rewrite the files being delivered. Raises OSError when the
     sandbox or interpreter cannot launch (the caller skips the check, never runs unsandboxed).
     """
-    from kernel_test_isolation import isolated_command
-
-    if not os.access(executable, os.X_OK):
-        raise FileNotFoundError(executable)
     code = f"import sys; sys.path[:0] = {_import_roots(root)!r}; import {dotted}"
-    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    try:
-        command, sandbox_env = isolated_command(
-            [executable, "-c", code], root, environment,
-            readonly_workspace=True, selected_python=executable)
-    except RuntimeError as error:
-        raise OSError(str(error)) from error
+    command, sandbox_env = _sandboxed([executable, "-c", code], root, executable)
     try:
         completed = subprocess.run(
             command,
