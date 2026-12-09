@@ -27,6 +27,7 @@ from .endpoint import CHAT_SUFFIX, EndpointError, normalize_base_url
 from .engine.kernel_parallel_admission import DirectorySnapshot
 from .engine.kernel_custom_tools import load_tool_files
 from .engine.kernel_parallel_records import UnitSpec
+from .engine.kernel_parallel_unit_accounting import LOG_TRUNCATION_FILE
 from .engine.kernel_tool_settings import ToolSettings, ToolSettingsError
 from .engine.kernel_exec_tracker import (ContainmentUnverified, Descendants, LaunchIdentity, ProcessIdentity,
                                           ProcessTable, capture_launch_identity,
@@ -1179,17 +1180,79 @@ class WorkerHandle:
             return code
 
 
+# Per-child engine.log cap: a chatty or looping child must not fill the disk. The
+# first HEAD and last TAIL bytes are kept; the middle is dropped and replaced by one
+# marker line. Profile-independent by design.
+LOG_HEAD_BYTES = 4 * 1024 * 1024
+LOG_TAIL_BYTES = 4 * 1024 * 1024
+
+
+def _truncation_marker(dropped: int) -> bytes:
+    return (f"[stateframe: subframe engine.log truncated: {dropped} bytes dropped "
+            f"(kept first {LOG_HEAD_BYTES} and last {LOG_TAIL_BYTES} bytes)]\n").encode("utf-8")
+
+
 def _pump_output(stream, path: Path, handle_ref: dict[str, WorkerHandle | None]) -> None:
+    """Copy child output to engine.log under the head+tail cap, always draining the pipe."""
+    from collections import deque
+
     handle = handle_ref.get("handle")
+    head_left = LOG_HEAD_BYTES
+    tail: deque[bytes] = deque()
+    tail_bytes = dropped = 0
+    log = None
     try:
-        with path.open("a", encoding="utf-8", errors="replace") as log:
-            for line in stream:
-                log.write(line)
-                log.flush()
-    except OSError as error:
+        try:
+            log = path.open("ab")
+        except OSError as error:
+            if handle is not None:
+                handle._log_error = f"{type(error).__name__}: {error}"
+        for line in stream:
+            data = line.encode(errors="replace")
+            if head_left:
+                kept, data = data[:head_left], data[head_left:]
+                head_left -= len(kept)
+                if log is not None:
+                    try:
+                        log.write(kept)
+                        log.flush()
+                    except OSError as error:
+                        if handle is not None:
+                            handle._log_error = f"{type(error).__name__}: {error}"
+                        log.close()
+                        log = None
+                if not data:
+                    continue
+            tail.append(data)
+            tail_bytes += len(data)
+            while tail_bytes > LOG_TAIL_BYTES:
+                excess = tail_bytes - LOG_TAIL_BYTES
+                first = tail[0]
+                if len(first) <= excess:
+                    tail.popleft()
+                    cut = len(first)
+                else:
+                    tail[0] = first[excess:]
+                    cut = excess
+                tail_bytes -= cut
+                dropped += cut
+        if log is not None:
+            if dropped:
+                log.write(_truncation_marker(dropped))
+            log.writelines(tail)
+            log.flush()
+        if dropped:
+            # The engine journals this receipt as parallel_unit_log_truncated at unit terminal.
+            receipt = {"schema": "stateframe-subframe-log-truncated/1", "dropped_bytes": dropped,
+                       "head_bytes": LOG_HEAD_BYTES, "tail_bytes": tail_bytes,
+                       "pid": handle.pid if handle is not None else None}
+            _write_json(path.parent / LOG_TRUNCATION_FILE, receipt)
+    except (OSError, WorkerPreparationError) as error:
         if handle is not None:
             handle._log_error = f"{type(error).__name__}: {error}"
     finally:
+        if log is not None:
+            log.close()
         stream.close()
 
 
