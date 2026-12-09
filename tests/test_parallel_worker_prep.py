@@ -38,8 +38,17 @@ from stateframe.parallel_worker import WorkerLaunchError, WorkerPreparationError
 
 
 _DEFAULT_ENGINE_TIMEOUT = 300
-_OFF_RELEASE_COMMIT = "39f73ee6960e582e079312afb5982fd07bf1c1b4"  # StateFrame 0.8.5
-_OFF_WIRE_PROFILE_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # StateFrame 0.10.9
+# PIN RULE: parallel-off parity compares against the release this tree derives from.
+# - At each release cut, move the pin (_OFF_RELEASE_VERSION/_COMMIT) to the release just cut
+#   and recapture tests/fixtures/parallel/off_wire_main_<sha>/ (see off_wire_capture.py).
+# - When an intended wire change lands between cuts, recapture in its own commit that names
+#   the change. Never relax the byte comparison instead.
+# test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
+# 6649f1a0 is the final 0.12.8 tree before its release commit; swap in the release sha.
+_OFF_RELEASE_VERSION = "0.12.8"
+_OFF_RELEASE_COMMIT = "6649f1a0537e58bc9449c9e01c31ab20a282cca9"  # StateFrame 0.12.8 (pre-release tree)
+_OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
+_OFF_WIRE_FIXTURE = "off_wire_main_6649f1a0"
 
 
 def _engine_timeout_seconds() -> int:
@@ -329,7 +338,7 @@ def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, tmp_pat
     assert len(captured) >= 3
     evidence = json.loads((tmp_path / "capture/evidence.json").read_bytes())
     assert evidence["checks"][0] == "FAIL" and evidence["checks"][-1] == "PASS"
-    fixture = root / "tests/fixtures/parallel/off_wire_main_b520a637"
+    fixture = root / "tests/fixtures/parallel" / _OFF_WIRE_FIXTURE
     for send, stage in enumerate(("initial", "failed-check", "applied-edit"), 1):
         name = f"{send:04}.request.json"
         raw = captured[name]
@@ -344,6 +353,44 @@ def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, tmp_pat
     assert "TESTS FAILED" in captured["0002.request.json"].decode()
     assert _has_applied_edit_in_frame(json.loads(captured["0003.request.json"]))
     assert bool(evidence["dispatch"]) == (mode == "2")
+
+
+def _release_tuple(version: str) -> tuple[int, int, int]:
+    major, minor, patch = (int(part) for part in version.split("."))
+    return major, minor, patch
+
+
+def test_off_release_pin_is_at_most_one_release_behind():
+    """The parity pin moves at every cut; a stale pin turns every intended change into a red."""
+    root = Path(__file__).resolve().parents[1]
+    current = re.search(r'^version = "([0-9.]+)"', (root / "pyproject.toml").read_text(), re.M)
+    assert current, "pyproject.toml has no version"
+    tree = _release_tuple(current.group(1))
+    pinned = _release_tuple(_OFF_RELEASE_VERSION)
+    # A tree between the pinned release's last commit and its release commit still carries
+    # the previous version number, so the pin may lead the tree by exactly one release.
+    assert pinned[:2] == tree[:2] and pinned[2] - tree[2] <= 1 or pinned <= tree, (
+        "the parity pin names a release more than one ahead of this tree")
+    behind = pinned < tree and (tree[0] != pinned[0] or tree[1] - pinned[1] > 1
+              or (tree[1] == pinned[1] and tree[2] - pinned[2] > 1)
+              or (tree[1] != pinned[1] and tree[2] > 0))
+    assert not behind, (
+        f"parallel-off parity pin {_OFF_RELEASE_VERSION} is more than one release behind "
+        f"{current.group(1)}: move _OFF_RELEASE_* to the previous release and recapture "
+        f"tests/fixtures/parallel/off_wire_main_<sha>/")
+    assert (root / "tests/fixtures/parallel" / _OFF_WIRE_FIXTURE).is_dir()
+    assert _OFF_WIRE_FIXTURE == f"off_wire_main_{_OFF_RELEASE_COMMIT[:8]}"
+    pinned_version = subprocess.run(
+        ["git", "-C", str(root), "show", f"{_OFF_RELEASE_COMMIT}:pyproject.toml"],
+        capture_output=True, text=True, check=False)
+    if pinned_version.returncode != 0:
+        pytest.skip("pinned release is not in this checkout's Git object store")
+    pinned_tree_version = re.search(r'^version = "([0-9.]+)"', pinned_version.stdout, re.M)
+    assert pinned_tree_version
+    pinned_tree = _release_tuple(pinned_tree_version.group(1))
+    assert pinned_tree == pinned or (pinned_tree[:2] == pinned[:2]
+                                     and pinned[2] - pinned_tree[2] == 1), (
+        "the pinned commit is not the named release or its final pre-release tree")
 
 
 def _assert_default_off_spec_parity(released: dict, candidate: dict,
@@ -383,7 +430,7 @@ def _assert_default_off_timed_mapping_parity(released: dict, candidate: dict,
         f"{_first_wire_component(released_without_seconds, candidate_without_seconds)}")
 
 
-# These intentional default-off summary fields postdate the 0.8.5 parity reference.
+# Intentional default-off summary fields the candidate may add over the pinned reference.
 _DEFAULT_OFF_CANDIDATE_ONLY_SUMMARY_KEYS = {
     "no_change": "StateFrame 0.9.6 FALSE-SUCCESS",
     "start_files_skipped": "StateFrame 0.9.4 START",
@@ -2028,7 +2075,7 @@ def _archive_off_release(root: Path, destination: Path) -> None:
                                   stdout=output, stderr=subprocess.PIPE, check=False,
                                   timeout=_scaled_test_timeout(120))
     assert archived.returncode == 0, (
-        f"Could not archive release 0.8.5 ({_OFF_RELEASE_COMMIT}) from the checkout's Git object store:\n"
+        f"Could not archive release {_OFF_RELEASE_VERSION} ({_OFF_RELEASE_COMMIT}) from the checkout's Git object store:\n"
         f"{archived.stderr.decode(errors='replace')}")
     with tarfile.open(archive) as source:
         source.extractall(destination, filter="data")
