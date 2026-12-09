@@ -1458,6 +1458,7 @@ def _journal_state(obj) -> dict:
     # beside the authoritative journal records in a checkpoint.
     state.pop("_fl_writer_anchor", None)  # Process-local verified prefix and native hash state.
     state.pop("_replay_index", None)  # Process-local proof of a verified prefix.
+    state.pop("_dead_subscribers", None)  # Process-local reaping queue.
     state.pop("_records_since_cache", None)
     state.pop("_records_since_cache_bytes", None)
     path = getattr(obj, "path", None)

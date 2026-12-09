@@ -22,6 +22,7 @@ import threading
 import time
 import tokenize
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -789,6 +790,26 @@ class _ReplayBlobCache(OrderedDict):
             self.bytes -= removed[0]
 
 
+class _WeakObserver:
+    """Journal-side handle on a bound observer that must not keep its owner alive.
+
+    A per-request meter subscribes once per request; a strong reference would pin
+    every meter, and its fanout cost, for the whole run. Delivery to a collected
+    owner is a no-op and its subscription is reaped at the next journal boundary.
+    """
+
+    __slots__ = ("owner", "method")
+
+    def __init__(self, owner: weakref.ref, method: str) -> None:
+        self.owner = owner
+        self.method = method
+
+    def __call__(self, record: dict) -> None:
+        owner = self.owner()
+        if owner is not None:
+            getattr(owner, self.method)(record)
+
+
 class _ReplayIndex:
     """Verified durable prefix of one writer plus a kind -> sequences map.
 
@@ -1342,9 +1363,15 @@ class ContinuationJournal(AuditJournal):
 
     def subscribe(self, name: str, observer: Callable[[dict], None], *,
                   kinds: Sequence[str] | None = None,
-                  advance_audit: Callable[[int], None] | None = None) -> None:
-        """Replay and attach an observer, with optional audit-only cursor updates."""
+                  advance_audit: Callable[[int], None] | None = None,
+                  weak: bool = False) -> None:
+        """Replay and attach an observer, with optional audit-only cursor updates.
+
+        ``weak`` holds a bound-method observer by weak reference: the subscription
+        ends when its owner is collected, so short-lived observers cannot pile up.
+        """
         with self.ownership():
+            self._reap_dead_subscribers()
             if self._notifying or not name or name in self._subscribers or not callable(observer):
                 raise JournalError("invalid or already attached projection")
             if advance_audit is not None and not callable(advance_audit):
@@ -1473,6 +1500,12 @@ class ContinuationJournal(AuditJournal):
                     # publication advances the cursor for every durable row.
                     self._subscriber_cursors[name] = final_cursor
                 self._subscribers[name] = observer
+                if weak:
+                    owner = getattr(observer, "__self__", None)
+                    if owner is not None:
+                        self._subscribers[name] = _WeakObserver(
+                            weakref.ref(owner), observer.__func__.__name__)
+                        weakref.finalize(owner, self._queue_dead_subscriber, name).atexit = False
                 if advance_audit is not None:
                     self._subscriber_audit_advance[name] = advance_audit
                 self._subscriber_kinds[name] = selected
@@ -1491,6 +1524,32 @@ class ContinuationJournal(AuditJournal):
                         interruption.add_note(
                             f"Observer failure reporting failed ({type(report_error).__name__})")
             self._report_observer_failures()
+
+    def _queue_dead_subscriber(self, name: str) -> None:
+        """Collector hook: only records the name; the dicts change at a safe boundary."""
+        self.__dict__.setdefault("_dead_subscribers", set()).add(name)
+
+    def _reap_dead_subscribers(self) -> None:
+        dead = self.__dict__.get("_dead_subscribers")
+        while dead:
+            self._drop_subscriber(dead.pop())
+
+    def _drop_subscriber(self, name: str) -> None:
+        for table in (self._subscribers, self._subscriber_audit_advance, self._subscriber_kinds,
+                      self._subscriber_cursors, self._subscriber_cursor_kinds):
+            table.pop(name, None)
+
+    def unsubscribe(self, name: str) -> None:
+        """Detach an observer; a later subscribe under the same name replays from its filter."""
+        with self.ownership():
+            if self._notifying:
+                raise JournalError("cannot unsubscribe while publishing")
+            self._drop_subscriber(name)
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            self._reap_dead_subscribers()
+            return len(self._subscribers)
 
     def subscriber_cursor(self, name: str) -> int:
         with self._lock:
@@ -2848,6 +2907,7 @@ class ContinuationJournal(AuditJournal):
                         "generated_artifacts", generated.observe, record,
                         on_unobserved=generated.mark_unobserved)
             with self.host_spans.measure("subscriber_fanout", sequence=record["sequence"]):
+                self._reap_dead_subscribers()
                 for name, observer in self._subscribers.items():
                     if self._subscriber_cursors.get(name, 0) != record["sequence"] - 1:
                         raise JournalError("subscriber sequence gap")

@@ -243,3 +243,55 @@ def test_attach_time_report(tmp_path, capsys):
             print(f"\nattach rows={journal._sequence} first={timings[0]:.4f}s "
                   f"median={sorted(timings)[len(timings) // 2]:.4f}s last={timings[-1]:.4f}s")
     assert journals.ContinuationJournal is ContinuationJournal
+
+
+def test_per_request_meters_do_not_accumulate_as_subscribers(tmp_path):
+    import gc
+
+    with ContinuationJournal(tmp_path, "leak", {}) as journal:
+        counts = []
+        for index in range(30):
+            _request_round(journal, index)
+            meter = _fresh_meter()
+            meter.attach_journal(journal)
+            counts.append(journal.subscriber_count())
+            del meter
+            gc.collect()
+        assert max(counts) <= 2
+        assert journal.subscriber_count() == 0
+        # A live meter still observes rows appended after earlier meters were reaped.
+        live = _fresh_meter()
+        live.attach_journal(journal)
+        journal.emit("request_diet_applied", request_id="tail", request_bytes_after=123)
+        assert live._pending_bytes.get("tail") == 123
+
+
+def test_weak_subscription_does_not_keep_its_owner_alive(tmp_path):
+    import gc
+    import weakref
+
+    class Owner:
+        def observe(self, row):
+            pass
+
+    with ContinuationJournal(tmp_path, "weak", {}) as journal:
+        owner = Owner()
+        journal.subscribe("owner", owner.observe, kinds=("tick",), weak=True)
+        ref = weakref.ref(owner)
+        del owner
+        gc.collect()
+        assert ref() is None
+        journal.emit("tick")  # delivery to a collected owner is a no-op
+        assert journal.subscriber_count() == 0
+        assert journal.subscriber_cursor("owner") == 0
+
+
+def test_unsubscribe_forgets_the_name_so_it_replays_again(tmp_path):
+    with ContinuationJournal(tmp_path, "unsub", {}) as journal:
+        journal.emit("tick", n=1)
+        first, again = [], []
+        journal.subscribe("name", first.append, kinds=("tick",))
+        journal.unsubscribe("name")
+        assert journal.subscriber_count() == 0
+        journal.subscribe("name", again.append, kinds=("tick",))
+        assert [r["n"] for r in first] == [r["n"] for r in again] == [1]
