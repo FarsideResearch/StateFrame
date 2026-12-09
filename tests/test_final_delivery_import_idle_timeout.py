@@ -202,17 +202,19 @@ def test_slow_collection_that_keeps_progressing_passes_under_a_small_idle_window
 def test_hung_collection_times_out_on_the_idle_window_naming_the_file(
         tmp_path, monkeypatch, direct_child):
     runtime, _root = _collect_tree(tmp_path, {
-        "test_hung.py": "import time\ntime.sleep(60)\n\ndef test_ok():\n    assert True\n"})
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
+        "test_hung.py": "import time\ntime.sleep(300)\n\ndef test_ok():\n    assert True\n"})
+    # The idle window also covers interpreter and pytest start-up before the first collector
+    # reports, so it must comfortably exceed a loaded host's start-up to name the hung file.
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "10")
 
     started = time.monotonic()
     outcome = final_delivery._run_product_check(runtime)
 
-    assert time.monotonic() - started < 30
+    assert time.monotonic() - started < 120
     collect = outcome["checks"]["collect"]
     assert collect["status"] == "timeout", outcome
     assert collect["reason"] == "no_progress", outcome
-    assert collect["summary"] == "collection of tests/test_hung.py made no progress for 2 s"
+    assert collect["summary"] == "collection of tests/test_hung.py made no progress for 10 s"
     [event] = _events(runtime, "final_delivery_import_timeout")
     assert event["phase"] == "collect"
-    assert event["idle_budget_s"] == 2.0
+    assert event["idle_budget_s"] == 10.0
