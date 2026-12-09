@@ -267,7 +267,8 @@ class RunVitalsAccumulator:
             if isinstance(accounting, Mapping):
                 self._observe_response_accounting(accounting, record.get("response"))
 
-        elif kind == "degeneration_detected":
+        elif kind in {"degeneration_detected", "transport_error"}:
+            # A discarded reply (degenerate, or cut by a transport failure) was still billed.
             accounting = record.get("accounting")
             if isinstance(accounting, Mapping) and "usage_sources" in accounting:
                 self._accounted_discards += 1

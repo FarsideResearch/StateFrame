@@ -133,7 +133,9 @@ def test_connection_drop_cannot_retry_past_run_deadline(monkeypatch, tmp_path):
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize("partial_body,status", [(True, 200), (False, 400)])
+# A truncated body (IncompleteRead) is now a retryable wire failure: see
+# test_transport_retry_classes.py.  A 400 stays terminal.
+@pytest.mark.parametrize("partial_body,status", [(False, 400)])
 def test_response_bytes_and_http_400_are_never_retried(
         monkeypatch, tmp_path, partial_body, status):
     monkeypatch.setenv("STATEFRAME_TRANSPORT_MAX_ATTEMPTS", "3")

@@ -4777,7 +4777,9 @@ def _journal_usage_sends(run: Path) -> list[dict[str, object]]:
                 accounting = event.get("accounting")
                 accounting = accounting if isinstance(accounting, dict) else {}
                 if event.get("kind") != "response_received" and not (
-                        event.get("kind") == "degeneration_detected" and "usage_sources" in accounting):
+                        event.get("kind") in {"degeneration_detected", "transport_error"}
+                        and event.get("discarded_response") is True
+                        and "usage_sources" in accounting):
                     continue
                 response = event.get("response")
                 response = {"usage": accounting.get("raw_usage"), "timings": accounting.get("raw_timings"),

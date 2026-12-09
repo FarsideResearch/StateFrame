@@ -11,10 +11,12 @@ import functools
 import hashlib
 import heapq
 import http.client
+import ssl
 import json
 import math
 import os
 import platform
+import random
 import stat
 import tempfile
 import threading
@@ -2870,6 +2872,40 @@ def _tool_call_truncation_marker(
     return marker, max_tokens
 
 
+_TLS_TRANSIENT_TYPES = frozenset({
+    "SSLError", "SSLEOFError", "SSLZeroReturnError", "SSLSyscallError"})
+_CONNECTION_TRANSIENT_TYPES = frozenset({
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "RemoteDisconnected"})
+_TLS_PERMANENT_MARKERS = ("certificate verify failed", "certificate_verify_failed",
+                          "hostname mismatch", "wrong version number")
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504})
+
+
+def _wire_failure_class(exc: BaseException, *, http_status: int | None,
+                           error_type: str) -> str | None:
+    """Name the transient wire-level failure class, or None when it is not one.
+
+    These failures say nothing about the model or the request, and resending the same
+    chat completion is safe for correctness, so they retry even after response bytes
+    arrived. Certificate failures are deterministic and never retry.
+    """
+    if http_status is not None:
+        return f"http_{http_status}" if http_status in _TRANSIENT_HTTP_STATUSES else None
+    if isinstance(exc, ssl.SSLCertVerificationError) or error_type in {
+            "SSLCertVerificationError", "CertificateError"}:
+        return None
+    if isinstance(exc, ssl.SSLError) or error_type in _TLS_TRANSIENT_TYPES:
+        detail = f"{exc} {getattr(exc, 'error_detail', '') or ''}".casefold()
+        return None if any(m in detail for m in _TLS_PERMANENT_MARKERS) else "tls_record"
+    if (isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                         http.client.RemoteDisconnected))
+            or error_type in _CONNECTION_TRANSIENT_TYPES):
+        return "connection_reset"
+    if isinstance(exc, http.client.IncompleteRead) or error_type == "IncompleteRead":
+        return "incomplete_read"
+    return None
+
+
 def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
                          http_status: int | None, relay_error: str | None,
                          error_type: str, transport_class: str | None = None,
@@ -2888,7 +2924,11 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return False
     if (http_status is None
             and getattr(exc, "response_bytes_received", False) is True):
-        return False
+        # Mid-stream: only a named transient wire failure may resend.  Its partial reply is
+        # discarded by the retry loop (never journaled as a reply, never delivered), so the
+        # resend cannot double-deliver; anything unclassified stays terminal.
+        return _wire_failure_class(
+            exc, http_status=None, error_type=error_type) is not None
     if (http_status is None
             and getattr(exc, "pre_response_failure", False) is True):
         return True
@@ -2901,6 +2941,11 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return True
     if http_status == 502 and relay_error == "upstream_timeout":
         return True
+    if http_status == 408 and relay_error != "downstream_disconnect":
+        # A request timeout means the server never began the work, so the resend is safe at
+        # any elapsed time.  Gateway 5xx keep the fast-only rule below: a slow one may have
+        # run a long generation upstream, and resending would silently double that spend.
+        return True
     if http_status in {500, 502, 503, 504}:
         # Only a FAST 5xx is a provable transient blip.  A slow one may have done
         # the work upstream, so resending is ambiguous; it stays terminal.
@@ -2912,10 +2957,24 @@ def _transport_retryable(exc: BaseException, *, elapsed_ns: int,
         return False
     return (
         relay_error == "upstream_reset"
-        or error_type in {"ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
-                          "RemoteDisconnected"}
-        or isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+        or _wire_failure_class(exc, http_status=None, error_type=error_type) is not None
     )
+
+
+_RETRY_AFTER_GATEWAY_STATUSES = frozenset({408, 502, 503, 504})
+
+
+def _discarded_attempt_accounting(capture: object, partial_usage: object) -> dict[str, object]:
+    """Journal fields that keep a discarded attempt's reported usage in the spend totals."""
+    if not isinstance(partial_usage, Mapping) or not partial_usage:
+        return {}
+    from kernel_prompt_accounting import usage_call_kind
+    accounting = backend_accounting(
+        {"usage": dict(partial_usage)}, call_kind=usage_call_kind(capture, None),
+        provider_usage=ProviderUsageObservation())
+    if "usage_sources" not in accounting:
+        return {}
+    return {"accounting": accounting, "discarded_response": True}
 
 
 TRANSPORT_MAX_ATTEMPTS_ENV = "STATEFRAME_TRANSPORT_MAX_ATTEMPTS"
@@ -4573,6 +4632,8 @@ class RequestCapture:
             except Exception as exc:
                 elapsed_ns = time.perf_counter_ns() - started
                 error_type, http_status, relay_error = _transport_metadata(exc)
+                transient_error_class = _wire_failure_class(
+                    exc, http_status=http_status, error_type=error_type)
                 from kernel_bounded_http import (
                     capacity_400_reason, transport_class as _classify_transport,
                 )
@@ -4617,6 +4678,8 @@ class RequestCapture:
                     author_attempt.budget.rate_limits = rate_limit_count
                     author_attempt.budget.deadline = deadline
                 retry_after_s = _retry_after_value(exc)
+                gateway_retry_after = (
+                    http_status in _RETRY_AFTER_GATEWAY_STATUSES and retry_after_s is not None)
                 quota_exhausted = rate_limited and _provider_quota_exhausted(server_error_body)
                 submission_state = "rejected" if rejected_429 else getattr(
                     exc, "submission_state", "unknown")
@@ -4649,6 +4712,15 @@ class RequestCapture:
                         and error_type == "TimeoutError"
                         and submission_state not in {"not_sent", "not_submitted"}):
                     # A timeout before response headers does not prove the POST was unsent.
+                    transient = False
+                if (provider_dialect == "openai-strict" and http_status is None
+                        and transient_error_class == "tls_record"
+                        and not response_bytes_received
+                        and getattr(exc, "pre_response_failure", False) is not True
+                        and submission_state not in {"not_sent", "not_submitted"}):
+                    # A strict (billed) provider may have accepted a POST whose TLS layer died
+                    # before any reply bytes; that ambiguity stays terminal.  Once reply bytes
+                    # arrived the send is known to have been accepted, so the resend is explicit.
                     transient = False
                 provider_http_error = (
                     not (model_format_failure or tool_call_truncated_by_limit)
@@ -4728,8 +4800,12 @@ class RequestCapture:
                 backoff_delay = (
                     0.0 if request_timed_out or relay_error == "relay_ttft_timeout" else
                     configured_backoff if configured_backoff is not None else
+                    # Exponential steps from the policy; ordinary transport failures are jittered so
+                    # concurrent runs hitting one upstream blip do not retry in lockstep (a
+                    # provider's 429 pacing stays exact).
                     POLICY.transport_delay(
                         rate_limit_count if rate_limited else max(1, ordinary_attempt_count))
+                    * (1.0 if rate_limited else random.uniform(0.75, 1.25))
                 )
                 delay = (
                     _ttft_retry_delay_seconds(int(ttft_retry_index))
@@ -4737,7 +4813,7 @@ class RequestCapture:
                 )
                 if rate_limited:
                     delay = max(backoff_delay, retry_after_s or 0.0)
-                elif http_status == 503 and transient and retry_after_s is not None:
+                elif gateway_retry_after and transient:
                     delay = max(backoff_delay, retry_after_s)
                 retry_deadline = deadline
                 if ttft_retry_deadline is not None:
@@ -4766,7 +4842,7 @@ class RequestCapture:
                     else retry_deadline - time.monotonic()
                 )
                 if (author_attempt is not None
-                        and (rate_limited or (http_status == 503 and retry_after_s is not None))):
+                        and (rate_limited or gateway_retry_after)):
                     # Each author capture makes one physical send. Carry the provider's
                     # wait and its budget into the next author round. The ordinary 5xx
                     # timing cutoff must not change the number of author attempts.
@@ -5025,6 +5101,10 @@ class RequestCapture:
                         "fact_owner": "HOST",
                         "dispatch": False,
                     })
+                # The partial reply is dropped, never journaled or delivered; only the usage the
+                # provider reported for this discarded attempt is kept so spend stays honest.
+                discarded_usage_fields = _discarded_attempt_accounting(
+                    self, getattr(exc, "partial_usage", None))
                 error = self.journal.emit(
                     "transport_error", request_id=self.request_id,
                     transport_attempt_id=sent["event_id"], step=self.step,
@@ -5055,7 +5135,11 @@ class RequestCapture:
                         "quota_exhausted": quota_exhausted}
                        if rate_limited else {}),
                     **({"retry_after_s": retry_after_s}
-                       if http_status == 503 and retry_after_s is not None else {}),
+                       if gateway_retry_after else {}),
+                    **({"error_class": transient_error_class}
+                       if transient_error_class is not None else {}),
+                    **({"backoff_s": delay} if retry_scheduled else {}),
+                    **discarded_usage_fields,
                     ttft_retry_index=ttft_retry_index,
                     ttft_retry_budget_seconds=ttft_retry_budget_limit,
                     cumulative_ttft_wait_seconds=cumulative_ttft_wait,
@@ -5168,6 +5252,9 @@ class RequestCapture:
                         http_status=http_status,
                         relay_error=relay_error,
                         retry_delay_seconds=delay,
+                        **({"error_class": transient_error_class}
+                           if transient_error_class is not None else {}),
+                        backoff_s=delay,
                         request_bytes=len(wire),
                         payload_hash="sha256:" + hashlib.sha256(wire).hexdigest(),
                         retry_budget=("output_reserve" if output_reserve_retry_scheduled else
@@ -5187,7 +5274,7 @@ class RequestCapture:
                     )
                     if capacity_retry_scheduled or output_reserve_retry_scheduled:
                         _wait_for_transport_retry(delay)
-                    elif rate_limited or (http_status == 503 and retry_after_s is not None):
+                    elif rate_limited or gateway_retry_after:
                         _wait_interruptibly(self, delay)
                     else:
                         time.sleep(delay)

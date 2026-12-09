@@ -91,7 +91,8 @@ class BoundedTransportError(ConnectionError):
                  error_detail: str | None = None,
                  pre_response_failure: bool = False,
                  response_bytes_received: bool = False,
-                 retry_after_s: float | None = None) -> None:
+                 retry_after_s: float | None = None,
+                 partial_usage: Mapping[str, object] | None = None) -> None:
         suffix = f" HTTP {http_status}" if http_status is not None else ""
         detail_suffix = f": {error_detail}" if error_detail else ""
         super().__init__(f"bounded HTTP child failed: {error_type}{suffix}{detail_suffix}")
@@ -104,6 +105,48 @@ class BoundedTransportError(ConnectionError):
         self.pre_response_failure = pre_response_failure
         self.response_bytes_received = response_bytes_received
         self.retry_after_s = retry_after_s
+        # Provider-reported usage seen in a reply that was then discarded (see salvage_partial_usage).
+        self.partial_usage = dict(partial_usage) if partial_usage else None
+
+
+_USAGE_INT_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_USAGE_COST_KEYS = ("cost", "estimated_cost")
+_USAGE_FIND = re.compile(rb'"usage"\s*:\s*\{')
+
+
+def salvage_partial_usage(partial: bytes) -> dict[str, object] | None:
+    """Return the numeric usage object of a truncated reply, if it arrived whole.
+
+    A failed attempt's content is discarded, but the provider already billed any usage it
+    reported. Only counters and cost survive; every other field is dropped.
+    """
+    if not isinstance(partial, (bytes, bytearray)) or not partial:
+        return None
+    raw = bytes(partial)
+    matches = list(_USAGE_FIND.finditer(raw))
+    if not matches:
+        return None
+    start = matches[-1].end() - 1
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(raw[start:].decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    kept: dict[str, object] = {}
+    for name in _USAGE_INT_KEYS:
+        if type(parsed.get(name)) is int and parsed[name] >= 0:
+            kept[name] = parsed[name]
+    for name in _USAGE_COST_KEYS:
+        value = parsed.get(name)
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            kept[name] = value
+    for outer, inner in (("prompt_tokens_details", "cached_tokens"),
+                         ("completion_tokens_details", "reasoning_tokens")):
+        detail = parsed.get(outer)
+        if isinstance(detail, dict) and type(detail.get(inner)) is int and detail[inner] >= 0:
+            kept[outer] = {inner: detail[inner]}
+    return kept or None
 
 
 SERVER_ERROR_BYTES = 2048
@@ -216,6 +259,8 @@ def transport_class(http_status: int | None, server_error: str | None = None,
     if any(marker in text for marker in _CAPACITY_MARKERS) or http_status in {413, 429, 503}:
         return "capacity"
     if http_status is None:
+        return "upstream"
+    if http_status == 408:
         return "upstream"
     if 400 <= http_status < 500:
         return "contract"
@@ -976,6 +1021,9 @@ def _child_transport_error(diagnostic: bytes, key: str, endpoint: str) -> Except
         pre_response_failure=failure.get("pre_response_failure") is True,
         response_bytes_received=failure.get("response_bytes_received") is True,
         retry_after_s=retry_after_s,
+        partial_usage=salvage_partial_usage(
+            json.dumps({"usage": failure["partial_usage"]}).encode())
+        if isinstance(failure.get("partial_usage"), dict) else None,
     )
 
 
@@ -1559,6 +1607,24 @@ def _read_response_body(
         raise TypeError("bounded HTTP response has no readable body stream")
 
     data = bytearray()
+    try:
+        return _read_body_loop(
+            reader, read_once, tracker, data, deadline=deadline,
+            socket_timeout=socket_timeout, max_bytes=max_bytes)
+    except Exception as error:
+        # The partial content is dropped by the caller's retry; its reported usage is not.
+        usage = salvage_partial_usage(bytes(data))
+        if usage is not None and getattr(error, "partial_usage", None) is None:
+            try:
+                error.partial_usage = usage
+            except AttributeError:
+                pass
+        raise
+
+
+def _read_body_loop(
+        reader: object, read_once: Callable[..., bytes], tracker: _AbortiveConnectionTracker,
+        data: bytearray, *, deadline: float, socket_timeout: float, max_bytes: int) -> bytes:
     # Last progress + socket_timeout (the idle bound); None until the first byte arrives.
     idle_bound: float | None = None
     while len(data) <= max_bytes:
@@ -1809,6 +1875,9 @@ if __name__ == "__main__":
                                      "response_bytes_received": getattr(
                                          error, "response_bytes_received", False) is True,
                                      "retry_after_s": retry_after_s,
+                                     **({"partial_usage": error.partial_usage}
+                                        if isinstance(getattr(error, "partial_usage", None), dict)
+                                        else {}),
                                      **({"redirect_target_host": redirect_target_host}
                                         if type(redirect_target_host) is str else {}),
                                       **({"bytes_sent": error.bytes_sent,
