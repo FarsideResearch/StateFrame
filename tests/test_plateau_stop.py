@@ -554,8 +554,229 @@ def test_an_undispatched_prepared_request_may_name_the_plateau_stop():
 def test_restart_classification_covers_every_event():
     from kernel_continuation_restart import DOCUMENTED_REJECT, SAFE_TAIL
 
-    for kind in (ps.STOP_EVENT, ps.WINDOW_EVENT, ps.ERROR_EVENT):
+    for kind in (ps.STOP_EVENT, ps.WINDOW_EVENT, ps.ERROR_EVENT, ps.DEFERRED_EVENT):
         assert kind in SAFE_TAIL and kind not in DOCUMENTED_REJECT
+
+
+# --- pending side work defers the stop ---------------------------------------------------------
+
+class _FakeWorker:
+    """The two Worker surfaces the side-work reader looks at."""
+
+    def __init__(self, *, alive=False, queued=0):
+        import queue
+
+        self.release = threading.Event()
+        self.thread = threading.Thread(target=self.release.wait, daemon=True) if alive else None
+        if self.thread is not None:
+            self.thread.start()
+        self.ready = queue.SimpleQueue()
+        for item in range(queued):
+            self.ready.put(item)
+
+    def finish(self):
+        self.release.set()
+        if self.thread is not None:
+            self.thread.join(timeout=scaled(5))
+
+
+def _testmaker_runtime(worker, **fields):
+    run = SimpleNamespace(worker=worker) if worker is not None else None
+    return _runtime(_testmaker_run=run, **fields)
+
+
+def _boundaries(runtime, root, first, last):
+    """Run check() at each boundary; return [(count, stopped)] until the first stop."""
+    seen = []
+    for count in range(first, last + 1):
+        if count:
+            _answer(runtime, count)
+        seen.append((count, ps.check(runtime, root)))
+        if seen[-1][1]:
+            break
+    return seen
+
+
+def _deferred(runtime):
+    return [e for e in runtime.journal.events if e["kind"] == ps.DEFERRED_EVENT]
+
+
+def test_a_slow_testmaker_defers_the_stop_until_it_resolves(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "4")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    worker = _FakeWorker(alive=True)
+    runtime = _testmaker_runtime(worker)
+    runtime.test_receipts.append(_receipt("v", "PASS"))  # armed
+    try:
+        seen = _boundaries(runtime, root, 0, 8)
+        assert not any(stopped for _, stopped in seen) and runtime.system_outcome is None
+        assert not [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
+        (event,) = _deferred(runtime)
+        assert event["pending"] == ["testmaker"] and event["dispatch"] is False
+        assert event["producer"] == ps.PRODUCER and event["request_index"] == 5
+    finally:
+        worker.finish()
+    # Resolved: the unchanged window fires at the very next boundary with the normal fields.
+    _answer(runtime, 9)
+    assert ps.check(runtime, root) is True
+    (stop,) = [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
+    assert {k: stop[k] for k in ("request_index", "last_product_change_req",
+                                 "last_new_red_req", "n_window")} == {
+        "request_index": 10, "last_product_change_req": 0, "last_new_red_req": 0, "n_window": 4}
+    assert runtime.system_outcome == "stalled" and runtime._plateau_stopped is True
+    assert len(_deferred(runtime)) == 1
+
+
+def test_undelivered_testmaker_results_in_the_ready_queue_still_defer(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "2")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    worker = _FakeWorker(alive=False, queued=1)  # thread done, Completed not yet drained
+    runtime = _testmaker_runtime(worker)
+    assert not any(stopped for _, stopped in _boundaries(runtime, root, 0, 5))
+    assert _deferred(runtime)[0]["pending"] == ["testmaker"]
+    worker.ready.get_nowait()
+    _answer(runtime, 6)
+    assert ps.check(runtime, root) is True
+
+
+def test_a_finished_idle_testmaker_does_not_defer(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "2")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    for worker in (_FakeWorker(), None):
+        runtime = _testmaker_runtime(worker)
+        seen = _boundaries(runtime, root, 0, 5)
+        assert seen[-1] == (2, True) and not _deferred(runtime)
+
+
+def test_deferred_is_journaled_only_when_the_pending_set_changes(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "2")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    worker = _FakeWorker(alive=True)
+    runtime = _testmaker_runtime(worker)
+    try:
+        _boundaries(runtime, root, 0, 10)
+        assert len(_deferred(runtime)) == 1
+        monkeypatch.setattr("kernel_side_work.pending_side_work",
+                            lambda *_a, **_k: ("testmaker", "witness_authoring"))
+        _boundaries(runtime, root, 11, 13)
+        assert [e["pending"] for e in _deferred(runtime)] == [
+            ["testmaker"], ["testmaker", "witness_authoring"]]
+    finally:
+        worker.finish()
+
+
+def test_pending_witness_authoring_defers_the_stop(on, monkeypatch, tmp_path):
+    import kernel_blind_witness as witness
+
+    monkeypatch.setenv(ps.WINDOW_ENV, "3")
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    pending = ["O1"]
+    monkeypatch.setattr(witness, "pending_witness_ids", lambda schedule, **_k: list(pending))
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    runtime = _runtime(_blind_witness_state={"author_schedule": {"content_sha256": "c0"}})
+    seen = _boundaries(runtime, root, 0, 7)
+    assert not any(stopped for _, stopped in seen)
+    (event,) = _deferred(runtime)
+    assert event["pending"] == ["witness_authoring"]
+    pending.clear()
+    _answer(runtime, 8)
+    assert ps.check(runtime, root) is True
+    (stop,) = [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
+    assert stop["request_index"] == 9 and stop["n_window"] == 3
+
+
+def test_a_broken_side_work_reader_fails_open_and_says_so_once(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "2")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+
+    class Exploding:
+        @property
+        def thread(self):
+            raise RuntimeError("boom")
+
+    runtime = _testmaker_runtime(Exploding())
+    seen = _boundaries(runtime, root, 0, 6)
+    assert seen[-1] == (2, True) and not _deferred(runtime)
+    errors = [e for e in runtime.journal.events if e["kind"] == ps.ERROR_EVENT]
+    assert len(errors) == 1 and errors[0]["error_type"] == "RuntimeError"
+
+
+def test_a_reader_that_raises_outright_never_blocks_the_stop(on, monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.WINDOW_ENV, "2")
+    root = _tree(tmp_path / "w", {"a.py": "x"})
+    monkeypatch.setattr("kernel_side_work.pending_side_work",
+                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
+    runtime = _runtime()
+    seen = _boundaries(runtime, root, 0, 6)
+    assert seen[-1] == (2, True)
+    assert len([e for e in runtime.journal.events if e["kind"] == ps.ERROR_EVENT]) == 1
+
+
+# --- the side-work reader ----------------------------------------------------------------------
+
+def test_reader_testmaker_source():
+    from kernel_side_work import pending_side_work
+
+    assert pending_side_work(SimpleNamespace()) == ()
+    assert pending_side_work(_testmaker_runtime(None)) == ()
+    assert pending_side_work(_testmaker_runtime(_FakeWorker())) == ()
+    assert pending_side_work(_testmaker_runtime(SimpleNamespace(thread=None, ready=None))) == ()
+    queued = _FakeWorker(queued=2)
+    assert pending_side_work(_testmaker_runtime(queued)) == ("testmaker",)
+    alive = _FakeWorker(alive=True)
+    try:
+        assert pending_side_work(_testmaker_runtime(alive)) == ("testmaker",)
+    finally:
+        alive.finish()
+    assert pending_side_work(_testmaker_runtime(alive)) == ()
+
+
+def test_reader_witness_source(monkeypatch):
+    import kernel_blind_witness as witness
+    from kernel_side_work import pending_side_work
+
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    ids: list[str] = []
+    monkeypatch.setattr(witness, "pending_witness_ids", lambda schedule, **_k: list(ids))
+    runtime = _runtime(_blind_witness_state={"author_schedule": {"content_sha256": "mine"}})
+    assert pending_side_work(runtime) == ()
+    ids.append("O2")
+    assert pending_side_work(runtime) == ("witness_authoring",)
+    ids.clear()
+    # A live claim counts only when it belongs to this runtime's schedule.
+    other = ("/elsewhere", "theirs", ("g1",))
+    witness._ACTIVE_WITNESS_AUTHOR_CLAIMS[other] = object()
+    try:
+        assert pending_side_work(runtime) == ()
+        witness._ACTIVE_WITNESS_AUTHOR_CLAIMS[("/here", "mine", ("g1",))] = object()
+        assert pending_side_work(runtime) == ("witness_authoring",)
+    finally:
+        witness._ACTIVE_WITNESS_AUTHOR_CLAIMS.pop(("/here", "mine", ("g1",)), None)
+        witness._ACTIVE_WITNESS_AUTHOR_CLAIMS.pop(other, None)
+    # Disabled authoring never advances, so it must never hold a stop.
+    ids.append("O2")
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
+    assert pending_side_work(runtime) == ()
+    assert pending_side_work(_runtime(_blind_witness_state={})) == ()
+
+
+def test_reader_labels_are_sorted_and_each_source_fails_open_alone(monkeypatch):
+    import kernel_blind_witness as witness
+    import kernel_side_work as sw
+
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setattr(witness, "pending_witness_ids", lambda schedule, **_k: ["O1"])
+    worker = _FakeWorker(alive=True)
+    runtime = _testmaker_runtime(worker, _blind_witness_state={"author_schedule": {}})
+    try:
+        assert sw.pending_side_work(runtime) == ("testmaker", "witness_authoring")
+        monkeypatch.setattr(witness, "pending_witness_ids",
+                            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad schedule")))
+        errors = []
+        assert sw.pending_side_work(runtime, errors.append) == ("testmaker",)
+        assert [type(e).__name__ for e in errors] == ["ValueError"]
+    finally:
+        worker.finish()
 
 
 # --- live wiring: scripted provider ------------------------------------------------------------
