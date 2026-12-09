@@ -1,8 +1,8 @@
-"""Provider-span overhead: repeated final-wire checks of one unchanged send run once.
+"""Provider-span overhead: repeated final-wire checks of one unchanged send run once, audit intact.
 
-Every main send validated the same sealed request four times (provider entry, transport
-prologue, pre-send guard, post-submission guard) and parsed the same wire for string hygiene
-more than once. These tests pin the call counts, the fail-closed behavior, and byte parity.
+A main send validates its sealed request at several boundaries. A pass that succeeded is reused
+while nothing it depends on moved, and every reuse journals a compact record that points at the
+original assertion, so an auditor can prove each boundary was checked on every send.
 """
 from __future__ import annotations
 
@@ -16,20 +16,17 @@ import kernel_wire_string_hygiene as hygiene
 import pytest
 from kernel_request_seal import QualifiedRequest, RequestSealError
 
+CONTRACT = "sha256:contract-1"
+
 
 class Journal:
     def __init__(self):
         self.events: list[dict] = []
-        self.sequence = 10
-        self.generation = 3
 
     def emit(self, kind, **fields):
-        self.events.append({"kind": kind, **fields})
-        self.sequence += 1
-        return {"event_id": f"e{self.sequence}"}
-
-    def receipt_cursor(self):
-        return SimpleNamespace(sequence=self.sequence, generation=self.generation)
+        record = {"kind": kind, "sequence": len(self.events) + 1, **fields}
+        self.events.append(record)
+        return record
 
 
 def _wire(extra=""):
@@ -46,17 +43,23 @@ def _seal(wire=None, request_id="req-1"):
     return seal
 
 
-def _fixture(monkeypatch, mode, result=None):
-    monkeypatch.setenv(reuse.SWITCH, mode)
+def _fixture(*, asserts=True, result=None):
     journal = Journal()
     runtime = SimpleNamespace(journal=journal, current_request_id="req-1")
     capture = SimpleNamespace(journal=journal, request_id="req-1")
     calls = {"full": 0}
 
     def full():
+        """Stand in for a validation: it asserts the boundary contract like the real one."""
         calls["full"] += 1
         if isinstance(result, BaseException):
             raise result
+        if asserts:
+            record = journal.emit("provider_boundary_contract_asserted", request_id="req-1",
+                                  boundary=reuse.QUALIFIED_BOUNDARY, decision_digest=CONTRACT)
+            runtime._completion_owner_last_boundary_assertion = {
+                "request_id": "req-1", "boundary": reuse.QUALIFIED_BOUNDARY,
+                "decision_digest": CONTRACT, "sequence": record["sequence"]}
 
     return capture, runtime, journal, calls, full
 
@@ -65,44 +68,67 @@ def _run(seal, capture, runtime, body, full):
     reuse.validate_with_reuse(seal, capture, runtime, body, full)
 
 
-def test_mode_default_is_shadow_and_unknown_is_off(monkeypatch):
-    monkeypatch.delenv(reuse.SWITCH, raising=False)
-    assert reuse.mode() == "shadow"
-    monkeypatch.setenv(reuse.SWITCH, "bogus")
-    assert reuse.mode() == "off"
-    for value in ("off", "shadow", "on"):
-        monkeypatch.setenv(reuse.SWITCH, value)
-        assert reuse.mode() == value
-
-
-def test_off_always_runs_full_validation(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "off")
+def test_validation_runs_once_for_an_unchanged_send():
+    capture, runtime, _, calls, full = _fixture()
     seal, body = _seal(), json.loads(_wire())
-    for _ in range(4):
-        _run(seal, capture, runtime, body, full)
-    assert calls["full"] == 4
-
-
-def test_on_runs_full_validation_once_for_an_unchanged_send(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
-    seal, body = _seal(), json.loads(_wire())
-    for _ in range(4):
+    for _ in range(7):
         _run(seal, capture, runtime, body, full)
     assert calls["full"] == 1
-    assert capture._provider_validate_reuse_stats["reused"] == 3
+    assert capture._provider_validate_reuse_stats["reused"] == 6
 
 
-def test_audit_only_journal_records_do_not_force_revalidation(monkeypatch):
-    capture, runtime, journal, calls, full = _fixture(monkeypatch, "on")
+def test_every_reuse_journals_a_record_pointing_at_the_assertion():
+    capture, runtime, journal, _, full = _fixture()
+    seal, body = _seal(), json.loads(_wire())
+    for _ in range(3):
+        _run(seal, capture, runtime, body, full)
+    asserted = [e for e in journal.events if e["kind"] == "provider_boundary_contract_asserted"]
+    reused = [e for e in journal.events if e["kind"] == reuse.REUSED_KIND]
+    assert len(asserted) == 1 and len(reused) == 2
+    for record in reused:
+        assert record["request_id"] == "req-1"
+        assert record["contract_id"] == CONTRACT
+        assert record["request_sha256"] == "sha256:" + seal.body_digest
+        assert record["asserted_sequence"] == asserted[0]["sequence"]
+
+
+def test_no_original_assertion_means_no_reuse():
+    capture, runtime, journal, calls, full = _fixture(asserts=False)
+    seal, body = _seal(), json.loads(_wire())
+    for _ in range(3):
+        _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 3
+    assert not [e for e in journal.events if e["kind"] == reuse.REUSED_KIND]
+
+
+def test_an_assertion_for_another_request_is_not_cited():
+    capture, runtime, _, calls, full = _fixture()
     seal, body = _seal(), json.loads(_wire())
     _run(seal, capture, runtime, body, full)
-    journal.emit("provider_boundary_contract_asserted")
+    runtime._completion_owner_last_boundary_assertion["request_id"] = "req-0"
+    capture._provider_validate_reuse_pass = None
     _run(seal, capture, runtime, body, full)
-    assert calls["full"] == 1
+    assert calls["full"] == 2
+    assert capture._provider_validate_reuse_pass is None
 
 
-def test_on_revalidates_after_receipts_or_authority_objects_change(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+def test_a_reuse_record_that_cannot_be_written_validates_in_full():
+    capture, runtime, journal, calls, full = _fixture()
+    seal, body = _seal(), json.loads(_wire())
+    _run(seal, capture, runtime, body, full)
+
+    def broken(kind, **fields):
+        if kind == reuse.REUSED_KIND:
+            raise OSError("journal unavailable")
+        return Journal.emit(journal, kind, **fields)
+
+    journal.emit = broken
+    _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 2
+
+
+def test_receipts_or_replaced_authority_objects_force_revalidation():
+    capture, runtime, _, calls, full = _fixture()
     seal, body = _seal(), json.loads(_wire())
     runtime.test_receipts = []
     _run(seal, capture, runtime, body, full)
@@ -113,8 +139,17 @@ def test_on_revalidates_after_receipts_or_authority_objects_change(monkeypatch):
     assert calls["full"] == 3
 
 
-def test_on_revalidates_a_mutated_body_and_fails_closed(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+def test_audit_only_journal_records_do_not_force_revalidation():
+    capture, runtime, journal, calls, full = _fixture()
+    seal, body = _seal(), json.loads(_wire())
+    _run(seal, capture, runtime, body, full)
+    journal.emit("provider_boundary_contract_asserted", request_id="req-1", boundary="wire")
+    _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 1
+
+
+def test_a_mutated_body_fails_closed():
+    capture, runtime, _, calls, full = _fixture()
     seal, body = _seal(), json.loads(_wire())
 
     def strict_full():
@@ -129,8 +164,8 @@ def test_on_revalidates_a_mutated_body_and_fails_closed(monkeypatch):
     assert calls["full"] == 2
 
 
-def test_on_never_reuses_across_requests_or_captures(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+def test_never_reuses_across_requests_or_captures():
+    capture, runtime, _, calls, full = _fixture()
     body = json.loads(_wire())
     _run(_seal(), capture, runtime, body, full)
     _run(_seal(request_id="req-2"), capture, runtime, body, full)
@@ -139,9 +174,8 @@ def test_on_never_reuses_across_requests_or_captures(monkeypatch):
     assert calls["full"] == 3
 
 
-def test_a_failed_validation_is_never_remembered(monkeypatch):
-    error = RequestSealError("authority changed")
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on", result=error)
+def test_a_failed_validation_is_never_remembered():
+    capture, runtime, _, calls, full = _fixture(result=RequestSealError("authority changed"))
     seal, body = _seal(), json.loads(_wire())
     for _ in range(2):
         with pytest.raises(RequestSealError):
@@ -149,8 +183,27 @@ def test_a_failed_validation_is_never_remembered(monkeypatch):
     assert calls["full"] == 2
 
 
-def test_on_still_enforces_the_request_deadline(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+def test_a_failure_after_a_pass_forgets_the_pass():
+    capture, runtime, _, calls, _ = _fixture()
+    seal, body = _seal(), json.loads(_wire())
+    outcomes = [None, RequestSealError("authority changed"), None]
+
+    def full():
+        calls["full"] += 1
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    _run(seal, capture, runtime, body, full)
+    capture._provider_validate_reuse_pass = None
+    with pytest.raises(RequestSealError):
+        _run(seal, capture, runtime, body, full)
+    _run(seal, capture, runtime, body, full)
+    assert calls["full"] == 3
+
+
+def test_the_deadline_is_still_enforced_on_reuse():
+    capture, runtime, _, calls, full = _fixture()
     seal, body = _seal(), json.loads(_wire())
 
     def deadline_aware_full():
@@ -165,36 +218,8 @@ def test_on_still_enforces_the_request_deadline(monkeypatch):
     assert calls["full"] == 2
 
 
-def test_shadow_computes_fresh_every_time_and_counts_agreement(monkeypatch):
-    capture, runtime, journal, calls, full = _fixture(monkeypatch, "shadow")
-    seal, body = _seal(), json.loads(_wire())
-    for _ in range(4):
-        _run(seal, capture, runtime, body, full)
-    assert calls["full"] == 4
-    assert capture._provider_validate_reuse_stats["shadow_agree"] == 3
-    assert not journal.events
-
-
-def test_shadow_journals_a_mismatch_and_uses_the_fresh_failure(monkeypatch):
-    capture, runtime, journal, calls, _ = _fixture(monkeypatch, "shadow")
-    seal, body = _seal(), json.loads(_wire())
-    outcomes = [None, RequestSealError("runtime authority changed")]
-
-    def full():
-        outcome = outcomes.pop(0)
-        if outcome is not None:
-            raise outcome
-
-    _run(seal, capture, runtime, body, full)
-    with pytest.raises(RequestSealError):
-        _run(seal, capture, runtime, body, full)
-    assert [event["kind"] for event in journal.events] == ["provider_validate_reuse_shadow_mismatch"]
-    assert journal.events[0]["error_type"] == "RequestSealError"
-    assert capture._provider_validate_reuse_stats["shadow_mismatch"] == 1
-
-
-def test_key_failure_falls_back_to_full_validation(monkeypatch):
-    capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
+def test_key_failure_falls_back_to_full_validation():
+    capture, runtime, _, calls, full = _fixture()
     seal = SimpleNamespace(request_id="req-1", wire=_wire(), deadline=None)  # no body_digest: no usable key
     body = json.loads(_wire())
     for _ in range(3):
@@ -203,15 +228,100 @@ def test_key_failure_falls_back_to_full_validation(monkeypatch):
 
 
 def test_qualified_request_validate_routes_through_reuse(monkeypatch):
-    capture, runtime, _, calls, _ = _fixture(monkeypatch, "on")
+    capture, runtime, _, _, _ = _fixture()
     seen = []
     monkeypatch.setattr(QualifiedRequest, "_validate_full",
                         lambda self, c, r, b=None: seen.append(1), raising=False)
     seal, body = _seal(), json.loads(_wire())
     for _ in range(4):
         QualifiedRequest.validate(seal, capture, runtime, body)
-    assert len(seen) == 1
+    assert len(seen) == 4  # no original assertion was recorded, so nothing is skipped
 
+
+def test_the_switch_and_the_shadow_kind_are_gone():
+    assert not hasattr(reuse, "SWITCH") and not hasattr(reuse, "mode")
+    source = open(reuse.__file__).read()
+    assert "shadow_mismatch" not in source and "STATEFRAME_PROVIDER_VALIDATE_REUSE" not in source
+
+
+# --- audit coverage -------------------------------------------------------------------------
+
+def audit_gaps(events):
+    """Return every boundary assertion or reuse record that does not prove a check of its send.
+
+    Each reuse record must name an existing assertion with the same request, boundary and
+    contract, and carry the sha of the request that was actually submitted.
+    """
+    by_sequence = {e["sequence"]: e for e in events}
+    submitted = {e["request_id"]: e["request_body_digest"]
+                 for e in events if e["kind"] == "request_submitted"}
+    gaps = []
+    for event in events:
+        if event["kind"] != reuse.REUSED_KIND:
+            continue
+        original = by_sequence.get(event.get("asserted_sequence"))
+        if original is None or original["kind"] != "provider_boundary_contract_asserted":
+            gaps.append(("dangling", event["sequence"]))
+        elif (original["request_id"], original["boundary"], original["decision_digest"]) != (
+                event["request_id"], event["boundary"], event["contract_id"]):
+            gaps.append(("mismatch", event["sequence"]))
+        elif event["asserted_sequence"] >= event["sequence"]:
+            gaps.append(("forward_reference", event["sequence"]))
+        if submitted.get(event["request_id"]) not in (None, event["request_sha256"]):
+            gaps.append(("sha_differs_from_submission", event["sequence"]))
+    return gaps
+
+
+def test_a_journal_of_sends_is_fully_covered():
+    journal = Journal()
+    for number in range(1, 4):
+        request_id = f"req-{number}"
+        wire = _wire(str(number))
+        seal = _seal(wire, request_id=request_id)
+        runtime = SimpleNamespace(journal=journal)
+        capture = SimpleNamespace(journal=journal, request_id=request_id)
+
+        def full(request_id=request_id, runtime=runtime):
+            record = journal.emit("provider_boundary_contract_asserted", request_id=request_id,
+                                  boundary=reuse.QUALIFIED_BOUNDARY, decision_digest=f"d-{request_id}")
+            runtime._completion_owner_last_boundary_assertion = {
+                "request_id": request_id, "boundary": reuse.QUALIFIED_BOUNDARY,
+                "decision_digest": f"d-{request_id}", "sequence": record["sequence"]}
+
+        for _ in range(7):
+            _run(seal, capture, runtime, json.loads(wire), full)
+        journal.emit("request_submitted", request_id=request_id,
+                     request_body_digest="sha256:" + seal.body_digest)
+    assert audit_gaps(journal.events) == []
+    kinds = [e["kind"] for e in journal.events]
+    assert kinds.count("provider_boundary_contract_asserted") == 3
+    assert kinds.count(reuse.REUSED_KIND) == 18
+
+
+def test_the_audit_walker_flags_broken_references():
+    journal = Journal()
+    journal.emit("provider_boundary_contract_asserted", request_id="r", boundary="qualified_request",
+                 decision_digest="d")
+    journal.emit(reuse.REUSED_KIND, request_id="r", boundary="qualified_request", contract_id="other",
+                 request_sha256="sha256:a", asserted_sequence=1)
+    journal.emit(reuse.REUSED_KIND, request_id="r", boundary="qualified_request", contract_id="d",
+                 request_sha256="sha256:a", asserted_sequence=99)
+    journal.emit("request_submitted", request_id="r", request_body_digest="sha256:b")
+    journal.emit(reuse.REUSED_KIND, request_id="r", boundary="qualified_request", contract_id="d",
+                 request_sha256="sha256:a", asserted_sequence=1)
+    gaps = audit_gaps(journal.events)
+    assert sorted(gaps) == [("dangling", 3), ("mismatch", 2), ("sha_differs_from_submission", 2),
+                            ("sha_differs_from_submission", 3), ("sha_differs_from_submission", 5)]
+
+
+def test_reuse_kind_is_registered_for_resume():
+    from kernel_continuation_restart import __dict__ as restart_names
+    text = open(restart_names["__file__"]).read()
+    assert reuse.REUSED_KIND in text
+    assert "provider_validate_reuse_shadow_mismatch" not in text
+
+
+# --- wire string hygiene --------------------------------------------------------------------
 
 def test_wire_string_hygiene_parses_one_wire_once(monkeypatch):
     wire = _wire(" repeated")

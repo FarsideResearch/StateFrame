@@ -444,11 +444,12 @@ def restore(runtime: object, value: object) -> None:
     setattr(runtime, "_stateframe_witness_gate_requests", int(value["witness_used"]))
 
 
-def _emit(runtime: object, kind: str, **fields: object) -> None:
+def _emit(runtime: object, kind: str, **fields: object) -> object:
     emit = getattr(getattr(runtime, "journal", None), "emit", None)
     if callable(emit):
-        emit(kind, producer="kernel_completion_owner", event_schema=SCHEMA,
-             dispatch=False, **fields)
+        return emit(kind, producer="kernel_completion_owner", event_schema=SCHEMA,
+                    dispatch=False, **fields)
+    return None
 
 
 def record_provider_request_not_dispatched(
@@ -7344,7 +7345,7 @@ def assert_request_action_contract(
         setattr(runtime, "_completion_owner_request_contract_assertions", seen)
     if key not in seen:
         seen.add(key)
-        _emit(
+        asserted = _emit(
             runtime,
             "provider_boundary_contract_asserted",
             request_id=request_id,
@@ -7355,6 +7356,13 @@ def assert_request_action_contract(
             admitted=True,
             decision_digest=contract.get("decision_digest"),
         )
+        # A later guard that reuses this passed validation cites the record by sequence.
+        if isinstance(asserted, Mapping) and type(asserted.get("sequence")) is int:
+            runtime._completion_owner_last_boundary_assertion = {
+                "request_id": str(request_id), "boundary": boundary,
+                "decision_digest": contract.get("decision_digest"),
+                "sequence": asserted["sequence"],
+            }
     # Thawing at entry already detached the entire returned snapshot.
     return contract if reuse else copy.deepcopy(contract)
 
