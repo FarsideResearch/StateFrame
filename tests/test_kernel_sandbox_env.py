@@ -36,3 +36,15 @@ def test_credential_names() -> None:
         assert is_credential_name(name)
     for name in ("PATH", "LANG", "DATABASE_URL"):
         assert not is_credential_name(name)
+
+
+def test_caches_mount_read_only_on_bwrap_only(tmp_path: Path) -> None:
+    from kernel_sandbox_env import readonly_cache_dirs, with_readonly_caches
+
+    (tmp_path / ".cache" / "tree-sitter").mkdir(parents=True)
+    caches = readonly_cache_dirs({"HOME": str(tmp_path)})
+    path = str((tmp_path / ".cache" / "tree-sitter").resolve())
+    assert caches == {"TREE_SITTER_DIR": path}
+    assert with_readonly_caches(["/usr/bin/bwrap", "--unshare-all", "py"], caches) == [
+        "/usr/bin/bwrap", "--ro-bind", path, path, "--setenv", "TREE_SITTER_DIR", path, "--unshare-all", "py"]
+    assert with_readonly_caches(["sandbox-exec", "-p", "x", "py"], caches) == ["sandbox-exec", "-p", "x", "py"]

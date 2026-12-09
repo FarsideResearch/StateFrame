@@ -6,7 +6,9 @@ so a new secret variable is excluded by default rather than by pattern.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 
 # Exact names kept from the base environment.
 _ALLOWED = frozenset({"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "PYTHONHASHSEED",
@@ -46,4 +48,61 @@ def scrubbed_env(base: Mapping[str, str], *, keep: Iterable[str] = (),
     return clean
 
 
-__all__ = ["is_credential_name", "scrubbed_env"]
+# Tool caches tests may legitimately read (parsers, packages, models). Mounted read-only at
+# their real paths; the variable is pointed at that path so a HOME-relative default still
+# resolves after HOME moves to the sandbox scratch dir. Never the whole ~/.cache.
+_CACHE_VARS: tuple[tuple[str, str], ...] = (
+    ("TREE_SITTER_DIR", ".cache/tree-sitter"),
+    ("PIP_CACHE_DIR", ".cache/pip"),
+    ("UV_CACHE_DIR", ".cache/uv"),
+    ("HF_HOME", ".cache/huggingface"),
+)
+
+
+def readonly_cache_dirs(base: Mapping[str, str]) -> dict[str, str]:
+    """Existing tool cache dirs as {VAR: absolute path}; credential-free by construction."""
+    home = base.get("HOME") or os.path.expanduser("~")
+    found: dict[str, str] = {}
+    for name, default in _CACHE_VARS:
+        raw = base.get(name) or str(Path(home) / default)
+        path = Path(raw).expanduser()
+        if path.is_absolute() and path.is_dir() and not str(path).startswith("/tmp"):
+            found[name] = str(path.resolve())
+    return found
+
+
+def with_readonly_caches(command: list[str], caches: Mapping[str, str]) -> list[str]:
+    """Add read-only cache mounts + variables to a bwrap argv; other backends unchanged."""
+    if not command or Path(command[0]).name != "bwrap" or not caches:
+        return command
+    extra: list[str] = []
+    for name, path in sorted(caches.items()):
+        extra += ["--ro-bind", path, path, "--setenv", name, path]
+    return [command[0], *extra, *command[1:]]
+
+
+def sandboxed_workspace_command(argv: list[str], root: Path, base: Mapping[str, str], *,
+                                selected_python: str) -> tuple[list[str], dict[str, str]]:
+    """argv wrapped in the read-only workspace sandbox with the allowlisted environment.
+
+    Raises OSError when no sandbox can start: callers skip the check, never run bare.
+    """
+    if __package__:
+        from .kernel_execution_policy import _host_task_env_keys
+        from .kernel_test_isolation import isolated_command
+    else:
+        from kernel_execution_policy import _host_task_env_keys
+        from kernel_test_isolation import isolated_command
+    if not os.access(selected_python, os.X_OK):
+        raise FileNotFoundError(selected_python)
+    environment = scrubbed_env(base, keep=_host_task_env_keys())
+    try:
+        command, sandbox_env = isolated_command(list(argv), root, environment,
+                                                readonly_workspace=True, selected_python=selected_python)
+    except RuntimeError as error:
+        raise OSError(str(error)) from error
+    return with_readonly_caches(command, readonly_cache_dirs(base)), sandbox_env
+
+
+__all__ = ["is_credential_name", "readonly_cache_dirs", "sandboxed_workspace_command", "scrubbed_env",
+           "with_readonly_caches"]
