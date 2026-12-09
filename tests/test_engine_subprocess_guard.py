@@ -53,6 +53,10 @@ ALLOWLIST: dict[str, int] = {
     "kernel_test_isolation.py": 3,
     "kernel_unit_policy.py": 4,
     "kernel_working_backwards.py": 1,
+    # Container-mode read-only runs (no bwrap): one fixed host `cp -a --reflink` of the workspace,
+    # and the copy launcher that runs the check argv inside the disposable copy; it waits for its
+    # child, forwards SIGTERM/SIGINT/SIGHUP, sets PDEATHSIG SIGKILL, and removes the copy.
+    "kernel_workspace_copy.py": 2,
     "probes/react_repair.py": 3,
     "protected_tree_guard.py": 1,
     "realtask_benchmark.py": 1,
