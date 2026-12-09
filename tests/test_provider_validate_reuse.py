@@ -195,9 +195,8 @@ def test_shadow_journals_a_mismatch_and_uses_the_fresh_failure(monkeypatch):
 
 def test_key_failure_falls_back_to_full_validation(monkeypatch):
     capture, runtime, _, calls, full = _fixture(monkeypatch, "on")
-    runtime.journal = SimpleNamespace()  # no receipt_cursor
-    capture.journal = runtime.journal
-    seal, body = _seal(), json.loads(_wire())
+    seal = SimpleNamespace(request_id="req-1", wire=_wire(), deadline=None)  # no body_digest: no usable key
+    body = json.loads(_wire())
     for _ in range(3):
         _run(seal, capture, runtime, body, full)
     assert calls["full"] == 3
