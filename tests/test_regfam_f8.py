@@ -38,6 +38,10 @@ PENDING_RELEASE_SELECTION: dict[str, int] = {
     "tests/e2e/test_e2e_parallel_recovery.py": 2,  # both tests failed (5 of 5 crash points, checkpoint case)
     "tests/test_env_seed_request_parity.py": 1,  # all 3 example cases failed
     "tests/test_fu070_offparity_gates.py": 6,  # pending release-owner selection
+    # parity tests added for 0.12.7; the release owner approved leaving them unselected for this release
+    "tests/test_frame_ceiling_required_floor.py": 1,
+    "tests/test_hosted_default_profile.py": 1,
+    "tests/test_task_authorized_test_edits.py": 1,
     "tests/test_hook_wiring_parity.py": 1,  # test_no_hooks_real_shaped_llama_keeps_automatic_pin_and_release_bytes
     "tests/test_ledger_pin_delivery.py": 1,  # pending release-owner selection
     "tests/test_parallel_worker_prep.py": 3,  # merged-main comparison + summary/result-bytes parity guards await selection

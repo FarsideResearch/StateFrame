@@ -238,7 +238,11 @@ def test_protected_handle_keeps_its_reason(tmp_path, monkeypatch, scoped):
                                  scoped=scoped, handles=True, protected=("notes.py",))
     assert "NOT_EDITABLE" in reply
     assert "OUTSIDE_TASK_SCOPE" not in reply
-    assert json.loads(reply)["detail"] == "NOT_EDITABLE: protected public test paths are immutable"
+    # The refusal code and wording are unchanged; the first refusal on a protected path appends
+    # the one-time read-only fact (0.12.7), naming the protected paths of the run.
+    assert json.loads(reply)["detail"] == (
+        "NOT_EDITABLE: protected public test paths are immutable "
+        "Read-only existing test paths in this run: notes.py.")
     assert snapshots[0] == snapshots[1]
 
 
