@@ -440,6 +440,7 @@ def test_check_resets_on_an_edit_and_on_a_new_red(on, monkeypatch, tmp_path):
     monkeypatch.setenv(ps.WINDOW_ENV, "4")
     root = _tree(tmp_path / "w", {"a.py": "x"})
     runtime = _runtime()
+    runtime.test_receipts.append(_receipt("v", "PASS"))  # armed: the checks were green first
     outcomes = []
     for count in range(0, 14):
         if count:
@@ -591,7 +592,7 @@ _OTHER = {"shop/other.py": "def ok():\n    return True\n",
 # The scripted provider answers the very first request itself (a read of shop/pricing.py), so the
 # response for the Nth main request is `responses(N - 2)` and request 1 is always that read.
 def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, max_turns=30,
-                  with_check=True, extra_files=None):
+                  with_check=True, extra_files=None, green_start=True):
     from _journal import measurement_events
 
     from stateframe import cli, profiles
@@ -601,6 +602,14 @@ def _scripted_run(tmp_path, monkeypatch, capsys, *, switch, window, responses, m
     shutil.copytree(ROOT / "examples" / "discount_bug", workspace)
     if not with_check:
         shutil.rmtree(workspace / "tests")
+    elif green_start:
+        # Start green so the plateau window is armed from the first check run; the buggy line stays
+        # (unreachable) so `_note` still has its exact text to edit.
+        pricing = workspace / "shop" / "pricing.py"
+        pricing.write_text(pricing.read_text(encoding="utf-8").replace(
+            "    return round(price * percent / 100, 2)",
+            "    if percent >= 0:\n        return round(price * (100 - percent) / 100, 2)\n"
+            "    return round(price * percent / 100, 2)"), encoding="utf-8")
     for name, text in (extra_files or {}).items():
         (workspace / name).write_text(text, encoding="utf-8")
     script = Script({"tokenize": {"mode": "ok"}, "slots": [65536], "steps": [{
@@ -685,7 +694,7 @@ def _read_only(index):
 
 @pytest.mark.host_sandbox
 def test_live_a_check_going_red_resets_the_window(tmp_path, monkeypatch, capsys):
-    """The starter check is red before the loop starts, so only a second check turning red is new."""
+    """The starter check is green, so the window is armed; a second check turning red is new."""
     def responses(index):
         return {0: _call("read", path="shop/other.py"),
                 1: _call("run_tests", target="tests/test_other.py"),
@@ -702,14 +711,16 @@ def test_live_a_check_going_red_resets_the_window(tmp_path, monkeypatch, capsys)
 
 
 @pytest.mark.host_sandbox
-def test_live_a_starter_red_that_stays_red_is_not_new(tmp_path, monkeypatch, capsys):
+def test_live_a_starter_red_that_stays_red_never_stops(tmp_path, monkeypatch, capsys):
+    """Before the first visible green a frozen red set is the model working, not a plateau."""
     def responses(index):
         return _failing_check() if index == 1 else _read(index)
 
     _, rows, _, _, output = _scripted_run(
-        tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses)
-    (stop,) = _stops(rows)
-    assert stop["last_new_red_req"] == 0 and stop["request_index"] == 5, output.out + output.err
+        tmp_path, monkeypatch, capsys, switch="on", window=4, responses=responses, max_turns=12,
+        green_start=False)
+    assert _stops(rows) == [], output.out + output.err
+    assert _main_requests(rows) > 8, output.out + output.err
 
 
 @pytest.mark.host_sandbox
@@ -791,10 +802,6 @@ def test_shipped_profile_turns_the_stop_on_with_forty():
 
 # --- green gate: the window arms only after the first visible green ---------------------------
 
-def _green_runtime(**fields):
-    return _runtime(**fields)
-
-
 def test_a_frozen_pre_green_plateau_never_stops(on, monkeypatch, tmp_path):
     """A run building toward its first pass (checks red, product and reds frozen) is not a plateau."""
     monkeypatch.setenv(ps.WINDOW_ENV, "4")
@@ -809,14 +816,19 @@ def test_a_frozen_pre_green_plateau_never_stops(on, monkeypatch, tmp_path):
     assert not [e for e in runtime.journal.events if e["kind"] == ps.STOP_EVENT]
 
 
-def test_no_executed_check_never_arms(on, monkeypatch, tmp_path):
+def test_no_executed_check_keeps_the_product_only_rule(on, monkeypatch, tmp_path):
+    """With no public check run there is no green signal; the window counts as before."""
     monkeypatch.setenv(ps.WINDOW_ENV, "4")
     root = _tree(tmp_path / "w", {"a.py": "x"})
     runtime = _runtime()
+    fired = None
     for count in range(0, 30):
         if count:
             _answer(runtime, count)
-        assert ps.check(runtime, root) is False
+        if ps.check(runtime, root):
+            fired = count
+            break
+    assert fired == 4
 
 
 def test_a_post_green_plateau_stops_a_full_window_after_first_green(on, monkeypatch, tmp_path):
@@ -858,6 +870,7 @@ def test_a_red_after_first_green_does_not_disarm(on, monkeypatch, tmp_path):
 def test_the_armed_flag_survives_a_snapshot_and_old_snapshots_are_armed():
     window = ps.PlateauWindow(4)
     window.observe(0, "h", (), green=False)
+    assert window.armed is False and window.observe(9, "h", (), green=False) is None
     restored = ps.PlateauWindow.from_snapshot(window.snapshot())
     assert restored is not None and restored.armed is False
     legacy = window.snapshot()
@@ -869,7 +882,7 @@ def test_the_armed_flag_survives_a_snapshot_and_old_snapshots_are_armed():
 
 
 def test_checks_green_needs_a_run_and_no_latest_red():
-    assert ps.checks_green(SimpleNamespace(test_receipts=[])) is False
+    assert ps.checks_green(SimpleNamespace(test_receipts=[])) is None
     assert ps.checks_green(SimpleNamespace(test_receipts=[_receipt("a", "PASS")])) is True
     assert ps.checks_green(SimpleNamespace(test_receipts=[
         _receipt("a", "PASS"), _receipt("b", "BEHAVIOR_FAIL")])) is False

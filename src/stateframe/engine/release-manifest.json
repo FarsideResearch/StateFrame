@@ -525,7 +525,7 @@
   "kernel_plain_loop.py": "bb0e774f148889e5868a533b2c7440ba8b69023e6a29368ff50597f079e4f70f",
   "kernel_plain_settlement.py": "f0ae6892d98f22346cc4cb6cd969755d5bd5451eb7cc65a0964c555b91591055",
   "kernel_planned_artifacts.py": "efcc1c0f229893271ed50943e7047dfd430845e219aef1a8eed6d55cde1caab8",
-  "kernel_plateau_stop.py": "beab7e018f79b695703640e7d0dcba1cc7ece6252de45b717575e98a90216639",
+  "kernel_plateau_stop.py": "4cc95f332537e24d3e5bc0319b13a3313c0bbcf28b9fdbb723a498f33076ed46",
   "kernel_playbook_selfplan.py": "7a3d75c8fcb878f2f2439bb19d210b8a33d601677b58c038b38b456bed0c2b94",
   "kernel_post_edit_checks.py": "40375b827916845c4a0905e35b4a0fd3006a8b34120ec463a2859a50af18c8e7",
   "kernel_post_edit_refresh.py": "e7977cf0e8f78bbeab4161ea3db81cbc41fa24097d8744945c919062361023b0",

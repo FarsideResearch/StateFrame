@@ -12,6 +12,12 @@ The engine delivers the live workspace at the stop; nothing here picks a best st
 no checks has no red signal, so only product changes can hold the window open. With no change at all
 the run stops after ``N`` requests.
 
+Green gate: while a public check has run and its latest run is red, and the checks have never all
+been green, every boundary is a fresh baseline. A run still building toward its first pass is never
+cut: a frozen red set before green is the model working, not a plateau. The first all-green check
+state arms the window for good; a later red does not disarm it. A workspace where no check has run
+counts as before (product changes alone hold the window open).
+
 The stop reuses the existing ``stalled`` terminal. A plateau marks the runtime first so the
 hard-budget-only policy keeps the outcome instead of turning it into an advisory.
 
@@ -97,14 +103,32 @@ class PlateauWindow:
         self.reds: frozenset[str] = frozenset()
         self.last_product_change_req = 0
         self.last_new_red_req = 0
+        self.armed = False
 
-    def observe(self, requests: int, product_hash: str, reds: Iterable[str]) -> dict[str, int] | None:
+    def observe(self, requests: int, product_hash: str, reds: Iterable[str],
+                green: bool | None = True) -> dict[str, int] | None:
         """Record the state seen after ``requests`` main requests; return stop fields or None.
 
         The first observation is the baseline, wherever it lands. An observation at or before one
         already seen changes nothing, so a repeated loop boundary is harmless.
+
+        ``green`` is the public-check state: True all green, False some check red, None no check
+        has run. True arms the window for good. False before arming makes this observation a fresh
+        baseline, so nothing stops before the first visible green.
         """
         current = frozenset(reds)
+        if self.requests is not None and requests <= self.requests:
+            return None
+        if not self.armed and green is False:
+            self.requests = requests
+            self.product_hash, self.reds = product_hash, current
+            self.last_product_change_req = self.last_new_red_req = requests
+            return None
+        if green is True and not self.armed:
+            self.armed = True
+            if self.requests is not None:
+                # The window starts at the first visible green, not at an earlier baseline.
+                self.last_product_change_req = max(self.last_product_change_req, requests)
         if self.requests is None:
             self.requests = requests
             self.product_hash, self.reds = product_hash, current
@@ -128,7 +152,8 @@ class PlateauWindow:
                 "n_window": self.window}
 
     def snapshot(self) -> dict[str, Any]:
-        return {"window": self.window, "requests": self.requests, "product_hash": self.product_hash,
+        return {"window": self.window, "armed": self.armed,
+                "requests": self.requests, "product_hash": self.product_hash,
                 "reds": sorted(self.reds)[:_MAX_REDS],
                 "last_product_change_req": self.last_product_change_req,
                 "last_new_red_req": self.last_new_red_req}
@@ -144,12 +169,15 @@ class PlateauWindow:
                 or not _valid_count(red) or not isinstance(product, str)
                 or not (requests is None or _valid_count(requests))
                 or not isinstance(reds, list) or len(reds) > _MAX_REDS
-                or any(not isinstance(item, str) for item in reds)):
+                or any(not isinstance(item, str) for item in reds)
+                or not isinstance(value.get("armed", True), bool)):
             return None
         restored = cls(window)
         restored.requests, restored.product_hash = requests, product
         restored.reds = frozenset(reds)
         restored.last_product_change_req, restored.last_new_red_req = changed, red
+        # A snapshot written before the green gate existed came from an armed window.
+        restored.armed = value.get("armed", True)
         return restored
 
 
@@ -228,6 +256,19 @@ def _red_checks(runtime: object) -> set[str]:
         if state is not None:
             latest[_selector_key(row)] = state
     return {f"check:{key}" for key, red in latest.items() if red}
+
+
+def checks_green(runtime: object) -> bool | None:
+    """None when no public check has run; else True when none is red on its latest run."""
+    latest: dict[str, bool] = {}
+    for row in getattr(runtime, "test_receipts", ()) or ():
+        if isinstance(row, Mapping):
+            state = _check_state(row)
+            if state is not None:
+                latest[_selector_key(row)] = state
+    if not latest:
+        return None
+    return not any(latest.values())
 
 
 def _red_witnesses(runtime: object) -> set[str]:
@@ -352,15 +393,16 @@ def check(runtime: object, root: str | Path) -> bool:
                 setattr(journal, _DIGEST_CACHE_ATTR, cache)
             except (AttributeError, TypeError):
                 pass
-        before = (window.product_hash, window.reds, window.requests)
+        before = (window.product_hash, window.reds, window.requests, window.armed)
         product = product_hash(root, private_witnesses=_private_witnesses(runtime), cache=cache)
-        stop = window.observe(count, product, red_ids(runtime))
+        stop = window.observe(count, product, red_ids(runtime), checks_green(runtime))
     except Exception as error:  # noqa: BLE001 - an unreadable signal never ends a run
         _report_error(runtime, error)
         return False
     emit = getattr(journal, "emit", None)
     first = before[2] is None
-    if callable(emit) and (first or (before[0], before[1]) != (window.product_hash, window.reds)):
+    if callable(emit) and (first or (before[0], before[1], before[3])
+                           != (window.product_hash, window.reds, window.armed)):
         emit(WINDOW_EVENT, producer=PRODUCER, state=window.snapshot(), dispatch=False)
     if stop is None:
         return False
@@ -374,6 +416,6 @@ def check(runtime: object, root: str | Path) -> bool:
 
 __all__ = [
     "DEFAULT_WINDOW", "ERROR_EVENT", "MODE_ENV", "PLATEAU_FLAG", "PlateauWindow", "SOURCE_KEY",
-    "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "enabled", "file_hashes",
+    "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled", "file_hashes",
     "main_requests", "mode", "product_hash", "red_ids", "remember", "response_source", "window_size",
 ]
