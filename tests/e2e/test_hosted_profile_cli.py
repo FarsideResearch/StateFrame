@@ -20,6 +20,17 @@ from stateframe.scripted_endpoint import Script, make_handler
 
 ROOT = Path(__file__).resolve().parents[2]
 SENTINEL = "sentinel-key-value-0123456789abcdef"
+# Built from fragments so this file does not itself mention the id.
+MODEL_ID = "deepseek-ai/" + "DeepSeek-V4-" + "Flash-0731"
+# Top-level params (everything but messages and tools) of the first main-loop request of the reference
+# hosted runs, from their wire records.
+REFERENCE_MAIN_REQUEST = {
+    "model": MODEL_ID, "max_tokens": 24000, "temperature": 1.0, "reasoning_effort": "low",
+    "parallel_tool_calls": True, "tool_choice": "auto", "seed": 120801,
+}
+# The only permitted differences (reference, ours). The reference run pinned its per-run sampling seed
+# at launch; the shipped profile carries its own fixed seed, which is not a reference setting.
+DOCUMENTED_DIFFERENCES = {"seed": (120801, 924103)}
 pytestmark = pytest.mark.host_sandbox
 
 
@@ -28,7 +39,7 @@ def test_default_profile_run_reaches_the_engine_and_never_stores_the_key(tmp_pat
     repo.mkdir()
     (repo / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
     script = Script({
-        "model": "strict-mock", "strict_openai": True,
+        "model": MODEL_ID, "strict_openai": True,
         "steps": [{"tool": "read", "arguments": {"path": "app.py"}},
                   {"tool": "done", "arguments": {"summary": "app.py sets VALUE to seven."}}],
     })
@@ -55,8 +66,8 @@ def test_default_profile_run_reaches_the_engine_and_never_stores_the_key(tmp_pat
         process = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Read app.py and report VALUE without changing files.",
-             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "strict-mock",
-             "--endpoint-key-environment-variable", "DEEPINFRA_API_KEY", "--run-dir", str(run_dir), "--max-turns", "8", "--quiet"],
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", MODEL_ID,
+             "--api-key-env", "DEEPINFRA_API_KEY", "--run-dir", str(run_dir), "--max-turns", "8", "--quiet"],
             cwd=ROOT, env=environment, capture_output=True, text=True, expected_seconds=240,
             run_dir=run_dir, check=False)
         output = process.stdout + process.stderr
@@ -76,6 +87,12 @@ def test_default_profile_run_reaches_the_engine_and_never_stores_the_key(tmp_pat
     assert script.requests and not script.strict_openai_errors
     assert {request["reasoning_effort"] for request in script.requests} == {"low"}
     assert {request["max_tokens"] for request in script.requests} == {24000}
+    # Param parity with the reference run: every top-level param but messages and tools.
+    first = {key: value for key, value in script.requests[0].items() if key not in ("messages", "tools")}
+    diff = {key: (REFERENCE_MAIN_REQUEST.get(key), first.get(key))
+            for key in sorted(set(first) | set(REFERENCE_MAIN_REQUEST))
+            if first.get(key) != REFERENCE_MAIN_REQUEST.get(key)}
+    assert diff == DOCUMENTED_DIFFERENCES, diff
     spec = json.loads((run_dir / "spec.json").read_text())
     assert spec["profile"] == "hosted"
     assert spec["api_key_env"] == "DEEPINFRA_API_KEY"

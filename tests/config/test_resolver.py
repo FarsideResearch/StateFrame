@@ -1236,7 +1236,9 @@ def test_shipped_configuration_resumes_replay_with_unchanged_turn_limit(
     if route_override:
         _write(settings, "context_tokens = 65536\nroute_read_temperature = 0.3\n")
         route_flags = ["--route", "read.temperature=0.6"]
+        local_profile = ["--profile", "r2hc3"]
     else:
+        local_profile = []  # the settings file's own switch_profile selects the profile
         shutil.copyfile(profiles.profile_path(profiles.LOCAL), profile)
         _write(settings, f"context_tokens = 65536\nswitch_profile = {json.dumps(str(profile))}\n")
     monkeypatch.delenv("STATEFRAME_ROUTE_READ_TEMPERATURE", raising=False)
@@ -1263,7 +1265,7 @@ def test_shipped_configuration_resumes_replay_with_unchanged_turn_limit(
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
         process = subprocess.Popen(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Fix the pricing code so the tests pass.", "--profile", "r2hc3", "--endpoint", endpoint,
+             "--task", "Fix the pricing code so the tests pass.", *local_profile, "--endpoint", endpoint,
              "--model", "scripted", "--max-turns", "16", "--run-dir", str(run), "--config",
              str(settings), "--test-python", sys.executable, "--quiet", *route_flags],
             env={**os.environ, "PYTHONPATH": str(ROOT / "src"), "HOME": str(home)},

@@ -241,20 +241,20 @@ def test_config_switch_json_reports_documented_environment_overrides(
     switches = {row["env"]: row for row in shown["switches"]}
     assert (switches["STATEFRAME_EXEC_RPC_SECONDS"]["value"],
             switches["STATEFRAME_EXEC_RPC_SECONDS"]["source"]) == (60.0, "env")
+    # The default (hosted) profile sets both efforts, and a profile value outranks the ambient one.
     assert (switches["REACT_REASONING_EFFORT"]["value"],
-            switches["REACT_REASONING_EFFORT"]["source"]) == ("high", "env")
+            switches["REACT_REASONING_EFFORT"]["source"]) == ("low", "default")
     assert (switches["REACT_SIDE_CALL_REASONING_EFFORT"]["value"],
-            switches["REACT_SIDE_CALL_REASONING_EFFORT"]["source"]) == ("none", "env")
+            switches["REACT_SIDE_CALL_REASONING_EFFORT"]["source"]) == ("none", "default")
 
     assert cli.main(["config", "diff", "--json"]) == 0
     diffed = json.loads(capsys.readouterr().out)
     switches = {row["env"]: row for row in diffed["switches"]}
     assert (switches["STATEFRAME_EXEC_RPC_SECONDS"]["value"],
             switches["STATEFRAME_EXEC_RPC_SECONDS"]["source"]) == (60.0, "env")
-    assert (switches["REACT_REASONING_EFFORT"]["value"],
-            switches["REACT_REASONING_EFFORT"]["source"]) == ("high", "env")
-    assert (switches["REACT_SIDE_CALL_REASONING_EFFORT"]["value"],
-            switches["REACT_SIDE_CALL_REASONING_EFFORT"]["source"]) == ("none", "env")
+    # Both efforts equal the default profile's values, so the diff omits them.
+    assert "REACT_REASONING_EFFORT" not in switches
+    assert "REACT_SIDE_CALL_REASONING_EFFORT" not in switches
 
 
 @pytest.mark.parametrize("command", ("show", "diff"))
@@ -283,7 +283,7 @@ def test_config_reports_profile_reasoning_effort_over_ambient(command, monkeypat
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps({
         "schema": "stateframe-product-profile/1",
-        "switches": {"REACT_REASONING_EFFORT": "high", "REACT_SIDE_CALL_REASONING_EFFORT": "none"},
+        "switches": {"REACT_REASONING_EFFORT": "high", "REACT_SIDE_CALL_REASONING_EFFORT": "medium"},
     }), encoding="utf-8")
     config = tmp_path / "settings.toml"
     config.write_text(f"[model]\nswitch_profile = {json.dumps(str(profile))}\n", encoding="utf-8")
@@ -294,7 +294,7 @@ def test_config_reports_profile_reasoning_effort_over_ambient(command, monkeypat
     environment = runner._configured_profile(options)
     runner._apply_operator_reasoning_effort(environment)
     assert environment["REACT_REASONING_EFFORT"] == "high"
-    assert environment["REACT_SIDE_CALL_REASONING_EFFORT"] == "none"
+    assert environment["REACT_SIDE_CALL_REASONING_EFFORT"] == "medium"
     assert "REACT_SIDE_CALL_REASONING_EFFORT" in runner.engine_switches()
 
     assert cli.main(["config", command, "--config", str(config), "--json"]) == 0
@@ -302,7 +302,7 @@ def test_config_reports_profile_reasoning_effort_over_ambient(command, monkeypat
     row = switches["REACT_REASONING_EFFORT"]
     assert (row["value"], row["source"]) == (environment["REACT_REASONING_EFFORT"], "profile")
     row = switches["REACT_SIDE_CALL_REASONING_EFFORT"]
-    assert (row["value"], row["source"]) == ("none", "profile")
+    assert (row["value"], row["source"]) == ("medium", "profile")
 
 
 def test_config_show_text_includes_shipped_on_switches(monkeypatch, tmp_path, capsys):

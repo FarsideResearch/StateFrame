@@ -221,3 +221,26 @@ def test_model_id_is_only_the_profile_config_value():
     predates = {"src/stateframe/runner.py", "src/stateframe/engine/kernel_parallel_meter.py",
                 "tests/test_parallel_meter_handoff.py", "docs/guide/subframes.md"}
     assert set(result.stdout.split()) - predates == {"src/stateframe/profiles/hosted.json"}
+
+
+# The settings of the reference hosted runs (their resolved profile and run configuration).
+REFERENCE_SWITCHES = {
+    "REACT_REASONING_EFFORT": "low", "REACT_SIDE_CALL_REASONING_EFFORT": "none",
+    "STATEFRAME_CONTEXT_TOKENS": "262144", "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS": "16000",
+    "STATEFRAME_HERO_OUTPUT_TOKENS": "24000", "REACT_MAX_OUTPUT_TOKENS": "24000",
+    "REACT_INITIAL_OUTPUT_TOKENS": "24000", "REACT_REASONING_BUDGET_TOKENS": "4096",
+    "STATEFRAME_CEILING": "40000", "REACT_TEMP": "1.0", "REACT_STEPS": "0",
+}
+
+
+def test_default_profile_with_no_environment_equals_the_reference_settings(launched, clean_env, capsys):
+    clean_env.setenv(KEY_ENV, SENTINEL)
+    code, (options, _), output = launched(capsys=capsys)
+    assert code == 0 and options.profile == "hosted" == profiles.DEFAULT
+    switches = profiles.load(options.profile)
+    assert {name: switches.get(name) for name in REFERENCE_SWITCHES} == REFERENCE_SWITCHES
+    context, _budget, _how, handed = resolve_context(dict(switches), environment={})
+    assert context == 262_144 and handed[HERO_OUTPUT_ENV] == "24000"
+    assert handed.get("STATEFRAME_CEILING", switches["STATEFRAME_CEILING"]) == "40000"
+    assert (options.endpoint.base_url, options.endpoint.model, options.endpoint.api_key_env) == (
+        "https://api.deepinfra.com/v1/openai", MODEL_ID, KEY_ENV)

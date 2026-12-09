@@ -194,7 +194,7 @@ def test_common_defaults_match_existing_runtime_readers(monkeypatch):
             monkeypatch.delenv(spelling, raising=False)
         entries.append(entry)
     endpoint_limit, context, budget, checkpoint, check_stall = entries
-    slot, prompt, _, _ = runner.resolve_context(profiles.load(profiles.LOCAL), environment={})
+    slot, prompt, _, _ = runner.resolve_context(profiles.load(profiles.DEFAULT), environment={})
     assert endpoint_limit.default == endpoint._max_json_bytes()
     assert (context.default, budget.default) == (slot, prompt)
     assert check_stall.default == kernel_check_watchdog.host_check_stall_seconds({})
