@@ -43,11 +43,37 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   and recapture tests/fixtures/parallel/off_wire_main_<sha>/ (see off_wire_capture.py).
 # - When an intended wire change lands between cuts, recapture in its own commit that names
 #   the change. Never relax the byte comparison instead.
+# - The live released-vs-candidate comparison applies _INTENDED_WIRE_CHANGES to the released
+#   side only: one commit-cited row per intended change, each row must match at least once, and
+#   the list is cleared whenever the pin moves.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
 _OFF_RELEASE_VERSION = "0.12.8"
 _OFF_RELEASE_COMMIT = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
 _OFF_WIRE_FIXTURE = "off_wire_main_3bdb42fd"
+
+# Intended wire changes since the pinned release, applied to the released side only when it is
+# compared with the candidate. Each row names its commit and must match at least once; clear the
+# list whenever the pin moves to a newer release.
+_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
+    # 87560503: the front-door contract notice points at the task instead of restating it.
+    ("87560503", re.compile(rb"(\[contract\] PROCEED: goal=)[^;]*;"), rb"\1the task above;"),
+)
+
+
+def _apply_intended_wire_changes(run_dir: Path, out_dir: Path) -> Path:
+    """Copy a released run's wire with the intended changes applied; fail on a stale row."""
+    wire = out_dir / "wire"
+    wire.mkdir(parents=True)
+    used = {commit: 0 for commit, _, _ in _INTENDED_WIRE_CHANGES}
+    for name, body in _wire_requests(run_dir).items():
+        for commit, pattern, replacement in _INTENDED_WIRE_CHANGES:
+            body, count = pattern.subn(replacement, body)
+            used[commit] += count
+        (wire / name).write_bytes(body)
+    stale = sorted(commit for commit, count in used.items() if not count)
+    assert not stale, f"intended wire change rows never matched the released wire: {stale}"
+    return out_dir
 
 
 def _engine_timeout_seconds() -> int:
@@ -2150,8 +2176,10 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
             python, script, repo, tmp_path / "new-run", parallel_off=True,
             env_overrides=env_overrides, **script_options)
         _assert_wire_parity(old_a, endpoint_a, old_b, endpoint_b)
-        _assert_wire_parity(old_a, endpoint_a, new_run, new_endpoint)
-        _assert_wire_parity(old_b, endpoint_b, new_run, new_endpoint)
+        intended_a = _apply_intended_wire_changes(old_a, tmp_path / "intended-a")
+        intended_b = _apply_intended_wire_changes(old_b, tmp_path / "intended-b")
+        _assert_wire_parity(intended_a, endpoint_a, new_run, new_endpoint)
+        _assert_wire_parity(intended_b, endpoint_b, new_run, new_endpoint)
         new_effect_run, _ = _run_scripted_engine(
             python, directory_effect_script, repo, tmp_path / "new-directory-effect",
             parallel_off=True, allow_incomplete=True, env_overrides=env_overrides, **script_options)
@@ -2227,3 +2255,16 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
         _assert_default_off_result_parity(released_result, candidate_result, released_run, released_endpoint,
                                           new_run, new_endpoint)
         _assert_default_off_result_bytes_parity(released_result_bytes, candidate_result_bytes)
+
+
+def test_intended_wire_changes_rewrite_released_side_and_refuse_stale_rows(tmp_path, monkeypatch):
+    released = tmp_path / "released" / "wire"
+    released.mkdir(parents=True)
+    (released / "0001.request.json").write_bytes(
+        b'{"c": "x\\n\\n[contract] PROCEED: goal=Fix the pricing code.; done=t"}')
+    out = _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out")
+    assert (out / "wire" / "0001.request.json").read_bytes() == (
+        b'{"c": "x\\n\\n[contract] PROCEED: goal=the task above; done=t"}')
+    (released / "0001.request.json").write_bytes(b'{"c": "no notice"}')
+    with pytest.raises(AssertionError, match="87560503"):
+        _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out2")
