@@ -20,15 +20,13 @@ On older builds that still offer `STATEFRAME_BOUNDED_EDITS`, leave it off. Pairi
 
 The older `STATEFRAME_FRESH_EYES` option added one model call at the first completion attempt and could defer that attempt once based on the request and visible work. Neither experiment showed an overall improvement, and both have been removed from the current code. The separate `STATEFRAME_DONE_DEFERRAL` gate still blocks completion while a generated product check fails on the current tree.
 
-## Spec obligations and witness execution (opt-in)
-
-`STATEFRAME_SPEC_OBLIGATIONS=on` can lose work: if the obligations gate refuses completion and the run then exhausts its budget, the delivered tree can be the starting tree even when the receipt says it was modified. Versions 0.11.12 and 0.12.0 shipped with spec obligations on. The current shipped profile leaves them off.
+## Specification extraction and witness execution
 
 When specification extraction is enabled, set `STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS` in the run profile to choose the initial output budget. A truncated reply retries with twice the budget where the endpoint has room. If the limit still prevents a complete reply, only complete entries are kept and the extraction is marked incomplete.
 
 For long task briefs, the engine bounds how many named requirements it seeds and records unresolved overflow so later checks can discover it. Overflow still requires follow-up.
 
-The shipped profile can run witnesses with spec obligations off. If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion independently of the obligations ledger. A passing rerun clears that failure; each deferral uses another request within the run budget.
+If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion. A passing rerun clears that failure; each deferral uses another request within the run budget.
 
 ## Configuration and resume
 
@@ -327,7 +325,7 @@ A Linux public review probe can open up to 256 file descriptors or fewer if the 
 
 Specification extraction and witness authoring use additional calls to the configured provider. The same model can write the tests and implement the feature. A witness can misread the brief, assume the wrong API or fail during setup. Its ledger entry links to the source requirement for review. Ordinary pytest runs collect project tests separately from intact host-authored witnesses. Explicit witness selectors still run them. If a verified host witness fails to import before any test runs, the check stays unsuccessful and the result identifies the collection error. A passing declared check covers its own scope, and a run can reach its time limit with open requirements and no submitted result.
 
-Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` and `checks.spec_obligations` both to `false` to skip extraction and authoring.
+Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` to `false` to skip extraction and authoring.
 
 Early witness observations reflect the product revision and test execution named in the result. The main request must have room for the observation, and a later edit can make it stale. Witness results remain subject to the separate completion checks.
 

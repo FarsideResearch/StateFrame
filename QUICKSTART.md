@@ -97,9 +97,7 @@ StateFrame is licensed under the GNU Affero General Public License v3.0 only (AG
 Run `stateframe config init` to create a commented reference in
 `~/.config/stateframe/config.toml`. Uncomment the section and settings you
 want to use, then run `stateframe config show` to confirm which source wins.
-The shipped profile can author generated witness checks while specification
-obligations are off. To enable the specification-obligation completion check
-and independent witnesses together, set both `spec_obligations` and
-`spec_witnesses` to `true` in the `[checks]` section.
+The shipped profile can author generated witness checks. To turn them off, set
+`spec_witnesses` to `false` in the `[checks]` section.
 See the [configuration guide](docs/guide/configuration.md) for project files
 and embedded runs.

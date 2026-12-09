@@ -445,7 +445,7 @@ SAFE_TAIL = frozenset({
     "optional_work_deferred_for_submission",
     "witness_red_reshow_shed",  # A missing re-show leaves its request flag pending.
     # Decoupled witness audit records: the witness state checkpoint carries every decision.
-    "witness_decoupled_ignored", "witness_done_open", "witness_repair_verified",
+    "witness_done_open", "witness_repair_verified",
     "witness_construction_error",  # A construction verdict stays off the wire.
     # Generated-check atoms: a refused atom is never registered, and a route is derived from the
     # checkpointed witness verdicts; neither record is read back, so resume rebuilds from state.
@@ -512,7 +512,6 @@ SAFE_TAIL = frozenset({
     # State-changing ops (e.g. decision_cache_op_accepted) must NOT be listed here.
     "system_prompt_variant", "thinking_router_classified", "pattern_cards_rendered",
     "decision_cache_render", "tokens_row6_delivery_audit", "tool_sidecar_stripped",
-    "convergence_notice_rendered", "convergence_notice_delivered", "v46_mechanism_notice_superseded",
     # Census emissions record request preparation and the serialized wire; none
     # changes continuation state or performs an effect. Packet/digest facts are
     # derived from the checkpoint-bound workspace and request. Timing/cache fields
@@ -520,12 +519,6 @@ SAFE_TAIL = frozenset({
     "callsite_census_outcome", "callsite_census_prepared",
     "callsite_census_wire_outcome", "callsite_census_fired",
     "callsite_census_shadow", "callsite_census_incremental_shadow",
-    # Plan-observation audits carry no dispatch authority. The proposal and
-    # selected read are rebuilt from the replayed advisory exchange and source;
-    # delivery follows the sealed request replay, and commitment follows the
-    # replayed completion decision.
-    "plan_observation_proposal", "plan_observation_selected",
-    "plan_observation_delivered", "plan_observation_commitment",
     # STATEFRAME_PERPETUAL_SOAK=on prepare audit event (no state change).  Found by the
     # real-child soak: without it every soak resume refused (fix round, perpetual_soak).
     "perpetual_soak_prepare",
@@ -553,10 +546,9 @@ SAFE_TAIL = frozenset({
     "requested_evidence_probe_trigger", "requested_evidence_probe_response",
     "requested_evidence_probe_read", "requested_evidence_probe_used",
     # Refused writes preserve workspace bytes. The action receipt owns the refusal.
-    "blind_witness_edit_refused", "obligation_test_shrink",
-    # These audit projections carry no authority. The fixed spec gate configuration
-    # determines supersession and the existing completion check owns any refusal.
-    "exposure_manifest", "requirement_recheck_superseded", "tokenlab_v19_counterexample_refusal",
+    "blind_witness_edit_refused",
+    # These audit projections carry no authority.
+    "exposure_manifest", "tokenlab_v19_counterexample_refusal",
     "request_token_meter_observer_failed", "run_vitals",
     # Check-receipt execution-binding scope could not be resolved; the receipt falls back
     # to the unpinned scope. Audit only (dispatch=False), re-derived from the same pinned
@@ -684,7 +676,6 @@ DOCUMENTED_REJECT: dict[str, str] = {
         continuation_return_ready continuation_return_reconciled continuation_source_refresh_refused
         continuation_stranded continuation_transition continuation_transition_rejected continuation_unit_charged
         continuation_worker_checkpoint continuation_worker_stopped continuation_workspace_bound contract_orphan
-        convergence_observer_menu_projected convergence_observer_reset convergence_observer_summary
         coverage_reminders_evidence decide2_advisory_completed decide2_advisory_episode
         decide2_checkpoint_skipped decide2_completed decide_notice_suppressed decision_cache_seeded
         decision_cache_state decision_continuity_delta_rejected decision_continuity_organ_projection_failed
@@ -1333,23 +1324,14 @@ DOCUMENTED_REJECT.update({
     "obligations_truncated": (
         "A length-cut extraction reply grows the next request budget or ends extraction as truncated."
     ),
-    "spec_obligation_gate_refused": (
-        "The refusal updates the progress-keyed completion budget and the action response."
-    ),
     "spec_obligation_ledger_event": (
         "The obligation ledger moved beyond its checkpointed hash chain."
-    ),
-    "spec_obligation_witness_triage_merged": (
-        "The final report includes the results of executed witness triage that restore has not reconciled."
     ),
     "spec_obligations_call_failed": (
         "An extraction side call was attempted and may have consumed the provider allocation."
     ),
     "spec_obligations_extract": (
         "The extractor selected the obligation set used to initialize the checkpointed ledger."
-    ),
-    "spec_obligations_final_report": (
-        "The spec gate accepted a progress marker and may have recorded unmet obligations in the ledger."
     ),
     "spec_obligations_parse_failed": (
         "The extraction side call returned an invalid result that changes its retry or fallback path."

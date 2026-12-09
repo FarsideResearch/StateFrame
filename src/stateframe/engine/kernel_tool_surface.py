@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
-from contextvars import ContextVar
 
 
 MODE_ENV = "STATEFRAME_TOOL_SURFACE"
@@ -26,34 +25,12 @@ TOOL_SIGNALS = {
 }
 HOST_SIGNALS = frozenset(TOOL_SIGNALS.values())
 
-SPEC_TASK_OBLIGATIONS: ContextVar[bool | None] = ContextVar(
-    "spec_task_obligations", default=None,
-)
-
-
-def spec_obligations_dispatchable(
-        runtime: object | None = None, environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Use the run's effective setting, which also accounts for task applicability."""
-    configured = getattr(runtime, "stateframe_spec_obligations_mode", None)
-    if configured is not None:
-        return configured == "on"
-    if environ is None and (active := SPEC_TASK_OBLIGATIONS.get()) is not None:
-        return active
-    env = os.environ if environ is None else environ
-    if str(env.get("STATEFRAME_SPEC_OBLIGATIONS", "")).strip().lower() in {"", "off", "0", "false"}:
-        return False
-    from kernel_spec_obligations import enabled as spec_enabled
-
-    return spec_enabled(env)
-
-
 def spec_obligations_guidance_enabled() -> bool:
-    """Follow the effective ledger setting unless comparing historical request prose."""
+    """Request prose names open obligations only on the historical comparison arm."""
     mode = os.environ.get(OBLIGATIONS_GUIDANCE_GATE_ENV, "on").strip().lower()
     if mode not in {"off", "on"}:
         raise ValueError(f"{OBLIGATIONS_GUIDANCE_GATE_ENV} must be off or on")
-    return mode == "off" or spec_obligations_dispatchable()
+    return mode == "off"
 
 
 # The native dispatch chain and its always-installed runtime operations.
@@ -90,8 +67,6 @@ def composed_dispatchable(name: str, runtime: object) -> bool:
     """Resolve a native tool against installed routes, independent of turn authority."""
     if name in _CORE_ROUTES or name in getattr(runtime, "_composed_dispatch_decoys", ()):
         return True
-    if name == "obligations":
-        return spec_obligations_dispatchable(runtime)
     if name in {"shell", "parallel", "dispute_check"}:
         return runner_dispatchable(name, runtime=runtime)
     if name in {"read_ticket", "dispute"}:
@@ -263,8 +238,6 @@ def runner_dispatchable(name: str, *, runtime: object | None = None) -> bool:
     this holds; otherwise it falls through to UNKNOWN_TOOL.  The green-lock menu
     authority consumes the same predicate, so it never offers an undispatchable tool.
     """
-    if name == "obligations":
-        return spec_obligations_dispatchable(runtime)
     from kernel_agent_tools import service as agent_tools_service
     from kernel_agent_schemas import OBSERVATION_NAMES
     from kernel_git_commit import registered_names

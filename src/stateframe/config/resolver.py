@@ -104,7 +104,7 @@ _HOST_ENV_PREFIXES = profiles.PRIVILEGED_PREFIXES
 _SHELL_BEHAVIOR_CARRIERS = {"STATEFRAME_SHELL_STATE", "STATEFRAME_SHELL_ENV_IDENTITY_EPOCH"}
 # The packaged profile enables these checks. Engines using a custom profile
 # without the corresponding setting keep the engine's off fallback.
-_PROFILE_ONLY_SPEC_CHECKS = {"STATEFRAME_SPEC_OBLIGATIONS", "STATEFRAME_SPEC_WITNESSES"}
+_PROFILE_ONLY_SPEC_CHECKS = {"STATEFRAME_SPEC_WITNESSES"}
 
 REASONING_BUDGET_KEY = "reasoning_budget_tokens"
 REASONING_BUDGET_FLAG = "--reasoning-budget-tokens"
@@ -125,7 +125,6 @@ REASONING_BUDGET_SETTINGS: dict[str, tuple[str, int | None]] = {
     "public_review_reasoning_budget_tokens": ("REACT_PUBLIC_REVIEW_REASONING_BUDGET_TOKENS", 4096),
     "plain_reasoning_budget_tokens": ("REACT_PLAIN_REASONING_BUDGET_TOKENS", 0),
     "self_plan_reasoning_budget_tokens": ("REACT_SELF_PLAN_REASONING_BUDGET_TOKENS", 4096),
-    "plan_observation_reasoning_budget_tokens": ("REACT_PLAN_OBSERVATION_REASONING_BUDGET_TOKENS", None),
     "summary_reasoning_budget_tokens": ("REACT_SUMMARY_REASONING_BUDGET_TOKENS", None),
     "turtle_reasoning_budget_tokens": ("REACT_TURTLE_REASONING_BUDGET_TOKENS", None),
     "public_identifier_slot_reasoning_budget_tokens": ("REACT_PUBLIC_IDENTIFIER_SLOT_REASONING_BUDGET_TOKENS", None),

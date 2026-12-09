@@ -781,7 +781,6 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     from kernel_working_set_prepare import (
         Blocked, PreparedCandidate, prepare_candidate, prepare_reclaimed_candidate,
         qualify_recovery_candidate, recovery_exact_cap, richest_release_candidate,
-        unshown_linked_files,
     )
     from kernel_working_set_proof import full_capture_witnesses
     from kernel_working_set_shadow import freeze_shadow, SnapshotFailure
@@ -802,12 +801,6 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         byte_wall_degrade_enabled, collect_byte_ceilings, recovery_enabled, trial_measurement,
     )
 
-    linked_keep_first = ()
-    spec_ledger_on = getattr(runtime, "stateframe_spec_obligations_mode", "off") == "on"
-    if spec_ledger_on:
-        links = getattr(runtime, "linked_keep_first", ())
-        if isinstance(links, (list, tuple)):
-            linked_keep_first = tuple(links)
 
     chain_recovery = recovery_enabled()
     capture._hero_output_reserve_reduced = None
@@ -968,7 +961,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
 
         expanded = replace(snapshot, byte_cap=ceiling)
         return expanded, prepare_candidate(
-            expanded, measure=exact_or_offline, linked_keep_first=linked_keep_first)
+            expanded, measure=exact_or_offline)
 
     omissions = []
     reasons = []
@@ -1114,7 +1107,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
     def prepare_candidate_attempt(candidate_snapshot):
         if not chain_recovery:
             candidate = prepare_candidate(
-                candidate_snapshot, measure=measure, linked_keep_first=linked_keep_first)
+                candidate_snapshot, measure=measure)
             return candidate, None, None
         with trial_measurement(meter) as candidate_trial:
             def count(wire):
@@ -1129,7 +1122,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 return measured_candidate
 
             candidate = prepare_candidate(
-                candidate_snapshot, measure=count, linked_keep_first=linked_keep_first)
+                candidate_snapshot, measure=count)
             proof = qualify(candidate) if isinstance(candidate, PreparedCandidate) else None
             if proof is not None and source_delivery_satisfied(proof[3]):
                 candidate_trial.select(candidate.wire)
@@ -1845,11 +1838,6 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         capture.journal.emit("working_set_optional_evidence_dropped",
                             request_id=capture.request_id, body_sha256=certificate.body_sha256,
                             **evidence_drop)
-    if spec_ledger_on:
-        unshown = unshown_linked_files(certificate, linked_keep_first)
-        runtime._spec_linked_files_not_shown = unshown
-        if unshown != prepared.linked_files_not_shown:
-            prepared = replace(prepared, linked_files_not_shown=unshown)
     return body, prepared
 
 

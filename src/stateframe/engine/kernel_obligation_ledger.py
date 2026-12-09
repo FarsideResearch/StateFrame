@@ -17,7 +17,6 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Callable
 
 
 SCHEMA = "stateframe-spec-obligation-ledger/1"
@@ -52,11 +51,6 @@ _NON_PRODUCT_CALLS = frozenset({
     "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum",
     "super", "tuple", "type", "vars", "zip", "__import__",
 })
-
-_TEST_SHRINK_BASE_GUARD: Callable[..., str | None] | None = None
-_TEST_SHRINK_WRAPPER: Callable[..., str | None] | None = None
-_TEST_SHRINK_LEDGER: object | None = None
-
 
 class LedgerJournalError(RuntimeError):
     """The event is in memory but could not be appended to the run journal."""
@@ -295,46 +289,6 @@ _OBLIGATION_OP_SCHEMAS = (
         "check": {"type": "string", "maxLength": MAX_CHECK_CHARS},
     }, ("id", "obligation", "reason", "quote")),
 )
-OBLIGATIONS_TOOL: dict[str, object] = {
-    "type": "function",
-    "function": {
-        "name": "obligations",
-        "description": (
-            "Record or refine the implementation plan as append-only obligations. Use add, split, depend, note, "
-            "dispute, link, list, source, or supersede. Depend records the complete current dependency set, "
-            "with an empty list to clear it. There is no edit or delete operation; split an obligation to refine it. "
-            "Supersede must include a verbatim source quote and a reason. "
-            "Call with no arguments to list open obligations. For later pages, use list with next_cursor as cursor."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": list(_TOOL_OPS)},
-                "id": _ID_SCHEMA,
-                "obligation": {"type": "string", "maxLength": MAX_OBLIGATION_CHARS},
-                "check": {"type": "string", "maxLength": MAX_CHECK_CHARS},
-                "depends_on": {"type": "array", "items": _ID_SCHEMA, "maxItems": MAX_DEPENDENCIES},
-                "files": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_DEPENDENCIES},
-                "children": {"type": "array", "minItems": 2, "maxItems": MAX_SPLIT_CHILDREN,
-                             "items": _CHILD_SCHEMA},
-                "on": {"oneOf": [_ID_SCHEMA, {"type": "array", "items": _ID_SCHEMA,
-                                                "maxItems": MAX_DEPENDENCIES}]},
-                "text": {"type": "string", "maxLength": MAX_NOTE_CHARS},
-                "reason": {"type": "string", "maxLength": MAX_NOTE_CHARS},
-                "quote": {"type": "string", "maxLength": MAX_NOTE_CHARS},
-                "evidence": {"oneOf": [_TEXT_SCHEMA, {"type": "array", "items": _TEXT_SCHEMA,
-                                                        "maxItems": MAX_DEPENDENCIES}]},
-                "path": {"type": "string", "maxLength": 512},
-                "why": {"type": "string", "maxLength": 1000},
-                "cursor": _LIST_CURSOR_SCHEMA,
-            },
-            "additionalProperties": False,
-            "oneOf": [*_OBLIGATION_OP_SCHEMAS, {"type": "object", "properties": {}, "additionalProperties": False}],
-        },
-    },
-}
-
-
 def _event_hash(event: Mapping[str, object]) -> str:
     return _digest({key: value for key, value in event.items() if key != "sha256"})
 
@@ -507,146 +461,6 @@ def vacuous_reason(test_source: str, test_name: str) -> str | None:
     return f"{label} asserts nothing about product behavior"
 
 
-def _spec_obligations_enabled() -> bool:
-    from kernel_spec_obligations import enabled
-
-    return enabled()
-
-
-def _test_shrink_ids(ledger: object, path: object, source: str,
-                     root: Path | None) -> tuple[str, ...]:
-    """Find open or satisfied obligations cited by an existing repository test."""
-    target = path if isinstance(path, Path) else Path(str(path))
-    repository = Path(root).resolve() if root is not None else getattr(ledger, "_repo_root", None)
-    try:
-        resolved = target.resolve(strict=True)
-        relative = resolved.relative_to(repository).as_posix() if isinstance(repository, Path) else target.as_posix()
-    except (OSError, RuntimeError, ValueError):
-        return ()
-    parts = Path(relative).parts
-    path_name = Path(relative).name
-    test_tree = "tests" in parts or "test" in parts
-    root_pytest_file = (len(parts) == 1
-                        and (path_name.startswith("test_") or path_name.endswith("_test.py")))
-    if not relative.endswith(".py") or not (test_tree or root_pytest_file):
-        return ()
-
-    projection = ledger._projection()
-    obligations = projection["obligations"]
-    order = projection["order"]
-    disputed = projection["disputed"]
-    superseded = projection["superseded"]
-    children = projection["children"]
-    results = projection["test_results"]
-    if not all(isinstance(value, Mapping) for value in
-               (obligations, disputed, superseded, children, results)) or not isinstance(order, list):
-        return ()
-
-    def satisfied(identifier: str, visiting: frozenset[str] = frozenset()) -> bool:
-        if identifier in visiting or identifier in disputed or identifier in superseded:
-            return False
-        descendants = children.get(identifier, ())
-        if descendants:
-            return all(satisfied(str(child), visiting | {identifier}) for child in descendants)
-        status = results.get(identifier, {})
-        return (isinstance(status, Mapping) and bool(status)
-                and all(bool(result[0]) for result in status.values()))
-
-    cited_text = f"{relative}\n{source}"
-    matched: list[str] = []
-    for raw_identifier in order:
-        identifier = str(raw_identifier)
-        if identifier not in obligations or identifier in disputed or identifier in superseded:
-            continue
-        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(identifier)}(?![A-Za-z0-9])", cited_text):
-            continue
-        if not ledger._resolved(identifier, projection) or satisfied(identifier):
-            matched.append(identifier)
-    return tuple(matched)
-
-
-def _install_test_shrink_guard(ledger: object) -> None:
-    """Add the obligation-specific check at the engine's shared writer seam.
-
-    Every normal edit tool passes through ``guard_write``. Keeping this hook
-    beside the run-scoped ledger lets the feature stay switch-gated without
-    changing the legacy writer modules or their switch-off request path.
-    """
-    global _TEST_SHRINK_BASE_GUARD, _TEST_SHRINK_LEDGER, _TEST_SHRINK_WRAPPER
-    if not _spec_obligations_enabled():
-        return
-    import kernel_destructive_edit_guard
-
-    _TEST_SHRINK_LEDGER = ledger
-    if _TEST_SHRINK_WRAPPER is None:
-        original = kernel_destructive_edit_guard.guard_write
-        _TEST_SHRINK_BASE_GUARD = original
-
-        def guard_write(path: object, after_source: str, *, root: Path | None = None,
-                        public_brief: object = None) -> str | None:
-            if not _spec_obligations_enabled():
-                return original(path, after_source, root=root, public_brief=public_brief)
-            active = _TEST_SHRINK_LEDGER
-            if active is not None and isinstance(after_source, str):
-                target = path if isinstance(path, Path) else Path(str(path))
-                try:
-                    before_source = (target.read_text(encoding="utf-8", errors="replace")
-                                     if target.is_file() else None)
-                except OSError:
-                    before_source = None
-                if before_source is not None:
-                    before_lines = len(before_source.splitlines())
-                    after_lines = len(after_source.splitlines())
-                    identifiers = _test_shrink_ids(active, target, before_source, root)
-                    if identifiers and 2 * after_lines < before_lines:
-                        repository = (
-                            Path(root).resolve() if root is not None
-                            else Path(getattr(active, "_repo_root", Path.cwd())).resolve()
-                        )
-                        relative = target.resolve(strict=True).relative_to(repository).as_posix()
-                        refusal = (
-                            f"OBLIGATION_TEST_SHRINK_REFUSED {relative} "
-                            f"{before_lines} {after_lines}; obligations "
-                            f"{', '.join(identifiers)} are cited by this test file. Nothing was changed."
-                        )
-                        journal = getattr(active, "_journal", None)
-                        emit = getattr(journal, "emit", None)
-                        if not callable(emit):
-                            return (f"{refusal} Audit event could not be recorded; "
-                                    "the write remains refused.")
-                        try:
-                            emit(
-                                "obligation_test_shrink",
-                                producer="kernel_obligation_ledger",
-                                path=relative,
-                                before_lines=before_lines,
-                                after_lines=after_lines,
-                                obligation_ids=list(identifiers),
-                                refusal=refusal,
-                            )
-                        except Exception:
-                            return (f"{refusal} Audit event could not be recorded; "
-                                    "the write remains refused.")
-                        return refusal
-            if _TEST_SHRINK_BASE_GUARD is None:
-                raise RuntimeError("obligation test-shrink writer guard is not initialized")
-            return _TEST_SHRINK_BASE_GUARD(
-                path, after_source, root=root, public_brief=public_brief)
-
-        _TEST_SHRINK_WRAPPER = guard_write
-
-    wrapper = _TEST_SHRINK_WRAPPER
-    base = _TEST_SHRINK_BASE_GUARD
-    assert wrapper is not None and base is not None
-    kernel_destructive_edit_guard.guard_write = wrapper
-    # This tool imports the shared guard once at module load; other writers
-    # resolve it dynamically and see the replacement above.
-    edit_source_tool = sys.modules.get("kernel_edit_source_tool")
-    namespace = getattr(edit_source_tool, "__dict__", None)
-    if isinstance(namespace, dict) and namespace.get("guard_write") is base:
-        namespace["guard_write"] = wrapper
-
-
 class Ledger:
     """Append-only obligation events with a verifiable SHA-256 hash chain."""
 
@@ -702,7 +516,6 @@ class Ledger:
                     raise ValueError("stored spec text is required to validate obligation provenance")
                 _validate_source_record(record, spec_text)
         self._spec_text = spec_text
-        _install_test_shrink_guard(self)
 
     def verify_chain(self) -> bool:
         return _verify_events(self._events)
@@ -940,26 +753,6 @@ class Ledger:
             else:
                 notes.append(str(outcome["message"]))
         return linked, notes
-
-    def apply_tool_with_receipt(self, arguments: dict[str, object]) -> tuple[dict[str, object], str]:
-        """Classify the requested operation from its public reply and the events it committed."""
-        kind = arguments.get("op") if isinstance(arguments, Mapping) else None
-        if isinstance(kind, str) and kind in _EVENTS and kind not in _TOOL_OPS:
-            return {"ok": False, "error": f"unsupported obligation operation: {kind}"}, "REJECTED_CONTRACT"
-
-        start = len(self._events)
-        result = self.apply(arguments)
-        if kind not in _TOOL_OPS:
-            return result, "REJECTED_CONTRACT"
-        if kind in ("list", "source"):
-            return result, "OK" if result.get("ok") is True else "SELECTOR_ERROR"
-        if result.get("ok") is not True:
-            return result, "REJECTED"
-        # A refused link can successfully append a validation note. Only the
-        # requested ledger event establishes that the intended write landed.
-        if any(event["op"] == kind for event in self._events[start:]):
-            return result, "ACCEPTED"
-        return result, "REJECTED"
 
     def apply(self, op: dict[str, object]) -> dict[str, object]:
         """Apply one model or host operation without editing prior events."""
@@ -1336,42 +1129,6 @@ class Ledger:
         return [" <-> ".join(sorted(component, key=_id_number)) + " cycle; pick one with depend"
                 for component in components]
 
-    def links_for_open(self) -> tuple[str, ...]:
-        """Return linked paths ordered READY first, then by most recent link."""
-        projection = self._projection()
-        open_items = self.open_items()
-        ready_ids = {str(item["id"]) for item in open_items if item["status"] == "READY"}
-        open_ids = {str(item["id"]) for item in open_items}
-        ranked: dict[str, tuple[int, int]] = {}
-        links = projection["links"]
-        assert isinstance(links, list)
-        for event in links:
-            obligation_id = str(event["id"])
-            if obligation_id not in open_ids:
-                continue
-            path = str(event["path"])
-            rank = (0 if obligation_id in ready_ids else 1, -int(event["seq"]))
-            if path not in ranked or rank < ranked[path]:
-                ranked[path] = rank
-        return tuple(sorted(ranked, key=lambda path: (*ranked[path], path)))
-
-    def progress_marker(self) -> str:
-        """Stable marker changed by new plan, dispute, closure, or green evidence."""
-        progress: list[str] = []
-        test_status: dict[tuple[str, str], bool] = {}
-        for event in self._events:
-            op = event["op"]
-            if op in {"add", "split", "dispute", "supersede"}:
-                progress.append(str(event["sha256"]))
-            elif op == "discharge" and event.get("green") is True:
-                key = (str(event["id"]), str(event["test"]))
-                if test_status.get(key) is not True:
-                    progress.append(str(event["sha256"]))
-                    test_status[key] = True
-            elif op == "regress":
-                test_status[(str(event["id"]), str(event["test"]))] = False
-        return _digest(progress)
-
     def final_report(self, witness_result: Mapping[str, object] | None = None) -> dict[str, object]:
         """Summarize obligations and, when supplied, copy in blind-witness triage rows."""
         projection = self._projection()
@@ -1433,75 +1190,3 @@ class Ledger:
             if isinstance(witnesses, Mapping):
                 report["witnesses"] = copy.deepcopy(dict(witnesses))
         return report
-
-    def current_clause(self) -> str:
-        """Keep an active clause when work touched it, otherwise start at the first ready item."""
-        projection = self._projection()
-        obligations = projection["obligations"]
-        assert isinstance(obligations, Mapping)
-        ready = [str(item.get("clause", "")) for item in self.open_items()
-                 if item.get("status") == "READY"]
-        ready_clauses = set(ready)
-        for event in reversed(self._events):
-            source = event.get("source")
-            if event["op"] == "note" and source == "link-validation":
-                continue
-            # Older checkpoints stored the host's automatic link reason without its origin.
-            if event["op"] == "link" and (source == "file-hint" or
-                    (source is None and event.get("why") == "named in the obligation")):
-                continue
-            ident = event.get("id")
-            record = obligations.get(str(ident)) if ident is not None else None
-            if isinstance(record, Mapping):
-                clause = str(record.get("clause", ""))
-                if clause and clause in ready_clauses:
-                    return clause
-        return ready[0] if ready else ""
-
-    def ids_for_clause(self, clause: str) -> tuple[str, ...]:
-        """Return active obligation IDs tied to a source clause, oldest first."""
-        projection = self._projection()
-        obligations = projection["obligations"]
-        assert isinstance(obligations, Mapping)
-        return tuple(ident for ident in self._creation_order(projection)
-                     if isinstance(obligations.get(ident), Mapping)
-                     and (ident == str(clause)
-                          or str(obligations[ident].get("clause", "")) == str(clause)))
-
-    def satisfied_ids_for_clause(self, clause: str) -> tuple[str, ...]:
-        """Return terminal non-disputed/non-superseded IDs for clause witness discharge."""
-        projection = self._projection()
-        obligations = projection["obligations"]
-        disputed = projection["disputed"]
-        superseded = projection["superseded"]
-        children = projection["children"]
-        results = projection["test_results"]
-        assert isinstance(obligations, Mapping) and isinstance(children, Mapping)
-        assert isinstance(disputed, Mapping) and isinstance(superseded, Mapping)
-        assert isinstance(results, Mapping)
-        return tuple(ident for ident in self._creation_order(projection)
-                     if isinstance(obligations.get(ident), Mapping)
-                     and (ident == str(clause)
-                          or str(obligations[ident].get("clause", "")) == str(clause))
-                     and ident not in disputed and ident not in superseded
-                     and not children.get(ident)
-                     and isinstance(results.get(ident), Mapping)
-                     and bool(results[ident])
-                      and all(bool(result[0]) for result in results[ident].values()))
-
-
-def handle_obligations_tool(ledger: Ledger, arguments: Mapping[str, object]) -> dict[str, object]:
-    """Dispatch the single model-visible schema to its run-scoped ledger."""
-    if not isinstance(ledger, Ledger):
-        return {"ok": False, "error": "obligation ledger is unavailable"}
-    if not isinstance(arguments, Mapping):
-        return {"ok": False, "error": "obligations arguments must be an object"}
-    return ledger.apply(dict(arguments) if arguments else {"op": "list"})
-
-
-def make_obligations_handler(ledger: Ledger) -> Callable[[Mapping[str, object]], dict[str, object]]:
-    """Bind the schema handler to a run-scoped ledger without adding another tool."""
-    return lambda arguments: handle_obligations_tool(ledger, arguments)
-
-
-OBLIGATIONS_TOOL_HANDLER = handle_obligations_tool

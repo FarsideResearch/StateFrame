@@ -1248,7 +1248,6 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_UNIT_PLAN_V2": ("off", "on"),  # index-ordered multi-file unit plan
     "STATEFRAME_SEAM_RECALL": ("off", "on"),  # cross-file seam_violations recall
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
-    "STATEFRAME_SPEC_OBLIGATIONS": ("off", "on"),  # task spec ledger and in-world done gate
     "STATEFRAME_SPEC_WITNESSES": ("off", "on"),  # independent, host-authored spec acceptance witnesses
     "STATEFRAME_WITNESS_DECOUPLED": ("on", "off"),
     "STATEFRAME_DONE_DEFERRAL": ("on", "off"),
@@ -1262,7 +1261,6 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_DATA_WORKSPACE": ("off", "on"),  # data workspace evidence packets; off is byte-identical
     "STATEFRAME_REPORT_DENOMINATORS": ("off", "on"),
     WRITE_FIGURES_SENTENCE_SWITCH: ("off", "on"),  # draft source-bound comparison captions before renderer choice
-    "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
     "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
@@ -1429,10 +1427,8 @@ OPT_IN_ALIASES = {
     "STATEFRAME_VIABLE_ALTERNATIVES": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_TASK_HIERARCHY": {"false": "off"},
     "STATEFRAME_PUBLIC_IDENTIFIER_SLOT": {"false": "off", "0": "off"},
-    "STATEFRAME_PLAN_OBSERVATION_VALUE": {"0": "off", "false": "off"},
     "STATEFRAME_PROPOSITION_FOOTNOTES": {"false": "off", "0": "off"},
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": {"true": "on", "1": "on", "false": "off", "0": "off"},
-    "STATEFRAME_SPEC_OBLIGATIONS": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_SPEC_WITNESSES": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_WITNESS_DECOUPLED": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_DONE_DEFERRAL": {"0": "off", "false": "off", "1": "on", "true": "on"},
@@ -1656,8 +1652,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
         chosen[name] = value
     configured = {**(profile or {}), **chosen, **(overrides or {})}
     decoupled = (configured.get("STATEFRAME_WITNESS_DECOUPLED") == "on"
-                 and configured.get("STATEFRAME_SPEC_WITNESSES") == "on"
-                 and configured.get("STATEFRAME_SPEC_OBLIGATIONS") != "on")
+                 and configured.get("STATEFRAME_SPEC_WITNESSES") == "on")
     if (configured.get("STATEFRAME_TESTMAKER") == "on" and "STATEFRAME_DECOMP_ATOMS" not in configured
             and (decoupled or configured.get("STATEFRAME_WITNESS_EXECUTION") != "off")
             and "STATEFRAME_DECOMP_ATOMS" in engine_switches(engine_dir)):

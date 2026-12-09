@@ -23,7 +23,6 @@ from kernel_sentence_boundaries import sentence_ranges
 _LOGGER = logging.getLogger(__name__)
 
 
-SWITCH = "STATEFRAME_SPEC_OBLIGATIONS"
 STATE_KEY = "spec_obligations"
 MAX_INPUT_TOKENS = 48 * 1024
 INPUT_TOKEN_BYTES = 4
@@ -164,15 +163,6 @@ class SpecObligation:
             )
         except (TypeError, ValueError) as exc:
             raise _ParseError(str(exc)) from exc
-
-
-def enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Return the strict, default-off spec-obligation switch state."""
-    source = os.environ if environ is None else environ
-    value = source.get(SWITCH, "off")
-    if not isinstance(value, str) or value.lower() not in {"on", "off"}:
-        raise ValueError(f"{SWITCH} must be off or on")
-    return value.lower() == "on"
 
 
 def applicable(task_text: str, *, product_paths: Sequence[str],
@@ -1060,8 +1050,8 @@ def _positive_int(value: object, name: str) -> None:
 
 
 __all__ = [
-    "ATOMIC_PROMPT", "BASE_PROMPT", "MAX_INPUT_TOKENS", "STATE_KEY", "SWITCH",
-    "SpecObligation", "SpecObligationState", "applicable", "enabled", "extract_spec_obligations",
+    "ATOMIC_PROMPT", "BASE_PROMPT", "MAX_INPUT_TOKENS", "STATE_KEY",
+    "SpecObligation", "SpecObligationState", "applicable", "extract_spec_obligations",
     "MAX_TOKENS_ENV", "initial_max_tokens", "issue_order", "natural_key",
     "source_clause_text", "source_for_quote", "spec_record", "validate_quote", "verify_spec_record",
 ]
