@@ -565,6 +565,17 @@ SAFE_TAIL = frozenset({
     "remaining_sites_failed",  # Advisory preparation or reporting failed for this request id only.
     "remaining_sites_shed",  # The flag deduplicates the notice while preserving the request's frozen retry bytes.
     "spec_first_red_applied",  # The composer reapplies the constant addendum independently of this audit.
+    # Skip diagnostics for the done-time obligation gate and the skeptic: they only say why a
+    # check stayed quiet. The once-per-run flags and any repair live in memory/snapshot state, so
+    # a resumed attempt re-evaluates the same done afresh (same family as done_refused_open_obligations).
+    "done_open_obligations_skipped", "skeptic_skipped",
+    # Stream ended without a usage chunk: the spend is recorded as unknown, never zero. Audit only
+    # (dispatch=False); calibration and budgets re-derive from the request body and later samples.
+    "provider_usage_unknown",
+    # Host-side unit accounting facts journalled just before parallel_unit_terminal. They are
+    # derived from the unit's on-disk receipts (log truncations, killed sends), carry no authority,
+    # and no reader replays them; started/salvaged/terminal stay DOCUMENTED_REJECT for reconcile.
+    "parallel_unit_log_truncated", "parallel_unit_send_killed",
 }) | _CAPACITY_SAFE_TAIL
 CHALLENGE_BUDGET_SAFE_TAIL = frozenset({
     "challenge_budget_state", "done_challenge_once", "done_challenge_overridden",
