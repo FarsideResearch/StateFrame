@@ -102,10 +102,9 @@ def test_git_reads_ignore_workspace_fsmonitor(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(root), "add", "tests/test_a.py"], check=True,
                    env={**os.environ, "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=false'"})
 
-    # A repo whose config names a command is refused: the change set is unknown (None),
-    # never computed by running the command.
-    assert kis.touched_since_base(root) is None
-    assert kis.test_universe(root) == ["tests/test_a.py"]  # filesystem walk
+    # fsmonitor is overridden on every read, so the repo keeps its git reads.
+    assert "app.py" in (kis.touched_since_base(root) or [])
+    assert kis.test_universe(root) == ["tests/test_a.py"]
     assert not marker.exists()
 
 
@@ -151,8 +150,12 @@ _FAMILIES = {
 }
 
 
-@pytest.mark.parametrize("family", sorted(_FAMILIES))
-def test_git_reads_refuse_every_command_config_family(tmp_path: Path, family: str) -> None:
+# Families whose command can fire on our reads, or that -c cannot neutralize: refused.
+_REFUSED = {"filter_clean", "filter_smudge", "filter_process", "diff_textconv", "diff_external", "include_path",
+            "includeif_path"}
+
+
+def _configured_repo(tmp_path: Path, family: str) -> tuple[Path, Path]:
     root = tmp_path / "ws"
     _committed_repo(root)
     marker = tmp_path / "command-ran"
@@ -167,11 +170,57 @@ def test_git_reads_refuse_every_command_config_family(tmp_path: Path, family: st
     if attributes:
         _write(root / ".gitattributes", "*.py filter=evil diff=evil\n")
     os.utime(root / "app.py", (1, 1))  # stat-dirty: status re-reads (and would clean) it
+    return root, marker
 
-    assert kis.touched_since_base(root) is None
+
+@pytest.mark.parametrize("family", sorted(_FAMILIES))
+def test_git_reads_never_run_a_command_config_family(tmp_path: Path, family: str) -> None:
+    root, marker = _configured_repo(tmp_path, family)
+
+    touched = kis.touched_since_base(root)
+
+    if family in _REFUSED:
+        assert touched is None and kis.workspace_git_refusal(root)
+    else:  # neutralized with -c overrides: the reads still work
+        assert touched == [] and kis.workspace_git_refusal(root) == ()
     assert kis.test_universe(root) == ["tests/test_a.py"]
     assert not marker.exists()
     assert (root / "app.py").read_text() == _APP
+
+
+def test_husky_hooks_path_repo_keeps_git_reads(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    _committed_repo(root)
+    _write(root / ".husky" / "pre-commit", "#!/bin/sh\nexit 0\n")
+    subprocess.run(["git", "-C", str(root), "config", "core.hooksPath", ".husky"], check=True)
+    _write(root / "app.py", "VALUE = 2\n")
+
+    assert kis.touched_since_base(root) == ["app.py"]
+    assert kis.workspace_git_refusal(root) == ()
+
+
+class _Journal:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def emit(self, kind: str, **fields) -> None:
+        self.events.append((kind, fields))
+
+
+def test_git_refusal_is_a_typed_journal_event_and_receipt_line(tmp_path: Path, monkeypatch, caplog) -> None:
+    root, _marker = _configured_repo(tmp_path, "filter_clean")
+    monkeypatch.setattr(kis, "default_cache_dir", lambda _root: tmp_path / "cache")
+    runtime = types.SimpleNamespace(journal=_Journal())
+
+    with caplog.at_level("WARNING"):
+        receipt = kis.receipt_for_run(root, sys.executable, runtime)
+
+    assert runtime.journal.events == [(kis.GIT_REFUSED_EVENT, {
+        "keys": ["filter.evil.clean"], "skipped": "impacted_suite_git_reads", "dispatch": False})]
+    assert receipt is not None
+    assert "workspace git config names commands (filter.evil.clean); git reads skipped" in receipt
+    assert "git reads skipped" not in receipt.splitlines()[0]  # the suite header stays first
+    assert "git reads skipped" in caplog.text
 
 
 def test_git_reads_still_sandboxed_when_detector_misses(tmp_path: Path, monkeypatch) -> None:
