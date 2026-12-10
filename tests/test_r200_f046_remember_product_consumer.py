@@ -16,7 +16,7 @@ import pytest
 
 from _hero_profile import historical_profile_args
 from _timeouts import scaled
-from engine_run import start_monitored
+from engine_run import run_monitored, start_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
 from kernel_request_evidence_closure import source_revision
 from kernel_r200_f046_remember_product_consumer import (
@@ -143,8 +143,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
     process = None
     try:
         if resume is None:
-            result = subprocess.run(command, capture_output=True, timeout=scaled(180),
-                                    **subprocess_args)
+            result = run_monitored(command, run_dir=run, step="F046 provider",
+                                   expected_seconds=scaled(180), **subprocess_args)
         else:
             started = time.time()
             process = start_monitored(
@@ -167,8 +167,9 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
             release.set()
             process.communicate(timeout=scaled(30))
             # resume reuses the run's recorded profile and does not accept --profile.
-            result = subprocess.run([*cli, "resume", str(run), *connection], capture_output=True,
-                                    timeout=scaled(180), **subprocess_args)
+            result = run_monitored([*cli, "resume", str(run), *connection], run_dir=run,
+                                   step="F046 provider resume", expected_seconds=scaled(180),
+                                   **subprocess_args)
             assert len(received) == 4, result.stdout + result.stderr
             assert received[-1] == pending
             received.pop()
