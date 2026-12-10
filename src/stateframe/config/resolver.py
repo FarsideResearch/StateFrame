@@ -59,6 +59,30 @@ class Resolved:
 
 _SECTIONS = ("model", "limits", "context", "caching", "tools", "editing", "checks",
              "parallel", "chat", "speed", "storage", "observability", "security", "experimental")
+
+
+@dataclass(frozen=True)
+class _RetiredFileSetting:
+    """Historical operator-file schema. A retired setting has no runtime carrier."""
+
+    key: str
+    section: int
+    type: str
+    choices: tuple | Mapping
+    project_safe = False
+    reason = "requires operator configuration"
+    env = cli = None
+    old_env = old_cli = ()
+
+
+_RETIRED_FILE_SETTINGS = {entry.key: entry for entry in (
+    _RetiredFileSetting("spec_obligations", _SECTIONS.index("checks") + 1, "bool", (True, False)),
+    _RetiredFileSetting("estimate_planning_evidence_value", _SECTIONS.index("experimental") + 1,
+                        "bool", (True, False)),
+    _RetiredFileSetting("plan_observation_reasoning_budget_tokens", _SECTIONS.index("model") + 1,
+                        "int", {"min": -1}),
+)}
+
 _MAX_FILE_BYTES = 1024 * 1024
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _INTERPOLATION = re.compile(r"\$(?:[{(]|[A-Za-z_])|\{\{")
@@ -624,6 +648,9 @@ def _apply_file(path: Path, data: bytes, source: str, entries: Mapping, values: 
                 if grant_warnings is not None:
                     grant_warnings.setdefault(grant, f"{where}: {detail}")
                 continue
+        if isinstance(entry, _RetiredFileSetting):
+            print(f"stateframe: {location.dotted_key} is retired and ignored", file=sys.stderr)
+            continue
         values[entry.key] = value
         sources[entry.key], locations[entry.key] = source, location
 
@@ -655,7 +682,7 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
     from . import catalog, names
 
     entries = catalog.by_key()
-    file_entries = {**entries, **catalog.key_aliases()}
+    file_entries = {**_RETIRED_FILE_SETTINGS, **entries, **catalog.key_aliases()}
     extra_env = extra_env or {}
     shell_env = env
     env = {**env, **extra_env}

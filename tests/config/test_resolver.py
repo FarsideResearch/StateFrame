@@ -686,6 +686,42 @@ def test_config_errors_report_source_line_and_setting(locations, content, line_a
         resolve({}, {}, project, home, None)
 
 
+@pytest.mark.parametrize("section,key,value", [
+    ("checks", "spec_obligations", "false"),
+    ("checks", "spec_obligations", "true"),
+    ("experimental", "estimate_planning_evidence_value", "true"),
+    ("model", "plan_observation_reasoning_budget_tokens", "-1"),
+])
+def test_retired_operator_file_settings_are_diagnosed_without_entering_the_run(
+        tmp_path, capsys, section, key, value):
+    path = _write(tmp_path / "operator.toml", f"[{section}]\n{key} = {value}\n")
+    result = resolve({}, {}, tmp_path, tmp_path, path)
+    assert key not in result.values and key not in result.sources
+    assert f"{section}.{key} is retired and ignored" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text,rule", [
+    ("[checks]\nspec_obligations = 3\n", "wrong_type"),
+    ("[checks]\nspec_obligatons = false\n", "unknown_key"),
+    ("[model]\nspec_obligations = true\n", "wrong_section"),
+    ("spec_obligations = true\n[checks]\nspec_obligations = false\n", "duplicate_key"),
+    ("[model]\nplan_observation_reasoning_budget_tokens = -2\n", "out_of_range"),
+])
+def test_retired_operator_keys_preserve_strict_file_validation(tmp_path, text, rule):
+    path = _write(tmp_path / "operator.toml", text)
+    with pytest.raises(ConfigError) as error:
+        resolve({}, {}, tmp_path, tmp_path, path)
+    assert error.value.rule == rule
+
+
+def test_retired_operator_key_is_still_forbidden_in_project_file(locations):
+    project, home, _, local = locations
+    _write(local, "[checks]\nspec_obligations = true\n")
+    with pytest.raises(ConfigError) as error:
+        resolve({}, {}, project, home, None)
+    assert error.value.rule == "not_project_safe"
+
+
 @pytest.mark.usefixtures("catalog_stubs")
 def test_invalid_file_encoding_and_missing_explicit_path(locations):
     project, home, _, local = locations
