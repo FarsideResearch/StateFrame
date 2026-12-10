@@ -49,15 +49,18 @@ def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
         tmp_path,
         case_id,
         tokenize_delay_s=TOKENIZE_DELAY_SECONDS,
-        tokenize_slow_calls=SLOW_TOKENIZE_CALLS,
+        # Hold tokenization slow throughout one actual solver turn, so a
+        # preparatory side call cannot consume the entire injected outage.
+        tokenize_slow_after_requests=1,
         tokenize_timeout_s=TOKENIZE_TIMEOUT_SECONDS,
         historical_allocation=True,
     )
 
-    assert outcome.delayed_tokenize_calls == SLOW_TOKENIZE_CALLS, (
-        f"{case_id}: replay did not reach all selected slow /tokenize calls; "
-        f"calls={outcome.delayed_tokenize_calls}, total={outcome.tokenize_request_count}"
-    )
+    calls = outcome.tokenize_request_log
+    assert any(row["provider_requests"] == 0 and not row["delayed"] for row in calls)
+    delayed = [row for row in calls if row["delayed"]]
+    assert delayed and all(row["provider_requests"] == 1 for row in delayed)
+    assert all(row["delayed"] for row in calls if row["provider_requests"] == 1)
     allocation_errors = [
         error for error in corpus.ALLOCATION_ERRORS if error in outcome.evidence
     ]

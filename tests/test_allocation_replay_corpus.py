@@ -434,6 +434,7 @@ def _run_case(
         tmp_path: Path, case_id: str, *, break_deferral: bool = False,
         tokenize_delay_s: float | None = None,
         tokenize_slow_calls: tuple[int, ...] = (),
+        tokenize_slow_after_requests: int | None = None,
         tokenize_timeout_s: float | None = None,
         tokenize_reprobe_after_requests: int | None = None,
         props_available: bool | None = None,
@@ -469,6 +470,8 @@ def _run_case(
     if tokenize_delay_s is not None:
         tape_script["tokenize_delay_s"] = tokenize_delay_s
         tape_script["tokenize_slow_calls"] = list(tokenize_slow_calls)
+        if tokenize_slow_after_requests is not None:
+            tape_script["tokenize_slow_after_requests"] = tokenize_slow_after_requests
     if props_available is not None:
         tape_script["props_available"] = props_available
     run_dir = tmp_path / "run"
