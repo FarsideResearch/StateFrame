@@ -66,6 +66,8 @@ def _red_then(tmp_path: Path, decoupled: str, *tail: dict,
     scenario = _scenario(tmp_path, steps, starter=starter)
     _set_profile_switch(scenario, DEFERRAL_SWITCH, decoupled)
     if base is not None:
+        _set_profile_switch(scenario, "STATEFRAME_SPEC_OBLIGATIONS",
+                            "on" if decoupled == "off" else "off")
         _keep_base_switches(scenario, base)
     cli_args = (*scenario.cli_args, "--apply-changes") if apply_changes else scenario.cli_args
     return replace(scenario, switches={WITNESS_SWITCH: decoupled}, cli_args=cli_args)
@@ -76,6 +78,11 @@ def _use_base(monkeypatch, tmp_path: Path, tmp_path_factory) -> Path:
     _child_tree(monkeypatch, base, tmp_path / "base",
                 module="kernel_done_deferral", extra="")
     return base
+
+
+def _has_witness_refusal(request: bytes) -> bool:
+    return any(message["role"] == "tool" and REFUSAL.decode() in message["content"]
+               for message in json.loads(request)["messages"])
 
 
 def _index(trace: enginecheck.Trace, kind: str) -> int:
@@ -208,9 +215,14 @@ def test_off_refuses_while_red_and_accepts_the_repair(tmp_path, tmp_path_factory
     assert trace.exit_code == 0, trace.output
     assert _events(trace, "witness_red_delivered")
     assert not _events(trace, "done_deferred")
-    # The first done, with O1 red, is refused by the obligation gate; the repaired one submits.
     assert len(_events(trace, "done_submit_requested")) == 1
-    assert _index(trace, "spec_obligation_gate_refused") < _index(trace, "done_submit_requested")
+    if tree == "before":
+        assert _index(trace, "spec_obligation_gate_refused") < _index(trace, "done_submit_requested")
+    else:
+        refusal, = [i for i, body in enumerate(trace.requests) if _has_witness_refusal(body)]
+        assert refusal < len(trace.requests) - 1
+        assert _index(trace, "witness_red_delivered") < _index(trace, "witness_repair_verified")
+        assert _index(trace, "witness_repair_verified") < _index(trace, "done_submit_requested")
     assert _result(trace.run_dir) == "SUBMITTED", trace.output
     if tree == "after":
         _assert_repaired_delivery(trace, scenario)
@@ -252,10 +264,12 @@ def test_legacy_witness_header_projection_preserves_other_wire_bytes():
 def test_off_refuses_every_done_while_red_and_matches_before(tmp_path, tmp_path_factory, monkeypatch):
     traces = []
     base = pinned_tree(BASE, tmp_path_factory)
-    for label, source in (("before", base), ("after", enginecheck.ROOT)):
+    # The coupled gate last shipped in 0.12.8. Keep its original byte-level comparison.
+    coupled_release = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
+    for label, source in (("before", base), ("after", coupled_release)):
         _child_tree(monkeypatch, source, tmp_path / label / "tree", module="kernel_done_deferral", extra="")
         scenario = _red_then(tmp_path / label, "off", DONE, DONE, DONE, DONE,
-                             base=base if label == "before" else None)
+                             base=source)
         traces.append(enginecheck.run(scenario, tmp_path / label / "run"))
     before, after = traces
     for trace in traces:
@@ -267,3 +281,13 @@ def test_off_refuses_every_done_while_red_and_matches_before(tmp_path, tmp_path_
     assert before.exit_code == after.exit_code
     assert [_with_current_witness_header(request) for request in before.requests] == after.requests
     assert _result(before.run_dir) == _result(after.run_dir)
+
+@pytest.mark.host_sandbox
+def test_incomplete_witness_refuses_each_done_in_the_current_solver_wire(tmp_path):
+    trace = enginecheck.run(_red_then(tmp_path, "off", DONE, DONE, DONE, DONE), tmp_path / "run")
+    assert _events(trace, "witness_red_delivered")[0]["obligation_id"] == "O1"
+    assert not _events(trace, "done_deferred")
+    assert not _events(trace, "done_submit_requested")
+    assert not _events(trace, "witness_repair_verified")
+    assert all(_has_witness_refusal(request) for request in trace.requests[-4:])
+    assert _result(trace.run_dir) == "RESPONSE_BUDGET_EXHAUSTED", trace.output
