@@ -242,6 +242,7 @@ def test_native_worker_applies_two_sent_disjoint_edits_and_parent_submits(tmp_pa
     command = [sys.executable, "-m", "stateframe", "run", "--config", str(config), "--repo", str(repo),
                "--task", "Update left.py VALUE to 3 and right.py VALUE to 4.", "--model", "scripted",
                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--check", check,
+               "--test-python", sys.executable,
                "--parallel", "1", "--parallel-min-subframes", "1", "--parallel-max-subframes", "1",
                "--parallel-subframe-max-requests", "3", "--slot", "0", "--parallel-slots", "1",
                "--protect-tests", "all", "--max-turns", "14", "--run-dir", str(run),
@@ -252,6 +253,7 @@ def test_native_worker_applies_two_sent_disjoint_edits_and_parent_submits(tmp_pa
     finally:
         server.shutdown()
         server.server_close()
+    assert completed.returncode == 0, (completed.stdout + completed.stderr)[-1500:]
     calls = [req for req in script.requests if req.get("id_slot") == 1]
     assert len(calls) == 1, "both edits must apply from the one provider response"
     for path in paths:
@@ -261,6 +263,5 @@ def test_native_worker_applies_two_sent_disjoint_edits_and_parent_submits(tmp_pa
     unit, = json.loads(result_file.read_bytes())["outcomes"]
     assert unit["status"] == "COMMITTED" and unit["check"] == "PASS"
     assert {row["path"] for row in unit["files"]} == set(paths)
-    assert completed.returncode == 0, completed.stdout[-1000:]
     assert json.loads(completed.stdout)["succeeded"] is True
     assert (run / "workspace" / check).read_bytes() == (repo / check).read_bytes()
