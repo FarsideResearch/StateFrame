@@ -73,6 +73,32 @@ def test_skip_no_open_ids(monkeypatch):
     assert [e["reason"] for e in _skips(events)] == ["no_open_ids"]
 
 
+def test_current_coupled_receipt_keeps_a_witness_closed(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
+    _sources(monkeypatch)
+    path = "tests/_witness/test_W_O1.py"
+    digest = "a" * 64
+    receipts = {path: {"status": "passed", "passed": 1, "sha256": digest}}
+
+    def runtime_with_witness():
+        runtime, events = _runtime()
+        runtime._blind_witness_state = {"blind_witnesses": {
+            "O1": {"id": "O1", "path": path, "sha256": digest, "status": "authored"},
+        }}
+        return runtime, events
+
+    runtime, events = runtime_with_witness()
+    assert mod.done_open_obligations_finding(runtime, True, witness_receipts=receipts) is None
+    assert [e["reason"] for e in _skips(events)] == ["no_open_ids"]
+
+    runtime, events = runtime_with_witness()
+    finding = mod.done_open_obligations_finding(runtime, True, witness_receipts={})
+    assert finding is not None and finding["reason_code"] == "DONE_OPEN_OBLIGATIONS"
+    refusal, = [event for event in events if event["kind"] == mod.EVENT]
+    assert refusal["open_ids"] == ["O1"]
+
+
 def test_skip_low_headroom(monkeypatch):
     _open(monkeypatch, ["O1"])
     runtime, events = _runtime(limit=20, used=19)
