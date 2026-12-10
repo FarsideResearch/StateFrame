@@ -1,7 +1,6 @@
 import json
 
 import pytest
-
 from tools.front_door_notice import expected_current_request
 
 

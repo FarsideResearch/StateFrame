@@ -25,12 +25,11 @@ from acceptance._support import assert_tree_imports, tree_python
 from engine_run import start_monitored
 from fixtures.process_signals import record_identity, signal_run_verified
 from test_hook_wiring_parity import _write_launchers
-from tools.pinned_tree import pinned_tree
 from tools.front_door_notice import expected_current_request
+from tools.pinned_tree import pinned_tree
 
 from stateframe.replay_tape import first_difference
 from stateframe.scripted_endpoint import Script, make_handler
-
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "29765b39820fd39800fd7292f52fb5bcb81e6069"
