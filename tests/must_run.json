@@ -2144,6 +2144,23 @@
       "witness_assertion": "assert released_green_request_with_recall(old, recall) == expected"
     },
     {
+      "scenario_id": "test_mutation_adversarial_parity_test_mutation_l0_adjacent_parity_rejects_tool_head_changes",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes[off]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes[on]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert [expected_current_request(body, task) for body in public] == current"
+    },
+    {
       "scenario_id": "test_mutation_adversarial_parity_test_shipped_profile_leaves_mutations_inactive",
       "nodeid": "tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive",
       "item_nodeids": [

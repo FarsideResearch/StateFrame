@@ -296,7 +296,7 @@ def test_mutation_l0_adjacent_parity_rejects_tool_head_changes(stable_head):
 
     public = [request(task, menu) for menu in menus]
     current = [request("the task above", menu) for menu in menus]
-    _assert_adjacent_requests(public, current, task)
+    assert [expected_current_request(body, task) for body in public] == current
     with pytest.raises(AssertionError, match=r"request 2: .*mutate"):
         _assert_adjacent_requests(public, [current[0], request("the task above", (*menus[1], "mutate"))], task)
     with pytest.raises(AssertionError, match="2 vs 1 requests"):

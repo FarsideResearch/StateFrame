@@ -161,6 +161,7 @@ EXPECTED_ENTRIES = (
     ("tests/test_mutate_parity.py::test_explicit_off_overrides_ambient_and_profile", "all"),
     ("tests/test_mutate_parity.py::test_opt_in_switch_accepts_only_literal_levels", "all"),
     ("tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes", "all"),
     ("tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive", "requires:host_sandbox"),
     ("tests/test_no_mcp_release_comparison.py::test_nested_sandbox_refusal_is_infrastructure_not_parity", "all"),
     ("tests/test_offmode_compatibility.py::test_parity_command_compares_raw_bytes_and_exercises_resume", "all"),
@@ -566,6 +567,8 @@ EXPECTED_ASSERTIONS = {
         "assert runner.resolve_opt_in_switches()['STATEFRAME_MUTATIONS'] == 'prebuilt'",
     "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema":
         "assert released_green_request_with_recall(old, recall) == expected",
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes":
+        "assert [expected_current_request(body, task) for body in public] == current",
     "tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive":
         "assert default[0] == disabled[0]",
     "tests/test_no_mcp_release_comparison.py::test_nested_sandbox_refusal_is_infrastructure_not_parity":
@@ -671,6 +674,8 @@ REPLAY_CASE_IDS = (
 
 
 PARAMETERIZED_ITEM_SUFFIXES = {
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes":
+        ("off", "on"),
     "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition":
         ("None", "admitted_actions", "other_field", "missing_recall", "misplaced_recall"),
     "tests/test_exec_session.py::test_engine_death_stops_supervised_job": ("False", "True"),
