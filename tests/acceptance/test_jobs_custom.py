@@ -5,9 +5,16 @@ import json
 import socket
 
 import pytest
-
 from _timeouts import scaled
-from ._support import FIXTURES, run_case
+
+from ._support import (
+    FIXTURES,
+    GENERATED_CONTENTS,
+    GENERATED_FILE,
+    add_generation_check,
+    copy_repo,
+    run_case,
+)
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -52,13 +59,16 @@ def test_u14_custom_tool_schema_argv_and_bad_arguments(tmp_path):
 
 
 def test_u14_custom_tool_workspace_effect_is_captured(tmp_path):
-    case = run_case(tmp_path, "custom_effect.script.json",
-                    flags=("--tools", str(FIXTURES / "tools.json"), "--in-place"))
-    case.assert_offered("generate_tool")
-    case.assert_reply("files changed by this command: created: generated.py")
-    assert "generated.py" in case.diff
+    repo = copy_repo(tmp_path)
+    add_generation_check(repo)
+    case = run_case(tmp_path, "custom_effect.script.json", repo=repo,
+                    flags=("--tools", str(FIXTURES / "tools.json"), "--in-place"),
+                    task="Run the file generator and verify its output.")
+    case.assert_offered("generate_tool", request=1)
+    case.assert_reply(f"files changed by this command: created: {GENERATED_FILE}")
+    assert GENERATED_FILE in case.diff
     assert case.summary is not None and case.summary["succeeded"] is True, case.summary
-    assert (case.repo / "generated.py").exists()
+    assert (case.repo / GENERATED_FILE).read_text() == GENERATED_CONTENTS
 
 
 @pytest.mark.parametrize("invalid,fragment", (
