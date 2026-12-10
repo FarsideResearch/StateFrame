@@ -68,7 +68,7 @@ def _run_case(
         max_turns: int = 5, assert_consumed: bool = True,
         task_text: str | None = None, script_steps: tuple[dict, ...] | None = None,
         wall_seconds: float | None = 240, expire_wall_at_fault: bool = False,
-    check_requested_docstring: bool = False,
+        check_requested_docstring: bool = False,
 ) -> tuple[Path, list[dict], Path]:
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURE / "repo", repo)
@@ -201,6 +201,28 @@ def _run_case(
     return run, script.requests, task_result_path
 
 
+def _assert_request_budget(requests: list[dict], *, solver_turns: int) -> None:
+    # The multi-clause issue also starts spec extraction and one advisory testmaker
+    # request. Account for each physical send so a replay or a new side call fails.
+    solver = spec = testmaker = 0
+    for request in requests:
+        names = {tool["function"]["name"] for tool in request.get("tools", ())}
+        choice = request.get("tool_choice")
+        schema = (request.get("response_format") or {}).get("json_schema", {})
+        if "done" in names and choice == "auto":
+            solver += 1
+        elif names == {"spec_obligations_answer"} and choice == {
+                "type": "function", "function": {"name": "spec_obligations_answer"}}:
+            spec += 1
+        elif not names and schema.get("name") == "obligations" and schema.get("strict") is True:
+            testmaker += 1
+        else:
+            pytest.fail(f"unaccounted physical request with tools {sorted(names)} and choice {choice!r}")
+    assert solver == solver_turns
+    assert spec <= 4
+    assert testmaker <= 1
+
+
 @pytest.fixture(scope="module")
 def reproduced(tmp_path_factory):
     # This case needs a funded recovery turn. The turn cap and the external
@@ -215,7 +237,7 @@ def test_expired_wall_prevents_dispatch_of_the_fresh_boundary_request(tmp_path):
         expire_wall_at_fault=True, assert_consumed=False,
     )
     events = measurement_events(run)
-    assert len(requests) == 1
+    _assert_request_budget(requests, solver_turns=1)
     failure, = [row for row in events if row["kind"] == "boundary_failure"]
     assert (failure["error_detail"], failure["submitted"]) == ("primary_gate_binding_missing", True)
     assert [row["outcome"] for row in events if row["kind"] == "boundary_live_recovery"] == ["retry_scheduled"]
@@ -235,7 +257,7 @@ def test_submitted_boundary_failure_reaches_the_next_provider_request(reproduced
     failures = [row for row in events if row.get("kind") == "boundary_failure"]
     recoveries = [row for row in events if row.get("kind") == "boundary_live_recovery"]
 
-    assert len(requests) == 4
+    _assert_request_budget(requests, solver_turns=4)
     assert len(failures) == 1
     failed_id = failures[0]["request_id"]
     submitted = [row for row in events
