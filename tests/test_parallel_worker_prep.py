@@ -230,6 +230,42 @@ def _wire_requests(run_dir: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in sorted(wire_dir.glob("*.request.json"))}
 
 
+def _scripted_wire_totals(run_dir: Path) -> dict[str, int]:
+    from stateframe.scripted_endpoint import _usage
+
+    bodies = _wire_requests(run_dir).values()
+    assert bodies, "scripted provider received no requests"
+    return {
+        "request_bytes_sent": sum(map(len, bodies)),
+        "max_request_bytes": max(map(len, bodies)),
+        "prompt_tokens_sent": sum(_usage(json.loads(body))["prompt_tokens"] for body in bodies),
+    }
+
+
+def test_scripted_summary_is_bound_to_the_size_and_usage_of_each_request(tmp_path):
+    wire = tmp_path / "wire"
+    wire.mkdir()
+    requests = [
+        {"messages": [{"role": "user", "content": "one"}]},
+        {"messages": [{"role": "user", "content": "three times as long"}]},
+    ]
+    encoded = [json.dumps(body).encode() for body in requests]
+    for number, body in enumerate(encoded, start=1):
+        (wire / f"{number:04d}.request.json").write_bytes(body)
+    totals = _scripted_wire_totals(tmp_path)
+    assert totals == {
+        "request_bytes_sent": sum(map(len, encoded)),
+        "max_request_bytes": max(map(len, encoded)),
+        "prompt_tokens_sent": sum(len(json.dumps(body["messages"])) // 4 for body in requests),
+    }
+    expected = {**totals, "wall_seconds": 1.0}
+    for field in totals:
+        with pytest.raises(AssertionError, match=field):
+            _assert_default_off_timed_mapping_parity(
+                expected, {**expected, field: totals[field] + 1}, "wall_seconds", "summaries",
+            )
+
+
 def _first_wire_component(left: object, right: object, path: str = "") -> str:
     if type(left) is not type(right):
         return path or "body"
@@ -2277,9 +2313,16 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
         old_summary_a, old_summary_b, "wall_seconds", "reference summaries")
     assert old_summary_a["engine_source_hash"] == released_build["source_hash"]
     assert old_summary_a["engine_shipped_hash"] == released_build["shipped_hash"]
+    for historical_run, summary in ((old_a, old_summary_a), (old_b, old_summary_b)):
+        measured = _scripted_wire_totals(historical_run)
+        assert {key: summary[key] for key in measured} == measured
+    # Derive the candidate's expected accounting from the independently projected
+    # release requests, whose full bytes were compared above.
+    expected_totals = _scripted_wire_totals(intended_a)
+    assert expected_totals == _scripted_wire_totals(intended_b)
     expected_summary = {**old_summary_a, "engine_source_hash": candidate_build["source_hash"],
                         "engine_shipped_hash": candidate_build["shipped_hash"],
-                        "provider_capabilities": expected_capabilities}
+                        "provider_capabilities": expected_capabilities, **expected_totals}
     _assert_default_off_timed_mapping_parity(
         expected_summary, new_summary, "wall_seconds", "summaries",
         candidate_only_keys=_DEFAULT_OFF_CANDIDATE_ONLY_SUMMARY_KEYS)
