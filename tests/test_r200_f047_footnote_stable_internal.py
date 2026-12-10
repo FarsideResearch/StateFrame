@@ -28,6 +28,13 @@ from fixtures.process_signals import (
     wait_for_checkpoint_saved,
 )
 from test_hook_checkpoint_resume import InterruptAfterActions, _launcher
+from test_r200_f038_committing_architecture_plan import _assert_wire_equal
+from test_r200_f046_remember_product_consumer import (
+    CHECKPOINT_ASYNC,
+    _wait_for_checkpoint_sends,
+)
+from test_r200_f060_read_only_view import PUBLIC, SOURCE_EVIDENCE, _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler
@@ -36,6 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "6e3b096cf3059f759138a88f7fdf46acd3d75baa"
 SWITCH = "STATEFRAME_PROPOSITION_FOOTNOTES"
 PREFIX = "Proposition footnotes (keep markers beside their original clauses): "
+REPORT_TASK = "Revise report.md to move and renumber its footnotes. Verify the revision."
+CAPACITY_TASK = "Fix app.py so VALUE is 7."
 PASSAGE = "Unrelated text.\nLatency fell by 20%.\nCache misses fell by 8%.\n"
 DRAFT = (
     "Acceleration reduces wait[^1]; caching reduces load[^2].\n\n"
@@ -158,7 +167,7 @@ def _capture_requests(server, script):
 
 
 def _run_report(tmp_path, python, launcher, repo, profile, server, endpoint, mode, *, resume,
-                checkpoint=True):
+                checkpoint=True, synchronous_checkpoint=False):
     run = tmp_path / "run"
     script = _script(resume)
     requests = _capture_requests(server, script)
@@ -168,8 +177,7 @@ def _run_report(tmp_path, python, launcher, repo, profile, server, endpoint, mod
         env[SWITCH] = mode
     env["STATEFRAME_CHECKPOINT"] = "save" if checkpoint else "off"
     launch = [python, str(launcher)]
-    command = [*launch, "run", "--repo", str(repo), "--task",
-               "Revise report.md to move and renumber its footnotes. Verify the revision.",
+    command = [*launch, "run", "--repo", str(repo), "--task", REPORT_TASK,
                "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                "--test-python", sys.executable, "--max-turns", "12", "--shell", "off",
                "--keep-checkpoints", "--profile", str(profile), "--quiet"]
@@ -188,8 +196,11 @@ def _run_report(tmp_path, python, launcher, repo, profile, server, endpoint, mod
                 assert time.monotonic() < deadline, "provider did not receive the post-edit request"
             assert len(requests) == 3
             if checkpoint:
-                wait_for_checkpoint_saved(run, deadline=deadline, process=process,
-                                          what="F047 revision resume")
+                if synchronous_checkpoint:
+                    _wait_for_checkpoint_sends(run, process, minimum=2, deadline=deadline)
+                else:
+                    wait_for_checkpoint_saved(run, deadline=deadline, process=process,
+                                              what="F047 revision resume")
                 latest = (run / "checkpoints/LATEST").read_text().strip()
                 metadata = json.loads((run / "checkpoints" / latest / "checkpoint.json").read_text())
                 assert metadata["sends"] == 2
@@ -309,34 +320,58 @@ def _assert_edit_refresh_and_capacity(tmp_path, raw):
 @pytest.mark.host_sandbox
 def test_f047_footnote_stable_internal_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
+    published = pinned_tree(PUBLIC, tmp_path_factory)
     repo, profile = _source_fixture(tmp_path, profile_tree=base)
-    candidate_profile = _checkpoint_profile(tmp_path / "candidate-profile.json", ROOT, reference=base)
+    compatible = _shared_profile(base, published, tmp_path / "shared-profile.json")
+    shared = json.loads(compatible.read_bytes())
+    historical = json.loads(profile.read_bytes())
+    for selected in (historical, shared):
+        selected["switches"].update({"STATEFRAME_CHECKPOINT_EVERY": "2", CHECKPOINT_ASYNC: "off"})
+    profile.write_text(json.dumps(historical), encoding="utf-8")
+    compatible.write_text(json.dumps(shared), encoding="utf-8")
+    shared["switches"][SOURCE_EVIDENCE] = "off"
+    adjacent = tmp_path / "adjacent-profile.json"
+    adjacent.write_text(json.dumps(shared), encoding="utf-8")
     launcher = _launcher(tmp_path)
-    baseline_python = tree_python(base / "src", tmp_path / "baseline-python")
-    candidate_python = tree_python(ROOT / "src", tmp_path / "candidate-python")
-    assert_tree_imports(baseline_python, base / "src", Path(base.anchor))
-    assert_tree_imports(candidate_python, ROOT / "src", Path(ROOT.anchor))
-    with _endpoint() as (server, endpoint):
-        baseline = _run_report(tmp_path, baseline_python, launcher, repo, profile, server, endpoint,
-                               None, resume=True, checkpoint=True)
-        (tmp_path / "run").rename(tmp_path / "baseline-run")
-        for mode in (None, "false"):
-            actual = _run_report(tmp_path, candidate_python, launcher, repo, candidate_profile,
-                                 server, endpoint, mode, resume=True, checkpoint=True)
-            assert actual == baseline
-            assert all(PREFIX.encode() not in raw for raw in actual)
-            assert (tmp_path / "run/final.diff").read_bytes() == (tmp_path / "baseline-run/final.diff").read_bytes()
-            (tmp_path / "run").rename(tmp_path / f"candidate-{mode}-run")
-
     capacity_repo = _capacity_parity_fixture(tmp_path)
-    capacity_baseline = _run_capacity_parity(
-        tmp_path, baseline_python, launcher, profile, capacity_repo, mode=None)
-    (tmp_path / "run").rename(tmp_path / "baseline-capacity-run")
-    for mode in (None, "false"):
-        actual = _run_capacity_parity(
-            tmp_path, candidate_python, launcher, candidate_profile, capacity_repo, mode=mode)
-        assert actual == capacity_baseline
-        (tmp_path / "run").rename(tmp_path / f"capacity-{mode}-run")
+    run = tmp_path / "run"
+    reports, capacity, report_diffs, capacity_diffs = {}, {}, {}, {}
+    with _endpoint() as (server, endpoint):
+        for label, tree, settings, mode in (
+            ("historical", base, profile, None),
+            ("historical-shared", base, compatible, None),
+            ("public", published, adjacent, None),
+            ("default", ROOT, adjacent, None),
+            ("explicit-off", ROOT, adjacent, "false"),
+        ):
+            python = tree_python(tree / "src", tmp_path / f"{label}-python")
+            assert_tree_imports(python, tree / "src", Path(tree.anchor))
+            reports[label] = _run_report(tmp_path, python, launcher, repo, settings, server, endpoint,
+                                         mode, resume=True, synchronous_checkpoint=True)
+            report_diffs[label] = _checked_diff(run, "report.md", b"+Caching reduces load[^20].")
+            run.rename(tmp_path / f"{label}-report")
+            capacity[label] = _run_capacity_parity(tmp_path, python, launcher, settings, capacity_repo,
+                                                    mode=mode)
+            capacity_diffs[label] = _checked_diff(run, "app.py", b"+VALUE = 7")
+            run.rename(tmp_path / f"{label}-capacity")
+
+    for traces, task in ((reports, REPORT_TASK), (capacity, CAPACITY_TASK)):
+        _assert_wire_equal(traces["historical"], traces["historical-shared"],
+                           step=f"0.10.2 original/shared: {task}")
+        expected = [expected_current_request(raw, task) for raw in traces["public"]]
+        _assert_wire_equal(expected, traces["default"], step=f"0.12.8/current: {task}")
+        _assert_wire_equal(traces["default"], traces["explicit-off"], step=f"unset/explicit off: {task}")
+        assert all(PREFIX.encode() not in raw for trace in traces.values() for raw in trace)
+    assert len(set(report_diffs.values())) == len(set(capacity_diffs.values())) == 1
+
+
+def _checked_diff(run, changed_path, added_line):
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert summary["tests_before"]["passed"] is False and summary["tests_after"]["passed"] is True
+    assert summary["files_changed"] == [changed_path] and not summary["test_files_changed"]
+    diff = (run / "final.diff").read_bytes()
+    assert added_line in diff
+    return diff
 
 
 @contextmanager
@@ -427,7 +462,7 @@ def _run_capacity_parity(tmp_path, python, launcher, profile, repo, *, mode):
         if mode is not None:
             env[SWITCH] = mode
         command = [str(python), str(launcher), "run", "--repo", str(repo), "--task",
-                   "Fix app.py so VALUE is 7.", "--endpoint", endpoint,
+                   CAPACITY_TASK, "--endpoint", endpoint,
                    "--model", "capacity-mock", "--run-dir", str(run), "--max-turns", "1",
                    "--test-cmd", "python3 -m pytest -q tests/test_app.py",
                    "--runner-kind", "pytest", "--test-python", sys.executable,
