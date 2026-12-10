@@ -84,13 +84,17 @@ def test_turn_loop_refuses_regression_then_accepts_model_fix(tmp_path: Path, mon
     result, run, script = _run_task(
         tmp_path,
         repo,
-        [BREAK_VALUE, DONE, FIX_AND_ADD_DESCRIPTION, DONE],
+        [BREAK_VALUE, DONE, DONE, FIX_AND_ADD_DESCRIPTION, DONE],
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
     script.assert_consumed()
     assert _payload(run)["result"] == "SUBMITTED"
-    refusal_request = script.requests[2]
+    # The completion skeptic refuses the first claim while the product is red.
+    skeptic = [message["content"] for message in script.requests[2]["messages"]
+               if message.get("role") == "tool"]
+    assert any("completion claim conflicts with a recorded red check" in text for text in skeptic)
+    refusal_request = script.requests[3]
     refusal = "\n".join(message.get("content", "") for message in refusal_request["messages"]
                          if message.get("role") == "tool")
     assert "SUBMIT_REGRESSION" in refusal
@@ -110,8 +114,8 @@ def test_resume_replays_recorded_regression_refusal_before_repair_turn(tmp_path:
     result, run, script = _run_task(
         tmp_path,
         repo,
-        [BREAK_VALUE, DONE, FIX_AND_ADD_DESCRIPTION, DONE],
-        pause_before=2,
+        [BREAK_VALUE, DONE, DONE, FIX_AND_ADD_DESCRIPTION, DONE],
+        pause_before=3,
         honest_suite_count_marker=calls,
     )
 
