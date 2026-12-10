@@ -15,7 +15,7 @@ from tools.pinned_tree import pinned_tree
 @pytest.mark.parametrize("final_layout", ["on", "off"])
 def test_ported_disabled_request_and_tape_bytes_match_candidate(
         tmp_path, tmp_path_factory, final_layout):
-    baseline = pinned_tree("37f0ac81a33eeee8e57747cfacdfdf64c4c48752", tmp_path_factory)
+    baseline = pinned_tree("82f22d404110a758f13a1eb7d6f789b02c10e3c3", tmp_path_factory)
     root = Path(__file__).resolve().parents[1]
     script = r'''
 import json, sys

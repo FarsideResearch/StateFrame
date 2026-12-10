@@ -171,7 +171,7 @@ def test_recorded_layout_mismatch_fails_open_during_qualification(monkeypatch, a
 
 
 def test_both_switches_off_qualification_and_tape_match_base(tmp_path, tmp_path_factory):
-    baseline = pinned_tree("37f0ac81", tmp_path_factory)
+    baseline = pinned_tree("82f22d404110a758f13a1eb7d6f789b02c10e3c3", tmp_path_factory)
     root = Path(__file__).resolve().parents[1]
     script = r'''
 import copy, json, sys
