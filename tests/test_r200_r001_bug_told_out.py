@@ -16,15 +16,31 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from _timeouts import scaled
-from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
-from stateframe.scripted_endpoint import Script, serve
+from fixtures.process_signals import (
+    record_identity,
+    signal_run_owned,
+    signal_run_verified,
+)
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
+from stateframe.replay_tape import first_difference
+from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
+PUBLIC = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
+PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+REGISTRY = Path("src/stateframe/engine/switch-registry.json")
+SOURCE_EVIDENCE = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+RETIRED_GAPS = {
+    "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+    "STATEFRAME_GAPS_NAVIGATION": "on",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+}
 SWITCH = "STATEFRAME_REPORT_CHRONOLOGY"
 HEADER = "[REPORT CHRONOLOGY]"
 REPORT = (
@@ -76,9 +92,14 @@ mismatch = {"kind": "source_range_bytes_mismatch", "path": "price.py", "message"
 delivery = {"integrity_omissions": [mismatch], "proof_failures": [mismatch]}
 source_window.verify_final_source_delivery = lambda *args, **kwargs: {
     "status": "COMPLETE", "proof_status": "VERIFIED", "proof_failures": []}
-result = reprepare._source_requalification_attempt(
-    SimpleNamespace(), SimpleNamespace(owner=SimpleNamespace(root=root)), plan,
-    {"price.py": source}, body, wire, delivery)
+def attempt(delivery):
+    return reprepare._source_requalification_attempt(
+        SimpleNamespace(), SimpleNamespace(owner=SimpleNamespace(root=root)), plan,
+        {"price.py": source}, body, wire, delivery)
+
+wrong_cause = {**mismatch, "kind": "source_revision_mismatch"}
+assert attempt({"integrity_omissions": [wrong_cause], "proof_failures": [wrong_cause]}) is None
+result = attempt(delivery)
 assert result is not None and result[4] == [("price.py", "rerendered_live_range")]
 assert "x = 1\\n" in result[0]["messages"][0]["content"]
 print(result[1].hex())
@@ -93,16 +114,15 @@ def _source_requalification_wire(tree, work):
     ))
     result = subprocess.run(
         [sys.executable, "-c", REQUALIFICATION_DRIVER, str(repo)],
-        cwd=tree, env=env, text=True, capture_output=True, timeout=scaled(30),
+        cwd=tree, env=env, text=True, capture_output=True, timeout=scaled(30), check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return bytes.fromhex(result.stdout.strip())
 
 
 def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", resume=None,
-              first_only=False, capacity_limit=None, reference=None):
-    from _hero_profile import historical_profile_args
-
+              first_only=False, capacity_limit=None, profile=None, legacy_source_fitting=False,
+              receipt=None):
     repo, run = work / "repo", work / "run"
     if not repo.exists():
         shutil.copytree(ROOT / "examples/discount_bug", repo)
@@ -155,16 +175,17 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
                STATEFRAME_PROVIDER="llama.cpp", SF_LAB_DETFIX3="on")
     if switch is not None:
         env[SWITCH] = switch
+    if legacy_source_fitting:
+        env[SOURCE_EVIDENCE] = "off"
     if view == "ordinary":
         env["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
     if resume != "checkpoint":
         env["STATEFRAME_CHECKPOINT"] = "off"
     cli = [sys.executable, "-c", DRIVER, view]
-    command = [*cli, "run", "--repo", str(repo), "--task", report, "--profile", "r2hc3", "--endpoint", endpoint,
+    command = [*cli, "run", "--repo", str(repo), "--task", report,
+               "--profile", str(profile or "r2hc3"), "--endpoint", endpoint,
                "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
                "--quiet"]
-    if reference is not None:
-        command.extend(historical_profile_args(tree, reference, env))
     if resume == "checkpoint":
         command.append("--keep-checkpoints")
     if first_only:
@@ -191,7 +212,12 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
             process.communicate(timeout=scaled(90))
             command = [*cli, "resume", str(run), "--endpoint", endpoint, "--keep-checkpoints"]
         result = subprocess.run(command, cwd=tree, env=env, text=True, capture_output=True,
-                                timeout=scaled(420))
+                                timeout=scaled(420), check=False)
+        if receipt is not None:
+            provider = work / "provider-requests" / receipt
+            provider.mkdir(parents=True)
+            for number, raw in enumerate(raw_requests, 1):
+                (provider / f"{number:04d}.request.json").write_bytes(raw)
         if first_only:
             assert result.returncode == 1, result.stdout + result.stderr
             summary = json.loads((run / "summary.json").read_text())
@@ -206,10 +232,11 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
             assert raw_requests[2] == raw_requests[3]
             spec = json.loads((run / "spec.json").read_text())
             assert bool(spec["resume"].get("checkpoint")) == (resume == "checkpoint")
+            assert not (run / "resume-divergence.json").exists()
         if view == "ordinary":
             task = json.loads(raw_requests[0])["messages"][1]["content"]
             assert task.startswith(f"Task: {report}\n\n") and "\nBegin." in task
-        run.rename(work / f"completed-{len(list(work.glob('completed-*')))}")
+        run.rename(work / (receipt or f"completed-{len(list(work.glob('completed-*')))}"))
         return raw_requests
     finally:
         release.set()
@@ -224,31 +251,100 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
         server.server_close()
 
 
+def _shared_profile(base, published, path):
+    profile = json.loads((base / PROFILE).read_bytes())
+    switches = profile["switches"]
+    historical = set(json.loads((base / REGISTRY).read_bytes())["switches"])
+    assert SOURCE_EVIDENCE not in historical and SOURCE_EVIDENCE not in switches
+    for tree in (published, ROOT):
+        registry = set(json.loads((tree / REGISTRY).read_bytes())["switches"])
+        retired = switches.keys() & (historical - registry)
+        assert {name: switches[name] for name in retired} == RETIRED_GAPS
+        assert SOURCE_EVIDENCE in registry
+    for name in RETIRED_GAPS:
+        del switches[name]
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    return path
+
+
+def _files(root):
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*.py")}
+
+
+def _effects(run, *, repaired):
+    initial = _files(ROOT / "examples/discount_bug")
+    expected = dict(initial)
+    pricing = "shop/pricing.py"
+    if repaired:
+        old = b"    return round(price * percent / 100, 2)"
+        new = b"    return round(price * (100 - percent) / 100, 2)"
+        assert expected[pricing].count(old) == 1
+        expected[pricing] = expected[pricing].replace(old, new)
+    assert _files(run / "workspace") == expected
+
+    summary = json.loads((run / "summary.json").read_bytes())
+    diff = (run / "final.diff").read_bytes()
+    if repaired:
+        assert diff.splitlines().count(b"diff --git a/shop/pricing.py b/shop/pricing.py") == 1
+        assert b"-" + old in diff and b"+" + new in diff
+        assert summary["check_outcome"] == "pass" and summary["succeeded"] is True
+    else:
+        assert not diff and summary["succeeded"] is False
+    return (diff, {key: summary[key] for key in (
+        "engine_result", "runtime_outcome", "artifact", "succeeded", "check_source", "check_outcome",
+    )})
+
+
+def _assert_request_bytes(expected, actual, label):
+    assert len(expected) == len(actual), label
+    for number, (reference, observed) in enumerate(zip(expected, actual, strict=True), 1):
+        assert reference == observed, f"{label}, request {number}: {first_difference(reference, observed)}"
+
+
+def _assert_parity(base, published, work, **settings):
+    shared = _shared_profile(base, published, work / "shared-profile.json")
+    traces, effects = {}, {}
+    repaired = settings.get("resume") == "checkpoint"
+    for label, tree, switch, profile in (
+        ("historical", base, None, base / PROFILE), ("historical-shared", base, None, shared),
+        ("published", published, None, shared), ("unset", ROOT, None, shared),
+        ("false", ROOT, "false", shared),
+    ):
+        traces[label] = _exercise(tree, work, switch=switch, profile=profile,
+                                  legacy_source_fitting=tree != base, receipt=label, **settings)
+        effects[label] = _effects(work / label, repaired=repaired)
+
+    _assert_request_bytes(traces["historical"], traces["historical-shared"], "0.9.9 original/shared profile")
+    projected = [expected_current_request(body, REPORT) for body in traces["published"]]
+    _assert_request_bytes(projected, traces["unset"], "0.12.8/current shared profile")
+    _assert_request_bytes(traces["unset"], traces["false"], "current unset/explicit false")
+    assert effects["historical"] == effects["historical-shared"]
+    assert effects["published"] == effects["unset"] == effects["false"]
+    return traces
+
+
 @pytest.mark.parametrize(("view", "resume"), [("ordinary", "replay"), ("operational", "checkpoint")])
 def test_r001_bug_told_out_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory, view, resume):
     base = pinned_tree(BASE, tmp_path_factory)
-    comparison = {"view": view, "resume": resume, "reference": base}
-    expected = _exercise(base, tmp_path, **comparison)
-    assert _exercise(ROOT, tmp_path, **comparison) == expected
-    assert _exercise(ROOT, tmp_path, switch="false", **comparison) == expected
+    published = pinned_tree(PUBLIC, tmp_path_factory)
+    _assert_parity(base, published, tmp_path, view=view, resume=resume)
 
 
 def test_r001_bug_told_out_off_requalification_bytes_match_pinned_099(
         tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
+    published = pinned_tree(PUBLIC, tmp_path_factory)
     requalified = _source_requalification_wire(base, tmp_path / "pinned-requalification")
+    assert _source_requalification_wire(published, tmp_path / "published-requalification") == requalified
     assert _source_requalification_wire(ROOT, tmp_path / "current-requalification") == requalified
     requalified_body = json.loads(requalified)
     assert requalified_body["messages"][0]["content"].endswith(
         "Coverage: lines 1-1, columns 0-0; current bytes are delivered for this range.")
     assert "x = 1\n" in requalified_body["messages"][0]["content"]
 
-    settings = {"capacity_limit": 32768, "first_only": True, "reference": base}
-    expected = _exercise(base, tmp_path / "pinned-capacity", **settings)
-    assert len(expected) == 2 and expected[0] != expected[1]
-    assert _exercise(ROOT, tmp_path / "current-capacity", **settings) == expected
-    assert _exercise(ROOT, tmp_path / "current-capacity-false", switch="false",
-                     **settings) == expected
+    traces = _assert_parity(base, published, tmp_path, capacity_limit=32768, first_only=True)
+    for trace in traces.values():
+        assert len(trace) == 2 and trace[0] != trace[1]
 
 
 def test_r001_bug_told_out_switch_defaults_off(monkeypatch):
@@ -443,7 +539,10 @@ def test_r001_report_chronology_reserves_source_read_at_6000_token_limit(monkeyp
 def test_r001_report_chronology_does_not_shorten_next_admitted_read(tmp_path, monkeypatch):
     import kernel_read_admission as admission
     import kernel_request_budget
-    from kernel_cache_layout_candidate import _project_final_cache_layout, final_layout_mode
+    from kernel_cache_layout_candidate import (
+        _project_final_cache_layout,
+        final_layout_mode,
+    )
     from kernel_cache_layout_view import FINAL_LAYOUT_NAME, semantic_messages
     from kernel_request_evidence_closure import report_chronology
     from kernel_source_delivery import deliver_source, normalize_read_request
