@@ -191,6 +191,7 @@ def _run_case(monkeypatch, tmp_path, *, mode: str):
         max_turns=7,
         assert_consumed=False,
         task_text=_TASK,
+        check_requested_docstring=True,
         script_steps=steps,
     )
 
@@ -238,7 +239,8 @@ def _reject_first_draft(wire, context, **kwargs):
 _truth.check_wire = _reject_first_draft
 """)
     run, requests, _ = live_case._run_case(
-        tmp_path, fault_steps=(), prompt_budget=None, task_text=_TASK, script_steps=_STEPS,
+        tmp_path, fault_steps=(), prompt_budget=None, task_text=_TASK,
+        check_requested_docstring=True, script_steps=_STEPS,
     )
     events = measurement_events(run)
     rejected, = _rows(events, "WIRE_TRUTH_BLOCKED")

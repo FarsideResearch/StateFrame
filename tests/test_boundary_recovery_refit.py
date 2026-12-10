@@ -30,6 +30,7 @@ def refitted_recovery(tmp_path_factory):
         expected_output_tokens=45_000,
         prompt_budget=None,
         task_text=_REFIT_TASK,
+        check_requested_docstring=True,
         script_steps=_REFIT_STEPS,
     )
 
@@ -85,6 +86,7 @@ def test_second_consecutive_boundary_failure_keeps_typed_terminal_reason(tmp_pat
         expected_output_tokens=45_000,
         prompt_budget=None,
         task_text=_REFIT_TASK,
+        check_requested_docstring=True,
         script_steps=_REFIT_STEPS,
         max_turns=4,
         assert_consumed=False,
