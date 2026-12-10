@@ -990,6 +990,19 @@ def _notice(result: Mapping[str, object]) -> str:
     )
 
 
+def _turn_limit(runtime: object) -> int | None:
+    """The limit that ``step`` counts against, so a repair turn is never planned past the last one.
+
+    Under a response budget ``runtime.step_limit`` is the tool-call cap (responses times the tool
+    multiplier) while checkpoint steps count responses, so the response limit applies there, as in
+    the runtime's own steps-left accounting.
+    """
+    budget = getattr(runtime, "decision_budget", None)
+    if budget is not None and getattr(budget, "mode", "decision") == "response":
+        return getattr(budget, "limit", None)
+    return getattr(runtime, "step_limit", None)
+
+
 def observe_closed_action(runtime: object, record: Mapping[str, object], messages: Sequence[dict]) -> None:
     static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
         "on", "1", "true", "yes",
@@ -1054,7 +1067,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
             state["notice_pending"] = _notice(outcome)
             if (previous is None and state.get("repair_step") is None):
                 try:
-                    limit = getattr(runtime, "step_limit", None)
+                    limit = _turn_limit(runtime)
                     if limit is None or int(step) + 1 < int(limit):
                         state["repair_step"] = int(step) + 1
                 except (TypeError, ValueError):
@@ -1105,7 +1118,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if previous is None and not state.get("repair_used") and state.get("repair_step") is None:
         try:
             current_step = int(step)
-            limit = getattr(runtime, "step_limit", None)
+            limit = _turn_limit(runtime)
             if limit is None or current_step + 1 < int(limit):
                 state["repair_step"] = current_step + 1
         except (TypeError, ValueError):
