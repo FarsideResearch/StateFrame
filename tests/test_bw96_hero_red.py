@@ -437,9 +437,10 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
     if prompt_budget is not None:
         env["STATEFRAME_PROMPT_BUDGET"] = str(prompt_budget)
     # This recording scripts the solver only. Keep the shipped sizing settings
-    # while disabling the independent spec extractor and witness author.
+    # while disabling the independent witness and TestMaker side calls.
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    profile["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
+    solver_only = {"STATEFRAME_SPEC_WITNESSES": "off", "STATEFRAME_TESTMAKER": "off"}
+    profile["switches"].update(solver_only)
     profile_path = work / "quota-profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
     run_dir = work / "run"
@@ -471,7 +472,7 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
     effective_env = json.loads((run_dir / "spec.json").read_bytes())["environment"]
     assert hero_source_evidence_enabled(effective_env) is (not historical)
     assert byte_wall_degrade_enabled(effective_env) is degrade
-    assert effective_env["STATEFRAME_SPEC_WITNESSES"] == "off"
+    assert {name: effective_env[name] for name in solver_only} == solver_only
     if not summary["engine_result"] or summary["engine_result"].startswith("ERR"):
         pytest.fail(f"HERO replay failed before reaching a typed outcome: {summary}")
     wires = sorted((run_dir / "wire").glob("*.request.json"))
