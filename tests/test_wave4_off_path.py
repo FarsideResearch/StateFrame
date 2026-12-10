@@ -1,29 +1,40 @@
 """The disabled startup pilot keeps its modules out of both launch processes."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
 import signal
 import sys
-from textwrap import dedent
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from textwrap import dedent
 from threading import Barrier, Event
 
 import pytest
 from _hero_profile import historical_profile_args
+from _journal import measurement_events, measurement_journal_paths
 from _timeouts import scaled
 from engine_run import run_monitored, start_monitored
-from _journal import measurement_events, measurement_journal_paths
 from fixtures.process_signals import signal_run_owned, wait_for_checkpoint_saved
 from kernel_cache_layout_view import FINAL_LAYOUT_NAME
+from test_r200_f038_committing_architecture_plan import (
+    PUBLIC_RELEASE,
+    _assert_wire_equal,
+    _wire,
+)
+from test_r200_f060_read_only_view import (
+    LEGACY_SLOT,
+    PROFILE,
+    _provider,
+    _shared_profile,
+)
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe import profiles
 from stateframe.scripted_endpoint import Script, serve
-
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_REVISION = "b34f7b667159e6562a774579c65986617b084b41"
@@ -87,9 +98,20 @@ QUALIFICATION_LAUNCH = QUALIFICATION_SETUP + "raise SystemExit(main(sys.argv[1:]
 ALLOCATION_CAPTURE = dedent("""\
     import sys
 
+    project_task = {project_task!r}
+
     def capture_allocation(frame, event, record):
         if event == "call" and frame.f_code.co_name == "main" and frame.f_code.co_filename.endswith("/_child.py"):
             sys.modules["threading"].setprofile(capture_allocation)
+        elif (event == "return" and project_task is not None
+                and frame.f_code.co_name == "task_start"
+                and frame.f_globals.get("__name__") == "kernel_v46_mechanism_wiring"):
+            runtime = frame.f_locals["runtime"]
+            notice = runtime._v46_mechanism_notice
+            target = ": goal=" + project_task + "; done="
+            assert notice.startswith("[contract] ") and notice.count(target) == 1
+            runtime._v46_mechanism_notice = notice.replace(
+                target, ": goal=the task above; done=", 1)
         elif (event == "return" and record is not None
                 and frame.f_code.co_name == "build_qualified_request"
                 and frame.f_globals.get("__name__") == "kernel_final_wire_allocation"):
@@ -135,7 +157,8 @@ def scripted_startup(tmp_path, startup_script):
     (repo / "sample.py").write_text("def sample():\n    return 42\n", encoding="utf-8")
     with serve(startup_script) as server:
         def start(source, name, mode, *, launcher=("-m", "stateframe"), turns=1, action="run",
-                  home=None, extra_env=None, task="Inspect sample.py.", profile_reference=None):
+                  home=None, extra_env=None, task="Inspect sample.py.", profile_reference=None,
+                  profile=None, provider_endpoint=None):
             run = tmp_path / name
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("STATEFRAME_", "REACT_", "SF_LAB_"))}
@@ -147,7 +170,10 @@ def scripted_startup(tmp_path, startup_script):
                 env["STATEFRAME_SEND1_WAVE4"] = mode
             profile_args = (historical_profile_args(source, profile_reference, env)
                             if profile_reference is not None else [])
-            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            if profile is not None:
+                assert profile_reference is not None
+                profile_args = ["--profile", str(profile)]
+            endpoint = provider_endpoint or f"http://127.0.0.1:{server.server_port}/v1"
             if action in {"run", "launch"}:
                 command = [
                     sys.executable, "-B", *launcher, "run", "--repo", str(repo),
@@ -307,32 +333,61 @@ def qualification_records(run, allocations_path, *, require_prefit_limit):
 
 
 @pytest.mark.host_sandbox
-def test_disabled_qualification_and_receipts_match_release(release_tree, scripted_startup, tmp_path):
-    def capture(source, label, *, current, stable_tool_head, final_cache_layout):
-        allocations = tmp_path / f"{label}-allocations.jsonl"
-        launcher = QUALIFICATION_SETUP + CLI_CAPTURE.format(
-            parent_path=str(tmp_path / f"{label}-modules.txt"),
-            child_code=ALLOCATION_CAPTURE.format(path=str(allocations)),
-        )
-        run = scripted_startup(source, "qualification", "off", launcher=("-c", launcher), turns=2,
-                               task="Inspect the sample.", profile_reference=release_tree,
-                               extra_env={"STATEFRAME_STABLE_TOOL_HEAD": stable_tool_head,
-                                          "STATEFRAME_FINAL_CACHE_LAYOUT": final_cache_layout})
-        return run, qualification_records(run, allocations, require_prefit_limit=current)
-
-    run, release = capture(release_tree, "release", current=False,
-                           stable_tool_head="on", final_cache_layout="on")
-    release_run = tmp_path / "release"
-    run.rename(release_run)
-    current_run, current = capture(ROOT, "current", current=True,
-                                   stable_tool_head="on", final_cache_layout="on")
-    assert current == release
-    release_wire = sorted((release_run / "wire").glob("*.request.json"))
-    current_wire = sorted((current_run / "wire").glob("*.request.json"))
-    assert [path.name for path in release_wire] == [path.name for path in current_wire]
-    assert len(release_wire) == 2
-    for expected, actual in zip(release_wire, current_wire, strict=True):
-        assert actual.read_bytes() == expected.read_bytes(), actual.name
+def test_disabled_qualification_and_receipts_match_release(
+    release_tree, scripted_startup, tmp_path, tmp_path_factory,
+):
+    published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    shared = _shared_profile(release_tree, published, tmp_path / "shared-profile.json")
+    task = "Inspect the sample."
+    steps = [{"tool": "read", "arguments": {"path": "sample.py"}, "repeat": True}]
+    traces = {}
+    with _provider(steps, tmp_path / "provider", slot=LEGACY_SLOT) as (script, raw, endpoint, reset):
+        for label, tree, profile in (
+            ("historical", release_tree, release_tree / PROFILE),
+            ("historical-shared", release_tree, shared),
+            ("public", published, shared),
+            ("public-projected", published, shared),
+            ("current", ROOT, shared),
+        ):
+            # The original scripted startup advertised capacity through /props alone.
+            script.slots.clear()
+            allocations = tmp_path / f"{label}-allocations.jsonl"
+            # Apply 62fb5c54 before released allocation and receipt generation.
+            # The standalone public arm authenticates the exact projection below.
+            project_task = task if label == "public-projected" else None
+            launcher = QUALIFICATION_SETUP + CLI_CAPTURE.format(
+                parent_path=str(tmp_path / f"{label}-modules.txt"),
+                child_code=ALLOCATION_CAPTURE.format(path=str(allocations), project_task=project_task),
+            )
+            run = scripted_startup(
+                tree, "qualification", "off", launcher=("-c", launcher), turns=2,
+                task=task, profile_reference=release_tree, profile=profile, provider_endpoint=endpoint,
+                extra_env={"STATEFRAME_STABLE_TOOL_HEAD": "on", "STATEFRAME_FINAL_CACHE_LAYOUT": "on"},
+            )
+            script.assert_consumed()
+            assert len(raw) == 2
+            assert [path.name for path in sorted((run / "wire").glob("*.request.json"))] == [
+                "0001.request.json", "0002.request.json"]
+            _assert_wire_equal(raw, _wire(run), step=f"{label} archived wire")
+            records = qualification_records(run, allocations, require_prefit_limit=tree == ROOT)
+            traces[label] = list(raw), records
+            (tmp_path / f"{label}-qualification.json").write_bytes(records)
+            run.rename(tmp_path / label)
+            reset()
+    historical_wire, historical_records = traces["historical"]
+    _assert_wire_equal(historical_wire, traces["historical-shared"][0], step="historical original/shared profile")
+    assert historical_records == traces["historical-shared"][1]
+    public_wire, _ = traces["public"]
+    projected_wire, projected_records = traces["public-projected"]
+    current_wire, current_records = traces["current"]
+    expected_wire = [expected_current_request(body, task) for body in public_wire]
+    assert expected_wire[0] != public_wire[0] and expected_wire[1] == public_wire[1]
+    _assert_wire_equal(expected_wire, projected_wire, step="0.12.8 authorized task wording")
+    _assert_wire_equal(projected_wire, current_wire, step="0.12.8 projected/current shared profile")
+    assert current_records == projected_records
+    receipt_kinds = {"action_receipt", "action_receipt_amended", "native_batch_call_receipt"}
+    assert ([row for row in json.loads(historical_records) if row["kind"] in receipt_kinds]
+            == [row for row in json.loads(current_records) if row["kind"] in receipt_kinds])
 
 
 @pytest.mark.host_sandbox
