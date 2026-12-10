@@ -14,7 +14,7 @@ import pytest
 from _child_env import child_env
 
 import kernel_request_diet as diet
-from stateframe import _child, runner, send1_probe_cache as probes, startup_cache_writes
+from stateframe import _child, profiles, runner, send1_probe_cache as probes, startup_cache_writes
 from stateframe.engine import kernel_checkpoint as checkpoint
 from stateframe.engine.kernel_request_auth_identity import protected_home_identity
 from stateframe.endpoint import Endpoint
@@ -196,7 +196,8 @@ threading.setprofile(reject_live_validation)
 
     monkeypatch.setattr(subprocess, "Popen", launch_child)
     monkeypatch.setenv("STATEFRAME_CHECKPOINT", "off")
-    script = Script({"tokenize": {"mode": "ok"}})
+    context = int(profiles.load(profiles.DEFAULT)["STATEFRAME_CONTEXT_TOKENS"])
+    script = Script({"tokenize": {"mode": "ok"}, "slots": [context]})
     with serve(script) as server:
         try:
             runner.run(runner.RunOptions(
@@ -220,7 +221,8 @@ def test_runner_first_request_releases_host_writer_and_next_launch_hits(tmp_path
     work = tmp_path / "repo"
     work.mkdir()
     (work / "sample.py").write_text("def sample():\n    return 42\n")
-    script = Script({"tokenize": {"mode": "ok"}})
+    context = int(profiles.load(profiles.DEFAULT)["STATEFRAME_CONTEXT_TOKENS"])
+    script = Script({"tokenize": {"mode": "ok"}, "slots": [context]})
     sent = Event()
     next_call = script.next_call
 
