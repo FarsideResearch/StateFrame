@@ -107,6 +107,7 @@ def test_next_solver_request_contains_the_refusal_explanation(tmp_path: Path) ->
     script = Script({"tokenize": {"mode": "ok"}, "steps": [
         _step("str_replace", **EDIT),
         _step("done", summary="The first edit fixes the check."),
+        _step("done", summary="Request verification against the failing check."),
         _step("str_replace", **FIX),
         _step("done", summary="The check now passes."),
     ]})
@@ -131,11 +132,12 @@ def test_next_solver_request_contains_the_refusal_explanation(tmp_path: Path) ->
 
     events = measurement_events(run)
     solver = [raw for raw in script.request_bytes if json.loads(raw).get("tools")]
-    assert len(solver) >= 3, result.stdout + result.stderr
+    assert len(solver) >= 4, result.stdout + result.stderr
     [refusal] = [event for event in events if _kind(event) == "observation_committed"
                  and event["observation"].get("action") == "done"
                  and "tests/test_core.py::test_add failed" in event["observation"]["observation"]]
-    wire = solver[2]
+    assert any(_kind(event) == "skeptic_fired" for event in events)
+    wire = solver[3]
     # The catalog blocker is the renderer's highest-priority finding in this fixture.
     panel = (
         f"{compact.START}\ncode=CATALOG_UNKNOWN; stale item=continuation binding/dependencies; "
