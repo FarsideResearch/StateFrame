@@ -285,7 +285,8 @@ def _effects(run, *, repaired):
     summary = json.loads((run / "summary.json").read_bytes())
     diff = (run / "final.diff").read_bytes()
     if repaired:
-        assert diff.splitlines().count(b"diff --git a/shop/pricing.py b/shop/pricing.py") == 1
+        headers = [line for line in diff.splitlines() if line.startswith((b"--- ", b"+++ "))]
+        assert headers == [b"--- a/shop/pricing.py", b"+++ b/shop/pricing.py"]
         assert b"-" + old in diff and b"+" + new in diff
         assert summary["check_outcome"] == "pass" and summary["succeeded"] is True
     else:
