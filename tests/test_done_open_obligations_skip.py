@@ -82,7 +82,7 @@ def test_skip_low_headroom(monkeypatch):
 
 
 def test_skip_error_logs_type_only(monkeypatch):
-    def boom(_rt):
+    def boom(_rt, _receipts):
         raise RuntimeError("secret clause text")
     monkeypatch.setattr(mod, "_open_ids", boom)
     runtime, events = _runtime()
@@ -113,7 +113,7 @@ def test_live_turn_loop_done_is_submit_refuses_once_then_submits(tmp_path: Path,
     from test_spec_obligations_hstack_e2e import _run_live_case, _witness_sources
 
     monkeypatch.setenv("STATEFRAME_DONE_DEFERRAL", "on")
-    monkeypatch.setattr(mod, "_open_ids", lambda _rt: ("O3",))
+    _open(monkeypatch, ["O3"])
     monkeypatch.setattr(deferral, "has_pending_deferral", lambda _rt: True)
     case = _run_live_case(
         tmp_path, monkeypatch, task_id="f1skip-live",

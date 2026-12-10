@@ -531,6 +531,23 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     _assert_witness_responses_match_requests(case)
     assert any(name == "str_replace" and arguments == _EDIT
                for name, arguments in case.model_calls), "model did not write test_O3_x"
+    extracted, = [event["event"]["obligations"] for event in case.events
+                  if event.get("kind") == "spec_obligation_ledger_event"
+                  and event["event"]["op"] == "extracted"]
+    o3, = [item for item in extracted if item["id"] == "O3"]
+    assert o3["check"] == "Run tests/test_behavior.py::test_O3_x."
+    edit, = [event["receipt"] for event in case.events
+             if event.get("kind") == "action_receipt_amended"
+             and event["receipt"].get("target_path") == _EDIT["path"]]
+    full_check, = [event["receipt"] for event in case.events
+                   if event.get("kind") == "action_receipt_amended"
+                   and event["receipt"]["kind"] == "test"
+                   and event["receipt"]["intent"] == "bare-run"]
+    assert edit["result_class"] == "APPLIED"
+    assert full_check["result_class"] == "GREEN"
+    assert set(full_check["selectors"]) == set(_CHECKS)
+    assert edit["turn"] < full_check["turn"]
+    assert edit["after_digest"] == full_check["before_digest"] == full_check["after_digest"]
 
     author_requests = [
         body for body in case.script.requests
@@ -546,6 +563,12 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
                    and event.get("id") == "O3")
     assert dropped.get("reason") == "setup"
     assert case.triages and case.triages[0]["dropped_invalid"] == ["O3"]
+    triage = case.triages[0]
+    assert triage["final_report"]["witnesses"]["O3"]["status"] == "witness dropped (setup)"
+    assert {path: receipt["status"] for path, receipt in triage["receipts"].items()} == {
+        "tests/_witness/test_W_O1.py": "passed",
+        "tests/_witness/test_W_O2.py": "passed",
+    }
     recent_events = [
         {key: event.get(key) for key in ("kind", "code", "reason", "detail", "result")}
         for event in case.events[-15:]
@@ -554,10 +577,30 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
         f"witness gate was skipped: result={case.result!r}; recent events={recent_events!r}"
     )
     assert case.gates[0][0], "a setup-dropped witness should not block a closed O3"
+    assert not case.gates[0][1]
+    assert not any(event.get("kind") == "done_refused_open_obligations" for event in case.events)
+    done, = [event for event in case.events if event.get("kind") == "action_receipt"
+             and event["receipt"]["kind"] == "done"]
+    receipt = done["receipt"]
+    response, = [event for event in case.events if event.get("kind") == "response_received"
+                 and event.get("request_id") == receipt["request_id"]]
+    assert _model_tool_calls(response["response"]["choices"][0]["message"]["tool_calls"]) == [
+        ("done", {"summary": "The answer behavior is verified."}),
+    ]
+    assert full_check["turn"] < receipt["turn"] == response["step"]
+    assert response["sequence"] < dropped["sequence"] < done["sequence"]
+    submissions = [event for event in case.events if event.get("kind") == "done_submit_requested"]
+    seals = [event for event in case.events if event.get("kind") == "done_sealed"]
     if done_submit_mode == "on":
-        assert any(event.get("kind") == "done_submit_requested" for event in case.events), (
-            "the shipped direct-submit branch was not exercised"
-        )
+        assert len(submissions) == 1, "the shipped direct-submit branch was not exercised exactly once"
+        submission, = submissions
+        seal, = seals
+        assert submission["source"] == seal["source"] == "model"
+        assert receipt["result_class"] == "SUBMIT_PENDING" and seal["stored"] is True
+        assert dropped["sequence"] < submission["sequence"] < done["sequence"] < seal["sequence"]
+    else:
+        assert receipt["result_class"] == "ACCEPTED"
+        assert not submissions and not seals
 
 
 @pytest.mark.parametrize("done_submit_mode", ["off", "on"])

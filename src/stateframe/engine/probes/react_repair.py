@@ -18066,7 +18066,11 @@ def work(d, *, resume=None):
                     # Model dones under done-is-submit end in request_submission below and never reach
                     # completion_decision, so the backstop has to be asked here.
                     from kernel_done_open_obligations import done_open_obligations_finding
-                    _open_obligations = done_open_obligations_finding(measurement, True)
+                    _open_obligations = done_open_obligations_finding(
+                        measurement, True,
+                        witness_receipts=(_witness_result.get("receipts", {})
+                                          if _witness_result is not None else None),
+                    )
                     if _open_obligations is not None:
                         observation = str(_open_obligations["finding"]) + (
                             "\n" + _jobs_stopped if _jobs_stopped else "")

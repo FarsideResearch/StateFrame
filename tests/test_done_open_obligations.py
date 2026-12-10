@@ -37,7 +37,7 @@ def _env(monkeypatch):
 
 
 def _open(monkeypatch, ids):
-    monkeypatch.setattr(mod, "_open_ids", lambda _rt: tuple(ids))
+    monkeypatch.setattr(mod, "_open_ids", lambda _rt, _receipts: tuple(ids))
 
 
 def _kinds(events):

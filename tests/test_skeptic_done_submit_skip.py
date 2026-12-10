@@ -83,10 +83,10 @@ def _live(tmp_path, monkeypatch, *, tag, done_attempts, refuse_open=False, skept
     monkeypatch.setenv("STATEFRAME_DETREASON_SKEPTIC", skeptic)
     if refuse_open:
         monkeypatch.setenv("STATEFRAME_DONE_DEFERRAL", "on")
-        monkeypatch.setattr(obligations, "_open_ids", lambda _rt: ("O3",))
+        monkeypatch.setattr(obligations, "_open_ids", lambda _rt, _receipts: ("O3",))
         monkeypatch.setattr(deferral, "has_pending_deferral", lambda _rt: False)
     else:
-        monkeypatch.setattr(obligations, "_open_ids", lambda _rt: ())
+        monkeypatch.setattr(obligations, "_open_ids", lambda _rt, _receipts: ())
     return _run_live_case(
         tmp_path, monkeypatch, task_id=f"skeptic-{tag}",
         witness_sources=_witness_sources(setup_broken=False, red=False),

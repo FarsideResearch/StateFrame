@@ -64,14 +64,15 @@ def _skip(runtime: object, reason: str, **fields: object) -> None:
         return
 
 
-def _open_ids(runtime: object) -> tuple[str, ...]:
+def _open_ids(runtime: object, receipts: Mapping[str, object] | None = None) -> tuple[str, ...]:
     state = getattr(runtime, "_blind_witness_state", None)
     if not isinstance(state, Mapping):
         return ()
     from kernel_blind_witness import witness_gate
     from kernel_witness_execution import current_verdicts, pending_product_reds
 
-    ids = tuple(witness_gate(state, current_verdicts(state))[1])
+    evidence = current_verdicts(state) if receipts is None else receipts
+    ids = tuple(witness_gate(state, evidence)[1])
     # Pending product reds are already handled by the existing done deferral.
     return () if ids and pending_product_reds(state) else ids
 
@@ -103,11 +104,13 @@ def _repair_text(runtime: object, ids: tuple[str, ...]) -> str:
             + "\nAddress them, or call done again to submit as-is.")
 
 
-def done_open_obligations_finding(runtime: object, admissible: bool) -> dict[str, object] | None:
+def done_open_obligations_finding(
+    runtime: object, admissible: bool, *, witness_receipts: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
     """Refusal finding for the first model done with open obligations, else None.
 
-    Every None after the first refusal is journaled as ``done_open_obligations_skipped``
-    with the branch that returned it.
+    Coupled witnesses supply the current done's triage receipts. The decoupled
+    path reads its revision-bound verdicts from the witness execution state.
     """
     if getattr(runtime, _FLAG, False):
         return None
@@ -118,7 +121,7 @@ def done_open_obligations_finding(runtime: object, admissible: bool) -> dict[str
         if _deferral_pending(runtime):
             _skip(runtime, "deferral")
             return None
-        ids = _open_ids(runtime)
+        ids = _open_ids(runtime, witness_receipts)
         if not ids:
             _skip(runtime, "no_open_ids")
             return None
