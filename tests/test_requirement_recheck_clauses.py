@@ -313,17 +313,18 @@ def _model_exchanges(run: Path) -> list[tuple[bytes, bytes]]:
 
 
 @pytest.mark.host_sandbox
-def test_e2e_clauses_diff_green_check_fires_once_right_after_the_green_edit(tmp_path, monkeypatch):
-    monkeypatch.setenv(recheck.SWITCH, "clauses_diff")
+@pytest.mark.parametrize("mode", ["clauses", "clauses_diff"])
+def test_e2e_clause_green_check_fires_once_right_after_the_green_edit(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv(recheck.SWITCH, mode)
     # The green notice uses the run's one recheck, so the first done can submit.
     result, run, wire = _run(
-        tmp_path, [*_EDIT_AND_TEST, _step("done", summary="Checked every requirement.")], "clauses_diff"
+        tmp_path, [*_EDIT_AND_TEST, _step("done", summary="Checked every requirement.")], mode
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads((run / "engine-result.json").read_text())["result"]["result"] == "SUBMITTED"
     greens = _kinds(run, "requirement_recheck_green")
     assert len(greens) == 1
-    assert greens[0]["mode"] == "clauses_diff"
+    assert greens[0]["mode"] == mode
     assert greens[0]["changed_files"] == 1
     assert _kinds(run, "requirement_recheck_refused") == []
     assert not any(b"REFUSED REQUIREMENT_RECHECK" in request for request in wire)
@@ -335,9 +336,11 @@ def test_e2e_clauses_diff_green_check_fires_once_right_after_the_green_edit(tmp_
         "the check must follow the green edit's response"
     )
     request, _ = exchanges[first]
-    assert b"Your changes so far" in request
-    assert b"-VALUE = 1" in request
-    assert b"+VALUE = 3" in request
+    assert (b"Your changes so far" in request) == (mode == "clauses_diff")
+    if mode == "clauses_diff":
+        assert b"-VALUE = 1" in request
+        assert b"+VALUE = 3" in request
+    assert b"Issue requirements (numbered as in the issue)" in request
     done_indices = [index for index, (_, response) in enumerate(exchanges) if b'"done"' in response]
     assert len(done_indices) == 1 and done_indices[0] >= first, "expected exactly one done after the green notice"
 
@@ -371,11 +374,13 @@ def test_e2e_on_mode_has_no_green_check_and_one_refusal_at_the_first_done(tmp_pa
     assert b'"done"' in exchanges[carriers[0] - 1][1], "the refusal must follow the first done"
 
 
-def test_clause_modes_are_not_superseded_by_spec_obligations():
-    # Regression (12-01 live HERO runs): r2hc3 turns spec obligations on, and real runs extract them, so a clause
-    # mode gated on "not superseded by spec obligations" never fired. The scripted e2e above cannot catch this
-    # because scripted runs never succeed at model extraction.
-    source = (ROOT / "src/stateframe/engine/probes/react_repair.py").read_text()
+def test_coupled_release_clause_modes_are_not_superseded_by_spec_obligations(tmp_path_factory):
+    # Preserve the guard on the last release that shipped spec-obligation supersession.
+    # The current loop is exercised above in both clause modes.
+    from tools.pinned_tree import pinned_tree
+
+    coupled = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
+    source = (coupled / "src/stateframe/engine/probes/react_repair.py").read_text()
     hook = source.index("from kernel_requirement_recheck import green_check")
     guard = source[source.rindex("\n            if ", 0, hook):hook]
     assert "_spec_model_extraction_succeeded" not in guard
