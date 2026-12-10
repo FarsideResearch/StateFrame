@@ -56,9 +56,13 @@ def test_sparse_checkpoint_resume_matches_pending_send(tmp_path, monkeypatch):
 
 
 def check_sparse_resume(tmp_path, monkeypatch, cadence):
+    from stateframe.engine.capability_release_runner import _resume_descriptor
+
     monkeypatch.setenv("STATEFRAME_CHECKPOINT_AFTER_CHECK", "off")
     point = cadence + 2
-    run, original, disk, endpoint, url = probe.capture(tmp_path, point, point + 2, True, "edit", cadence)
+    run, original, disk, endpoint, url = probe.capture(
+        tmp_path, point, point + 2, True, "edit", cadence, profile="hosted",
+    )
     try:
         result = probe.resume(tmp_path, run, point, original, True, endpoint, url, cadence)
     finally:
@@ -72,8 +76,11 @@ def check_sparse_resume(tmp_path, monkeypatch, cadence):
         assert (run / "wire" / request.name).read_bytes() == request.read_bytes()
     effects = sorted((archived / "workspace").glob("step_*.txt"))
     assert effects
+    # The probe stops the resumed attempt before delivery. Read the same retained
+    # worker that the product selects when it resumes a continuation.
+    resumed = _resume_descriptor(run, None).workspace / "repo"
     for effect in effects:
-        assert (run / "workspace" / effect.name).read_bytes() == effect.read_bytes()
+        assert (resumed / effect.name).read_bytes() == effect.read_bytes()
 
 
 def test_control_publishes_base_state_bytes(tmp_path, tmp_path_factory):

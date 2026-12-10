@@ -1,10 +1,10 @@
 """Supervisor RPC waits end on no progress or a lost supervisor, never on elapsed time."""
-import json
 import socket
 import subprocess
 import sys
 import time
 from textwrap import dedent
+from types import SimpleNamespace
 
 import pytest
 
@@ -100,3 +100,33 @@ def test_silent_supervisor_without_pid_keeps_the_fixed_window(tmp_path):
     finally:
         parent.close()
         child.close()
+
+
+@pytest.mark.parametrize("peer_reply", [b'reply', b""], ids=["live-peer", "real-eof"])
+def test_rpc_reads_the_peer_after_the_launcher_exits(tmp_path, monkeypatch, peer_reply):
+    """After one timeout, the peer can answer or actually close independently of its launcher."""
+    session = ExecSession(tmp_path)
+    session._process = SimpleNamespace(pid=123, poll=lambda: 0)
+    monkeypatch.setattr(kernel_exec_session, "_launch_unit_progress", lambda *_: None)
+
+    class DelayedPeer:
+        def __init__(self):
+            self.reads = 0
+            self.timeout = 2.0
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def recv(self, _size):
+            self.reads += 1
+            if self.reads == 1:
+                raise TimeoutError
+            return peer_reply
+
+    peer = DelayedPeer()
+    session._control = peer
+    progress = kernel_exec_session.NoProgressWindow(session._process)
+
+    assert session._recv_with_progress(2.0, progress) == peer_reply
+    assert peer.reads == 2
+    assert peer.timeout == 2.0

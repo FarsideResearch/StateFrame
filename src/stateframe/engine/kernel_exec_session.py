@@ -691,8 +691,8 @@ class ExecSession:
                 if part is not None:
                     return part
                 if progress.observable:
-                    if self._process.poll() is not None:
-                        return b""  # the caller reports the existing lost/exited error
+                    # A launcher can exit while its supervisor still owns the peer.
+                    # Only a socket EOF can establish that the peer has closed.
                     progress.observe()
                     if not progress.stalled(window):
                         continue

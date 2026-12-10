@@ -18920,11 +18920,12 @@ class StateFrameRuntime:
             smoke_status = (str(smoke.get("status", "")) if isinstance(smoke, Mapping)
                             else str(getattr(smoke, "status", ""))).upper()
             if smoke_status == "FAIL":
+                from kernel_ship_tree_smoke import repair_action
+
                 blockers.append(GateBlocker(
                     "SHIP_TREE_SMOKE", "SHIP_TREE_SMOKE",
-                    "Current ship-tree smoke has a new code failure.",
-                    {"tool": "run_tests", "arguments": {"target": "ship_tree"},
-                     "reason": "repair and rerun current ship-tree smoke"},
+                    "Current ship-tree smoke found code that does not compile or import.",
+                    repair_action(smoke),
                 ))
             scope_result = getattr(self, "_scope_lock_last_result", None)
             if isinstance(scope_result, Mapping) and str(scope_result.get("status", "")).upper() == "SCOPE_UNSUPPORTED":

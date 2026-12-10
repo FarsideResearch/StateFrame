@@ -2,6 +2,9 @@
 
 ## 0.12.9 (2026-12-10)
 
+- A Python syntax error in the starting checkout can be repaired even when the project has no configured test command. The harness offers the affected file for inspection and repeats the smoke check after an edit. Submission still requires the check to pass.
+- Supervised commands can receive their pending replies after a sandbox launcher exits. The socket still reports a disconnected peer and the existing idle timeout still applies.
+
 - Direct submission now uses the witness results from the same submission attempt. Previously, completing two checks could still leave both listed as open and prevent the model from submitting its verified change.
 
 - Existing operator TOML files can keep the retired `checks.spec_obligations`, `experimental.estimate_planning_evidence_value` and `model.plan_observation_reasoning_budget_tokens` settings. StateFrame validates their values, identifies each retired setting at startup and ignores it. Misspelled keys and invalid values still stop startup.

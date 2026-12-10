@@ -29,8 +29,7 @@ def test_limit_values_are_sorted_unique_and_non_negative(limit: int, expected: t
 
 
 # Real-engine findings, not defects in the check. Each run() raises HarnessError before a survival verdict exists, so
-# these are strict xfails. Reasons carry the engine exit code and its error line from the captured run (captured run, 2026-11-15).
-# src/ is unchanged and the check is not weakened.
+# these are strict xfails. Reasons carry the engine exit code and error line from the captured runs.
 # Each entry: (text the HarnessError must contain, xfail reason). A HarnessError without that text fails the test.
 _ENGINE_FINDINGS: dict[str, tuple[str, str]] = {
     "binary_nul": (
@@ -39,7 +38,7 @@ _ENGINE_FINDINGS: dict[str, tuple[str, str]] = {
     ),
     "invalid_utf8": (
         "wire string hygiene",
-        "exit 2: engine could not seal request 2: serialized request failed wire string hygiene (HARNESS_CONTRACT)",
+        "exit 2: engine could not seal request 1: serialized request failed wire string hygiene (HARNESS_CONTRACT)",
     ),
 }
 
@@ -243,3 +242,42 @@ def test_harness_error_summary_error_is_truncated_to_tail_budget(tmp_path: Path)
     error = _post_run_failure("engine sent no provider request", run_dir, completed)
 
     assert str(error).count("~") <= 2000, len(str(error))
+
+
+def test_harness_error_reports_the_engine_reason_before_the_raw_tail(tmp_path: Path) -> None:
+    reason = "engine could not seal request 1: gate_surface_unqualified (HARNESS_CONTRACT)"
+    _write_summary(tmp_path, {"engine_error_reason": reason, "error": "wire string hygiene"})
+    completed = subprocess.CompletedProcess(args=[], returncode=2, stdout="run-local digest", stderr=" raw stderr")
+
+    error = _post_run_failure("engine sent no provider request", tmp_path, completed)
+
+    assert str(error) == (
+        f"engine sent no provider request; engine exit code: 2; summary.json error: {reason}; "
+        "output tail: run-local digest raw stderr"
+    )
+    assert error.exit_code == 2
+    assert error.output == completed.stdout + completed.stderr
+    with pytest.raises(AssertionError, match="gate_surface_unqualified"):
+        _check_expected_finding("binary_nul", error)
+
+
+@pytest.mark.parametrize("payload", ["{", "[]", '{"engine_error_reason": 42}', None])
+def test_unreadable_or_nontext_reason_preserves_the_subprocess_failure(tmp_path: Path, payload: str | None) -> None:
+    if payload is not None:
+        (tmp_path / "summary.json").write_text(payload, encoding="utf-8")
+    completed = subprocess.CompletedProcess(args=[], returncode=2, stdout="raw stdout", stderr=" raw stderr")
+
+    error = _post_run_failure("engine sent no provider request", tmp_path, completed)
+
+    assert str(error) == "engine sent no provider request; engine exit code: 2; output tail: raw stdout raw stderr"
+    assert error.output == completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("reason", ["", 42])
+def test_harness_error_retains_legacy_error_fallback(tmp_path: Path, reason: str | int) -> None:
+    _write_summary(tmp_path, {"engine_error_reason": reason, "error": "legacy reason"})
+    completed = subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="")
+
+    error = _post_run_failure("engine sent no provider request", tmp_path, completed)
+
+    assert "summary.json error: legacy reason" in str(error)
