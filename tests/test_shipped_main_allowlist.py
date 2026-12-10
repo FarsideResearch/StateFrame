@@ -38,6 +38,9 @@ ALLOWLIST = {
     "stateframe/engine/kernel_liveness.py": "liveness diagnostic",
     "stateframe/engine/kernel_release_switch_registry.py": "release registry maintenance command",
     "stateframe/engine/kernel_stateframe_thinking_router.py": "operator routing command",
+    # Stdlib-only, run with `python -I` by kernel_test_isolation via launcher_command:
+    # runs the check argv in the disposable copy, forwards signals, removes the copy.
+    "stateframe/engine/kernel_workspace_copy.py": "read-only workspace copy launcher child process",
     "stateframe/engine/probes/apply_corpus_fixes.py": "explicit corpus repair command",
     "stateframe/engine/prompt_ledger.py": "ledger diagnostic command",
     "stateframe/engine/protected_tree_guard.py": "protected tree check command",
