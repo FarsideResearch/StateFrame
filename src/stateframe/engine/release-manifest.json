@@ -623,7 +623,7 @@
   "kernel_request_auth_identity.py": "3759c489fccbf0aa0a4bfa9433039d46e0bc3469055e7f6a7b52e578850f705c",
   "kernel_request_budget.py": "57c5d01725efa53e2fd41a7c46006611a6e3aaf112cbf29c385f2495c8f91237",
   "kernel_request_candidate.py": "652443caa203d6dc60c441f0b4597388abab58d330744bc4ad4f1c090dc6f6c8",
-  "kernel_request_diet.py": "40f9cd920d489b1ba500e63ad5c8c18bcfd6648cba3fca363b6e43a7914c9e9f",
+  "kernel_request_diet.py": "196c80614b7201af820759aa61cf1bdb01d1ab886b7d68dacf63f393388e1b3b",
   "kernel_request_evidence_closure.py": "2519a87732e0079f72c9bb5dd27b442f46c533b63d25169b91a1255cba8d0b21",
   "kernel_request_kind.py": "8abe67bb604286777f65432f05a965ccf7c284d1744cb4f469f182a9cf742c9e",
   "kernel_request_measurement.py": "6761b1c519af6d01b71c503180332e68e4fe0dfe902216e60110153347ca7adf",
