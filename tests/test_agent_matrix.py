@@ -17,18 +17,65 @@ from acceptance._support import (
 from stateframe.profiles import load
 
 pytestmark = pytest.mark.host_sandbox
+OBSERVATION_TOOLS = ("git", "web_fetch")
 
 
-@pytest.mark.parametrize(("loop", "name", "generator_output"), [
-    pytest.param(loop, name, GENERATED_CONTENTS, id=f"{name}-{loop}")
+def _git_output(repo, *args):
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout
+
+
+def _inspection_repo(tmp_path, tool):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "tests").mkdir()
+    if tool == "git":
+        app = 'RELEASE = "before"\n'
+        check = 'self.assertEqual(app.RELEASE, "ready")'
+        imports = ""
+    else:
+        app = 'FETCH_URL = "http://127.0.0.1/"\n'
+        check = 'self.assertTrue(ip_address(urlsplit(app.FETCH_URL).hostname).is_global)'
+        imports = "from ipaddress import ip_address\nfrom urllib.parse import urlsplit\n"
+    (repo / "app.py").write_text(app)
+    (repo / "tests/test_inspection.py").write_text(
+        "import unittest\n"
+        f"{imports}"
+        "import app\n\n"
+        "class InspectionTest(unittest.TestCase):\n"
+        "    def test_release_configuration(self):\n"
+        f"        {check}\n"
+    )
+    return repo
+
+
+def _completed_call(tape, tool):
+    intent, = [row for row in tape if row.get("kind") == "intent" and row.get("tool") == tool]
+    completion, = [row for row in tape if row.get("kind") == "complete" and row["call_id"] == intent["call_id"]]
+    return intent, completion
+
+
+def _assert_model_observation(request, completion):
+    assert any(message.get("role") == "tool" and message.get("tool_call_id") == completion["call_id"]
+               and message.get("content") == completion["observation"] for message in request["messages"])
+
+
+@pytest.mark.parametrize(("loop", "name", "generator_output", "green_repair"), [
+    pytest.param(loop, name, GENERATED_CONTENTS, False, id=f"{name}-{loop}")
     for name in ("job_wait", "job_output", "job_stop", "git", "web_fetch", "sample_tool", "generate_tool")
     for loop in ("composed", "lean")
 ] + [
-    pytest.param("composed", "generate_tool", 'GENERATED = "wrong"\n', id="generate_tool-invalid-output"),
-    pytest.param("composed", "generate_tool", None, id="generate_tool-no-output"),
+    pytest.param("composed", "generate_tool", 'GENERATED = "wrong"\n', False, id="generate_tool-invalid-output"),
+    pytest.param("composed", "generate_tool", None, False, id="generate_tool-no-output"),
+] + [
+    pytest.param("composed", name, GENERATED_CONTENTS, True, id=f"{name}-green-repair")
+    for name in OBSERVATION_TOOLS
 ])
-def test_capability_matrix(tmp_path, loop, name, generator_output):
-    repo = copy_repo(tmp_path)
+def test_capability_matrix(tmp_path, loop, name, generator_output, green_repair):
+    observation = loop == "composed" and name in OBSERVATION_TOOLS
+    inspection = observation and not green_repair
+    repo = _inspection_repo(tmp_path, name) if inspection else copy_repo(tmp_path)
+    paths = ("app.py", "tests/test_inspection.py" if inspection else "tests/test_app.py")
+    starting_files = {path: (repo / path).read_bytes() for path in paths} if observation else {}
     profile = tmp_path / "profile.json"
     switches = load("r2hc3")
     switches["STATEFRAME_LEAN"] = "on" if loop == "lean" else "off"
@@ -47,8 +94,10 @@ def test_capability_matrix(tmp_path, loop, name, generator_output):
         for argv in (("init", "-q"), ("config", "user.name", "Fixture"),
                      ("config", "user.email", "fixture@example.invalid"), ("add", "app.py"),
                      ("commit", "-qm", "matrix history")):
-            subprocess.run(["git", *argv], cwd=repo, check=True, capture_output=True)
+            _git_output(repo, *argv)
         arguments, expected = {"action": "log", "max_count": 1}, "matrix history"
+        git_head = _git_output(repo, "rev-parse", "HEAD").strip().decode("ascii")
+        git_status = _git_output(repo, "status", "--porcelain=v1", "--untracked-files=all")
     elif name == "web_fetch":
         flags += ["--web"]
         arguments, expected = {"url": "http://127.0.0.1/"}, "REFUSED WEB_REFUSED_ADDRESS:"
@@ -72,6 +121,8 @@ def test_capability_matrix(tmp_path, loop, name, generator_output):
         checks = [{"tool": "run_tests", "arguments": {"target": GENERATION_CHECK}}]
         expected = ("GENERATED_OK" if generator_output is None else
                     f"files changed by this command: created: {GENERATED_FILE}")
+    if inspection:
+        setup = [{"tool": "read", "arguments": {"path": "app.py"}}]
     script = tmp_path / "matrix.json"
     script.write_text(json.dumps({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
         *setup, {"tool": name, "arguments": arguments},
@@ -80,6 +131,9 @@ def test_capability_matrix(tmp_path, loop, name, generator_output):
         {"tool": "done", "arguments": {"summary": "Inspected the tool result."}}]}))
     task = ("Run the file generator and verify its output." if name == "generate_tool" else
             "Inspect the requested tool result without changing any files.")
+    if inspection:
+        evidence = "the latest Git commit" if name == "git" else "the fetch policy for the configured URL"
+        task = f"Diagnose the failed release configuration check in app.py using {evidence}. Do not change files."
     case = run_case(tmp_path, str(script), repo=repo, flags=tuple(flags), task=task)
     if loop == "lean":
         assert case.process.returncode != 0
@@ -87,6 +141,46 @@ def test_capability_matrix(tmp_path, loop, name, generator_output):
         assert not case.requests
         assert not (case.run_dir / "tool-tape.jsonl").exists()
         assert not (case.run_dir / "worker").exists()
+        return
+    if observation:
+        assert case.summary is not None, (case.process.stdout, case.process.stderr)
+        call_request = len(setup)
+        case.assert_offered(name, request=call_request)
+        tape = [json.loads(line) for line in (case.run_dir / "tool-tape.jsonl").read_text().splitlines()]
+        _, shell = _completed_call(tape, "shell")
+        assert "matrix-next-frame" in shell["observation"]
+        _assert_model_observation(case.requests[call_request + 2], shell)
+        assert not case.diff
+        for path, original in starting_files.items():
+            assert (repo / path).read_bytes() == (case.run_dir / "workspace" / path).read_bytes() == original
+        if name == "git":
+            assert _git_output(repo, "rev-parse", "HEAD").strip().decode("ascii") == git_head
+            assert _git_output(repo, "status", "--porcelain=v1", "--untracked-files=all") == git_status
+        if green_repair:
+            assert case.summary["check_source"] == "command" and case.summary["check_outcome"] == "pass"
+            events = read_measurement_events(case.run_dir)
+            refusal, = [event for event in events if event.get("kind") == "owner_menu_dispatch_refused"
+                        and event.get("tool_name") == name]
+            prepared = next(event for event in events if event.get("kind") == "request_final_wire_prepared")
+            assert refusal["request_id"] == prepared["request_id"] and refusal["dispatch"] is False
+            assert any(message.get("role") == "tool"
+                       and "[kernel-menu]" in (message.get("content") or "")
+                       for message in case.requests[1]["messages"])
+            assert not any(row.get("tool") == name for row in tape)
+            return
+        assert case.summary["check_source"] == "command"
+        assert case.summary["check_outcome"] == "fail" and case.summary["succeeded"] is False
+        assert "FAIL: test_release_configuration" in (case.run_dir / "tests-after.txt").read_text()
+        call, complete = _completed_call(tape, name)
+        assert call["args"] == arguments
+        assert call["replay_class"] == "observation"
+        assert call["pre_manifest_digest"] == complete["post_manifest_digest"]
+        if name == "git":
+            assert call["definition_digest"] == git_head
+        else:
+            assert "non-public address" in complete["observation"]
+        assert expected in complete["observation"]
+        _assert_model_observation(case.requests[call_request + 1], complete)
         return
     assert case.summary is not None and case.summary["succeeded"] is valid_generation, (
         case.summary, case.process.stdout, case.process.stderr)
