@@ -272,6 +272,7 @@ Large tasks or repositories can require more state and source context than fits.
 - Executable-bit changes are refused and restored, including creation of executable files. Shell deletion of an executable is refused; `file_delete` supports intentional removal, while `file_move` refuses executable sources. The sealed candidate does not carry executable-mode changes.
 - A change to a pytest configuration file over 16 MiB is refused. Otherwise workspace reconciliation has no limit on file size, entry count or total bytes.
 - The shipped product profile uses the composed loop. The plain loop accepts foreground shell but refuses background jobs and Git, web or custom tool settings before execution. Lean mode is not supported by the product profile.
+- When the existing checks already pass and a task requirement is still open, the repair menu can refuse a workspace-writing custom tool even though its schema is visible. In a file-generation task, a project check that failed until the requested file had the right contents let the same generator run and its output be verified.
 
 ## Parallel subframes
 
