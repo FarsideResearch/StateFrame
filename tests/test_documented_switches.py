@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DOCS = ("README.md", "CHANGELOG.md", "KNOWN_LIMITATIONS.md", "AGENTS.md", "docs/guide/*.md")
 # Engine switches documented as profile-only: the docs must say "profile" in the same sentence.
 PROFILE_ONLY = {
+    "STATEFRAME_REMOTE_IDLE_GAP_S",
     "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS",
     "STATEFRAME_PROVIDER_PROBE_TIMEOUT_S",
     "STATEFRAME_BACKGROUND_REPOSITORY_ANALYSIS",
