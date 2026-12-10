@@ -97,6 +97,35 @@ def test_unknown_or_late_samples_neither_count_nor_erase_inactivity(gap):
     assert watch.observe(now + 1, snapshot(8))
 
 
+@pytest.mark.parametrize("child_before", [False, True], ids=["child_added", "child_exited"])
+@pytest.mark.parametrize("gap", ["missing", "late"])
+def test_family_change_across_blind_interval_neither_adds_nor_erases_idle(child_before, gap):
+    mod = watchdog_module()
+    watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
+    before = snapshot(8, child=child_before)
+    after = snapshot(8, child=not child_before)
+    assert not watch.observe(0, before)
+    assert not watch.observe(.5, before)
+    if gap == "missing":
+        assert not watch.observe(1, None)
+    resumed = 1.5 if gap == "missing" else 5
+    assert not watch.observe(resumed, after)
+    assert watch.progress_sequence == 0
+    assert not watch.observe(resumed + .5, after)
+    assert not watch.observe(resumed + 1, after)
+    assert watch.observe(resumed + 1.5, after)
+    assert watch.stop_cause == "no_progress"
+
+
+def test_surviving_identity_can_prove_cpu_across_blind_membership_change():
+    mod = watchdog_module()
+    watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))
+    assert not watch.observe(0, snapshot(8, child=True))
+    assert not watch.observe(.5, None)
+    assert not watch.observe(1, snapshot(11))
+    assert (watch.progress_sequence, watch.last_progress_kind, watch.cpu_ticks) == (1, "cpu", 3)
+
+
 def test_exiting_child_cannot_erase_accumulated_cpu():
     mod = watchdog_module()
     watch = mod.CheckWatchdog(mod.CheckWatchdogConfig(2))

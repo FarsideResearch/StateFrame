@@ -270,7 +270,13 @@ class CheckWatchdog:
                 if delta:
                     kind = kind or "cpu"
                 if previous is not None and values.keys() != previous.keys():
-                    kind = kind or "members"
+                    if (previous_time is not None and previous_time == self._valid_at
+                            and now - previous_time <= MAX_SAMPLE_GAP):
+                        kind = kind or "members"
+                    else:
+                        # The family changed while unobserved. Shared counters can still
+                        # prove CPU progress, but this interval cannot prove activity or idleness.
+                        self._valid_at = None
                 self._previous = values
         if valid or kind is not None:
             self._unsupervised_since = None
