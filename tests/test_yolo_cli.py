@@ -43,11 +43,32 @@ def _script() -> Script:
     return Script(json.loads((ROOT / "examples" / "discount_bug.script.json").read_text(encoding="utf-8")))
 
 
-def _run_args(repo: Path, run: Path, url: str, *extra: str) -> list[str]:
+def _run_args(repo: Path, run: Path, url: str, *extra: str, historical_cli: bool = False) -> list[str]:
+    if historical_cli:
+        # The pinned release predates the configuration-file CLI.
+        options = ["--no-project-hooks", "--no-run-env"]
+    else:
+        # The current CLI's negative hooks spelling is a deprecated alias. Set
+        # the operator's canonical boolean to false and keep hooks disabled.
+        settings = run.with_name(run.name + "-operator.toml")
+        settings.write_text("[tools]\nproject_hooks = false\n", encoding="utf-8")
+        options = ["--config", str(settings), "--no-run-environment"]
     return ["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
-            "--no-instructions", "--no-project-hooks", "--no-run-env", "--test-python", sys.executable,
+            "--no-instructions", *options, "--test-python", sys.executable,
             *extra]
+
+
+def _assert_json_stderr(stderr: str, capability: dict[str, object]) -> None:
+    expected = [WARNING + "; commands can modify host files and access the network"]
+    assert type(capability["enabled"]) is bool
+    if not capability["enabled"]:
+        detail = capability["detail"]
+        assert isinstance(detail, str) and detail.strip()
+        description = " ".join(detail.split())[:240]
+        expected.append("[stateframe] WARN runner: repo map AST unavailable; "
+                        f"engine uses the text-scan repo map ({description})")
+    assert stderr.splitlines() == expected
 
 
 def _requests(run: Path) -> list[bytes]:
@@ -109,9 +130,11 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
         assert result.returncode in (0, 1), result.stderr
         results[name] = _requests(tmp_path / name)
         if name == "yolo":
-            assert len(result.stderr.splitlines()) == 1
-            assert result.stderr.startswith(WARNING)
-            assert json.loads(result.stdout)["yolo"] is True
+            emitted = json.loads(result.stdout)
+            summary = json.loads((tmp_path / name / "summary.json").read_bytes())
+            assert emitted["yolo"] is True
+            assert emitted["capabilities"] == summary["capabilities"]
+            _assert_json_stderr(result.stderr, summary["capabilities"]["repo_map_ast"])
             spec = json.loads((tmp_path / name / "spec.json").read_text(encoding="utf-8"))
             assert spec["yolo"] is True
             assert spec["tool_settings"]["shell"] == "unrestricted"
@@ -137,7 +160,7 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
     try:
         baseline_run = tmp_path / "pinned"
         env = _environment({"STATEFRAME_HOME": str(tmp_path / "pinned-home")}, source=base)
-        args = _run_args(repo, baseline_run, f"http://127.0.0.1:{server.server_port}/v1")
+        args = _run_args(repo, baseline_run, f"http://127.0.0.1:{server.server_port}/v1", historical_cli=True)
         args.extend(historical_profile_args(base, base, env))
         result = _cli(args, env=env, source=base)
         assert result.returncode in (0, 1), result.stderr
@@ -155,6 +178,20 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
     assert all(results.values())
     assert results["yolo"] == results["explicit"]
     assert results["disabled-matched"] == results["base"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_json_diagnostics_require_the_exact_warning_and_recorded_capability(enabled):
+    capability = {"enabled": enabled, "detail": "language pack missing"}
+    warning = WARNING + "; commands can modify host files and access the network"
+    fallback = ("[stateframe] WARN runner: repo map AST unavailable; "
+                "engine uses the text-scan repo map (language pack missing)")
+    lines = [warning] if enabled else [warning, fallback]
+    _assert_json_stderr("\n".join(lines), capability)
+    for invalid in (lines[1:], [*lines, warning], [*lines, "unrelated diagnostic"],
+                    [warning, fallback] if enabled else [warning]):
+        with pytest.raises(AssertionError):
+            _assert_json_stderr("\n".join(invalid), capability)
 
 
 def test_yolo_full_network_wire_parity_changes_head_context_and_tail(tmp_path):
