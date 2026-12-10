@@ -55,18 +55,15 @@ def _red_then(tmp_path: Path, decoupled: str, *tail: dict,
     """Deliver the O1 red in a full-suite result, then play ``tail``.
 
     Decoupled witnesses author after the first changed public green. The coupled
-    path authors after extraction and needs spec obligations on, since decoupled
-    witnesses stand down while obligations are on.
+    path authors after extraction.
     """
     edit = {**EDIT, "arguments": {**EDIT["arguments"], "old_str": starter}}
     if decoupled == "on":
         steps = [EXTRACTION, PUBLIC_CHECK, edit, AUTHOR, SUITE, *tail]
-        obligations = "off"
     else:
         steps = [EXTRACTION, AUTHOR, PUBLIC_CHECK, edit, SUITE, *tail]
-        obligations = "on"
     tmp_path.mkdir(parents=True, exist_ok=True)
-    scenario = _scenario(tmp_path, steps, starter=starter, obligations=obligations)
+    scenario = _scenario(tmp_path, steps, starter=starter)
     _set_profile_switch(scenario, DEFERRAL_SWITCH, decoupled)
     if base is not None:
         _keep_base_switches(scenario, base)

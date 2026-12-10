@@ -143,7 +143,7 @@ def _assert_requests_match_base(before: list[bytes], after: list[bytes]) -> None
 def _green_scenario(tmp_path: Path, *dones: dict) -> enginecheck.Scenario:
     fix = _step("str_replace", path="pkg/core.py", old_str="return a - b", new_str="return a + b")
     scenario = _scenario(tmp_path, [fix, PUBLIC_CHECK, *dones],
-                         starter="return a - b", obligations="off")
+                         starter="return a - b")
     _set_profile_switch(scenario, "STATEFRAME_SPEC_WITNESSES", "off")
     return replace(scenario, switches={SWITCH: "on"})
 
@@ -255,7 +255,7 @@ def _exercise_scenario(tmp_path, variant, decoupled, *, counts=(2, 1)) -> engine
     elif variant == "none":
         steps.append(_step("done", summary=TEXT_REPLY))
     steps.append(DONE)
-    scenario = _scenario(tmp_path, steps, starter=starter, obligations="off")
+    scenario = _scenario(tmp_path, steps, starter=starter)
     return replace(
         scenario, task="\n\n".join(f"Clause {index}: {quote}" for index, quote in enumerate(requirements, 1)),
         max_turns=sum(step["tool"] not in SIDE_TOOLS for step in steps)
@@ -409,7 +409,7 @@ def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monk
     if decoupled == "off":
         # The coupled legacy gate runs the witness on done, then requires a repair.
         steps.extend([_edit(EDIT["arguments"]["new_str"], "return a + b"), read, DONE])
-    scenario = _scenario(tmp_path, steps, starter="return a + b", obligations="off")
+    scenario = _scenario(tmp_path, steps, starter="return a + b")
     _keep_base_switches(scenario, base)
     scenario = replace(scenario, switches={SWITCH: "off", WITNESS_SWITCH: decoupled})
     traces = []
@@ -443,7 +443,7 @@ def test_pending_red_defers_and_reaches_next_request(tmp_path, monkeypatch):
                 module="kernel_first_green_disclosure", extra=HOLD_RED)
     repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
     scenario = _scenario(tmp_path, [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, repair, DONE],
-                         starter="return a + b", obligations="off")
+                         starter="return a + b")
     trace = enginecheck.run(replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"}), tmp_path)
     assert trace.exit_code == 0, trace.output
     deferred, = _events(trace, "done_deferred")
@@ -621,7 +621,7 @@ def test_checkpoint_resume_preserves_the_clause_only_slot(tmp_path):
 def test_checkpoint_resume_refuses_the_same_still_open_red_again(tmp_path):
     prior = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, PUBLIC_CHECK]
     repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
-    scenario = _scenario(tmp_path, [*prior, DONE, repair, DONE], starter="return a + b", obligations="off")
+    scenario = _scenario(tmp_path, [*prior, DONE, repair, DONE], starter="return a + b")
     scenario = replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"})
     run_dir = _resume_after_calls(tmp_path, scenario, len(prior), DEFERRAL)
     events = measurement_events(run_dir)

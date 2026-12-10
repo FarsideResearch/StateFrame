@@ -31,7 +31,7 @@ def _visible_scenario(tmp_path, *, verify_repair=True, profile_switches=None):
     if verify_repair:
         steps.append(check)
     steps.append(_step("done", summary="Verified the behavior."))
-    scenario = _scenario(tmp_path, steps, starter="return a + b", obligations="off",
+    scenario = _scenario(tmp_path, steps, starter="return a + b",
                          profile_switches=profile_switches)
     files = {**scenario.files, "tests/test_core.py": b"""
 import pytest
