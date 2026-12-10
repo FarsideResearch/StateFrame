@@ -142,8 +142,12 @@ def _install_hooks() -> None:
                     record(getattr(self, "pid", None))
         execute_child.__stateframe_orphan_reaper__ = True  # type: ignore[attr-defined]
         subprocess.Popen._execute_child = execute_child  # type: ignore[method-assign]
-    for name in ("fork", "posix_spawn", "posix_spawnp"):
-        current = getattr(os, name, None)
+    spawners = (
+        ("fork", getattr(os, "fork", None)),
+        ("posix_spawn", getattr(os, "posix_spawn", None)),
+        ("posix_spawnp", getattr(os, "posix_spawnp", None)),
+    )
+    for name, current in spawners:
         if current is not None and not getattr(current, "__stateframe_orphan_reaper__", False):
             setattr(os, name, _wrap_returning_pid(current))
 

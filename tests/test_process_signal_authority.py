@@ -11,6 +11,12 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 # Exact expressions are pinned so a new target or signal needs a fresh review.
 REVIEWED_SIGNALS = {
+    ("stateframe/engine/kernel_workspace_copy.py", "os.kill(pid, 0)"):
+        "Signal zero checks whether the recorded copy owner exists before reading its start time.",
+    ("stateframe/engine/kernel_workspace_copy.py", "child.send_signal(signum)"):
+        "The launcher forwards TERM, INT or HUP to its own unreaped Popen child.",
+    ("stateframe/engine/kernel_workspace_copy.py", "os.kill(os.getpid(), -code)"):
+        "The copy launcher reproduces its child's termination status by signaling itself.",
     ("stateframe/_child.py", "os.killpg(os.getpgrp(), signal.SIGKILL)"):
         "The child signals its own group only when it is that group's leader.",
     ("stateframe/engine/kernel_pid_liveness.py", "os.kill(pid, 0)"):
