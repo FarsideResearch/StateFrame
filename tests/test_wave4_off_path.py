@@ -206,27 +206,162 @@ def scripted_startup(tmp_path, startup_script):
             server.shutdown()
 
 
+_HISTORICAL_STARTUP_DELTA = {
+    "CLI": {
+        "added": [
+            # Configuration catalog resource loading and prompt-cost arithmetic.
+            "_decimal", "decimal", "importlib.readers", "importlib.resources",
+            "importlib.resources._adapters", "importlib.resources._common",
+            "importlib.resources._functional", "importlib.resources._itertools",
+            "importlib.resources.abc", "importlib.resources.readers",
+            # Sandbox argv bounds and prompt accounting are shared with the standalone engine.
+            "kernel_execution_policy", "kernel_prompt_accounting", "numbers",
+            # CLI config commands, checkpoint delivery, check protection, and route redaction.
+            "stateframe.best_checkpoint", "stateframe.config", "stateframe.config.catalog",
+            "stateframe.config.cli", "stateframe.config.names", "stateframe.config.resolver",
+            "stateframe.engine.kernel_check_argv", "stateframe.engine.kernel_jit_clauses",
+            "stateframe.engine.kernel_mutate_records", "stateframe.engine.kernel_mutate_wire",
+            "stateframe.engine.kernel_original_tests", "stateframe.engine.kernel_prompt_accounting",
+            "stateframe.engine.kernel_required_tests", "stateframe.redaction",
+            "zipfile", "zipfile._path", "zipfile._path.glob",
+        ],
+        "missing": [],
+    },
+    "engine": {
+        "added": [
+            # Standalone bootstrap accounting and liveness now use package-qualified imports.
+            "_decimal", "decimal", "engine.kernel_pid_liveness", "engine.kernel_prompt_accounting",
+            # Solver startup now prepares read-first design, specification checks and witnesses.
+            "kernel_design_call", "kernel_issue_order", "kernel_jit_clauses",
+            "kernel_optional_work", "kernel_original_tests", "kernel_plateau_stop",
+            "kernel_read_first_phase", "kernel_requirement_recheck", "kernel_spec_done",
+            "kernel_spec_first_red", "kernel_spec_obligations", "kernel_testmaker",
+            "kernel_testmaker_worker", "kernel_wire_delivery", "kernel_witness_execution",
+            # The engine shares host profile and route resolution.
+            "stateframe.config", "stateframe.config.resolver", "stateframe.endpoint",
+            "stateframe.engine.kernel_prompt_accounting", "stateframe.engine.kernel_route_budget",
+            "stateframe.profiles", "stateframe.routes",
+        ],
+        # 438803d2 removed the never-acting capability-gap features and their readers.
+        "missing": ["kernel_gap_failure_cards", "kernel_gap_hypothesis_recovery",
+                    "kernel_gap_navigation", "kernel_gap_surface_coverage"],
+    },
+}
+
+# f9a7d547 pins capability probing to the CLI's own source. 5e1435a9 adds
+# the engine orphan reaper. ee3ef58b removes the convergence observer.
+_ADJACENT_STARTUP_DELTA = {
+    "CLI": {"added": ["stateframe._own_tree"], "missing": []},
+    "engine": {"added": ["orphan_reaper"], "missing": ["kernel_convergence_observer"]},
+}
+
+# af573864 defers CLI inspection and edit protocol imports past the startup
+# census. Its registered tool schemas, probe cache and snapshot paths are live.
+_WAVE4_ENABLED_DELTA = {
+    "CLI": {
+        "added": ["stateframe.send1_probe_cache", "stateframe.send1_wave4",
+                  "stateframe.startup_cache_writes", "stateframe.workspace_start_snapshot"],
+        "missing": ["stateframe.inspect_run"],
+    },
+    "engine": {
+        "added": ["kernel_agent_registration", "stateframe.send1_probe_cache", "stateframe.send1_wave4",
+                  "stateframe.startup_cache_writes", "stateframe.workspace_start_snapshot"],
+        "missing": ["kernel_destructive_edit_guard", "kernel_edit_source_tool"],
+    },
+}
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("mode", [None, "off"], ids=["unset", "off"])
-def test_disabled_cli_startup_module_set_matches_release(release_tree, scripted_startup, tmp_path, mode):
-    def modules(source, name):
+def test_disabled_cli_startup_module_set_matches_release(
+    release_tree, scripted_startup, startup_script, tmp_path, tmp_path_factory, mode,
+):
+    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    shared = _shared_profile(release_tree, public, tmp_path / "startup-shared-profile.json")
+    pilot_modules = {
+        name for delta in _WAVE4_ENABLED_DELTA.values() for name in delta["added"]
+    }
+    task = "Inspect sample.py."
+
+    def modules(source, name, value, profile):
         parent = tmp_path / f"{name}-parent.txt"
         child = tmp_path / f"{name}-child.txt"
         launcher = CLI_CAPTURE.format(parent_path=str(parent),
                                       child_code=MODULE_CAPTURE.format(child_path=str(child)))
-        scripted_startup(source, name, mode, launcher=("-c", launcher),
-                         profile_reference=release_tree)
+        before = len(startup_script.request_bytes)
+        run = scripted_startup(source, name, value, launcher=("-c", launcher), task=task,
+                               profile_reference=release_tree, profile=profile)
+        inbound = startup_script.request_bytes[before:]
+        assert len(inbound) == 1, name
+        _assert_wire_equal(inbound, _wire(run), step=f"{name}: archived startup request")
+        provider = run / "provider"
+        provider.mkdir()
+        (provider / "0001.request.json").write_bytes(inbound[0])
+        spec = json.loads((run / "spec.json").read_bytes())
+        assert Path(spec["engine_dir"]).resolve() == (source / "src/stateframe/engine").resolve()
+        [send] = [json.loads(row) for row in (run / "sends.jsonl").read_bytes().splitlines()]
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert send["send"] == summary["provider_sends"] == 1
+        assert send["request_sha256"] == hashlib.sha256(inbound[0]).hexdigest()
+        assert (summary["engine_result"], summary["exit_code"]) == ("RESPONSE_BUDGET_EXHAUSTED", 1)
+        assert summary["tests_before"]["passed"] is True and summary["files_changed"] == []
+        assert (spec.get("send1_wave4") is True) == (value == "on"), name
+        assert (run / "parent-start.json").is_file() == (value == "on"), name
         result = {"CLI": parent.read_text().splitlines(), "engine": child.read_text().splitlines()}
-        return result
+        assert "stateframe.cli" in result["CLI"] and "kernel_final_wire_allocation" in result["engine"]
+        if value != "on":
+            assert all(pilot_modules.isdisjoint(entries) for entries in result.values()), (name, result)
+        return result, inbound
 
-    release = modules(release_tree, "release")
-    current = modules(ROOT, "current")
-    differences = {
-        process: {"added": sorted(set(current[process]) - set(expected)),
-                  "missing": sorted(set(expected) - set(current[process]))}
-        for process, expected in release.items() if current[process] != expected
+    inventories = {}
+    wires = {}
+    failures = {}
+    for name, tree, value, profile in (
+        ("historical", release_tree, mode, release_tree / PROFILE),
+        ("historical-shared", release_tree, mode, shared),
+        ("public", public, mode, shared),
+        ("public-enabled", public, "on", shared),
+        ("current", ROOT, mode, shared),
+        ("current-enabled", ROOT, "on", shared),
+    ):
+        try:
+            inventories[name], wires[name] = modules(tree, name, value, profile)
+        except (AssertionError, OSError, pytest.fail.Exception) as error:
+            failures[name] = str(error)
+    assert not failures, json.dumps(failures, indent=2)
+
+    def differences(earlier, later):
+        return {
+            process: {"added": sorted(set(later[process]) - set(modules_before)),
+                      "missing": sorted(set(modules_before) - set(later[process]))}
+            for process, modules_before in earlier.items() if later[process] != modules_before
+        }
+
+    comparisons = {
+        "historical-profile": differences(inventories["historical"], inventories["historical-shared"]),
+        "historical-to-public": differences(inventories["historical-shared"], inventories["public"]),
+        "public-to-current": differences(inventories["public"], inventories["current"]),
+        "historical-to-current": differences(inventories["historical"], inventories["current"]),
+        "public-enabled-to-current-enabled": differences(inventories["public-enabled"],
+                                                         inventories["current-enabled"]),
+        "public-enabled-delta": differences(inventories["public"], inventories["public-enabled"]),
+        "current-enabled-delta": differences(inventories["current"], inventories["current-enabled"]),
     }
-    assert current == release, differences
+    (tmp_path / "startup-inventory.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
+    _assert_wire_equal(wires["historical"], wires["historical-shared"], step="historical original/shared profile")
+    _assert_wire_equal(wires["public"], wires["public-enabled"], step="public disabled/enabled startup")
+    _assert_wire_equal(wires["current"], wires["current-enabled"], step="current disabled/enabled startup")
+    projected = [expected_current_request(body, task) for body in wires["public"]]
+    _assert_wire_equal(projected, wires["current"], step="signed public/current startup")
+    expected = {
+        "historical-profile": {},
+        "historical-to-public": _HISTORICAL_STARTUP_DELTA,
+        "public-to-current": _ADJACENT_STARTUP_DELTA,
+        "public-enabled-to-current-enabled": _ADJACENT_STARTUP_DELTA,
+        "public-enabled-delta": _WAVE4_ENABLED_DELTA,
+        "current-enabled-delta": _WAVE4_ENABLED_DELTA,
+    }
+    assert {name: comparisons[name] for name in expected} == expected, comparisons
 
 
 def _allocation_digest_at_prefit_limit(document, journal_digest, *, initial, frozen,

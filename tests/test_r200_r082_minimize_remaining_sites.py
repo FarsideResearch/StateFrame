@@ -6,15 +6,24 @@ import os
 import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from fixtures.process_signals import signal_run_owned
+from _hero_profile import worker_profile
+from _journal import measurement_events
 from engine_run import run_monitored, sandbox_test_python, start_monitored
+from fixtures.process_signals import signal_run_owned
+from test_r200_f038_committing_architecture_plan import (
+    PUBLIC_RELEASE,
+    _assert_wire_equal,
+    _wire,
+)
+from test_r200_f060_read_only_view import SOURCE_EVIDENCE, _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe.scripted_endpoint import Script, make_handler, serve
@@ -24,15 +33,25 @@ SWITCH = "STATEFRAME_R200_R082_MINIMIZE_REMAINING_SITES"
 FULL_SWITCH = "STATEFRAME_REMAINING_SITES"
 PREFIX = "\n[host] Remaining ticket site: "
 TASK = "Disable `LEGACY_MODE = True` in app.py and worker.py."
+# The two pinned release epochs render distinct host policy, frame notices and tails.
+# Fingerprint only those exact before/after messages, in physical request order.
+HISTORICAL_HOST_DELTA = "5152855e845a5053cf4b72b8a14621119e6426cac566c1dca99c3c1fb161ef3b"
+STALE_APP_OBSERVATION = (
+    "\nyour belief about app.py:re-observed source predates your edit at turn 1 — re-observe before relying on it"
+)
 
 
 def _step(tool, **arguments):
     return {"tool": tool, "arguments": arguments}
 
 
-def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
+def _scripted_run(folder, tree, *, compact=None, full="off", reference=None,
+                  shared_profile=None, record_effects=False):
     folder.mkdir()
     repo = folder / "repo"
+    provider = folder / "provider"
+    if record_effects:
+        provider.mkdir()
     (repo / "tests").mkdir(parents=True)
     (repo / "app.py").write_text("LEGACY_MODE = True\n", encoding="utf-8")
     (repo / "worker.py").write_text("# LEGACY_MODE = True\nLEGACY_MODE = True\n", encoding="utf-8")
@@ -59,6 +78,8 @@ def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
                 return super().do_POST()
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             received.append(raw)
+            if record_effects:
+                (provider / f"{len(received):04d}.request.json").write_bytes(raw)
             if len(received) == 3:
                 self._send(429, {"error": {"message": "rate limit"}})
                 return
@@ -77,11 +98,10 @@ def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
             finally:
                 self.rfile = reader
 
-    server = serve(script)
-    server.RequestHandlerClass = WireHandler
-    from _hero_profile import worker_profile
-
-    profile = worker_profile(tree, reference=reference)
+    profile = (json.loads(shared_profile.read_bytes()) if shared_profile is not None
+               else worker_profile(tree, reference=reference))
+    if shared_profile is not None and tree != reference:
+        profile["switches"][SOURCE_EVIDENCE] = "off"
     profile["switches"][FULL_SWITCH] = full
     profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "1"
     profile_path = folder / "profile.json"
@@ -97,6 +117,8 @@ def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
     if compact is not None:
         environment[SWITCH] = compact
     run = folder / "run"
+    server = serve(script)
+    server.RequestHandlerClass = WireHandler
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     try:
         with sandbox_test_python(sys.executable) as test_python:
@@ -135,16 +157,99 @@ def _scripted_run(folder, tree, *, compact=None, full="off", reference=None):
         server.server_close()
 
 
+def _assert_archived_effects(run, tree, repo, received):
+    label = run.parent.name
+    spec = json.loads((run / "spec.json").read_bytes())
+    assert Path(spec["engine_dir"]).resolve() == (tree / "src/stateframe/engine").resolve()
+    replay = spec["resume"]
+    previous = Path(replay["previous_attempt"])
+    assert previous.parent == run / "attempts"
+    assert not replay.get("restart_live")
+    assert len(replay["tape"]) == 2
+    _assert_wire_equal(received[:4], _wire(previous), step=f"{label} interrupted archive")
+    _assert_wire_equal(received[:2] + received[4:], _wire(run), step=f"{label} resumed archive")
+    rejected = [event for attempt in (previous, run) for event in measurement_events(attempt)
+                if event["kind"] == "transport_error" and event.get("http_status") in (429, 400)]
+    (run.parent / "r082-retry-effects.json").write_text(json.dumps(rejected, indent=2), encoding="utf-8")
+    assert [(event["http_status"], event["retry_budget"], event["retry_scheduled"]) for event in rejected] == [
+        (429, "rate_limit", True), (400, "capacity", True),
+    ], rejected
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert summary["succeeded"] and summary["artifact"] == "saved", summary
+    assert summary["tests_before"]["passed"] is False and summary["tests_after"]["passed"] is True
+    assert sorted(summary["files_changed"]) == ["app.py", "worker.py"]
+    assert (run / "workspace/app.py").read_text() == "LEGACY_MODE = False\n"
+    assert (run / "workspace/worker.py").read_text() == "# LEGACY_MODE = True\nLEGACY_MODE = False\n"
+    assert (repo / "app.py").read_text() == "LEGACY_MODE = True\n"
+    assert (repo / "worker.py").read_text() == "# LEGACY_MODE = True\nLEGACY_MODE = True\n"
+
+
+def _assert_historical_host_evolution(historical, released):
+    host_delta = []
+    for number, (historical_body, released_body) in enumerate(zip(historical, released, strict=True), 1):
+        old, new = json.loads(historical_body), json.loads(released_body)
+        assert json.dumps(old).encode() == historical_body and json.dumps(new).encode() == released_body
+        old_messages, new_messages = old.pop("messages"), new.pop("messages")
+        assert old == new, f"request {number}: provider envelope changed"
+
+        old_system, new_system = old_messages.pop(0), new_messages.pop(0)
+        old_tail, new_tail = old_messages.pop(), new_messages.pop()
+        assert old_system["role"] == new_system["role"] == "system"
+        for tail in (old_tail, new_tail):
+            assert tail["role"] == "user" and tail["content"].startswith("[WIRE VOLATILE TAIL]\n")
+        frames = [index for index, message in enumerate(old_messages)
+                  if message["role"] == "user" and message["content"].startswith("[StateFrame]\n")]
+        assert len(frames) == 1
+        frame = frames[0]
+        added_notice = new_messages.pop(frame)
+        assert added_notice["role"] == "user" and old_messages[frame] == new_messages[frame]
+
+        if number == 7:
+            replies = [message for message in new_messages if message["role"] == "tool"
+                       and message["content"].startswith("[read page] path=worker.py ")]
+            assert len(replies) == 1 and replies[0]["content"].endswith(STALE_APP_OBSERVATION)
+            replies[0]["content"] = replies[0]["content"].removesuffix(STALE_APP_OBSERVATION)
+        assert old_messages == new_messages, f"request {number}: unexpected change outside evolved host messages"
+
+        changed = (old_system, new_system, added_notice, old_tail, new_tail)
+        host_delta.append(sha256(json.dumps(changed, sort_keys=True).encode()).hexdigest())
+    assert sha256("".join(host_delta).encode()).hexdigest() == HISTORICAL_HOST_DELTA, host_delta
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize(("full", "compact"), [("off", None), ("on", "off")])
 def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, full, compact):
     base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        pinned = executor.submit(_scripted_run, tmp_path / "pinned", base, full=full, reference=base)
-        current = executor.submit(_scripted_run, tmp_path / "current", ROOT, compact=compact, full=full,
-                                  reference=base)
-        assert current.result() == pinned.result()
+    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    shared = _shared_profile(base, public, tmp_path / "shared-profile.json")
+    arms = (
+        ("historical", base, None, None),
+        ("historical-shared", base, None, shared),
+        ("public", public, None, shared),
+        ("current-unset", ROOT, None, shared),
+        ("current-off", ROOT, "off", shared),
+    )
+    traces = {}
+    failures = {}
+    for label, tree, value, compatible in arms:
+        try:
+            folder = tmp_path / label
+            traces[label] = _scripted_run(folder, tree, compact=value, full=full,
+                                          reference=base, shared_profile=compatible, record_effects=True)
+            _assert_archived_effects(folder / "run", tree, folder / "repo", traces[label])
+        except (AssertionError, pytest.fail.Exception) as error:
+            failures[label] = str(error)
+    assert not failures, json.dumps(failures, indent=2)
+
+    for label, trace in traces.items():
+        assert all(PREFIX.strip().encode() not in body for body in trace), label
+    _assert_wire_equal(traces["historical"], traces["historical-shared"], step="original 0.9.9 profile")
+    selected = traces["current-unset" if compact is None else "current-off"]
+    projected = [expected_current_request(body, TASK) for body in traces["public"]]
+    _assert_wire_equal(projected, selected, step="signed public 0.12.8/current")
+    _assert_wire_equal(traces["current-unset"], traces["current-off"], step="current unset/explicit off")
+    _assert_historical_host_evolution(traces["historical"], traces["public"])
 
 
 def test_r082_minimize_remaining_sites_switch_defaults_off(monkeypatch):
