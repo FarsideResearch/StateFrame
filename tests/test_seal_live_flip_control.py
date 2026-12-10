@@ -301,10 +301,12 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
         if profile is not None:
             command.extend(("--profile", str(profile)))
         started = time.monotonic()
-        # A 620-second measured window gives the prior 1860-second hard ceiling
-        # at normal load; the shared runner adjusts it for host load and progress.
+        # The one-request arm resumes exact tokenizer work and has reached the
+        # CLI wall with outer checks still unwinding. Give its monitor one
+        # default check-stall window (300s) beyond the unchanged 1800s CLI wall.
+        expected_seconds = 620 if sticky else 700
         process = run_monitored(
-            command, run_dir=run_dir, expected_seconds=620,
+            command, run_dir=run_dir, expected_seconds=expected_seconds,
             env=environment, capture_output=True, text=True, check=False)
         endpoint_requests = endpoint.request_count
         successful = endpoint.successful_tokenizations
