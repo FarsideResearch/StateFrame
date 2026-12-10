@@ -351,9 +351,9 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
         cli_args=("--no-run-environment", "--apply-changes"),
         max_turns=6,
     )
-    # a82a296a introduced witness execution. Compare with its immediate parent.
-    base = pinned_tree("8622c459ffc858a37808b0cb2d89bce84b70ca42", tmp_path_factory)
-    profile = json.loads((base / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    # Signed 0.12.8 is the adjacent release. Its spec-obligations switch defaults to off.
+    base = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
+    profile = json.loads((enginecheck.ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
     # The final-wire carrier now delivers these independent notices
     # (d635ec40 and ecfba4c5).
     profile["switches"].update({
@@ -370,22 +370,37 @@ def test_switch_off_matches_pinned_base_wire(tmp_path, tmp_path_factory):
     execution_off = replace(scenario, switches={
         **scenario.switches,
         "STATEFRAME_WITNESS_EXECUTION": "off",
+        # Either switch overrides the explicit execution setting.
+        "STATEFRAME_DECOMP_ATOMS": "off",
+        "STATEFRAME_WITNESS_DECOUPLED": "off",
         "STATEFRAME_DONE_DEFERRAL": "off",
         "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
         "STATEFRAME_REQUIRED_TEST_LEDGER": "off",
         "STATEFRAME_VISIBLE_NO_BREAK": "off",
     })
     with ThreadPoolExecutor(max_workers=2) as runs:
-        base_run = runs.submit(enginecheck.run, scenario, tmp_path / "base", source_root=base)
+        base_run = runs.submit(enginecheck.run, execution_off, tmp_path / "base", source_root=base)
         off_run = runs.submit(enginecheck.run, execution_off, tmp_path / "candidate")
         baseline, candidate = base_run.result(), off_run.result()
 
-    assert not any(event["kind"] == "witness_executed" for event in candidate.events)
     assert candidate.requests == baseline.requests
+    shared_diff = (baseline.run_dir / "final.diff").read_bytes()
+    assert (candidate.run_dir / "final.diff").read_bytes() == shared_diff
+    for artifact in ("response", "witness-author"):
+        baseline_wire, candidate_wire = (
+            sorted((trace.run_dir / "wire").glob(f"*.{artifact}.json"))
+            for trace in (baseline, candidate)
+        )
+        count = len(baseline.requests) if artifact == "response" else 1
+        assert len(baseline_wire) == len(candidate_wire) == count
+        assert [path.read_bytes() for path in candidate_wire] == [
+            path.read_bytes() for path in baseline_wire
+        ]
     for trace in (baseline, candidate):
+        assert not any(event["kind"] == "witness_executed" for event in trace.events)
         summary = json.loads((trace.run_dir / "summary.json").read_bytes())
         assert summary["engine_result"] == "SUBMITTED"
         assert runpy.run_path(str(trace.repo / "counter.py"))["result"]() == 2
         assert (trace.repo / "tests/test_public.py").read_bytes() == scenario.files["tests/test_public.py"]
-        assert b"-    return 1\n+    return 2\n" in (trace.run_dir / "final.diff").read_bytes()
-    assert not list((candidate.repo / "tests/_witness").glob("test_*.py"))
+        assert not list((trace.repo / "tests/_witness").glob("test_*.py"))
+    assert b"-    return 1\n+    return 2\n" in shared_diff
