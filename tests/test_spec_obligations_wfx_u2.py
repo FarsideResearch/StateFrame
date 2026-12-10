@@ -202,6 +202,7 @@ def test_live_react_repair_triages_before_the_completion_gates() -> None:
     assert completion_sites[-1].lineno < obligation_gates[0].lineno
 
 
+@pytest.mark.host_sandbox
 def test_setup_dropped_witness_is_journaled_and_does_not_block_the_witness_gate(
     tmp_path: Path, monkeypatch,
 ) -> None:

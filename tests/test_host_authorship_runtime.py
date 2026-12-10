@@ -122,11 +122,11 @@ def test_every_capture_of_a_step_holds_the_runtime_ledger(tmp_path, monkeypatch)
     functions = _functions()
     sites = {name: len(_capture_constructions(node)) for name, node in functions.items()
              if _capture_constructions(node)}
-    assert sites == {"_prepare_request_capture": 1, "_maybe_bind_quantity": 1, "propose": 1,
+    assert sites == {"_prepare_request_capture": 1, "_maybe_bind_quantity": 1,
                      "_prepare_lean_plain_loop": 1, "_prepare_continuation_boundary": 2, "prepare": 2}
     for name, count in sites.items():
-        helper = {"_prepare_request_capture": "bind", "_maybe_bind_quantity": "_private_host_authorship",
-                  "propose": "_private_host_authorship"}.get(name, "_bind_host_authorship")
+        helper = {"_prepare_request_capture": "bind",
+                  "_maybe_bind_quantity": "_private_host_authorship"}.get(name, "_bind_host_authorship")
         assert len(_calls(functions[name], helper)) == count, name
 
 

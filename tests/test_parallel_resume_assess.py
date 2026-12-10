@@ -362,13 +362,15 @@ def test_archive_attempt_leaves_run_scoped_parallel_artifacts_in_place(tmp_path)
     assert not (archived / "parallel").exists()
 
 
-def test_parallel_summary_uses_serialized_result_usage_and_measured_wall_values(tmp_path):
+@pytest.mark.parametrize("unknown_requests", [0, 1])
+def test_parallel_summary_uses_serialized_result_usage_and_measured_wall_values(tmp_path, unknown_requests):
     run = tmp_path / "run"
     call_root = run / "parallel" / "call"
     call_root.mkdir(parents=True)
     admission = AdmissionResult("ADMITTED", None, (), (), ("a", "b"), 7, "a" * 64, ParallelLimits())
     outcomes = (
-        UnitOutcome("a", "COMMITTED", None, None, 1, (), True, "PASS", UnitUsage(2, 1, 10, 3, 42), 1.25, 0.0),
+        UnitOutcome("a", "COMMITTED", None, None, 1, (), True, "PASS",
+                    UnitUsage(2, 1, 10, 3, 42, unknown_token_requests=unknown_requests), 1.25, 0.0),
         UnitOutcome("b", "BLOCKED", "not admitted", None, None, (), None, "SKIPPED",
                     UnitUsage(1, 1, 5, 2, None), 2.75, 0.0),
     )
@@ -381,15 +383,16 @@ def test_parallel_summary_uses_serialized_result_usage_and_measured_wall_values(
     assert [unit["status"] for unit in summary["subframes"]] == ["COMMITTED", "BLOCKED"]
     assert [unit["usage"] for unit in summary["subframes"]] == [
         {"requests": 2, "physical_sends": 1, "prompt_tokens": 10, "completion_tokens": 3,
-         "initial_frame_tokens": 42},
+         "initial_frame_tokens": 42, "unknown_token_requests": unknown_requests},
         {"requests": 1, "physical_sends": 1, "prompt_tokens": 5, "completion_tokens": 2,
-         "initial_frame_tokens": None},
+         "initial_frame_tokens": None, "unknown_token_requests": 0},
     ]
     assert [unit["wall_seconds"] for unit in summary["subframes"]] == [1.25, 2.75]
     assert summary["totals"] == {
         "requests": 3, "physical_sends": 2, "prompt_tokens": 15, "completion_tokens": 5,
         "initial_frame_tokens": 42, "subframes": 2, "subframes_with_initial_frame_tokens": 1,
-        "subframes_with_wall": 2,
+        "subframes_with_wall": 2, "unknown_token_requests": unknown_requests,
+        "tokens_lower_bound": bool(unknown_requests),
     }
     assert summary["calls"][0]["measured"]["parallel_wall_seconds"] == 2.5
     assert summary["calls"][0]["measured"]["estimated_serial_seconds"] == 4.0
