@@ -14,16 +14,23 @@ from pathlib import Path
 from threading import Thread
 
 import pytest
-
 from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from engine_run import run_monitored
 from fixtures.final_wire_reads import _Journal
-from stateframe.scripted_endpoint import Script, make_handler
+from test_r200_f038_committing_architecture_plan import (
+    PUBLIC_RELEASE,
+    _assert_wire_equal,
+)
+from test_r200_f060_read_only_view import PROFILE, _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
+
+from stateframe.scripted_endpoint import Script, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "STATEFRAME_EXCEPTION_CAUSE_EXCERPT"
+TASK = "Check the configuration failure and update config.py."
 MARKER = "[Direct exception causes]"
 DELIMITER = "\nThe above exception was the direct cause of the following exception:\n\n"
 
@@ -107,7 +114,7 @@ def _steps(modes):
     yield {"tool": "done", "arguments": {"summary": "Verified the configuration check."}}
 
 
-def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",), reference=None):
+def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",), reference=None, profile=None):
     root.mkdir()
     steps = list(_steps(modes))
     script = Script({"steps": steps, "tokenize": {"mode": "ok"}})
@@ -139,10 +146,13 @@ def _run(root, repo, *, tree=ROOT, switch=None, modes=("valid",), reference=None
     if switch is not None:
         env[SWITCH] = switch
     parity_profile = historical_profile_args(tree, reference, env) if reference is not None else []
+    if profile is not None:
+        assert reference is not None
+        parity_profile = ["--profile", str(profile)]
     try:
         process = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-             "--task", "Check the configuration failure and update config.py.",
+             "--task", TASK,
              "--target", "config.py", "--test-cmd", "python3 -B verify.py",
              "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", sys.executable, "--no-run-env",
@@ -181,19 +191,45 @@ def test_r022_failed_whole_command_off_request_bytes_match_pinned_099(tmp_path, 
     # The required test name is historical. The wire contract is pinned to 0.10.0.
     baseline = pinned_tree("fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe", tmp_path_factory)
     repo = _repository(tmp_path)
-    base_run, expected = _run(tmp_path / "pinned", repo, tree=baseline, reference=baseline)
-    unset_run, unset = _run(tmp_path / "unset", repo, reference=baseline)
-    off_run, off = _run(tmp_path / "off", repo, switch="off", reference=baseline)
-    false_run, false = _run(tmp_path / "false", repo, switch="false", reference=baseline)
-
-    assert len(expected) == 2
-    assert len(_deliveries(base_run, expected)) == 1
-    assert unset == off == false == expected
+    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    shared = _shared_profile(baseline, public, tmp_path / "shared-profile.json")
+    traces = {}
     fields = ("execution_id", "receipt_id", "revision", "outcome", "full_output_handle",
               "stdout_bytes", "stderr_bytes")
-    base_receipts = _receipt_fields(base_run, fields)
-    for run in (unset_run, off_run, false_run):
-        assert _receipt_fields(run, fields) == base_receipts
+    for label, tree, profile, switch in (
+        ("pinned", baseline, baseline / PROFILE, None),
+        ("pinned-shared", baseline, shared, None),
+        ("public", public, shared, None),
+        ("unset", ROOT, shared, None),
+        ("off", ROOT, shared, "off"),
+        ("false", ROOT, shared, "false"),
+    ):
+        run, requests = _run(tmp_path / label, repo, tree=tree, reference=baseline,
+                             profile=profile, switch=switch)
+        assert len(requests) == 2
+        sends = [json.loads(line)["request_sha256"]
+                 for line in (run / "sends.jsonl").read_text().splitlines()]
+        assert sends == [hashlib.sha256(body).hexdigest() for body in requests]
+        spec = json.loads((run / "spec.json").read_bytes())
+        assert Path(spec["engine_dir"]).resolve() == tree / "src/stateframe/engine"
+        assert spec["environment"].get(SWITCH) == ("off" if switch == "false" else switch)
+        (_, reply), = _deliveries(run, requests)
+        assert reply.startswith("check exit 1: check failed\n")
+        assert "ConfigLoadError: invalid configuration" in reply
+        assert all(MARKER.encode() not in request for request in requests)
+        receipts = _receipt_fields(run, fields)
+        assert receipts and all(receipt[3] == "BEHAVIOR_FAIL" for receipt in receipts)
+        traces[label] = requests, receipts
+    historical, historical_receipts = traces["pinned"]
+    _assert_wire_equal(historical, traces["pinned-shared"][0], step="0.10.0 original/shared profile")
+    assert historical_receipts == traces["pinned-shared"][1]
+    public_wire, public_receipts = traces["public"]
+    assert public_receipts == historical_receipts
+    expected = [expected_current_request(body, TASK) for body in public_wire]
+    for label in ("unset", "off", "false"):
+        _assert_wire_equal(expected, traces[label][0], step=f"0.12.8/current {label}")
+        assert traces[label][1] == public_receipts
+    assert traces["unset"][0] == traces["off"][0] == traces["false"][0]
 
 
 def test_r022_failed_whole_command_switch_defaults_off(tmp_path):
