@@ -335,7 +335,7 @@ def test_r018_brief_verbatim_annotated_off_request_bytes_match_pinned_099(
     tmp_path, tmp_path_factory, entry, resume, brief, switches,
     route_escalation, forced_route_requalification,
 ):
-    if forced_route_requalification or not entry:
+    if forced_route_requalification or resume == "replay":
         _compare_disabled_requests(
             tmp_path, tmp_path_factory, switches, brief=brief, entry=entry, resume=resume,
             route_escalation=route_escalation,
