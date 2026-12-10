@@ -3024,7 +3024,10 @@ def _discarded_attempt_accounting(capture: object, partial_usage: object) -> dic
     """Journal fields that keep a discarded attempt's reported usage in the spend totals."""
     if not isinstance(partial_usage, Mapping) or not partial_usage:
         return {}
-    from kernel_prompt_accounting import usage_call_kind
+    if __package__:
+        from .kernel_prompt_accounting import usage_call_kind
+    else:
+        from kernel_prompt_accounting import usage_call_kind
     accounting = backend_accounting(
         {"usage": dict(partial_usage)}, call_kind=usage_call_kind(capture, None),
         provider_usage=ProviderUsageObservation())

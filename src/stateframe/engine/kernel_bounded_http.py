@@ -102,21 +102,29 @@ MAX_STREAM_BYTES = 4 * MAX_RESPONSE_BYTES
 _SSE_CONTENT_TYPE = "text/event-stream"
 
 
-def _sse_module():
-    # Imported lazily: the isolated child adds this directory to sys.path only in __main__.
-    if __package__:
-        from . import kernel_sse_reply
-    else:
-        import kernel_sse_reply
-    return kernel_sse_reply
-
-
+# Imported lazily: the isolated child adds this directory to sys.path only in __main__.
 def _sse_has_data_frame(raw: bytes) -> bool:
-    return _sse_module().has_data_frame(raw)
+    if __package__:
+        from .kernel_sse_reply import has_data_frame
+    else:
+        from kernel_sse_reply import has_data_frame
+    return has_data_frame(raw)
 
 
 def _sse_assemble(raw: bytes) -> dict[str, object]:
-    return _sse_module().assemble_sse_reply(raw)
+    if __package__:
+        from .kernel_sse_reply import assemble_sse_reply
+    else:
+        from kernel_sse_reply import assemble_sse_reply
+    return assemble_sse_reply(raw)
+
+
+def _sse_protocol_error() -> type[ValueError]:
+    if __package__:
+        from .kernel_sse_reply import SseProtocolError
+    else:
+        from kernel_sse_reply import SseProtocolError
+    return SseProtocolError
 
 
 class BoundedTransportError(ConnectionError):
@@ -1894,7 +1902,7 @@ def _child() -> None:
             raise ValueError("HTTP response exceeds bounded transport limit")
         try:
             reply = _sse_assemble(raw)
-        except _sse_module().SseProtocolError as error:
+        except _sse_protocol_error() as error:
             failure = ConnectionResetError(str(error))
             failure.stream_started = _sse_has_data_frame(raw)
             failure.partial_usage = salvage_partial_usage(raw)

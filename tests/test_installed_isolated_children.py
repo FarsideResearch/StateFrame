@@ -36,6 +36,8 @@ ISOLATED_SCRIPTS = (
 # Keep credential policy shared rather than duplicating it to satisfy this guard.
 HTTP_SIBLING_IMPORTS = frozenset({
     "kernel_capacity_retry", "kernel_redirect_policy", ".kernel_redirect_policy",
+    # Stdlib-only (json) SSE reply assembler for streamed hosted replies.
+    "kernel_sse_reply", ".kernel_sse_reply",
 })
 
 
