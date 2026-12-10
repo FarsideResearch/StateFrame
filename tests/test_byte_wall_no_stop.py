@@ -1580,8 +1580,13 @@ def test_whole_source_and_latest_check_fit_before_optional_history(tmp_path):
     assert [row for row in messages if row["role"] in {"assistant", "tool"}] == exchange
 
 
-@pytest.mark.parametrize("dispatch", [None, "REFUSED_OPEN_REQUIREMENTS", "WITNESS_VERIFICATION_REQUIRED"])
-def test_whole_source_omission_keeps_exact_gated_done_fact(tmp_path, dispatch):
+@pytest.mark.parametrize(("dispatch", "active"), [
+    (None, False),
+    ("REFUSED_OPEN_REQUIREMENTS", False),
+    ("WITNESS_VERIFICATION_REQUIRED", True),
+    ("WITNESS_VERIFICATION_UNAVAILABLE", True),
+])
+def test_whole_source_omission_keeps_exact_gated_done_fact(tmp_path, dispatch, active):
     from types import SimpleNamespace
 
     from kernel_stateframe_framefit5 import _volatile_tail_content
@@ -1600,11 +1605,11 @@ def test_whole_source_omission_keeps_exact_gated_done_fact(tmp_path, dispatch):
     history["owner_protocol"]["evidence_pin"] = "scope: price.py"
     body = frame_body(history)
     body["tools"] = [{"type": "function", "function": {"name": "done"}}]
-    facts = {"done_dispatch_outcome": dispatch} if dispatch else {}
+    facts = {"done_dispatch_outcome": dispatch} if active else {}
     optional = "long-check-receipt " * 600
     rendered = render_fact_messages({
         "check_execution_ref": optional,
-        "done_dispatch_outcome": dispatch or "REFUSED_OPEN_REQUIREMENTS",
+        "done_dispatch_outcome": dispatch or "WITNESS_VERIFICATION_REQUIRED",
     })
     body["messages"][3:] = [{"role": "user", "content": _volatile_tail_content(
         None, [row["content"] for row in rendered], 0)}]
@@ -1621,10 +1626,10 @@ def test_whole_source_omission_keeps_exact_gated_done_fact(tmp_path, dispatch):
     assert verify_certificate(prepared.wire, certificate)
     assert dict(certificate.assignment)[whole.key] == "FULL"
     assert optional.encode() not in prepared.wire
-    assert (b"done_dispatch_outcome:" in prepared.wire) == (dispatch is not None)
+    assert (b"done_dispatch_outcome:" in prepared.wire) == active
     verdict = evaluate_wire(prepared.wire, {
         "require_done": True, "certification_complete": False, "has_applied_edit": True,
-        "done_dispatch_outcome": dispatch or "UNCERTIFIED_SUBMIT", "required_facts": facts,
+        "done_dispatch_outcome": dispatch if active else "UNCERTIFIED_SUBMIT", "required_facts": facts,
     })
     assert verdict.verdict == "PASS", verdict.failed
 
