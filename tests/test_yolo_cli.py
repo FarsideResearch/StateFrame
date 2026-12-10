@@ -10,8 +10,8 @@ import tarfile
 from pathlib import Path
 
 import pytest
-
 from _hero_profile import historical_profile_args
+
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +32,7 @@ def _environment(extra: dict[str, str] | None = None, source: Path = ROOT) -> di
 
 def _cli(args: list[str], *, env: dict[str, str] | None = None, source: Path = ROOT) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-m", "stateframe.cli", *args], cwd=source,
-                          env=env or _environment(source=source), input="", capture_output=True, text=True)
+                          env=env or _environment(source=source), input="", capture_output=True, text=True, check=False)
 
 
 def _repo(path: Path) -> None:
@@ -117,30 +117,43 @@ def test_yolo_explicit_values_are_tracked_and_reported(tmp_path, option, value, 
     assert len([line for line in result.stderr.splitlines() if line.startswith((WARNING, NOTICE))]) == 1
 
 
+def test_yolo_matches_explicit_host_access_and_emits_the_json_warning(tmp_path):
+    repo = tmp_path / "repo"
+    _repo(repo)
+    yolo = tmp_path / "yolo"
+    result = _execute(repo, yolo, _script(), "--yolo", json_mode=True)
+    assert result.returncode in (0, 1), result.stderr
+    emitted = json.loads(result.stdout)
+    summary = json.loads((yolo / "summary.json").read_bytes())
+    assert emitted["yolo"] is True
+    assert emitted["capabilities"] == summary["capabilities"]
+    _assert_json_stderr(result.stderr, summary["capabilities"]["repo_map_ast"])
+
+    spec = json.loads((yolo / "spec.json").read_bytes())
+    assert spec["yolo"] is True
+    assert spec["tool_settings"]["shell"] == "unrestricted"
+    assert spec["tool_settings"]["shell_network"] == "full"
+    assert spec["tool_settings"]["host_authorization"]["flags"] == [
+        "--shell unrestricted", "--shell-sandbox off"]
+
+    explicit = tmp_path / "explicit"
+    result = _execute(
+        repo, explicit, _script(),
+        "--shell", "unrestricted", "--shell-sandbox", "off", "--shell-network", "full",
+    )
+    assert result.returncode in (0, 1), result.stderr
+    yolo_requests = _requests(yolo)
+    assert yolo_requests
+    assert yolo_requests == _requests(explicit)
+
+
 def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
     repo = tmp_path / "repo"
     _repo(repo)
-    results: dict[str, list[bytes]] = {}
-    for name, flags in (
-        ("yolo", ("--yolo",)),
-        ("explicit", ("--shell", "unrestricted", "--shell-sandbox", "off", "--shell-network", "full")),
-        ("disabled", ()),
-    ):
-        result = _execute(repo, tmp_path / name, _script(), *flags, json_mode=name == "yolo")
-        assert result.returncode in (0, 1), result.stderr
-        results[name] = _requests(tmp_path / name)
-        if name == "yolo":
-            emitted = json.loads(result.stdout)
-            summary = json.loads((tmp_path / name / "summary.json").read_bytes())
-            assert emitted["yolo"] is True
-            assert emitted["capabilities"] == summary["capabilities"]
-            _assert_json_stderr(result.stderr, summary["capabilities"]["repo_map_ast"])
-            spec = json.loads((tmp_path / name / "spec.json").read_text(encoding="utf-8"))
-            assert spec["yolo"] is True
-            assert spec["tool_settings"]["shell"] == "unrestricted"
-            assert spec["tool_settings"]["shell_network"] == "full"
-            assert spec["tool_settings"]["host_authorization"]["flags"] == [
-                "--shell unrestricted", "--shell-sandbox off"]
+    disabled = tmp_path / "disabled"
+    result = _execute(repo, disabled, _script())
+    assert result.returncode in (0, 1), result.stderr
+    assert _requests(disabled)
 
     base = tmp_path / "base"
     base.mkdir()
@@ -153,7 +166,6 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
     matched = tmp_path / "disabled-matched"
     current = _execute(repo, matched, _script(), profile_reference=base)
     assert current.returncode in (0, 1), current.stderr
-    results["disabled-matched"] = _requests(matched)
 
     base_script = _script()
     server = serve(base_script)
@@ -164,7 +176,6 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
         args.extend(historical_profile_args(base, base, env))
         result = _cli(args, env=env, source=base)
         assert result.returncode in (0, 1), result.stderr
-        results["base"] = _requests(baseline_run)
         base_script.assert_consumed()
     finally:
         server.shutdown()
@@ -175,9 +186,8 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
         assert default_spec["tool_settings"]["shell_network"] == "loopback"
         assert default_spec["tool_settings"]["host_authorization"] is None
         assert "yolo" not in default_spec
-    assert all(results.values())
-    assert results["yolo"] == results["explicit"]
-    assert results["disabled-matched"] == results["base"]
+    assert _requests(baseline_run)
+    assert _requests(matched) == _requests(baseline_run)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
