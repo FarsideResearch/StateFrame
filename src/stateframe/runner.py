@@ -4172,7 +4172,7 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                 exited = child_exited_unreaped(process)
                 if teardown is not None and not exited:
                     if time.monotonic() >= next_teardown_sample:
-                        teardown.sample()
+                        teardown.observe()
                         next_teardown_sample = time.monotonic() + TEARDOWN_SAMPLE_SECONDS
                     if (drain_until is not None and time.monotonic() >= drain_until
                             and not teardown.stalled(ENGINE_TEARDOWN_SECONDS)):

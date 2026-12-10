@@ -267,7 +267,7 @@ class NoProgressWindow:
         self.idle = 0.0
         self.samples = 0
 
-    def sample(self) -> tuple | None:
+    def observe(self) -> tuple | None:
         now = self._clock()
         current = _launch_unit_progress(self._process, self._table) if self.observable else None
         if current is None:
@@ -693,7 +693,7 @@ class ExecSession:
                 if progress.observable:
                     if self._process.poll() is not None:
                         return b""  # the caller reports the existing lost/exited error
-                    progress.sample()
+                    progress.observe()
                     if not progress.stalled(window):
                         continue
                 elif time.monotonic() - started < window:
@@ -945,7 +945,7 @@ class ExecSession:
             if self._process.poll() is not None:
                 return True
             if progress.observable:
-                progress.sample()
+                progress.observe()
                 if progress.stalled(window):
                     return False
             elif time.monotonic() - started >= window:

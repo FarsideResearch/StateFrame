@@ -22,6 +22,7 @@ from kernel_continuation_state import ContinuationError, ContinuationState, Effe
 from kernel_measurement import digest
 from _hero_profile import historical_profile_args
 from _journal import measurement_events
+from fixtures.process_signals import signal_run_owned
 from stateframe.scripted_endpoint import Script, make_handler
 from tools import immediate_baseline
 from test_final_cache_layout_host import (
@@ -122,7 +123,9 @@ def _run_while_progressing(command, environment, run):
         if current != mark:
             mark, last_change = current, time.monotonic()
         elif time.monotonic() - last_change > RUN_TIMEOUT_SECONDS:
-            os.killpg(process.pid, signal.SIGKILL)
+            # A stalled engine has no checkpoint to wait for; kill its owned group.
+            signal_run_owned(run, process, signal.SIGKILL, deadline=time.monotonic(),
+                             what="stalled engine", require_checkpoint_saved=False, group=True)
             reader.join()
             raise subprocess.TimeoutExpired(command, RUN_TIMEOUT_SECONDS,
                                             *getattr(process, "_out", ("", "")))

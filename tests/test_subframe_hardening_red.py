@@ -1,4 +1,4 @@
-"""Subframe hardening audit (crew-23, 2026-12-09).
+"""Subframe hardening audit (2026-12-09).
 
 REAL findings are pinned as strict xfails: they fail today and must flip to
 passing (and lose the marker) when fixed. Passing tests cover HANDLED cases that

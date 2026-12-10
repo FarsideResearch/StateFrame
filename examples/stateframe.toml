@@ -207,8 +207,8 @@
 # Reference line hashes: 48cb510adae6b3ba05ee9818 9855386df2330c858738f4dc ffc8724b7c54c4340fb0c2d8 2fb31ea40bc5d3d748e267f7 31631331d88e51fe68323cad f75b0d231402a57bc1e27829 a4494581af9c7fbf91d25389 9855386df2330c858738f4dc
 # Reference line hashes: 0e94b67f95f48db45baadd86 5a1ba3354c01eb2a6f7645c9 5aba8b8b2fc4acc6eddc40d9 9855386df2330c858738f4dc c4dc621e7079076ab98f6b7f 5351ab5683eb071d940aa438 15b549e6dc3bc77988f0a988 9427f367c370cab0842ec7cc
 # Reference line hashes: d25d494255f991195f2ab0db 9855386df2330c858738f4dc a7eb5579ebbbfe45d0c317f2 5351ab5683eb071d940aa438 9ea43d3aa3936617152b3732 b47935772e7768c368fb7ec2 424a6262d098bf046c604fd1 9855386df2330c858738f4dc
-# Reference line hashes: 2e6a6602f2378d594152bed7 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 d5c8402af111922130a3f456 a4b1d46dedc701f67a6ec350 9855386df2330c858738f4dc 49e6b5216a1cd70cf434f382 5b7f6a418f9577bcceca8fa7
-# Reference line hashes: 07f2f1a475e5949ccf133434 7c5721a264812956ec6e7a84 48e18c0cf6da57219c63b139 9855386df2330c858738f4dc 948b1a11e4c9f2832eb620e7 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 4de581d2363e80e1a8ffe44e
+# Reference line hashes: 2e6a6602f2378d594152bed7 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 d5c8402af111922130a3f456 a4b1d46dedc701f67a6ec350 9855386df2330c858738f4dc 38491c9f070f33a8b6a391ff 35a2c00ba8f81262e8518b5e
+# Reference line hashes: 07f2f1a475e5949ccf133434 0b4cd0b51b5fa3e96a9c7826 48e18c0cf6da57219c63b139 9855386df2330c858738f4dc 948b1a11e4c9f2832eb620e7 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 4de581d2363e80e1a8ffe44e
 # Reference line hashes: 2fb35ae3e68db294cf8345f6 9855386df2330c858738f4dc cf650bdeeff586e724b76421 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 253c99c6714efc17f7cc4896 1471d64323d956df3b924056 9855386df2330c858738f4dc
 # Reference line hashes: ace79fa1a60d78da9dd9e9bb bd8931307e3c6a64eec48224 4af63f010db95ff5fe993b79 9aacc6497703db1884c503e3 3ee437bbd6f7524c8d5b3aa1 9855386df2330c858738f4dc 721a28110960358abcbb33a9 358f6ad4df7d874dfb14a8d1
 # Reference line hashes: b2e4e7b274a394b54a577600 8c9db70e8bafdfd1a01333a8 cdc5957bd48c301990c5f519 9855386df2330c858738f4dc 0aae7fc75a142ec0c737963d 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 a425fa981dd2400aeb3c60fc
@@ -1962,10 +1962,10 @@
 # | When to change: Imports every submodule of the selected local package and collects the task's visible pytest files in a bounded child process before terminal delivery. A failure gets one repair turn; otherwise the latest passing checkpoint is restored. Set off to keep pre-guard behavior. Available by default.
 # final_delivery_import = "on" # Reference example
 # |
-# | Time budget for one delivery import check
-# | Choices: min 0.1, max 30.0
+# | Idle window for one delivery import check
+# | Choices: min 0.1, max 300.0
 # | Default: 10.0
-# | When to change: Total wall-clock seconds for one import and collection check, clamped to 0.1 through 30. A timeout is journaled and does not trigger a retry. Custom profile only. Adjust for slow import graphs.
+# | When to change: Seconds the import walk may go without starting another module before it is stopped, clamped to 0.1 through 300; a slow walk that keeps progressing is never stopped by it. Visible-test collection uses the same idle window per collector started. A timeout is journaled with module, elapsed and budget and does not trigger a retry. Custom profile only. Adjust for slow import graphs.
 # final_delivery_import_timeout_seconds = 10.0 # Reference example
 # |
 # | Refuse tool calls cut off by the output limit
