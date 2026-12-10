@@ -251,7 +251,8 @@ def test_profile_disables_memo_for_host_receipt_scan(
         "schema": "stateframe-product-profile/1", "switches": {SWITCH: "off"},
     }))
     environment = runner._provider_environment(
-        SimpleNamespace(profile=str(profile), parallel_mode="1", extra_env={}))
+        runner.RunOptions(repo=tmp_path, task="Verify the host receipt", endpoint=None,
+                          profile=str(profile), parallel_mode="1"))
     worker, _, _, _, receipt, _ = _checked_receipt_scenario(tmp_path)
     _record_submission(worker.run_dir, {"pkg/a.py": "VALUE = 2\n"})
     terminal_path = worker.run_dir / "engine-result.json"
