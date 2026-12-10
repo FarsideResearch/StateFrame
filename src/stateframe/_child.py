@@ -1740,7 +1740,8 @@ def _survivor_detail(pid: int) -> str:
     state = stat.rsplit(b")", 1)[1].split()[0].decode(errors="replace") if b")" in stat else "?"
     wchan = read("wchan").decode(errors="replace").strip() or "-"
     command = read("cmdline").replace(b"\0", b" ").decode(errors="replace").strip() or "?"
-    for prefix, short in ((os.getcwd(), "."), (os.path.expanduser("~"), "~")):
+    home = safe_home()
+    for prefix, short in ((os.getcwd(), "."), (str(home) if home else "", "~")):
         if prefix and prefix != "/":
             command = command.replace(prefix, short)
     if len(command) > _SURVIVOR_CMDLINE_CHARS:

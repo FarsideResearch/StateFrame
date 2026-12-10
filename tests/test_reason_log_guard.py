@@ -27,6 +27,12 @@ WRAPPERS.add("log_seal_violation")
 ALLOWLIST = {
     "src/stateframe/engine/kernel_bounded_http.py:_terminate_child":
         "stdlib-only isolated child (test_installed_isolated_children); cannot import the helper; its parent reports the timeout",
+    "src/stateframe/engine/kernel_workspace_copy.py:_run":
+        "workspace-copy launcher run with python -I, stdlib-only; reaps its own command on exit, the engine logs the timeout that ended it",
+    "src/stateframe/engine/kernel_workspace_copy.py:forward":
+        "workspace-copy launcher, stdlib-only; forwards the signal the engine sent (and logged) to its command",
+    "src/stateframe/engine/kernel_workspace_copy.py:main":
+        "workspace-copy launcher, stdlib-only; re-raises its command's own death signal on itself so the exit status is exact",
     "src/stateframe/engine/kernel_hook_driver.py:_stop_group":
         "sandboxed hook driver, stdlib-only (test_process_signal_authority); the host hook wrapper logs the hook kill",
     "src/stateframe/engine/kernel_hook_driver.py:run":

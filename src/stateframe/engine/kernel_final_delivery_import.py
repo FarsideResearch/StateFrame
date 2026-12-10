@@ -73,6 +73,10 @@ def _run_child(command: Sequence[str], *, cwd: Path, env: Mapping[str, str], tim
         elif idle_timeout is not None and now - last_progress[0] >= idle_timeout:
             reason = "no_progress"
         if reason:
+            from kernel_reason_log import emit_kill
+
+            emit_kill("final_delivery_import", target="delivery check child", pid=process.pid,
+                      why=reason, elapsed_s=now - started)
             process.kill()
             process.wait()
             break

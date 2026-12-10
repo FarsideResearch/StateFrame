@@ -133,6 +133,11 @@ def isolate_release_test(monkeypatch, run_engine):
             return subprocess.CompletedProcess(command, 0, "", "")
         return original_run(command, **kwargs)
 
+    # The synthetic released runs below carry none of the real intended-change sites, so the
+    # commit-cited rows (which must each match the real released wire) would fire first and mask
+    # the guard under test. The rows themselves are pinned by their own tests in that module.
+    monkeypatch.setattr(parity, "_INTENDED_WIRE_CHANGES", ())
+    monkeypatch.setattr(parity, "_INTENDED_SPEC_CHANGES", ())
     monkeypatch.setattr(parity, "_archive_off_release", arrange_release)
     monkeypatch.setattr(subprocess, "run", setup)
     monkeypatch.setattr(parity, "_install_release_package", lambda *_args: None)

@@ -56,7 +56,7 @@ def test_removed_switch_is_not_a_runner_switch(name):
 
 @pytest.mark.parametrize("name", REMOVED)
 def test_removed_switch_is_retired_not_unknown(name):
-    if not name.startswith("STATEFRAME_"):
+    if name.partition("_")[0] != "STATEFRAME":
         pytest.skip("only STATEFRAME_ switches pass through the registry preflight")
     assert name in registry.RETIRED_SWITCHES
     detail = registry.unconsumed_stateframe_switches({name: "on"})

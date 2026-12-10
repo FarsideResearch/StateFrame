@@ -10,6 +10,11 @@ import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+if __package__:
+    from .kernel_safe_paths import safe_expanduser, safe_home
+else:
+    from kernel_safe_paths import safe_expanduser, safe_home
+
 # Exact names kept from the base environment.
 _ALLOWED = frozenset({"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "PYTHONHASHSEED",
                       "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "PYTHONUTF8",
@@ -61,11 +66,16 @@ _CACHE_VARS: tuple[tuple[str, str], ...] = (
 
 def readonly_cache_dirs(base: Mapping[str, str]) -> dict[str, str]:
     """Existing tool cache dirs as {VAR: absolute path}; credential-free by construction."""
-    home = base.get("HOME") or os.path.expanduser("~")
+    home = base.get("HOME") or safe_home()
     found: dict[str, str] = {}
     for name, default in _CACHE_VARS:
-        raw = base.get(name) or str(Path(home) / default)
-        path = Path(raw).expanduser()
+        raw = base.get(name) or (str(Path(home) / default) if home else "")
+        if not raw:
+            continue
+        try:
+            path = safe_expanduser(raw)
+        except RuntimeError:  # "~" path with no resolvable home: nothing to mount
+            continue
         if path.is_absolute() and path.is_dir():
             found[name] = str(path.resolve())
     return found

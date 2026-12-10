@@ -45,8 +45,10 @@ def test_caches_mount_read_only_on_bwrap_only(tmp_path: Path) -> None:
     caches = readonly_cache_dirs({"HOME": str(tmp_path)})
     path = str((tmp_path / ".cache" / "tree-sitter").resolve())
     assert caches == {"TREE_SITTER_DIR": path}
-    assert with_readonly_caches(["/usr/bin/bwrap", "--unshare-all", "py"], caches) == [
-        "/usr/bin/bwrap", "--ro-bind", path, path, "--setenv", "TREE_SITTER_DIR", path, "--unshare-all", "py"]
+    # An absolute bwrap path (as the backend resolves it); never executed here.
+    bwrap = str(tmp_path / "bin" / "bwrap")
+    assert with_readonly_caches([bwrap, "--unshare-all", "py"], caches) == [
+        bwrap, "--ro-bind", path, path, "--setenv", "TREE_SITTER_DIR", path, "--unshare-all", "py"]
     assert with_readonly_caches(["sandbox-exec", "-p", "x", "py"], caches) == ["sandbox-exec", "-p", "x", "py"]
     # After the private /tmp, so caches under /tmp (tmp_path on many hosts) stay visible.
     assert with_readonly_caches(["bwrap", "--tmpfs", "/tmp", "--ro-bind", "/w", "/w", "py"], caches) == [
