@@ -13,20 +13,48 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from _hero_profile import historical_profile_args
 from _timeouts import scaled
+from acceptance._support import assert_tree_imports, tree_python
 from engine_run import run_monitored, start_monitored
-from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
-from kernel_request_evidence_closure import source_revision
-from kernel_r200_f046_remember_product_consumer import (
-    MAX_ROWS, PREFIX, SWITCH, enabled,
+from fixtures.process_signals import (
+    record_identity,
+    signal_run_owned,
+    signal_run_verified,
 )
-from stateframe import runner
-from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
+from kernel_r200_f046_remember_product_consumer import (
+    MAX_ROWS,
+    PREFIX,
+    SWITCH,
+    enabled,
+)
+from kernel_request_evidence_closure import source_revision
 from tools.pinned_tree import pinned_tree
 
+from stateframe import runner
+from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
+
 ROOT = Path(__file__).resolve().parents[1]
+R2HC3_PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+ENGINE = Path("src/stateframe/engine")
+SWITCH_REGISTRY = ENGINE / "switch-registry.json"
+FRONT_DOOR = "STATEFRAME_DETREASON_FRONT_DOOR"
+CHECKPOINT_ASYNC = "STATEFRAME_CHECKPOINT_ASYNC"
+# Historical wires predate the public menu/guidance defaults and carried notices.
+HISTORICAL_PRESENTATION_OFF = (
+    "STATEFRAME_MENU_AVAILABILITY_TAIL",
+    "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE",
+    "STATEFRAME_JIT_CLEARING_LINES",
+    "STATEFRAME_REFUSAL_COMPACT",
+    "STATEFRAME_DETREASON_SUFFICIENCY",
+)
+RETIRED_GAP_SWITCHES = (
+    "STATEFRAME_GAPS_FAILURE_CARDS",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE",
+    "STATEFRAME_GAPS_NAVIGATION",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE",
+)
+PROVIDER_SCENARIOS = [("on", None), ("off", None), ("on", "replay"), ("on", "checkpoint")]
 CONSUMER = """from producer import deliver
 
 def receipt(payload):
@@ -67,11 +95,40 @@ def _wait_for_checkpoint_sends(run, process, *, minimum, deadline):
                     except (OSError, ValueError, KeyError):
                         sends = None
                 if type(sends) is int and sends >= minimum:
+                    assert event.get("background") is not True, event
                     return
         assert process.poll() is None, "engine exited before the required checkpoint was saved"
         remaining = deadline - time.monotonic()
         assert remaining > 0, f"checkpoint with at least {minimum} sends was not saved"
         time.sleep(min(0.05, remaining))
+
+
+def _scenario_profile(checkout, folder, env, *, reference=None, synchronous_checkpoints=False):
+    if reference is None and not synchronous_checkpoints:
+        return "r2hc3"
+    profile = json.loads(((reference or checkout) / R2HC3_PROFILE).read_bytes())
+    switches = profile["switches"]
+    if reference is not None:
+        registered = json.loads((checkout / SWITCH_REGISTRY).read_bytes())["switches"]
+        # 438803d2 dropped these advisory switches. Keep those still read by the historical engine.
+        for name in RETIRED_GAP_SWITCHES:
+            if name not in registered:
+                switches.pop(name, None)
+        # Match presentation in the historical comparison. 62fb5c54 changed the front-door goal.
+        for name in HISTORICAL_PRESENTATION_OFF:
+            if name in registered:
+                switches[name] = "off"
+        switches[FRONT_DOOR] = "off"
+        evidence = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+        historical = json.loads((reference / SWITCH_REGISTRY).read_bytes())["switches"]
+        if evidence in registered and evidence not in historical:
+            env[evidence] = "off"
+    if synchronous_checkpoints:
+        # The runner forwards this setting from the profile, and a busy background writer can skip sends=2.
+        switches[CHECKPOINT_ASYNC] = "off"
+    path = folder / "r2hc3.json"
+    path.write_text(json.dumps(profile))
+    return str(path)
 
 
 def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, requalify=False, reference=None):
@@ -80,6 +137,9 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
     (repo / "consumer.py").write_text(CONSUMER)
     (repo / "producer.py").write_text(PRODUCER)
     run = folder / "run"
+    python = tree_python(checkout / "src", folder / "python")
+    assert_tree_imports(python, checkout / "src", Path(checkout.anchor))
+    manifest = json.loads((checkout / ENGINE / "ENGINE_SOURCE.json").read_bytes())
     blocked, release = threading.Event(), threading.Event()
 
     class Provider(Script):
@@ -118,9 +178,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
 
     server.RequestHandlerClass.do_POST = raw_post
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("STATEFRAME_", "REACT_"))}
-    env.update(PYTHONPATH=str(checkout / "src"), PYTHONDONTWRITEBYTECODE="1",
-               HOME=str(folder / "home"), STATEFRAME_HOME=str(folder / "state-home"),
+           if key != "PYTHONPATH" and not key.startswith(("STATEFRAME_", "REACT_"))}
+    env.update(PYTHONDONTWRITEBYTECODE="1", HOME=str(folder / "home"), STATEFRAME_HOME=str(folder / "state-home"),
                STATEFRAME_WORKING_SET_ALLOCATOR=allocator)
     if switch is not None:
         env[SWITCH] = switch
@@ -128,17 +187,15 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         env["STATEFRAME_CHECKPOINT"] = "off"
     elif resume == "checkpoint":
         env["STATEFRAME_CHECKPOINT_EVERY"] = "1"
-        # A background writer still busy at a boundary skips that save, and the engine then blocks on the
-        # pending request, so the sends=2 checkpoint may never exist. Synchronous saves cannot be skipped.
-        env["STATEFRAME_CHECKPOINT_ASYNC"] = "off"
-    cli = [sys.executable, "-m", "stateframe"]
+    cli = [python, "-m", "stateframe"]
     connection = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
-    options = ["--profile", "r2hc3", *connection]
-    profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
+    profile = _scenario_profile(checkout, folder, env, reference=reference,
+                                synchronous_checkpoints=resume == "checkpoint")
     command = [*cli, "run", "--repo", str(repo), "--run-dir", str(run),
                "--target", "producer.py", "--task", "Inspect the callback delivery wiring.",
                "--max-turns", "3", "--runner-kind", "generic", "--test-cmd", "true",
-               "--keep-checkpoints", "--no-run-env", *profile_args, *options]
+               "--test-python", sys.executable,
+               "--keep-checkpoints", "--no-run-env", "--profile", profile, *connection]
     subprocess_args = {"env": env, "cwd": folder, "text": True}
     process = None
     try:
@@ -155,7 +212,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
             while not blocked.wait(0.25):
                 assert process.poll() is None, process.communicate()
                 assert time.monotonic() < deadline, "pending producer request did not reach provider"
-            pending = received[-1]
+            assert len(received) == 3, "expected two completed requests and one pending request"
+            pending = received[2]
             if resume == "checkpoint":
                 _wait_for_checkpoint_sends(run, process, minimum=2, deadline=deadline)
                 assert received[-1] == pending
@@ -170,9 +228,7 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
             result = run_monitored([*cli, "resume", str(run), *connection], run_dir=run,
                                    step="F046 provider resume", expected_seconds=scaled(180),
                                    **subprocess_args)
-            assert len(received) == 4, result.stdout + result.stderr
-            assert received[-1] == pending
-            received.pop()
+            assert received[3:] == [pending], result.stdout + result.stderr
             log = (run / "engine.log").read_text()
             if resume == "checkpoint":
                 assert '"checkpoint_verified"' in log, log[-4000:]
@@ -183,7 +239,8 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         assert (run / "summary.json").is_file(), result.stdout + result.stderr
         summary = json.loads((run / "summary.json").read_text())
         assert summary["engine_result"] != "ENGINE_ERROR", summary
-        assert len(received) == (4 if requalify else 3), (summary, result.stdout, result.stderr)
+        assert summary["engine_shipped_hash"] == manifest["shipped_hash"]
+        assert len(received) == (4 if requalify or resume else 3), (summary, result.stdout, result.stderr)
         if requalify:
             assert received[2] != received[3]
         script.assert_consumed()
@@ -198,9 +255,7 @@ def _scenario(checkout, folder, *, switch=None, allocator="on", resume=None, req
         server.server_close()
 
 
-@pytest.mark.parametrize(("allocator", "resume"), [
-    ("on", None), ("off", None), ("on", "replay"), ("on", "checkpoint"),
-])
+@pytest.mark.parametrize(("allocator", "resume"), PROVIDER_SCENARIOS)
 def test_f046_remember_product_consumer_off_request_bytes_match_pinned_099(
     tmp_path, tmp_path_factory, allocator, resume,
 ):
@@ -208,12 +263,66 @@ def test_f046_remember_product_consumer_off_request_bytes_match_pinned_099(
     requalify = allocator == "on" and resume is None
     expected = _scenario(baseline, tmp_path / "baseline", allocator=allocator, resume=resume,
                          requalify=requalify, reference=baseline)
+    assert b"[contract]" not in expected[0]
     for explicit in (None, "false"):
         current = _scenario(ROOT, tmp_path / str(explicit), switch=explicit,
                             allocator=allocator, resume=resume, requalify=requalify, reference=baseline)
         assert current == expected  # HTTP entity bytes, including whitespace, ordering and schemas.
     assert all(json.loads(wire)["tools"] for wire in expected)
     assert b"on_done" in expected[-1]
+
+
+@pytest.mark.parametrize(("allocator", "resume"), PROVIDER_SCENARIOS)
+def test_f046_remember_product_consumer_stock_request_bytes_match_explicit_off(tmp_path, allocator, resume):
+    options = {"allocator": allocator, "resume": resume,
+               "requalify": allocator == "on" and resume is None}
+    stock = _scenario(ROOT, tmp_path / "absent", **options)
+    assert b"[contract]" in stock[0]
+    off = _scenario(ROOT, tmp_path / "off", switch="false", **options)
+    assert off == stock
+    assert all(PREFIX.encode() not in wire for wire in stock)
+
+
+def test_f046_historical_profile_preserves_live_gap_settings(tmp_path):
+    reference = tmp_path / "reference"
+    target = tmp_path / "target"
+    original = {
+        "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+        "STATEFRAME_GAPS_WITNESSES": "on",
+        "REACT_SEED": "42",
+        FRONT_DOOR: "on",
+    }
+    for tree, names in (
+        (reference, [*original]),
+        (target, ["STATEFRAME_GAPS_WITNESSES", *HISTORICAL_PRESENTATION_OFF]),
+    ):
+        registry = tree / SWITCH_REGISTRY
+        registry.parent.mkdir(parents=True)
+        registry.write_text(json.dumps({"switches": names}))
+    pinned = reference / R2HC3_PROFILE
+    pinned.parent.mkdir(parents=True)
+    pinned.write_text(json.dumps({"switches": original}))
+
+    historical = Path(_scenario_profile(reference, reference, {}, reference=reference))
+    current = Path(_scenario_profile(target, target, {}, reference=reference))
+    assert json.loads(historical.read_bytes())["switches"] == {**original, FRONT_DOOR: "off"}
+    assert json.loads(current.read_bytes())["switches"] == {
+        "STATEFRAME_GAPS_WITNESSES": "on",
+        "REACT_SEED": "42",
+        FRONT_DOOR: "off",
+        **dict.fromkeys(HISTORICAL_PRESENTATION_OFF, "off"),
+    }
+    assert json.loads(pinned.read_bytes())["switches"] == original
+
+
+def test_f046_stock_checkpoint_profile_preserves_shipped_switches(tmp_path):
+    shipped = json.loads((ROOT / R2HC3_PROFILE).read_bytes())
+    path = Path(_scenario_profile(ROOT, tmp_path, {}, synchronous_checkpoints=True))
+    assert json.loads(path.read_bytes()) == {
+        **shipped,
+        "switches": {**shipped["switches"], CHECKPOINT_ASYNC: "off"},
+    }
+    assert _scenario_profile(ROOT, tmp_path, {}) == "r2hc3"
 
 
 def test_f046_remember_product_consumer_switch_defaults_off(monkeypatch):
@@ -268,7 +377,7 @@ def _fact(root, runtime, path="producer.py", start=2, end=2, line=None):
 
 def test_f046_remember_product_consumer_on_path_is_bounded_and_idempotent(tmp_path):
     from kernel_r200_f046_remember_product_consumer import remember
-    from kernel_stateframe_framefit5 import effect_consumer_tail, VOLATILE_TAIL_MARKER
+    from kernel_stateframe_framefit5 import VOLATILE_TAIL_MARKER, effect_consumer_tail
 
     root = tmp_path
     (root / "consumer.py").write_text(CONSUMER)
@@ -530,9 +639,9 @@ def test_f046_bare_call_of_async_callback_is_not_recorded_as_firing(tmp_path):
 
 @pytest.mark.parametrize(("producer_source", "firing_line"), [
     ("async def deliver(payload, *, on_done):\n    await on_done(payload)\n", 2),
-    ("import asyncio\n\n"
+    (("import asyncio\n\n"
      "def deliver(payload, *, on_done):\n"
-     "    asyncio.create_task(on_done(payload))\n", 4),
+     "    asyncio.create_task(on_done(payload))\n"), 4),
 ])
 def test_f046_executed_async_callback_keeps_its_firing_site(
     tmp_path, producer_source, firing_line,
@@ -712,9 +821,7 @@ def test_f046_allocation_prices_exact_tail_without_displacing_source():
     assert fitted.rendered.certificate.assignment == prepared.rendered.certificate.assignment
 
 
-@pytest.mark.parametrize(("allocator", "resume"), [
-    ("on", None), ("off", None), ("on", "replay"), ("on", "checkpoint"),
-])
+@pytest.mark.parametrize(("allocator", "resume"), PROVIDER_SCENARIOS)
 def test_f046_enabled_provider_replays_same_consumer(tmp_path, allocator, resume):
     requalify = allocator == "on" and resume is None
     provider = _scenario(ROOT, tmp_path / "enabled", switch="on", allocator=allocator,
