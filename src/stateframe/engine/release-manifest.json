@@ -152,7 +152,7 @@
   "kernel_check_receipts.py": "bbc4fdb7f448ab07860d3bff1f2ee230bed07a6be08d2ecc58a5e6fa124a3539",
   "kernel_check_tool_root.py": "294c3e2359151317eee2b4d3753606522003fbc665df5fb290b20bffbb31750b",
   "kernel_check_truth_adapter.py": "75586021376981ca402d4b0ace1d9f475e83ab9a69e14ce2ba7c8fade460cca6",
-  "kernel_check_watchdog.py": "2d78201a9d13c2d5d949b981c5079906f343d8f7ab00643c54f509682b53390d",
+  "kernel_check_watchdog.py": "4f29b538bd0338777b0c62c7ec1f36eec82e80a95500407e7519bc35e8d2c080",
   "kernel_check_writes.py": "710708084404270d7d8471b971ef66c73d593db0c0790581cf98a89f0f63e4cc",
   "kernel_checkpoint.py": "05cf6a2743cbddbd02c5a489724ac6f7a3cec048197ec63efd9247accaf3798c",
   "kernel_claim_grounding.py": "422dc28784c8fb6ee5091e499d1b1455f9db6f502f83b2825e2bcf56f9579d16",
