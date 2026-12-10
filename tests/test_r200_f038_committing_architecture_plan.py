@@ -26,6 +26,7 @@ from engine_run import start_monitored
 from fixtures.process_signals import record_identity, signal_run_verified
 from test_hook_wiring_parity import _write_launchers
 from tools.pinned_tree import pinned_tree
+from tools.front_door_notice import expected_current_request
 
 from stateframe.replay_tape import first_difference
 from stateframe.scripted_endpoint import Script, make_handler
@@ -33,6 +34,7 @@ from stateframe.scripted_endpoint import Script, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "29765b39820fd39800fd7292f52fb5bcb81e6069"
+PUBLIC_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # 0.12.8
 PROFILE = Path("src/stateframe/profiles/r2hc3.json")
 REGISTRY = Path("src/stateframe/engine/switch-registry.json")
 TARGET = "shop/pricing.py"
@@ -303,8 +305,12 @@ def _assert_effects(run, repo, checkout, profile, allocator, raw, *, requests, r
     assert {name: environment.get(name) for name in _HISTORY_SWITCHES} == _HISTORY_SWITCHES
     assert all(environment.get(name) == allocator for name in _ALLOCATOR_SWITCHES)
     assert {name: environment[name] for name in _RETIRED_GAPS.keys() & environment.keys()} == retired
-    assert _PLANNING_SWITCH not in environment
-    if checkout == ROOT:
+    registry = _read_json(checkout / REGISTRY)["switches"]
+    if _PLANNING_SWITCH in registry:
+        assert environment[_PLANNING_SWITCH] == "off"
+    else:
+        assert _PLANNING_SWITCH not in environment
+    if _HERO_SOURCE_EVIDENCE in registry:
         assert environment[_HERO_SOURCE_EVIDENCE] == "off"
     else:
         assert _HERO_SOURCE_EVIDENCE not in environment
@@ -357,10 +363,17 @@ def _exercise(tmp_path, checkout, tag, args, env, provider, *, profile, allocato
 def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, allocator):
     baseline = pinned_tree(PIN, tmp_path_factory)
+    published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
     shutil.copytree(ROOT / "examples/discount_bug", tmp_path / "repo")
     _write_launchers(tmp_path / "launcher.py", tmp_path / "child_wrapper.py")
     neutral = _shared_profile(baseline, ROOT, tmp_path / "shared-profile.json")
     base_args, base_env = _launch_args(tmp_path, baseline, "base", allocator=allocator, expected_release="0.9.9")
+    published_args, published_env = _launch_args(tmp_path, published, "published", allocator=allocator,
+                                                expected_release="0.12.8")
+    published_registry = _read_json(published / REGISTRY)["switches"]
+    assert _PLANNING_SWITCH in published_registry and _HERO_SOURCE_EVIDENCE in published_registry
+    assert _RETIRED_GAPS.keys().isdisjoint(published_registry)
+    published_env.update({_PLANNING_SWITCH: "off", _HERO_SOURCE_EVIDENCE: "off"})
     current_args, current_env = _launch_args(tmp_path, ROOT, "current", allocator=allocator)
     # Preserve the historian's legacy source fitting only where the switch exists.
     assert historical_profile_args(ROOT, baseline, current_env) == ["--profile", str(baseline / PROFILE)]
@@ -371,13 +384,16 @@ def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
                                profile=baseline / PROFILE, allocator=allocator, retired=_RETIRED_GAPS)
         compatible_base = _exercise(tmp_path, baseline, "base", base_args, base_env, provider,
                                     profile=neutral, allocator=allocator, retired={})
+        released = _exercise(tmp_path, published, "published", published_args, published_env, provider,
+                             profile=neutral, allocator=allocator, retired={})
         current = _exercise(tmp_path, ROOT, "current", current_args, current_env, provider,
                             profile=neutral, allocator=allocator, retired={})
 
     differences = []
     for reference, observed, comparison in (
         (historical, compatible_base, "0.9.9 original / shared"),
-        (compatible_base, current, "0.9.9 / current on shared profile"),
+        ({phase: [expected_current_request(body, TASK) for body in requests]
+          for phase, requests in released.items()}, current, "0.12.8 / current on shared profile"),
     ):
         for phase, requests in reference.items():
             difference = _wire_difference(requests, observed[phase], step=f"{comparison}: {phase}")
