@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -13,23 +12,41 @@ import sys
 import threading
 import time
 import urllib.error
-from contextlib import suppress
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from _hero_profile import historical_profile_args
-from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
-from stateframe import runner
-from stateframe.scripted_endpoint import Script, make_handler
+from _journal import measurement_events
+from _timeouts import scaled
+from engine_run import start_monitored
+from fixtures.process_signals import record_identity, signal_run_verified
 from tools.compare_mutation_off_requests import EXAMPLES, write_launcher
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
-from tools.sandbox_temp import timeout_scale
 
+from stateframe import runner
+from stateframe.replay_tape import first_difference
+from stateframe.scripted_endpoint import Script, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "6e3b096cf3059f759138a88f7fdf46acd3d75baa"
+PUBLIC = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
+PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+REGISTRY = Path("src/stateframe/engine/switch-registry.json")
+RETIRED_GAPS = {
+    "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+    "STATEFRAME_GAPS_NAVIGATION": "on",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+}
+SOURCE_EVIDENCE = "STATEFRAME_HERO_SOURCE_EVIDENCE"
+LEGACY_SLOT = 65_536
+SHIPPED_SLOT = 262_144
+RETRY_SLOT = 20_000
+TOKENIZER_BODY_LIMIT = 80 * 1024
+PANEL_MARKER = b"Report denominators (task-declared CSV"
 SWITCH = "STATEFRAME_REPORT_DENOMINATORS"
 SPEC = {
     "path": "input/reviewed.csv",
@@ -49,6 +66,12 @@ CSV = (
     b"6,Login,eligible,open\n"
     b"7,Login,eligible,unreviewed\n"
     b"8,Login,eligible,unreviewed\n"
+)
+# Dense cohort IDs keep the CSV small enough to read while making the
+# report preview exceed the tokenizer's byte limit and the fallback estimate.
+PREVIEW_CSV = CSV + b"".join(
+    f"{index},{index:02350d},eligible,unreviewed\n".encode()
+    for index in range(9, 21)
 )
 EXPECTED = [
     {
@@ -79,67 +102,139 @@ def provider():
             worker.join()
 
 
+def _switches(tree):
+    return set(json.loads((tree / REGISTRY).read_bytes())["switches"])
+
+
+def _shared_profile(historical, published, path):
+    profile = json.loads((historical / PROFILE).read_bytes())
+    switches = profile["switches"]
+    old_registry = _switches(historical)
+    for tree in (published, ROOT):
+        registry = _switches(tree)
+        retired = switches.keys() & (old_registry - registry)
+        assert {name: switches[name] for name in retired} == RETIRED_GAPS
+        assert SOURCE_EVIDENCE in registry
+    assert SOURCE_EVIDENCE not in old_registry and SOURCE_EVIDENCE not in switches
+    for name in RETIRED_GAPS:
+        del switches[name]
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    return path
+
+
+def _assert_wire(expected, actual, label):
+    assert len(expected) == len(actual), (label, len(expected), len(actual))
+    for index, (reference, observed) in enumerate(zip(expected, actual, strict=True), 1):
+        assert reference == observed, f"{label}, request {index}: {first_difference(reference, observed)}"
+
+
+def _provider_context(raw):
+    body = json.loads(raw)
+    output = body.get("max_completion_tokens", body.get("max_tokens"))
+    assert type(output) is int and output > 0, output
+    return len(raw) // 4 + output
+
+
 def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume=None,
-             pressure=False, preview_413=False, capacity_overflow=False, reference=None):
+             pressure=False, preview_413=False, capacity_overflow=False, profile=None, slot=None,
+             invalid_request=False, startup_error=None):
     # Read the very bytes counted by the host so subsequent sends exercise live source
     # evidence and the reconstruction of the latest native exchange.
     paths = [SPEC["path"], "input/brief.md"]
+    slot = slot if slot is not None else (LEGACY_SLOT if profile else SHIPPED_SLOT)
     script = Script({
         "steps": [{"tool": "read", "arguments": {"path": path}} for path in paths],
         "tokenize": {"mode": "ok"},
+        "slots": [slot],
     })
     received = []
-    preview_413_hits = []
+    replies = []
     capacity_rejections = []
     waiting = threading.Event()
     release = threading.Event()
+    release_timed_out = threading.Event()
+    capture = work / f"{label}-provider"
+    capture.mkdir()
 
     class Handler(make_handler(script)):
+        def do_GET(self):
+            if self.path.rstrip("/") == "/props":
+                self._send(200, {"default_generation_settings": {"n_ctx": slot},
+                                 "model_path": "scripted-endpoint"})
+                return
+            super().do_GET()
+
+        def _send(self, status, payload):
+            super()._send(status, payload)
+            raw = getattr(self, "request_bytes", None)
+            if raw is None:
+                return
+            receipt = {"path": self.path, "status": status, "bytes": len(raw),
+                       "sha256": hashlib.sha256(raw).hexdigest(), "panel": PANEL_MARKER in raw}
+            if status >= 400:
+                receipt["error"] = payload["error"]
+            elif self.path.endswith("/tokenize"):
+                receipt["tokens"] = len(payload["tokens"])
+            with script.lock:
+                replies.append(receipt)
+                if status == 413:
+                    rejected = capture / f"tokenizer-{receipt['sha256']}.request.json"
+                    if not rejected.exists():
+                        rejected.write_bytes(raw)
+                with (capture / "replies.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(receipt) + "\n")
+
         def do_POST(self):
-            if self.path == "/v1/chat/completions":
-                incoming = self.rfile
-                raw = incoming.read(int(self.headers["Content-Length"]))
-                received.append(raw)
-                if capacity_overflow and len(received) == 2:
-                    capacity_rejections.append(len(received) - 1)
-                    self._send(400, {"error": {
-                        "message": "prompt is too long: 30000 tokens > 20000 maximum"}})
-                    return
-                if resume and len(received) == 2:
-                    if resume == "checkpoint":
-                        waiting.set()
-                        release.wait(180 * timeout_scale())
+            self.request_bytes = None
+            if self.path != "/v1/chat/completions":
+                return super().do_POST()
+            incoming = self.rfile
+            raw = incoming.read(int(self.headers["Content-Length"]))
+            self.request_bytes = raw
+            received.append(raw)
+            (capture / f"{len(received):02d}.request.json").write_bytes(raw)
+            # The provider lowers its effective window after the first successful turn.
+            if capacity_overflow and len(received) > 1 and _provider_context(raw) > RETRY_SLOT:
+                capacity_rejections.append(len(received) - 1)
+                self._send(400, {"error": {"code": "context_length_exceeded",
+                                          "message": f"maximum context length is {RETRY_SLOT} tokens"}})
+                return
+            if invalid_request and len(received) == 2:
+                self._send(400, {"error": {"code": "invalid_request_error", "message": "invalid fixture request"}})
+                return
+            if resume and len(received) == 2:
+                if resume == "checkpoint":
+                    waiting.set()
+                    if not release.wait(scaled(180)):
+                        release_timed_out.set()
+                else:
                     self._send(429, {"error": {"code": "insufficient_quota", "message": "test interruption"}})
-                    return
-                self.rfile = io.BytesIO(raw)
-                try:
-                    super().do_POST()
-                finally:
-                    self.rfile = incoming
-            else:
+                return
+            self.rfile = io.BytesIO(raw)
+            try:
                 super().do_POST()
+            finally:
+                self.rfile = incoming
 
         def _tokenize(self, raw):
-            if preview_413 and b"Report denominators (task-declared CSV" in raw:
-                preview_413_hits.append(len(raw))
+            self.request_bytes = raw
+            if preview_413 and PANEL_MARKER in raw and len(raw) > TOKENIZER_BODY_LIMIT:
                 self._send(413, {"error": {
-                    "message": "tokenizer request exceeds the 81920-byte limit"}})
-            elif pressure and b"Report denominators (task-declared CSV" in raw:
+                    "message": f"tokenizer request exceeds the {TOKENIZER_BODY_LIMIT}-byte limit"}})
+            elif pressure and PANEL_MARKER in raw:
                 self._send(200, {"tokens": list(range(50_000))})
             else:
                 super()._tokenize(raw)
 
     provider.RequestHandlerClass = Handler
-    provider.preview_413_hits = preview_413_hits
-    provider.capacity_rejections = capacity_rejections
     endpoint = f"http://127.0.0.1:{provider.server_port}/v1"
     repo, run_dir, home = (work / name for name in ("repo", "run", "home"))
     launcher = work / "launcher.py"
     shutil.copytree(ROOT / "examples/brief_to_report", repo)
-    (repo / SPEC["path"]).write_bytes(CSV)
+    (repo / SPEC["path"]).write_bytes(PREVIEW_CSV if preview_413 else CSV)
     write_launcher(launcher)
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("STATEFRAME_", "REACT_", "PYTHONPATH"))}
+           if not key.startswith(("STATEFRAME_", "REACT_", "PYTHONPATH")) and key != "LLAMA_CPP_TOKENIZE_URL"}
     env.update(
         PYTHONPATH=os.pathsep.join(map(str, (tree / "src", tree / "src/stateframe/engine"))),
         PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0", STATEFRAME_HOME=str(home),
@@ -148,52 +243,65 @@ def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume
     )
     if switch is not None:
         env[SWITCH] = switch
-    profile_args = historical_profile_args(tree, reference, env) if reference is not None else []
+    if profile is not None and SOURCE_EVIDENCE in _switches(tree):
+        env[SOURCE_EVIDENCE] = "off"
 
     def run(*args):
         command = [sys.executable, str(launcher), *args, "--endpoint", endpoint, "--quiet"]
-        timeout = 360 * timeout_scale()
-        if args[0] == "run" and resume == "checkpoint":
-            # Checkpoint recovery needs a recorded request still in flight.
-            with subprocess.Popen(command, env=env, cwd=tree, text=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        started = time.time()
+        with start_monitored(command, env=env, cwd=tree, run_dir=run_dir, step=f"{label} {args[0]}",
+                             expected_seconds=scaled(360),
+                             progress_probe=lambda: (len(received), len(replies))) as process:
+            if args[0] == "run" and resume == "checkpoint":
+                # Checkpoint recovery needs a recorded request still in flight.
                 try:
-                    assert waiting.wait(timeout), "second provider request was never dispatched"
-                    children = subprocess.check_output(["pgrep", "-P", str(process.pid)], text=True).split()
+                    while not waiting.wait(0.1):
+                        assert process.poll() is None, process.stdout_text + process.stderr_text
+                    children = subprocess.check_output(
+                        ["pgrep", "-P", str(process.pid)], text=True, timeout=scaled(10)).split()
                     assert len(children) == 1, children
                     child = int(children[0])
-                    identity = record_identity(child, launched_after=0, command_fragment="_child.py")
+                    identity = record_identity(child, launched_after=started, command_fragment="_child.py")
                     signal_run_verified(run_dir, child, identity, signal.SIGKILL,
-                                        deadline=time.monotonic() + timeout, what="F023 checkpoint parity")
+                                        deadline=time.monotonic() + scaled(90), what="F023 checkpoint parity")
                 finally:
                     release.set()
-                    try:
-                        stdout, stderr = process.communicate(timeout=timeout)
-                    except subprocess.TimeoutExpired:
-                        with suppress(ProcessLookupError):
-                            signal_run_owned(
-                                run_dir, process, signal.SIGKILL, deadline=time.monotonic(),
-                                what="F023 checkpoint parity cleanup", require_checkpoint_saved=False,
-                            )
-                        process.communicate()
-                        raise
-                result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-        else:
-            result = subprocess.run(command, env=env, cwd=tree, capture_output=True,
-                                    text=True, timeout=timeout, check=False)
-        assert (run_dir / "summary.json").is_file(), result.stdout + result.stderr
-        return result
+            stdout, stderr = process.communicate()
+            (capture / f"{args[0]}.stdout").write_text(stdout, encoding="utf-8")
+            (capture / f"{args[0]}.stderr").write_text(stderr, encoding="utf-8")
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     result = run(
         "run", "--repo", str(repo), "--task", _task(),
         "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
         "--test-cmd", EXAMPLES["brief_to_report"][1], "--no-run-env",
-        "--max-turns", str(len(paths)), *profile_args,
+        "--max-turns", str(len(paths)), *(("--profile", str(profile)) if profile else ()),
     )
-    if preview_413:
-        assert preview_413_hits, "the report preview did not trigger the tokenizer's HTTP 413"
+    if startup_error == "slot":
+        diagnostic = result.stdout + result.stderr
+        assert result.returncode == 2 and script.slots_calls > 0, diagnostic
+        assert (f"the server's context slot holds {LEGACY_SLOT:,} tokens; "
+                f"StateFrame needs {SHIPPED_SLOT:,} per slot") in diagnostic
+        assert not received and not (run_dir / "summary.json").exists()
+        return received
+    assert (run_dir / "summary.json").is_file(), result.stdout + result.stderr
+    initial_summary = json.loads((run_dir / "summary.json").read_bytes())
+    if startup_error == "retired-profile":
+        assert result.returncode != 0 and initial_summary["engine_result"] == "HARNESS_CONTRACT"
+        assert not received and initial_summary["provider_sends"] == 0
+        assert "unconsumed STATEFRAME settings: " + ", ".join(RETIRED_GAPS) in result.stdout
+        return received
+    spec = json.loads((run_dir / "spec.json").read_bytes())
+    assert Path(spec["engine_dir"]).resolve() == tree / "src/stateframe/engine"
+    assert spec["environment"]["STATEFRAME_WORKING_SET_ALLOCATOR"] == allocator
+    if switch == "on" and resume == "replay":
+        assert spec["environment"]["STATEFRAME_REFUSAL_COMPACT"] == "off"
     if resume:
         initial = len(received)
+        assert result.returncode != 0, result.stdout + result.stderr
+        if resume == "replay":
+            assert initial_summary["engine_result"] == "HARNESS_TRANSPORT", initial_summary
+        assert not release_timed_out.is_set()
         assert initial == 2 and len(script.requests) == 1, result.stdout + result.stderr
         result = run("resume", str(run_dir))
         spec = json.loads((run_dir / "spec.json").read_bytes())
@@ -202,37 +310,87 @@ def _capture(provider, tree, work, label, *, switch=None, allocator="on", resume
         assert resume_spec["tape"] and not resume_spec.get("restart_live")
         assert bool(resume_spec.get("checkpoint")) == (resume == "checkpoint"), resume_spec
         assert len(received) == initial + 1, result.stdout + result.stderr
+        _assert_wire(received[1:2], received[2:3], f"{label} pending request")
+        assert not (run_dir / "resume-divergence.json").exists()
     summary = json.loads((run_dir / "summary.json").read_bytes())
+    chat = [reply for reply in replies if reply["path"] == "/v1/chat/completions"]
+    statuses = [reply["status"] for reply in chat]
+    answered = received if resume != "checkpoint" else [received[0], received[2]]
+    assert [reply["sha256"] for reply in chat] == [hashlib.sha256(raw).hexdigest() for raw in answered]
+    if invalid_request:
+        assert statuses == [200, 400] and result.returncode != 0, (statuses, summary)
+        assert summary["engine_result"] == "HARNESS_CONTRACT", summary
+        assert "provider returned HTTP 400 (request rejected)" in result.stdout
+        assert chat[-1]["error"]["code"] == "invalid_request_error"
+        assert not any(row["kind"] == "capacity_retry" for row in measurement_events(run_dir))
+        return received
     assert summary["engine_result"] == "RESPONSE_BUDGET_EXHAUSTED", result.stdout + result.stderr
     script.assert_consumed()
     assert len(received) >= len(script.steps)
     if preview_413:
-        assert any(b"eligible,unreviewed" in payload for payload in received), (
+        failed = [index for index, row in enumerate(replies) if row["status"] == 413]
+        assert failed and all(replies[index]["panel"] and replies[index]["bytes"] > TOKENIZER_BODY_LIMIT
+                              for index in failed)
+        assert any(row["status"] == 200 and row["path"].endswith("/tokenize") and not row["panel"]
+                   for row in replies)
+        assert all(not row["panel"] for row in chat)
+        assert replies.index(chat[-1]) > failed[-1]
+        assert any("eligible,unreviewed" in row["content"] for payload in received
+                   for row in json.loads(payload)["messages"] if row["role"] == "tool"), (
             "the ordinary source evidence was lost after the optional preview failed")
+    if pressure:
+        assert any(row["panel"] and row.get("tokens") == 50_000 for row in replies)
+    expected_statuses = [200, 200]
+    if resume == "replay":
+        expected_statuses.insert(1, 429)
+        assert chat[1]["error"]["code"] == "insufficient_quota"
+    if resume == "checkpoint":
+        assert script.request_bytes == [received[0], received[2]]
     if capacity_overflow:
+        expected_statuses.insert(1, 400)
         assert len(capacity_rejections) == 1, "capacity requalification was not exercised"
         assert len(received) >= len(script.steps) + 1
         retry_index = capacity_rejections[0] + 1
         assert retry_index < len(received)
         assert received[capacity_rejections[0]] != received[retry_index], (
             "capacity requalification did not reseal the request")
+        rejected, retry = received[capacity_rejections[0]:retry_index + 1]
+        assert _provider_context(retry) <= RETRY_SLOT < _provider_context(rejected)
+        (event,) = [row for row in measurement_events(run_dir) if row["kind"] == "capacity_retry"]
+        assert event["provider_limit_tokens"] == RETRY_SLOT and event["retry_scheduled"] is True
+        assert (event["before_bytes"], event["after_bytes"]) == (len(rejected), len(retry))
+    assert statuses == expected_statuses, chat
+    if profile is None:
+        assert script.slots_calls > 0
     assert all(json.loads(payload)["tools"] for payload in received)
     for directory in (repo, run_dir, home):
         directory.rename(work / f"{label}-{directory.name}")
     return received
 
 
+def _off_comparison(provider, tmp_path, tmp_path_factory, **options):
+    historical = pinned_tree(PIN, tmp_path_factory)
+    published = pinned_tree(PUBLIC, tmp_path_factory)
+    profile = _shared_profile(historical, published, tmp_path / "shared-profile.json")
+    original = _capture(provider, historical, tmp_path, "historical", profile=historical / PROFILE, **options)
+    shared = _capture(provider, historical, tmp_path, "historical-shared", profile=profile, **options)
+    released = _capture(provider, published, tmp_path, "published", profile=profile, **options)
+    unset = _capture(provider, ROOT, tmp_path, "unset", profile=profile, **options)
+    off = _capture(provider, ROOT, tmp_path, "off", profile=profile, switch="false", **options)
+    _assert_wire(original, shared, "0.10.2 original/shared profile")
+    _assert_wire([expected_current_request(body, _task()) for body in released], unset, "0.12.8/current")
+    _assert_wire(unset, off, "current unset/explicit false")
+    assert all(PANEL_MARKER not in raw for trace in (original, shared, released, unset, off) for raw in trace)
+
+
+@pytest.mark.host_sandbox
 @pytest.mark.parametrize(("allocator", "resume"), [
     ("on", "checkpoint"), ("on", "replay"), ("off", "replay"),
 ])
 def test_f023_numerator_observed_denominator_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, provider, allocator, resume,
 ):
-    baseline = pinned_tree(PIN, tmp_path_factory)
-    options = {"allocator": allocator, "resume": resume, "reference": baseline}
-    expected = _capture(provider, baseline, tmp_path, "baseline", **options)
-    assert _capture(provider, ROOT, tmp_path, "unset", **options) == expected
-    assert _capture(provider, ROOT, tmp_path, "off", switch="false", **options) == expected
+    _off_comparison(provider, tmp_path, tmp_path_factory, allocator=allocator, resume=resume)
 
 
 def test_f023_numerator_observed_denominator_switch_defaults_off(monkeypatch):
@@ -251,13 +409,13 @@ def test_f023_numerator_observed_denominator_switch_defaults_off(monkeypatch):
     assert framefit._report_denominators_enabled()
 
 
+@pytest.mark.host_sandbox
 def test_f023_preview_tokenizer_413_does_not_block_ordinary_request(
         tmp_path, provider,
 ):
     import kernel_stateframe_framefit5 as framefit
 
     received = _capture(provider, ROOT, tmp_path, "preview-413", switch="on", preview_413=True)
-    assert provider.preview_413_hits
     assert all(framefit._REPORT_PANEL.encode() not in payload for payload in received)
 
 
@@ -265,7 +423,10 @@ def test_report_preview_and_request_share_the_smaller_provider_window(monkeypatc
     import kernel_endpoint_size
     import kernel_read_receipts
     import kernel_request_budget
-    from kernel_working_set_live import source_request_context, with_source_request_budget
+    from kernel_working_set_live import (
+        source_request_context,
+        with_source_request_budget,
+    )
     from kernel_working_set_snapshot import PreparationSnapshot
 
     monkeypatch.setattr(kernel_read_receipts, "source_first_enabled", lambda: True)
@@ -350,6 +511,30 @@ def test_f023_previous_report_panel_is_optional_during_followup_assembly():
     assert assembled[1]["content"] == "required brief excerpt: line 1"
 
 
+def test_f023_late_wire_carrier_drops_previous_panel_and_keeps_native_read():
+    import kernel_refusal_compact as refusal
+    import kernel_stateframe_framefit5 as framefit
+    from kernel_frame_allocation_capture import normalize_framefit5_candidate_body
+
+    panel = framefit._REPORT_PANEL + json.dumps(EXPECTED)
+    state = {"role": "user", "content": "[StateFrame]\n{}", "_stateframe_host_state": True}
+    read = {"role": "tool", "name": "read", "tool_call_id": "read-csv", "content": CSV.decode()}
+    exchange = {"role": "assistant", "tool_calls": [{
+        "id": "read-csv", "type": "function",
+        "function": {"name": "read", "arguments": json.dumps({"path": SPEC["path"]})},
+    }]}
+    tail = {"role": "user", "content": framefit.VOLATILE_TAIL_MARKER + panel + "\n"}
+    note = {"role": "user", "content": f"{refusal.START}\ncode=TESTS_RED\n{refusal.END}"}
+    body = {"messages": [state, exchange, read, tail]}
+    assert normalize_framefit5_candidate_body(body) == body
+
+    late = {"messages": [*body["messages"], note]}
+    messages = normalize_framefit5_candidate_body(late)["messages"]
+    assert panel in tail["content"]
+    assert messages[:-1] == [state, note, exchange, read]
+    assert framefit._REPORT_PANEL not in messages[-1]["content"]
+
+
 def test_f023_large_report_panel_does_not_shrink_required_source_read():
     import kernel_stateframe_framefit5 as framefit
 
@@ -402,11 +587,12 @@ def test_f023_read_admission_does_not_price_prior_report_panel_against_next_read
         tmp_path, monkeypatch, cache_layout,
 ):
     from dataclasses import replace
-    from kernel_cache_layout_candidate import _project_final_cache_layout
+
     import kernel_read_admission as admission
-    from kernel_source_delivery import deliver_source, normalize_read_request
     import kernel_stateframe_framefit5 as framefit
     import kernel_working_set_live as live
+    from kernel_cache_layout_candidate import _project_final_cache_layout
+    from kernel_source_delivery import deliver_source, normalize_read_request
     from test_read_admission_qualification import seal_case
 
     monkeypatch.setenv(SWITCH, "on")
@@ -497,11 +683,11 @@ def test_f023_calibrated_byte_fit_survives_exact_tokenizer_unavailable(monkeypat
     import kernel_provider_dialect
     import kernel_request_budget
     import kernel_request_diet
+    import kernel_stateframe_framefit5 as framefit
     import kernel_working_set_live
     import kernel_working_set_prepare
     import kernel_working_set_render
     import kernel_working_set_snapshot
-    import kernel_stateframe_framefit5 as framefit
 
     @dataclass(frozen=True)
     class Slot:
@@ -582,11 +768,11 @@ def test_f023_outage_preview_matches_live_allocator(monkeypatch):
     import kernel_provider_dialect
     import kernel_request_budget
     import kernel_request_diet
+    import kernel_stateframe_framefit5 as framefit
     import kernel_working_set_live
     import kernel_working_set_prepare
     import kernel_working_set_render
     import kernel_working_set_snapshot
-    import kernel_stateframe_framefit5 as framefit
 
     @dataclass(frozen=True)
     class Slot:
@@ -667,23 +853,28 @@ def test_f023_outage_preview_matches_live_allocator(monkeypatch):
     assert not framefit._report_denominators_fit(panel_body, runtime, capture, {})
 
 
+@pytest.mark.host_sandbox
 def test_f023_off_request_bytes_match_pinned_099_after_capacity_requalification(
         tmp_path, tmp_path_factory, provider,
 ):
-    baseline = pinned_tree(PIN, tmp_path_factory)
-    options = {"capacity_overflow": True, "reference": baseline}
-    expected = _capture(provider, baseline, tmp_path, "capacity-baseline", **options)
-    assert len(provider.capacity_rejections) == 1
-    assert _capture(provider, ROOT, tmp_path, "capacity-unset", **options) == expected
-    assert _capture(provider, ROOT, tmp_path, "capacity-off", switch="false", **options) == expected
+    _off_comparison(provider, tmp_path, tmp_path_factory, capacity_overflow=True)
 
 
+@pytest.mark.host_sandbox
 def test_f023_numerator_observed_denominator_on_path_is_bounded_and_idempotent(
         tmp_path, provider, monkeypatch,
 ):
     import kernel_stateframe_framefit5 as framefit
 
-    received = _capture(provider, ROOT, tmp_path, "enabled", switch="on", resume="replay")
+    # The profile takes precedence over the shell environment. Disable only
+    # the late refusal carrier here so normalization leaves the healthy
+    # report panel in its volatile tail after the native read.
+    healthy_profile = tmp_path / "healthy-profile.json"
+    profile = json.loads((ROOT / PROFILE).read_bytes())
+    profile["switches"]["STATEFRAME_REFUSAL_COMPACT"] = "off"
+    healthy_profile.write_text(json.dumps(profile), encoding="utf-8")
+    received = _capture(provider, ROOT, tmp_path, "enabled", switch="on", resume="replay",
+                        profile=healthy_profile)
     panel = framefit._REPORT_PANEL
     enriched = []
     for payload in received:
@@ -699,7 +890,8 @@ def test_f023_numerator_observed_denominator_on_path_is_bounded_and_idempotent(
     assert any(any(row["role"] == "tool" and "eligible,unreviewed" in row["content"]
                    for row in messages) for messages in enriched)
 
-    pressured = _capture(provider, ROOT, tmp_path, "pressure", switch="on", pressure=True)
+    pressured = _capture(provider, ROOT, tmp_path, "pressure", switch="on", pressure=True,
+                         profile=ROOT / PROFILE)
     assert all(panel.strip().encode() not in payload for payload in pressured)
     assert any(b"eligible,unreviewed" in payload for payload in pressured)
 
@@ -743,3 +935,23 @@ def test_f023_numerator_observed_denominator_on_path_is_bounded_and_idempotent(
     assert framefit._report_denominator_rows(task, root) == []
     source.write_bytes(CSV.ljust(framefit.MAX_SITE_BYTES + 1, b" "))
     assert framefit._report_denominator_rows(task, root) == []
+
+
+@pytest.mark.host_sandbox
+def test_f023_shipped_profile_rejects_undersized_live_slot(tmp_path, provider):
+    _capture(provider, ROOT, tmp_path, "small-slot", switch="on", slot=LEGACY_SLOT, startup_error="slot")
+
+
+@pytest.mark.host_sandbox
+def test_f023_current_engine_rejects_original_retired_settings(tmp_path, tmp_path_factory, provider):
+    historical = pinned_tree(PIN, tmp_path_factory)
+    _capture(provider, ROOT, tmp_path, "retired-profile", profile=historical / PROFILE,
+             startup_error="retired-profile")
+
+
+@pytest.mark.host_sandbox
+def test_f023_noncapacity_http_400_does_not_requalify(tmp_path, tmp_path_factory, provider):
+    historical = pinned_tree(PIN, tmp_path_factory)
+    published = pinned_tree(PUBLIC, tmp_path_factory)
+    profile = _shared_profile(historical, published, tmp_path / "shared-profile.json")
+    _capture(provider, ROOT, tmp_path, "invalid-request", profile=profile, invalid_request=True)
