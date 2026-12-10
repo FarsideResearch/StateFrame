@@ -42,6 +42,33 @@ def test_tape_server_delays_only_configured_tokenize_calls():
     assert endpoint.delayed_tokenize_calls == (2,)
 
 
+def test_tape_server_tokenizer_recovers_after_slow_turn():
+    script = {
+        "turns": [{"message": {"role": "assistant", "content": "done"}}],
+        "tokenize_delay_s": 0.01,
+        "tokenize_slow_after_requests": 1,
+    }
+    with TapeServer(script) as endpoint:
+        def post(path, payload):
+            request = Request(
+                f"{endpoint.url}/{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=scaled(2)) as response:
+                return json.load(response)
+
+        for turn in range(3):
+            for _ in range(2):
+                assert post("tokenize", {"content": "hello"})["tokens"]
+            if turn < 2:
+                assert post("chat/completions", {"messages": []})["choices"]
+
+    assert [(row["provider_requests"], row["delayed"]) for row in endpoint.tokenize_request_log] == [
+        (0, False), (0, False), (1, True), (1, True), (2, False), (2, False),
+    ]
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("case_id", SLOW_CASE_IDS, ids=SLOW_CASE_IDS)
 def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
