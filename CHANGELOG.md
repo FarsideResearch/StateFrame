@@ -2,6 +2,8 @@
 
 ## 0.12.9 (2026-12-10)
 
+- Direct submission now uses the witness results from the same submission attempt. Previously, completing two checks could still leave both listed as open and prevent the model from submitting its verified change.
+
 - Existing operator TOML files can keep the retired `checks.spec_obligations`, `experimental.estimate_planning_evidence_value` and `model.plan_observation_reasoning_budget_tokens` settings. StateFrame validates their values, identifies each retired setting at startup and ignores it. Misspelled keys and invalid values still stop startup.
 
 - Fixed: with the final-delivery import check on and a response turn limit, a failing or hung import on the last turn journaled a `final_delivery_import_repair_turn` for a turn that could never run (for example `repair_step=2` under `--max-turns 2`). The repair-turn guard compared response steps with the tool-call cap; it now uses the response limit under a response budget. The red notice itself and request bytes are unchanged.
