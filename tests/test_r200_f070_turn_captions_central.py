@@ -1,48 +1,57 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 import base64
-from hashlib import sha256
-from http.server import ThreadingHTTPServer
-from io import BytesIO
 import json
 import os
-from pathlib import Path
 import shlex
 import signal
 import struct
 import subprocess
 import sys
-from textwrap import indent
 import threading
 import time
+import zlib
+from contextlib import contextmanager
+from hashlib import sha256
+from http.server import ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
-import zlib
-
-import pytest
 
 import kernel_hook_wiring
 import kernel_shell_tool
+import pytest
 from _hero_profile import historical_profile_args
 from _journal import measurement_events
-from _timeouts import scaled
 from _stateframe_home import isolated_stateframe_home
+from _timeouts import scaled
 from engine_run import run_monitored
-from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
+from fixtures.process_signals import (
+    record_identity,
+    signal_run_owned,
+    signal_run_verified,
+)
 from kernel_effects import WorkspaceEffectPolicy
 from kernel_hook_wiring import HookWiring, write_chart_audit_bundle
 from kernel_hooks import create_bundle, load_hook_files, parse_outcome
 from kernel_request_budget import _wire_bytes
 from kernel_request_diet import apply_diet
-from stateframe import profiles, runner
-from stateframe.scripted_endpoint import Script, make_handler
+from test_r200_f038_committing_architecture_plan import _assert_wire_equal
+from test_r200_f060_read_only_view import PUBLIC, _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
+
+from stateframe import profiles, runner
+from stateframe.replay_tape import build
+from stateframe.scripted_endpoint import Script, make_handler
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OFF_PARITY_BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
 SWITCH = "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL"
+PARITY_TASK = "Check the rendered bar chart and keep the export verified."
 READBACK_FIXTURE = ROOT / "tests/fixtures/r200_f070_turn_captions_central/readback_cases.json"
 HUMAN_READBACKS = READBACK_FIXTURE.with_name("blind-human-readings.json")
 REPAIR_CASES = READBACK_FIXTURE.with_name("repair-cases.json")
@@ -231,7 +240,7 @@ def _communicate(process, *, step, timeout):
 
 def _run_command(launcher, repo, run, endpoint, bundle):
     return [sys.executable, "-B", str(launcher), "run", "--repo", str(repo),
-            "--run-dir", str(run), "--task", "Check the rendered bar chart and keep the export verified.",
+            "--run-dir", str(run), "--task", PARITY_TASK,
             "--model", "scripted", "--profile", "r2hc3", "--endpoint", endpoint, "--test-python", sys.executable,
             "--no-run-env", "--quiet", *(["--hooks", str(bundle)] if bundle else [])]
 
@@ -280,6 +289,7 @@ def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch
         assert result.returncode == 0, result.stdout + result.stderr
         script.assert_consumed()
         assert len(requests) == 3 and requests[1] != requests[2]
+        _assert_chart_wire(run, requests)
         return requests
 
     launched_after = time.time()
@@ -309,6 +319,7 @@ def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         script.assert_consumed()
         assert len(requests) == 4 and requests[1] == requests[2] and requests[2] != requests[3]
+        _assert_chart_wire(run, [*requests[:2], requests[3]])
         return requests
     finally:
         release.set()
@@ -318,34 +329,65 @@ def _parity_requests(server, endpoint, launcher, repo, run, bundle, tree, switch
             _communicate(process, step="provider child cleanup", timeout=scaled(10))
 
 
+def _assert_chart_wire(run, requests):
+    wire = run / "wire"
+    saved = [path.read_bytes() for path in sorted(wire.glob("*.request.json"))]
+    _assert_wire_equal(requests, saved, step="provider/stored chart wire")
+    assert len(build(wire, run / "sends.jsonl")) == 2
+    assert any(event["kind"] == "capacity_retry" for event in measurement_events(run))
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert summary["succeeded"] and summary["tests_after"]["passed"], summary
+    assert summary["files_changed"] == ["render.py"] and not summary["test_files_changed"]
+    assert b"+size = (64, 32)  # Fixed chart viewport" in (run / "final.diff").read_bytes()
+
+
+def _expected_chart_request(raw):
+    expected = expected_current_request(raw, PARITY_TASK)
+    if expected != raw:
+        return expected
+    # The same front-door notice can occupy its own user message in this chart run.
+    notice = f"[contract] ASK_ONE: goal={PARITY_TASK}; done="
+    request = json.loads(raw)
+    targets = [message for message in request["messages"]
+               if message.get("role") == "user" and message.get("content", "").startswith(notice)]
+    if not targets:
+        return raw
+    assert len(targets) == 1 and json.dumps(request).encode("utf-8") == raw
+    targets[0]["content"] = targets[0]["content"].replace(notice, "[contract] ASK_ONE: goal=the task above; done=", 1)
+    return json.dumps(request).encode("utf-8")
+
+
 def _pinned_off_requests(tmp_path, tmp_path_factory, repo, bundle, *, allocator=None):
     base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
-    _, historical_profile = historical_profile_args(base, base, {})
-    profile = json.loads(Path(historical_profile).read_bytes())
-    # The release now delivers this default-on guidance through the final wire.
-    # Isolate it in the current checkout to retain exact F070 parity with the pinned run.
+    published = pinned_tree(PUBLIC, tmp_path_factory)
+    shared = _shared_profile(base, published, tmp_path / "shared-profile.json")
+    profile = json.loads(shared.read_bytes())
+    # Both adjacent releases deliver this guidance by default. Keep the parity
+    # arms isolated from it and exercise its delivered default separately below.
     profile["switches"]["STATEFRAME_JIT_CLEARING_LINES"] = "off"
-    parity_profile = tmp_path / "captions-parity-profile.json"
-    parity_profile.write_text(json.dumps(profile), encoding="utf-8")
+    parity = tmp_path / "captions-parity-profile.json"
+    parity.write_text(json.dumps(profile), encoding="utf-8")
     launcher = _launcher(tmp_path)
     run = tmp_path / "run"
-    pinned_run = tmp_path / "pinned-run"
-    default_run = tmp_path / "default-run"
-    explicit_off_run = tmp_path / "explicit-off-run"
+    traces, runs = {}, {}
     with _provider() as (server, endpoint):
-        def run_case(tree, flag, *, profile_override=None):
-            return _parity_requests(server, endpoint, launcher, repo, run,
-                                    bundle, tree, flag, reference=base, allocator=allocator,
-                                    profile_override=profile_override)
-
-        expected = run_case(base, None)
-        run.rename(pinned_run)
-        default = run_case(ROOT, None, profile_override=parity_profile)
-        run.rename(default_run)
-        explicit_off = run_case(ROOT, "off", profile_override=parity_profile)
-        run.rename(explicit_off_run)
-    assert expected == default == explicit_off
-    return expected, (pinned_run, default_run, explicit_off_run)
+        for label, tree, switch, override in (
+            ("historical", base, None, None),
+            ("historical-shared", base, None, shared),
+            ("public", published, None, parity),
+            ("default", ROOT, None, parity),
+            ("explicit-off", ROOT, "off", parity),
+        ):
+            traces[label] = _parity_requests(server, endpoint, launcher, repo, run, bundle,
+                                              tree, switch, reference=base, allocator=allocator,
+                                              profile_override=override)
+            runs[label] = run.rename(tmp_path / f"{label}-run")
+    _assert_wire_equal(traces["historical"], traces["historical-shared"], step="historical original/shared profile")
+    released = [_expected_chart_request(raw) for raw in traces["public"]]
+    _assert_wire_equal(released, traces["default"], step="0.12.8/current chart parity")
+    _assert_wire_equal(traces["default"], traces["explicit-off"], step="current unset/explicit off")
+    assert len({(path / "final.diff").read_bytes() for path in runs.values()}) == 1
+    return traces["historical"], tuple(runs.values())
 
 
 @pytest.mark.host_sandbox
@@ -386,10 +428,12 @@ def test_f070_off_preserves_default_clearing_lines(tmp_path, tmp_path_factory):
     assert profiles.load(profiles.LOCAL)["STATEFRAME_JIT_CLEARING_LINES"] == "on"
     repo, _ = _fixture(tmp_path)
     base = pinned_tree(OFF_PARITY_BASE, tmp_path_factory)
+    published = pinned_tree(PUBLIC, tmp_path_factory)
+    shared = _shared_profile(base, published, tmp_path / "shared-profile.json")
     run = tmp_path / "run"
     with _provider() as (server, endpoint):
         requests = _parity_requests(server, endpoint, _launcher(tmp_path), repo, run,
-                                    None, ROOT, "off", reference=base)
+                                    None, ROOT, "off", reference=base, profile_override=shared)
     assert requests[0].count(b"[host] Available now: done().") == 1
     assert any(event["kind"] == "jit_clearing_lines_delivered"
                and event.get("line_kind") == "completion_route"
