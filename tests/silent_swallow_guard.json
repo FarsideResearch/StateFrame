@@ -3948,15 +3948,6 @@
     {
       "file": "src/stateframe/engine/kernel_tokenlab_stall_breaker.py",
       "function": "observe_closed_action",
-      "except_clause": "except (ImportError, AttributeError, OSError, TypeError, ValueError):",
-      "fingerprint": "6eba565792aa76836adc497a",
-      "ordinal": 1,
-      "reason": "Pre-existing v0.4.20 silent fallback; request effect unclassified pending review.",
-      "risk": "unclassified"
-    },
-    {
-      "file": "src/stateframe/engine/kernel_tokenlab_stall_breaker.py",
-      "function": "observe_closed_action",
       "except_clause": "except (ImportError, AttributeError, TypeError, ValueError):",
       "fingerprint": "0dc55852b68a6f87fc471b60",
       "ordinal": 1,
@@ -3980,15 +3971,6 @@
       "ordinal": 1,
       "reason": "Pre-existing v0.4.20 silent fallback; request effect unclassified pending review.",
       "risk": "unclassified"
-    },
-    {
-      "file": "src/stateframe/engine/kernel_tokenlab_stall_breaker.py",
-      "function": "apply_menu",
-      "except_clause": "except (ImportError, AttributeError, OSError, TypeError, ValueError):",
-      "fingerprint": "7c3675eb79fd983792a9fd84",
-      "ordinal": 1,
-      "reason": "Pre-existing v0.4.20 baseline debt: If convergence-menu projection fails, silently keeps the prior projected menu.",
-      "risk": "med"
     },
     {
       "file": "src/stateframe/engine/kernel_tool_reply.py",
