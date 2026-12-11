@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Workspace coverage after a path change | A real rename could span two filesystem clock ticks. | Hold the directory timestamps constant for a filename and a directory component, then check that ordinary paths can be cached again. | A literal backslash can become a path separator while a directory still has its previous timestamp. |
 | Generic check intake and stable request prefixes | The generic check named a host interpreter outside the run environment. Provider slot capacity came from a shared scenario field. | Run the generic check with the environment’s Python and advertise the large slot only in the stable-prefix fixture. | Exercise the real intake failure and retain the request order, certificate and prefix checks. |
 | Product helpers imported into tests | Four helpers had names that pytest collects as tests. | Check the exported functions and run pytest collection on a consumer that imports them alongside a genuine test. | Existing imports keep working without adding tests to the consumer. |
 | Python interpreter discovery | A second `python3` on PATH was hidden by the tool environment. | Verify that an external interpreter is found even on systems without a `python` alias. | Project tests need the interpreter that carries their dependencies. |

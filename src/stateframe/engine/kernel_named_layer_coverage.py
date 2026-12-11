@@ -604,6 +604,10 @@ class CoverageFileCache:
             subdirectories = []
             for entry in ordered:
                 name = entry.name
+                # Snapshot normalization folds literal backslashes into separators.
+                # A same-stamp replacement can otherwise reuse the old spelling.
+                if "\\" in name:
+                    reusable = False
                 relative = prefix + name
                 if entry.is_dir(follow_symlinks=False):
                     if (name not in _FORBIDDEN_PARTS and name not in _TEST_DIRS

@@ -2,6 +2,7 @@
 
 ## 0.12.9 (2026-12-11)
 
+- Workspace coverage now recognizes a file that moves from a name containing a literal backslash to the corresponding directory path, even when both edits share a filesystem timestamp.
 - Python checks can find a project interpreter later on PATH when StateFrame's own virtual environment provides the first `python3`. This also works on systems that only install the `python3` command.
 - Source excerpts keep every displayed line when a file contains text that looks like an internal evidence marker. Previously the request could stop before reaching the model.
 - A Python syntax error in the starting checkout can be repaired even when the project has no configured test command. The harness offers the affected file for inspection and repeats the smoke check after an edit. Submission still requires the check to pass.
