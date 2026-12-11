@@ -69,9 +69,14 @@ def test_e10_created_symlink_removed_and_reported(tmp_path):
 
 def test_e11_e20_output_flood_is_bounded(tmp_path):
     case = run_case(tmp_path, "one_shell.script.json",
+                    task="Inspect the command output without changing any files.",
                     substitutions={"COMMAND": "yes | head -c 50000000"})
     case.assert_reply("bytes omitted")
     assert len(case.transcript) < 300_000
+    assert case.summary is not None and case.summary["engine_result"] == "SUBMITTED"
+    assert case.summary["provider_sends"] == len(case.requests) == 2
+    assert case.summary["candidate_files_written"] == []
+    assert not case.diff
 
 
 def test_e12_small_bounded_fork_tree_exits(tmp_path):
