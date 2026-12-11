@@ -269,6 +269,8 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
         DONE,
     ]
     provider = Provider(steps, -1 if interrupt_at is None else interrupt_at, exact=True)
+    if context_tokens := env.get("STATEFRAME_CONTEXT_TOKENS"):
+        provider.slots = [int(context_tokens)]
     server = _serve(provider, dense_tokens=False)
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     run = tmp_path / "run"

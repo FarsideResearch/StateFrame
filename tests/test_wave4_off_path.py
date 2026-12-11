@@ -186,7 +186,7 @@ def scripted_startup(tmp_path, startup_script):
             elif action == "resume":
                 command = [
                     sys.executable, "-B", *launcher, "resume", str(run),
-                    "--profile", "r2hc3", "--endpoint", endpoint, "--max-turns", str(turns),
+                    "--endpoint", endpoint, "--max-turns", str(turns),
                     "--keep-checkpoints", "--quiet",
                 ]
             else:
