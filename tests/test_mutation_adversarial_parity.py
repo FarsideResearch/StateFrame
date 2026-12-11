@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -235,28 +236,6 @@ def _assert_disabled_run(run: Path, checkout: Path, requests: list[bytes], stabl
     assert all("mutate" not in _tool_names(raw) for raw in requests)
 
 
-def _expected_mutation_requests(released, stable_head):
-    if stable_head == "on":
-        return released
-    from kernel_cache_layout_view import inspect_layout
-
-    first = json.loads(released[0])
-    recall, = (tool for tool in first["tools"] if tool["function"]["name"] == "recall_generated_artifact")
-    expected = list(released)
-    green = []
-    for index, raw in enumerate(released):
-        _, payload, _, _ = inspect_layout(json.loads(raw)["messages"])
-        frame = payload["state"]["framefit5"]
-        if frame["last_verdict"]["status"] == "PASS":
-            assert frame["owner_protocol"]["route"] == "repair"
-            expected[index] = released_green_request_with_recall(raw, recall)
-            assert expected[index] != raw
-            green.append(index)
-    # Each example checks the edit and closes on its final two requests.
-    assert green == [len(released) - 2, len(released) - 1]
-    return expected
-
-
 def test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema():
     recall = {"type": "function", "function": {
         "name": "recall_generated_artifact", "description": "Read the saved draft."}}
@@ -359,9 +338,55 @@ def test_shipped_profile_leaves_mutations_inactive(mutation_root, tmp_path, run_
     mutate_leftovers.sweep_and_assert(mutation_root)
 
 
+def _resume_front_door_request(released: bytes, task: str) -> bytes:
+    """Apply 62fb5c54's existing wording projection under the first-check receipt."""
+    request = json.loads(released)
+    receipt = re.compile(
+        r"\AReceipt [0-9a-f]{20} records test_subprocess_completed/FAIL for sha256:[0-9a-f]{64}; "
+        r"cite this receipt for that observation, not as proof of other requirements\.\n\n"
+        r"(?=\[host\] Available now:)"
+    )
+    carriers = [
+        (message, match.group())
+        for message in request["messages"]
+        if message["role"] == "user" and isinstance(message.get("content"), str)
+        if (match := receipt.match(message["content"]))
+    ]
+    if not carriers:
+        return expected_current_request(released, task)
+    [(carrier, prefix)] = carriers
+    assert json.dumps(request).encode("utf-8") == released
+    # The host integrates both notices in one user message. Keep the complete
+    # real receipt verbatim and give the existing projection only its host suffix.
+    suffix = {"messages": [{"role": "user", "content": carrier["content"][len(prefix):]}]}
+    projected = expected_current_request(json.dumps(suffix).encode("utf-8"), task)
+    carrier["content"] = prefix + json.loads(projected)["messages"][0]["content"]
+    return json.dumps(request).encode("utf-8")
+
+
+def test_resume_notice_preserves_receipts_and_unrelated_text():
+    task = EXAMPLES["discount_bug"]
+    prefix = (f"Receipt {'a' * 20} records test_subprocess_completed/FAIL for sha256:{'b' * 64}; "
+              "cite this receipt for that observation, not as proof of other requirements.\n\n")
+    notice = "[host] Available now: done().\n\n[contract] ASK_ONE: goal="
+
+    def wire(goal: str, header: str = prefix) -> bytes:
+        content = f"{header}{notice}{goal}; done=test suite"
+        return json.dumps({"messages": [{"role": "user", "content": content}]}).encode()
+
+    projected = _resume_front_door_request(wire(task), task)
+    assert projected == wire("the task above")
+    assert _resume_front_door_request(wire(task), "unrelated task") == wire(task)
+    other = wire(task, prefix.replace("/FAIL", "/PASS"))
+    assert _resume_front_door_request(other, task) == other
+    with pytest.raises(AssertionError, match="request 1:"):
+        _assert_request_bytes([projected], [projected.replace(b"a" * 20, b"c" * 20)], "receipt")
+
+
 def _resume_run(checkout: Path, repo: Path, run: Path, stable_head: str,
                 hooks: Path, launcher: Path, wrapper: Path, trace: Path,
-                mutation_value: str | None = None, *, profile_reference: Path):
+                mutation_value: str | None = None, *, profile_reference: Path,
+                shared_profile: Path | None = None):
     class InterruptedScript(Script):
         def __init__(self):
             super().__init__(json.loads((CURRENT / "examples/discount_bug.script.json")
@@ -379,7 +404,8 @@ def _resume_run(checkout: Path, repo: Path, run: Path, stable_head: str,
 
     script = InterruptedScript()
     environment = _parity_environment(checkout, stable_head, trace, mutation_value)
-    profile_args = historical_profile_args(checkout, profile_reference, environment)
+    profile_args = (historical_profile_args(checkout, profile_reference, environment)
+                    if shared_profile is None else ["--profile", str(shared_profile)])
     server = serve(script)
     child_pid = Path(str(trace) + ".child")
     command = [sys.executable, str(launcher), str(wrapper), str(trace), str(child_pid), "run",
@@ -392,15 +418,18 @@ def _resume_run(checkout: Path, repo: Path, run: Path, stable_head: str,
                                stderr=subprocess.PIPE, text=True)
     output_collected = False
     try:
-        if not script.waiting.wait(600):
-            if process.poll() is None:
-                raise AssertionError("first attempt did not reach interrupted request before timeout")
-            stdout, stderr = process.communicate(timeout=10)
-            output_collected = True
-            raise AssertionError(
-                "first attempt exited before reaching interrupted request "
-                f"(exit={process.returncode})\n{stdout}{stderr}"
-            )
+        deadline = time.monotonic() + 600
+        while not script.waiting.is_set():
+            if process.poll() is not None:
+                stdout, stderr = process.communicate(timeout=10)
+                output_collected = True
+                raise AssertionError(
+                    "first attempt exited before reaching interrupted request "
+                    f"(exit={process.returncode})\n{stdout}{stderr}"
+                )
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "first attempt did not reach interrupted request before timeout"
+            script.waiting.wait(min(0.1, remaining))
         original = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))
                     if path.with_name(path.name.replace(".request.", ".response.")).exists()]
         assert len(original) == 2
@@ -435,23 +464,48 @@ def _resume_run(checkout: Path, repo: Path, run: Path, stable_head: str,
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("stable_head", ("off", "on"))
 @pytest.mark.parametrize("mutation_mode", ("unset", "off"))
-def test_mutation_l0_resume_selection_parity(baseline_tree, mutation_root, tmp_path, run_assets,
-                                              stable_head, mutation_mode):
+def test_mutation_l0_resume_selection_parity(baseline_tree, published_tree, mutation_root, tmp_path,
+                                              run_assets, stable_head, mutation_mode):
     hooks, launcher, wrapper = run_assets
     repo = tmp_path / "parity-repo"
     run = tmp_path / "parity-run"
-    shutil.copytree(CURRENT / "examples/discount_bug", repo)
-    baseline = _resume_run(baseline_tree, repo, run, stable_head,
-                           hooks, launcher, wrapper, tmp_path / "baseline-modules.json",
-                           profile_reference=baseline_tree)
-    shutil.rmtree(repo)
-    _remove_generated_run(run)
-    shutil.copytree(CURRENT / "examples/discount_bug", repo)
-    current = _resume_run(CURRENT, repo, run, stable_head,
-                          hooks, launcher, wrapper, tmp_path / "current-modules.json",
-                          mutation_value="off" if mutation_mode == "off" else None,
-                          profile_reference=baseline_tree)
-    assert current[0] == baseline[0] == baseline[1][:2] == current[1][:2]
-    assert current[1] == _expected_mutation_requests(baseline[1], stable_head)
-    _assert_mutation_modules_absent(current[2])
+    shared_profile = _shared_profile(baseline_tree, published_tree, tmp_path / "shared-profile.json")
+    requests = {}
+    effects = {}
+    for label, checkout, profile, mutation in (
+        ("historical", baseline_tree, None, None),
+        ("historical-shared", baseline_tree, shared_profile, None),
+        ("published", published_tree, shared_profile, None),
+        ("current", CURRENT, shared_profile, "off" if mutation_mode == "off" else None),
+    ):
+        shutil.copytree(CURRENT / "examples/discount_bug", repo)
+        original, rebuilt, modules = _resume_run(
+            checkout, repo, run, stable_head, hooks, launcher, wrapper,
+            tmp_path / f"{label}-modules.json", mutation, profile_reference=baseline_tree,
+            shared_profile=profile,
+        )
+        _assert_request_bytes(original, rebuilt[:2], f"{label} original/resumed request prefix")
+        _assert_mutation_modules_absent(modules)
+        _assert_disabled_run(run, checkout, rebuilt, stable_head)
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert summary["engine_result"] == "SUBMITTED"
+        assert summary["check_outcome"] == "pass"
+        assert summary["product_files_changed"] == ["shop/pricing.py"]
+        assert not summary["test_files_changed"]
+        assert (run / "final.diff").read_bytes()
+        file = Path("shop/pricing.py")
+        pricing = (run / "workspace" / file).read_bytes()
+        assert pricing != (repo / file).read_bytes()
+        effects[label] = pricing
+        requests[label] = original, rebuilt
+        run.rename(tmp_path / label)
+        repo.rename(tmp_path / f"{label}-repo")
+
+    for index, phase in enumerate(("interrupted prefix", "complete replay")):
+        _assert_request_bytes(requests["historical"][index], requests["historical-shared"][index],
+                              f"0.8.20 original/shared profile {phase}")
+        public = requests["published"][index]
+        projected = [_resume_front_door_request(public[0], EXAMPLES["discount_bug"]), *public[1:]]
+        _assert_request_bytes(projected, requests["current"][index], f"0.12.8/current {phase}")
+    assert effects["historical"] == effects["historical-shared"] == effects["published"] == effects["current"]
     mutate_leftovers.sweep_and_assert(mutation_root)

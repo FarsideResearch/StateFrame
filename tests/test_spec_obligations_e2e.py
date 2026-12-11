@@ -6,15 +6,67 @@ import re
 import sysconfig
 import venv
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import enginecheck as enginecheck_module
 import pytest
-from enginecheck import Scenario, isolated_stateframe_home, run
+from enginecheck import Scenario, Trace, isolated_stateframe_home, run
 
 pytestmark = pytest.mark.host_sandbox
 
 SPEC_BASE_RELEASE = "df93d35211487a7591b00b5e10b4fb3f2e204254"  # v0.11.1
+SIGNED_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # v0.12.8
+PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+REGISTRY = Path("src/stateframe/engine/switch-registry.json")
+
+
+def _validated_clock_profile(tmp_path: Path, historical: Path, signed: Path, current: Path) -> Path:
+    profile = json.loads((historical / PROFILE).read_bytes())
+    switches = profile["switches"]
+    retired = {
+        "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+        "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+        "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+        "STATEFRAME_GAPS_NAVIGATION": "on",
+        "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+    }
+    historical_keys = set(json.loads((historical / REGISTRY).read_bytes())["switches"])
+    for tree in (signed, current):
+        keys = set(json.loads((tree / REGISTRY).read_bytes())["switches"])
+        assert {key: switches[key] for key in switches.keys() & (historical_keys - keys)} == retired
+    for key in retired:
+        del switches[key]
+    shared = tmp_path / "shared-profile.json"
+    shared.write_text(json.dumps(profile, sort_keys=True) + "\n", encoding="utf-8")
+    return shared
+
+
+def _clock_saved_result(trace: Trace) -> str:
+    summary = json.loads((trace.run_dir / "summary.json").read_bytes())
+    assert trace.exit_code == summary["exit_code"] == 0
+    assert summary["engine_result"] == "SUBMITTED" and summary["artifact"] == "saved"
+    assert summary["provider_sends"] == len(trace.requests) == 2
+    assert summary["edits"] == 0 and summary["product_files_changed"] == []
+    assert (trace.run_dir / "final.diff").read_bytes() == b""
+    assert (trace.repo / "target.py").read_bytes() == b"VALUE = 2\n"
+    digest = summary["candidate_artifact_digest"]
+    assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+    return digest
+
+
+def _clock_delivery(trace: Trace) -> dict[str, object]:
+    from _journal import delivery_events
+
+    digest = _clock_saved_result(trace)
+    receipt, = delivery_events(trace.run_dir)
+    receipt_id = receipt.pop("receipt_id")
+    assert re.fullmatch(r"[a-f0-9]{32}", receipt_id)
+    assert receipt["kind"] == "delivery_receipt"
+    assert receipt["revision"] == digest
+    assert receipt["exit_reason"] == receipt["selection_reason"] == "accepted"
+    assert receipt["diff_bytes"] == 0
+    return receipt
 
 
 def _step(tool: str, **arguments: object) -> dict[str, object]:
@@ -228,8 +280,10 @@ if _is_engine_child:
     ))
     monkeypatch.setattr(enginecheck_module.sys, "executable", str(engine_python))
 
-    def fixed_timing_environment(switches: dict[str, str]) -> dict[str, str]:
-        environment = original_environment(switches)
+    def fixed_timing_environment(
+        switches: dict[str, str], *, source_root: Path | None = None,
+    ) -> dict[str, str]:
+        environment = original_environment(switches, source_root=source_root)
         home = clock_home
         home.mkdir(parents=True, exist_ok=True)
         environment["HOME"] = str(home)
@@ -246,33 +300,72 @@ if _is_engine_child:
 
     monkeypatch.setattr(enginecheck_module, "_engine_environment", fixed_timing_environment)
     baseline_root = pinned_tree(SPEC_BASE_RELEASE, tmp_path_factory)
+    signed_root = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
+    current_root = Path(__file__).resolve().parents[1]
+    archived_profile = baseline_root / PROFILE
+    archived_bytes = archived_profile.read_bytes()
+    shared_profile = _validated_clock_profile(tmp_path, baseline_root, signed_root, current_root)
     scenario = Scenario(
         files={"target.py": b"VALUE = 2\n"},
         task="Read target.py and summarize its value.",
         steps=[_step("read", path="target.py"), _step("done", summary="VALUE is two.")],
         switches={"LIVE_GRADER_FEEDBACK": "FINAL_ONLY"},
         max_turns=4,
-        cli_args=("--profile", str(baseline_root / "src/stateframe/profiles/r2hc3.json")),
     )
-    monkeypatch.setattr(enginecheck_module, "ROOT", baseline_root)
-    baseline = run(scenario, tmp_path / "baseline")
-    marker = clock_markers[-1]
-    assert marker.is_file(), "fixed-clock shim did not patch the baseline engine child"
-    assert "kernel_measurement" in marker.read_text().splitlines()
 
-    monkeypatch.setattr(enginecheck_module, "ROOT", Path(__file__).resolve().parents[1])
-    current = run(scenario, tmp_path / "current")
-    marker = clock_markers[-1]
-    assert marker.is_file(), "fixed-clock shim did not patch the current engine child"
-    assert "kernel_measurement" in marker.read_text().splitlines()
+    def clocked_trace(name: str, source: Path, profile: Path, checks: str | None = None) -> Trace:
+        work = tmp_path / name
+        args = ("--profile", str(profile))
+        if checks is not None:
+            work.mkdir()
+            config = work / "operator.toml"
+            config.write_text(checks, encoding="utf-8")
+            args += ("--config", str(config))
+        trace = run(replace(scenario, cli_args=args), work, source_root=source)
+        marker = clock_markers[-1]
+        assert marker.is_file(), f"fixed-clock shim did not patch the {name} engine child"
+        assert "kernel_measurement" in marker.read_text().splitlines()
+        return trace
 
-    assert baseline.exit_code == current.exit_code == 0
-    assert current.requests == baseline.requests
+    historical = clocked_trace("historical", baseline_root, archived_profile)
+    projected = clocked_trace("historical-projected", baseline_root, shared_profile)
+    assert archived_profile.read_bytes() == archived_bytes
+    assert historical.requests == projected.requests
+    assert _clock_saved_result(historical) == _clock_saved_result(projected)
+
+    signed = clocked_trace("signed", signed_root, shared_profile)
+    baseline = clocked_trace("baseline", current_root, shared_profile, "[checks]\nspec_obligations = false\n")
+    current = clocked_trace("current", current_root, shared_profile, "[checks]\n")
+
+    retired_notice = "stateframe: checks.spec_obligations is retired and ignored"
+    assert retired_notice in baseline.output and retired_notice not in current.output
+    assert _clock_delivery(signed) == _clock_delivery(current) == _clock_delivery(baseline)
+    signed_first, signed_second = signed.requests
+    current_first, current_second = current.requests
+    signed_notice = b"[contract] ASK_ONE: goal=Read target.py and summarize its value.; done=target exists: target.py;"
+    current_notice = b"[contract] ASK_ONE: goal=the task above; done=target exists: target.py;"
+    assert signed_first.count(signed_notice) == current_first.count(current_notice) == 1
+    assert signed_first.replace(signed_notice, current_notice) == current_first
+    assert signed_second == current_second
+
+    signed_events = enginecheck_module.measurement_events(signed.run_dir)
     baseline_events = enginecheck_module.measurement_events(baseline.run_dir)
     current_events = enginecheck_module.measurement_events(current.run_dir)
-    assert [row.get("kind") for row in current_events] == [row.get("kind") for row in baseline_events]
-    assert not any(str(row.get("kind", "")).startswith("spec_obligation") for row in current_events)
-    assert not _contains_spec_ledger_state(current_events)
+    signed_kinds = [row["kind"] for row in signed_events]
+    current_kinds = [row["kind"] for row in current_events]
+    at = signed_kinds.index("done_submit_requested")
+    assert signed_kinds[at - 1] == "early_done_gate_skipped"
+    assert current_kinds == (signed_kinds[:at] + ["skeptic_fired", "done_open_obligations_skipped"]
+                             + signed_kinds[at:])
+    skeptic, skipped = current_events[at:at + 2]
+    assert skeptic["dispatch"] is False and skeptic["payload"]["breakdown"]["kind"] == "completion"
+    assert skipped["dispatch"] is False and skipped["reason"] == "no_open_ids"
+
+    assert baseline.requests == current.requests
+    assert [row["kind"] for row in baseline_events] == current_kinds
+    for events in (baseline_events, current_events):
+        assert not any(str(row["kind"]).startswith("spec_obligation") for row in events)
+        assert not _contains_spec_ledger_state(events)
     current_journal = _canonical_off_journal(current.run_dir)
     baseline_journal = _canonical_off_journal(baseline.run_dir)
     if current_journal != baseline_journal:
