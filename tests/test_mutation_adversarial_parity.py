@@ -276,6 +276,7 @@ def test_mutation_l0_adjacent_parity_rejects_tool_head_changes(stable_head):
     public = [request(task, menu) for menu in menus]
     current = [request("the task above", menu) for menu in menus]
     assert [expected_current_request(body, task) for body in public] == current
+    _assert_resume_notice_preserves_receipts_and_unrelated_text()
     with pytest.raises(AssertionError, match=r"request 2: .*mutate"):
         _assert_adjacent_requests(public, [current[0], request("the task above", (*menus[1], "mutate"))], task)
     with pytest.raises(AssertionError, match="2 vs 1 requests"):
@@ -364,7 +365,7 @@ def _resume_front_door_request(released: bytes, task: str) -> bytes:
     return json.dumps(request).encode("utf-8")
 
 
-def test_resume_notice_preserves_receipts_and_unrelated_text():
+def _assert_resume_notice_preserves_receipts_and_unrelated_text():
     task = EXAMPLES["discount_bug"]
     prefix = (f"Receipt {'a' * 20} records test_subprocess_completed/FAIL for sha256:{'b' * 64}; "
               "cite this receipt for that observation, not as proof of other requirements.\n\n")

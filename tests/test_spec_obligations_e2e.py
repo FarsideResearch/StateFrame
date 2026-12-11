@@ -361,7 +361,7 @@ if _is_engine_child:
     assert skeptic["dispatch"] is False and skeptic["payload"]["breakdown"]["kind"] == "completion"
     assert skipped["dispatch"] is False and skipped["reason"] == "no_open_ids"
 
-    assert baseline.requests == current.requests
+    assert current.requests == baseline.requests
     assert [row["kind"] for row in baseline_events] == current_kinds
     for events in (baseline_events, current_events):
         assert not any(str(row["kind"]).startswith("spec_obligation") for row in events)
