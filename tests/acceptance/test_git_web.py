@@ -7,8 +7,10 @@ import pytest
 
 from ._support import copy_repo, run_case
 
-
 pytestmark = pytest.mark.host_sandbox
+
+# A red startup check keeps observation tools callable through the normal menu.
+RED_CHECK = 'python -c "import sys; sys.exit(1)"'
 
 
 def _git(tmp_path):
@@ -28,13 +30,17 @@ def _git(tmp_path):
 
 def test_u9_git_history_and_excluded_secret(tmp_path):
     repo = _git(tmp_path)
-    case = run_case(tmp_path, "git.script.json", repo=repo)
+    case = run_case(tmp_path, "git.script.json", repo=repo,
+                    task="Inspect Git history and path exclusions without changing any repository files.",
+                    flags=("--test-cmd", RED_CHECK), default_test_cmd=False)
     case.assert_offered("git")
     case.assert_reply("commit 2")
     case.assert_reply("commit-1")
-    case.assert_reply("REFUSED EXCLUDED_PATH:")
+    case.assert_reply("REFUSED EXCLUDED_PATH: path is excluded from the work copy: .env")
+    assert "[kernel-menu] This action" not in case.transcript
     assert "SECRET=history" not in case.transcript
     assert not (case.run_dir / "workspace" / ".env").exists()
+    assert case.summary is not None and case.summary["files_changed"] == [], case.summary
 
 
 def test_u9_git_in_non_git_repo_is_typed_refusal(tmp_path):
@@ -45,14 +51,17 @@ def test_u9_git_in_non_git_repo_is_typed_refusal(tmp_path):
 
 @pytest.mark.parametrize("web_setting", [None, False])
 def test_u11_private_address_refused_when_web_enabled(tmp_path, web_setting):
-    flags = ("--web",)
+    flags = ("--web", "--test-cmd", RED_CHECK)
     if web_setting is not None:
         path = tmp_path / "operator.toml"
         path.write_text("web = false\n")
         flags += ("--config", str(path))
-    case = run_case(tmp_path, "web.script.json", flags=flags)
+    case = run_case(tmp_path, "web.script.json", flags=flags, default_test_cmd=False,
+                    task="Inspect web address policy without changing any repository files.")
     case.assert_offered("web_fetch")
-    case.assert_reply("REFUSED WEB_REFUSED_ADDRESS:")
+    case.assert_reply("REFUSED WEB_REFUSED_ADDRESS: DNS returned a non-public address: 127.0.0.1")
+    assert "[kernel-menu] This action" not in case.transcript
+    assert case.summary is not None and case.summary["files_changed"] == [], case.summary
 
 
 @pytest.mark.parametrize("web_setting", [None, True])

@@ -123,19 +123,39 @@ def test_skill_tools_require_trust_and_use_custom_command_path(tmp_path):
         "argv": ["/bin/echo", "{value}"], "network": "none", "writes": "none",
         "replay": "local", "timeout_seconds": 10}]}
     selected = skill_dir(tmp_path, tools=definition)
-    steps = [{"tool": "say_value", "arguments": {"value": "accepted"}},
-             {"tool": "done", "arguments": {"summary": "Finished."}}]
+    repo = copy_repo(tmp_path)
+    # Start with a failing check so the custom call precedes post-green menu filtering.
+    app = repo / "app.py"
+    app.write_text(app.read_text().replace('VALUE = "before"', 'VALUE = "pending"'))
+    steps = [
+        {"tool": "say_value", "arguments": {"value": "accepted"}},
+        {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": 'VALUE = "pending"',
+                                                "new_str": 'VALUE = "after"'}},
+        *standard_steps()[2:],
+    ]
+    scenario = str(script(tmp_path, steps))
+    task = 'Set VALUE in app.py to "after" and verify the change.'
     (tmp_path / "untrusted").mkdir()
     (tmp_path / "trusted").mkdir()
-    untrusted = run_case(tmp_path / "untrusted", str(script(tmp_path, steps)),
+    untrusted = run_case(tmp_path / "untrusted", scenario, repo=repo, task=task,
                          flags=("--skill", str(selected)), force_missing_tool=True)
     untrusted.assert_not_offered("say_value")
-    untrusted.assert_reply("not available")
-    trusted = run_case(tmp_path / "trusted", str(script(tmp_path, steps)),
+    skill_settings = json.loads((untrusted.run_dir / "skill-settings.json").read_text())
+    assert skill_settings["skills"][0]["tools_trusted"] is False
+    untrusted.assert_reply("(commands not trusted)")
+    untrusted.assert_reply("[kernel-menu] This action is unavailable under this turn's "
+                           "tool authority. Choose a callable action from the current menu.")
+    trusted = run_case(tmp_path / "trusted", scenario, repo=repo, task=task,
                        flags=("--skill", str(selected), "--trust-skill-tools"))
     trusted.assert_offered("say_value")
-    trusted.assert_reply("accepted")
-    assert trusted.summary is not None
+    trusted.assert_reply("say_value exit 0 |")
+    tape = [json.loads(line) for line in (trusted.run_dir / "tool-tape.jsonl").read_text().splitlines()]
+    intent, = (row for row in tape if row["kind"] == "intent" and row["tool"] == "say_value")
+    assert intent["definition_digest"] and intent["args"]["value"] == "accepted"
+    result, = (row for row in tape if row["kind"] == "complete" and row["call_id"] == intent["call_id"])
+    assert result["exit_code"] == 0
+    assert result["observation"].splitlines()[1:] == ["accepted"]
+    assert trusted.summary is not None and trusted.summary["succeeded"] is True, trusted.summary
 
 
 def test_changed_skill_refuses_resume_before_attempt_archive(tmp_path):

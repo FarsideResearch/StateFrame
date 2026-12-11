@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -60,6 +61,7 @@ def _seed(run_dir):
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("receipt_available", [False, True], ids=["unavailable", "positive"])
 def test_seed_consumer_receipt_is_advisory(tmp_path, monkeypatch, source_python, receipt_available):
+    monkeypatch.delenv("STATEFRAME_ENV_SEED_ROOT", raising=False)
     monkeypatch.setenv("STATEFRAME_SEND1_WAVE4", "off")
     cache = _probe_cache(monkeypatch) if receipt_available else None
     source = source_python.parent.parent
@@ -83,11 +85,24 @@ def test_seed_consumer_receipt_is_advisory(tmp_path, monkeypatch, source_python,
     first = kernel_run_env.create_run_env(first_dir, source_python)
     seed = _seed(first_dir)
 
-    # Replace the cached wheel payload without writing through a clone's links.
+    # The published seed is read-only. Damage a detached copy before publishing it
+    # under the same key so the consumer must validate and quarantine its payload.
+    assert seed.is_relative_to(tmp_path)
     damaged = seed / relative_package
-    replacement = damaged.with_suffix(".damaged")
-    replacement.write_text("damaged seed\n")
-    replacement.replace(damaged)
+
+    def copy_with_damage(src, dst):
+        if Path(src) == damaged:
+            Path(dst).write_text("damaged seed\n", encoding="utf-8")
+            shutil.copystat(src, dst)
+            return dst
+        return shutil.copy2(src, dst)
+
+    # Keep both renames within the store. Moving an immutable directory across
+    # parents can require write access to update its parent entry.
+    replacement = seed.with_name(f".{seed.name}.damaged-fixture")
+    shutil.copytree(seed, replacement, symlinks=True, copy_function=copy_with_damage)
+    seed.rename(seed.with_name(f".{seed.name}.pristine-fixture"))
+    replacement.rename(seed)
     if cache is not None:
         assert _receipt_key(cache, source_python) == receipt_key
         assert cache.lookup(cache.ENGINE_VERSION, receipt_key) is not None
@@ -95,6 +110,11 @@ def test_seed_consumer_receipt_is_advisory(tmp_path, monkeypatch, source_python,
     second = kernel_run_env.create_run_env(second_dir, source_python)
     assert (second.root / relative_package).read_bytes() == package.read_bytes()
     assert _seed(second_dir) == seed
+    events = json.loads((second_dir / "env-seed.json").read_text())["events"]
+    [quarantine] = [event for event in events if event["event"] == "env_seed_quarantined"]
+    assert quarantine["key"] == seed.name
+    quarantined_package = seed.parent / quarantine["quarantine"] / relative_package
+    assert quarantined_package.read_bytes() == b"damaged seed\n"
 
     first_script = first.bin_dir / "pip"
     second_script = second.bin_dir / "pip"
