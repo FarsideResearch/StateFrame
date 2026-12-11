@@ -195,6 +195,9 @@ def test_universe(root: Path | str) -> list[str]:
     )
 
 
+test_universe.__test__ = False
+
+
 # ---------------------------------------------------------------------------
 # Command construction and interpreter probes
 # ---------------------------------------------------------------------------

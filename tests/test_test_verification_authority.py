@@ -3,18 +3,24 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import pytest
-
 from _timeouts import scaled
-from stateframe.test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discover_check,
-                                     parse_command, verification_evidence_for_tests)
 
+from stateframe.test_runners import (
+    DECLARED_TEST_SOURCE,
+    declared_test_evidence,
+    discover_check,
+    parse_command,
+    verification_evidence_for_tests,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_RECEIPTS = (
@@ -49,9 +55,7 @@ def _violations(source: str) -> list[int]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             pairs = ((target, node.value) for target in node.targets)
-        elif isinstance(node, ast.AnnAssign):
-            pairs = ((node.target, node.value),)
-        elif isinstance(node, ast.NamedExpr):
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
             pairs = ((node.target, node.value),)
         else:
             pairs = ()
@@ -66,15 +70,31 @@ def _violations(source: str) -> list[int]:
     return found
 
 
-def _top_level_test_callables(source: str) -> list[tuple[str, int]]:
-    """Catch pytest-collectable product exports without importing product modules."""
+_CALLABLE_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _test_opt_out(node: ast.stmt, declaration: ast.stmt) -> bool:
+    if (not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.decorator_list
+            or not node.name.startswith("test_") or not isinstance(declaration, ast.Assign)
+            or len(declaration.targets) != 1):
+        return False
+    target, = declaration.targets
+    return (isinstance(target, ast.Attribute) and target.attr == "__test__"
+            and isinstance(target.value, ast.Name) and target.value.id == node.name
+            and isinstance(declaration.value, ast.Constant) and declaration.value.value is False)
+
+
+def _top_level_test_callables(source: str, *, claims: list[tuple[str, int]] | None = None) -> list[tuple[str, int]]:
+    """Find ordinary candidates without importing the source, retaining explicit opt-out claims separately."""
     tree = ast.parse(source)
-    callable_names = {node.name for node in tree.body
-                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    callable_names = {node.name for node in tree.body if isinstance(node, _CALLABLE_DEFINITIONS)}
+    if claims is not None:
+        claims.extend((node.name, node.lineno) for node, following in zip(tree.body, tree.body[1:])
+                      if _test_opt_out(node, following))
     found = []
     for node in tree.body:
         names = []
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, _CALLABLE_DEFINITIONS):
             names = [node.name]
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             # Explicit symbol re-exports are callable candidates. A bare
@@ -86,8 +106,39 @@ def _top_level_test_callables(source: str) -> list[tuple[str, int]]:
             if isinstance(value, ast.Lambda) or (isinstance(value, ast.Name)
                                                  and value.id in callable_names):
                 names = [target.id for target in targets if isinstance(target, ast.Name)]
-        found.extend((name, node.lineno) for name in names if name.startswith("test_"))
+        found.extend((name, node.lineno) for name in names
+                     if name.startswith("test_"))
     return found
+
+
+def _unverified_collection_opt_outs(source_root: Path, claims: list[tuple[str, str, str, int]]) -> list[list[str | int]]:
+    if not claims:
+        return []
+    # Import only modules claiming an opt-out. Check both the actual exported
+    # object and its originating definition, independently of import attributes.
+    probe = """\
+import importlib, json, sys, types
+from pathlib import Path
+sys.path[:0] = sys.argv[1:]
+unverified = []
+for module, path, name, line in json.load(sys.stdin):
+    exported = vars(importlib.import_module(module)).get(name)
+    if not (isinstance(exported, types.FunctionType)
+            and exported.__module__ == module and exported.__qualname__ == name
+            and Path(exported.__code__.co_filename).resolve() == Path(path).resolve()
+            and exported.__code__.co_firstlineno == line
+            and getattr(exported, "__test__", None) is False):
+        unverified.append([path, name, line])
+print(json.dumps(unverified))
+"""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**os.environ, "STATEFRAME_HOME": str(Path(directory) / "stateframe-home")}
+        result = subprocess.run(
+            [sys.executable, "-IB", "-c", probe, str(source_root), str(source_root / "stateframe/engine")],
+            cwd=directory, env=env, input=json.dumps(claims), text=True, capture_output=True,
+            timeout=scaled(30), check=True,
+        )
+    return json.loads(result.stdout)
 
 
 class TestVerificationAuthority(unittest.TestCase):
@@ -102,10 +153,91 @@ class TestVerificationAuthority(unittest.TestCase):
             [("test_planted", 3)])
         self.assertEqual(_top_level_test_callables("from . import test_interpreter\n"), [])
 
+    def test_only_literal_adjacent_marker_is_a_collection_claim(self):
+        definition = "def test_helper():\n    pass\n"
+        for declaration in (
+            "if enabled:\n    test_helper.__test__ = False\n",
+            "other.__test__ = False\n",
+            "test_helper.__test__ = 0\n",
+            "test_helper.__test__ = True\n",
+            "other = None\ntest_helper.__test__ = False\n",
+        ):
+            claims = []
+            self.assertEqual(_top_level_test_callables(definition + declaration, claims=claims), [("test_helper", 1)])
+            self.assertEqual(claims, [])
+        claims = []
+        original = "from package.helpers import helper as test_helper\n" + definition
+        self.assertEqual(_top_level_test_callables(original + "test_helper.__test__ = False\n", claims=claims),
+                         [("test_helper", 1), ("test_helper", 2)])
+        self.assertEqual(claims, [("test_helper", 2)])
+
+    def test_collection_claim_checks_the_actual_exported_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "helpers.py"
+            module.write_text(
+                "def test_intact(): pass\ntest_intact.__test__ = False\n"
+                "def test_removed(): pass\ntest_removed.__test__ = False\ndel test_removed.__test__\n"
+                "def test_mutated(): pass\ntest_mutated.__test__ = False\ntest_mutated.__test__ = True\n"
+                "def test_rebound(): pass\ntest_rebound.__test__ = False\ntest_rebound = test_intact\n"
+                "def test_missing(): pass\ntest_missing.__test__ = False\ndel test_missing\n"
+            )
+            marked = []
+            _top_level_test_callables(module.read_text(), claims=marked)
+            claims = [("helpers", str(module), name, line) for name, line in marked]
+            failures = _unverified_collection_opt_outs(root, claims)
+            self.assertEqual([row[1] for row in failures], ["test_removed", "test_mutated", "test_rebound", "test_missing"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                _unverified_collection_opt_outs(root, [("unimportable_helpers", str(module), "test_intact", 1)])
+
     def test_product_modules_do_not_export_pytest_named_callables(self):
-        violations = {str(path.relative_to(ROOT)): _top_level_test_callables(path.read_text())
-                      for path in (ROOT / "src/stateframe").rglob("*.py")}
-        self.assertEqual({path: names for path, names in violations.items() if names}, {})
+        source = ROOT / "src"
+        violations, claims = {}, []
+        for path in (source / "stateframe").rglob("*.py"):
+            marked = []
+            exports = _top_level_test_callables(path.read_text(), claims=marked)
+            unmarked = [candidate for candidate in exports if candidate not in marked]
+            if unmarked:
+                violations[str(path.relative_to(ROOT))] = unmarked
+            parts = path.relative_to(source).with_suffix("").parts
+            module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+            claims.extend((module, str(path), name, line) for name, line in marked)
+        self.assertEqual(violations, {})
+        self.assertEqual(_unverified_collection_opt_outs(source, claims), [])
+
+    def test_pytest_collection_skips_imported_product_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "collection_helpers.py").write_text("def test_unmarked():\n    pass\n")
+            consumer = root / "test_consumer_imports.py"
+            consumer.write_text("""\
+from collection_helpers import test_unmarked
+from stateframe.engine.kernel_impacted_suite import test_universe
+from stateframe.engine.kernel_testmaker_chain import test_sources
+from stateframe.engine.kernel_testmaker_source import test_function
+from stateframe.engine.unit_gate_evidence import test_name
+
+assert all(helper.__test__ is False for helper in (test_universe, test_sources, test_function, test_name))
+
+def test_sentinel():
+    pass
+""")
+            environment = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
+            environment.update(
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                PYTHONPATH=os.pathsep.join((str(ROOT / "src"), str(ROOT / "src/stateframe/engine"))),
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+                 "--confcutdir", directory, str(consumer)],
+                cwd=root, env=environment, text=True, capture_output=True, check=False,
+                timeout=scaled(30),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                [line for line in result.stdout.splitlines() if line.startswith("test_consumer_imports.py::")],
+                ["test_consumer_imports.py::test_unmarked", "test_consumer_imports.py::test_sentinel"],
+            )
 
     def test_guard_detects_planted_assignment_and_dictionary_violation(self):
         self.assertEqual(_violations("options.check_source = 'tests'\n"), [1])

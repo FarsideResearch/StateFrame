@@ -140,6 +140,9 @@ def test_name(node: str) -> str:
     return node.split("[", 1)[0].rsplit("::", 1)[-1]
 
 
+test_name.__test__ = False
+
+
 def statuses(stdout: str) -> dict[str, bool]:
     """Retain parameter/class/file identity; any nonpass wins over a repeated pass."""
     found: dict[str, bool] = {}
