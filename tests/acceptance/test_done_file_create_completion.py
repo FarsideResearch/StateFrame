@@ -7,16 +7,16 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from _hero_profile import worker_profile
+from _journal import measurement_events
 from engine_run import run_monitored
-from stateframe import chat, profiles, runner
-from stateframe.endpoint import Endpoint as StateFrameEndpoint
 from tools.immediate_baseline import baseline_checkout  # noqa: F401 (pytest fixture)
 
-from ._support import ROOT, Endpoint, environment, read_requests, run_case, scaled
-from .test_resume_completion import _interrupted_run
+from stateframe import chat, profiles, runner
+from stateframe.endpoint import Endpoint as StateFrameEndpoint
 
+from ._support import ROOT, Case, Endpoint, environment, read_requests, run_case, scaled
+from .test_resume_completion import _interrupted_run
 
 pytestmark = pytest.mark.host_sandbox
 TASK = 'Create answer.json with the JSON object {"answer":42}.'
@@ -59,6 +59,25 @@ def _create() -> dict:
 
 def _done() -> dict:
     return {"tool": "done", "arguments": {"summary": "Created the requested file."}}
+
+
+def _assert_check_only_done_refusals(case: Case, first_reply: int) -> None:
+    """Bind each refusal to the preceding model DONE in its next request."""
+    expected_replies = (
+        "completion claim conflicts with a recorded red check",
+        ("NEEDS_WORK PUBLIC_CHANGE_OUTSTANDING: [host] done refused: "
+         "no product file has been changed yet; no check has passed"),
+    )
+    for index, expected in enumerate(expected_replies, first_reply):
+        messages = case.requests[index]["messages"]
+        latest = next(message for message in reversed(messages)
+                      if message["role"] == "assistant" and message.get("tool_calls"))
+        call, = latest["tool_calls"]
+        assert call["function"]["name"] == "done"
+        assert json.loads(call["function"]["arguments"]) == _done()["arguments"]
+        reply, = (message for message in messages
+                  if message["role"] == "tool" and message["tool_call_id"] == call["id"])
+        assert expected in reply["content"]
 
 
 def _assert_submitted(run_dir: Path, *, check_outcome="not_run") -> dict:
@@ -161,43 +180,53 @@ def test_done_refuses_after_failing_host_check_writes_file(tmp_path):
     (repo / "verify.sh").write_text(
         "set -e\nprintf '{}\\n' > check-output.json\necho 'check wrote check-output.json'\nexit 1\n")
     check = {"tool": "run_tests", "arguments": {"target": ""}}
-    script = _script(tmp_path / "check_done.json", [check, _done()])
+    # The red-check veto holds the first done. The next done must still refuse
+    # to accept check output as a product change.
+    script = _script(tmp_path / "check_done.json", [check, _done(), _done()])
     case = run_case(tmp_path, str(script), repo=repo, task="Run the repository check.",
-                    flags=("--shell", "off", "--check-cmd", "sh verify.sh", "--max-turns", "3"),
+                    flags=("--shell", "off", "--check-cmd", "sh verify.sh", "--max-turns", "4"),
                     default_test_cmd=False)
 
     case.assert_reply("check exit 1")
     case.assert_reply("check wrote check-output.json")
-    case.assert_reply("done refused: no product file has been changed yet; no check has passed")
+    _assert_check_only_done_refusals(case, first_reply=2)
+    assert case.summary["provider_sends"] == len(case.requests) == 4
+    assert case.summary["engine_result"] == "RESPONSE_BUDGET_EXHAUSTED"
+    assert case.summary["check_outcome"] == "fail"
+    assert "submission" not in case.summary["engine_terminal"]
+    assert case.summary["candidate_files_written"] == ["check-output.json"]
+    workspace = case.run_dir / "workspace"
+    assert (workspace / "app.py").read_bytes() == b"value = 1\n"
+    assert (workspace / "check-output.json").read_bytes() == b"{}\n"
 
 
 def test_host_check_output_survives_a_genuine_repair(tmp_path):
-    from _journal import measurement_events
-
     repo = _repo(tmp_path / "repo")
     (repo / "verify.sh").write_text("printf 'completed\\n' > check-output.txt\n"
                                     "grep -qx 'value = 2' app.py\n")
     script = _script(tmp_path / "repair.json", [
-        _done(),
+        _done(), _done(),
         {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": "value = 1",
                                                "new_str": "value = 2"}},
         {"tool": "run_tests", "arguments": {"target": "app.py"}},
         _done(),
     ])
     case = run_case(tmp_path, str(script), repo=repo, task="Update app.py to set value to 2.",
-                    flags=("--target", "app.py", "--check-cmd", "sh verify.sh", "--max-turns", "4"),
+                    flags=("--target", "app.py", "--check-cmd", "sh verify.sh", "--max-turns", "5"),
                     default_test_cmd=False)
 
+    _assert_check_only_done_refusals(case, first_reply=1)
     assert case.process.returncode == 0, case.process.stdout + case.process.stderr
     assert case.summary["engine_result"] == "SUBMITTED"
+    assert case.summary["engine_terminal"]["submission"]["stored"] is True
     assert case.summary["check_outcome"] == "pass"
     assert (case.run_dir / "workspace" / "check-output.txt").read_text() == "completed\n"
     assert (case.run_dir / "workspace" / "app.py").read_text() == "value = 2\n"
-    assert {"app.py", "check-output.txt"} <= set(case.summary["candidate_files_written"])
+    assert {"app.py", "check-output.txt"} == set(case.summary["candidate_files_written"])
     rows = measurement_events(case.run_dir)
     rebuilds = [row for row in rows if row["kind"] == "turn_contract_rebuilt"]
     assert [(row["phase"], row["rebuild_attempt"]) for row in rebuilds] == [("prepare", 1)]
-    assert case.summary["provider_sends"] == 4
+    assert case.summary["provider_sends"] == len(case.requests) == 5
     assert [row["outcome"] for row in rows if row["kind"] == "public_change_assessed"] == [
         "NEEDS_WORK", "COVERED",
     ]
