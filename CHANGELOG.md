@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.12.9 (2026-12-10)
+## 0.12.9 (2026-12-11)
 
+- Source excerpts keep every displayed line when a file contains text that looks like an internal evidence marker. Previously the request could stop before reaching the model.
 - A Python syntax error in the starting checkout can be repaired even when the project has no configured test command. The harness offers the affected file for inspection and repeats the smoke check after an edit. Submission still requires the check to pass.
 - Supervised commands can receive their pending replies after a sandbox launcher exits. The socket still reports a disconnected peer and the existing idle timeout still applies.
 

@@ -1079,13 +1079,12 @@ def _update_typed_owner_pin(messages: list[dict[str, object]], value: str) -> bo
 # turns are inert data: a file that documents the marker strings is returned verbatim
 # by a read tool and must never be searched for, counted as, or cleaned like a host pin.
 _HOST_PIN_ROLES = frozenset({"system", "user"})
+# The renderer can prepend a display heading to a source window. Cleanup and
+# delivery accounting both leave its file bytes outside pin authority.
 _SOURCE_WINDOW_PREFIXES = (
     "[Working source: ", "[Current source: ", "CURRENT_SOURCE ",
     MODEL_WINDOW_MARKER, WINDOW_MARKER,
 )
-# A raw request-budget window is role=user file text quoted verbatim, so its body can
-# carry host marker text.  Such rows are opaque: never scanned, counted, truncated or rewritten.
-_OPAQUE_WINDOW_PREFIXES = (WINDOW_MARKER,)
 
 
 def _is_host_pin_row(message: Mapping[str, object]) -> bool:
@@ -1133,7 +1132,7 @@ def _remove_evidence_pin_blocks(
             continue
         if not isinstance(content, str) or EVIDENCE_START not in content:
             continue
-        if content.startswith(_OPAQUE_WINDOW_PREFIXES):
+        if content.startswith(_SOURCE_WINDOW_PREFIXES):
             continue
         if (preserve_exact is not None and preserve_exact in content
                 and EVIDENCE_START not in content.replace(preserve_exact, "", 1)):
@@ -1148,13 +1147,7 @@ def _remove_evidence_pin_blocks(
                 continue
             preserve_exact = None
             continue
-        if content.startswith(_SOURCE_WINDOW_PREFIXES):
-            source_prefix = content.split(EVIDENCE_START, 1)[0]
-            stripped = (
-                source_prefix[:-2] if source_prefix.endswith("\n\n") else source_prefix
-            )
-        else:
-            stripped = _strip_pin_spans(content)
+        stripped = _strip_pin_spans(content)
         if stripped != content:
             message["content"] = stripped
             changed = True
@@ -1181,6 +1174,7 @@ def _has_evidence_pin(messages: Sequence[Mapping[str, object]], *,
     return any(
         _is_host_pin_row(message)
         and EVIDENCE_START in str(message.get("content", ""))
+        and not str(message.get("content", "")).startswith(_SOURCE_WINDOW_PREFIXES)
         and not (preserve_stateframe and _is_stateframe_message(message))
         for message in messages
     )
@@ -1332,7 +1326,7 @@ def ensure_final_evidence_pin(
         content = str(message.get("content") or "")
         if content.startswith(DEFERRED_SOURCE_NOTICE_HEADER):
             continue
-        if content.startswith(_OPAQUE_WINDOW_PREFIXES):
+        if content.startswith(_SOURCE_WINDOW_PREFIXES):
             continue
         for index, segment in enumerate(content.split(value)):
             if index:
@@ -1359,13 +1353,7 @@ def ensure_final_evidence_pin(
             continue
         if continuity_on and _is_stateframe_message(message):
             continue
-        if content.startswith(_OPAQUE_WINDOW_PREFIXES):
-            continue
         if content.startswith(_SOURCE_WINDOW_PREFIXES):
-            source_prefix = content.split(EVIDENCE_START, 1)[0]
-            if source_prefix.endswith("\n\n"):
-                source_prefix = source_prefix[:-2]
-            message["content"] = source_prefix
             continue
         message["content"] = _strip_pin_spans(
             content, exact=value, drop_unterminated=True)

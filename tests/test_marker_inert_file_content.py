@@ -231,6 +231,24 @@ def test_remove_evidence_pin_blocks_leaves_raw_request_budget_window_row_intact(
     assert HOST_PIN not in messages[2]["content"]
 
 
+def test_pin_repair_preserves_display_heading_and_framed_source_bytes():
+    source = _raw_window_row()
+    source["content"] = "[Current source: tests/fixture_markers.py]\n" + source["content"]
+    assert is_source_window(source["content"])
+    task = {"role": "user", "content": "Task: read the documented example."}
+    messages = [task, source]
+    copied = copy.deepcopy(messages)
+
+    assert not _remove_evidence_pin_blocks(messages, preserve_stateframe=False)
+    assert messages == copied
+    repaired, changed = ensure_final_evidence_pin(_runtime(HOST_PIN), messages)
+    assert changed
+    assert repaired[1] == source
+    assert repaired[0] == {**task, "content": task["content"] + "\n\n" + HOST_PIN}
+    assert messages == copied
+    assert ensure_final_evidence_pin(_runtime(HOST_PIN), repaired) == (repaired, False)
+
+
 # Request-budget reservation: a row is reserved as required_source by its source markers only when the host
 # authored it.  An assistant reply or a read tool result that quotes "[Current source: ...]" (or a window marker)
 # is untrusted text and must not change budget allocation.
