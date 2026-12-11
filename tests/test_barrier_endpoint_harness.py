@@ -155,3 +155,22 @@ def test_ordinary_call_cannot_skip_a_required_parent_step():
     assert b"409 Conflict" in handler.wfile.getvalue()
     with pytest.raises(AssertionError, match=r"required parent script step 1 \('read'\) is not offered"):
         endpoint.assert_consumed()
+
+
+
+@pytest.mark.parametrize("capacity", [None, 262_144])
+def test_slots_report_the_configured_per_slot_context(capacity):
+    options = {} if capacity is None else {"slot_context": capacity}
+    endpoint = BarrierEndpoint([], {}, slots=2, **options)
+    handler = _handler(endpoint, "GET", OSError, 0)
+    handler.path = "/slots"
+
+    handler.do_GET()
+
+    expected = 65_536 if capacity is None else capacity
+    headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+    assert b"200 OK" in headers
+    assert json.loads(body) == [
+        {"id": 0, "n_ctx": expected, "is_processing": False},
+        {"id": 1, "n_ctx": expected, "is_processing": False},
+    ]

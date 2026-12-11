@@ -51,13 +51,16 @@ class BarrierEndpoint:
 
     def __init__(self, parent_steps: list[dict[str, object]],
                  subframe_steps: dict[str, list[dict[str, object]]], *,
-                 slots: int = 16, hold_until: dict[str, str] | None = None,
+                 slots: int = 16, slot_context: int = 65_536,
+                 hold_until: dict[str, str] | None = None,
                  hold_until_all: dict[str, tuple[str, ...]] | None = None,
                  hold_subframe_request: dict[str, int] | None = None,
                  hold_parent_request: int | None = None,
                  barrier_timeout: float = 30.0) -> None:
         if type(slots) is not int or slots < 1:
             raise ValueError("slots must be a positive integer")
+        if type(slot_context) is not int or slot_context < 1:
+            raise ValueError("slot_context must be a positive integer")
         if barrier_timeout <= 0:
             raise ValueError("barrier_timeout must be positive")
         if hold_parent_request is not None and hold_parent_request < 1:
@@ -73,6 +76,7 @@ class BarrierEndpoint:
         self._parent_released = False
         self._released_subframes: set[str] = set()
         self.slots = slots
+        self.slot_context = slot_context
         self.barrier_timeout = barrier_timeout
         self._positions: Counter[str] = Counter()
         self._arrivals: Counter[str] = Counter()
@@ -290,7 +294,7 @@ class BarrierEndpoint:
                 if self.path.rstrip("/") == "/v1/models":
                     self._send(200, {"object": "list", "data": [{"id": "scripted", "object": "model"}]})
                 elif self.path.rstrip("/") == "/slots":
-                    self._send(200, [{"id": index, "n_ctx": 65536, "is_processing": False}
+                    self._send(200, [{"id": index, "n_ctx": endpoint.slot_context, "is_processing": False}
                                      for index in range(endpoint.slots)])
                 else:
                     self._send(404, {"error": {"message": "not found"}})

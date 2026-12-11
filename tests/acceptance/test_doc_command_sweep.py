@@ -91,3 +91,37 @@ def test_doc_sweep_rejects_broken_release_before_first_request(tmp_path):
     assert len(results) == 1
     assert not outcome(results[0][1], results[0][2]), results
     assert results[0][1] == 0
+
+
+
+@pytest.mark.host_sandbox
+def test_hosted_parallel_example_rejects_an_undersized_slot_before_sending(tmp_path, monkeypatch):
+    from fixtures import barrier_endpoint
+
+    original = barrier_endpoint.BarrierEndpoint
+    observed = []
+
+    def undersized(parent_steps, subframe_steps, *, slot_context):
+        assert slot_context == 262_144
+        endpoint = original(parent_steps, subframe_steps, slot_context=65_536)
+        observed.append(endpoint)
+        return endpoint
+
+    monkeypatch.setattr(barrier_endpoint, "BarrierEndpoint", undersized)
+    [documented_default] = [case for case in commands(ROOT)
+                            if case.example == "parallel_fixes" and "--profile" not in case.arguments]
+
+    error = "context slot holds 65,536 tokens; StateFrame needs 262,144 per slot"
+    with pytest.raises(AssertionError, match=error):
+        sweep(ROOT, tmp_path, cases=(documented_default,))
+
+    [endpoint] = observed
+    assert endpoint.requests == ()
+    assert endpoint.errors == ()
+    assert not (tmp_path / "run-0").exists()
+
+
+
+def test_synthesized_report_uses_the_local_scripted_profile():
+    [report] = [case for case in commands(ROOT) if case.example == "brief_to_report"]
+    assert report.arguments[report.arguments.index("--profile") + 1] == "r2hc3"
