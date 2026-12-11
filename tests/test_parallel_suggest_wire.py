@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import sys
 from pathlib import Path
 
@@ -48,8 +47,7 @@ def test_parallel_suggest_on_first_wire(tmp_path: Path) -> None:
                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                "--model", "scripted", "--run-dir", str(run),
                "--test-python", sys.executable,
-               "--test-cmd", shlex.join((sys.executable, "-m", "pytest", "-q",
-                                           "tests/test_a.py", "tests/test_b.py")),
+               "--test-cmd", "python -m pytest -q tests/test_a.py tests/test_b.py",
                "--parallel", "2", "--max-turns", "1", "--quiet"]
     try:
         result = run_monitored(command, cwd=repo, env=environment, run_dir=run,

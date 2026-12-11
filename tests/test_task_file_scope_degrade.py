@@ -76,7 +76,7 @@ def test_cli_run_starts_for_answer_only_task(tmp_path, monkeypatch, capsys):
             "run", "--repo", str(repo), "--task", TASK,
             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--run-dir", str(run_dir), "--test-python", sys.executable,
-            "--check-cmd", f"{sys.executable} -c pass", "--max-turns", "4",
+            "--check-cmd", "python -c pass", "--max-turns", "4",
         ])
     finally:
         server.shutdown()

@@ -323,7 +323,7 @@ def _constant_menu_run(
              "--task", "Inspect main.py and report the result of answer.",
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
              "--profile", str(profile_path), "--run-dir", str(run), "--quiet",
-             "--test-python", sys.executable, "--test-cmd", f"{sys.executable} -c pass",
+             "--test-python", sys.executable, "--test-cmd", "python -c pass",
              "--runner-kind", "generic"],
             env=environment, capture_output=True, text=True, expected_seconds=240)
         script.assert_consumed()
