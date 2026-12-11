@@ -319,6 +319,11 @@ class BarrierEndpoint:
                     with endpoint._condition:
                         endpoint._requests.append(record)
                     active = False
+                    choice = body.get("tool_choice")
+                    if isinstance(choice, dict) and choice.get("type") == "function":
+                        # Forced side-calls have no steps in the parent or subframe scripts.
+                        self._send(409, {"error": {"message": "forced function call is not served by the script"}})
+                        return
                     try:
                         endpoint._arrive_and_wait(marker)
                         active = True
