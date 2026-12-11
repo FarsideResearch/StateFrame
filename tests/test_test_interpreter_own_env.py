@@ -103,7 +103,8 @@ def test_runner_selects_non_own_path_python_after_python3(
     assert runner._select_test_python(options, printer=lambda _message: None) == str(python)
 
 
-def test_runner_skips_own_python_and_finds_later_external_python(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["python", "python3"])
+def test_runner_skips_own_python_and_finds_later_external_python(tmp_path, monkeypatch, name):
     repo = tmp_path / "project"
     repo.mkdir()
     own_prefix = tmp_path / "stateframe"
@@ -111,8 +112,8 @@ def test_runner_skips_own_python_and_finds_later_external_python(tmp_path, monke
     own_bin.mkdir(parents=True)
     external_bin = tmp_path / "external" / "bin"
     external_bin.mkdir(parents=True)
-    own_python = own_bin / "python"
-    external_python = external_bin / "python"
+    own_python = own_bin / name
+    external_python = external_bin / name
     for executable in (own_python, external_python):
         executable.write_text("#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
@@ -124,7 +125,7 @@ def test_runner_skips_own_python_and_finds_later_external_python(tmp_path, monke
 
     assert runner._select_test_python(options, printer=lambda _message: None) == str(external_python)
     assert options._capabilities["test_python"] == str(external_python)
-    assert options._capabilities["test_python_reason"] == "python on PATH (no project environment found)"
+    assert options._capabilities["test_python_reason"] == f"{name} on PATH (no project environment found)"
 
 
 def test_runner_diagnostic_names_both_missing_path_interpreters(tmp_path, monkeypatch):
