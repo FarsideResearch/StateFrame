@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Product helpers imported into tests | Four helpers had names that pytest collects as tests. | Check the exported functions and run pytest collection on a consumer that imports them alongside a genuine test. | Existing imports keep working without adding tests to the consumer. |
 | Python interpreter discovery | A second `python3` on PATH was hidden by the tool environment. | Verify that an external interpreter is found even on systems without a `python` alias. | Project tests need the interpreter that carries their dependencies. |
 | Installed example commands | A parallel worker fixture consumed scripted parent calls when the host issued a forced side request. Some local fixtures also advertised too little capacity for the selected profile. | Exercise the real parent sequence and the requested profile, including rejection of an undersized endpoint. | The installed commands must still produce their documented files and pass their checks. |
 | Source excerpts containing evidence markers | Only the bare source window was checked. | Preserve the complete file excerpt under a display heading, then verify the host reminder reaches the model once. | Marker text inside a file is part of the file. |
