@@ -29,7 +29,8 @@ def _source(prefix: str) -> bytes:
 def _scenario() -> Scenario:
     # The release allocator reserves the edit scope before the first send.
     # Fit that mandatory envelope while measuring layout reuse in both arms.
-    switches = {**shipped_switches(), SWITCH: "off", "STATEFRAME_CONTEXT_TOKENS": "131072",
+    context_tokens = 131072
+    switches = {**shipped_switches(), SWITCH: "off", "STATEFRAME_CONTEXT_TOKENS": str(context_tokens),
                 "STATEFRAME_HERO_SOURCE_EVIDENCE": "off"}
     return Scenario(
         files={"pricing.py": _source("price"), "shipping.py": _source("shipping")},
@@ -40,7 +41,7 @@ def _scenario() -> Scenario:
              "arguments": {"path": path, "start_line": start, "end_line": start + 9}}
             for path, start in [("pricing.py", 1), ("shipping.py", 1), ("pricing.py", 41)]
         ],
-        switches=switches, max_turns=3, cli_args=("--parallel", "off"),
+        switches=switches, max_turns=3, cli_args=("--parallel", "off"), slots=(context_tokens,),
     )
 
 
