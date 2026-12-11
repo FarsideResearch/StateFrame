@@ -58,7 +58,6 @@ class Scenario:
     needs: list[Need] = field(default_factory=list)
     # Extra engine CLI arguments appended after the harness arguments, e.g. ("--parallel", "auto").
     cli_args: tuple[str, ...] = ()
-    slots: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,8 +150,7 @@ def run(scenario: Scenario, tmp_path: Path, *, source_root: Path | None = None) 
     run_dir = case / "run"
     _write_repo(repo, scenario.files)
 
-    script = Script({"model": "scripted", "steps": scenario.steps,
-                     "tokenize": {"mode": "ok"}, "slots": scenario.slots})
+    script = Script({"model": "scripted", "steps": scenario.steps, "tokenize": {"mode": "ok"}})
     endpoint = serve(script)
     arguments = [
         sys.executable, "-m", "stateframe", "run",

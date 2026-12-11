@@ -1,24 +1,25 @@
 """Measure the common prefix of consecutive certified main requests."""
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from hashlib import sha256
-import json
 from pathlib import Path
 
+import enginecheck
 import pytest
-
 from enginecheck import Scenario, Trace, run_pair
 from enginecheck.wire import common_prefix_length, shipped_switches
 from kernel_cache_layout import canonical_request_bytes
 from kernel_working_set_allocator import FULL
 from kernel_working_set_proof import verify_certificate
 from kernel_working_set_render import render_assignment
+from stateframe.scripted_endpoint import Script
 from test_final_cache_layout import _body
 from test_working_set_render import snapshot, source
 
-
 SWITCH = "STATEFRAME_WORKING_SET_STABLE_FIRST"
+CONTEXT_TOKENS = 131_072
 
 
 def _source(prefix: str) -> bytes:
@@ -29,8 +30,7 @@ def _source(prefix: str) -> bytes:
 def _scenario() -> Scenario:
     # The release allocator reserves the edit scope before the first send.
     # Fit that mandatory envelope while measuring layout reuse in both arms.
-    context_tokens = 131072
-    switches = {**shipped_switches(), SWITCH: "off", "STATEFRAME_CONTEXT_TOKENS": str(context_tokens),
+    switches = {**shipped_switches(), SWITCH: "off", "STATEFRAME_CONTEXT_TOKENS": str(CONTEXT_TOKENS),
                 "STATEFRAME_HERO_SOURCE_EVIDENCE": "off"}
     return Scenario(
         files={"pricing.py": _source("price"), "shipping.py": _source("shipping")},
@@ -41,7 +41,7 @@ def _scenario() -> Scenario:
              "arguments": {"path": path, "start_line": start, "end_line": start + 9}}
             for path, start in [("pricing.py", 1), ("shipping.py", 1), ("pricing.py", 41)]
         ],
-        switches=switches, max_turns=3, cli_args=("--parallel", "off"), slots=(context_tokens,),
+        switches=switches, max_turns=3, cli_args=("--parallel", "off"),
     )
 
 
@@ -70,7 +70,11 @@ def test_stable_first_moves_carriers_without_reordering_witnesses():
 
 
 @pytest.mark.host_sandbox
-def test_stable_first_reuses_main_request_prefix(tmp_path: Path):
+def test_stable_first_reuses_main_request_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def script_with_capacity(document: dict[str, object]) -> Script:
+        return Script({**document, "slots": [CONTEXT_TOKENS]})
+
+    monkeypatch.setattr(enginecheck, "Script", script_with_capacity)
     off, on = run_pair(_scenario(), tmp_path, {SWITCH: "on"})
     assert len(on.requests) == len(off.requests) >= 3
     off_shares, on_shares = _prefix_shares(off), _prefix_shares(on)
