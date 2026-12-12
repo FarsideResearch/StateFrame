@@ -53,11 +53,14 @@ def _drive_spec(tmp_path, monkeypatch, remaining, deadline, environment=None):
     (tmp_path / "spec.json").write_text(json.dumps({"environment": dict(environment or {})}))
     options = SimpleNamespace(timeout_s=None if math.isinf(remaining) else remaining,
                               _deadline=deadline, python=__import__("sys").executable,
-                              shell_confirm=None, quiet=True)
+                              shell_confirm=None, quiet=True, _execution_boundary=None)
     try:
         runner.drive(tmp_path, options)
     except Exception:
         pass  # only the written spec matters here; the fake engine is minimal
+    spec = json.loads((tmp_path / "spec.json").read_text())
+    # A fake that no longer matches drive()'s options must fail here, not as a missing key later.
+    assert spec.get("environment_sources"), "drive() stopped before writing the spec (fake options out of date?)"
     return json.loads((tmp_path / "spec.json").read_text())["environment"]
 
 

@@ -72,7 +72,7 @@ _CLI = ("--target", "answer.py", "--check", "tests/test_answer.py",
         "--no-run-environment", "--shell", "off", "--no-web", "--no-project-hooks")
 _SWITCHES = {
     "STATEFRAME_MENU_AVAILABILITY_TAIL": "on",
-    "STATEFRAME_STABLE_TOOL_HEAD": "on",
+    "STATEFRAME_KEEP_TOOL_DEFINITIONS": "on",
 }
 
 

@@ -2,7 +2,7 @@
 
 A journal event written when content is computed or appended to the local history proves
 nothing about the wire: StateFrame rebuilds each request from its frame, and 0.12.0 runs
-journaled eight `jit_clauses_attached` events while 0 of 314 wire requests carried the block.
+journaled eight clause-attach events while 0 of 314 wire requests carried the block.
 Every content-attaching switch registers what it expects on the wire; the final serialized
 request (the exact bytes sent) settles it: `<name>_delivered` with the delivered byte count,
 or a loud `content_delivery_missed` / `content_delivery_lost`.

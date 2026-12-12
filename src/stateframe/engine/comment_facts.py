@@ -22,6 +22,11 @@ import subprocess
 import tokenize
 from typing import Dict, Iterable, List, Optional, Tuple
 
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
+
 # Average days per month; the label is a human-scale approximation, not an SLA.
 _DAYS_PER_MONTH = 30.44
 _SECONDS_PER_MONTH = _DAYS_PER_MONTH * 24 * 3600
@@ -75,6 +80,7 @@ def _blame_committer_times(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=_BLAME_TIMEOUT_SECONDS,
+            env=scrubbed_git_env(),
         )
     except Exception:
         return {}

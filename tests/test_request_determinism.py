@@ -16,6 +16,7 @@ import pytest
 
 from tools.sandbox_temp import sandbox_visible_temp_dir, shadowed_by_bwrap_dev
 from _journal_reason_log import fresh_reason_log  # noqa: F401
+from _timeouts import scaled
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2378,6 +2379,7 @@ def test_main_loop_parallel_author_latency_preserves_solver_bytes(tmp_path, monk
             super().__init__(document)
             self.delays = delays
             self.all_arrived = threading.Barrier(3)
+            self.finished = [threading.Event() for _ in range(3)]
             self.started = 0
             self.completed = []
             self.missed = []
@@ -2389,11 +2391,21 @@ def test_main_loop_parallel_author_latency_preserves_solver_bytes(tmp_path, monk
                 arrival = self.started
                 self.started += 1
             try:
-                self.all_arrived.wait(timeout=6)
+                # The barrier is the overlap signal: a serial author loop leaves the first
+                # arrival waiting alone. The bound only catches that serial case, so it is
+                # scaled for loaded hosts where three threads may start seconds apart.
+                self.all_arrived.wait(timeout=scaled(60))
             except threading.BrokenBarrierError:
                 self.missed.append(f"witness author arrival {arrival + 1} did not overlap all three requests")
+            # Finish in delay order by waiting on the previous finisher, not on sleep
+            # gaps that a loaded host can blur.
+            rank = sorted(range(3), key=self.delays.__getitem__).index(arrival)
+            if rank and not self.finished[rank - 1].wait(timeout=scaled(60)):
+                self.missed.append(f"witness author arrival {arrival + 1} never saw its predecessor finish")
             time.sleep(self.delays[arrival])
-            self.completed.append(arrival)
+            with self.lock:
+                self.completed.append(arrival)
+            self.finished[rank].set()
             return {"tool": tool_name, "arguments": {"source": source}}
 
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "3")

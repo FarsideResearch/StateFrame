@@ -98,7 +98,7 @@ def test_historical_guidance_leaves_dispatch_guard_active(monkeypatch):
 
 @pytest.mark.parametrize("origin", ["callable", "seed", "cached"])
 def test_unhandled_schema_raises_typed_contract_error(origin, monkeypatch):
-    monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "on")
+    monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "on")  # engine carrier for keep_tool_definitions
     runtime = SimpleNamespace(journal=Journal(), _composed_dispatch_decoys=frozenset())
     tools = [_tool("read")]
     if origin == "callable":

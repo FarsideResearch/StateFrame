@@ -691,6 +691,13 @@ def test_config_errors_report_source_line_and_setting(locations, content, line_a
     ("checks", "spec_obligations", "true"),
     ("experimental", "estimate_planning_evidence_value", "true"),
     ("model", "plan_observation_reasoning_budget_tokens", "-1"),
+    ("speed", "design_call", '"on"'),
+    ("speed", "design_call_prompt", '"Plan before editing"'),
+    ("speed", "jit_clauses", '"off"'),
+    ("speed", "jit_clauses_bytes", "12000"),
+    ("speed", "jit_clauses_timing", '"before"'),
+    ("speed", "jit_coverage", '"on"'),
+    ("speed", "jit_untouched", '"off"'),
 ])
 def test_retired_operator_file_settings_are_diagnosed_without_entering_the_run(
         tmp_path, capsys, section, key, value):
@@ -701,6 +708,9 @@ def test_retired_operator_file_settings_are_diagnosed_without_entering_the_run(
 
 
 @pytest.mark.parametrize("text,rule", [
+    ('[speed]\njit_clauses_timing = "always"\n', "bad_choice"),
+    ('[speed]\njit_clauses_bytes = "12000"\n', "wrong_type"),
+    ('[experimental]\njit_coverage = "on"\n', "wrong_section"),
     ("[checks]\nspec_obligations = 3\n", "wrong_type"),
     ("[checks]\nspec_obligatons = false\n", "unknown_key"),
     ("[model]\nspec_obligations = true\n", "wrong_section"),
@@ -1114,32 +1124,42 @@ def test_resume_real_run_after_configuration_changes(tmp_path, monkeypatch, caps
         server.server_close()
 
 
-@pytest.mark.parametrize(("release", "admits"), [
-    ("5df660b04c99789341d6e3b1704b05469c685851", False),
-    ("90481cde0a4a1bb9a77dcd044704e012c6a1c3c6", True),
+@pytest.mark.parametrize("release", [
+    "5df660b04c99789341d6e3b1704b05469c685851",
+    "90481cde0a4a1bb9a77dcd044704e012c6a1c3c6",
+    pytest.param(None, id="current-engine"),
 ])
-def test_resume_requires_original_engine_for_pre_config_specs(tmp_path, tmp_path_factory, release, admits):
+def test_resume_requires_original_engine_for_pre_config_specs(tmp_path, tmp_path_factory, release):
     from stateframe import resume
 
-    baseline = pinned_tree(release, tmp_path_factory)
+    baseline = pinned_tree(release, tmp_path_factory) if release else ROOT
+    environment = {**os.environ, "PYTHONPATH": str(baseline / "src")}
     read_source = ("import json; from stateframe.profiles import engine_source_summary; "
                    "print(json.dumps(engine_source_summary()))")
-    old_source = subprocess.check_output(
-        [sys.executable, "-c", read_source],
-        env={**os.environ, "PYTHONPATH": str(baseline / "src")}, cwd=tmp_path,
+    source = subprocess.check_output(
+        [sys.executable, "-c", read_source], env=environment, cwd=tmp_path,
     )
     run = tmp_path / "run"
     parent = run / "parent"
     parent.mkdir(parents=True)
     spec = {"schema": "stateframe-run/1", "repo": str(tmp_path), "parent_snapshot": str(parent),
             "chat_url": "http://localhost/v1/chat/completions", "model": "test", "max_turns": 10,
-            "environment": {}, "engine_source": json.loads(old_source), "public_row": {}}
+            "environment": {}, "engine_source": json.loads(source), "public_row": {}}
     (run / "spec.json").write_text(json.dumps(spec))
-    if admits:
+    if release is None:
         assert resume.assess(run)["spec"] == spec
-    else:
-        with pytest.raises(resume.ResumeRefused, match="needs the release that started it"):
-            resume.assess(run)
+        return
+
+    # Prove each historical spec is valid on its own engine before checking the refusal.
+    assess = ("import json, sys; from pathlib import Path; from stateframe import resume; "
+              "print(json.dumps(resume.assess(Path(sys.argv[1]))['spec']))")
+    original = subprocess.check_output(
+        [sys.executable, "-c", assess, str(run)], env=environment, cwd=tmp_path,
+    )
+    assert json.loads(original) == spec
+    assert spec["engine_source"]["shipped_hash"] != profiles.engine_source_summary()["shipped_hash"]
+    with pytest.raises(resume.ResumeRefused, match="needs the release that started it"):
+        resume.assess(run)
 
 
 def test_empty_file_accepts_the_shipped_profile(locations):

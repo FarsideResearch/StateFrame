@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from _journal import CaptureJournal
+from _timeouts import scaled
 
 from kernel_check_watchdog import CheckWatchdog, CheckWatchdogConfig
 from kernel_stateframe_f4 import project_f4_state
@@ -510,7 +511,10 @@ def test_stalled_check_is_model_visible_as_unresolved(tmp_path, monkeypatch):
     examples = ROOT / "examples" / "discount_bug"
     shutil.copytree(examples, repo)
     for test_file in repo.rglob("test_*.py"):
-        test_file.write_text("import time\ntime.sleep(30)\n" + test_file.read_text())
+        # The check must hang until the watchdog stops it. The watchdog only counts a stall across
+        # samples taken within MAX_SAMPLE_GAP of each other, so a saturated host that delays its
+        # sampler needs a hang far longer than the 3 s stall window to ever see one.
+        test_file.write_text("import time\ntime.sleep(3600)\n" + test_file.read_text())
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -542,7 +546,7 @@ def test_stalled_check_is_model_visible_as_unresolved(tmp_path, monkeypatch):
              "--model", "scripted", "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--test-python", sys.executable, "--max-turns", "8", "--no-run-env", "--quiet"],
             env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=scaled(900),
         )
     finally:
         server.shutdown()
@@ -565,3 +569,19 @@ def test_stalled_check_is_model_visible_as_unresolved(tmp_path, monkeypatch):
     assert '"public_checks"' in messages and '"state":"UNRESOLVED"' in messages, trace
     assert '"reason_code":"CHECK_STOPPED:no_progress"' in messages, trace
     assert not ('"public_checks"' in messages and '"state":"FAILED"' in messages), trace
+
+
+@pytest.mark.parametrize("gap,stops", [(0.5, True), (1.5, True), (2.0, False)])
+def test_watchdog_counts_a_stall_only_across_prompt_samples(gap, stops):
+    """A starved sampler (gap > MAX_SAMPLE_GAP) resets the window, which is why the hang fixture is long."""
+    from kernel_check_watchdog import ProgressSnapshot
+
+    watchdog = CheckWatchdog(CheckWatchdogConfig(3))
+    snapshot = ProgressSnapshot(cpu={(1, 1): 100})
+    now, stopped = 0.0, False
+    for _ in range(40):
+        now += gap
+        if watchdog.observe(now, snapshot):
+            stopped = True
+            break
+    assert stopped is stops

@@ -14,6 +14,10 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 _GIT_TIMEOUT = 120
 
@@ -50,7 +54,7 @@ def git(root: str, *args: str) -> str:
     stdout only. Non-zero exit -> '' (an empty, never fabricated, history)."""
     r = subprocess.run(
         ["git", "-C", str(root), *args],
-        capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+        capture_output=True, text=True, timeout=_GIT_TIMEOUT, env=scrubbed_git_env(),
     )
     return r.stdout if r.returncode == 0 else ""
 

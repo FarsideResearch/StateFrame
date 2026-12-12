@@ -30,6 +30,7 @@ from test_r200_f060_read_only_view import (
     _provider,
     _shared_profile,
 )
+from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -37,7 +38,8 @@ from stateframe import profiles
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE_REVISION = "b34f7b667159e6562a774579c65986617b084b41"
+BASE_REVISION = PUBLIC_RELEASE
+HISTORICAL_REVISION = "b34f7b667159e6562a774579c65986617b084b41"
 MODULE_CAPTURE = dedent("""\
     import sys
 
@@ -271,103 +273,196 @@ _WAVE4_ENABLED_DELTA = {
 }
 
 
+# The .10 source adds task acceptance (840ced1a) and the scrubbed Git
+# environment (37c0cd53), and replaces the design/JIT path (08a4b004, 8aa2640e).
+_FOLLOWON_STARTUP_DELTA = {
+    "CLI": {
+        "added": ["stateframe.engine.kernel_task_acceptance", "stateframe.task_acceptance_host"],
+        "missing": [],
+    },
+    "engine": {
+        "added": ["kernel_design_clauses", "kernel_empty_tree", "kernel_git_env"],
+        "missing": ["kernel_design_call", "kernel_jit_clauses"],
+    },
+}
+# The older profile additionally resolves TestMaker's design clauses in the CLI.
+_HISTORICAL_PROFILE_FOLLOWON_DELTA = {
+    **_FOLLOWON_STARTUP_DELTA,
+    "CLI": {
+        "added": sorted([*_FOLLOWON_STARTUP_DELTA["CLI"]["added"],
+                         "stateframe.engine.kernel_design_clauses"]),
+        "missing": ["stateframe.engine.kernel_jit_clauses"],
+    },
+}
+_STARTUP_TASK = "Inspect sample.py."
+
+
+def _module_delta(earlier, later):
+    return {
+        process: {"added": sorted(set(later[process]) - set(before)),
+                  "missing": sorted(set(before) - set(later[process]))}
+        for process, before in earlier.items() if later[process] != before
+    }
+
+
+def _startup_inventory(source, name, mode, profile, reference, scripted_startup, startup_script, tmp_path):
+    parent = tmp_path / f"{name}-parent.txt"
+    child = tmp_path / f"{name}-child.txt"
+    launcher = CLI_CAPTURE.format(parent_path=str(parent),
+                                  child_code=MODULE_CAPTURE.format(child_path=str(child)))
+    before = len(startup_script.request_bytes)
+    run = scripted_startup(source, name, mode, launcher=("-c", launcher), task=_STARTUP_TASK,
+                           profile_reference=reference, profile=profile)
+    inbound = startup_script.request_bytes[before:]
+    assert len(inbound) == 1, name
+    _assert_wire_equal(inbound, _wire(run), step=f"{name}: archived startup request")
+    provider = run / "provider"
+    provider.mkdir()
+    (provider / "0001.request.json").write_bytes(inbound[0])
+    spec = json.loads((run / "spec.json").read_bytes())
+    assert Path(spec["engine_dir"]).resolve() == (source / "src/stateframe/engine").resolve()
+    [send] = [json.loads(row) for row in (run / "sends.jsonl").read_bytes().splitlines()]
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert send["send"] == summary["provider_sends"] == 1
+    assert send["request_sha256"] == hashlib.sha256(inbound[0]).hexdigest()
+    assert (summary["engine_result"], summary["exit_code"]) == ("RESPONSE_BUDGET_EXHAUSTED", 1)
+    assert summary["tests_before"]["passed"] is True and summary["files_changed"] == []
+    assert (spec.get("send1_wave4") is True) == (mode == "on"), name
+    assert (run / "parent-start.json").is_file() == (mode == "on"), name
+    result = {"CLI": parent.read_text().splitlines(), "engine": child.read_text().splitlines()}
+    assert "stateframe.cli" in result["CLI"] and "kernel_final_wire_allocation" in result["engine"]
+    if mode != "on":
+        pilot_modules = {module for delta in _WAVE4_ENABLED_DELTA.values() for module in delta["added"]}
+        assert all(pilot_modules.isdisjoint(entries) for entries in result.values()), (name, result)
+    return result, inbound
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("mode", [None, "off"], ids=["unset", "off"])
 def test_disabled_cli_startup_module_set_matches_release(
     release_tree, scripted_startup, startup_script, tmp_path, tmp_path_factory, mode,
 ):
-    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
-    shared = _shared_profile(release_tree, public, tmp_path / "startup-shared-profile.json")
-    pilot_modules = {
-        name for delta in _WAVE4_ENABLED_DELTA.values() for name in delta["added"]
-    }
-    task = "Inspect sample.py."
-
-    def modules(source, name, value, profile):
-        parent = tmp_path / f"{name}-parent.txt"
-        child = tmp_path / f"{name}-child.txt"
-        launcher = CLI_CAPTURE.format(parent_path=str(parent),
-                                      child_code=MODULE_CAPTURE.format(child_path=str(child)))
-        before = len(startup_script.request_bytes)
-        run = scripted_startup(source, name, value, launcher=("-c", launcher), task=task,
-                               profile_reference=release_tree, profile=profile)
-        inbound = startup_script.request_bytes[before:]
-        assert len(inbound) == 1, name
-        _assert_wire_equal(inbound, _wire(run), step=f"{name}: archived startup request")
-        provider = run / "provider"
-        provider.mkdir()
-        (provider / "0001.request.json").write_bytes(inbound[0])
-        spec = json.loads((run / "spec.json").read_bytes())
-        assert Path(spec["engine_dir"]).resolve() == (source / "src/stateframe/engine").resolve()
-        [send] = [json.loads(row) for row in (run / "sends.jsonl").read_bytes().splitlines()]
-        summary = json.loads((run / "summary.json").read_bytes())
-        assert send["send"] == summary["provider_sends"] == 1
-        assert send["request_sha256"] == hashlib.sha256(inbound[0]).hexdigest()
-        assert (summary["engine_result"], summary["exit_code"]) == ("RESPONSE_BUDGET_EXHAUSTED", 1)
-        assert summary["tests_before"]["passed"] is True and summary["files_changed"] == []
-        assert (spec.get("send1_wave4") is True) == (value == "on"), name
-        assert (run / "parent-start.json").is_file() == (value == "on"), name
-        result = {"CLI": parent.read_text().splitlines(), "engine": child.read_text().splitlines()}
-        assert "stateframe.cli" in result["CLI"] and "kernel_final_wire_allocation" in result["engine"]
-        if value != "on":
-            assert all(pilot_modules.isdisjoint(entries) for entries in result.values()), (name, result)
-        return result, inbound
-
+    historical = pinned_tree(HISTORICAL_REVISION, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    shared = write_shared_profile(historical, tmp_path / "startup-shared-profile.json",
+                                  release_tree, adjacent, ROOT)
     inventories = {}
     wires = {}
     failures = {}
     for name, tree, value, profile in (
-        ("historical", release_tree, mode, release_tree / PROFILE),
-        ("historical-shared", release_tree, mode, shared),
-        ("public", public, mode, shared),
-        ("public-enabled", public, "on", shared),
+        ("historical", historical, mode, historical / PROFILE),
+        ("historical-shared", historical, mode, shared),
+        ("public", release_tree, mode, shared),
+        ("public-enabled", release_tree, "on", shared),
+        ("adjacent", adjacent, mode, shared),
+        ("adjacent-enabled", adjacent, "on", shared),
         ("current", ROOT, mode, shared),
         ("current-enabled", ROOT, "on", shared),
     ):
         try:
-            inventories[name], wires[name] = modules(tree, name, value, profile)
+            inventories[name], wires[name] = _startup_inventory(
+                tree, name, value, profile, historical, scripted_startup, startup_script, tmp_path,
+            )
         except (AssertionError, OSError, pytest.fail.Exception) as error:
             failures[name] = str(error)
     assert not failures, json.dumps(failures, indent=2)
 
-    def differences(earlier, later):
-        return {
-            process: {"added": sorted(set(later[process]) - set(modules_before)),
-                      "missing": sorted(set(modules_before) - set(later[process]))}
-            for process, modules_before in earlier.items() if later[process] != modules_before
-        }
-
-    comparisons = {
-        "historical-profile": differences(inventories["historical"], inventories["historical-shared"]),
-        "historical-to-public": differences(inventories["historical-shared"], inventories["public"]),
-        "public-to-current": differences(inventories["public"], inventories["current"]),
-        "historical-to-current": differences(inventories["historical"], inventories["current"]),
-        "public-enabled-to-current-enabled": differences(inventories["public-enabled"],
-                                                         inventories["current-enabled"]),
-        "public-enabled-delta": differences(inventories["public"], inventories["public-enabled"]),
-        "current-enabled-delta": differences(inventories["current"], inventories["current-enabled"]),
+    pairs = {
+        ("historical", "historical-shared"): {},
+        ("historical-shared", "public"): _HISTORICAL_STARTUP_DELTA,
+        ("public", "adjacent"): _ADJACENT_STARTUP_DELTA,
+        ("public-enabled", "adjacent-enabled"): _ADJACENT_STARTUP_DELTA,
+        ("adjacent", "current"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
+        ("adjacent-enabled", "current-enabled"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
+        ("public", "public-enabled"): _WAVE4_ENABLED_DELTA,
+        ("adjacent", "adjacent-enabled"): _WAVE4_ENABLED_DELTA,
+        ("current", "current-enabled"): _WAVE4_ENABLED_DELTA,
     }
+    comparisons = {f"{a}/{b}": _module_delta(inventories[a], inventories[b]) for a, b in pairs}
+    comparisons["historical/current"] = _module_delta(inventories["historical"], inventories["current"])
     (tmp_path / "startup-inventory.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
+    assert {f"{a}/{b}": comparisons[f"{a}/{b}"] for a, b in pairs} == {
+        f"{a}/{b}": expected for (a, b), expected in pairs.items()
+    }, comparisons
+
     _assert_wire_equal(wires["historical"], wires["historical-shared"], step="historical original/shared profile")
-    _assert_wire_equal(wires["public"], wires["public-enabled"], step="public disabled/enabled startup")
-    _assert_wire_equal(wires["current"], wires["current-enabled"], step="current disabled/enabled startup")
-    projected = [expected_current_request(body, task) for body in wires["public"]]
-    _assert_wire_equal(projected, wires["current"], step="signed public/current startup")
-    expected = {
-        "historical-profile": {},
-        "historical-to-public": _HISTORICAL_STARTUP_DELTA,
-        "public-to-current": _ADJACENT_STARTUP_DELTA,
-        "public-enabled-to-current-enabled": _ADJACENT_STARTUP_DELTA,
-        "public-enabled-delta": _WAVE4_ENABLED_DELTA,
-        "current-enabled-delta": _WAVE4_ENABLED_DELTA,
-    }
-    assert {name: comparisons[name] for name in expected} == expected, comparisons
+    for name in ("public", "adjacent", "current"):
+        _assert_wire_equal(wires[name], wires[f"{name}-enabled"], step=f"{name} disabled/enabled startup")
+    projected = [expected_current_request(body, _STARTUP_TASK) for body in wires["public"]]
+    assert projected != wires["public"]
+    _assert_wire_equal(projected, wires["adjacent"], step="signed public .8/frozen .9 startup")
+    _assert_wire_equal(wires["adjacent"], wires["current"], step="frozen .9/current .10 startup")
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize("mode", [None, "off"], ids=["unset", "off"])
+def test_disabled_cli_startup_module_set_with_release_profile(
+    release_tree, scripted_startup, startup_script, tmp_path, tmp_path_factory, mode,
+):
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    inventories = {}
+    wires = {}
+    for name, tree in (("release", release_tree), ("adjacent", adjacent), ("current", ROOT)):
+        inventories[name], wires[name] = _startup_inventory(
+            tree, name, mode, None, release_tree, scripted_startup, startup_script, tmp_path,
+        )
+    assert _module_delta(inventories["release"], inventories["adjacent"]) == _ADJACENT_STARTUP_DELTA
+    assert _module_delta(inventories["adjacent"], inventories["current"]) == _FOLLOWON_STARTUP_DELTA
+    projected = [expected_current_request(body, _STARTUP_TASK, allow_check_receipt_prefix=True)
+                 for body in wires["release"]]
+    assert projected != wires["release"]
+    _assert_wire_equal(projected, wires["adjacent"], step="release profile signed .8/frozen .9 startup")
+    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile frozen .9/current .10 startup")
+
+
+def test_release_profile_notice_projection_keeps_receipt_and_tail_bytes():
+    receipt = "Receipt " + "b" * 20 + " records test_subprocess_completed/PASS for sha256:" + "a" * 64
+    receipt += "; cite this receipt for that observation, not as proof of other requirements.\n\n"
+    menu = ("[host] Available now: done().\n"
+            "[host] Calling done now captures and submits the current candidate, then ends the run. "
+            "Readiness, certification, evidence currency, open items, counterexamples, coverage, and catalog status "
+            "are recorded as labels for the grader.")
+    contract = f"\n\n[contract] ASK_ONE: goal={_STARTUP_TASK}; done=target exists: sample.py; assumption=previous"
+    host = menu + contract
+    message = {"role": "user", "content": receipt + host}
+    quoted = {"role": "user", "content": "Unrelated user text.\n\n" + receipt + host}
+    tool = {"role": "tool", "content": receipt + host}
+    wrong_receipt = {"role": "user", "content": receipt.replace("/PASS", "/FAIL") + host}
+
+    def encode(*messages):
+        return json.dumps({"model": "scripted", "messages": messages, "seed": 71}).encode("utf-8")
+
+    raw = encode(message, quoted, tool, wrong_receipt)
+    expected = encode({**message, "content": receipt + host.replace(_STARTUP_TASK, "the task above")},
+                      quoted, tool, wrong_receipt)
+    assert expected_current_request(raw, _STARTUP_TASK) == raw
+    assert expected_current_request(raw, _STARTUP_TASK, allow_check_receipt_prefix=True) == expected
+
+    for changed in (
+        raw.replace(b"Receipt " + b"b" * 20, b"Receipt " + b"9" * 20, 1),
+        raw.replace(b"assumption=previous", b"assumption=altered", 1),
+    ):
+        projected = expected_current_request(changed, _STARTUP_TASK, allow_check_receipt_prefix=True)
+        with pytest.raises(pytest.fail.Exception, match="receipt-bearing notice"):
+            _assert_wire_equal([expected], [projected], step="receipt-bearing notice")
+
+    for unrelated in (
+        menu + "\n\nUnrelated paragraph quoting the contract below." + contract,
+        menu + contract.replace("ASK_ONE", "INVENTED_VERDICT"),
+        menu + contract.replace(_STARTUP_TASK, "Unrelated task") + contract,
+    ):
+        unrelated_wire = encode({"role": "user", "content": receipt + unrelated})
+        assert expected_current_request(unrelated_wire, _STARTUP_TASK, allow_check_receipt_prefix=True) == unrelated_wire
+
+    with pytest.raises(AssertionError, match="ambiguous host notices"):
+        expected_current_request(encode(message, message), _STARTUP_TASK, allow_check_receipt_prefix=True)
 
 
 def _allocation_digest_at_prefit_limit(document, journal_digest, *, initial, frozen,
                                        require_prefit_limit):
     from kernel_frame_request_allocation import (
-        canonical_allocation_bytes, frame_request_allocation_digest,
+        canonical_allocation_bytes,
+        frame_request_allocation_digest,
     )
 
     payload = dict(document)
@@ -384,7 +479,8 @@ def _allocation_digest_at_prefit_limit(document, journal_digest, *, initial, fro
 
 def test_allocation_byte_ceiling_alignment_requires_verified_input():
     from kernel_frame_request_allocation import (
-        canonical_allocation_bytes, frame_request_allocation_digest,
+        canonical_allocation_bytes,
+        frame_request_allocation_digest,
     )
 
     def document(limit):
@@ -468,20 +564,51 @@ def qualification_records(run, allocations_path, *, require_prefit_limit):
 
 
 @pytest.mark.host_sandbox
-def test_disabled_qualification_and_receipts_match_release(
+def test_disabled_qualification_and_receipts_match_release(release_tree, scripted_startup, tmp_path):
+    def capture(source, label, *, stable_tool_head, final_cache_layout):
+        allocations = tmp_path / f"{label}-allocations.jsonl"
+        launcher = QUALIFICATION_SETUP + CLI_CAPTURE.format(
+            parent_path=str(tmp_path / f"{label}-modules.txt"),
+            child_code=ALLOCATION_CAPTURE.format(path=str(allocations), project_task=None),
+        )
+        run = scripted_startup(source, "qualification", "off", launcher=("-c", launcher), turns=2,
+                               task="the task above", profile_reference=release_tree,
+                               extra_env={"STATEFRAME_STABLE_TOOL_HEAD": stable_tool_head,
+                                          "STATEFRAME_FINAL_CACHE_LAYOUT": final_cache_layout})
+        # The 0.12.8 release and the current engine both freeze the byte ceiling above the pre-fit
+        # limit, so the digest is aligned at the pre-fit limit on both sides.
+        return run, qualification_records(run, allocations, require_prefit_limit=False)
+
+    run, release = capture(release_tree, "release", stable_tool_head="on", final_cache_layout="on")
+    release_run = tmp_path / "release"
+    run.rename(release_run)
+    current_run, current = capture(ROOT, "current", stable_tool_head="on", final_cache_layout="on")
+    assert current == release
+    release_wire = sorted((release_run / "wire").glob("*.request.json"))
+    current_wire = sorted((current_run / "wire").glob("*.request.json"))
+    assert [path.name for path in release_wire] == [path.name for path in current_wire]
+    assert len(release_wire) == 2
+    for expected, actual in zip(release_wire, current_wire, strict=True):
+        assert actual.read_bytes() == expected.read_bytes(), actual.name
+
+
+@pytest.mark.host_sandbox
+def test_disabled_qualification_and_receipts_match_historical_and_adjacent_releases(
     release_tree, scripted_startup, tmp_path, tmp_path_factory,
 ):
-    published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
-    shared = _shared_profile(release_tree, published, tmp_path / "shared-profile.json")
+    historical = pinned_tree(HISTORICAL_REVISION, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    shared = _shared_profile(historical, release_tree, tmp_path / "shared-profile.json")
     task = "Inspect the sample."
     steps = [{"tool": "read", "arguments": {"path": "sample.py"}, "repeat": True}]
     traces = {}
     with _provider(steps, tmp_path / "provider", slot=LEGACY_SLOT) as (script, raw, endpoint, reset):
         for label, tree, profile in (
-            ("historical", release_tree, release_tree / PROFILE),
-            ("historical-shared", release_tree, shared),
-            ("public", published, shared),
-            ("public-projected", published, shared),
+            ("historical", historical, historical / PROFILE),
+            ("historical-shared", historical, shared),
+            ("public", release_tree, shared),
+            ("public-projected", release_tree, shared),
+            ("adjacent", adjacent, shared),
             ("current", ROOT, shared),
         ):
             # The original scripted startup advertised capacity through /props alone.
@@ -496,7 +623,7 @@ def test_disabled_qualification_and_receipts_match_release(
             )
             run = scripted_startup(
                 tree, "qualification", "off", launcher=("-c", launcher), turns=2,
-                task=task, profile_reference=release_tree, profile=profile, provider_endpoint=endpoint,
+                task=task, profile_reference=historical, profile=profile, provider_endpoint=endpoint,
                 extra_env={"STATEFRAME_STABLE_TOOL_HEAD": "on", "STATEFRAME_FINAL_CACHE_LAYOUT": "on"},
             )
             script.assert_consumed()
@@ -504,7 +631,7 @@ def test_disabled_qualification_and_receipts_match_release(
             assert [path.name for path in sorted((run / "wire").glob("*.request.json"))] == [
                 "0001.request.json", "0002.request.json"]
             _assert_wire_equal(raw, _wire(run), step=f"{label} archived wire")
-            records = qualification_records(run, allocations, require_prefit_limit=tree == ROOT)
+            records = qualification_records(run, allocations, require_prefit_limit=tree == adjacent)
             traces[label] = list(raw), records
             (tmp_path / f"{label}-qualification.json").write_bytes(records)
             run.rename(tmp_path / label)
@@ -514,12 +641,15 @@ def test_disabled_qualification_and_receipts_match_release(
     assert historical_records == traces["historical-shared"][1]
     public_wire, _ = traces["public"]
     projected_wire, projected_records = traces["public-projected"]
+    adjacent_wire, adjacent_records = traces["adjacent"]
     current_wire, current_records = traces["current"]
     expected_wire = [expected_current_request(body, task) for body in public_wire]
     assert expected_wire[0] != public_wire[0] and expected_wire[1] == public_wire[1]
     _assert_wire_equal(expected_wire, projected_wire, step="0.12.8 authorized task wording")
-    _assert_wire_equal(projected_wire, current_wire, step="0.12.8 projected/current shared profile")
-    assert current_records == projected_records
+    _assert_wire_equal(projected_wire, adjacent_wire, step="0.12.8 projected/0.12.9 shared profile")
+    assert adjacent_records == projected_records
+    _assert_wire_equal(adjacent_wire, current_wire, step="0.12.9/0.12.10 shared profile")
+    assert current_records == adjacent_records
     receipt_kinds = {"action_receipt", "action_receipt_amended", "native_batch_call_receipt"}
     assert ([row for row in json.loads(historical_records) if row["kind"] in receipt_kinds]
             == [row for row in json.loads(current_records) if row["kind"] in receipt_kinds])

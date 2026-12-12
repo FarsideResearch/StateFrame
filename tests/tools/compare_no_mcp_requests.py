@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 from _hero_profile import historical_profile_args  # noqa: E402
 from _timeouts import scaled  # noqa: E402
+from engine_run import run_monitored
 from stateframe.request_records import list_request_records, read_request_record  # noqa: E402
 
 
@@ -705,8 +706,10 @@ def capture(tree: Path, python: str, launcher: Path, script: Path,
             "--test-cmd", "python -m unittest discover -s tests -q", "--max-turns", "32",
             "--no-run-env", "--quiet", *profile_args,
             *(("--runner-kind", "pytest", "--protect-tests", "all") if legacy_mode else ())]
-        result = subprocess.run(command, cwd=tree, env=environment, capture_output=True,
-                                text=True, timeout=scaled(300), check=False)
+        # Progress-based wait (idle window follows run-dir progress and host load), never a fixed
+        # wall: a healthy scripted run under gate load can outlast any fixed timeout.
+        result = run_monitored(command, cwd=tree, env=environment, run_dir=run_dir,
+                               expected_seconds=scaled(300), step="capture", check=False)
         # The comparison is about request bytes, so a run whose checks fail still counts;
         # only a run that never wrote its summary or requests is a capture failure.
         names = list_request_records(run_dir)

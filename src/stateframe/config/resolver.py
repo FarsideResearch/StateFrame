@@ -75,12 +75,18 @@ class _RetiredFileSetting:
     old_env = old_cli = ()
 
 
+_SPEED_SECTION = _SECTIONS.index("speed") + 1
 _RETIRED_FILE_SETTINGS = {entry.key: entry for entry in (
     _RetiredFileSetting("spec_obligations", _SECTIONS.index("checks") + 1, "bool", (True, False)),
     _RetiredFileSetting("estimate_planning_evidence_value", _SECTIONS.index("experimental") + 1,
                         "bool", (True, False)),
     _RetiredFileSetting("plan_observation_reasoning_budget_tokens", _SECTIONS.index("model") + 1,
                         "int", {"min": -1}),
+    *(_RetiredFileSetting(key, _SPEED_SECTION, "enum", ("off", "on")) for key in
+      ("design_call", "jit_clauses", "jit_coverage", "jit_untouched")),
+    _RetiredFileSetting("design_call_prompt", _SPEED_SECTION, "str", ()),
+    _RetiredFileSetting("jit_clauses_bytes", _SPEED_SECTION, "int", ()),
+    _RetiredFileSetting("jit_clauses_timing", _SPEED_SECTION, "enum", ("after", "before")),
 )}
 
 _MAX_FILE_BYTES = 1024 * 1024
@@ -154,6 +160,9 @@ REASONING_BUDGET_SETTINGS: dict[str, tuple[str, int | None]] = {
     "public_identifier_slot_reasoning_budget_tokens": ("REACT_PUBLIC_IDENTIFIER_SLOT_REASONING_BUDGET_TOKENS", None),
     "long_horizon_reasoning_budget_tokens": ("REACT_LONG_HORIZON_REASONING_BUDGET_TOKENS", -1),
 }
+# Accepted for compatibility: the design call it tuned no longer exists, so a set value changes nothing.
+_NO_EFFECT_BUDGET_KEY = "design_reasoning_budget_tokens"
+_no_effect_warned = False
 REASONING_BUDGET_CARRIERS = frozenset(env for env, _ in REASONING_BUDGET_SETTINGS.values())
 _PLAIN_BUDGET_KEY = "plain_reasoning_budget_tokens"
 
@@ -225,7 +234,20 @@ def resolve_reasoning_budget(flag: object, ambient: Mapping[str, str],
         else:
             if value != winner["value"]:
                 conflicts.append({"source": source, "value": value})
+    if winner is not None and key == _NO_EFFECT_BUDGET_KEY:
+        _warn_no_effect_budget()
     return {**(winner or {"source": "default", "value": default}), "conflicts": conflicts}
+
+
+def _warn_no_effect_budget() -> None:
+    """Print one deprecation line per process when the retired design budget is set."""
+    global _no_effect_warned
+    if _no_effect_warned:
+        return
+    _no_effect_warned = True
+    env = REASONING_BUDGET_SETTINGS[_NO_EFFECT_BUDGET_KEY][0]
+    print(f"{_NO_EFFECT_BUDGET_KEY} ({env}, --design-reasoning-budget-tokens) is deprecated: "
+          "the design call was removed, so this setting no longer affects any request.", file=sys.stderr)
 
 
 def resolve_reasoning_budgets(flags: Mapping[str, object], ambient: Mapping[str, str],

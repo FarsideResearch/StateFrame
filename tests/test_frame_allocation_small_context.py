@@ -95,8 +95,59 @@ def test_zero_line_reservation_cannot_invent_source_revision(tmp_path, source):
     assert plan["units"] == []
 
 
-def _assert_compact_deferred_wire(events, wire, prepared_tools, monkeypatch):
+def _wire_callable_names(body: dict) -> set[str]:
+    """Return this turn's callable tools under the stable tool head (0.12.2 intent).
+
+    The wire may list the run's full offerable tool set so the prompt head stays
+    cacheable; the callable menu is the subset named by the volatile-tail menu note.
+    A listed but uncallable tool is refused at dispatch (see test_stable_tool_head).
+    """
+    from kernel_stable_tool_head import NOTE_HEADER
+    listed = [tool["function"]["name"] for tool in body["tools"]]
+    notes = [line for message in body["messages"] if message.get("role") == "user"
+             for line in str(message.get("content") or "").split("\n")
+             if line.startswith(NOTE_HEADER)]
+    if not notes:
+        return set(listed)
+    assert len(notes) == 1, notes
+    def _names(text: str) -> set[str]:
+        return {name.strip() for name in text.split(".", 1)[0].split(",") if name.strip()}
+
+    callable_names = _names(notes[0].split("callable now:", 1)[1])
+    marker = "Temporarily unavailable under this turn's authority:"
+    assert marker in notes[0], notes[0]
+    unavailable = _names(notes[0].split(marker, 1)[1])
+    # On the wire means callable now or explicitly marked unavailable, never both.
+    assert not callable_names & unavailable, notes[0]
+    assert callable_names | unavailable == set(listed), (notes[0], listed)
+    return callable_names
+
+
+def _owner_protocol(body: dict) -> dict:
     from kernel_cache_layout_view import semantic_messages
+    messages = semantic_messages(body["messages"])
+    frame = next(row["content"] for row in messages if row["content"].startswith("[StateFrame]\n"))
+    return json.loads(frame.split("\n", 1)[1])["state"]["framefit5"]["owner_protocol"]
+
+
+def _admitted_actions(body: dict) -> set[str]:
+    admitted = set(_owner_protocol(body)["admitted_actions"])
+    assert "done" in admitted, admitted
+    return admitted
+
+
+def _without_prose(tools: list) -> list:
+    """Drop description text so a prose-fitted schema compares by its contract."""
+    def strip(value):
+        if isinstance(value, dict):
+            return {key: strip(item) for key, item in value.items() if key != "description"}
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        return value
+    return strip(tools)
+
+
+def _assert_compact_deferred_wire(events, wire, prepared_tools, monkeypatch):
     from kernel_capacity_retry import compact_tool_prose
     from kernel_request_diet import TEMPLATE_OVERHEAD_TOKENS
     from kernel_request_measurement import prompt_projection
@@ -112,10 +163,8 @@ def _assert_compact_deferred_wire(events, wire, prepared_tools, monkeypatch):
     assert counted == ready["measured_prompt_tokens"] <= ready["max_prompt_tokens"]
     assert len(wire) == ready["request_bytes"] <= ready["max_request_bytes"]
 
-    messages = semantic_messages(body["messages"])
-    frame = next(row["content"] for row in messages if row["content"].startswith("[StateFrame]\n"))
-    owner = json.loads(frame.split("\n", 1)[1])["state"]["framefit5"]["owner_protocol"]
-    assert set(owner["admitted_actions"]) == {tool["function"]["name"] for tool in body["tools"]}
+    owner = _owner_protocol(body)
+    assert set(owner["admitted_actions"]) == _wire_callable_names(body)
     assert "check_status=FAIL; freshness=FRESH" in owner["evidence_pin"]
     assert "assert 6 == 7" in owner["evidence_pin"]
     assert "model_decisions_remaining=1;" in owner["continuation_limits"]
@@ -172,18 +221,24 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
                     super().do_POST()
 
         endpoint.server.RequestHandlerClass = Handler
+        # No engine --timeout: the elapsed-time deadline expired on loaded hosts before
+        # the run wrote summary.json. Liveness is the monitor's no-progress watchdog.
         result = run_monitored(
             [sys.executable, "-B", "-m", "stateframe", "run", "--repo", str(repo),
              "--task", "Fix the bug in app.py.", "--profile", "r2hc3", "--endpoint", endpoint.url,
              "--model", "capacity-mock", "--run-dir", str(run), "--max-turns", "1",
              "--test-cmd", "python3 -m pytest -q tests/test_app.py", "--runner-kind", "pytest",
              "--test-python", sys.executable, "--target", "app.py", "--edit", "app.py",
-             "--shell", "off", "--no-project-hooks", "--no-instructions", "--timeout", "180",
-             "--quiet", "--json"], env=environment, cwd=ROOT, capture_output=True,
-            text=True, expected_seconds=scaled(240),
+             "--shell", "off", "--no-project-hooks", "--no-instructions",
+             "--quiet", "--json"], env=environment, cwd=ROOT, run_dir=run,
+            expected_seconds=scaled(240), step="small-context public run",
         )
         requests = tuple(endpoint.requests)
-    summary = json.loads((run / "summary.json").read_text())
+    summary_path = run / "summary.json"
+    assert summary_path.is_file(), (
+        f"engine exited {result.returncode} without summary.json\n"
+        f"stdout:\n{result.stdout[-6000:]}\nstderr:\n{result.stderr[-6000:]}")
+    summary = json.loads(summary_path.read_text())
     events = measurement_events(run)
     output = result.stdout + result.stderr + (run / "engine.log").read_text()
     assert "Traceback (most recent call last)" not in output, output[-12000:]
@@ -201,10 +256,19 @@ def test_small_context_public_run(tmp_path: Path, context: int, large_source: bo
         if large_source:
             _assert_compact_deferred_wire(events, requests[0], prepared_tools, monkeypatch)
         else:
-            assert json.loads(requests[0])["tools"] == prepared_tools
+            # Since 0.12.2 a 16K slot sends the prepared schemas with their prose
+            # fitted away; names, order and argument contracts are unchanged.
+            wire = json.loads(requests[0])
+            assert _without_prose(wire["tools"]) == _without_prose(prepared_tools)
+            assert _wire_callable_names(wire) == _admitted_actions(wire)
         if token_chars == 4 and not large_source:
-            assert any(row["kind"] == "frame_layout_reserve_released" for row in events), events[-10:]
-            assert any(row["kind"] == "final_cache_layout_failed_open" for row in events), events[-10:]
+            # The minimum frame now fits the 16K slot by final-wire fitting instead
+            # of releasing the layout reserve; prove the sent request was in budget.
+            ready = [row for row in events if row["kind"] == "request_budget_final_wire"
+                     and row.get("status") == "READY"]
+            assert ready, events[-10:]
+            assert ready[-1]["measured_prompt_tokens"] <= ready[-1]["max_prompt_tokens"]
+            assert len(requests[0]) == ready[-1]["request_bytes"] <= ready[-1]["max_request_bytes"]
     elif allocator == "off":
         assert not requests, summary
         terminal = summary["engine_terminal"]

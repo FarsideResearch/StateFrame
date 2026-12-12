@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _timeouts import scaled
 
 from stateframe import cli, contract, runner
 from tools import gen_config_catalog
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_configuration_catalog_and_reference_match_product_readers():
     result = subprocess.run(
         [sys.executable, "-I", str(ROOT / "tools/gen_config_catalog.py"), "--check"],
-        capture_output=True, text=True, check=False, timeout=90,
+        capture_output=True, text=True, check=False, timeout=scaled(90),
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

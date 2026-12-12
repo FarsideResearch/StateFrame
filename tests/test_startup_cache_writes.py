@@ -9,15 +9,15 @@ import subprocess
 import sys
 from threading import Event, Thread, current_thread
 
+import kernel_request_diet as diet
 import pytest
-
 from _child_env import child_env
 
-import kernel_request_diet as diet
-from stateframe import _child, profiles, runner, send1_probe_cache as probes, startup_cache_writes
+from stateframe import _child, profiles, runner, startup_cache_writes
+from stateframe import send1_probe_cache as probes
+from stateframe.endpoint import Endpoint
 from stateframe.engine import kernel_checkpoint as checkpoint
 from stateframe.engine.kernel_request_auth_identity import protected_home_identity
-from stateframe.endpoint import Endpoint
 from stateframe.scripted_endpoint import Script, serve
 
 
@@ -79,7 +79,7 @@ from kernel_request_diet import _read_exact_count, _strong_count_slot
 assert probes.lookup(probes.ENGINE_VERSION, 'interpreter') == {'version': [3, 13, 0]}
 directory = Path(os.environ['STATEFRAME_HOME']) / 'token-counts-v1'
 assert _read_exact_count(*_strong_count_slot(directory, 'identity', 'prompt', 'prompt')) == 7
-"""], capture_output=True, text=True, timeout=30, env=child_env())
+"""], check=False, capture_output=True, text=True, timeout=30, env=child_env())
     assert observed_next.returncode == 0, observed_next.stderr
 
 

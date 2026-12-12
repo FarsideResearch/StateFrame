@@ -17,6 +17,7 @@ from typing import Callable
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from engine_run import run_monitored
+from stateframe.engine.kernel_git_env import scrubbed_git_env
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,14 +87,16 @@ def _write_repo(repo: Path, files: dict[str, bytes]) -> None:
 
 
 def _git(repo: Path, *args: str) -> None:
-    completed = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+    # Inherited GIT_DIR/GIT_WORK_TREE (e.g. `git bisect run`) would redirect this into the enclosing repo.
+    completed = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False,
+                               env=scrubbed_git_env())
     if completed.returncode != 0:
         raise HarnessError(f"git {args[0]} failed in scenario repo: {completed.stderr.strip()}")
 
 
 def _engine_environment(switches: dict[str, str], *, source_root: Path | None = None) -> dict[str, str]:
     """Strip ambient engine switches, pin hash seed and home, then apply this scenario's switches."""
-    environment = {name: value for name, value in os.environ.items()
+    environment = {name: value for name, value in scrubbed_git_env().items()
                    if not name.startswith(("STATEFRAME_", "REACT_"))}
     environment.update({
         "PYTHONPATH": str((source_root or ROOT) / "src"),

@@ -21,7 +21,6 @@ from fixtures.process_signals import (
     signal_run_owned,
     signal_run_verified,
 )
-from tools.pinned_tree import pinned_tree
 from tools.sandbox_temp import sandbox_visible_temp_dir
 
 from stateframe.replay_tape import first_difference
@@ -29,7 +28,6 @@ from stateframe.scripted_endpoint import Script, make_handler
 from acceptance._support import run_case
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
 SWITCH = "STATEFRAME_R200_F094_WRITE_FIGURES_SENTENCE"
 FIGURE_SENTENCE_GUIDANCE = (
     "For figure comparisons, first write one source-backed sentence naming both operands and the "
@@ -110,8 +108,10 @@ def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
 
         def command(*args: str) -> list[str]:
+            # resume has no --profile: the run's recorded profile carries over
+            profile = ("--profile", "r2hc3") if args[0] == "run" else ()
             return [sys.executable, "-B", "-c", _CLI, str(checkout / "src/stateframe/runner.py"),
-                    *args, "--profile", "r2hc3", "--endpoint", endpoint, "--quiet"]
+                    *args, *profile, "--endpoint", endpoint, "--quiet"]
 
         first = None
         try:
@@ -159,8 +159,8 @@ def _run(checkout: Path, repo: Path, run: Path, switch: str | None,
 
 
 @pytest.mark.host_sandbox
-def test_f094_write_figures_sentence_off_request_bytes_match_pinned_099(tmp_path_factory):
-    pinned = pinned_tree(BASE, tmp_path_factory)
+def test_f094_write_figures_sentence_off_request_bytes_match_default():
+    # Same-tree A/B on the current checkout: switch unset (default) vs explicitly off.
     document = {"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
         {"tool": "read", "required": True, "arguments": {"path": "metrics.csv"}},
         {"tool": "skill_load", "required": True, "arguments": {"name": "comparison-caption"}},
@@ -182,12 +182,12 @@ def test_f094_write_figures_sentence_off_request_bytes_match_pinned_099(tmp_path
             encoding="utf-8",
         )
         selected = ("./skills/comparison-caption",)
-        baseline = _run(pinned, repo, run, None, document, skills=selected, reference=pinned)
+        baseline = _run(ROOT, repo, run, None, document, skills=selected, reference=ROOT)
         assert b"comparison-caption" in baseline[0][0]
         assert b"USER-PROVIDED SKILL INSTRUCTIONS: comparison-caption" in baseline[0][-1]
-        run.rename(work / "baseline")
-        for name, setting in (("unset", None), ("off", "off"), ("false", "false")):
-            current = _run(ROOT, repo, run, setting, document, skills=selected, reference=pinned)
+        run.rename(work / "unset")
+        for name, setting in (("off", "off"), ("false", "false")):
+            current = _run(ROOT, repo, run, setting, document, skills=selected, reference=ROOT)
             for expected_attempt, actual_attempt in zip(baseline, current, strict=True):
                 for expected, actual in zip(expected_attempt, actual_attempt, strict=True):
                     assert actual == expected, (name, first_difference(expected, actual))

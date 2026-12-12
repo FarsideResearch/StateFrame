@@ -45,6 +45,7 @@ from .engine.kernel_prompt_accounting import ProviderCost
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
 from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointModelListingError, _is_loopback
+from . import task_acceptance_host
 from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, repo_relative, widened_scope_paths
 from .engine import kernel_reason_log as _reason_log
 from .engine.kernel_custom_tools import CustomToolError, load_tool_files
@@ -1270,6 +1271,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_PLATEAU_STOP_WINDOW": (),  # whole number 1 to 1000, default 40
     "STATEFRAME_LENGTH_STOP_TAIL_CHARS": (),  # whole number 0 to 8000, default 2000
     "STATEFRAME_SCOPED_REQUIRED": ("off", "on"),
+    "STATEFRAME_TASK_ACCEPTANCE": ("off", "on"),  # host-verified acceptance for no-check tasks
     "STATEFRAME_BEST_CHECKPOINT": ("on", "off"),  # unsealed runs deliver the best clean capture, not the last
     "STATEFRAME_ENV_SEED": ("auto", "copy"),  # host-side run environment creation policy
     "STATEFRAME_ENV_SEED_MAX_GB": (),  # non-negative decimal GB; 0 disables seed eviction
@@ -1296,13 +1298,11 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_GIT_COMMIT": ("on", "off"),  # git_commit/git_branch tools; patch series per branch after the run
     "STATEFRAME_EDIT_SCOPE_WIDEN": ("on", "off"),  # scoped runs admit an edited product file outside the scope
     "STATEFRAME_REQUIREMENT_RECHECK": ("on", "off", "clauses", "clauses_diff"),  # once per run: task requirement check (clause modes: issue clauses, own diff, first green)
-    "STATEFRAME_JIT_UNTOUCHED": ("off", "on"),  # design clauses for untouched modules at green or done
     "STATEFRAME_TESTMAKER": ("off", "on"),  # generate test atoms for untouched clauses
     "STATEFRAME_TESTMAKER_CONSTRUCTION_CHECK": ("off", "on"),
     "STATEFRAME_TESTMAKER_FILTER": ("lenient", "strict"),
     "STATEFRAME_TESTMAKER_GROUNDING": ("on", "off"),
     "STATEFRAME_TESTMAKER_MAX_TOKENS": (),  # positive output token budget per generation request
-    "STATEFRAME_JIT_COVERAGE": ("off", "on"),
     "STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE": ("off", "on"),
     "STATEFRAME_REMAINING_SITES": ("off", "on", "wire"),  # wire: ticket-site panel via the final-wire carrier
     "STATEFRAME_REQUIREMENT_RECHECK_MIN_REMAINING_SHARE": (),  # fraction validated by the engine reader
@@ -1657,7 +1657,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
     if (configured.get("STATEFRAME_TESTMAKER") == "on" and "STATEFRAME_DECOMP_ATOMS" not in configured
             and (decoupled or configured.get("STATEFRAME_WITNESS_EXECUTION") != "off")
             and "STATEFRAME_DECOMP_ATOMS" in engine_switches(engine_dir)):
-        from .engine.kernel_jit_clauses import clause_texts
+        from .engine.kernel_design_clauses import clause_texts
 
         if task is None or clause_texts(task):
             chosen["STATEFRAME_DECOMP_ATOMS"] = "on"
@@ -2817,6 +2817,9 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if skill_catalog_guidance_omitted:
         environment[WRITE_FIGURES_SENTENCE_SWITCH] = "off"
         environment_sources[WRITE_FIGURES_SENTENCE_SWITCH] = "runner:skill-catalog-admission"
+    if task_acceptance_host.scope_switch(environment, environment_sources,
+                                         options.check_source, options.runner_kind):
+        task_acceptance_host.prepare(run, row)
     from .redaction import redact_url_userinfo
 
     provider_records = _provider_preflight_records(options)
@@ -6815,6 +6818,38 @@ def _deliver_run_exit(run: Path, work: workcopy.WorkCopy, spec: dict, options: R
     return diff_error
 
 
+def _settle_task_acceptance(run_dir: Path, spec: dict, work: workcopy.WorkCopy, options: RunOptions,
+                            digest: str, check_settings: dict[str, str] | None,
+                            execution_boundary: dict[str, object] | None,
+                            ) -> tuple[dict[str, object], dict[str, object]]:
+    """Host-verify a no-check run's acceptance items against the settled candidate.
+
+    command_ok items run only through run_test_cmd (the sandboxed generic check executor that
+    --check-cmd uses); a refused or unavailable sandbox fails the item, it never runs unsandboxed.
+    """
+    def run_command(command: str) -> dict[str, object]:
+        try:
+            parse_command(command, "generic")
+            result = run_test_cmd(command, work.copy, test_env=options.test_env,
+                                  python=_tests_python(options), deadline=options._deadline,
+                                  check_settings=check_settings,
+                                  test_python=_outer_test_python(options), runner_kind="generic",
+                                  capture_output=True, execution_boundary=execution_boundary,
+                                  **_check_tool_option(spec))
+        except (RunError, ValueError) as error:
+            return {"passed": False, "exit_code": None, "detail": f"unverified: {error}"[:300]}
+        return {"passed": result.get("passed") is True, "exit_code": result.get("exit_code"),
+                "detail": str(result.get("tail") or "")[-300:]}
+
+    changed = sorted(workcopy.changed_files(work))
+    after, summary = task_acceptance_host.settle(
+        run_dir, spec["public_row"], work.copy, changed, digest=digest,
+        current_digest=lambda: candidate_digest(work.copy), run_command=run_command)
+    return (after if after is not None else
+            {"command": "task acceptance", "exit_code": None, "passed": None,
+             "tail": task_acceptance_host.render(summary)}), summary
+
+
 def _check_summary(check: dict[str, object]) -> dict[str, object]:
     result = {key: check[key] for key in
               ("command", "exit_code", "passed", "candidate_sha256", "execution_boundary") if key in check}
@@ -6884,7 +6919,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         printer(f"starting file hint: {spec['public_row']['entry']['path']}; "
                 f"checks: {', '.join(spec['public_row']['public_check_paths'])}")
     else:
-        printer(f"starting file hint: {spec['public_row']['entry']['path']}; "
+        printer(f"starting file hint: {spec['public_row']['entry']['path'] or 'none (new work)'}; "
                 f"check: {options.test_cmd}")
     test_cmd = options.test_cmd or ("python -m pytest -q " + " ".join(
         shlex.quote(p) for p in spec["public_row"]["public_check_paths"])) \
@@ -6979,6 +7014,10 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     candidate_file_digests = None
     authored_tests = {}
     after = {"command": test_cmd, "exit_code": None, "passed": None, "tail": "checks not run"}
+
+    acceptance_active = (spec["environment"].get(task_acceptance_host.acceptance.SWITCH) == "on"
+                         and task_acceptance_host.applies(options.check_source, options.runner_kind))
+    acceptance_state: dict[str, object] = {}
 
     def settle(engine_terminal: dict, selected: dict[str, bytes | None] | None,
                selection_error: str | None) -> None:
@@ -7085,6 +7124,10 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                     candidate_error = CANDIDATE_CHECKS_STALE_ERROR
             except KeyboardInterrupt:
                 cancelled = True
+        if (digest and not cancelled and child_exit not in {None, 124} and test_cmd is None
+                and acceptance_active and not candidate_error):
+            after, acceptance_state["summary"] = _settle_task_acceptance(
+                run_dir, spec, work, options, digest, check_settings, execution_boundary)
 
     refused = None
     diff_export_error = None
@@ -7183,7 +7226,10 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         "tests_before": _check_summary(before),
         "tests_after": _check_summary(after),
         "runner_kind": spec.get("runner_kind", "pytest"),
-        "check_source": options.check_source,
+        "check_source": task_acceptance_host.SOURCE if acceptance_active else options.check_source,
+        **({"acceptance": acceptance_state.get("summary") or {"host_total": 0, "host_passed": 0,
+                                                              "attested": 0, "items": []}}
+           if acceptance_active else {}),
         **({"test_lock_note": spec["public_row"]["test_lock_note"]}
            if "test_lock_note" in spec["public_row"] else {}),
         "protect_tests": spec.get("protect_tests", "all"),

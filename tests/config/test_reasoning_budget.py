@@ -196,8 +196,6 @@ def _budget_request_role(body):
         prompt = body["messages"][0]["content"]
         if "BIND_QUANTITY" in prompt and body.get("response_format") == {"type": "json_object"}:
             return "bind_quantity"
-        if "For each numbered clause of the task, write the design" in prompt:
-            return "design"
     raise AssertionError(f"Unexpected budget test request: {tools}")
 
 
@@ -247,7 +245,7 @@ def _field_bytes(requests):
 
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("configured", [
-    "default", "solver", "design", "spec", "bind_quantity",
+    "default", "solver", "spec", "witness", "bind_quantity",
     "witness_before_green", "witness_after_green",
 ])
 def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
@@ -268,10 +266,10 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "stateframe-home"))
     before_green = configured == "witness_before_green"
-    after_green = configured == "witness_after_green"
+    after_green = configured in ("witness", "witness_after_green")
     configured_role = "witness" if before_green or after_green else configured
     budget_key = KEY if configured_role == "solver" else f"{configured_role}_reasoning_budget_tokens"
-    switches = {"STATEFRAME_DESIGN_CALL": "on", "STATEFRAME_BIND_QUANTITY": "on"}
+    switches = {"STATEFRAME_BIND_QUANTITY": "on"}
     profile = _profile(tmp_path / "profile.json", **switches)
     requirements = ("Return retry delays as whole milliseconds (1000 milliseconds per second).", "Reject negative delays with ValueError.")
     public_tests = (
@@ -307,11 +305,12 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
         max_turns=2 if after_green else 1,
         cli_args=("--profile", str(profile), "--check", "tests/test_retry.py", "--no-run-environment", "--slot", "0"),
     )
-    default_values = {"design": 4096, "spec": None, "witness": None, "solver": 4096, "bind_quantity": 1024}
+    default_values = {"spec": None, "witness": None, "solver": 4096, "bind_quantity": 1024}
     if configured != "default":
         config = home / ".config/stateframe/config.toml"
         config.parent.mkdir(parents=True)
-        budget = 768
+        # Check explicit zero on a real witness request alongside the 768-token timing cases.
+        budget = 0 if configured == "witness" else 768
         config.write_text(f"[model]\n{budget_key} = {budget}\n")
         config.chmod(0o600)
     trace = enginecheck.run(scenario, tmp_path / "current")
@@ -336,7 +335,6 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
                    and event["selectors"] == ["tests/test_retry.py"]
                    for event in trace.events[:authoring_start])
     assert sorted(kinds) == sorted(expected_roles)
-    assert any(event["kind"] == "design_call" and not event["cached"] for event in trace.events)
     actual_fields = _field_bytes(current_bytes)
     for role, body, field in zip(kinds, current_json, actual_fields, strict=True):
         expected = expected_values[role]
@@ -349,11 +347,11 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
     if configured == "default":
         from dataclasses import replace
 
-        baseline_root = pinned_tree("c1a2161d", tmp_path_factory)
+        baseline_root = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
         # The historical engine only accepts switches present in its own profile.
         base_profile = _profile(tmp_path / "base.json", tree=baseline_root, **switches)
         base_args = tuple(str(base_profile) if arg == str(profile) else arg for arg in scenario.cli_args)
-        # Isolate the historical arm from the current arm's populated design cache.
+        # Isolate the historical arm from the current arm's populated cache.
         monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "baseline-stateframe-home"))
         baseline = enginecheck.run(replace(scenario, cli_args=base_args), tmp_path / "baseline",
                                    source_root=baseline_root)
@@ -438,7 +436,6 @@ def _budget_wire_cases():
 
     import kernel_bind_quantity
     import kernel_decide2
-    import kernel_design_call
     import kernel_measurement
     import kernel_plain_host
     import kernel_plain_loop
@@ -462,7 +459,6 @@ def _budget_wire_cases():
     solver = {"max_tokens": 20_000}
     configure_reasoning_budget(solver)
     save_case("solver", solver)
-    save_case("design", kernel_design_call.build_body("design", 16_000))
     save_case("bind_quantity", kernel_bind_quantity.build_request_body({}, model="scripted"))
 
     request = kernel_decide2.DecisionRequest(
@@ -559,7 +555,7 @@ def _probe_wire(root, **settings):
 
 @pytest.fixture(scope="module")
 def baseline_budget_wire(tmp_path_factory):
-    return _probe_wire(pinned_tree("c1a2161d", tmp_path_factory))
+    return _probe_wire(pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory))
 
 
 def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
@@ -569,7 +565,6 @@ def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
     assert fields(_probe_wire(ROOT)) == fields(baseline_budget_wire)
     configured = _probe_wire(ROOT, **{ENV: "1024"})
     assert fields(configured) == {**fields(baseline_budget_wire), "solver": b'"reasoning_budget_tokens": 1024'}
-    assert configured["design"][KEY] == 4096
     assert configured["bind_quantity"][KEY] == 1024
     assert configured["decide2_micro"][KEY] == 0
     assert configured["decide2_micro"]["chat_template_kwargs"]["enable_thinking"] is False
@@ -581,7 +576,7 @@ def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
 
 
 @pytest.mark.parametrize("call", [
-    "design", "decide2_micro", "decide2_work", "bind_quantity", "spec", "witness",
+    "decide2_micro", "decide2_work", "bind_quantity", "spec", "witness",
     "public_review", "plain", "summary", "turtle", "public_identifier_slot",
     "self_plan",
     "long_horizon",
@@ -595,15 +590,3 @@ def test_side_overrides_only_its_wire_call(baseline_budget_wire, call):
     if call == "decide2_work":
         expected["work_64"] = 768
     assert {name: body.get(KEY) for name, body in actual.items()} == expected
-
-
-def test_design_cache_partitions_only_on_its_budget(monkeypatch):
-    import kernel_design_call
-
-    default = kernel_design_call.cache_key("issue", "tests", "model")
-    monkeypatch.setenv(ENV, "1024")
-    assert kernel_design_call.cache_key("issue", "tests", "model") == default
-    design_env, _ = REASONING_BUDGET_SETTINGS["design_reasoning_budget_tokens"]
-    monkeypatch.setenv(design_env, "2048")
-    assert kernel_design_call.cache_key("issue", "tests", "model") != default
-    assert kernel_design_call.build_body("prompt", 16_000)[KEY] == 2048

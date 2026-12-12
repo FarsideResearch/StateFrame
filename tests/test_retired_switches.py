@@ -116,3 +116,42 @@ def test_fresh_eyes_is_retired_not_refused(journal):
     assert detail["unknown_switches"] == []
     assert detail["retired_switches"] == [name]
     assert [kind for kind, _ in journal.rows] == ["retired_switch_ignored"]
+
+
+# Profiles and environments from before 0.12.8 may still set these never-acting switches; such a run
+# must go on (ignored with a journal row), not stop with HARNESS_CONTRACT before its first request.
+REMOVED_GAP_SWITCHES = (
+    "STATEFRAME_GAPS_FAILURE_CARDS",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE",
+    "STATEFRAME_GAPS_NAVIGATION",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE",
+)
+
+
+def test_removed_gap_switches_from_an_older_profile_are_ignored_not_refused(journal):
+    environment = dict.fromkeys(REMOVED_GAP_SWITCHES, "off")
+    detail = registry.unconsumed_stateframe_switches(environment)
+    assert detail["unknown_switches"] == []
+    assert detail["retired_switches"] == sorted(REMOVED_GAP_SWITCHES)
+    registry.enforce_stateframe_switch_registry(environment, journal=journal)
+    (kind, fields), = journal.rows
+    assert kind == "retired_switch_ignored"
+    assert fields["retired_switches"] == sorted(REMOVED_GAP_SWITCHES)
+
+
+def test_former_speed_settings_pass_preflight_without_registering_engine_readers(journal):
+    environment = {
+        "STATEFRAME_DESIGN_CALL": "on", "STATEFRAME_DESIGN_CALL_PROMPT": "old prompt",
+        "STATEFRAME_JIT_CLAUSES": "off", "STATEFRAME_JIT_CLAUSES_BYTES": "12000",
+        "STATEFRAME_JIT_CLAUSES_TIMING": "before", "STATEFRAME_JIT_COVERAGE": "on",
+        "STATEFRAME_JIT_UNTOUCHED": "off",
+    }
+    registered, _ = registry.release_stateframe_switches()
+    assert set(environment).isdisjoint(registered)
+    registry.enforce_stateframe_switch_registry(environment, journal=journal)
+    (kind, details), = journal.rows
+    assert kind == "retired_switch_ignored"
+    assert details["retired_switches"] == sorted(environment)
+    assert set(details["reasons"]) == set(environment)
+    assert "old prompt" not in str(details)

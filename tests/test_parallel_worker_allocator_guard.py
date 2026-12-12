@@ -21,7 +21,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +35,7 @@ sys.path.insert(0, str(_TEST_ROOT / "tests" / "fixtures" / "parallel"))
 from barrier_endpoint import BarrierEndpoint  # noqa: E402
 from e2e_support import install_startup_hook, start_cli, tool_step  # noqa: E402
 from _timeouts import scaled  # noqa: E402
+from engine_run import run_monitored  # noqa: E402
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -48,8 +48,11 @@ WINDOWS = ((1, 1000), (1001, 2000), (2001, 2100))
 # Scripted reads are cut into chunks that fit one read-tool page without a char clip (a 1,000-line
 # read clips near 11.5K chars and the continuation is then not scripted). Coverage still targets WINDOWS.
 READ_CHUNK_LINES = 500
-# Worker startup clones a run env (a full copy without reflink); scale with the suite load multiplier.
+# Worker startup clones a run env (a full copy without reflink). This is a no-progress idle
+# window on the run tree, not an elapsed-time limit; scale with the suite load multiplier.
 _WATCHDOG_SECONDS = scaled(90)
+# Bound for scripted endpoint holds: the monitored CLI run's own 900 s expectation.
+_HOLD_SECONDS = scaled(900)
 _AF_UNIX_PATH_MAX = 104  # Conservative sun_path size; includes the terminating NUL.
 _STARTUP_GATE_SOURCE = """from __future__ import annotations
 import os
@@ -109,11 +112,14 @@ def isolated_engine_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
     destination = tmp_path_factory.mktemp("allocator-guard-engine") / "venv"
     venv.EnvBuilder(system_site_packages=True).create(destination)
     python = destination / "bin" / "python"
-    installed = subprocess.run(
+    # The install was a fixed, unscaled 180 s wall that loaded hosts exceeded. Watch the
+    # venv tree and pip output instead: fail on no progress, not on elapsed time.
+    installed = run_monitored(
         [str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check",
          "--no-index", "--no-build-isolation", "--no-deps", "--no-input", "--force-reinstall",
          str(_TEST_ROOT)],
-        capture_output=True, text=True, timeout=180, check=False,
+        expected_seconds=scaled(180), step="allocator guard engine install",
+        watch_paths=(destination,),
     )
     assert installed.returncode == 0, installed.stdout + installed.stderr
     return python
@@ -232,6 +238,43 @@ def _wait_for_file(path: Path, timeout: float) -> bool:
     return True
 
 
+def _tree_progress(root: Path) -> tuple[int, int, int]:
+    """Summarize a run tree; any change is durable engine or worker progress."""
+    count = size = newest = 0
+    for current, _directories, files in os.walk(root):
+        for name in files:
+            try:
+                info = os.lstat(os.path.join(current, name))
+            except FileNotFoundError:
+                continue
+            count += 1
+            size += info.st_size
+            newest = max(newest, info.st_mtime_ns)
+    return count, size, newest
+
+
+def _wait_for_worker_requests(endpoint: BarrierEndpoint, process: object, run_dir: Path,
+                              *, count: int) -> bool:
+    """Wait for worker requests while the run keeps progressing.
+
+    Worker startup copies a run environment and can take minutes on a loaded host,
+    so elapsed time is not a liveness signal. Fail only when the CLI exits or the
+    run tree stops changing for a full scaled idle window.
+    """
+    last = _tree_progress(run_dir)
+    last_progress = time.monotonic()
+    while not endpoint.wait_for_requests(UNIT, count=count, timeout=0.5):
+        if process.poll() is not None:  # type: ignore[attr-defined]
+            return endpoint.wait_for_requests(UNIT, count=count, timeout=0)
+        current = _tree_progress(run_dir)
+        now = time.monotonic()
+        if current != last:
+            last, last_progress = current, now
+        elif now - last_progress >= _WATCHDOG_SECONDS:
+            return False
+    return True
+
+
 def _provision_source_slowly(destination: Path) -> None:
     """Publish the complete source fixture after engine startup reaches its gate."""
     temporary = destination.with_name(f".{destination.name}.provisioning")
@@ -278,7 +321,9 @@ def _run_allocator_case(
     endpoint = BarrierEndpoint(
         parent, {UNIT: _child_steps()}, slots=2,
         hold_subframe_request={UNIT: 1}, hold_parent_request=2,
-        barrier_timeout=_WATCHDOG_SECONDS,
+        # The test releases every hold once the worker is observed; liveness comes from the
+        # run-tree progress watch, so a hold may last as long as the monitored CLI run.
+        barrier_timeout=_HOLD_SECONDS,
     )
     with endpoint:
         provider_origin = endpoint.url.removesuffix("/v1")
@@ -296,10 +341,10 @@ def _run_allocator_case(
                 _provision_source_slowly(source_path)
                 Path(f"{gate}.ready").write_text("ready", encoding="ascii")
 
-            assert endpoint.wait_for_requests(UNIT, timeout=_WATCHDOG_SECONDS), (
+            assert _wait_for_worker_requests(endpoint, process, run_dir, count=1), (
                 "worker never reached its first provider request")
             endpoint.release_subframe(UNIT)
-            assert endpoint.wait_for_requests(UNIT, count=2, timeout=_WATCHDOG_SECONDS), (
+            assert _wait_for_worker_requests(endpoint, process, run_dir, count=2), (
                 "worker never sent the read result containing owned source bytes")
             endpoint.release_parent_request()
             returncode = process.wait(timeout=600)

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _timeouts import scaled
 from stateframe import cli, profiles, runner, workspace_start_snapshot as snapshot
 import test_checkpoint_b_resume_fidelity as checkpoint
 from test_workspace_state_oracle import scripted_provider
@@ -135,7 +136,8 @@ def test_cli_shell_creates_and_scans_60000_files_mid_run(tmp_path, cli_environme
         "from pathlib import Path\n"
         "def main():\n"
         "    output = Path('generated')\n    output.mkdir()\n"
-        "    for index in range(60000): (output / f'{index:05d}.txt').touch()\n"
+        "    for index in range(60000):\n"
+        "        (output / f'{index:05d}.txt').write_text('generated\\n', encoding='utf-8')\n"
         "    print('created=60000')\n"
         "if __name__ == '__main__': main()\n", encoding="utf-8")
     steps = [
@@ -150,7 +152,7 @@ def test_cli_shell_creates_and_scans_60000_files_mid_run(tmp_path, cli_environme
             "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
             "--profile", str(profile),
             "--no-run-env", "--shell-network", "none", "--no-git-tool",
-            "--max-turns", "6", "--timeout", "2400", "--quiet",
+            "--max-turns", "6", "--timeout", str(int(scaled(2400))), "--quiet",
         ])
         trace.script.assert_consumed()
     summary = json.loads((run / "summary.json").read_text())
@@ -158,6 +160,14 @@ def test_cli_shell_creates_and_scans_60000_files_mid_run(tmp_path, cli_environme
     assert generated.is_dir() and sum(1 for _ in generated.iterdir()) == 60_000
     assert any(b"created=60000" in body for _, body in trace.requests[1:])
     assert status == 0 and summary.get("engine_error_reason") is None, summary
+
+    acceptance = summary["acceptance"]
+    assert acceptance["host_total"] == acceptance["host_passed"] == 60_000
+    assert {
+        item["path"]
+        for item in acceptance["items"]
+        if item["verify"] == "host" and item["kind"] == "parses" and item["passed"] is True
+    } == {f"generated/{index:05d}.txt" for index in range(60_000)}
 
 
 def test_large_shell_receipt_entities_keep_order_and_deduplicate():

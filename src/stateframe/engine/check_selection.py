@@ -13,6 +13,10 @@ _ENGINE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_ENGINE))
 from kernel_safe_paths import safe_expanduser
 from build_test_path import resolve_build_test_path
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 from probes import react_repair as rr
 
 logger = logging.getLogger(__name__)
@@ -140,14 +144,14 @@ def overlay_fix_tests(root: pathlib.Path, d) -> int:
     mc = rr.REPOS["secondary"].parent
     ls = subprocess.run(["git", "-C", str(mc), "show", "--name-only", "--format=",
                          d["sha"], "--", "backend/tests/"],
-                        capture_output=True, text=True, timeout=60)
+                        capture_output=True, text=True, timeout=60, env=scrubbed_git_env())
     n = 0
     for relpath in ls.stdout.splitlines():
         relpath = relpath.strip()
         if not relpath:
             continue
         show = subprocess.run(["git", "-C", str(mc), "show", f"{d['sha']}:{relpath}"],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60, env=scrubbed_git_env())
         if show.returncode != 0:
             continue                      # deleted by the fix; nothing to overlay
         dest = root / pathlib.Path(relpath).relative_to("backend")
@@ -215,7 +219,7 @@ def fail_to_pass_ids(d) -> list[str]:
     mc = rr.REPOS["secondary"].parent
     diff = subprocess.run(["git", "-C", str(mc), "diff", f"{d['sha']}^", d["sha"],
                            "--", "backend/tests/"],
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, env=scrubbed_git_env())
     ids, cur_file = [], None
     for line in diff.stdout.splitlines():
         if line.startswith("+++ b/"):

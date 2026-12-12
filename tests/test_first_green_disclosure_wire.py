@@ -86,7 +86,7 @@ def test_wire_on_delivers_each_new_disclosure_once_to_solver(monkeypatch):
     assert fgd.decorate_test_result(runtime, GREEN) == GREEN
     assert fgd.decorate_test_result(runtime, GREEN) == GREEN  # Same revision.
 
-    assert _wire(runtime, "side", purpose="design_call") == BASE_WIRE
+    assert _wire(runtime, "side", purpose="self_plan") == BASE_WIRE
     assert [kind for kind, _ in runtime.journal.events] == [NAME]
     sent = _wire(runtime, "solver-1", purpose="TERMINAL_SUBMIT")
     assert sent.count(json.dumps(DISCLOSURE).encode()) == 1

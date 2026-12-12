@@ -117,7 +117,7 @@ def snapshot(workspace: Path, target: Path, *, check_stop: Callable[[], None]) -
 
 def _visible_tests(workspace: Path, row: Mapping[str, object]) -> str:
     """Reuse the starter inventory to keep solver-authored tests out of public evidence."""
-    from kernel_design_call import TESTS_BUDGET_BYTES, collect_tests
+    from kernel_public_tests import TESTS_BUDGET_BYTES, collect_tests
     from kernel_host_done_facts import _open_regular_nofollow
 
     originals = row.get("original_test_hashes")

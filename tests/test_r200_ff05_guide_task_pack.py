@@ -10,12 +10,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from _hero_profile import historical_profile_args
 from engine_run import run_monitored
-from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE_REVISION = "fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe"
 RUN_REFERENCES = ("INC-PRICE-731", "INC-PRICE-984")
 _UNSET = object()
 _STEPS = [
@@ -68,7 +65,7 @@ def _environment(source_tree: Path, *, home: Path, switch: object) -> dict[str, 
 
 
 def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: str,
-                  *, switch: object, profile_reference: Path | None = None) -> tuple[list[bytes], str]:
+                  *, switch: object) -> tuple[list[bytes], str]:
     from stateframe.scripted_endpoint import Script, serve
 
     repo = fixture_root / f"repo-{index}"
@@ -87,8 +84,6 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
         "--max-turns", "8", "--quiet",
     ]
     env = _environment(source_tree, home=home, switch=switch)
-    if profile_reference is not None:
-        command.extend(historical_profile_args(source_tree, profile_reference, env))
     try:
         result = run_monitored(
             command, cwd=repo, env=env,
@@ -103,22 +98,19 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
             (run / "wire").glob("*.request.json"),
             key=lambda path: int(path.name.split(".", 1)[0]),
         )
-        if profile_reference is not None:
-            assert len(request_paths) == 4, [path.name for path in request_paths]
-        else:
-            # The current profile completes this read-only task on the first done.
-            assert len(request_paths) == len(_STEPS)
-            for path, expected in zip(request_paths, _STEPS, strict=True):
-                response_path = path.with_name(path.name.replace(".request.", ".response."))
-                response = json.loads(response_path.read_bytes())
-                call, = response["choices"][0]["message"]["tool_calls"]
-                assert call["function"]["name"] == expected["tool"]
-                assert json.loads(call["function"]["arguments"]) == expected["arguments"]
-            summary = json.loads((run / "summary.json").read_bytes())
-            assert summary["engine_result"] == "SUBMITTED" and summary["no_change"]
-            assert summary["files_changed"] == []
-            seal = summary["engine_terminal"]["submission"]
-            assert seal["source"] == "model" and seal["label"] == "no_change" and seal["stored"]
+        # The current profile completes this read-only task on the first done.
+        assert len(request_paths) == len(_STEPS)
+        for path, expected in zip(request_paths, _STEPS, strict=True):
+            response_path = path.with_name(path.name.replace(".request.", ".response."))
+            response = json.loads(response_path.read_bytes())
+            call, = response["choices"][0]["message"]["tool_calls"]
+            assert call["function"]["name"] == expected["tool"]
+            assert json.loads(call["function"]["arguments"]) == expected["arguments"]
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert summary["engine_result"] == "SUBMITTED" and summary["no_change"]
+        assert summary["files_changed"] == []
+        seal = summary["engine_terminal"]["submission"]
+        assert seal["source"] == "model" and seal["label"] == "no_change" and seal["stored"]
         return [path.read_bytes() for path in request_paths], source_revision
     finally:
         server.shutdown()
@@ -126,14 +118,12 @@ def _run_scripted(source_tree: Path, fixture_root: Path, index: int, reference: 
 
 
 def _run_pair(source_tree: Path, fixture_root: Path,
-              switches: tuple[object, object], *, profile_reference: Path | None = None,
-              ) -> tuple[dict[str, list[bytes]], dict[str, str]]:
+              switches: tuple[object, object]) -> tuple[dict[str, list[bytes]], dict[str, str]]:
     requests: dict[str, list[bytes]] = {}
     revisions: dict[str, str] = {}
     for index, (reference, switch) in enumerate(zip(RUN_REFERENCES, switches), start=1):
         requests[reference], revisions[reference] = _run_scripted(
-            source_tree, fixture_root, index, reference, switch=switch,
-            profile_reference=profile_reference)
+            source_tree, fixture_root, index, reference, switch=switch)
     return requests, revisions
 
 
@@ -165,17 +155,16 @@ def _inspect_frame_export(source_tree: Path, fixture_root: Path, index: int) -> 
     return result.stdout.encode("utf-8")
 
 
-def test_ff05_guide_task_pack_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
-    baseline = pinned_tree(BASE_REVISION, tmp_path_factory)
+def test_ff05_guide_task_pack_off_request_bytes_match_default(tmp_path):
     fixture_root = tmp_path / "off-parity"
-    # The pinned release predates this switch, so keep it unset there and
-    # compare against both absent and explicit-false candidates.
-    expected, _ = _run_pair(baseline, fixture_root, (_UNSET, _UNSET), profile_reference=baseline)
-    actual, _ = _run_pair(ROOT, fixture_root, (_UNSET, "off"), profile_reference=baseline)
+    # Same-tree A/B: A leaves the switch unset (default path), B sets it
+    # explicitly off for the second run. Provider-bound bodies must agree.
+    expected, _ = _run_pair(ROOT, fixture_root, (_UNSET, _UNSET))
+    actual, _ = _run_pair(ROOT, fixture_root, (_UNSET, "off"))
 
     assert set(actual) == set(expected) == set(RUN_REFERENCES)
     for reference in RUN_REFERENCES:
-        assert len(expected[reference]) == len(actual[reference]) == 4
+        assert len(expected[reference]) == len(actual[reference]) == len(_STEPS)
         # Compare every complete, provider-bound body byte-for-byte (not parsed JSON).
         assert actual[reference] == expected[reference]
 

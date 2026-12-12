@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import runpy
 import shutil
 import subprocess
+import sys
 
 import pytest
 import tools.pinned_tree as pinned_tree_module
 
 MISSING_COMMIT = "f" * 40
+
+
+def test_import_does_not_require_the_current_engine_git_helper(monkeypatch):
+    # Legacy CLI subprocesses import test helpers with the historical engine on sys.path.
+    monkeypatch.setitem(sys.modules, "stateframe.engine.kernel_git_env", None)
+
+    module = runpy.run_path(pinned_tree_module.__file__)
+
+    assert callable(module["pinned_tree"])
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ legacy obligation gate and compare solver requests across trees.
 from __future__ import annotations
 
 import json
+import re
 import runpy
 from dataclasses import replace
 from pathlib import Path
@@ -20,7 +21,6 @@ import pytest
 from _journal import delivery_events
 from test_done_deferral import (
     EDIT,
-    _base_without_revision,
     _child_tree,
     _keep_base_switches,
     _result,
@@ -228,14 +228,47 @@ def test_off_refuses_while_red_and_accepts_the_repair(tmp_path, tmp_path_factory
         _assert_repaired_delivery(trace, scenario)
 
 
+# Only the old atom header in f85de6e6 carries the witness tree revision.
+_RED_HEADER = re.compile(
+    r"(\[generated check, failing(?:, previously passing)?\] obligation=\S+ node=\S+)"
+    r"( revision=sha256:[0-9a-f]{64})$",
+    re.MULTILINE,
+)
+
+
+def _shift_overlay(line: str, revisions: list[tuple[int, int]]) -> str:
+    overlay = json.loads(line)
+    order = overlay.get("order")
+    if not isinstance(order, dict):
+        return line
+
+    def shifted(offset: int) -> int:
+        return offset - sum(end - start for start, end in revisions if end <= offset)
+
+    if isinstance(order.get("prefix_length"), int):
+        order["prefix_length"] = shifted(order["prefix_length"])
+    for move in order.get("moved", ()):
+        for key in ("start", "end"):
+            if isinstance(move.get(key), int):
+                move[key] = shifted(move[key])
+    return json.dumps(overlay, separators=(",", ":"), ensure_ascii=False)
+
+
 def _with_current_witness_header(request: bytes) -> bytes:
-    original = json.loads(request)
-    current = _base_without_revision(request)
-    for old_message, new_message in zip(original["messages"], current["messages"], strict=True):
-        if old_message == new_message:
+    for message in json.loads(request)["messages"]:
+        content = message.get("content")
+        if not isinstance(content, str):
             continue
-        old_wire = json.dumps(old_message["content"]).encode()
-        new_wire = json.dumps(new_message["content"]).encode()
+        revisions = [match.span(2) for match in _RED_HEADER.finditer(content)]
+        if not revisions:
+            continue
+        stripped = _RED_HEADER.sub(r"\1", content)
+        projected = "\n".join(
+            _shift_overlay(line, revisions) if line.startswith('{"fields":') else line
+            for line in stripped.split("\n")
+        )
+        old_wire = json.dumps(content).encode()
+        new_wire = json.dumps(projected).encode()
         assert request.count(old_wire) == 1
         request = request.replace(old_wire, new_wire, 1)
     return request
@@ -258,6 +291,21 @@ def test_legacy_witness_header_projection_preserves_other_wire_bytes():
     expected = prefix + json.dumps(current_content).encode() + suffix
     assert _with_current_witness_header(before) == expected
     assert _with_current_witness_header(expected) == expected
+
+
+def test_legacy_witness_projection_only_shifts_offsets_past_complete_revisions():
+    header = "[generated check, failing] obligation=O1 node=tests/test_o1.py::test_o1"
+    token = " revision=sha256:" + "a" * 64
+    unrelated = f"[read page] obligation=O1 node=file{token}\n{header}{token}0"
+
+    def wire(revision: str) -> bytes:
+        first = header + revision + "\n"
+        text = first + header + revision + "\n" + unrelated
+        order = {"prefix_length": len(text), "moved": [{"start": len(first), "end": len(first) + len(header)}]}
+        overlay = json.dumps({"fields": [], "order": order}, separators=(",", ":"))
+        return json.dumps({"messages": [{"content": text + "\n" + overlay}]}).encode()
+
+    assert _with_current_witness_header(wire(token)) == wire("")
 
 
 @pytest.mark.host_sandbox

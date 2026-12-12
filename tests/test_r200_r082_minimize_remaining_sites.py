@@ -22,7 +22,8 @@ from test_r200_f038_committing_architecture_plan import (
     _assert_wire_equal,
     _wire,
 )
-from test_r200_f060_read_only_view import SOURCE_EVIDENCE, _shared_profile
+from test_r200_f060_read_only_view import SOURCE_EVIDENCE
+from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -157,10 +158,26 @@ def _scripted_run(folder, tree, *, compact=None, full="off", reference=None,
         server.server_close()
 
 
-def _assert_archived_effects(run, tree, repo, received):
+def _assert_profile_controls(spec, *, full, compact, source_evidence, task_acceptance):
+    env = spec["environment"]
+    assert (spec["check_source"], spec["runner_kind"]) == ("tests", "pytest")
+    assert env[FULL_SWITCH] == full
+    assert env.get(SWITCH) == compact
+    assert env["STATEFRAME_CHECKPOINT_EVERY"] == "1"
+    assert env.get(SOURCE_EVIDENCE) == source_evidence
+    assert env.get("STATEFRAME_TASK_ACCEPTANCE") == task_acceptance
+    if task_acceptance == "off":
+        assert (spec["environment_sources"]["STATEFRAME_TASK_ACCEPTANCE"]
+                == "runner:task-acceptance-needs-no-check")
+
+
+def _assert_archived_effects(run, tree, repo, received, *, full, compact,
+                             source_evidence, task_acceptance=None):
     label = run.parent.name
     spec = json.loads((run / "spec.json").read_bytes())
     assert Path(spec["engine_dir"]).resolve() == (tree / "src/stateframe/engine").resolve()
+    _assert_profile_controls(spec, full=full, compact=compact,
+                             source_evidence=source_evidence, task_acceptance=task_acceptance)
     replay = spec["resume"]
     previous = Path(replay["previous_attempt"])
     assert previous.parent == run / "attempts"
@@ -222,11 +239,14 @@ def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory, full, compact):
     base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
     public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
-    shared = _shared_profile(base, public, tmp_path / "shared-profile.json")
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    shared = write_shared_profile(base, tmp_path / "shared-profile.json", public, adjacent, ROOT)
     arms = (
         ("historical", base, None, None),
         ("historical-shared", base, None, shared),
         ("public", public, None, shared),
+        ("adjacent-unset", adjacent, None, shared),
+        ("adjacent-off", adjacent, "off", shared),
         ("current-unset", ROOT, None, shared),
         ("current-off", ROOT, "off", shared),
     )
@@ -237,7 +257,10 @@ def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
             folder = tmp_path / label
             traces[label] = _scripted_run(folder, tree, compact=value, full=full,
                                           reference=base, shared_profile=compatible, record_effects=True)
-            _assert_archived_effects(folder / "run", tree, folder / "repo", traces[label])
+            _assert_archived_effects(
+                folder / "run", tree, folder / "repo", traces[label],
+                full=full, compact=value, source_evidence=None if tree == base else "off",
+            )
         except (AssertionError, pytest.fail.Exception) as error:
             failures[label] = str(error)
     assert not failures, json.dumps(failures, indent=2)
@@ -245,9 +268,12 @@ def test_r082_minimize_remaining_sites_off_request_bytes_match_pinned_099(
     for label, trace in traces.items():
         assert all(PREFIX.strip().encode() not in body for body in trace), label
     _assert_wire_equal(traces["historical"], traces["historical-shared"], step="original 0.9.9 profile")
-    selected = traces["current-unset" if compact is None else "current-off"]
+    mode = "unset" if compact is None else "off"
     projected = [expected_current_request(body, TASK) for body in traces["public"]]
-    _assert_wire_equal(projected, selected, step="signed public 0.12.8/current")
+    assert projected != traces["public"]
+    _assert_wire_equal(projected, traces[f"adjacent-{mode}"], step="signed public .8/frozen .9")
+    _assert_wire_equal(traces["adjacent-unset"], traces["adjacent-off"], step="frozen .9 unset/explicit off")
+    _assert_wire_equal(traces[f"adjacent-{mode}"], traces[f"current-{mode}"], step="frozen .9/current .10")
     _assert_wire_equal(traces["current-unset"], traces["current-off"], step="current unset/explicit off")
     _assert_historical_host_evolution(traces["historical"], traces["public"])
 
@@ -264,6 +290,8 @@ def test_r082_minimize_remaining_sites_switch_defaults_off(monkeypatch):
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
     # The shipped profile leaves the switch unset so checkpoint manifests stay byte-identical to the previous release.
     assert SWITCH not in profile["switches"]
+    assert profile["switches"][FULL_SWITCH] == "off"
+    assert profile["switches"]["STATEFRAME_TASK_ACCEPTANCE"] == "on"
     monkeypatch.setenv(SWITCH, "false")
     assert not compact_enabled()
     assert runner.resolve_opt_in_switches()[SWITCH] == "off"
@@ -274,7 +302,13 @@ def test_r082_minimize_remaining_sites_switch_defaults_off(monkeypatch):
 
 @pytest.mark.host_sandbox
 def test_r082_minimize_remaining_sites_on_path_is_bounded_and_idempotent(tmp_path):
-    received = _scripted_run(tmp_path / "compact", ROOT, compact="on")
+    folder = tmp_path / "compact"
+    shipped = worker_profile(ROOT)["switches"]
+    received = _scripted_run(folder, ROOT, compact="on", full=shipped[FULL_SWITCH], record_effects=True)
+    _assert_archived_effects(
+        folder / "run", ROOT, folder / "repo", received, full="off", compact="on",
+        source_evidence=shipped.get(SOURCE_EVIDENCE), task_acceptance="off",
+    )
     assert [index for index, raw in enumerate(received) if PREFIX.strip().encode() in raw] == [2, 3, 4]
     messages = json.loads(received[3])["messages"]
     tool = [message for message in messages if message["role"] == "tool"][-1]
@@ -387,12 +421,12 @@ def test_working_set_gate_respects_learned_prompt_limit(monkeypatch):
     from dataclasses import dataclass
 
     import kernel_remaining_sites as sites
-    from kernel_request_budget import ENDPOINT_PROMPT_TOKEN_BUDGET
     import kernel_working_set_live as live_module
     import kernel_working_set_prepare as prepare_module
     import kernel_working_set_render as render_module
     import kernel_working_set_shadow as shadow_module
     import kernel_working_set_snapshot as snapshot_module
+    from kernel_request_budget import ENDPOINT_PROMPT_TOKEN_BUDGET
 
     @dataclass(frozen=True)
     class Snapshot:

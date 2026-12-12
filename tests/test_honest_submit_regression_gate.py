@@ -173,6 +173,7 @@ def test_replay_uses_recorded_done_decision_without_rerunning_live_suite(tmp_pat
     assert test_id in decision.detail
 
 
+@pytest.mark.host_sandbox
 def test_module_level_importorskip_does_not_regress_previous_test_id(tmp_path, monkeypatch):
     test_id = "tests/test_feature.py::test_now_skipped"
     root = tmp_path / "repo"

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -265,3 +267,13 @@ def test_deadline_after_a_valid_notice_seals_the_partial_candidate(tmp_path):
     expected = {path.relative_to(original).as_posix(): path.read_text() for path in original.rglob("*.py")}
     expected["pkg/a.py"] = "RATE = 2\n"
     assert json.loads(seal.read_bytes())["writes"] == expected
+
+
+def test_scripted_launcher_keeps_popen_hookable(tmp_path):
+    """The engine's orphan reaper wraps Popen._execute_child; the launcher shim must leave that reachable."""
+    scripted._offline_launcher(tmp_path)
+    probe = ("import subprocess; assert isinstance(subprocess.Popen, type); "
+             "assert callable(subprocess.Popen._execute_child); print('ok')")
+    result = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "PYTHONPATH": str(tmp_path), "SF_TEST_UNIX_PROVIDER": "unused"})
+    assert result.stdout.strip() == "ok", result.stdout + result.stderr

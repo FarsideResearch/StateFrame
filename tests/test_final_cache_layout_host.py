@@ -19,7 +19,6 @@ from _hero_profile import historical_profile_args, worker_profile
 from _journal import measurement_blob, measurement_events
 from stateframe.scripted_endpoint import Script, serve
 from tools.immediate_baseline import baseline_checkout as baseline_checkout
-from tools.greenfact_reference import rewrite_reference_wires
 from tools.sandbox_temp import timeout_scale
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +80,23 @@ def test_historical_profile_preserves_source_evidence_when_both_engines_support_
         ]
         assert env == {}
         assert worker_profile(tree, reference=release) == profile
+
+
+def test_historical_profile_projects_only_retired_switches_for_each_child(tmp_path):
+    release = tmp_path / "release"
+    source = release / "src/stateframe/profiles/r2hc3.json"
+    source.parent.mkdir(parents=True)
+    original = b'{"switches":{"STATEFRAME_GAPS_NAVIGATION":"on","STATEFRAME_HISTORY_CAP":"2048"}}'
+    source.write_bytes(original)
+    paths = []
+    for _ in range(2):
+        flag, path = historical_profile_args(tmp_path / "current", release, {})
+        assert flag == "--profile"
+        paths.append(Path(path))
+    assert paths[0] != paths[1]
+    for path in paths:
+        assert json.loads(path.read_bytes()) == {"switches": {"STATEFRAME_HISTORY_CAP": "2048"}}
+    assert source.read_bytes() == original
 
 
 def _parity_launchers(tmp_path):
@@ -163,10 +179,9 @@ def test_switch_off_bytes_match_base_release(tmp_path, baseline_checkout, exampl
     from tools.compare_no_mcp_requests import (
         DERIVED_RESULT_FIELDS, MOVED_ID_FIELDS, planted_body_change_is_caught,
         release_wire_id_drift, request_id_handle_mismatches, unbacked_result_hash_changes)
-    # The base release predates the truthful green-candidate wording: rewrite only that sentence in the reference
-    # (the comparator below still checks every other byte, modulo the declared ID drift).
-    reference = rewrite_reference_wires(outputs[0], outputs[1], exact=False)
-    problems, kinds = release_wire_id_drift(reference, outputs[1])
+    # Both adjacent releases already carry the same public-check wording.
+    assert outputs[0] == outputs[1]
+    problems, kinds = release_wire_id_drift(outputs[0], outputs[1])
     assert not problems, problems
     assert set(kinds) <= MOVED_ID_FIELDS | DERIVED_RESULT_FIELDS, kinds
     assert unbacked_result_hash_changes(tmp_path / "baseline_run", tmp_path / "run") == []

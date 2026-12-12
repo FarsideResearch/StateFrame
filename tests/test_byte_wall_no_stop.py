@@ -1005,10 +1005,18 @@ def test_model_can_act_with_attempt_b_inputs(tmp_path, scenario, resume):
     steps = [read(start_line=1, end_line=2), _edit(), DONE]
     options = {}
     pause_at = -1
+    review_note = "sample.py returns subtotal + 1"
+    reviewed_edit = f"acc-1: met - {review_note}"
     if scenario == "S1":
         sources = {"sample.py": sources["sample.py"]}
         issue = ("Correct calculate in sample.py to add one to the subtotal. The following order "
                  "numbers are part of the report.\n" + "1234567890 " * 3_000)
+        reviewed = {"tool": "done", "arguments": {"summary": (
+            f"{reviewed_edit}\n"
+            "acc-2: unmet - no report was produced\n"
+            "acc-3: unmet - the order numbers were used only as input context"
+        )}}
+        steps.extend((reviewed, reviewed))
     elif scenario == "S2":
         sources = {"sample.py": "def calculate(subtotal):\n    return subtotal  # " + "x" * 94_000 + "\n"}
         issue = "Replace `return subtotal` with `return subtotal + 1` in sample.py."
@@ -1022,6 +1030,7 @@ def test_model_can_act_with_attempt_b_inputs(tmp_path, scenario, resume):
         issue = "Correct the result in sample.py."
         options["budget"] = 12_000
         pause_at = 1
+        steps.append({"tool": "done", "arguments": {"summary": reviewed_edit}})
     elif scenario == "S4":
         steps.insert(0, {**read("part1.py", start_line=1, end_line=45),
                          "also": [read(f"part{i}.py", start_line=1, end_line=45)
@@ -1055,6 +1064,19 @@ def test_model_can_act_with_attempt_b_inputs(tmp_path, scenario, resume):
         assert terminal["result"] in {"SUBMITTED", "USER_LIMIT_REACHED", "TOOL_CALL_CAP"}, terminal
     if scenario in {"S1", "S3", "S4"}:
         assert NEW in (run / "workspace/sample.py").read_text()
+    if scenario in {"S1", "S3"}:
+        review = [row for row in measurement_events(run) if row["kind"] == "task_acceptance_review"]
+        gaps = ["acc-2", "acc-3"] if scenario == "S1" else []
+        phases = ["checklist", "marks", "submitted"] if gaps else ["checklist", "marks"]
+        assert [row["phase"] for row in review] == phases
+        checklist, marks, *reopened = review
+        assert checklist["items"] == ["acc-1", *gaps]
+        assert marks["marks"]["acc-1"] == {"met": True, "note": review_note}
+        assert marks["reopened"] is bool(gaps) and marks["unmet"] == gaps
+        if reopened:
+            submitted, = reopened
+            assert submitted["gap"] == gaps
+            assert submitted["marks"] == marks["marks"]
     if scenario == "S3":
         events = list(measurement_events(run))
         admissions = [row for row in events if row["kind"] == "read_admission"]
@@ -1284,6 +1306,8 @@ def test_impossible_mandatory_content_has_valid_proof(tmp_path):
 
 @pytest.mark.host_sandbox
 def test_ordinary_read_edit_submit_wire_matches_previous_release(tmp_path, tmp_path_factory):
+    from _journal import measurement_events
+
     baseline = pinned_tree(PRE_BYTE_WALL_RELEASE, tmp_path_factory)
     sources = {"sample.py": "def calculate(subtotal):\n    return subtotal\n"}
     issue = "Correct calculate in sample.py to add one to the subtotal."
@@ -1293,17 +1317,45 @@ def test_ordinary_read_edit_submit_wire_matches_previous_release(tmp_path, tmp_p
         target="sample.py", min_turns=6)
     # The third request also predates carried preflight and refusal notices
     # (ecfba4c5 and d635ec40).
+    switches = {**HISTORICAL_WIRE_SWITCHES,
+                "STATEFRAME_DETREASON_PREMORTEM": "off",
+                "STATEFRAME_DETREASON_WORLD_MODEL": "off",
+                "STATEFRAME_REFUSAL_COMPACT": "off"}
     after, right, after_script, _ = _run(
         tmp_path / "current", sources, issue, steps, exact=False, target="sample.py", min_turns=6,
-        switches={**HISTORICAL_WIRE_SWITCHES,
-                  "STATEFRAME_DETREASON_PREMORTEM": "off",
-                  "STATEFRAME_DETREASON_WORLD_MODEL": "off",
-                  "STATEFRAME_REFUSAL_COMPACT": "off"})
+        switches={**switches, "STATEFRAME_TASK_ACCEPTANCE": "off"})
     before_script.assert_consumed()
     after_script.assert_consumed()
     assert before["engine_terminal"]["result"] == after["engine_terminal"]["result"] == "SUBMITTED"
     assert len(left) == len(right) == len(steps)
     assert left == right
+
+    note = "sample.py returns subtotal + 1"
+    marked = {"tool": "done", "arguments": {"summary": f"acc-1: met - {note}"}}
+    default, default_wires, default_script, _ = _run(
+        tmp_path / "current-default", sources, issue, [*steps, marked], exact=False,
+        target="sample.py", min_turns=6, switches=switches)
+    default_script.assert_consumed()
+    assert default["engine_terminal"]["result"] == "SUBMITTED"
+    assert len(default_wires) == len(default_script.requests) == len(left) + 1
+    assert default_wires[:-1] == left
+    checklist_wire = json.loads(default_wires[-1])
+    assert checklist_wire == default_script.requests[-1]
+    checklist_text, = [
+        row["content"] for row in checklist_wire["messages"]
+        if row.get("role") == "tool" and (row.get("content") or "").startswith("Self-review before submit")
+    ]
+    assert checklist_text.splitlines()[1:] == ["- acc-1: Correct calculate in sample.py to add one to the subtotal"]
+    review = [row for row in measurement_events(tmp_path / "current-default/run")
+              if row["kind"] == "task_acceptance_review"]
+    checklist, marks = review
+    assert checklist["phase"] == "checklist" and checklist["items"] == ["acc-1"]
+    assert marks["phase"] == "marks" and marks["marks"] == {"acc-1": {"met": True, "note": note}}
+    assert marks["unmet"] == [] and marks["reopened"] is False
+    for arm in ("baseline", "current", "current-default"):
+        assert (tmp_path / arm / "run/workspace/sample.py").read_text() == (
+            "def calculate(subtotal):\n    return subtotal + 1\n"
+        )
 
 
 @pytest.mark.host_sandbox

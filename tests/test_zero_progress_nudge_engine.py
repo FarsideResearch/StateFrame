@@ -153,9 +153,13 @@ def test_resume_after_the_nudge_does_not_repeat_it(tmp_path):
             watch_paths=(run / "checkpoints",))
         while not script.waiting.wait(0.5):
             assert process.poll() is None, "run stopped before the interrupted request"
+        # Wait save by save and restart the bound on each one: a single total deadline
+        # for every save expires on a loaded host while saves are still landing.
+        for minimum in range(1, int(STEP) + 2):
+            deadline = time.monotonic() + scaled(120)
+            wait_for_checkpoint_saved(run, deadline=deadline, minimum=minimum,
+                                      what="nudge resume", process=process)
         deadline = time.monotonic() + scaled(120)
-        wait_for_checkpoint_saved(run, deadline=deadline, minimum=int(STEP) + 1,
-                                  what="nudge resume", process=process)
         assert len(_nudges(run)) == 1, "the nudge must be delivered before the interruption"
         child = int(subprocess.check_output(["pgrep", "-P", str(process.pid)], text=True).split()[0])
         identity = record_identity(child, launched_after=0, command_fragment="_child.py")

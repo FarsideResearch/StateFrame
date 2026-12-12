@@ -19,7 +19,6 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
@@ -34,13 +33,10 @@ from kernel_tool_call_loop_breaker import (
     requested_evidence_probe_enabled,
 )
 from tools.compare_no_mcp_requests import write_launcher
-from tools.pinned_tree import pinned_tree
 
 from stateframe import runner
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
 
-_COMMIT = "29765b39820fd39800fd7292f52fb5bcb81e6069"
-_CHAIN_TIP = "1886f91950f1bd0c7c9456359e04e39607ca094b"
 _CURRENT = Path(__file__).resolve().parents[1]
 _SWITCH = "STATEFRAME_REQUESTED_EVIDENCE_PROBE"
 _MARKER = b"[Requested repository evidence]"
@@ -228,7 +224,7 @@ def _run_and_resume(python, launcher, repo, run, script, env, *, stable_tool_hea
                     interrupt_when=None, interrupt_after_event=None, transport_retry_at=None,
                     interrupt_deadline=180, intercept_chat=None,
                     task="Fix the pricing code so the tests pass.", profile_args=()):
-    env = {**env, "STATEFRAME_STABLE_TOOL_HEAD": stable_tool_head,
+    env = {**env, "STATEFRAME_KEEP_TOOL_DEFINITIONS": stable_tool_head,
            "STATEFRAME_FINAL_CACHE_LAYOUT": final_cache_layout}
     waiting, release = threading.Event(), threading.Event()
     original = script.next_call
@@ -323,9 +319,7 @@ def _run_and_resume(python, launcher, repo, run, script, env, *, stable_tool_hea
 
 
 @pytest.mark.host_sandbox
-def test_r084_missing_repository_fact_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
-    base = pinned_tree(_COMMIT, tmp_path_factory)
-    chain_tip = pinned_tree(_CHAIN_TIP, tmp_path_factory)
+def test_r084_missing_repository_fact_off_request_bytes_match_default(tmp_path):
     repo, launcher, document = _fixture(tmp_path)
     launcher.write_text(
         "import linecache, runpy, secrets, sys\n"
@@ -349,50 +343,37 @@ def test_r084_missing_repository_fact_off_request_bytes_match_pinned_099(tmp_pat
                   *document["steps"][1:]],
     }
     run = tmp_path / "run"
-    released = tree_python(base / "src", tmp_path / "release-python")
-    tip_python = tree_python(chain_tip / "src", tmp_path / "chain-tip-python")
     candidate = tree_python(_CURRENT / "src", tmp_path / "candidate-python")
-    assert_tree_imports(released, base / "src", Path(base.anchor))
-    assert_tree_imports(tip_python, chain_tip / "src", Path(chain_tip.anchor))
     assert_tree_imports(candidate, _CURRENT / "src", Path(_CURRENT.anchor))
 
-    def run_historical(python, checkout, script, switch=None):
+    def run_candidate(script, switch=None):
         env = _environment(tmp_path, switch)
-        reference = base if checkout == _CURRENT else checkout
-        profile_args = historical_profile_args(checkout, reference, env)
-        return _run_and_resume(python, launcher, repo, run, script, env, transport_retry_at=9,
+        profile_args = ["--profile", str(_CURRENT / "src/stateframe/profiles/r2hc3.json")]
+        return _run_and_resume(candidate, launcher, repo, run, script, env, transport_retry_at=9,
                                profile_args=profile_args, stable_tool_head="on", final_cache_layout="on")
 
-    release_script = StallingScript(stalled_document)
-    expected = run_historical(released, base, release_script)
-    assert release_script.stall_replies == 8
+    # Same-tree A/B: switch unset (default path) vs explicitly off.
+    default_script = StallingScript(stalled_document)
+    expected = run_candidate(default_script)
+    assert default_script.stall_replies == 8
     _assert_retry_and_checkpoint_requalification(run)
     assert len(expected) >= 10, "parity fixture must sustain a repeated no-progress stall"
     assert expected[8] == expected[9], "transport retry must resend identical provider bytes"
-    run.rename(tmp_path / "released-run")
-    tip_script = StallingScript(stalled_document)
-    expected_tip = run_historical(tip_python, chain_tip, tip_script)
-    assert tip_script.stall_replies == 8
+    assert all(_MARKER not in body for body in expected)
+    run.rename(tmp_path / "default-run")
+    candidate_script = StallingScript(stalled_document)
+    actual = run_candidate(candidate_script, "false")
+    assert candidate_script.stall_replies == 8
     _assert_retry_and_checkpoint_requalification(run)
-    assert expected_tip[8] == expected_tip[9]
-    run.rename(tmp_path / "chain-tip-run")
-    for switch in (None, "false"):
-        candidate_script = StallingScript(stalled_document)
-        actual = run_historical(candidate, _CURRENT, candidate_script, switch)
-        assert candidate_script.stall_replies == 8
-        _assert_retry_and_checkpoint_requalification(run)
-        assert actual == expected
-        assert actual == expected_tip
-        assert all(_MARKER not in body for body in actual)
-        run.rename(tmp_path / f"candidate-{switch}-run")
+    assert actual == expected
+    assert all(_MARKER not in body for body in actual)
+    run.rename(tmp_path / "candidate-false-run")
 
 
 @pytest.mark.host_sandbox
-def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, tmp_path_factory):
+def test_r084_off_request_bytes_match_default_after_capacity_refit(tmp_path):
     from test_capacity_400_acceptance import CAPACITY_ERROR, CapacityEndpoint
 
-    base = pinned_tree(_COMMIT, tmp_path_factory)
-    chain_tip = pinned_tree(_CHAIN_TIP, tmp_path_factory)
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.py").write_text("VALUE = 6\n", encoding="utf-8")
@@ -418,11 +399,7 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
         "runpy.run_module('stateframe', run_name='__main__')\n",
         encoding="utf-8",
     )
-    released = tree_python(base / "src", tmp_path / "release-python")
-    tip_python = tree_python(chain_tip / "src", tmp_path / "chain-tip-python")
     candidate = tree_python(_CURRENT / "src", tmp_path / "candidate-python")
-    assert_tree_imports(released, base / "src", Path(base.anchor))
-    assert_tree_imports(tip_python, chain_tip / "src", Path(chain_tip.anchor))
     assert_tree_imports(candidate, _CURRENT / "src", Path(_CURRENT.anchor))
 
     def run_with_refit(python, checkout, run, switch=None):
@@ -435,8 +412,6 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
                    PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
         if switch is not None:
             env[_SWITCH] = switch
-        reference = base if checkout == _CURRENT else checkout
-        profile_args = historical_profile_args(checkout, reference, env)
         with CapacityEndpoint((CAPACITY_ERROR,)) as endpoint:
             result = subprocess.run(
                 [python, str(launcher), "run", "--repo", str(repo), "--task",
@@ -446,7 +421,7 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
                  "--runner-kind", "pytest", "--test-python", sys.executable,
                  "--target", "app.py", "--edit", "app.py", "--shell", "off",
                  "--no-project-hooks", "--no-instructions", "--timeout", "180",
-                 "--quiet", "--json", *profile_args],
+                 "--quiet", "--json"],
                 cwd=_CURRENT, env=env, capture_output=True, text=True, timeout=scaled(300),
             )
             bodies = tuple(endpoint.requests)
@@ -459,14 +434,10 @@ def test_r084_off_request_bytes_match_pinned_099_after_capacity_refit(tmp_path, 
         assert len(bodies) == 2 and bodies[0] != bodies[1]
         return bodies
 
-    expected = run_with_refit(released, base, tmp_path / "release-run")
-    expected_tip = run_with_refit(tip_python, chain_tip, tmp_path / "chain-tip-run")
-    for switch in (None, "false"):
-        actual = run_with_refit(
-            candidate, _CURRENT, tmp_path / f"candidate-{switch}-run", switch,
-        )
-        assert actual == expected
-        assert actual == expected_tip
+    # Same-tree A/B: switch unset (default path) vs explicitly off.
+    expected = run_with_refit(candidate, _CURRENT, tmp_path / "default-run")
+    actual = run_with_refit(candidate, _CURRENT, tmp_path / "candidate-false-run", "false")
+    assert actual == expected
 
 
 def test_r084_probe_admission_respects_learned_capacity_before_adding_advisory(

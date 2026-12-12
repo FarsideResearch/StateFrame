@@ -9,8 +9,12 @@ import io
 import json
 import re
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
@@ -21,7 +25,7 @@ from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 
 from stateframe.engine.probes import react_repair
-from stateframe.scripted_endpoint import Script, make_handler
+from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
 from stateframe.task_row import build_row
 from stateframe.workcopy import create
 
@@ -513,6 +517,28 @@ def _assert_full_suite_run_was_green(case: _LiveCase) -> None:
     assert covered >= set(_CHECKS), f"full test suite did not cover every declared file: {covered}"
 
 
+def _assert_o3_checked_after_edit(events: list[dict[str, object]]) -> int:
+    extracted, = [event["event"]["obligations"] for event in events
+                  if event.get("kind") == "spec_obligation_ledger_event"
+                  and event["event"]["op"] == "extracted"]
+    o3, = [item for item in extracted if item["id"] == "O3"]
+    assert o3["check"] == "Run tests/test_behavior.py::test_O3_x."
+    edit, = [event["receipt"] for event in events
+             if event.get("kind") == "action_receipt_amended"
+             and event["receipt"].get("target_path") == _EDIT["path"]
+             and "after_digest" in event["receipt"]]
+    full_check, = [event["receipt"] for event in events
+                   if event.get("kind") == "action_receipt_amended"
+                   and event["receipt"]["kind"] == "test"
+                   and event["receipt"]["intent"] == "bare-run"]
+    assert edit["result_class"] == "APPLIED"
+    assert full_check["result_class"] == "GREEN"
+    assert set(full_check["selectors"]) == set(_CHECKS)
+    assert edit["turn"] < full_check["turn"]
+    assert edit["after_digest"] == full_check["before_digest"] == full_check["after_digest"]
+    return full_check["turn"]
+
+
 @pytest.mark.parametrize("done_submit_mode", ["off", "on"])
 def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, done_submit_mode: str,
@@ -531,23 +557,7 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     _assert_witness_responses_match_requests(case)
     assert any(name == "str_replace" and arguments == _EDIT
                for name, arguments in case.model_calls), "model did not write test_O3_x"
-    extracted, = [event["event"]["obligations"] for event in case.events
-                  if event.get("kind") == "spec_obligation_ledger_event"
-                  and event["event"]["op"] == "extracted"]
-    o3, = [item for item in extracted if item["id"] == "O3"]
-    assert o3["check"] == "Run tests/test_behavior.py::test_O3_x."
-    edit, = [event["receipt"] for event in case.events
-             if event.get("kind") == "action_receipt_amended"
-             and event["receipt"].get("target_path") == _EDIT["path"]]
-    full_check, = [event["receipt"] for event in case.events
-                   if event.get("kind") == "action_receipt_amended"
-                   and event["receipt"]["kind"] == "test"
-                   and event["receipt"]["intent"] == "bare-run"]
-    assert edit["result_class"] == "APPLIED"
-    assert full_check["result_class"] == "GREEN"
-    assert set(full_check["selectors"]) == set(_CHECKS)
-    assert edit["turn"] < full_check["turn"]
-    assert edit["after_digest"] == full_check["before_digest"] == full_check["after_digest"]
+    check_turn = _assert_o3_checked_after_edit(case.events)
 
     author_requests = [
         body for body in case.script.requests
@@ -587,7 +597,7 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     assert _model_tool_calls(response["response"]["choices"][0]["message"]["tool_calls"]) == [
         ("done", {"summary": "The answer behavior is verified."}),
     ]
-    assert full_check["turn"] < receipt["turn"] == response["step"]
+    assert check_turn < receipt["turn"] == response["step"]
     assert response["sequence"] < dropped["sequence"] < done["sequence"]
     submissions = [event for event in case.events if event.get("kind") == "done_submit_requested"]
     seals = [event for event in case.events if event.get("kind") == "done_sealed"]
@@ -601,6 +611,139 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     else:
         assert receipt["result_class"] == "ACCEPTED"
         assert not submissions and not seals
+
+
+@pytest.mark.parametrize("done_submit_mode", ["off", "on"])
+def test_checkpoint_restores_completion_after_o3_check(tmp_path: Path, done_submit_mode: str) -> None:
+    from _timeouts import scaled
+    from engine_run import run_monitored, start_monitored
+    from fixtures.process_signals import (
+        record_identity,
+        signal_run_owned,
+        signal_run_verified,
+    )
+    from test_checkpoint_b_resume_fidelity import (
+        _assert_checkpoint_restored,
+        _engine_child_pid,
+        _environment,
+        _wait_for_checkpoint,
+        _wait_for_pause,
+        _write_profile,
+    )
+    from test_witness_decoupled_loop import _scenario
+
+    task_id = "hstack-checkpoint"
+    _build_row(tmp_path, task_id)
+    repo = tmp_path / f"{task_id}-repo"
+    run_dir = tmp_path / "run"
+    sources = _witness_sources(setup_broken=True, red=False)
+    seed = _script(sources, done_attempts=1)
+
+    waiting = threading.Event()
+    release = threading.Event()
+
+    class InterruptBeforeDone(Script):
+        def next_call(self, offered: list[str]) -> dict:
+            if self.position == len(self.steps) - 1 and not waiting.is_set():
+                waiting.set()
+                assert release.wait(scaled(180))
+                raise ScriptStepUnavailable("fixture interrupts the pending done request")
+            return super().next_call(offered)
+
+    script = InterruptBeforeDone({"steps": seed.steps, "tokenize": seed.tokenize})
+    profile_settings = {
+        # Use coupled witness receipts and keep model side work within the script.
+        "KERNEL_INTERVENTIONS": "0",
+        "STATEFRAME_CHECKPOINT_ASYNC": "off",
+        "STATEFRAME_CHECKPOINT_EVERY": "4",
+        "STATEFRAME_CHECK_GENERATOR_FIXES": "off",
+        "STATEFRAME_DECOMP_ATOMS": "off",
+        "STATEFRAME_DESIGN_CALL": "off",
+        "STATEFRAME_DONE_IS_SUBMIT": done_submit_mode,
+        "STATEFRAME_JIT_CLAUSES": "off",
+        "STATEFRAME_JIT_COVERAGE": "off",
+        "STATEFRAME_JIT_UNTOUCHED": "off",
+        "STATEFRAME_SPEC_WITNESS_PARALLEL": "1",
+        "STATEFRAME_TESTMAKER": "off",
+        "STATEFRAME_WITNESS_DECOUPLED": "off",
+        "STATEFRAME_WITNESS_EXECUTION": "off",
+        "STATEFRAME_WORKSPACE_OBJECTS": "off",
+    }
+    scenario = _scenario(tmp_path, seed.steps, starter="return 42")
+    isolated_profile = Path(scenario.cli_args[1])
+    profile = _write_profile(
+        tmp_path / "checkpoint-profile.json",
+        switches={**json.loads(isolated_profile.read_text())["switches"], **profile_settings},
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    environment = _environment(home)
+    server, server_thread, witness_responses, _ = _serve_script(script, sources)
+    endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+    common = ["--endpoint", endpoint, "--keep-checkpoints", "--quiet"]
+    first = None
+    try:
+        launched_at = time.time()
+        first = start_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task", _TASK,
+             "--target", "app/answer.py", "--profile", str(profile), "--model", "scripted",
+             "--run-dir", str(run_dir), "--test-python", sys.executable, "--max-turns", "8",
+             "--no-run-environment", "--protect-tests", "off", *common],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            run_dir=run_dir, expected_seconds=scaled(180), step="hstack before checkpoint",
+        )
+        _wait_for_pause(waiting, first, scaled(180), "hstack before done")
+        completed_sends = len(seed.steps) - 1
+        _wait_for_checkpoint(run_dir, first, completed_sends)
+        assert witness_responses == list(sources.items())
+        engine_pid = _engine_child_pid(first.pid)
+        identity = record_identity(engine_pid, launched_after=launched_at, command_fragment="_child.py")
+        signal_run_verified(
+            run_dir, engine_pid, identity, signal.SIGKILL, deadline=time.monotonic() + 30,
+            what="interrupt hstack test before done",
+        )
+        release.set()
+        first.communicate(timeout=scaled(60))
+        resumed = run_monitored(
+            [sys.executable, "-m", "stateframe", "resume", str(run_dir), *common],
+            env=environment, expected_seconds=180, run_dir=run_dir, step="hstack restore", check=False,
+        )
+        _assert_checkpoint_restored(run_dir, completed_sends)
+        try:
+            script.assert_consumed()
+        except AssertionError as error:
+            raise AssertionError(f"{error}\n{resumed.stdout}{resumed.stderr}") from error
+    finally:
+        release.set()
+        if first is not None and first.poll() is None:
+            signal_run_owned(
+                run_dir, first, signal.SIGKILL, deadline=time.monotonic(),
+                what="clean up hstack checkpoint fixture", require_checkpoint_saved=False,
+            )
+            first.communicate(timeout=scaled(30))
+        _stop_script_server(server, server_thread)
+
+    assert witness_responses == list(sources.items())
+    events = measurement_events(run_dir)
+    check_turn = _assert_o3_checked_after_edit(events)
+    done, = [event for event in events if event.get("kind") == "action_receipt"
+             and event["receipt"]["kind"] == "done"]
+    assert check_turn < done["receipt"]["turn"]
+    assert not any(event.get("kind") == "done_refused_open_obligations" for event in events)
+    submissions = [event for event in events if event.get("kind") == "done_submit_requested"]
+    seals = [event for event in events if event.get("kind") == "done_sealed"]
+    if done_submit_mode == "on":
+        dropped, = [event for event in events if event.get("kind") == "blind_witness_dropped"
+                    and event.get("id") == "O3"]
+        assert dropped["reason"] == "setup"
+        submission, = submissions
+        seal, = seals
+        assert done["receipt"]["result_class"] == "SUBMIT_PENDING"
+        assert submission["source"] == seal["source"] == "model" and seal["stored"] is True
+        assert dropped["sequence"] < submission["sequence"] < done["sequence"] < seal["sequence"]
+    else:
+        assert not submissions and not seals
+        assert done["receipt"]["result_class"] == "ACCEPTED"
 
 
 @pytest.mark.parametrize("done_submit_mode", ["off", "on"])
@@ -631,6 +774,51 @@ def test_live_red_witness_refuses_done_after_green_full_suite(
         for message in body.get("messages", ())
         if isinstance(message, Mapping)
     ), "the live loop did not return a witness refusal to the model"
+
+
+_STALE_BINDING_ROW = json.dumps({
+    "role": "user",
+    "content": (
+        "[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, "
+        "never a claim. CRITICAL rows block done.\n"
+        "- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -"
+    ),
+}).encode() + b", "
+
+
+def _discount_reference_requests(historical: list[bytes], current: list[bytes]) -> list[bytes]:
+    from tools.greenfact_reference import NEW_CLAIM, OLD_CLAIM, rewrite_reference_wires
+
+    assert len(historical) == len(current) == 4
+    assert current[:2] == historical[:2]
+    # Only the last two requests report a passing check, scoped to tests/test_pricing.py.
+    for requests, claim, other in ((historical, OLD_CLAIM, NEW_CLAIM), (current, NEW_CLAIM, OLD_CLAIM)):
+        assert [body.count(claim) for body in requests] == [0, 0, 1, 1]
+        assert all(other not in body for body in requests)
+    # Both engines report the stale binding. Only the historical one retains it after the stable recheck.
+    assert [body.count(_STALE_BINDING_ROW) for body in historical] == [0, 0, 1, 1]
+    assert [body.count(_STALE_BINDING_ROW) for body in current] == [0, 0, 1, 0]
+    reference = [*historical[:-1], historical[-1].replace(_STALE_BINDING_ROW, b"", 1)]
+    return rewrite_reference_wires(reference, current)
+
+
+def test_discount_request_parity_rejects_wrong_claims_and_binding_warnings() -> None:
+    from tools.greenfact_reference import NEW_CLAIM, OLD_CLAIM
+
+    old_warning = _STALE_BINDING_ROW + OLD_CLAIM
+    scoped_warning = _STALE_BINDING_ROW + NEW_CLAIM
+    historical = [b"read", b"edit", old_warning, old_warning]
+    current = [b"read", b"edit", scoped_warning, NEW_CLAIM]
+    assert _discount_reference_requests(historical, current) == current
+    for third, fourth in (
+        (old_warning, NEW_CLAIM),
+        (NEW_CLAIM, NEW_CLAIM),
+        (scoped_warning, scoped_warning),
+        (scoped_warning, NEW_CLAIM + NEW_CLAIM),
+        (scoped_warning, NEW_CLAIM + b"!"),
+    ):
+        with pytest.raises(AssertionError):
+            _discount_reference_requests(historical, [*current[:2], third, fourth])
 
 
 def test_both_spec_switches_off_matches_ledger_off_base_request_bytes(
@@ -683,8 +871,6 @@ def test_both_spec_switches_off_matches_ledger_off_base_request_bytes(
     })
 
     baseline_requests, candidate_requests = baseline_run[0], candidate_run[0]
-    assert len(baseline_requests) == len(candidate_requests) == 4
-    assert candidate_requests[:-1] == baseline_requests[:-1]
 
     source_path = "shop/pricing.py"
     source = (repo / source_path).read_bytes()
@@ -716,32 +902,23 @@ def test_both_spec_switches_off_matches_ledger_off_base_request_bytes(
     assert stale["binding"]["product_files"][source_path] == original_hash
     assert stale["after_binding"]["product_files"][source_path] == edited_hash
 
-    # The historical release retained this stale pre-edit binding warning after
-    # a stable check of the edited revision. Compare all other physical bytes.
-    old_status_row = json.dumps({
-        "role": "user",
-        "content": (
-            "[OPEN UNKNOWNS] host-owned; only a host receipt (read/grep/test result) closes a row, "
-            "never a claim. CRITICAL rows block done.\n"
-            "- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -"
-        ),
-    }).encode() + b", "
-    assert baseline_requests[-1].count(old_status_row) == 1
-    assert candidate_requests[-1] == baseline_requests[-1].replace(old_status_row, b"", 1)
+    assert _discount_reference_requests(baseline_requests, candidate_requests) == candidate_requests
 
 
 def test_both_spec_switches_off_preserve_stable_public_check_request_bytes(
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import enginecheck
     from kernel_spec_obligations import applicable
     from test_spec_obligations_e2e import SPEC_BASE_RELEASE
+    from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
+    from tools.greenfact_reference import NEW_CLAIM, OLD_CLAIM, rewrite_reference_wires
     from tools.pinned_tree import pinned_tree
 
     candidate = Path(__file__).resolve().parents[1]
     baseline = pinned_tree(SPEC_BASE_RELEASE, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     test_path = "tests/test_value.py"
     task = "1. Keep VALUE equal to 42 in target.py.\n2. Keep STATUS equal to ready."
     assert applicable(task, product_paths=["target.py"], check_paths=[test_path],
@@ -759,39 +936,47 @@ def test_both_spec_switches_off_preserve_stable_public_check_request_bytes(
         {"tool": "run_tests", "required": True, "arguments": {"target": test_path}},
         {"tool": "read", "required": True, "arguments": {"path": test_path}},
     ]
+    def run_profile(profile_path: Path, label: str, source: Path) -> enginecheck.Trace:
+        return enginecheck.run(enginecheck.Scenario(
+            files=files, task=task, steps=steps, max_turns=len(steps),
+            cli_args=("--profile", str(profile_path)),
+        ), tmp_path / label, source_root=source)
+
     profile = baseline / "src/stateframe/profiles/r2hc3.json"
-    monkeypatch.setattr(enginecheck, "ROOT", baseline)
-    baseline_run = enginecheck.run(enginecheck.Scenario(
-        files=files, task=task, steps=steps, max_turns=len(steps),
-        cli_args=("--profile", str(profile)),
-    ), tmp_path / "ledger-off-base")
-    candidate_profile = json.loads(profile.read_bytes())
+    archived_bytes = profile.read_bytes()
+    baseline_run = run_profile(profile, "ledger-off-base", baseline)
+    shared_profile = write_shared_profile(baseline, tmp_path / "shared-profile.json", adjacent, candidate)
+    projected_run = run_profile(shared_profile, "ledger-off-projected-profile", baseline)
+    assert profile.read_bytes() == archived_bytes
+    assert projected_run.exit_code == baseline_run.exit_code
+    assert projected_run.requests == baseline_run.requests
+
+    candidate_profile = json.loads(shared_profile.read_bytes())
     # The numbered task triggers generated-check authoring even with spec witnesses off.
     candidate_profile["switches"].update(_SPEC_OFF_PARITY_SWITCHES)
     candidate_profile["switches"]["STATEFRAME_TESTMAKER"] = "off"
     candidate_profile_path = tmp_path / "candidate-profile.json"
     candidate_profile_path.write_text(json.dumps(candidate_profile), encoding="utf-8")
-    monkeypatch.setattr(enginecheck, "ROOT", candidate)
-
-    def run_current(profile_path: Path, label: str) -> enginecheck.Trace:
-        return enginecheck.run(enginecheck.Scenario(
-            files=files, task=task, steps=steps, max_turns=len(steps),
-            cli_args=("--profile", str(profile_path)),
-        ), tmp_path / label)
-
-    candidate_run = run_current(candidate_profile_path, "both-switches-off")
+    candidate_run = run_profile(candidate_profile_path, "both-switches-off", candidate)
+    adjacent_run = run_profile(candidate_profile_path, "adjacent-both-switches-off", adjacent)
     implicit_profile_path = tmp_path / "implicit-off-profile.json"
     for name in ("STATEFRAME_SPEC_WITNESSES",):
         del candidate_profile["switches"][name]
     implicit_profile_path.write_text(json.dumps(candidate_profile), encoding="utf-8")
-    implicit_run = run_current(implicit_profile_path, "both-switches-unset")
+    implicit_run = run_profile(implicit_profile_path, "both-switches-unset", candidate)
 
     # The bounded script observes the real check without changing the repo.
     assert baseline_run.exit_code == implicit_run.exit_code == candidate_run.exit_code == 1
     assert len(baseline_run.requests) == len(implicit_run.requests) == len(candidate_run.requests) == len(steps)
     assert candidate_run.requests == implicit_run.requests
-    assert candidate_run.requests == baseline_run.requests
-    for trace in (baseline_run, implicit_run, candidate_run):
+    # The historical run says all tests passed for this selected public check.
+    # Require its exact scoped wording update and byte parity everywhere else.
+    for historical, current in zip(baseline_run.requests, candidate_run.requests, strict=True):
+        assert historical.count(OLD_CLAIM) == current.count(NEW_CLAIM) == 1
+    assert candidate_run.requests == rewrite_reference_wires(baseline_run.requests, candidate_run.requests)
+    assert adjacent_run.exit_code == 1
+    assert adjacent_run.requests == candidate_run.requests
+    for trace in (baseline_run, projected_run, implicit_run, candidate_run, adjacent_run):
         assert any(event.get("kind") == "test_subprocess_completed" and event.get("exit_code") == 0
                    and event.get("binding_stable") is True for event in trace.events)
         assert not any(event.get("kind") in {"spec_obligations_extract", "blind_witness_authored"}

@@ -2128,6 +2128,38 @@
       "witness_assertion": "assert wires == inputs"
     },
     {
+      "scenario_id": "test_mutation_adversarial_parity_test_mutation_layer_block_set_covers_every_mutation_module",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_mutation_layer_block_set_covers_every_mutation_module",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_mutation_layer_block_set_covers_every_mutation_module"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert {stem for stem in every_stem if 'mutat' in stem.lower()} == MUTATION_LAYER"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_parity_comparison_catches_one_extra_mutation_byte",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_parity_comparison_catches_one_extra_mutation_byte",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_parity_comparison_catches_one_extra_mutation_byte"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert 'request 1 differs from the absent-layer control' in str(first.value)"
+    },
+    {
       "scenario_id": "test_mutation_adversarial_parity_test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema",
       "nodeid": "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema",
       "item_nodeids": [
@@ -2159,6 +2191,72 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert [expected_current_request(body, task) for body in public] == current"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_mutation_l0_request_bytes_match_pinned_releases",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-off-discount_bug]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-off-tiny_site]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-off-brief_to_report]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-on-discount_bug]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-on-tiny_site]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[unset-on-brief_to_report]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-off-discount_bug]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-off-tiny_site]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-off-brief_to_report]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-on-discount_bug]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-on-tiny_site]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases[off-on-brief_to_report]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert effects[label] == effects[\"historical\"], label"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_mutation_l0_resume_selection_matches_pinned_releases",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases[unset-off]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases[unset-on]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases[off-off]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases[off-on]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert effects[label] == effects[\"historical\"], label"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_shared_profile_rejects_an_unexpected_registry_retirement",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_shared_profile_rejects_an_unexpected_registry_retirement",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_shared_profile_rejects_an_unexpected_registry_retirement"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert not path.exists()"
     },
     {
       "scenario_id": "test_mutation_adversarial_parity_test_shipped_profile_leaves_mutations_inactive",
@@ -2276,6 +2374,22 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert calls == [(tree, example, resume) for example, resume in [(name, False) for name in parity.EXAMPLES] + [('discount_bug', True)] for tree in (baseline, candidate)]"
+    },
+    {
+      "scenario_id": "test_off_wire_pin_test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures",
+      "nodeid": "tests/test_off_wire_pin.py::test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures",
+      "item_nodeids": [
+        "tests/test_off_wire_pin.py::test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert check_header() == release_pin()"
     },
     {
       "scenario_id": "test_parallel_shell_parity_test_off_mode_shell_directory_is_not_tracked_as_created_file",
@@ -2496,6 +2610,24 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert rebuilt[name] == body"
+    },
+    {
+      "scenario_id": "test_spec_obligations_hstack_e2e_test_discount_request_parity_rejects_wrong_claims_and_binding_warnings",
+      "nodeid": "tests/test_spec_obligations_hstack_e2e.py::test_discount_request_parity_rejects_wrong_claims_and_binding_warnings",
+      "item_nodeids": [
+        "tests/test_spec_obligations_hstack_e2e.py::test_discount_request_parity_rejects_wrong_claims_and_binding_warnings"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert _discount_reference_requests(historical, current) == current"
     },
     {
       "scenario_id": "test_stable_wire_tail_test_relayout_keeps_windows_before_the_first_changed_one_byte_identical",

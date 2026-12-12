@@ -169,9 +169,14 @@ def _environment(model_url: str, workspace: Path) -> dict[str, str]:
     return environment
 
 
-def _task_tail(model_url: str) -> list[str]:
+_FIX_TASK = "Inspect the pricing module, make the requested fix, and verify it."
+# The parallel workload changes no file, and done accepts an unchanged finish only for an explicit read-only task.
+_READ_ONLY_TASK = "Read left.py and right.py and report their values without changing any files."
+
+
+def _task_tail(model_url: str, task: str = _FIX_TASK) -> list[str]:
     return [
-        "--repo", "repo", "--task", "Inspect the pricing module, make the requested fix, and verify it.",
+        "--repo", "repo", "--task", task,
         "--profile", "r2hc3", "--endpoint", model_url, "--model", "scripted",
         "--shell", "off", "--shell-network", "none",
     ]
@@ -185,8 +190,12 @@ def _scenario_document(name: str) -> dict[str, object]:
     }}
     done = {"tool": "done", "arguments": {"summary": "The pricing change is complete."}}
     if name == "parallel_workers":
+        # Each worker finishes unchanged. Done accepts that only for an explicit read-only goal with no declared
+        # outputs, so the goal is read-only and "exports" is declared empty: left out, the planner derives an export
+        # from the check's import of VALUE, and a unit with an export must change a file before done.
         contracts = [
-            {"id": unit, "goal": f"Inspect {unit}.", "owns": [f"{unit}.py"]}
+            {"id": unit, "goal": f"Read {unit}.py and report its value without changing any files.",
+             "owns": [f"{unit}.py"], "exports": []}
             for unit in ("left", "right")
         ]
         return {
@@ -227,17 +236,36 @@ def _native(python, workspace, environment, *args, stdin=None):
                           input=stdin, capture_output=True, text=True)
 
 
+def _tree_progress(root: Path) -> tuple[int, int]:
+    """Count and newest mtime of the files under root: changes whenever the run writes anything."""
+    count = newest = 0
+    for directory, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                newest = max(newest, os.lstat(os.path.join(directory, name)).st_mtime_ns)
+            except FileNotFoundError:
+                continue
+            count += 1
+    return count, newest
+
+
 def _interrupt(python, workspace, environment, arguments, script):
     with subprocess.Popen([str(python), "-m", "stateframe", *arguments], cwd=workspace,
                           env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdin=subprocess.DEVNULL, start_new_session=True) as process:
         try:
-            ready_deadline = time.monotonic() + scaled(60.0)
-            while not script.awaiting_reply.wait(timeout=min(0.05, max(0.0, ready_deadline - time.monotonic()))):
+            # Liveness is progress, not elapsed time: under host load the run can take minutes to reach its
+            # provider request, so the bound restarts whenever the run directory changes.
+            stall = scaled(60.0)
+            progress = _tree_progress(workspace / "run")
+            stall_deadline = time.monotonic() + stall
+            while not script.awaiting_reply.wait(timeout=0.05):
                 assert process.poll() is None, "run exited before recording the interrupted request"
-                assert time.monotonic() < ready_deadline, (
-                    "run never reached the interrupted provider request within "
-                    f"{scaled(60.0):g} s")
+                if (current := _tree_progress(workspace / "run")) != progress:
+                    progress, stall_deadline = current, time.monotonic() + stall
+                assert time.monotonic() < stall_deadline, (
+                    "run made no progress toward the interrupted provider request for "
+                    f"{stall:g} s")
             signal_run_owned(
                 workspace / "run", process, signal.SIGINT,
                 deadline=time.monotonic() + 5,
@@ -317,7 +345,8 @@ def _workload(name, workspace, python):
     archived_spans = []
     interrupted_calls = 0
     run = workspace / "run"
-    arguments = ["run", "--run-dir", "run", *_task_tail(model_url)]
+    arguments = ["run", "--run-dir", "run",
+                 *_task_tail(model_url, _READ_ONLY_TASK if name == "parallel_workers" else _FIX_TASK)]
     try:
         if name == "parallel_workers":
             arguments.extend(("--parallel", "2"))
@@ -334,8 +363,11 @@ def _workload(name, workspace, python):
                     script._states[0] = "consumed"
             result = _native(python, workspace, environment, "resume", "run")
         elif name == "chat":
+            # Name the local profile like the run workloads do: the default profile is the hosted one, which pins
+            # a 262144-token context that the scripted server's 65536-token slot refuses before any request.
             result = _native(python, workspace, environment, "chat", "--session-dir", "session",
-                             *_task_tail(model_url)[0:2], "--shell", "off", "--shell-network", "none",
+                             *_task_tail(model_url)[0:2], "--profile", "r2hc3", "--endpoint", model_url,
+                             "--model", "scripted", "--shell", "off", "--shell-network", "none",
                              stdin="Fix the pricing code.\nConfirm the result.\n/quit\n")
         else:
             result = _native(python, workspace, environment, *arguments)
@@ -345,6 +377,13 @@ def _workload(name, workspace, python):
         )
         script.assert_consumed()
         if name == "parallel_workers":
+            # A read-only parent finishes green on its own when parallel admission is refused, so name the
+            # admission record before counting workers: a refusal must fail here with its journaled reason.
+            results = sorted(run.glob("parallel/*/result.json"))
+            assert results, "parallel workload recorded no parallel call"
+            admission = json.loads(results[0].read_text(encoding="utf-8")).get("admission", {})
+            assert admission.get("status") == "ADMITTED", ("parallel admission", admission.get("status"),
+                                                           admission.get("refusal"))
             assert script.worker_calls >= 2
     finally:
         model.shutdown()
@@ -510,11 +549,12 @@ def test_end_to_end_reader(tmp_path, name):
             if name == "parallel_workers":
                 assert worker_count == 2
                 parent_result = json.loads(next(run.glob("parallel/*/result.json")).read_text())
-                assert [item["status"] for item in parent_result["outcomes"]] == ["REFUSED", "REFUSED"]
+                # Read-only units finish unchanged, and the parent commits each empty candidate.
+                assert [item["status"] for item in parent_result["outcomes"]] == ["COMMITTED", "COMMITTED"]
                 workers = [span for span in spans if span["name"] == "stateframe.subframe"]
                 assert len(workers) == 2
                 assert {_attrs(span)["stateframe.outcome"] for span in workers} == {"ok"}
-                assert {_attrs(span)["stateframe.parallel.disposition"] for span in workers} == {"refused"}
+                assert {_attrs(span)["stateframe.parallel.disposition"] for span in workers} == {"committed"}
             if name == "failing_check":
                 assert outcomes[1]["stateframe.outcome"] == "error"
                 assert any(_attrs(span)["stateframe.outcome"] == "fail" and span["status"]["code"] == 2

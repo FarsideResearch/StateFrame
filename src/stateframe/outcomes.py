@@ -362,6 +362,18 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         if isinstance(labels, dict) and isinstance(labels.get("public_change_coverage"), dict):
             projected["public_change_coverage"] = labels["public_change_coverage"]
         projected["verification"] = "unverified: unchanged bound paths"
+    elif (summary.get("runner_kind") == "generic" and final_source == "acceptance"
+          and runtime == "completed" and artifact == "saved"
+          and isinstance(summary.get("acceptance"), dict)):
+        # No-check task: host items decide pass/fail; attested items are never host-verified.
+        from .engine.kernel_task_acceptance import verification_text
+        block = summary["acceptance"]
+        host_failed = int(block.get("host_total") or 0) > int(block.get("host_passed") or 0)
+        # An agent-written red/green check is executed evidence; host acceptance must not hide it.
+        projected["verification"] = (
+            "verified by an agent-written check"
+            if summary.get("authored_check_receipt_id") and not host_failed else
+            verification_text(block))
     elif summary.get("runner_kind") == "generic" and runtime == "completed" and artifact == "saved":
         if check == "pass":
             projected["verification"] = test_label or {"build": "verified by build only",
@@ -492,12 +504,15 @@ def exit_code(summary: dict[str, object]) -> int:
     if runtime in ("engine_error", "missing_result", "provider_transport_failure",
                    "context_too_small") or runtime is None:
         return 2
-    if (runtime == "completed" and summary.get("engine_result") == "SUBMITTED"
+    engine_result = summary.get("engine_result",
+                                (summary.get("engine_terminal") or {}).get("result"))
+    if (runtime == "completed" and engine_result == "SUBMITTED"
             and summary.get("artifact") == "saved"
             and (summary.get("check_outcome") == "pass"
                  or (summary.get("applied_with_contested_originals") and summary.get("applied_in_place"))
+                 # No check, or acceptance with no host-verifiable item: nothing ran, nothing failed.
                  or (summary.get("runner_kind") == "generic"
-                     and summary.get("check_source") == "none"
+                     and summary.get("check_source") in {"none", "acceptance"}
                      and summary.get("check_outcome") == "not_run"))
             and (summary.get("child_exit_code") == 0
                  or (summary.get("engine_terminal") or {}).get("reason_code") == RECOVERED_FROM_JOURNAL)):

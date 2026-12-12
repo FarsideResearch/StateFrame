@@ -94,6 +94,12 @@ def _qualify_recorded_request(monkeypatch, runtime, capture, body, *, prompt_tok
 
     monkeypatch.setattr("kernel_working_set_live.live_measure", lambda _meter: measure)
 
+    # Since 817bafbc a context setting must match the live server slot. The endpoint below is
+    # fictional, so report a slot equal to the configured window.
+    import kernel_endpoint_size
+    monkeypatch.setattr("kernel_context_capacity.probe_n_ctx",
+                        lambda *_args, **_kwargs: kernel_endpoint_size.ENDPOINT_SIZE.context_tokens)
+
     monkeypatch.setattr("kernel_request_kind.classify", lambda *args: True)
     monkeypatch.setattr(truth, "capture_context", lambda *args, **kwargs: {})
     monkeypatch.setattr("kernel_wire_truth_facts.require_fact_context", lambda value: value)

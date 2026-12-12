@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from _hero_profile import historical_profile_args
 from _journal import measurement_events
 from _timeouts import scaled
 from acceptance._support import assert_tree_imports, tree_python
@@ -26,6 +25,7 @@ from fixtures.process_signals import record_identity, signal_run_owned, signal_r
 from stateframe import runner
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
 from test_hook_wiring_parity import _write_launchers
+from tools.adjacent_release import ADJACENT_RELEASE, PROFILE_PATH, write_shared_profile
 from tools.pinned_tree import pinned_tree
 
 BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
@@ -276,9 +276,9 @@ def _env(switch):
     return environment
 
 
-def _launch(python, launcher, wrapper, run, trace, endpoint, repo):
+def _launch(python, launcher, wrapper, run, trace, endpoint, repo, *, profile="r2hc3"):
     return [python, str(launcher), str(wrapper), str(trace), "run",
-            "--repo", str(repo), "--task", TASK, "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted",
+            "--repo", str(repo), "--task", TASK, "--profile", str(profile), "--endpoint", endpoint, "--model", "scripted",
             "--run-dir", str(run), "--test-python", sys.executable, "--max-turns", "16",
             "--no-run-env", "--quiet"]
 
@@ -286,6 +286,8 @@ def _launch(python, launcher, wrapper, run, trace, endpoint, repo):
 @pytest.mark.host_sandbox
 def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     baseline = pinned_tree(BASE, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    shared = write_shared_profile(baseline, tmp_path / "shared.json", adjacent, CURRENT)
     repo, run = tmp_path / "repo", tmp_path / "run"
     _repo(repo, DRAFT)
     launcher, wrapper = tmp_path / "launcher.py", tmp_path / "wrapper.py"
@@ -295,7 +297,7 @@ def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, t
     thread.start()
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
 
-    def run_with_resume(checkout, switch, label):
+    def run_with_resume(checkout, switch, label, profile=shared):
         python = tree_python(checkout / "src", tmp_path / f"{label}-python")
         assert_tree_imports(python, checkout / "src", Path(checkout.anchor))
         script = _script()
@@ -314,8 +316,9 @@ def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, t
         server.RequestHandlerClass = _capture_handler(script, requests)
         trace = tmp_path / f"{label}-modules.json"
         environment = _env(switch)
-        command = _launch(python, launcher, wrapper, run, trace, endpoint, repo)
-        command.extend(historical_profile_args(checkout, baseline, environment))
+        if checkout != baseline:
+            environment["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+        command = _launch(python, launcher, wrapper, run, trace, endpoint, repo, profile=profile)
         process = subprocess.Popen(command,
                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -341,8 +344,10 @@ def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, t
             # rebuilt bytes against the provider's original completed exchanges too.
             rebuilt = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
             assert rebuilt[:2] == original[:2]
+            diff = (run / "final.diff").read_bytes()
+            assert DRAFT.encode() in diff
             run.rename(tmp_path / label)
-            return requests, rebuilt
+            return requests, rebuilt, diff
         finally:
             interrupted.set()
             if process.poll() is None:
@@ -351,9 +356,17 @@ def test_f012_draft_caller_freely_off_request_bytes_match_pinned_099(tmp_path, t
                 process.communicate(timeout=scaled(10))
 
     try:
-        reference = run_with_resume(baseline, None, "reference")
-        assert run_with_resume(CURRENT, None, "default") == reference
-        assert run_with_resume(CURRENT, "false", "explicit-off") == reference
+        # First prove the shared profile reproduces the archived 0.9.9 exchanges.
+        historical = run_with_resume(baseline, None, "reference", baseline / PROFILE_PATH)
+        assert run_with_resume(baseline, None, "historical-shared") == historical
+        # The host panels evolved after 0.9.9. Compare all provider and replay
+        # bytes to the adjacent release, keeping the original edit across both eras.
+        previous = run_with_resume(adjacent, None, "adjacent")
+        default = run_with_resume(CURRENT, None, "default")
+        explicit_off = run_with_resume(CURRENT, "false", "explicit-off")
+        assert previous[2] == historical[2]
+        assert default == previous
+        assert explicit_off == previous
     finally:
         server.shutdown()
         server.server_close()

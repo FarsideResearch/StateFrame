@@ -50,6 +50,76 @@ def should_trigger(stdout: str, returncode: int) -> bool:
     return any(marker in stdout for marker in _COLLECTION_MARKERS)
 
 
+# Same marker the check receipts use for a setup failure (kernel_check_receipts._summary):
+# the runner never reached a test, so its zero counts are not a result.
+ENVIRONMENT_ERROR_MARKER = "ENVIRONMENT_ERROR"
+# pytest exit codes (pytest.ExitCode): 1 = tests ran and some failed, 2 = interrupted,
+# 3 = internal error, 4 = usage error (a conftest that cannot import exits here), 5 = no
+# tests collected. Quiet addopts (-q -q) drop the "N failed" count line, so output text alone
+# cannot tell a red suite from a runner that never started; the exit code can.
+_TESTS_FAILED = 1
+_NO_TESTS_COLLECTED = 5
+_ERROR_LINE_RE = re.compile(r"(No module named [^\n]+|\w*(?:Error|Exception)\b[^\n]*)")
+# The interpreter, not pytest, exits 1 when `python -m pytest` cannot import pytest at all.
+_PYTEST_IMPORT_FAILED_RE = re.compile(r"No module named '?pytest'?(?:\s|$)")
+_TEST_RESULT_LINE_RE = re.compile(r"^(?:FAILED|ERROR|PASSED|XFAIL|XPASS|SKIPPED) \S", re.MULTILINE)
+
+
+def _invokes_pytest(args: object) -> bool:
+    """True when the command runs pytest (`-m pytest` or a pytest executable), even when wrapped."""
+    if isinstance(args, (str, bytes)) or not isinstance(args, (list, tuple)):
+        return False
+    words = [os.fspath(arg) if isinstance(arg, (str, os.PathLike)) else "" for arg in args]
+    return (any(words[i] == "-m" and words[i + 1] == "pytest" for i in range(len(words) - 1))
+            or any(os.path.basename(word) in {"pytest", "py.test"} for word in words))
+
+
+def _pytest_started(completed: subprocess.CompletedProcess[str]) -> bool:
+    """For a pytest command: did collection start? Judged by exit code first, output second."""
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    if completed.returncode == _TESTS_FAILED:
+        # Exit 1 is pytest's "tests failed" unless the interpreter could not import pytest.
+        return not _PYTEST_IMPORT_FAILED_RE.search(stderr)
+    # 2/3/4 (and anything else): a test result or a count line proves collection started.
+    return bool(any(_summary_counts(stdout)) or _TEST_RESULT_LINE_RE.search(stdout))
+
+
+def runner_environment_error(completed: subprocess.CompletedProcess[str],
+                             label: str) -> str | None:
+    """Loud receipt when the suite runner failed before any test ran; None otherwise.
+
+    "No module named pytest" (or a broken conftest import) exits nonzero with no summary
+    counts. Reporting that as "0 passed, 0 failed, 0 errors" would read as a clean suite.
+    A pytest command is classified by its exit code (see above). Any other runner keeps the
+    output fallback: nonzero exit with no pass/fail/error counts reads as not started.
+    """
+    stdout = completed.stdout or ""
+    if completed.returncode in (0, _NO_TESTS_COLLECTED):
+        return None
+    if _invokes_pytest(completed.args):
+        if _pytest_started(completed):
+            return None
+    elif any(_summary_counts(stdout)):
+        return None
+    detail = _runner_error_detail("\n".join((completed.stderr or "", stdout)))
+    header = (f"{label}: {ENVIRONMENT_ERROR_MARKER} {detail} (exit {completed.returncode}); "
+              "the test runner could not start, so no test ran. This is NOT a pass.")
+    footer = ("This is an environment problem, not a test result: the interpreter running the "
+              "suite cannot import its runner or conftest.")
+    return _compose(header, [], footer)
+
+
+def _runner_error_detail(text: str) -> str:
+    """The most specific error line in the runner output, bounded."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        match = _ERROR_LINE_RE.search(line)
+        if match:
+            return match.group(1)[:_MAX_LINE_CHARS]
+    return (lines[-1][:_MAX_LINE_CHARS] if lines else "no runner output")
+
+
 def _summary_counts(stdout: str) -> tuple[int, int, int]:
     """Return (passed, failed, errors) from the last pytest summary-looking line."""
     summary = ""
@@ -152,6 +222,8 @@ def _original_suite_receipt(root_path, executable, timeout_s, row):
 
     if refusal := original_test_integrity(root_path, row):
         return refusal
+    if loud := runner_environment_error(completed, _HEADER):
+        return loud
     stdout = completed.stdout or ""
     passed, failed, errors = _summary_counts(stdout)
     header = f"{_HEADER}: {passed} passed, {failed} failed, {errors} errors."

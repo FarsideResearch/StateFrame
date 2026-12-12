@@ -375,6 +375,18 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
                                           for row in sends if "error" not in row), detail
     assert Counter(main_sends + testmaker_sends) == Counter(endpoint_digests), detail
     assert any((row["request_id"], row["body_sha256"]) in solver_sends for row in target_proofs), detail
+    kinds = {row.get("call_kind") for row in sends}
+    assert kinds <= {"framefit5_primary", "spec_obligations_answer"}, (kinds, detail)
+    recorded_solver_digests = {
+        "sha256:" + row["request_sha256"] for row in sends
+        if row.get("call_kind") == "framefit5_primary" and "error" not in row
+    }
+    assert recorded_solver_digests == {digest for _, digest in solver_sends}, detail
+    side_digests = {
+        "sha256:" + row["request_sha256"] for row in sends
+        if row.get("call_kind") == "spec_obligations_answer" and "error" not in row
+    }
+    assert side_digests.isdisjoint(row.get("body_sha256") for row in budget_rows), detail
     assert not blocked_proofs, detail
     if sticky:
         sent_ids = [request_id for request_id, _ in solver_sends]

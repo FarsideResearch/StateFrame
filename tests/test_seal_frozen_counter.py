@@ -266,7 +266,7 @@ def test_prefit_menu_binding_defers_final_proof_until_after_fit(monkeypatch):
     import kernel_request_tool_surface
 
     monkeypatch.setenv("STATEFRAME_TOOL_MENU_MEMO", "off")
-    monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "off")
+    monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "off")  # engine carrier for keep_tool_definitions
     monkeypatch.setenv("STATEFRAME_REQUEST_TOOL_FLOOR", "off")
     monkeypatch.delenv("SF_LAB_DETFIX3", raising=False)
     monkeypatch.setattr(kernel_done_is_submit_authority, "enabled", lambda _runtime: False)

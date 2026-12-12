@@ -48,6 +48,34 @@ def test_fault_worker_pins_the_checkout_before_importing_engine(tmp_path):
                    check=True)
 
 
+def _is_obligation_extraction(request: dict) -> bool:
+    """The host-owned spec-obligation side call, in either transport shape.
+
+    Tool-calling dialects send a forced spec_obligations_answer tool; strict-schema dialects
+    rewrite the same call to a json_schema response_format requiring "obligations".
+    """
+    choice = request.get("tool_choice")
+    function = choice.get("function") if isinstance(choice, dict) else None
+    if isinstance(function, dict) and function.get("name") == "spec_obligations_answer":
+        return True
+    response_format = request.get("response_format")
+    schema = (response_format.get("json_schema") or {}).get("schema") if isinstance(
+        response_format, dict) and isinstance(response_format.get("json_schema"), dict) else None
+    return isinstance(schema, dict) and schema.get("required") == ["obligations"]
+
+
+def test_obligation_extraction_requests_are_recognised_by_their_forced_tool():
+    forced = {"tool_choice": {"type": "function", "function": {"name": "spec_obligations_answer"}}}
+    assert _is_obligation_extraction(forced)
+    assert not _is_obligation_extraction({"tool_choice": "auto", "tools": [{}]})
+    assert not _is_obligation_extraction({"tool_choice": {"type": "function", "function": {"name": "read"}}})
+    strict = {"response_format": {"type": "json_schema", "json_schema": {
+        "name": "x", "strict": True, "schema": {"type": "object", "required": ["obligations"]}}}}
+    assert _is_obligation_extraction(strict)
+    assert not _is_obligation_extraction({"response_format": {"type": "json_object"}})
+    assert not _is_obligation_extraction({})
+
+
 class _CaseScript(Script):
     def next_call(self, offered: list[str]) -> dict:
         if (self.position == 2 and len(self.steps) > 2
@@ -198,7 +226,11 @@ def _run_case(
                 f"engine result:\n{result}"
             ) from error
     assert (run / "engine-result.json").is_file()
-    return run, script.requests, task_result_path
+    # The engine front-loads spec-obligation extraction: forced spec_obligations_answer calls
+    # (retries included) that are sent before the first agent turn, hence before any wall or
+    # boundary fault under test. They are not agent provider requests.
+    return run, [request for request in script.requests
+                 if not _is_obligation_extraction(request)], task_result_path
 
 
 def _assert_request_budget(requests: list[dict], *, solver_turns: int) -> None:

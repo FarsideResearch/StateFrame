@@ -35,6 +35,7 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 import kernel_parallel_retirement as parallel_retirement
+from kernel_git_env import scrubbed_git_env
 from kernel_shell_tool import SHELL_SCHEMA
 from kernel_tool_surface import (
     composed_dispatchable,
@@ -1200,7 +1201,7 @@ class FileSet:
         if not isinstance(entry, Mapping) and isinstance(row.get("path"), str):
             entry = {"path": row["path"]}
         empty_discovery_entry = (
-            row.get("scope_source") == "discovery"
+            (row.get("scope_source") == "discovery" or _empty_tree_row(row))
             and isinstance(entry, Mapping)
             and entry.get("path") == ""
         )
@@ -1716,6 +1717,12 @@ def _missing_declared_paths(root: pathlib.Path, fileset: FileSet, *,
     return tuple(path for path in fileset.paths if not (root / path).is_file())
 
 
+def _empty_tree_row(row: Mapping[str, object]) -> bool:
+    """A user-repo row with no product files and an unscoped whole workspace (new work)."""
+    from kernel_empty_tree import is_empty_tree_row
+    return is_empty_tree_row(row)
+
+
 def _product_roots(row: Mapping[str, object]) -> tuple[str, ...]:
     """Include declared creates when registering product files for capture."""
     roots: list[str] = []
@@ -1917,6 +1924,45 @@ def _product_source_paths(root: pathlib.Path, fileset: FileSet,
         if _is_product_path(relative, row):
             paths.add(relative)
     return tuple(sorted(paths))
+
+
+def _acceptance_candidate_changed(runtime, root: pathlib.Path, parent: pathlib.Path | None,
+                                  row: Mapping[str, object], created: Collection[str]) -> bool:
+    """Recognize retained product creates beyond the startup-path comparison."""
+    from kernel_done_is_submit_authority import candidate_changed
+    from kernel_tool_paths import receipt_target_path
+    from kernel_tool_surface import new_files_forbidden
+
+    if candidate_changed(runtime):
+        return True
+    if (parent is None or not created or not parent.is_dir() or new_files_forbidden(runtime)):
+        return False
+    # This set comes from admitted host effects (and is restored from the checkpoint).
+    # A create that was removed, or that put back a parent file, proves no new product work.
+    hooks = getattr(runtime, "_hook_wiring", None)
+    for value in created:
+        path = pathlib.Path(value)
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root).as_posix()
+        original = parent / relative
+        if (not _is_product_path(relative, row) or receipt_target_path(root, path) != relative
+                or receipt_target_path(parent, original) != relative
+                or protected_test_path(path, getattr(runtime, "protected_tests", ()))
+                or (hooks is not None and hooks.protected(path))):
+            continue
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+        except OSError:
+            continue
+        try:
+            original.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def _visible_submission_sources(runtime, root, fileset, row, target):
@@ -8608,53 +8654,9 @@ def _offer_micrograph_after_write(measurement, d, brief, root, tool, path: pathl
             hook_runnable(measurement, d, brief, root, str(path))
 
 
-def _jit_clause_tail(measurement, d, brief, root, tool, path, new_source, *, hold=False) -> str:
-    """D11 JIT clauses: the design-note paragraphs for a module, at its first applied edit.
-
-    Default off (STATEFRAME_JIT_CLAUSES). Needs the design call's note; fail-open, never blocks the edit.
-    """
-    import kernel_jit_clauses as jit
-
-    note = getattr(measurement, "design_note", None)
-    if not jit.enabled() or not note or (jit.timing() == "before") != hold:
-        return ""
-    try:
-        state = getattr(measurement, "jit_clause_state", None)
-        if state is None:
-            state = measurement.jit_clause_state = jit.JitState()
-        rel = str(path or "").strip()
-        try:
-            rel = pathlib.Path(rel).resolve().relative_to(pathlib.Path(root).resolve()).as_posix() \
-                if pathlib.Path(rel).is_absolute() else pathlib.PurePosixPath(rel).as_posix()
-        except ValueError:
-            return ""
-        issue = str(d.get("_bridge_ordinary_brief") or d.get("msg") or brief or "")
-        block = (state.hold if hold else state.block)(
-            tool=tool, path=rel, new_source=str(new_source or ""), root=root,
-            note=str(note), issue=issue, budget_bytes=jit.budget())
-    except Exception as error:  # noqa: BLE001 - an advisory tail must never stop the run
-        measurement.journal.emit("jit_clauses_failed", error_type=type(error).__name__)
-        return ""
-    if not block:
-        return ""
-    size = len(block.encode("utf-8"))
-    measurement.journal.emit("jit_clauses_held" if hold else "jit_clauses_computed", path=rel, tool=tool,
-                             block_bytes=size)
-    if hold:
-        # the refusal stays the newest exchange, so it reaches the wire; receipt only
-        jit.queue_on_wire(measurement, block, hold=True, path=rel, tool=tool, mode="hold")
-        return block
-    # After-write: the edit reply is folded into the frame once the host's auto_verify exchange
-    # becomes the newest one (0.12.0: 8 attached, 0 of 314 requests carried it). Queue it for the
-    # final-wire hook instead; kernel_wire_delivery settles it against the bytes actually sent.
-    jit.queue_on_wire(measurement, block)
-    return ""
-
-
-def _design_call_slot_fields(body, environ=None):
-    """Pin the design call to the run's slot like every other request: with STATEFRAME_PROMPT_CACHE
-    on and REACT_SLOT_ID set, the provider boundary refuses a body without id_slot+cache_prompt
-    (jit3 12-02: provider_capability_missing, the note never existed and JIT stayed inert)."""
+def _pinned_slot_fields(body, environ=None):
+    """Pin an auxiliary call to the run's slot like every other request: with STATEFRAME_PROMPT_CACHE
+    on and REACT_SLOT_ID set, the provider boundary refuses a body without id_slot+cache_prompt."""
     source = os.environ if environ is None else environ
     raw_slot = source.get("REACT_SLOT_ID")
     if raw_slot is None:
@@ -8668,77 +8670,6 @@ def _design_call_slot_fields(body, environ=None):
     from kernel_prompt_cache import configure_pinned_slot
     configure_pinned_slot(body, slot, environ)
     return body
-
-
-DESIGN_NOTE_REQUEST_SHARE = 0.20  # of the request byte ceiling; every user message is a protected section
-
-
-def _run_design_call(d, root, brief, msgs, baseline_messages, measurement, api, key) -> str | None:
-    """D11 design call: one no-tools call on the issue + starter tests, appended before turn 1.
-
-    Fail-open and default off (STATEFRAME_DESIGN_CALL). Uses the run's own endpoint/model as an
-    auxiliary capture; the note joins both the live and baseline prefixes, like a staged ticket.
-    """
-    import kernel_design_call as design_call
-    from kernel_read_first_phase import _subframe_child
-
-    if not design_call.enabled() or _subframe_child(d):
-        return None
-    issue = str(d.get("_bridge_ordinary_brief") or d.get("msg") or brief or "")
-
-    def provider(body):
-        from kernel_measurement import RequestCapture
-        from kernel_request_kind import bind_auxiliary
-
-        capture = RequestCapture(measurement.journal, getattr(measurement.owner, "current_step", 0),
-                                 measurement.snapshot_id, call_purpose="design_call",
-                                 endpoint_profile=getattr(measurement, "endpoint_profile", None))
-        bind_auxiliary(capture, "design_call")
-        body = _design_call_slot_fields(dict(body))
-        choice = capture.send(body, api, key)
-        if isinstance(choice, Mapping):
-            message = choice.get("message")
-            if isinstance(message, Mapping):
-                return message.get("content") or ""
-        return choice
-
-    from kernel_spec_obligations import OUTPUT_RESERVE_TOKENS, _input_tokens
-
-    try:
-        cap = int(os.environ.get("STATEFRAME_HERO_OUTPUT_TOKENS", "40000"))
-        window = int(os.environ.get("STATEFRAME_CONTEXT_TOKENS", "65536"))
-    except ValueError:
-        cap, window = 40_000, 65_536
-    try:
-        spec = design_call.prompt_spec()
-    except design_call.PromptUnavailable as error:
-        measurement.journal.emit("design_call_failed", reason="PROMPT_UNAVAILABLE", detail=str(error))
-        return None
-    prompt = design_call.build_prompt(issue, design_call.collect_tests(pathlib.Path(root)), spec)
-    budget = min(design_call.DEFAULT_MAX_TOKENS, cap,
-                 window - _input_tokens(prompt) - OUTPUT_RESERVE_TOKENS)
-    if budget <= 0:
-        measurement.journal.emit("design_call_failed", reason="OUTPUT_BUDGET_EXHAUSTED")
-        return None
-    home = os.environ.get("STATEFRAME_HOME")
-    note = design_call.run(
-        issue, pathlib.Path(root), provider,
-        cache_dir=pathlib.Path(home) / "design-cache" if home else None,
-        max_tokens=budget,
-        model=str(getattr(measurement, "model", "") or MODEL), journal=measurement.journal)
-    if note is None:
-        return None
-    # The note is never cut (a half clause misleads); one too large for the request is dropped.
-    from kernel_request_budget import HARD_MAX_REQUEST_BYTES
-    note_bytes = len(design_call.message(note)["content"].encode("utf-8"))
-    note_cap = int(HARD_MAX_REQUEST_BYTES * DESIGN_NOTE_REQUEST_SHARE)
-    if note_bytes > note_cap:
-        measurement.journal.emit("design_call_failed", reason="NOTE_EXCEEDS_REQUEST_ROOM",
-                                 note_bytes=note_bytes, cap=note_cap)
-        return None
-    for carrier in (msgs, baseline_messages):
-        design_call.attach(carrier, note)
-    return note
 
 
 def _testmaker_enabled() -> bool:
@@ -8797,7 +8728,7 @@ def _testmaker_provider(measurement: object, root: str | pathlib.Path, api: str,
     if slotless:
         # Match the run's selected model so capacity verification can check the actual pair.
         model = MODEL
-    slot_fields = _design_call_slot_fields({})
+    slot_fields = _pinned_slot_fields({})
     journal = None
 
     def provider(body: dict[str, object]) -> str:
@@ -10888,7 +10819,8 @@ def work(d, *, resume=None):
                     archive = subprocess.run(
                         ["git", "-C", str(mc_root), "archive", f"{sha}^",
                          "backend", "test_support"],
-                        capture_output=True, timeout=180, check=False)
+                        capture_output=True, timeout=180, check=False,
+                        env=scrubbed_git_env())
                     if archive.returncode == 0:
                         ar = subprocess.run(
                             ["tar", "-x", "-C", str(sbox / "repo")],
@@ -11014,7 +10946,8 @@ def work(d, *, resume=None):
             git_root = (src_repo.parent if d.get("repo") == "secondary"
                         else src_repo.parent)               # sample repository root for sample project
             gm = subprocess.run(["git", "-C", str(git_root), "log", "--format=%s",
-                                 "-1", d["sha"]], capture_output=True, text=True, timeout=30)
+                                 "-1", d["sha"]], capture_output=True, text=True, timeout=30,
+                                env=scrubbed_git_env())
             if gm.returncode == 0 and gm.stdout.strip():
                 brief = gm.stdout.strip()
         if os.environ.get("FAIR_BRIEF", "1") == "1":
@@ -11129,6 +11062,9 @@ def work(d, *, resume=None):
             _spec_witnesses_on = _spec_witnesses_on and _spec_task_applicable
         _witness_decoupled = _spec_witnesses_on and _decoupled_requested
         _done_deferral_on = os.environ.get("STATEFRAME_DONE_DEFERRAL", "off").strip().lower() == "on"
+        # Scoped on by the host only for no-check generic runs (task_acceptance_host.scope_switch).
+        _task_acceptance_review_on = os.environ.get(
+            "STATEFRAME_TASK_ACCEPTANCE", "off").strip().lower() == "on"
         _spec_ledger = None
         _witness_state: dict[str, object] | None = None
         _witness_journal: _BlindWitnessRunJournal | None = None
@@ -12345,9 +12281,6 @@ def work(d, *, resume=None):
             return _decide2_provider_result(choice)
 
         measurement.decide2_provider = _decide2_provider
-        if resume is None:
-            # The note also feeds D11 JIT clauses (STATEFRAME_JIT_CLAUSES) at each module's first edit.
-            measurement.design_note = _run_design_call(d, root, brief, msgs, baseline_messages, measurement, API, KEY)
         try:
             from kernel_v46_mechanism_wiring import (
                 sanitized_error_message as _v46_sanitized_error_message,
@@ -13435,9 +13368,6 @@ def work(d, *, resume=None):
         _boundary_live_recovery_pending = None
         _testmaker_on = _testmaker_enabled()
         _visible_no_break_on = _visible_no_break_enabled()
-        _jit_coverage_on = os.environ.get("STATEFRAME_JIT_COVERAGE", "off").strip().lower() == "on"
-        if _jit_coverage_on:
-            from kernel_jit_untouched import fire_coverage as _fire_jit_coverage
         for step in step_indices(step + 1, _loop_limit):
             _turn_contract_rebuild_used = False
             _turn_contract_rebuild_pending = None
@@ -13559,14 +13489,6 @@ def work(d, *, resume=None):
                     measurement, d, _remaining_budget_units(),
                     root=pathlib.Path(root) if root is not None else None,
                     initial_sources=locals().get("_initial_product_sources"))
-            if _jit_coverage_on:
-                _fire_jit_coverage(measurement, d, brief, root, trigger="green")
-            elif os.environ.get("STATEFRAME_JIT_UNTOUCHED", "off").strip().lower() == "on":
-                import kernel_jit_untouched as _jit_untouched
-                from kernel_requirement_recheck import _green_now
-
-                if not _jit_untouched.used(measurement) and _green_now(measurement):
-                    _jit_untouched.fire(measurement, d, brief, root, trigger="green")
             _kernel_checkpoint.save_point(sys._getframe(), step, POC)
             _kernel_checkpoint.freeze_warm_heap(step)
             # prepare() closes the previous native call and records its receipt.
@@ -13981,12 +13903,6 @@ def work(d, *, resume=None):
             if _provider_request and (xc := getattr(measurement, "_xc_checks", None)) is not None:
                 with suppress(Exception):  # XC evidence is advisory
                     xc.offer_due(step)
-            if (_jit_coverage_on and _provider_request
-                    and (reached(_loop_limit, step + 1) or _budget.model_decisions_remaining == 1
-                         or (_budget_mode == "response" and _budget.tool_attempts_remaining == 1))):
-                # Queue before request preparation while the final funded solver turn
-                # can still carry the block. Batch continuations do not call the model.
-                _fire_jit_coverage(measurement, d, brief, root, trigger="limit")
             if (_testmaker_on and _provider_request
                     and (reached(_loop_limit, step + 1) or _budget.model_decisions_remaining == 1
                          or (_budget_mode == "response" and _budget.tool_attempts_remaining == 1))):
@@ -15211,18 +15127,6 @@ def work(d, *, resume=None):
                                     msgs.append(_tool_reply_for_call(msgs, tool_call_id, _obs))
                                     measurement.observe(_name, _obs)
                                     continue
-                        # D11 JIT clauses, timing=before: hold the first write to a module that has
-                        # design clauses; nothing is applied and the model rewrites it with them in view.
-                        if (_name in ("edit", "str_replace", "file_create") and not _schema_errors
-                                and not isinstance(_args.get("edits"), list) and _args.get("path")):
-                            _jit_hold = _jit_clause_tail(
-                                measurement, d, brief, root, _name, str(_args.get("path")),
-                                str(_args.get("content") or _args.get("new_str") or ""), hold=True)
-                            if _jit_hold:
-                                bolt.receipt("tool", _name, _name, "REFUSED", _jit_hold[:240])
-                                measurement.observe(_name, _jit_hold)
-                                msgs.append(_tool_reply_for_call(msgs, tool_call_id, _jit_hold))
-                                continue
                         _unit_module = _loaded_unit_policy_module()
                         _unit = _unit_module.active() if _unit_module is not None else None
                         if _unit is not None:
@@ -16245,8 +16149,6 @@ def work(d, *, resume=None):
                                              _obs)
                             _obs = _append_structure_fact_observation(measurement, bolt, _obs, "edit")
                             if _obs.startswith("created "):
-                                _obs += _jit_clause_tail(measurement, d, brief, root, "file_create",
-                                                         _create_rel, str(_args.get("content") or ""))
                                 _offer_micrograph_after_write(measurement, d, brief, root, "file_create", _fc)
                                 if (xc := getattr(measurement, "_xc_checks", None)) is not None:
                                     with suppress(Exception):  # XC evidence is advisory
@@ -17788,6 +17690,30 @@ def work(d, *, resume=None):
                         break
                     continue
             if line.startswith("done"):
+                if _task_acceptance_review_on:
+                    import kernel_task_acceptance_review
+
+                    review_budget = min(
+                        (units for units in (
+                            _remaining_budget_units(),
+                            _budget.model_decisions_remaining,
+                            _budget.tool_attempts_remaining,
+                            remaining(_loop_limit, step + 1),
+                        ) if units is not None),
+                        default=None,
+                    )
+                    _acceptance_reply = kernel_task_acceptance_review.on_done(
+                        bolt.task_row, measurement.journal, _done_summary,
+                        steps_left=review_budget,
+                        candidate_changed=_acceptance_candidate_changed(
+                            measurement, root, src_repo, d, created_this_run))
+                    if _acceptance_reply is not None:
+                        measurement.observe("done", _acceptance_reply)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, _acceptance_reply, no_id_role="user",
+                            outcome=_ToolReplyOutcome.NO_OP,
+                        ))
+                        continue
                 if _done_deferral_on:
                     import kernel_done_deferral
 
@@ -17923,27 +17849,6 @@ def work(d, *, resume=None):
                         measurement, d, _remaining_budget_units(),
                         root=pathlib.Path(root) if root is not None else None,
                         initial_sources=locals().get("_initial_product_sources"))
-                    if _jit_coverage_on:
-                        _another_turn = (_remaining_budget_units() != 0
-                                         and _budget.model_decisions_remaining != 0
-                                         and not reached(_loop_limit, step + 1)
-                                         and (_budget_mode != "response" or _budget.tool_attempts_remaining != 0))
-                        if _fire_jit_coverage(measurement, d, brief, root, trigger="done",
-                                              another_turn=_another_turn):
-                            # The clauses ride the final wire, so the refusal need only ask for review.
-                            _coverage_reply = ("Review the uncovered design clauses before submitting, "
-                                               "then call done again.")
-                            _recheck = f"{_recheck}\n\n{_coverage_reply}" if _recheck else _coverage_reply
-                    elif (os.environ.get("STATEFRAME_JIT_UNTOUCHED", "off").strip().lower() == "on"
-                            and _remaining_budget_units() != 0):
-                        import kernel_jit_untouched as _jit_untouched
-
-                        if (not _jit_untouched.used(measurement)
-                                and _jit_untouched.fire(measurement, d, brief, root, trigger="done")):
-                            # The clauses themselves ride the final wire. Keep one copy on the request.
-                            _untouched_reply = ("Review the untouched-module design clauses before submitting, "
-                                                "then call done again.")
-                            _recheck = f"{_recheck}\n\n{_untouched_reply}" if _recheck else _untouched_reply
                     if _recheck is not None:
                         observation = _recheck + ("\n" + _jobs_stopped if _jobs_stopped else "")
                         bolt.receipt("done", line, "current candidate", "NEEDS_WORK", detail=observation)
@@ -21080,8 +20985,6 @@ def work(d, *, resume=None):
             # contract.  A second unconditional character slice here made receipts and
             # model-visible bytes disagree, especially for long lines and later pages.
             if _str_replace_applied and line.startswith("edit "):
-                delivered_obs += _jit_clause_tail(measurement, d, brief, root, "edit", line[5:],
-                                                  (locals().get("tool_str_args") or ("", ""))[1])
                 _offer_micrograph_after_write(measurement, d, brief, root, "edit", p)
                 if (xc := getattr(measurement, "_xc_checks", None)) is not None:
                     with suppress(Exception):  # XC evidence is advisory

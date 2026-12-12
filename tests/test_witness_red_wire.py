@@ -122,9 +122,7 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     profile = _profile(tmp_path, source=profile_source or source)
     document = json.loads(profile.read_text())
     document["switches"].update({
-        "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_FIRST_GREEN_DISCLOSURE": "off",
-        "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLEARING_LINES": "off",
         "STATEFRAME_WORKING_SET_ALLOCATOR": allocator,
     })
@@ -150,7 +148,6 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     if source == ROOT:
         # This fixture replaces the witness producer and exercises its wire contract.
         document["switches"]["STATEFRAME_VISIBLE_NO_BREAK"] = "off"
-    if source == ROOT:
         # A pinned older profile may still list switches removed from this engine.
         for removed in ("FAILURE_CARDS", "GUIDANCE_MODELS", "HYPOTHESIS_GUIDANCE",
                         "NAVIGATION", "SURFACE_COVERAGE"):

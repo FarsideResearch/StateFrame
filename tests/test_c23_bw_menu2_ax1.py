@@ -7,14 +7,16 @@ from pathlib import Path
 import pytest
 from _journal import measurement_events
 from kernel_native_tools import NativeToolBatch
-from stateframe.runner import resolve_opt_in_switches
 from test_allocation_replay_corpus import CASE_METADATA, _run_case, _source_root
 from test_stable_tool_head_e2e import _raw_tool_arrays
 from tools.pinned_tree import pinned_tree
 
+from stateframe.runner import resolve_opt_in_switches
+
 SWITCH = "STATEFRAME_COMPACT_BATCH_CHECK_RECEIPTS"
 BASE_COMMIT = "6e3b096cf3059f759138a88f7fdf46acd3d75baa"
 LEGACY_TAPES = ("legacy-b8-off", "legacy-v037-slot0")
+REPLAY_TURNS = 120
 
 
 @pytest.mark.host_sandbox
@@ -41,10 +43,16 @@ def _capture_second_request(tmp_path, case_id, monkeypatch, *, historical_byte_w
     overrides = CASE_METADATA[case_id]["profile_settings"]["switch_overrides"]
     if SWITCH in switches:
         monkeypatch.setitem(overrides, SWITCH, "on")
+    if "STATEFRAME_SPEC_WITNESSES" in switches:
+        # The legacy tapes were recorded without the host-owned spec-obligation extraction
+        # (on in r2hc3 since b9bd7344). Its forced spec_obligations_answer side calls would
+        # consume the agent's recorded replies and the send cap before the agent's send 2.
+        monkeypatch.setitem(overrides, "STATEFRAME_SPEC_WITNESSES", "off")
     if historical_byte_wall and "STATEFRAME_HERO_SOURCE_EVIDENCE" in switches:
         # The 0.10.2 cap was calibrated for the paged working set.
         monkeypatch.setitem(overrides, "STATEFRAME_HERO_SOURCE_EVIDENCE", "off")
-    result = _run_case(tmp_path, case_id, stop_after_provider_requests=2, source_root=source)
+    result = _run_case(tmp_path, case_id, stop_after_provider_requests=2, source_root=source,
+                       max_turns=REPLAY_TURNS)
     assert result.endpoint_requests == result.served_steps == 2, (
         result.summary.get("engine_terminal") if result.summary else result.evidence[-4000:]
     )
@@ -75,7 +83,16 @@ def test_whole_source_send_two_keeps_the_check_result_within_its_seal(tmp_path, 
     result = _capture_second_request(tmp_path, case_id, monkeypatch, historical_byte_wall=False)
     wire = json.loads((tmp_path / "run/wire/0002.request.json").read_bytes())
     authored = [row["content"] for row in wire["messages"] if row["role"] == "user"]
-    assert any(text.startswith("[CONTINUATION LIMITS |") for text in authored)
+    # The cache layout groups host panels in the final volatile tail. A quoted
+    # marker in task text, a source window or a tool reply is not a countdown.
+    tail = wire["messages"][-1]
+    assert tail["role"] == "user"
+    marker, *panels = tail["content"].split("\n\n")
+    assert marker == "[WIRE VOLATILE TAIL]"
+    limits, = (panel for panel in panels if panel.startswith("[CONTINUATION LIMITS |"))
+    assert limits.startswith(
+        f"[CONTINUATION LIMITS | stateframe-continuation-limits/1] model_decisions_remaining={REPLAY_TURNS - 1}; "
+    )
     assert any(text.startswith("[Current source: tests/") for text in authored)
     events = measurement_events(tmp_path / "run")
     proof, = (row for row in events if row["kind"] == "working_set_prepared"

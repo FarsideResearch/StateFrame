@@ -409,8 +409,9 @@ def test_cli_recovers_a_missing_task_sigil_after_check_output(tmp_path):
              "--task", f"@{task_file}", "--endpoint", f"{endpoint}/v1", "--model", "scripted",
              "--profile", str(ROOT / "src/stateframe/profiles/r2hc3.json"),
              "--check", check_path, "--test-python", sys.executable, "--run-dir", str(run_dir),
-             "--max-turns", "20", "--timeout", "180", "--no-run-env", "--quiet", "--json"],
-            env=environment, run_dir=run_dir, expected_seconds=scaled(180),
+             "--max-turns", "20", "--run-timeout-seconds", str(int(scaled(600))),
+             "--no-run-environment", "--quiet", "--json"],
+            env=environment, run_dir=run_dir, expected_seconds=scaled(600),
         )
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

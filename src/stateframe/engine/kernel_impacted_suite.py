@@ -22,7 +22,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from kernel_original_suite_receipt import _compose, _listed_lines, _summary_counts
+from kernel_original_suite_receipt import (
+    _compose,
+    _listed_lines,
+    _summary_counts,
+    runner_environment_error,
+)
+
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 _LOG = logging.getLogger(__name__)
 
@@ -82,7 +92,8 @@ def _workspace_git(root: Path | str, *args: str) -> list[str]:
 
 def _sandboxed_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     command, env = _sandboxed(_workspace_git(root, *args), root, sys.executable)
-    return subprocess.run(command, cwd=root, env=env, capture_output=True, encoding="utf-8",
+    # The sandbox env is already allowlisted; the scrub keeps the every-git-spawn invariant explicit.
+    return subprocess.run(command, cwd=root, env=scrubbed_git_env(env), capture_output=True, encoding="utf-8",
                           errors="replace", timeout=30, check=False)
 
 
@@ -453,20 +464,27 @@ def _receipt_from_run(
     base_pass_set: frozenset[str] | None,
 ) -> str:
     stdout = completed.stdout or ""
-    passed, failed, errors = _summary_counts(stdout)
-    counts = f"{passed} passed, {failed} failed, {errors} errors."
     if full:
-        header = f"Full original suite ({universe_size} files; harness witnesses set aside): {counts}"
+        label = f"Full original suite ({universe_size} files; harness witnesses set aside)"
     else:
         approx_note = ", approximate" if approximate else ""
-        header = (
+        label = (
             f"Impacted suite ({len(targets)} of {universe_size} original test files import "
-            f"your changed modules{approx_note}; harness witnesses set aside): {counts}"
+            f"your changed modules{approx_note}; harness witnesses set aside)"
         )
+    if loud := runner_environment_error(completed, label):
+        return loud
+    passed, failed, errors = _summary_counts(stdout)
+    header = f"{label}: {passed} passed, {failed} failed, {errors} errors."
     listed = [_base_marker(line, base_pass_set) for line in _listed_lines(stdout)]
     lines = _witness_error_lines(stdout) + listed
     footer = _FOOTER if failed + errors > 0 else None
     return _compose(header, lines, footer)
+
+
+def _is_environment_error(receipt: str) -> bool:
+    from kernel_original_suite_receipt import ENVIRONMENT_ERROR_MARKER
+    return f": {ENVIRONMENT_ERROR_MARKER} " in receipt.partition("\n")[0]
 
 
 def _partial_receipt(budget_s: float, targets: list[str]) -> str:
@@ -538,7 +556,8 @@ def _finish_run(
     receipt = _receipt_from_run(
         completed, targets, universe_size, full=full, approximate=approximate, base_pass_set=base_pass_set
     )
-    _store_receipt(cache_dir, key, receipt)
+    if not _is_environment_error(receipt):
+        _store_receipt(cache_dir, key, receipt)  # a broken runner must be retried, never replayed
     return _with_contested_notes(root, completed, receipt)
 
 
@@ -570,10 +589,13 @@ def _eligibility_run(
     if refusal := original_test_integrity(root, row):
         return refusal
     elapsed = time.monotonic() - started
-    save_state(cache_dir, SuiteState(full_suite_seconds=elapsed, eligibility_checked=True))
     receipt = _receipt_from_run(
         completed, universe, len(universe), full=True, approximate=False, base_pass_set=base_pass_set
     )
+    if _is_environment_error(receipt):
+        # The runner never started: its fast exit says nothing about the suite's runtime.
+        return receipt
+    save_state(cache_dir, SuiteState(full_suite_seconds=elapsed, eligibility_checked=True))
     _store_receipt(
         cache_dir,
         _cache_key(root, executable, touched, universe, base_pass_set, "full"),

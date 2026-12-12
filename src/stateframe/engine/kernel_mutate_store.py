@@ -17,9 +17,11 @@ from pathlib import Path
 if __package__:
     from .kernel_mutate_wire import strict_loads
     from .kernel_mutate_sweep import _remove_tree
+    from .kernel_git_env import scrubbed_git_env
 else:
     from kernel_mutate_wire import strict_loads
     from kernel_mutate_sweep import _remove_tree
+    from kernel_git_env import scrubbed_git_env
 
 
 class StoreError(ValueError):
@@ -29,7 +31,8 @@ class StoreError(ValueError):
 def project_id(repo) -> str:
     path = Path(repo).resolve(strict=True)
     result = subprocess.run(["git", "-C", str(path), "rev-list", "--max-parents=0", "HEAD"],
-                            capture_output=True, text=True, timeout=5, check=False)
+                            capture_output=True, text=True, timeout=5, check=False,
+                            env=scrubbed_git_env())
     first = result.stdout.splitlines()[0] if result.returncode == 0 and result.stdout.strip() else ""
     return hashlib.sha256((str(path) + "\n" + first).encode()).hexdigest()
 

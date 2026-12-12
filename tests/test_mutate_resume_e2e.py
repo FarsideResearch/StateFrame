@@ -56,6 +56,24 @@ def _checkpoint_events(run: Path) -> list[dict]:
     return _rows(run / "checkpoints" / "events.jsonl")
 
 
+def _exit_diagnostics(run: Path, runtime_parent: Path, script) -> str:
+    """What a run that ended before the crash point left behind (the banner alone hides the cause)."""
+    def ops(rows: list[dict]) -> list[tuple]:
+        return [(r.get("kind"), r.get("args", {}).get("op"), r.get("args", {}).get("id")) for r in rows]
+
+    lines = [f"journal: {[(r.get('kind'), r.get('call')) for r in _rows(run / 'mutations' / 'journal.jsonl')]}",
+             f"tape: {ops(_rows(run / 'tool-tape.jsonl'))}"]
+    for path in sorted(runtime_parent.glob("*/launches.jsonl")):
+        lines.append(f"{path}: {[(r.get('call'), r.get('role'), r.get('state')) for r in _rows(path)]}")
+    if script.requests:
+        names = sorted(t.get("function", {}).get("name") for t in script.requests[-1].get("tools", []))
+        lines.append(f"last request tools: {names}")
+    replies = [[str(m.get("content"))[:200] for m in r.get("messages", []) if m.get("role") == "tool"][-1:]
+               for r in script.requests]
+    lines.append(f"tool replies: {replies}")
+    return "\n".join(lines)
+
+
 def _engine_child(runner_pid: int) -> int:
     children = Path(f"/proc/{runner_pid}/task/{runner_pid}/children").read_text().split()
     matching = [int(pid) for pid in children
@@ -224,6 +242,10 @@ def test_mutation_run_checkpoints_and_resumes_after_engine_sigkill(tmp_path):
         # The interrupted runtime root (and its ledger, ephemeral ownership evidence) is swept.
         assert not runtime_parent.exists() or not list(runtime_parent.iterdir())
         assert_no_leftovers(before, snapshot_leftovers(runtime_parent))
+    except AssertionError as error:
+        if str(error).startswith("run exited before "):
+            error.add_note(_exit_diagnostics(run, runtime_parent, script))
+        raise
     finally:
         if process.poll() is None:
             signal_run_owned(run, process, signal.SIGKILL, deadline=time.monotonic(),
@@ -328,6 +350,10 @@ def _crash_after(tmp_path: Path, steps: list[dict], ready, *, extra_args: tuple[
         refused = [e for e in events if e.get("event") == "checkpoint_restore_refused"]
         assert len(restored) == 1 and not refused, (events, resumed.stdout)
         return run, resumed, snapshot
+    except AssertionError as error:
+        if str(error).startswith("run exited before "):
+            error.add_note(_exit_diagnostics(run, runtime_parent, script))
+        raise
     finally:
         if process.poll() is None:
             signal_run_owned(run, process, signal.SIGKILL, deadline=time.monotonic(),
@@ -354,6 +380,21 @@ def _newest_checkpoint_files(run: Path, name: str) -> list[bytes]:
     directory = run / "checkpoints" / saved[-1]["dir"]
     return [path.read_bytes() for path in directory.rglob(name)
             if path.is_file() and path.parent.name == "workspace"]
+
+
+def test_resume_writer_apply_option_matches_the_original_invocation(tmp_path):
+    """The replay uses its original spelling to keep its command comparable across releases."""
+    from stateframe.cli import build_parser
+
+    parser = build_parser()
+    args = ["run", "--repo", str(tmp_path), "--task", "Append a line to notes.txt.",
+            "--model", "scripted", "--endpoint", "http://127.0.0.1:8000/v1",
+            "--mutation-write", "notes.txt"]
+    assert not parser.parse_args(args).in_place
+    for option in ("--apply-changes", "--in-place"):
+        parsed = parser.parse_args([*args, option])
+        assert parsed.in_place is True
+        assert parsed.mutation_write == ["notes.txt"]
 
 
 @pytest.mark.host_sandbox
@@ -384,8 +425,9 @@ def test_resume_rolls_forward_edit_committed_after_checkpoint_exactly_once(tmp_p
 
     # Save every other step (2, 4, 6) so the writer's step 5 commits with no checkpoint after it,
     # and the engine dies in step 6 while the slow reader runs, before that step's save.
-    run, resumed, before = _crash_after(tmp_path, steps, ready, extra_args=("--mutation-write", "notes.txt", "--in-place"),
-                                        extra_env={"STATEFRAME_CHECKPOINT_EVERY": "2"})
+    run, _resumed, before = _crash_after(
+        tmp_path, steps, ready, extra_args=("--mutation-write", "notes.txt", "--in-place"),
+        extra_env={"STATEFRAME_CHECKPOINT_EVERY": "2"})
 
     # Preconditions: the commit landed live, and the checkpoint the resume restores predates it.
     assert len(before["committed"]) == 1, before["committed"]

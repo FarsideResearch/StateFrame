@@ -56,5 +56,6 @@ def test_removed_gap_modules_are_gone():
 
 
 @pytest.mark.parametrize("name", _KEPT)
-def test_live_switch_still_registered(name):
+def test_kept_names_stay_declared(name):
+    """Related names that remain must still be declared in the catalog or registry (not a liveness check)."""
     assert name in _catalog_names() or name in _registry_names()

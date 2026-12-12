@@ -30,6 +30,10 @@ from typing import Any, TypeAlias
 from task_manifest import ManifestValidationError, validate_public_manifest
 from realtask_worker_receipts import WorkerReceipt, make_worker_receipt
 from kernel_tree_digest import dir_entry, file_entry, symlink_entry, tree_digest as canonical_tree_digest
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 
 MODE_ENV = "STATEFRAME_REAL_TASK_BENCHMARK"
@@ -173,15 +177,13 @@ class GitCommandError(BenchmarkError):
 
 
 def _git_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    environment.update(
-        {
+    return scrubbed_git_env(
+        overrides={
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_PAGER": "cat",
         }
     )
-    return environment
 
 
 def _git_bytes(repo: Path, *args: str) -> bytes:

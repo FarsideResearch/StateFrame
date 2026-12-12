@@ -357,25 +357,90 @@ def _provision_fixture_after_readiness(
         listener.close()
 
 
+_HISTORICAL_SWITCHES = {
+    "STATEFRAME_SPEC_OBLIGATIONS": "off",
+    "STATEFRAME_SPEC_WITNESSES": "off",
+    "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
+    "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": "off",
+    "STATEFRAME_VISIBLE_NO_BREAK": "off",
+    "STATEFRAME_JIT_CLEARING_LINES": "off",
+    "STATEFRAME_REFUSAL_COMPACT": "off",
+    "STATEFRAME_DETREASON_FRONT_DOOR": "off",
+    "STATEFRAME_DETREASON_SUFFICIENCY": "off",
+}
+
+
+# Enabled by older profiles but first delivered to the wire in 0.12.1 (a3efa3f7).
+_UNDELIVERED_BEFORE_0_12_1 = (
+    "STATEFRAME_JIT_CLEARING_LINES",
+    "STATEFRAME_DETREASON_FRONT_DOOR",
+    "STATEFRAME_DETREASON_SUFFICIENCY",
+    "STATEFRAME_REFUSAL_COMPACT",
+)
+
+
+def _known_switches(tree) -> set[str] | None:
+    """Switch names this tree's engine consumes (catalog plus registry), or None if unlisted."""
+    root = tree / "src/stateframe"
+    catalog, registry = root / "config/catalog.json", root / "engine/switch-registry.json"
+    if not catalog.is_file():
+        return None
+    names = {name for entry in json.loads(catalog.read_text(encoding="utf-8"))
+             for name in (entry["env"], *entry.get("old_env", ()))}
+    if registry.is_file():
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        names.update(data if isinstance(data, list) else data.get("switches", data))
+    return names
+
+
 def _run_profile_switches(tree, profile_tree=None):
     profile = (profile_tree or tree) / "src/stateframe/profiles/r2hc3.json"
     switches = profiles.load(str(profile))
     if profile_tree is not None and tree != profile_tree:
         # Keep the predecessor's sizing and source behavior on the newer child.
         switches["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
+        known = _known_switches(tree)
+        # A pinned older profile may list switches this engine deleted, e.g. the never-acting
+        # gap switches (438803d2) or spec obligations (ee3ef58b); the engine refuses unknown keys.
+        if known is not None:
+            switches = {name: value for name, value in switches.items()
+                        if not name.startswith("STATEFRAME_") or name in known}
+        # The pinned release predates these switches; match its guidance, menu and refusal prose
+        # (same set as test_spec_obligations_hstack_e2e). A value the archived profile sets wins.
+        for name, value in _HISTORICAL_SWITCHES.items():
+            if known is None or name in known:
+                switches.setdefault(name, value)
+        # Older profiles enabled these blocks, but they never reached the wire until 0.12.1
+        # (a3efa3f7). Isolate that delivery fix, as test_r200_f002/f070 do for clearing lines.
+        for name in _UNDELIVERED_BEFORE_0_12_1:
+            if known is None or name in known:
+                switches[name] = "off"
     return switches
 
 
 def test_worker_comparison_uses_the_archived_profile_only_for_the_comparison(tmp_path):
     before, current = tmp_path / "before", tmp_path / "current"
-    old_switches = {"STATEFRAME_HARNESS_CARD": "off"}
+    old_switches = {"STATEFRAME_HARNESS_CARD": "off", "STATEFRAME_GAPS_NAVIGATION": "on",
+                    "STATEFRAME_JIT_CLEARING_LINES": "on", "STATEFRAME_REFUSAL_COMPACT": "on",
+                    "STATEFRAME_VISIBLE_NO_BREAK": "on"}
     new_switches = {"STATEFRAME_HARNESS_CARD": "on", "STATEFRAME_HERO_SOURCE_EVIDENCE": "on"}
     for tree, values in ((before, old_switches), (current, new_switches)):
         profile = tree / "src/stateframe/profiles/r2hc3.json"
         profile.parent.mkdir(parents=True)
         profile.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": values}))
+    # The current engine has deleted GAPS_NAVIGATION and SPEC_OBLIGATIONS.
+    deleted = {"STATEFRAME_GAPS_NAVIGATION", "STATEFRAME_SPEC_OBLIGATIONS"}
+    known = (set(old_switches) | set(new_switches) | set(_HISTORICAL_SWITCHES)) - deleted
+    catalog = current / "src/stateframe/config/catalog.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(json.dumps([{"env": name, "old_env": []} for name in sorted(known)]))
     assert _run_profile_switches(before) == old_switches
-    assert _run_profile_switches(current, before) == {**old_switches, "STATEFRAME_HERO_SOURCE_EVIDENCE": "off"}
+    # Archived values win over historical defaults, switches the engine deleted are dropped, and
+    # blocks the archived release never delivered stay off even where its profile enabled them.
+    expected = {name: value for name, value in _HISTORICAL_SWITCHES.items() if name not in deleted}
+    assert _run_profile_switches(current, before) == {
+        **expected, "STATEFRAME_HARNESS_CARD": "off", "STATEFRAME_HERO_SOURCE_EVIDENCE": "off",
+        "STATEFRAME_VISIBLE_NO_BREAK": "on", **dict.fromkeys(_UNDELIVERED_BEFORE_0_12_1, "off")}
     assert _run_profile_switches(current) == new_switches
 
 

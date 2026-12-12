@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 from dataclasses import replace
 from unittest.mock import patch
 from urllib.request import urlopen
@@ -17,7 +18,7 @@ from urllib.request import urlopen
 import pytest
 
 from _hero_profile import historical_profile_args
-from engine_run import run_monitored
+from engine_run import deadline_windows, host_load_factor, run_monitored
 from _timeouts import scaled
 from tools.pinned_tree import pinned_tree
 from stateframe.engine.kernel_parallel_admission import DirectorySnapshot
@@ -48,30 +49,22 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.8"
-_OFF_RELEASE_COMMIT = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
+_OFF_RELEASE_VERSION = "0.12.9"
+_OFF_RELEASE_COMMIT = "e7cdad75869097bab22e6c9e38afdf5a63bfe783"  # StateFrame 0.12.9
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_3bdb42fd"
+_OFF_WIRE_FIXTURE = "off_wire_main_e7cdad75"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
 # list whenever the pin moves to a newer release.
-_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
-    # 87560503: the front-door contract notice points at the task instead of restating it.
-    ("87560503", re.compile(rb"(\[contract\] PROCEED: goal=)[^;]*;"), rb"\1the task above;"),
-)
+_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = ()
 
 
 # Intended run-spec changes since the pinned release, applied to the released spec only when it is
 # compared with the candidate's. A "removed" row drops the named keys wherever they occur in the
 # released spec. Each row names its commit and must match at least once; clear the list
 # whenever the pin moves to a newer release.
-_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = (
-    # ee3ef58b: deleted the plan-observation, spec-obligations and convergence-observer settings.
-    ("ee3ef58b", "removed", frozenset({
-        "plan_observation_reasoning_budget_tokens", "estimate_planning_evidence_value",
-        "spec_obligations", "convergence_observer", "convergence_observer_n"})),
-)
+_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = ()
 
 
 def _apply_intended_spec_changes(released: dict) -> dict:
@@ -380,15 +373,6 @@ def _pin_off_cache_switches(switches: dict[str, str]) -> dict[str, str]:
     return switches
 
 
-_RETIRED_NEVER_ACTING_SWITCHES = (
-    "STATEFRAME_GAPS_FAILURE_CARDS",
-    "STATEFRAME_GAPS_SURFACE_COVERAGE",
-    "STATEFRAME_GAPS_NAVIGATION",
-    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE",
-    "STATEFRAME_GAPS_GUIDANCE_MODELS",
-)
-
-
 def _write_off_cache_profile(
         tmp_path: Path, *, released_profile: Path | None = None, switch_overrides: dict[str, str] | None = None,
 ) -> Path:
@@ -399,11 +383,6 @@ def _write_off_cache_profile(
     # candidate creates a journal event for a setting this wire case does not use.
     if released_profile is not None and switches.get("STATEFRAME_READ_LOCKOUT") == "off":
         del switches["STATEFRAME_READ_LOCKOUT"]
-    if released_profile is not None:
-        # 438803d2 removed these never-acting switches; the candidate refuses to seal a request
-        # while the historical profile still names them, and the historical engine ignores them.
-        for name in _RETIRED_NEVER_ACTING_SWITCHES:
-            switches.pop(name, None)
     if switch_overrides:
         switches.update(switch_overrides)
     path = tmp_path / "r2hc3-off.json"
@@ -1475,6 +1454,44 @@ def _log_tail(path, lines=40):
         return f"<worker log unreadable: {error}>"
 
 
+def _worker_progress(run_dir, log_path):
+    """Return a monotone progress fingerprint: worker log bytes plus wire and sends records."""
+    marks = []
+    for path in (log_path, run_dir / "sends.jsonl"):
+        try:
+            marks.append(path.stat().st_size)
+        except OSError:
+            marks.append(-1)
+    wire = run_dir / "wire"
+    marks.append(len(list(wire.iterdir())) if wire.is_dir() else 0)
+    return tuple(marks)
+
+
+def _reap_worker_on_progress(handle, run_dir, expected_seconds):
+    """Reap a worker, failing only after an idle window without progress or the hard ceiling.
+
+    The worker's run length follows the engine's turn schedule (self-review rounds add sends
+    and test runs), so elapsed time alone is not a liveness signal on a loaded host.
+    Returns the exit code, or a reason string when the worker stalled or overran.
+    """
+    idle_window, hard_ceiling = deadline_windows(expected_seconds, host_load_factor())
+    started = time.monotonic()
+    last_progress_at = started
+    last = _worker_progress(run_dir, handle.log_path)
+    while True:
+        code = handle.reap(timeout=1.0)
+        if code is not None:
+            return code
+        now = time.monotonic()
+        current = _worker_progress(run_dir, handle.log_path)
+        if current != last:
+            last, last_progress_at = current, now
+        if now - last_progress_at >= idle_window:
+            return f"no worker progress for {idle_window:.0f}s"
+        if now - started >= hard_ceiling:
+            return f"worker still running at the {hard_ceiling:.0f}s hard ceiling"
+
+
 def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_path, tmp_path_factory):
     from stateframe.scripted_endpoint import Script, serve
 
@@ -1522,12 +1539,13 @@ def test_routed_worker_sends_unit_class_provider_credential(monkeypatch, tmp_pat
         prepare_worker(spec, spec_path, run_dir, snapshot, parent_spec=parent_spec)
 
         handle = launch_worker(run_dir, 1)
-        # The reap window follows both the engine timeout and the suite's load scale.
-        reap_window = max(_scaled_test_timeout(60), scaled(60))
-        if handle.reap(timeout=reap_window) is None:
-            # A loaded host can slow the worker past the reap window; say so plainly so a
-            # timeout is never read as a credential failure.
-            pytest.fail("worker timeout (not a credential result); worker log tail:\n"
+        # Wait on worker progress (log, wire and sends growth), not a fixed wall clock; the
+        # idle window follows the engine timeout, the suite's scale and the host load.
+        reaped = _reap_worker_on_progress(
+            handle, run_dir, max(_scaled_test_timeout(60), scaled(60)))
+        if isinstance(reaped, str):
+            # Say so plainly so a stalled worker is never read as a credential failure.
+            pytest.fail(f"worker timeout ({reaped}; not a credential result); worker log tail:\n"
                         + _log_tail(handle.log_path))
 
         assert script.chat_authorized, "worker did not reach the provider"
@@ -2341,18 +2359,33 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
 def test_intended_wire_changes_rewrite_released_side_and_refuse_stale_rows(tmp_path, monkeypatch):
     released = tmp_path / "released" / "wire"
     released.mkdir(parents=True)
-    (released / "0001.request.json").write_bytes(
-        b'{"c": "x\\n\\n[contract] PROCEED: goal=Fix the pricing code.; done=t"}')
-    out = _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out")
-    assert (out / "wire" / "0001.request.json").read_bytes() == (
-        b'{"c": "x\\n\\n[contract] PROCEED: goal=the task above; done=t"}')
-    (released / "0001.request.json").write_bytes(b'{"c": "no notice"}')
-    with pytest.raises(AssertionError, match="87560503"):
-        _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out2")
+    source = released / "0001.request.json"
+    source.write_bytes(b'{"c": "Earlier wording."}')
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_INTENDED_WIRE_CHANGES", ())
+    out = _apply_intended_wire_changes(released.parent, tmp_path / "unchanged")
+    assert (out / "wire" / source.name).read_bytes() == source.read_bytes()
+
+    # The production table can be empty immediately after a release-pin rollover.
+    row = ("fixture-wire", re.compile(rb"Earlier wording\."), b"Current wording.")
+    monkeypatch.setattr(module, "_INTENDED_WIRE_CHANGES", (row,))
+    out = _apply_intended_wire_changes(released.parent, tmp_path / "changed")
+    assert (out / "wire" / source.name).read_bytes() == b'{"c": "Current wording."}'
+    assert source.read_bytes() == b'{"c": "Earlier wording."}'
+    source.write_bytes(b'{"c": "no notice"}')
+    with pytest.raises(AssertionError, match="fixture-wire"):
+        _apply_intended_wire_changes(released.parent, tmp_path / "unmatched")
 
 
-def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows():
-    released = {"reasoning_budgets": {"plan_observation_reasoning_budget_tokens": 4, "plain": 1}}
-    assert _apply_intended_spec_changes(released) == {"reasoning_budgets": {"plain": 1}}
-    with pytest.raises(AssertionError, match="ee3ef58b"):
-        _apply_intended_spec_changes({"reasoning_budgets": {"plain": 1}})
+def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows(monkeypatch):
+    module = sys.modules[__name__]
+    released = {"settings": {"obsolete": 4, "retained": 1}}
+    monkeypatch.setattr(module, "_INTENDED_SPEC_CHANGES", ())
+    assert _apply_intended_spec_changes(released) == released
+
+    row = ("fixture-spec", "removed", frozenset({"obsolete"}))
+    monkeypatch.setattr(module, "_INTENDED_SPEC_CHANGES", (row,))
+    assert _apply_intended_spec_changes(released) == {"settings": {"retained": 1}}
+    assert released == {"settings": {"obsolete": 4, "retained": 1}}
+    with pytest.raises(AssertionError, match="fixture-spec"):
+        _apply_intended_spec_changes({"settings": {"retained": 1}})

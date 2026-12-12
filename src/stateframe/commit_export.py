@@ -16,6 +16,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from .engine.kernel_git_env import scrubbed_git_env
+
 AUTHOR = ("StateFrame", "stateframe@localhost")
 # Fixed, increasing timestamps keep commit ids identical when a run is exported again.
 EPOCH = 1_700_000_000
@@ -27,16 +29,16 @@ class CommitExportError(RuntimeError):
 
 
 def _git_env(home: Path) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update({"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
-    return env
+    return scrubbed_git_env(overrides={
+        "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
 
 
 def _git(repo: Path, env: dict[str, str], *args: str, stdin: bytes | None = None) -> bytes:
     command = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
                "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-C", str(repo), *args]
-    done = subprocess.run(command, env=env, input=stdin, capture_output=True, timeout=120)
+    # env comes from _git_env; re-scrubbing with it as overrides keeps its deliberate GIT_* keys.
+    done = subprocess.run(command, env=scrubbed_git_env(overrides=env), input=stdin, capture_output=True, timeout=120)
     if done.returncode != 0:
         raise CommitExportError(f"git {args[0]} failed: {done.stderr.decode(errors='replace')[-400:]}")
     return done.stdout

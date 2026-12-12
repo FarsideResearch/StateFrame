@@ -486,23 +486,45 @@ def _run_capacity_parity(tmp_path, python, launcher, profile, repo, *, mode):
 @pytest.mark.host_sandbox
 def test_f047_off_capacity_requalification_request_bytes_match_pinned_099(
         tmp_path, tmp_path_factory):
-    base = pinned_tree(BASE, tmp_path_factory)
-    launcher = _launcher(tmp_path)
-    baseline_python = tree_python(base / "src", tmp_path / "baseline-python")
-    candidate_python = tree_python(ROOT / "src", tmp_path / "candidate-python")
-    repo = _capacity_parity_fixture(tmp_path)
-    profile = _checkpoint_profile(tmp_path / "profile.json", base)
-    candidate_profile = _checkpoint_profile(tmp_path / "candidate-profile.json", ROOT, reference=base)
+    from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
 
-    baseline = _run_capacity_parity(
-        tmp_path, baseline_python, launcher, profile, repo, mode=None)
-    (tmp_path / "run").rename(tmp_path / "baseline-run")
-    for mode in (None, "false"):
-        requests = _run_capacity_parity(
-            tmp_path, candidate_python, launcher, candidate_profile, repo, mode=mode)
-        assert requests == baseline
-        assert all(PREFIX.encode() not in raw for raw in requests)
-        (tmp_path / "run").rename(tmp_path / f"capacity-{mode}-run")
+    base = pinned_tree(BASE, tmp_path_factory)
+    public = pinned_tree(PUBLIC, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    launcher = _launcher(tmp_path)
+    repo = _capacity_parity_fixture(tmp_path)
+    historical = _checkpoint_profile(tmp_path / "historical-profile.json", base)
+    compatible = write_shared_profile(base, tmp_path / "shared-profile.json", public, adjacent, ROOT)
+    profile = json.loads(compatible.read_bytes())
+    profile["switches"]["STATEFRAME_CHECKPOINT_EVERY"] = "2"
+    compatible.write_text(json.dumps(profile), encoding="utf-8")
+    profile["switches"][SOURCE_EVIDENCE] = "off"
+    modern = tmp_path / "modern-profile.json"
+    modern.write_text(json.dumps(profile), encoding="utf-8")
+
+    run = tmp_path / "run"
+    traces, diffs = {}, {}
+    for label, tree, settings, mode in (
+        ("historical", base, historical, None),
+        ("historical-shared", base, compatible, None),
+        ("public", public, modern, None),
+        ("adjacent", adjacent, modern, None),
+        ("current", ROOT, modern, None),
+        ("explicit-off", ROOT, modern, "false"),
+    ):
+        python = tree_python(tree / "src", tmp_path / f"{label}-python")
+        assert_tree_imports(python, tree / "src", Path(tree.anchor))
+        traces[label] = _run_capacity_parity(tmp_path, python, launcher, settings, repo, mode=mode)
+        diffs[label] = _checked_diff(run, "app.py", b"+VALUE = 7")
+        run.rename(tmp_path / f"{label}-run")
+
+    _assert_wire_equal(traces["historical"], traces["historical-shared"], step="0.10.2 original/shared")
+    expected = [expected_current_request(raw, CAPACITY_TASK) for raw in traces["public"]]
+    _assert_wire_equal(expected, traces["adjacent"], step="0.12.8/adjacent")
+    _assert_wire_equal(traces["adjacent"], traces["current"], step="adjacent/current")
+    _assert_wire_equal(traces["current"], traces["explicit-off"], step="unset/explicit off")
+    assert all(PREFIX.encode() not in raw for trace in traces.values() for raw in trace)
+    assert len(set(diffs.values())) == 1
 
 
 def test_f047_footnote_stable_internal_switch_defaults_off(monkeypatch):

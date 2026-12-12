@@ -17,6 +17,8 @@ from types import ModuleType
 
 import pytest
 
+from stateframe.engine.kernel_git_env import scrubbed_git_env
+
 BASE = "56af0dc6d6"
 ROOT = Path(__file__).resolve().parents[2]
 GOLDEN = ROOT / "tests/fixtures/boundary_base_projections.json"
@@ -29,7 +31,8 @@ def load_base():
     try:
         result = subprocess.run(
             ["git", "show", f"{BASE}:src/stateframe/engine/kernel_boundary_checks.py"],
-            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True)
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
+            env=scrubbed_git_env())
     except (OSError, subprocess.SubprocessError):
         return None
     module = ModuleType("_boundary_base_differential")
@@ -44,7 +47,8 @@ def base_runtime_methods():
     try:
         source = subprocess.run(
             ["git", "show", f"{BASE}:src/stateframe/engine/kernel_stateframe_runtime.py"],
-            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True).stdout
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
+            env=scrubbed_git_env()).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     import kernel_stateframe_runtime as runtime

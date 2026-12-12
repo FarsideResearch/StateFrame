@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import Final
 
-from kernel_jit_clauses import eligible
+from kernel_design_clauses import eligible
 from kernel_mg_text import byte_len, clause_room, clip, fit_clause, path_label
 
 SWITCH: Final = "STATEFRAME_MG_INVARIANT"

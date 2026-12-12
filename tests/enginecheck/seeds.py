@@ -42,6 +42,8 @@ for _path in (_TESTS_DIR, _TESTS_DIR.parent / "src", _TESTS_DIR.parent / "src" /
 
 from enginecheck.proof import red_proof, run_nodes  # noqa: E402
 
+from stateframe.engine.kernel_git_env import scrubbed_git_env
+
 _SEED_DIR = "tests/race_seeds"
 _HARNESS_PATHS = ("tests/enginecheck", "tests/race_seeds")
 _MUTANT_ENV = "ENGINECHECK_RACE_MUTANT"
@@ -85,7 +87,7 @@ def collect_seeds(repo: Path) -> list[Seed]:
             sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--rootdir={repo.resolve()}",
             "--strict-markers", "--collect-only", "-q", _SEED_DIR,
         ]
-        env = {key: value for key, value in os.environ.items() if key != "PYTEST_CURRENT_TEST"}
+        env = {key: value for key, value in scrubbed_git_env().items() if key != "PYTEST_CURRENT_TEST"}
         env[_DUMP_ENV] = str(dump)
         try:
             proc = subprocess.run(
@@ -212,7 +214,8 @@ def _export_known_bad(seed: Seed, repo: Path, export_root: Path) -> Path:
 def _git_archive(repo: Path, rev: str, paths: tuple[str, ...]) -> bytes:
     command = ["git", "-C", str(repo), "archive", "--format=tar", rev, *paths]
     try:
-        proc = subprocess.run(command, capture_output=True, check=True, timeout=_GIT_TIMEOUT_SECONDS)
+        proc = subprocess.run(command, capture_output=True, check=True, timeout=_GIT_TIMEOUT_SECONDS,
+                              env=scrubbed_git_env())
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", "replace").strip()
         raise SeedRegistryError(f"git archive {rev} failed: {stderr or exc}") from exc

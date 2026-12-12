@@ -111,7 +111,7 @@ def test_r2hc3_ships_with_ids_dropped():
 
 @pytest.mark.parametrize("flag", [None, "on", "off"])
 def test_rendered_block_matches_base_except_opted_out_ids(tmp_path, tmp_path_factory, flag):
-    baseline = pinned_tree("d714124478acc48f46090be1fa7bab439de5e380", tmp_path_factory)
+    baseline = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
     # Replay a recorded frame through the real attachment, context validator and serializer.
     # Each process imports its own checkout, so the control uses the released implementation.
     script = r'''

@@ -23,6 +23,7 @@ from test_r200_f038_committing_architecture_plan import (
     _assert_wire_equal,
 )
 from test_r200_f060_read_only_view import PROFILE, _shared_profile
+from tools.adjacent_release import ADJACENT_RELEASE
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -187,9 +188,27 @@ def _deliveries(run, requests):
     return replies
 
 
+def test_r022_failed_whole_command_off_request_bytes_match_default(tmp_path):
+    # Same-tree A/B: switch unset (default path) vs explicitly off/false.
+    repo = _repository(tmp_path)
+    unset_run, expected = _run(tmp_path / "unset", repo)
+    off_run, off = _run(tmp_path / "off", repo, switch="off")
+    false_run, false = _run(tmp_path / "false", repo, switch="false")
+
+    assert len(expected) == 2
+    assert len(_deliveries(unset_run, expected)) == 1
+    assert off == false == expected
+    fields = ("execution_id", "receipt_id", "revision", "outcome", "full_output_handle",
+              "stdout_bytes", "stderr_bytes")
+    base_receipts = _receipt_fields(unset_run, fields)
+    for run in (off_run, false_run):
+        assert _receipt_fields(run, fields) == base_receipts
+
+
 def test_r022_failed_whole_command_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
-    # The required test name is historical. The wire contract is pinned to 0.10.0.
+    # The historical test name is a stable test ID. The original wire pin is 0.10.0.
     baseline = pinned_tree("fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe", tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     repo = _repository(tmp_path)
     public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
     shared = _shared_profile(baseline, public, tmp_path / "shared-profile.json")
@@ -200,9 +219,10 @@ def test_r022_failed_whole_command_off_request_bytes_match_pinned_099(tmp_path, 
         ("pinned", baseline, baseline / PROFILE, None),
         ("pinned-shared", baseline, shared, None),
         ("public", public, shared, None),
-        ("unset", ROOT, shared, None),
-        ("off", ROOT, shared, "off"),
-        ("false", ROOT, shared, "false"),
+        ("unset", adjacent, shared, None),
+        ("off", adjacent, shared, "off"),
+        ("false", adjacent, shared, "false"),
+        ("current-shared", ROOT, shared, None),
     ):
         run, requests = _run(tmp_path / label, repo, tree=tree, reference=baseline,
                              profile=profile, switch=switch)
@@ -227,9 +247,11 @@ def test_r022_failed_whole_command_off_request_bytes_match_pinned_099(tmp_path, 
     assert public_receipts == historical_receipts
     expected = [expected_current_request(body, TASK) for body in public_wire]
     for label in ("unset", "off", "false"):
-        _assert_wire_equal(expected, traces[label][0], step=f"0.12.8/current {label}")
+        _assert_wire_equal(expected, traces[label][0], step=f"0.12.8/0.12.9 {label}")
         assert traces[label][1] == public_receipts
     assert traces["unset"][0] == traces["off"][0] == traces["false"][0]
+    _assert_wire_equal(traces["unset"][0], traces["current-shared"][0], step="0.12.9/0.12.10 shared profile")
+    assert traces["current-shared"][1] == public_receipts
 
 
 def test_r022_failed_whole_command_switch_defaults_off(tmp_path):
@@ -361,7 +383,9 @@ def test_r022_skips_nested_python_vendor_frames(tmp_path):
 @pytest.mark.parametrize("clipped_line", ["short", "source-comment", "exception-message"])
 def test_r022_preserves_the_failing_assertion_at_the_minimum_reply_cap(tmp_path, clipped_line):
     from kernel_frame_tool_result_budget import (
-        bound_frame_tool_result, fit_check_cause_excerpt, frame_only_page_byte_limit,
+        bound_frame_tool_result,
+        fit_check_cause_excerpt,
+        frame_only_page_byte_limit,
     )
     from kernel_request_budget import HARD_MAX_REQUEST_BYTES
 

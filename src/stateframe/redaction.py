@@ -33,6 +33,20 @@ _CATALOG_CREDENTIAL_NAME_PARTS = {
 _ARGPARSE_MISSING_ARGUMENT = re.compile(
     r"argument --[A-Za-z][A-Za-z0-9_.-]*(?:/--[A-Za-z][A-Za-z0-9_.-]*)*: expected one argument\Z"
 )
+# The exact range guidance the argparse type functions in cli.py emit. They echo no supplied
+# value, so they need no masking even when the option is outside the settings catalog.
+# Literals only: a pattern would let a lowercase secret pass as guidance.
+_ARGPARSE_RANGE_GUIDANCE = re.compile(
+    r"argument --[A-Za-z][A-Za-z0-9_.-]*: must be (?:"
+    + "|".join(re.escape(text) for text in (
+        "0 (no limit) or between 1 and 500",
+        "a positive integer",
+        "off, auto, or a positive integer",
+        "zero or a positive integer",
+        "a nonnegative number of days",
+    ))
+    + r")\Z"
+)
 _REFERENCE_RECOVERY = re.compile(
     r"run: --api-key-env (?P<name>[A-Za-z_][A-Za-z0-9_]*) is not set; export it and resume\Z"
 )
@@ -847,9 +861,20 @@ def _redact_flag_text(value: str, *, allow_references: bool = True) -> str:
     return "".join(chunks)
 
 
+def _argparse_range_guidance(value: str) -> bool:
+    """Exact parser guidance, never for an option that names a credential."""
+    match = _ARGPARSE_RANGE_GUIDANCE.fullmatch(value)
+    if match is None:
+        return False
+    flag = value.split(":", 1)[0].removeprefix("argument --")
+    return _kind_for_flag("--" + flag) not in {"secret", "reference", "header"} and not any(
+        part in _CATALOG_CREDENTIAL_NAME_PARTS for part in _normalize_name(flag).split("_"))
+
+
 def _diagnostic_is_safe(value: str) -> bool:
     return bool(
         _ARGPARSE_MISSING_ARGUMENT.fullmatch(value)
+        or _argparse_range_guidance(value)
         or _REFERENCE_RECOVERY.fullmatch(value)
         or _RESUME_MISSING_CREDENTIAL.fullmatch(value)
         or _ENDPOINT_MISSING_CREDENTIAL.fullmatch(value)

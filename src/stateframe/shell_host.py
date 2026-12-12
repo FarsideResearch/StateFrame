@@ -203,7 +203,12 @@ def _live_path_authority() -> tuple[list[str], list[str]]:
             directories.append(str(directory))
         for executable in directory.iterdir():
             if executable.is_file() and os.access(executable, os.X_OK):
-                roots.update(map(str, executable_read_roots(executable)))
+                try:
+                    roots.update(map(str, executable_read_roots(executable)))
+                except FileNotFoundError:
+                    # Removed between listing and walking (a package manager's
+                    # temporary name); a missing file has no authority to admit.
+                    continue
     return directories, sorted(roots)
 
 

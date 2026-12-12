@@ -16,6 +16,9 @@ from engine_run import run_monitored
 
 from stateframe.scripted_endpoint import Script, serve
 
+# Each scripted run spends 10-30 s of host CPU per request on a loaded suite host, so the
+# run deadline is a hang bound, not a speed claim; 180 s expired on healthy runs.
+RUN_DEADLINE_SECONDS = 600
 ROOT = Path(__file__).resolve().parents[1]
 DISCOUNT_TASK = "Fix apply_discount in shop/pricing.py to return the discounted price."
 INSPECTION_TASK = (
@@ -97,9 +100,11 @@ def _run(tmp_path: Path, repo: Path, task: str, script: Script, *flags: str,
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
              "--task", task, "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
              "--model", "scripted", "--test-python", sys.executable, "--run-dir", str(run_dir),
-             "--max-turns", str(max_turns), "--run-timeout-seconds", "180", "--no-run-environment",
+             # No run wall deadline: under host load it fires before a healthy run ends.
+             # run_monitored below is the liveness check (no-progress watchdog).
+             "--max-turns", str(max_turns), "--no-run-environment",
              "--quiet", "--json", *flags],
-            env=environment, run_dir=run_dir, expected_seconds=scaled(180),
+            env=environment, run_dir=run_dir, expected_seconds=scaled(RUN_DEADLINE_SECONDS),
         )
         assert (result.returncode == 0) is expected_success, result.stdout + result.stderr
     finally:
@@ -154,7 +159,9 @@ def test_default_cli_preserves_the_original_everyday_script(tmp_path, task):
         shutil.copytree(fixtures / "simple_repo", repo)
         fixture = fixtures / "scripts/inspection.script.json"
         brief = INSPECTION_TASK
-        flags = ("--shell", "read-only", "--test-command", "python -m unittest discover -s tests -q")
+        # Hosts without a bare `python` on PATH would record a red check, so name the interpreter.
+        flags = ("--shell", "read-only", "--test-command",
+                 f"{shlex.quote(sys.executable)} -m unittest discover -s tests -q")
     script = Script(json.loads(fixture.read_bytes()))
 
     _, summary = _run(tmp_path, repo, brief, script, *flags)

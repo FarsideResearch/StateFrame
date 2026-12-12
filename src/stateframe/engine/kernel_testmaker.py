@@ -625,7 +625,7 @@ def fire(state: object, row: Mapping[str, object], brief: str, root: str | Path,
     if getattr(state, "_testmaker_run", None) is not None:
         return admitted
     try:
-        from kernel_jit_clauses import clause_texts
+        from kernel_design_clauses import clause_texts
         from kernel_read_first_phase import _subframe_child
         from kernel_requirement_recheck import _green_now
 
