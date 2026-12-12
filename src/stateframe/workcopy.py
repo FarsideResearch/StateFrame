@@ -27,11 +27,12 @@ from typing import Callable, Collection, Iterator, Mapping
 
 from . import _startup_optimization_enabled
 from .engine.kernel_edit_merge import ConflictHunk, MergeApplied, MergeConflict, merge_texts
-from .engine.kernel_file_digest_memo import RACY_NS
 from .engine.kernel_secret_paths import SECRET_DIRS, is_secret_dir, is_secret_file
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = _READ_FLAGS | os.O_DIRECTORY
+# Match kernel_file_digest_memo's timestamp window without loading the memo at CLI startup.
+RACY_NS = 2_000_000_000
 
 # Bounds for the conflict report shown to the user (COLLAB-DRIFT piece F).
 MAX_HUNKS_PER_FILE = 5

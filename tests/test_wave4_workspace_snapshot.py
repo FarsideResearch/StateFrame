@@ -658,6 +658,20 @@ def test_recorded_choice_is_host_only(monkeypatch):
     assert not active
 
 
+def test_copy_window_matches_digest_memo_without_importing_it():
+    # Other tests load the engine at collection time. Check a fresh host process.
+    probe = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from stateframe import workcopy
+assert "stateframe.engine.kernel_file_digest_memo" not in sys.modules
+from stateframe.engine import kernel_file_digest_memo
+assert workcopy.RACY_NS == kernel_file_digest_memo.RACY_NS == 2_000_000_000
+"""
+    source = Path(workcopy.__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-IB", "-c", probe, str(source)], check=True, timeout=30)
+
+
 def _same_tick_writes(path, monkeypatch, versions):
     # Metadata cannot distinguish these writes. Keep the source in the copy's
     # timestamp window even if the test process is descheduled.

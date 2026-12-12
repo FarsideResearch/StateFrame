@@ -780,7 +780,10 @@ def _launch_environment_recording_worker(tmp_path: Path, *, environment: dict[st
         "import json, os, sys, time\n"
         "from pathlib import Path\n"
         "run_dir = Path(sys.argv[1])\n"
-        "(run_dir / 'child-environment.json').write_text(json.dumps(dict(os.environ), sort_keys=True))\n"
+        # The parent treats the final filename as the ready signal.
+        "temporary = run_dir / 'child-environment.json.tmp'\n"
+        "temporary.write_text(json.dumps(dict(os.environ), sort_keys=True))\n"
+        "temporary.replace(run_dir / 'child-environment.json')\n"
         "time.sleep(60)\n"
     )
     run_dir = tmp_path / "worker"

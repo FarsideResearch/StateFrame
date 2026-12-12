@@ -2,6 +2,9 @@
 
 ## 0.12.9 (2026-12-11)
 
+- Workspace coverage now notices files added, removed or replaced by links even when a quick edit leaves the directory timestamps unchanged. Once the directory settles, later checks can use its timestamps again.
+- Repository copies keep their two-second verification window without loading the file digest cache at startup.
+
 - When an edit lands during the initial repository copy, StateFrame now checks the copied bytes if the timestamps could hide the change. A single edit gets one retry, so a stable second copy can still start the run.
 
 - StateFrame now rechecks workspace and checkpoint files when a same-size edit can leave the timestamps unchanged. This prevents a stale comparison from hiding an edit or reusing changed checkpoint data.
