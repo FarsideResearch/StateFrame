@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -130,21 +131,20 @@ def test_membership_modes_and_independent_copies(original, tmp_path, monkeypatch
     assert _inventory(admitted.snapshot) == _inventory(eager.snapshot)
 
 
-def test_admission_detects_source_change_during_copy(original, tmp_path, monkeypatch):
+def test_admission_detects_source_change_during_copy(original, tmp_path, monkeypatch, coarse_clock):
     original_file = original / "app.py"
     original_bytes = original_file.read_bytes()
-    copy_file = snapshot._Copies.file
-
-    def replace_during_copy(self, source, target, info, *, data=None, writable=False, before_write=None):
-        result = copy_file(self, source, target, info, data=data, writable=writable,
-                           before_write=before_write)
-        if target.name == "app.py" and target.parent.name == "workspace":
-            original_file.write_bytes(original_bytes.replace(b"0", b"2"))
-        return result
-
-    monkeypatch.setattr(snapshot._Copies, "file", replace_during_copy)
+    # The retry must encounter another real edit. Rewriting the same value
+    # twice could instead leave a correct second copy on a coarse clock.
+    versions = [original_bytes.replace(b"0", digit) for digit in (b"2", b"3")]
+    assert len({original_bytes, *versions}) == 3
+    assert all(len(data) == len(original_bytes) for data in versions)
+    attempts = _same_tick_writes(original_file, monkeypatch, versions)
+    destination = tmp_path / "run" / "workspace"
     with pytest.raises(workcopy.WorkCopyError, match="changed during"):
-        workcopy.create(original, tmp_path / "run" / "workspace", admit_snapshot=True)
+        workcopy.create(original, destination, admit_snapshot=True)
+    assert len(attempts) == 2
+    assert not destination.exists()
 
 
 def test_clone_refusal_mid_start_disables_further_clone_attempts(tmp_path, monkeypatch):
@@ -656,3 +656,104 @@ def test_recorded_choice_is_host_only(monkeypatch):
         assert "STATEFRAME_SEND1_WAVE4" not in os.environ
         assert active == [True]
     assert not active
+
+
+def _same_tick_writes(path, monkeypatch, versions):
+    # Metadata cannot distinguish these writes. Keep the source in the copy's
+    # timestamp window even if the test process is descheduled.
+    now = path.stat().st_ctime_ns
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    copy_file = snapshot._Copies.file
+    attempts = []
+
+    def replace_during_copy(self, source, target, info, **kwargs):
+        result = copy_file(self, source, target, info, **kwargs)
+        if target.name == path.name and target.parent.name == "workspace":
+            assert info.st_size == len(versions[len(attempts)])
+            path.write_bytes(versions[len(attempts)])
+            attempts.append(target)
+        return result
+
+    monkeypatch.setattr(snapshot._Copies, "file", replace_during_copy)
+    return attempts
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_same_tick_copy_retries_then_keeps_stable_bytes(original, tmp_path, monkeypatch, coarse_clock, admitted):
+    path = original / "app.py"
+    fresh = path.read_bytes().replace(b"0", b"2")
+    assert fresh != path.read_bytes()
+    attempts = _same_tick_writes(path, monkeypatch, [fresh, fresh])
+    work = _create(original, tmp_path / "run", admitted=admitted)
+    assert len(attempts) == 2
+    assert (work.copy / path.name).read_bytes() == (work.snapshot / path.name).read_bytes() == fresh
+    assert work.baseline[path.name] == hashlib.sha256(fresh).hexdigest()
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_same_tick_copy_skips_unstable_large_file(tmp_path, monkeypatch, coarse_clock, admitted):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "data.bin"
+    prefix = b"x" * (1 << 20)
+    path.write_bytes(prefix + b"a")
+    attempts = _same_tick_writes(path, monkeypatch, [prefix + b"b", prefix + b"c"])
+    work = _create(root, tmp_path / "run", admitted=admitted)
+    assert len(attempts) == 2
+    assert work.skip_reasons == {path.name: "changed while copying"}
+    assert path.name not in work.baseline
+    assert not (work.copy / path.name).exists() and not (work.snapshot / path.name).exists()
+
+
+def test_settled_copy_has_no_payload_recheck(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "data.txt"
+    path.write_bytes(b"stable")
+    future = path.stat().st_ctime_ns + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: future)
+
+    def unexpected_read(*args):
+        raise AssertionError("settled file was read again")
+
+    monkeypatch.setattr(os, "pread", unexpected_read)
+    work = _create(root, tmp_path / "run", admitted=True)
+    assert (work.copy / path.name).read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["short", "io", "symlink"])
+def test_copy_recheck_refuses_uncertain_bytes(tmp_path, monkeypatch, fault):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "app.py"
+    path.write_bytes(b"payload")
+    now = path.stat().st_ctime_ns
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    calls = []
+    real_open = os.open
+    real_pread = os.pread
+    link = tmp_path / "link"
+    link.symlink_to(path)
+
+    def redirected(target, flags, *args, **kwargs):
+        if Path(target).name == path.name and Path(target).parent.name == "workspace":
+            calls.append(flags)
+            return real_open(link, flags, *args, **kwargs)
+        return real_open(target, flags, *args, **kwargs)
+
+    def bad_read(fd, count, offset):
+        calls.append(count)
+        if fault == "io":
+            raise OSError(errno.EIO, "cannot verify bytes")
+        return real_pread(fd, count - 1, offset)
+
+    if fault == "symlink":
+        monkeypatch.setattr(os, "open", redirected)
+    else:
+        monkeypatch.setattr(os, "pread", bad_read)
+    expected = workcopy.WorkCopyError if fault == "short" else workcopy.WorkCopyScanError
+    with pytest.raises(expected):
+        workcopy.create(root, tmp_path / "run" / "workspace", admit_snapshot=False)
+    assert len(calls) == (2 if fault == "short" else 1)
+    if fault == "symlink":
+        assert calls[0] & os.O_NOFOLLOW

@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Repository copy during edits | The fixture wrote the same value twice and relied on the clock to mark the second write. | Keep timestamps fixed, change the bytes on both attempts to check refusal, and separately accept a stable retry. | A retry that copied the latest bytes is valid even if the file was rewritten. |
 | Workspace and checkpoint reuse | The checks could depend on the filesystem clock advancing between writes. | Exercise same-size changes under identical timestamps and verify the existing reuse and publication checks. | A quick edit can leave both timestamps unchanged. |
 | Journal and shell isolation | A prior test could leave a warning or an active runtime in the worker. | Scope the reason log to the receipt test and the pilot context to the shell test. Exercise the receipt check after a warning. | Each check must see its own run state regardless of test order. |
 | Scripted request parity | The fixture named a host-only test interpreter and counted checkpoint copies as requests. | Run pytest with the selected interpreter, require successful checks in each run, compare every request by path and bytes, and verify each checkpoint copy. | Two failed commands could agree, and checkpoint timing could change the number of copies. |

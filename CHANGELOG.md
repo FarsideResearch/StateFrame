@@ -2,6 +2,8 @@
 
 ## 0.12.9 (2026-12-11)
 
+- When an edit lands during the initial repository copy, StateFrame now checks the copied bytes if the timestamps could hide the change. A single edit gets one retry, so a stable second copy can still start the run.
+
 - StateFrame now rechecks workspace and checkpoint files when a same-size edit can leave the timestamps unchanged. This prevents a stale comparison from hiding an edit or reusing changed checkpoint data.
 
 - Workspace coverage now recognizes a file that moves from a name containing a literal backslash to the corresponding directory path, even when both edits share a filesystem timestamp.

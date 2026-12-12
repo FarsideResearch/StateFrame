@@ -18,6 +18,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import tokenize
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from typing import Callable, Collection, Iterator, Mapping
 
 from . import _startup_optimization_enabled
 from .engine.kernel_edit_merge import ConflictHunk, MergeApplied, MergeConflict, merge_texts
+from .engine.kernel_file_digest_memo import RACY_NS
 from .engine.kernel_secret_paths import SECRET_DIRS, is_secret_dir, is_secret_file
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -565,6 +567,32 @@ def _source_file_error(operation: str, path: Path, error: OSError) -> WorkCopySc
     return WorkCopyScanError(f"cannot {operation} repository file {path}: {error}")
 
 
+def _copy_matches_source(source: int, info: os.stat_result, target: Path,
+                         copied: _Stamp, started_ns: int) -> bool:
+    """Resolve ambiguous timestamps without reopening the repository path."""
+    expected = _stamp(info)
+    if _stamp(os.fstat(source)) != expected:
+        return False
+    # Check both ends of the copy window. A file can age out during a slow copy.
+    if max(info.st_mtime_ns, info.st_ctime_ns) < min(started_ns, time.time_ns()) - RACY_NS:
+        return True
+    descriptor = os.open(target, _READ_FLAGS)
+    try:
+        if _stamp(os.fstat(descriptor)) != copied:
+            raise WorkCopyError(f"workspace file changed during copy: {target}")
+        # Never chase growth or disturb the source position, including after a reflink.
+        for offset in range(0, info.st_size, 1 << 20):
+            size = min(1 << 20, info.st_size - offset)
+            block = os.pread(source, size, offset)
+            if len(block) != size or os.pread(descriptor, size, offset) != block:
+                return False
+        if _stamp(os.fstat(descriptor)) != copied:
+            raise WorkCopyError(f"workspace file changed during copy: {target}")
+        return _stamp(os.fstat(source)) == expected
+    finally:
+        os.close(descriptor)
+
+
 def _copy_start_file(copies: _Copies, source: int, target: Path, rel: str, space: _CopySpace) -> bool:
     """Copy one open repository file; retry once if it changes meanwhile.
 
@@ -572,11 +600,12 @@ def _copy_start_file(copies: _Copies, source: int, target: Path, rel: str, space
     """
     large = False
     for _attempt in range(2):
+        started_ns = time.time_ns()
         info = os.fstat(source)
         large = large or info.st_size > _TEXT_FILE_BYTES
         try:
-            copies.file(source, target, info, before_write=space.add)
-            if _stamp(os.fstat(source)) == _stamp(info):
+            copied = copies.file(source, target, info, before_write=space.add)
+            if _copy_matches_source(source, info, target, copied, started_ns):
                 return True
         except _SourceChanged:
             pass
