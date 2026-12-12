@@ -30,6 +30,14 @@ For long task briefs, the engine bounds how many named requirements it seeds and
 
 If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion. A passing rerun clears that failure; each deferral uses another request within the run budget.
 
+## Tasks without a configured check
+
+Acceptance receipts cover concrete requirements the host can verify, such as named files and quoted literals. Subjective items use a separately labelled model self-review. If the host cannot verify any item, the check remains `not_run`.
+
+Repeated instructions can occupy multiple entries in the 64-item checklist. If the run ends before the model reviews all entries, the summary identifies the outstanding items.
+
+With `STATEFRAME_DONE_IS_SUBMIT=off`, a task that creates a file without a host check can end with `DONE REFUSED: EMPTY_DIFF` after the action menu refuses the creation. The shipped profiles enable `STATEFRAME_DONE_IS_SUBMIT`.
+
 ## Configuration and resume
 
 A started run keeps the configuration and profile it recorded. To apply an edit
@@ -520,9 +528,5 @@ StateFrame is licensed under the GNU Affero General Public License v3.0 only (AG
 
 ## Opt-in context switches (0.12.0)
 
-- `STATEFRAME_DESIGN_CALL` adds one model call with no tools before the first request. Its note is cached on disk, keyed by the task text, the public tests, the model name and the design prompt; any other change (source files, profile switches) reuses the cached note.
 - `STATEFRAME_READ_FIRST_PHASE` attaches source by relevance within `STATEFRAME_READ_FIRST_REQUEST_SHARE` of the request ceiling. Files that do not fit are outlined, so the model may still need to read a large file itself. Only the `attach` form is safe with the working-set allocator; `tools` and `instruction` remain for experiments.
-- When turn 1 overflows, the read-first block shrinks and the design note is dropped whole before the request is refused; the model then starts without the note.
-- `STATEFRAME_JIT_CLAUSES` matches design-note paragraphs to modules by path and name text. A paragraph that never names the module it governs is not attached.
 - `STATEFRAME_IMPACTED_SUITE` runs only the original tests that import a changed module when the full suite does not fit its budget. Tests reached through dynamic imports or subprocesses can be missed; such runs fall back to all tests and are marked approximate, and a run that hits the budget is reported as PARTIAL, never as a pass.
-- `STATEFRAME_JIT_UNTOUCHED` ranks at most three unchanged owner modules and scans at most 2000 files; owners beyond those are not surfaced. `STATEFRAME_JIT_COVERAGE` refuses the first done once while design clauses remain undelivered, which costs one extra turn.

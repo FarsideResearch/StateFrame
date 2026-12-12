@@ -94,8 +94,6 @@ def test_fresh_auto_verify_receipt_reaches_the_next_solver_request(
     profile = _profile(tmp_path)
     document = json.loads(profile.read_text())
     document["switches"].update({
-        "STATEFRAME_DESIGN_CALL": "off",
-        "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLEARING_LINES": "off",
         "STATEFRAME_GREEN_LOCK_REPAIR": "off",
         "STATEFRAME_IMPACTED_SUITE": "on",

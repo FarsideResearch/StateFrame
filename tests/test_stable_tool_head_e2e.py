@@ -19,6 +19,7 @@ from engine_run import run_monitored
 from enginecheck import Scenario, run as run_scenario
 from enginecheck.wire import common_prefix_length
 from test_hook_wiring_parity import baseline_checkout  # noqa: F401 -- pytest registers this fixture
+from tools.release_wire_allowances import ADDED_EVENT_KINDS, apply_release_allowances
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.host_sandbox
@@ -32,8 +33,9 @@ def _run(tmp_path: Path, switch: str | None) -> tuple[subprocess.CompletedProces
     run = tmp_path / "run"
     environment = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     environment.pop("STATEFRAME_STABLE_TOOL_HEAD", None)
+    environment.pop("STATEFRAME_KEEP_TOOL_DEFINITIONS", None)
     if switch is not None:
-        environment["STATEFRAME_STABLE_TOOL_HEAD"] = switch
+        environment["STATEFRAME_KEEP_TOOL_DEFINITIONS"] = switch
     try:
         result = run_monitored(
             [sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
@@ -164,7 +166,9 @@ def test_switch_off_requests_match_the_released_baseline(
     # The masked result hash must still hash text that is sent and compared.
     assert unbacked_result_hash_changes(
         tmp_path / "baseline-run", tmp_path / "candidate-run") == []
-    assert mask_wire_ids(actual) == mask_wire_ids(expected), (
+    # The baseline is the pinned 0.12.8 release; replay its commit-cited intended wire
+    # changes (tests/tools/release_wire_allowances.py) and require every other byte to match.
+    assert mask_wire_ids(actual) == mask_wire_ids(apply_release_allowances(expected)), (
         "STATEFRAME_STABLE_TOOL_HEAD=off changed requests vs immediate base")
 
 
@@ -244,7 +248,9 @@ def test_deferred_prefit_layout_off_keeps_released_request_bytes(
     assert deferred and proofs
     assert all(row.get("status") == "READY" and row.get("measure_method") == "tokenize"
                for row in proofs)
-    assert current == released  # Includes every provider-visible request_id.
+    # Includes every provider-visible request_id. The pinned 0.12.8 release gets its
+    # commit-cited intended wire changes replayed; every other byte must match.
+    assert current == apply_release_allowances(released)
     capacity_sequences = _capacity_receipt_sequences(events, wires)
     # The release predates the capacity journal entry. Its verified addition
     # accounts for the entire movement of the original budget slots.
@@ -252,6 +258,14 @@ def test_deferred_prefit_layout_off_keeps_released_request_bytes(
         () if any(row["kind"] == "working_set_capacity" for row in released_events)
         else capacity_sequences
     )
+    # Commit-cited journal additions since the pinned release also shift the slots:
+    # ee3ef58b retired STATEFRAME_SPEC_OBLIGATIONS, which the pinned 0.12.8 profile still
+    # sets (retired_switch_ignored), plus the shared ADDED_EVENT_KINDS. Only kinds the
+    # release never journaled are discounted.
+    released_kinds = {row["kind"] for row in released_events}
+    cited_kinds = (ADDED_EVENT_KINDS | {"retired_switch_ignored"}) - released_kinds
+    comparison_sequences = tuple(sorted((*comparison_sequences, *(
+        row["sequence"] for row in events if row["kind"] in cited_kinds))))
     assert budget_slots(events, capacity_sequences=comparison_sequences) == released_slots
 
     # Planted control: dropping one deferred event must break the same slot
@@ -316,6 +330,7 @@ def _constant_menu_run(
     environment = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
                    "STATEFRAME_TURN_MINIMAL_LAUNCH": "on"}
     environment.pop("STATEFRAME_STABLE_TOOL_HEAD", None)
+    environment.pop("STATEFRAME_KEEP_TOOL_DEFINITIONS", None)
     environment.pop("STATEFRAME_CONSTANT_TOOL_MENU", None)
     try:
         result = run_monitored(

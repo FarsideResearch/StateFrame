@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from _timeouts import scaled
+from _timeouts import scaled as _real_scaled
 from _stateframe_home import isolated_stateframe_home
 from fixtures.process_signals import monitored_group_exists, signal_run_owned
 
@@ -415,6 +416,25 @@ def test_collection_uses_scaled_wall_limit_when_proc_is_unavailable(tmp_path, mo
     ]
     monkeypatch.setattr(sys.modules[__name__], "_linux_proc_available", lambda: False)
     monkeypatch.setattr(sys.modules[__name__], "scaled", lambda seconds: 0.5)
+
+    class StartedPopen(subprocess.Popen):
+        """Start the short wall only after the child proves it is running.
+
+        Interpreter startup on a loaded host can exceed the 0.5 s simulated wall,
+        which would kill the child before it writes its marker. The wall under
+        test is the one applied to a started, sleeping child.
+        """
+
+        def communicate(self, input=None, timeout=None):  # noqa: A002
+            started_by = time.monotonic() + scaled_startup
+            while not marker.is_file():
+                if self.poll() is not None or time.monotonic() >= started_by:
+                    break
+                time.sleep(0.01)
+            return super().communicate(input, timeout)
+
+    scaled_startup = _real_scaled(60)
+    monkeypatch.setattr(subprocess, "Popen", StartedPopen)
 
     with pytest.raises(CollectionWatchdogError, match="exceeded the scaled wall limit") as error:
         _run_collection(

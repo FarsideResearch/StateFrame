@@ -24,6 +24,7 @@ from test_checkpoint_b_resume_fidelity import (
     PauseAfterActions,
     _assert_checkpoint_restored,
     _engine_child_pid,
+    _rows,
     _wait_for_checkpoint,
     _wait_for_pause,
 )
@@ -37,18 +38,24 @@ from test_witness_decoupled_loop import (
     _scenario,
 )
 from tools.pinned_tree import pinned_tree
+from tools.release_wire_allowances import assert_release_events
 
 from stateframe import scripted_endpoint
 from stateframe.scripted_endpoint import Script, serve
 
 SWITCH = "STATEFRAME_DONE_DEFERRAL"
 WITNESS_SWITCH = "STATEFRAME_WITNESS_DECOUPLED"
+HISTORICAL_DONE_BASE = "899f84bcc4256069c75afd07897f80a7c738ff62"
 SIGNED_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
 DEFERRAL = "done deferred: host checks are attached to the next request"
 CLAUSE_DEFERRAL = "done deferred once: host checks are attached to the next request"
 CLAUSE = "clause-1"
 TEXT_REPLY = "The visible check passed."
 SIDE_TOOLS = {"spec_obligations_answer", "decide2_answer"}
+# The repair keeps a real product change: a done with no changed file is refused by
+# STATEFRAME_GREEN_PARTIAL_DONE (PUBLIC_CHANGE_OUTSTANDING, 6c21ce5e), which reverting to the
+# starter would trip until the turn budget ran out.
+REPAIRED = "return b + a"
 # b1905e8c adds one physical retry. Bind its complete request bytes.
 DELIVERED_RETRY_DIGEST = "66bcd5580a257caa422c7bc8f5a1a469a778c79d82f35a3b86643de4dbe41de2"
 DELIVERED_RETRY_REPLY = (
@@ -95,56 +102,25 @@ def _keep_base_switches(scenario: enginecheck.Scenario, base: Path) -> None:
     profile.write_text(json.dumps(document))
 
 
-# Witness failures no longer include a revision on the wire (87f35267),
-# because the witness digest never matches the revision the frame shows. The base still prints it. _base_without_revision
-# removes that token from the base request and shifts the authority-overlay offsets by exactly the removed characters,
-# so the shifted offsets must still EQUAL the current tree's (a real offset bug still fails).
-_RED_REVISION = re.compile(r"(?<=\] obligation=)(?:\S+ node=\S+)( revision=sha256:[0-9a-f]{64})")
-_OVERLAY_PREFIX = '{"fields":'
-
-
-def _shift_overlay(line: str, removed_at: list[int], width: int) -> str:
-    overlay = json.loads(line)
-    order = overlay.get("order")
-    if not isinstance(order, dict):
-        return line
-
-    def shifted(offset: int) -> int:
-        return offset - width * sum(1 for position in removed_at if position < offset)
-
-    if isinstance(order.get("prefix_length"), int):
-        order["prefix_length"] = shifted(order["prefix_length"])
-    for move in order.get("moved", ()):
-        for key in ("start", "end"):
-            if isinstance(move.get(key), int):
-                move[key] = shifted(move[key])
-    return json.dumps(overlay, separators=(",", ":"), ensure_ascii=False)
-
-
-def _base_without_revision(request: bytes) -> object:
-    document = json.loads(request)
-    for message in document.get("messages", ()):
-        content = message.get("content")
-        if not isinstance(content, str) or not _RED_REVISION.search(content):
-            continue
-        removed_at, width = [], 0
-        for match in _RED_REVISION.finditer(content):
-            width = len(match.group(1))
-            removed_at.append(match.start(1) - width * len(removed_at))
-        stripped = _RED_REVISION.sub(lambda match: match.group(0)[:-len(match.group(1))], content)
-        message["content"] = "\n".join(
-            _shift_overlay(line, removed_at, width) if line.startswith(_OVERLAY_PREFIX) else line
-            for line in stripped.split("\n"))
-    return document
-
-
-def _assert_requests_match_base(before: list[bytes], after: list[bytes]) -> None:
-    assert len(before) == len(after)
-    for base_raw, current_raw in zip(before, after):
-        if _RED_REVISION.search(base_raw.decode("utf-8", errors="replace")):
-            assert _base_without_revision(base_raw) == json.loads(current_raw)
-        else:
-            assert base_raw == current_raw
+def _assert_requests_match_signed_release(before: list[bytes], after: list[bytes], *, decoupled: str) -> None:
+    # The full signed/preview captures differ only at the ASK_ONE notice (62fb5c54).
+    # Coupled mode authors the witness before the first main request, shifting the notice by one.
+    if decoupled == "on":
+        count, changed = 5, 1
+        expected_digests = (
+            "377c7ba04a7abd5cc3079196068b2e045f24bed2793eef352df3e8b75cccbb79",
+            "562f6ae05576c23e7f831d388b4a89231ab37bcba176c1b72c0ca02386e8ccb9",
+        )
+    else:
+        count, changed = 8, 2
+        expected_digests = (
+            "7024bb78bd23e8cb7268e8a2e23fab3b4af8e3d4bd0949381ab3271894292b4e",
+            "66079d24491acca8e896ea34e1f5ad927f1d2a01a16b3e4d7aa362cf15adcb1d",
+        )
+    assert len(before) == len(after) == count
+    assert before[:changed] == after[:changed]
+    assert before[changed + 1:] == after[changed + 1:]
+    assert tuple(hashlib.sha256(raw).hexdigest() for raw in (before[changed], after[changed])) == expected_digests
 
 
 def _green_scenario(tmp_path: Path, *dones: dict) -> enginecheck.Scenario:
@@ -498,21 +474,29 @@ def test_delivered_release_goal_only_rewrites_the_unique_standalone_user_notice(
 @pytest.mark.parametrize("decoupled", ["on", "off"])
 def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monkeypatch, hold_red, decoupled):
     current = enginecheck.ROOT
-    base = pinned_tree("899f84bc", tmp_path_factory)
+    base = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
     read = _step("read", path="pkg/core.py")
     steps = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE]
     if decoupled == "off":
         # The coupled legacy gate runs the witness on done, then requires a repair.
-        steps.extend([_edit(EDIT["arguments"]["new_str"], "return a + b"), read, DONE])
-    scenario = _scenario(tmp_path, steps, starter="return a + b")
-    _keep_base_switches(scenario, base)
+        steps.extend([_edit(EDIT["arguments"]["new_str"], REPAIRED), read, DONE])
+    delivered_decoupled = decoupled == "on" and not hold_red
+    profile_switches = {
+        "STATEFRAME_DESIGN_CALL": "off",
+        "STATEFRAME_JIT_CLAUSES": "off",
+        "STATEFRAME_JIT_CLAUSES_TIMING": "after",
+    } if delivered_decoupled else None
+    scenario = _scenario(tmp_path, steps, starter="return a + b", profile_switches=profile_switches)
+    historical = pinned_tree(HISTORICAL_DONE_BASE, tmp_path_factory) if delivered_decoupled else base
+    _keep_base_switches(scenario, historical)
     scenario = replace(scenario, switches={SWITCH: "off", WITNESS_SWITCH: decoupled})
-    if decoupled == "on" and not hold_red:
-        signed = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
+    if delivered_decoupled:
         traces = []
-        for label, source in (("base", base), ("signed-release", signed), ("current", current)):
+        for label, source in (("base", historical), ("signed-release", base), ("current", current)):
             _child_tree(monkeypatch, source, tmp_path / label, module="kernel_first_green_disclosure", extra="")
-            replay = replace(scenario, steps=[*steps, _step("done", summary="scripted run finished")]) if label == "current" else scenario
+            replay = scenario
+            if label == "current":
+                replay = replace(scenario, steps=[*steps, _step("done", summary="scripted run finished")])
             traces.append(enginecheck.run(replay, tmp_path / label))
         _assert_delivered_done_retry(*traces, scenario.task)
         return
@@ -528,24 +512,30 @@ def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monk
             assert len(done["pending_reds"]) == int(hold_red)
             assert len(_events(trace, "witness_red_delivered")) == int(not hold_red)
         assert not _events(trace, "done_deferred")
+        assert not _events(trace, "done_refused_open_obligations")
         assert _result(trace.run_dir) == "SUBMITTED", trace.output
         traces.append(trace)
 
     before, after = traces
-    _assert_requests_match_base(before.requests, after.requests)
-    assert [event["kind"] for event in before.events] == [event["kind"] for event in after.events]
+    _assert_requests_match_signed_release(before.requests, after.requests, decoupled=decoupled)
+    assert_release_events([event["kind"] for event in before.events],
+                          [event["kind"] for event in after.events], refused_once=False)
     if decoupled == "on":
-        before_done, = _events(before, "witness_done_open")
-        after_done, = _events(after, "witness_done_open")
+        before_done = _events(before, "witness_done_open")[-1]
+        after_done = _events(after, "witness_done_open")[-1]
         for field in ("open_ids", "pending_reds", "dispatch"):
             assert before_done[field] == after_done[field]
+    else:
+        repaired_diff = (before.run_dir / "final.diff").read_bytes()
+        assert (after.run_dir / "final.diff").read_bytes() == repaired_diff
+        assert f"-    return a + b\n+    {REPAIRED}\n".encode() in repaired_diff
 
 
 @pytest.mark.host_sandbox
 def test_pending_red_defers_and_reaches_next_request(tmp_path, monkeypatch):
     _child_tree(monkeypatch, enginecheck.ROOT, tmp_path / "package",
                 module="kernel_first_green_disclosure", extra=HOLD_RED)
-    repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
+    repair = _edit(EDIT["arguments"]["new_str"], REPAIRED)
     scenario = _scenario(tmp_path, [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, repair, DONE],
                          starter="return a + b")
     trace = enginecheck.run(replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"}), tmp_path)
@@ -673,6 +663,9 @@ def _resume_after_calls(tmp_path, scenario, completed, notice):
     script = _PauseBeforeFinalDone(_document(scenario.steps), completed)
     repo, run_dir = tmp_path / "repo", tmp_path / "run"
     enginecheck._write_repo(repo, scenario.files)
+    # These scenarios need the exact post-deferral checkpoint. A background writer
+    # can still be busy when the engine reaches that checkpoint boundary.
+    _set_profile_switch(scenario, "STATEFRAME_CHECKPOINT_ASYNC", "off")
     env = enginecheck._engine_environment(scenario.switches)
     endpoint = serve(script)
     url = f"http://127.0.0.1:{endpoint.server_port}/v1"
@@ -682,7 +675,12 @@ def _resume_after_calls(tmp_path, scenario, completed, notice):
         with start_monitored(_engine_arguments(scenario, repo, run_dir, url), env=env,
                              expected_seconds=600, run_dir=run_dir) as first:
             _wait_for_pause(script.waiting, first, scaled(600), "first attempt")
-            _wait_for_checkpoint(run_dir, first, completed)
+            checkpoint, _ = _wait_for_checkpoint(run_dir, first, completed)
+            assert any(
+                row["event"] == "checkpoint_saved" and row["dir"] == checkpoint.name
+                and row.get("background", False) is False
+                for row in _rows(run_dir / "checkpoints" / "events.jsonl")
+            ), "the exact deferral checkpoint must have been saved synchronously"
             pending = next_request.read_bytes()
             after_deferral = run_dir / "wire" / f"{completed:04d}.request.json"
             assert notice.encode() in after_deferral.read_bytes()
@@ -724,7 +722,7 @@ def test_checkpoint_resume_preserves_the_clause_only_slot(tmp_path):
 @pytest.mark.host_sandbox
 def test_checkpoint_resume_refuses_the_same_still_open_red_again(tmp_path):
     prior = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, PUBLIC_CHECK]
-    repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
+    repair = _edit(EDIT["arguments"]["new_str"], REPAIRED)
     scenario = _scenario(tmp_path, [*prior, DONE, repair, DONE], starter="return a + b")
     scenario = replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"})
     run_dir = _resume_after_calls(tmp_path, scenario, len(prior), DEFERRAL)

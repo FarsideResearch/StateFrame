@@ -34,6 +34,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from kernel_tree_digest import file_entry, tree_digest
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 
 DEFAULT_TIMEOUT_SECONDS = 600
@@ -652,6 +656,7 @@ def _run_command(
         process = subprocess.run(
             list(normalized),
             cwd=str(cwd) if cwd else None,
+            env=scrubbed_git_env(),
             capture_output=True,
             text=True,
             timeout=timeout,

@@ -94,7 +94,6 @@ def _scenario(tmp_path, *, testmaker, deferral):
     document["switches"].update({
         "STATEFRAME_AUTO_VERIFY": "off",
         "STATEFRAME_DECOMP_ATOMS": "on",
-        "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_DONE_DEFERRAL": deferral,
         "STATEFRAME_DONE_IS_SUBMIT": "on",
         "STATEFRAME_FIRST_GREEN_DISCLOSURE": "off",
@@ -103,7 +102,6 @@ def _scenario(tmp_path, *, testmaker, deferral):
         "STATEFRAME_GREEN_LOCK_REPAIR": "off",
         "STATEFRAME_GREEN_THEN_EXHAUST": "off",
         "STATEFRAME_HOST_AUTOPILOT": "off",
-        "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLEARING_LINES": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_TESTMAKER": testmaker,

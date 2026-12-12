@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _hero_profile import first_wire_difference
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -227,7 +228,9 @@ def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path, tmp
     # The original executable verifies that making the pinned profile portable changes no request.
     assert requests["historical"] == requests["historical-compatible"]
     # The adjacent public release also exercises every real request and the current CLI's default grant.
-    assert requests["current"] == [expected_current_request(body, PRICING_TASK) for body in requests["released"]]
+    actual = tuple(requests["current"])
+    expected = tuple(expected_current_request(body, PRICING_TASK) for body in requests["released"])
+    assert actual == expected, first_wire_difference(actual, expected)
     assert effects["historical"] == effects["historical-compatible"]
     assert effects["released"] == effects["current"] == effects["default"]
 

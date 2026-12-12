@@ -627,7 +627,13 @@ def shell_capability(*, workspace, run_env_dir, scratch_home, network, writable,
 
     def read_roots(path: Path) -> tuple[Path, ...]:
         if path not in expanded:
-            expanded[path] = executable_read_roots(path)
+            try:
+                expanded[path] = executable_read_roots(path)
+            except FileNotFoundError:
+                # Package managers swap executables through short-lived names
+                # (for example perf.dpkg-new). An entry that vanished after the
+                # PATH scan grants nothing, so it is skipped rather than fatal.
+                expanded[path] = ()
         return expanded[path]
 
     admitted.update(root for path in roots if Path(path) not in admitted

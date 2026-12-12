@@ -6,10 +6,12 @@ import os
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -350,8 +352,8 @@ def _assert_no_added_native_imports(candidate, baseline):
 
 
 @pytest.mark.parametrize("otel_disabled", ["true", "false"])
-def test_native_raw_requests_journals_receipts(tmp_path, release_base_source, otel_disabled):
-    imports, expected = _run_record_fixture(release_base_source, tmp_path / "before", ambient={})
+def test_native_raw_requests_journals_receipts(tmp_path, otel_absent_source, otel_disabled):
+    imports, expected = _run_record_fixture(otel_absent_source, tmp_path / "before", ambient={})
     candidate_imports, actual = _run_record_fixture(
         ROOT / "src", tmp_path / "after",
         ambient={"OTEL_EXPORTER_OTLP_HEADERS": "x-canary=synthetic", "OTEL_SDK_DISABLED": otel_disabled,
@@ -386,6 +388,18 @@ def test_on_uuid_stream_and_checkpoint_fingerprint_unchanged(feature_parent):
 
 
 @pytest.fixture(scope="module")
+def otel_absent_source(tmp_path_factory):
+    # Same-tree A/B for native bytes: this tree with the OTEL package removed is the OFF reference. A released
+    # tree is not one: it also differs by every unrelated native change since the release (a new import such
+    # as stateframe.orphan_reaper, or new journal rows), which turns this OTEL check into stale-pin drift.
+    # The OTEL package must stay removable: a native import of it fails the reference run itself.
+    root = tmp_path_factory.mktemp("otel-absent") / "src"
+    shutil.copytree(ROOT / "src", root, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.rmtree(root / "stateframe/otel")
+    return root
+
+
+@pytest.fixture(scope="module")
 def release_base_source(tmp_path_factory):
     # Compare OFF behavior with the newest release ancestor, including changes
     # outside the optional phase module that affect request and status bytes.
@@ -399,8 +413,8 @@ def release_base_source(tmp_path_factory):
     return root / "src"
 
 
-def test_phases_with_export_disabled_preserve_native_bytes_from_base(tmp_path, release_base_source):
-    imports, baseline = _run_record_fixture(release_base_source, tmp_path / "before", ambient={})
+def test_phases_with_export_disabled_preserve_native_bytes_from_base(tmp_path, otel_absent_source):
+    imports, baseline = _run_record_fixture(otel_absent_source, tmp_path / "before", ambient={})
     actual_imports, actual = _run_record_fixture(ROOT / "src", tmp_path / "after", ambient={
         "OTEL_STATEFRAME_PHASE_SPANS": "true",
         "OTEL_SDK_DISABLED": "true",
@@ -486,8 +500,23 @@ def _with_product_version(source, target, old_version):
     return target
 
 
+@pytest.fixture
+def released_trust_root():
+    # The released exporter is the reference here, so its run and homes must live where that exporter trusts the
+    # source. Releases before the sticky-TMPDIR trust fix trusted only the literal /tmp or /var/tmp as a sticky
+    # shared ancestor and refused any other TMPDIR (such as /fast/tmp) with "source parent permission refused".
+    # private_root follows TMPDIR, so it is not usable for the released side.
+    shared = Path("/tmp")
+    info = shared.stat()
+    assert info.st_uid == 0 and info.st_mode & stat.S_ISVTX, "/tmp must be a root-owned sticky directory"
+    with TemporaryDirectory(prefix="stateframe-otel-", dir=shared) as directory:
+        yield Path(directory)
+
+
 @pytest.mark.parametrize("protocol", ["http/json", "http/protobuf"])
-def test_phases_off_preserve_base_export_and_status_bytes(private_root, release_base_source, phase_journal, protocol):
+def test_phases_off_preserve_base_export_and_status_bytes(released_trust_root, release_base_source, phase_journal,
+                                                         protocol):
+    private_root = released_trust_root
     run = write_phase_run(private_root / "run", phase_journal, archived=True)
     old_version = runpy.run_path(str(release_base_source / "stateframe/__init__.py"))["__version__"]
     with _ParityReceiver(responses=["empty_body"] * 4) as receiver:

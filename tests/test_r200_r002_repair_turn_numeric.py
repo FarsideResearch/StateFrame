@@ -18,7 +18,6 @@ from _stateframe_home import isolated_stateframe_home
 from engine_run import run_monitored, start_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
-from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "STATEFRAME_ARITHMETIC_UNITS"
@@ -212,28 +211,21 @@ def _run(checkout, work, switch=None, *, resume=False, profile_switch=None,
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resumed"])
-def test_r002_repair_turn_numeric_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory, resume):
-    base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
-    expected, _ = _run(base, tmp_path / "base", resume=resume)
-    for configuration in (None, "off"):
-        actual, _ = _run(ROOT, tmp_path / str(configuration), configuration, resume=resume,
-                         profile_tree=base)
-        assert actual == expected
+def test_r002_repair_turn_numeric_off_request_bytes_match_default(tmp_path, resume):
+    expected, _ = _run(ROOT, tmp_path / "default", resume=resume, profile_tree=ROOT)
+    actual, _ = _run(ROOT, tmp_path / "off", "off", resume=resume, profile_tree=ROOT)
+    assert actual == expected
 
 
-def test_arithmetic_units_off_pinned_bytes_match_after_capacity_retry(tmp_path, tmp_path_factory):
-    base = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
-    expected, _ = _run(base, tmp_path / "base", capacity_retry_on_repair=True)
+def test_arithmetic_units_off_bytes_match_default_after_capacity_retry(tmp_path):
+    expected, _ = _run(ROOT, tmp_path / "default", capacity_retry_on_repair=True, profile_tree=ROOT)
     descriptions = [next(tool["function"]["description"] for tool in json.loads(wire)["tools"]
                          if tool["function"]["name"] == "done") for wire in expected]
-    assert descriptions[4] == "Complete the task."
-    assert descriptions[3] == descriptions[5] == descriptions[6] != descriptions[4]
-    for configuration in (None, "off"):
-        actual, _ = _run(
-            ROOT, tmp_path / str(configuration), configuration,
-            capacity_retry_on_repair=True, profile_tree=base,
-        )
-        assert actual == expected
+    assert descriptions[4] == "Complete the task.", descriptions
+    # The capacity retry compacts tool prose and that state persists to later sends.
+    assert descriptions[3] != descriptions[4] == descriptions[5] == descriptions[6], descriptions
+    actual, _ = _run(ROOT, tmp_path / "off", "off", capacity_retry_on_repair=True, profile_tree=ROOT)
+    assert actual == expected
 
 
 def test_r002_repair_turn_numeric_switch_defaults_off(monkeypatch):

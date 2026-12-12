@@ -19,6 +19,7 @@ import pytest
 
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
+from _timeouts import scaled
 from engine_run import run_monitored, start_monitored
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
 
@@ -246,8 +247,8 @@ def _run_reads(tmp_path, sources, steps, budget=None, *, resume_after=None, prof
         if isinstance(script, PausingReadScript):
             _interrupt_read_run(command, script, run, env)
             command = [sys.executable, "-m", "stateframe", "resume", str(run),
-                       "--profile", "r2hc3", "--endpoint", endpoint, "--keep-checkpoints", "--quiet", "--json"]
-        completed = run_monitored(command, env=env, run_dir=run, expected_seconds=180,
+                       "--endpoint", endpoint, "--keep-checkpoints", "--quiet", "--json"]
+        completed = run_monitored(command, env=env, run_dir=run, expected_seconds=scaled(180),
                                   step="read exchange")
     finally:
         server.shutdown()
@@ -278,10 +279,10 @@ def _interrupt_read_run(command, script, run, env):
     from test_checkpoint_b_resume_fidelity import _engine_child_pid, _wait_for_pause
 
     launched_after = time.time()
-    with start_monitored(command, env=env, run_dir=run, expected_seconds=180,
+    with start_monitored(command, env=env, run_dir=run, expected_seconds=scaled(180),
                          step="interruptible read exchange") as process:
         try:
-            _wait_for_pause(script.waiting, process, 180, "read run")
+            _wait_for_pause(script.waiting, process, scaled(180), "read run")
             child = _engine_child_pid(process.pid)
             identity = record_identity(child, launched_after=launched_after, command_fragment="_child.py")
             signal_run_verified(run, child, identity, signal.SIGKILL,
@@ -555,7 +556,12 @@ def test_empty_degraded_excerpts_are_absent_from_serialized_authority():
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize(("budget", "source_lines"), [
     pytest.param(14000, 200, id="14000"),
-    pytest.param(None, 200, id="None"),
+    # 120 rows, not 200: tool-prose compaction is accepted only if it restores another full read, so
+    # its ~7.7 KB saving (tools 18,785 -> 11,021 bytes) must cover the gap between the three reads'
+    # source demand and the byte wall. Measured on request 2: wall 82,026 B, unavoidable floor 42,239 B,
+    # 200 rows = ~24 KB per file (gap far above 7.7 KB, compaction correctly refused); 120 rows = ~14.5 KB.
+    # If the floor grows again and this stops compacting, lower the rows to match.
+    pytest.param(None, 120, id="None"),
     pytest.param(None, 20, id="unpressured"),
 ])
 def test_tool_menu_over_twelve_sends(tmp_path, budget, source_lines):

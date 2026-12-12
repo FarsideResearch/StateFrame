@@ -314,6 +314,10 @@ stateframe run --profile r2hc3 --repo ~/code/shop --task "Discounts above 50% ar
 
 StateFrame handles file-based tasks whose check can inspect the output. The output does not have to be code: a report, a JSON or CSV summary, or documents in a folder all work the same way, as long as a test command can check them. On the build just before this release, 11 of 11 short live runs of report, data-file and plan-document tasks passed their acceptance tests (see "Why StateFrame"); one file-creation demo also passes (`examples/tiny_site`). `examples/brief_to_report` shows the pytest recipe for a written report: the agent reads `input/brief.md` and `input/tickets.csv` and writes `report/summary.json` and `report/report.md`. `tests/test_report.py` recomputes every number from the CSV and checks the headings.
 
+If a task has no configured or discoverable check, the shipped profiles can verify concrete requirements from the request. For example, name the output path and quote a literal it must contain. The run summary lists each item in `acceptance`, and the run directory contains `acceptance.jsonl`. Subjective requirements can receive a separate model self-review.
+
+Self-review uses the run's existing turn budget. If the model finishes on its last turn, StateFrame records any outstanding review items and lets submission proceed.
+
 When the task declares a new output, StateFrame can bind an existing public input file and its revision as evidence. Permission to write the output does not grant permission to read it as evidence.
 
 Recipe:

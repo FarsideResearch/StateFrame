@@ -402,13 +402,13 @@ def test_preferred_layout_byte_miss_leaves_release_search_in_charge(hook, monkey
     monkeypatch.setenv("STATEFRAME_WORKING_SET_STABLE_FIRST", "on")
     monkeypatch.setenv("STATEFRAME_FINAL_CACHE_LAYOUT", "on")
 
-    def prepare_layout(snapshot, *, measure):
+    def prepare_layout(snapshot, *, measure, **kw):
         probes.append((snapshot.layouts, snapshot.byte_cap))
         if snapshot.layouts == ("stable_first",):
             return prepare.Blocked(ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED,
                                    snapshot.byte_cap + 1, snapshot.byte_cap + 1,
                                    snapshot.byte_cap, ())
-        return original(snapshot, measure=measure)
+        return original(snapshot, measure=measure, **kw)
 
     def early_offer(_):
         pytest.fail("a preferred-layout probe authorized recovery")
@@ -439,13 +439,13 @@ def test_terminal_plain_retry_offers_only_the_narrowed_layout(hook, monkeypatch)
     richest = prepare.richest_release_candidate
     attempts = []
 
-    def prepare_layout(snapshot, *, measure):
+    def prepare_layout(snapshot, *, measure, **kw):
         attempts.append(snapshot.layouts)
         if snapshot.layouts == ("plain",):
             return prepare.Blocked(ReasonCode.BYTE_POLICY_DOMAIN_EXHAUSTED,
                                    snapshot.byte_cap + 1, snapshot.byte_cap + 1,
                                    snapshot.byte_cap, ())
-        return release(snapshot, measure=measure)
+        return release(snapshot, measure=measure, **kw)
 
     def offer_layout(snapshot):
         assert attempts == [("plain", "final_cache"), ("plain",)]
@@ -534,8 +534,13 @@ def _public_exact_case(work, recovery, baseline_profile):
         "from target import answer\n\ndef test_answer():\n    assert answer() == 2\n",
         encoding="utf-8",
     )
-    switches = (json.loads(baseline_profile.read_bytes())["switches"] if recovery
-                else profiles.load(profiles.LOCAL))
+    # The pinned release predates profiles.LOCAL, so name the local profile directly.
+    switches = profiles.load("r2hc3")
+    if recovery:
+        # Replay the release's own profile, minus switches the current engine retired
+        # (it refuses unconsumed settings at seal time).
+        released = json.loads(baseline_profile.read_bytes())["switches"]
+        switches = {key: value for key, value in released.items() if key in switches}
     switches["STATEFRAME_CEILING"] = "33344"
     if recovery:
         # Compare the original byte-policy incident under its original profile.
@@ -628,8 +633,11 @@ def _public_exact_case(work, recovery, baseline_profile):
         assert suspension["reason_code"] == "BYTE_POLICY_DOMAIN_EXHAUSTED"
         assert suspension["floor_bytes"] > suspension["cap"] == 82_026
         assert suspension["due_ordinal"] == 2
-    (work / "provider-digests.json").write_text(json.dumps(
-        [hashlib.sha256(wire).hexdigest() for wire in wires]))
+    # The full-wire bytes legitimately move between releases (system text, tool menu), so the
+    # cross-release comparison is on what reached the provider for the page itself.
+    (work / "page-messages.json").write_text(json.dumps(
+        [[message for message in json.loads(wire)["messages"] if page in str(message.get("content", ""))]
+         for wire in wires[:1]]))
 
 
 @pytest.mark.host_sandbox
@@ -657,5 +665,7 @@ def test_proxy_block_sends_same_full_page_before_wall_can_degrade_it(tmp_path, t
                                  str(tmp_path / "off/profile.json")], cwd=tree,
                                 env=env, text=True, capture_output=True, timeout=300, check=False)
         assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-6000:]
-        digests[label] = json.loads((directory / "provider-digests.json").read_bytes())
-    assert digests["on"][:len(digests["off"])] == digests["off"]
+        digests[label] = json.loads((directory / "page-messages.json").read_bytes())
+    # Same full page, in the same message, on the first provider request of both trees.
+    assert digests["off"][0], "release sent no page-bearing message"
+    assert digests["on"][0] == digests["off"][0]

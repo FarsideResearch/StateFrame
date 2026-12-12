@@ -28,6 +28,12 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/test_spec_obligations_hstack_e2e.py::test_discount_request_parity_rejects_wrong_claims_and_binding_warnings",
+     "requires:host_sandbox"),
+    ("tests/test_off_wire_pin.py::test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases", "requires:host_sandbox"),
+    ("tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases", "requires:host_sandbox"),
+    ("tests/test_mutation_adversarial_parity.py::test_shared_profile_rejects_an_unexpected_registry_retirement", "all"),
     # With answer reserve unset, the serialized request body must not change.
     ("tests/test_answer_reserve.py::test_off_leaves_body_byte_identical", "all"),
     # Explicit micrograph OFF matches defaults; defaults also match the pinned pre-stitch wire.
@@ -160,6 +166,8 @@ EXPECTED_ENTRIES = (
     ("tests/test_mutate_parity.py::test_default_level_is_off_and_omits_spec_key", "all"),
     ("tests/test_mutate_parity.py::test_explicit_off_overrides_ambient_and_profile", "all"),
     ("tests/test_mutate_parity.py::test_opt_in_switch_accepts_only_literal_levels", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_mutation_layer_block_set_covers_every_mutation_module", "all"),
+    ("tests/test_mutation_adversarial_parity.py::test_parity_comparison_catches_one_extra_mutation_byte", "all"),
     ("tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema", "all"),
     ("tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes", "all"),
     ("tests/test_mutation_adversarial_parity.py::test_shipped_profile_leaves_mutations_inactive", "requires:host_sandbox"),
@@ -331,6 +339,16 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/test_spec_obligations_hstack_e2e.py::test_discount_request_parity_rejects_wrong_claims_and_binding_warnings":
+        "assert _discount_reference_requests(historical, current) == current",
+    "tests/test_off_wire_pin.py::test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures":
+        "assert check_header() == release_pin()",
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases":
+        "assert effects[label] == effects[\"historical\"], label",
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases":
+        "assert effects[label] == effects[\"historical\"], label",
+    "tests/test_mutation_adversarial_parity.py::test_shared_profile_rejects_an_unexpected_registry_retirement":
+        "assert not path.exists()",
     "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical":
         "assert json.dumps(body, sort_keys=True) == before",
     "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults":
@@ -565,6 +583,10 @@ EXPECTED_ASSERTIONS = {
         "assert 'STATEFRAME_MUTATIONS' not in runner.profiles.load('r2hc3')",
     "tests/test_mutate_parity.py::test_opt_in_switch_accepts_only_literal_levels":
         "assert runner.resolve_opt_in_switches()['STATEFRAME_MUTATIONS'] == 'prebuilt'",
+    "tests/test_mutation_adversarial_parity.py::test_mutation_layer_block_set_covers_every_mutation_module":
+        "assert {stem for stem in every_stem if 'mutat' in stem.lower()} == MUTATION_LAYER",
+    "tests/test_mutation_adversarial_parity.py::test_parity_comparison_catches_one_extra_mutation_byte":
+        "assert 'request 1 differs from the absent-layer control' in str(first.value)",
     "tests/test_mutation_adversarial_parity.py::test_cached_recall_updates_only_the_bound_menu_and_keeps_the_released_schema":
         "assert released_green_request_with_recall(old, recall) == expected",
     "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes":
@@ -674,6 +696,14 @@ REPLAY_CASE_IDS = (
 
 
 PARAMETERIZED_ITEM_SUFFIXES = {
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases":
+        ("unset-off-discount_bug", "unset-off-tiny_site", "unset-off-brief_to_report",
+         "unset-on-discount_bug", "unset-on-tiny_site", "unset-on-brief_to_report",
+         "off-off-discount_bug", "off-off-tiny_site", "off-off-brief_to_report",
+         "off-on-discount_bug", "off-on-tiny_site", "off-on-brief_to_report",),
+    "tests/test_mutation_adversarial_parity.py::test_mutation_l0_resume_selection_matches_pinned_releases":
+        ("unset-off", "unset-on", "off-off",
+         "off-on",),
     "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes":
         ("off", "on"),
     "tests/test_parallel_worker_prep.py::test_prepared_owner_recall_parity_requires_the_exact_menu_addition":

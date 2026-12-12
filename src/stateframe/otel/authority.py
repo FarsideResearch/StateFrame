@@ -119,8 +119,7 @@ def source_mode_problem(root: Path) -> tuple[Path, str] | None:
         if directory == root:
             if info.st_uid == os.getuid() and mode & 0o077:
                 return directory, "700"
-            if (mode & 0o022
-                    and not (directory in {Path("/tmp"), Path("/var/tmp")} and mode & stat.S_ISVTX)):
+            if mode & 0o022 and not _protected_shared_directory(info):
                 return directory, "go-w"
             continue
         if unsafe_parent_mode(directory, info):
@@ -196,11 +195,20 @@ def _safe_parent_chain(path: Path) -> bool:
         current = current.parent
 
 
+def _protected_shared_directory(info) -> bool:
+    """A sticky shared directory (any TMPDIR, not just /tmp) owned by root or the caller.
+
+    The sticky bit stops other users renaming or deleting entries they do not own, which
+    is what makes /tmp safe; another user's sticky directory is not trusted.
+    """
+    return bool(stat.S_IMODE(info.st_mode) & stat.S_ISVTX) and info.st_uid in {0, os.getuid()}
+
+
 def unsafe_parent_mode(directory: Path, info) -> bool:
     mode = stat.S_IMODE(info.st_mode)
     if not mode & 0o022:
         return False
-    if directory in {Path("/tmp"), Path("/var/tmp")} and mode & stat.S_ISVTX:
+    if _protected_shared_directory(info):
         return False
     if mode & stat.S_IWOTH:
         return True

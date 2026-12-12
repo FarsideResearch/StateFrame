@@ -2,7 +2,7 @@
   "files": {
     "__init__.py": "ef726ae4636e7dcc6c9943623a009ed7afaf5fec42f9476b07c6d1ce2c806f52",
     "accounting.py": "0fe68b3829ce2e46c9eb7b8c2b1ddf8dc0969176f9e18edb8bcc140d6e013bd6",
-    "authority.py": "4e5648e7b09e015b4cc9ff58e7b62cdac3c1aa0dbee4e231b2d6ea37126b0d17",
+    "authority.py": "1efb45cea9f90cd1a8695dbfdde975125b80d5c0319ed0311fec45d18502b15b",
     "cli.py": "4fa00c108c5d10a3f8bd700dfecf614041807d5122060bfc51a1c75008a5501f",
     "codec.py": "2cd5761eb805ac9a0828113e5bf4515bef151d32474f788663a8f9d09cf8d338",
     "companion.py": "efebe74cd89887c822f4b59804234ca8a466ea25bf99615baa8500316a48b959",

@@ -375,7 +375,9 @@ def test_f038_committing_architecture_plan_off_request_bytes_match_pinned_099(
     published_env.update({_PLANNING_SWITCH: "off", _HERO_SOURCE_EVIDENCE: "off"})
     current_args, current_env = _launch_args(tmp_path, ROOT, "current", allocator=allocator)
     # Preserve the historian's legacy source fitting only where the switch exists.
-    assert historical_profile_args(ROOT, baseline, current_env) == ["--profile", str(baseline / PROFILE)]
+    flag, adjusted = historical_profile_args(ROOT, baseline, current_env)
+    assert flag == "--profile"
+    assert _read_json(Path(adjusted)) == _read_json(neutral)
     assert current_env[_HERO_SOURCE_EVIDENCE] == "off" and _HERO_SOURCE_EVIDENCE not in base_env
 
     with _Provider() as provider:

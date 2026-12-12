@@ -345,7 +345,11 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
             "--profile", str(profile_path),
             "--run-dir", str(run), "--test-python", sys.executable,
-            "--max-turns", "4", "--timeout", str(scaled(90)), "--quiet",
+            # No run wall deadline: this test asserts wire bytes, not deadlines, and a
+            # wall budget that also covers copy and the before-check expires under
+            # host load. The scripted provider answers every turn and --max-turns
+            # bounds the run.
+            "--max-turns", "4", "--quiet",
         ])
     finally:
         server.shutdown()

@@ -11,7 +11,7 @@ from ._support import run_case
 pytestmark = pytest.mark.host_sandbox
 
 
-def _run_breaking_edit(tmp_path, **env_overrides):
+def _run_breaking_edit(tmp_path, steps=None, **env_overrides):
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
     (repo / "app.py").write_text("def value():\n    return 'good'\n", encoding="utf-8")
@@ -23,7 +23,7 @@ def _run_breaking_edit(tmp_path, **env_overrides):
     script.write_text(json.dumps({
         "model": "scripted",
         "tokenize": {"mode": "ok"},
-        "steps": [
+        "steps": steps or [
             {"tool": "read", "arguments": {"path": "app.py"}},
             {"tool": "str_replace", "arguments": {
                 "path": "app.py",
@@ -64,15 +64,27 @@ def test_scripted_run_reports_baseline_test_failure_once(tmp_path):
 
 
 def test_scripted_run_ledger_reports_the_default_checkpoint(tmp_path):
-    case = _run_breaking_edit(tmp_path)
+    """A green edit, then a breaking edit that is never checked: the turn limit delivers the green one.
+
+    The retained public pass binds delivery (best_checkpoint.select_delivery rule 1), so the
+    checkpoint report names that capture without scoring the others. A pass that only existed before
+    any edit does not count (tests/test_run_exit_delivery.py pins that ordering).
+    """
+    case = _run_breaking_edit(tmp_path, steps=[
+        {"tool": "read", "arguments": {"path": "app.py"}},
+        {"tool": "str_replace", "arguments": {
+            "path": "app.py", "old_str": "return 'good'", "new_str": "return 'good'  # reviewed"}},
+        {"tool": "run_tests", "arguments": {"target": "tests/test_value.py"}},
+        {"tool": "str_replace", "arguments": {
+            "path": "app.py", "old_str": "return 'good'  # reviewed", "new_str": "return 'bad'"}},
+    ])
 
     assert case.summary is not None, case.process.stdout + case.process.stderr
     checkpoint = json.loads((case.run_dir / "best-checkpoint.json").read_text(encoding="utf-8"))
-    assert checkpoint["chosen"] < checkpoint["last_capture"]
-    assert checkpoint["candidates"][checkpoint["chosen"]]["tests_kept"] == 1
-    assert any(candidate["index"] > 0 and candidate["tests_kept"] == 0
-               for candidate in checkpoint["candidates"]), checkpoint
-    assert case.diff == ""
+    assert checkpoint["chosen"] < checkpoint["last_capture"], checkpoint
+    assert checkpoint["delivery"] == "last_green", checkpoint
+    assert checkpoint["receipt_id"], checkpoint
+    assert "# reviewed" in case.diff and "'bad'" not in case.diff
     assert case.summary["tests_before"]["passed"] is True
     assert case.summary["tests_after"]["passed"] is True
     assert case.summary["required_test_ledger"] == {

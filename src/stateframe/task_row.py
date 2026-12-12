@@ -777,6 +777,10 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
                                      if _public_hint(path)}, {})
     if entry is None and scope_source == "discovery":
         entry = ""
+    if entry is None and not product and not named:
+        # New work in an empty tree: no starting file exists and none is named, so the entry
+        # stays an empty hint and the whole-workspace scope lets the model choose new paths.
+        entry = ""
     if entry is None:
         raise TaskRowError("could not pick a starting file; name an output path in --task")
     new_roots = [entry.split("/", 1)[0]] if entry and entry not in product else []

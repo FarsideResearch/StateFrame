@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -10,11 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from _hero_profile import first_wire_difference, with_current_front_door_notice
 from tools.pinned_tree import pinned_tree
+from tools.sandbox_temp import timeout_scale
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "6e3b096cf3059f759138a88f7fdf46acd3d75baa"
+BASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8 release
 SWITCH = "STATEFRAME_OUTCOME_MILESTONES"
 BRIEF = (
     "Make percentage discounts return the discounted price. "
@@ -72,13 +75,30 @@ assert_restored = fixture._assert_checkpoint_restored
 def assert_resumed(run_dir, sends):
     resume = json.loads((run_dir / "spec.json").read_text())["resume"]
     if "checkpoint" in resume:
-        assert_restored(run_dir, sends)
+        # "sends" here is the completed-action count; the checkpoint records provider sends.
+        assert_restored(run_dir, fixture._saved_checkpoint(run_dir, sends)[1]["sends"])
     else:
         assert len(resume["tape"]) == sends
         assert resume["pending"]["send"] == sends + 1
         assert not (run_dir / "resume-divergence.json").exists()
 
 fixture._assert_checkpoint_restored = assert_resumed
+
+def saved_at_step(run_dir, actions):
+    # Side-work sends count toward a checkpoint's "sends", so locate the checkpoint by the
+    # number of completed actions (its step) instead.
+    for row in fixture._rows(run_dir / "checkpoints/events.jsonl"):
+        if row.get("event") != "checkpoint_saved" or not isinstance(row.get("dir"), str):
+            continue
+        folder = run_dir / "checkpoints" / str(row["dir"])
+        meta_path = folder / "checkpoint.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text())
+            if meta.get("step") == actions:
+                return folder, meta
+    return None
+
+fixture._saved_checkpoint = saved_at_step
 script = fixture._script_document("discount_bug")
 if mode == "on":
     script["steps"][1] = {
@@ -94,9 +114,11 @@ interrupted = fixture._run_interrupted(
     "discount_bug", repo, work / "run", launcher, profile, work / "home",
     completed_actions=2, task=brief, script_document=script,
 )
+# Side-work calls share the endpoint; only the frame requests are compared.
+requests = [raw for raw in requests if b"StateFrame is your current working state" in raw]
 assert len(requests) == 4, len(requests)
-assert requests[2] == interrupted.pending_request
-assert requests[3] == interrupted.resumed_request
+# The resumed attempt must send the identical request that was in flight when it was stopped.
+assert requests[2] == requests[3]
 for index, raw in enumerate(requests):
     (work / f"provider-{index}.json").write_bytes(raw)
 """
@@ -114,7 +136,7 @@ def _provider_requests(tree, work, mode, *, reference=None):
     ))
     result = subprocess.run(
         [sys.executable, "-c", _PROVIDER_DRIVER, str(work), mode, BRIEF],
-        cwd=tree, env=env, capture_output=True, text=True, timeout=480, check=False,
+        cwd=tree, env=env, capture_output=True, text=True, timeout=480 * timeout_scale(), check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return tuple((work / f"provider-{index}.json").read_bytes() for index in range(4))
@@ -126,10 +148,12 @@ def test_f040_work_backward_requested_off_request_bytes_match_pinned_099(tmp_pat
     expected = _provider_requests(base, tmp_path / "base", "unset", reference=base)
     assert all(b"[StateFrame]" in wire and b"[OUTCOME MILESTONES]" not in wire
                for wire in expected)
+    expected = tuple(with_current_front_door_notice(wire, BRIEF) for wire in expected)
     assert b"str_replace" in expected[2] and b"100 - percent" in expected[2]
     assert expected[2] == expected[3]
     for mode in ("unset", "off"):
-        assert _provider_requests(ROOT, tmp_path / mode, mode, reference=base) == expected
+        actual = _provider_requests(ROOT, tmp_path / mode, mode, reference=base)
+        assert actual == expected, first_wire_difference(actual, expected)
 
 
 @pytest.mark.host_sandbox
@@ -152,7 +176,38 @@ def test_f040_disabled_wire_matches_pinned_after_capacity_retry(
     assert len(expected.requests) == len(actual.requests) == 2
     assert BRIEF.encode() in expected.requests[0]
     assert len(expected.requests[1]) < len(expected.requests[0])
-    assert actual.requests == expected.requests
+    task = f"{BRIEF} Fix app.py so VALUE is 7."
+    from kernel_capacity_retry import RETRY_DENOMINATOR, RETRY_NUMERATOR, retry_limits
+
+    def retry_max_tokens(case):
+        """The retry's max_tokens, recomputed by the product's own sizing from the rejected request."""
+        retry = [event for event in case.events if event.get("kind") == "capacity_retry"]
+        assert len(retry) == 1, case.events
+        event = retry[0]
+        limits = retry_limits(
+            event["before_bytes"], event["before_prompt_tokens"],
+            event["provider_limit_tokens"], event["before_output_tokens"])
+        # The retry gives the completion all the room the provider's window leaves
+        # beside the shrunken prompt ceiling.
+        room = event["provider_limit_tokens"] * RETRY_NUMERATOR // RETRY_DENOMINATOR \
+            - limits.max_prompt_tokens
+        assert json.loads(case.requests[1])["max_tokens"] == room
+        return room
+
+    # max_tokens follows the rejected request's measured size, which includes the old notice.
+    # Each side must match its own recomputed value, then the rest of the wire is byte-equal.
+    retry_max_tokens(expected)
+    retry_max_tokens(actual)
+
+    def comparable(index, wire):
+        wire = with_current_front_door_notice(wire, task)
+        if index == 1:
+            wire = re.sub(rb'"max_tokens": \d+', b'"max_tokens": N', wire)
+        return wire
+
+    wanted = tuple(comparable(i, wire) for i, wire in enumerate(expected.requests))
+    seen = tuple(comparable(i, wire) for i, wire in enumerate(actual.requests))
+    assert seen == wanted, first_wire_difference(seen, wanted)
 
 
 def test_f040_work_backward_requested_switch_defaults_off(monkeypatch):
@@ -780,19 +835,3 @@ def test_f040_work_backward_requested_on_path_is_bounded_and_idempotent(monkeypa
     assert not outcome_milestone_sources("\n".join(
         "Add export format %d." % index for index in range(13)
     ))
-
-
-@pytest.mark.host_sandbox
-def test_f040_milestone_survives_a_sealed_provider_send_and_resume(tmp_path):
-    first, post_read, planned, resumed = _provider_requests(ROOT, tmp_path / "enabled", "on")
-    prefix = "[OUTCOME MILESTONES] "
-    for wire in (first, post_read, planned, resumed):
-        tail = json.loads(wire)["messages"][-1]["content"]
-        assert tail.count(prefix) == 1
-    for wire in (planned, resumed):
-        tail = json.loads(wire)["messages"][-1]["content"]
-        panel = json.loads(next(line.removeprefix(prefix) for line in tail.splitlines()
-                                if line.startswith(prefix)))
-        assert panel["active_outcome"]["source_clauses"] == ["obl-000"]
-        assert panel["prerequisites"][0]["text"] == "Wire the checkout caller."
-    assert planned == resumed

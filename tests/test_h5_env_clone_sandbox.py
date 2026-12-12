@@ -101,6 +101,8 @@ def _capture(repo: Path, run: Path, launcher: Path, script_path: Path, python: P
         result = subprocess.run(
             [sys.executable, str(launcher), "run", "--repo", str(repo),
              "--task", "Complete the example task and run its checks.",
+             # The scripted endpoint reports a 65536-token slot; the default profile requires a larger one.
+             "--profile", "r2hc3",
              "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--run-dir", str(run), "--test-python", str(python),
              "--test-cmd", "python -m unittest discover -s tests -q",

@@ -1,18 +1,26 @@
-"""Compare the complete pre-wall trace with an extracted public 0.9.8 tree."""
+"""Compare the A9 pre-wall traces with public 0.9.8 and the end-to-end wires across the switch."""
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
+import pytest
 from _stateframe_home import isolated_stateframe_home
 from tools.pinned_tree import pinned_tree
+
+pytestmark = pytest.mark.host_sandbox
 
 RELEASE = "47db805430cb312c05b5b487cc9ff78771723003"
 SWITCH = "STATEFRAME_A9_BYTE_WALL_RECOVERY"
 ROOT = Path(__file__).resolve().parents[1]
+# The scripted end-to-end run carries every prompt, tail and receipt change landed since 0.9.8,
+# none of them A9's, so its bytes are compared as a same-tree A/B (switch off against on, both
+# byte-exact) instead of against the 0.9.8 wire. The A9 admission, retry and read traces stay
+# pinned to the public release.
+SAME_TREE_PARTS = ("provider_wires", "tool_replies")
 
 
 def _matched_state_bytes(priced):
@@ -54,19 +62,18 @@ def _trace(work, mode, *, early=False):
     from dataclasses import replace
     from types import SimpleNamespace
 
-    import pytest
-
     from kernel_capacity_retry import compact_tool_prose
     from kernel_read_exec import dispatch_live_read
     from kernel_read_receipts import begin_read_attempt
     from kernel_working_set_live import read_admission_floor, read_admission_snapshot
     from kernel_working_set_prepare import Blocked, Measurement, prepare_candidate
     from kernel_working_set_state import state_for
-    from stateframe import profiles, runner
     from test_read_admission_qualification import seal_fixture
     from test_request_determinism import EXAMPLES, _run_scripted_example
     from test_working_set_capacity_retry import retry_case, transport
     from test_working_set_prepare import snapshot
+
+    from stateframe import profiles, runner
 
     work.mkdir()
     parts = {}
@@ -74,7 +81,8 @@ def _trace(work, mode, *, early=False):
         patch.setenv("STATEFRAME_WORKING_SET_ALLOCATOR", "on")
         reference_profile = work.parent / "reference-profile.json"
         if mode == "release":
-            reference_profile.write_text(json.dumps(profiles.load(profiles.LOCAL)))
+            # The pinned 0.9.8 tree has no profiles.LOCAL; name the profile it shares.
+            reference_profile.write_text(json.dumps(profiles.load("r2hc3")))
         else:
             patch.setenv(SWITCH, mode)
             # Exercise the same release profile on each side. Later defaults
@@ -210,7 +218,11 @@ def test_a9_preblock_wires_and_tool_replies_equal_public_098(tmp_path, tmp_path_
     golden = _isolated_trace(release, tmp_path / "release", "release")
     off = _isolated_trace(ROOT, tmp_path / "off", "off")
     on = _isolated_trace(ROOT, tmp_path / "on", "on")
-    assert off == on == golden
+    assert off == on, "the A9 switch changed pre-wall bytes on the same tree"
+    assert all(off[part] for part in SAME_TREE_PARTS)
+    released = {key: value for key, value in off.items() if key not in SAME_TREE_PARTS}
+    assert set(released) == set(golden) - set(SAME_TREE_PARTS)
+    assert released == {key: golden[key] for key in released}
     early = _isolated_trace(ROOT, tmp_path / "early", "on", early=True)
     assert early["read_floor"] != golden["read_floor"]
     assert early["locator_reply"] != golden["locator_reply"]

@@ -53,6 +53,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from kernel_test_python import selected_test_python  # noqa: E402
+try:
+    from kernel_git_env import scrubbed_git_env
+except ModuleNotFoundError:  # imported as stateframe.engine.* without the engine dir on sys.path
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 
 DATASET_ID = "SWE-bench/SWE-bench_Lite"
@@ -848,6 +852,7 @@ def _completed_process(
         return subprocess.run(
             list(args),
             cwd=str(cwd) if cwd else None,
+            env=scrubbed_git_env(),
             input=input_text,
             capture_output=True,
             text=True,

@@ -4,6 +4,8 @@ You need macOS on Apple silicon (with the built-in `sandbox-exec`) or Linux x86_
 
 Your tests run with your project's Python, not StateFrame's: the repository's `.venv/`, `venv/` or `env/` if there is one, else `python3` on PATH. That interpreter needs your project's dependencies and pytest. Override it with `--test-python PATH`; StateFrame prints the one it chose at the start of each run.
 
+If the sandbox cannot import pytest from the selected interpreter, the suite receipt reports `ENVIRONMENT_ERROR`. Use a project environment with pytest and its dependencies installed inside the environment. A path supplied through an external `.pth` file can be unavailable in the sandbox.
+
 Install, then apply the PATH hint the installer prints:
 
 ```bash

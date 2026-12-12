@@ -24,6 +24,21 @@ import pytest
 from _timeouts import scaled
 
 
+
+def _load_git_env():
+    # Loaded by path: the plugin also runs inside planted projects whose own `stateframe` shadows ours.
+    source = Path(__file__).resolve().parents[1] / "src" / "stateframe" / "engine" / "kernel_git_env.py"
+    spec = importlib.util.spec_from_file_location("_must_run_kernel_git_env", source)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.scrubbed_git_env
+
+
+scrubbed_git_env = _load_git_env()
+
+
 _PROVISIONS = frozenset({
     "bwrap",
     "filesystem_modes",
@@ -131,6 +146,7 @@ def _git(root: Path, *arguments: str,
         return subprocess.run(
             ["git", "-C", str(root), *arguments],
             capture_output=True,
+            env=scrubbed_git_env(),
             timeout=timeout,
             check=False,
         )

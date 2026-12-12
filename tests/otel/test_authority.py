@@ -103,3 +103,32 @@ def test_world_writable_parent_remains_refused_with_private_group(monkeypatch, t
 
     assert authority.source_mode_problem(run) == (parent, "go-w")
     assert not authority._private_root(run)
+
+
+def _dir_info(mode, uid):
+    return SimpleNamespace(st_mode=stat.S_IFDIR | mode, st_uid=uid, st_gid=os.getgid())
+
+
+def test_sticky_shared_tmp_parent_is_safe_wherever_it_lives():
+    # A sticky root-owned or caller-owned shared directory (TMPDIR=/fast/tmp) protects
+    # entries the same way /tmp does; the rule follows the bits, not the path name.
+    for uid in (0, os.getuid()):
+        assert not authority.unsafe_parent_mode(Path("/fast/tmp"), _dir_info(0o1777, uid))
+
+
+def test_sticky_parent_owned_by_another_user_remains_refused():
+    assert authority.unsafe_parent_mode(Path("/fast/tmp"), _dir_info(0o1777, os.getuid() + 4242))
+    assert authority.unsafe_parent_mode(Path("/tmp"), _dir_info(0o1777, os.getuid() + 4242))
+
+
+def test_non_sticky_world_writable_parent_remains_refused():
+    assert authority.unsafe_parent_mode(Path("/fast/tmp"), _dir_info(0o0777, 0))
+
+
+def test_config_under_a_sticky_non_tmp_parent_resolves(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    run = shared / "run"
+    run.mkdir(mode=0o700)
+    assert authority.source_mode_problem(run) is None

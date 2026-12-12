@@ -435,6 +435,10 @@ SAFE_TAIL = frozenset({
     # Size estimates that let a request go out: audit only, no state depends on them.
     "estimated_prompt_minimum_sent", "estimated_prompt_overage_advisory",
     "done_refused_open_obligations",  # Audit of a once-per-run refusal; the flag and repair live in memory.
+    # No-check self-review phases (checklist, marks, submitted). The review reads its own rows back
+    # from the journal, so a resumed attempt continues the once-per-run review instead of repeating it;
+    # the rows never decide whether an attempt resumes or what it has completed.
+    "task_acceptance_review",
     "witness_red_advisory",  # An uncalibrated red stays off the wire; audit only.
     "witness_red_shed",  # A missing red stays pending in the witness producer.
     # A required floor sent above the frame ceiling: audit only; a resumed attempt re-derives
@@ -1406,12 +1410,6 @@ DOCUMENTED_REJECT.update({
     "contested_original": (
         "The transition records a new failure count and queues a notice absent from the checkpoint."
     ),
-    "design_call": (
-        "The selected design note can enter the prompt and feed later clause selection without being restored."
-    ),
-    "design_call_failed": (
-        "The failure can follow an auxiliary dispatch that the resume path does not reconcile."
-    ),
     "final_delivery_import": (
         "Terminal verification can activate a saved candidate and publish different delivery bytes."
     ),
@@ -1432,36 +1430,6 @@ DOCUMENTED_REJECT.update({
     ),
     "impacted_suite_git_refused": (
         "A refused workspace git config widens the impacted suite to every original test and changes the receipt."
-    ),
-    "jit_clauses_computed": (
-        "The first-edit path and selected paragraphs are marked seen before the block is queued."
-    ),
-    "jit_clauses_failed": (
-        "Clause computation can fail after marking the first edit for a path as seen."
-    ),
-    "jit_clauses_held": (
-        "The first write is held and the per-path deduplication state lets a later write proceed."
-    ),
-    "jit_coverage_failed": (
-        "A failed coverage check can mark its trigger checked and suppress a later offer."
-    ),
-    "jit_coverage_fired": (
-        "Coverage stages an offer and tracks its paragraph delivery in process-local state."
-    ),
-    "jit_coverage_refused_done": (
-        "Coverage takes the done trigger and defers completion to expose the pending clauses."
-    ),
-    "jit_coverage_skipped": (
-        "The skip still marks the trigger checked, so that boundary cannot offer coverage again."
-    ),
-    "jit_untouched_failed": (
-        "Inspection or delivery can fail after spending the one-shot untouched-module advisory."
-    ),
-    "jit_untouched_fired": (
-        "The worker spends the one-shot advisory and records the offered path and paragraph pairs."
-    ),
-    "jit_untouched_skipped": (
-        "A scan with no matching modules still spends the one-shot advisory."
     ),
     "length_cut_tool_refusal": (
         "The cut reply's calls are suppressed and the next exchange includes a refusal notice."
@@ -1703,7 +1671,8 @@ def execution_paths(workspace):
     if not root.is_dir():
         raise WorkerResumeError("retained execution files are missing")
     raw_target = initial.get("target")
-    if raw_target is None and initial.get("scope_source") == "discovery":
+    if raw_target is None and (initial.get("scope_source") == "discovery"
+                               or initial.get("targetless") == "empty_tree"):
         return root, None
     if (not isinstance(raw_target, str) or not raw_target or Path(raw_target).is_absolute()
             or any(part in {".", ".."} for part in raw_target.split("/"))):

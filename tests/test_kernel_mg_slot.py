@@ -187,7 +187,7 @@ def test_one_handoff_survives_repreparation_and_skips_side_calls() -> None:
 def test_recovery_pass_commits_only_at_submission() -> None:
     measurement = _Measurement()
     jit = "[CLAUSES FOR src/core.py]\nKeep the result stable."
-    wire.carry("jit_clauses", jit)
+    wire.carry("clause_block", jit)
     edit = _offer(measurement, "edit", "src/core.py", body="return 'café'")
     slot.queue_on_wire(measurement, request_id="recovering")
     first = json.dumps(_prepare(measurement, "recovering")).encode()
@@ -200,7 +200,7 @@ def test_recovery_pass_commits_only_at_submission() -> None:
                            journal=measurement.journal, submitted=submitted)
 
     assert settle(first, submitted=False) == 0
-    assert wire.carried_pending() == (("jit_clauses", jit),)
+    assert wire.carried_pending() == (("clause_block", jit),)
     assert not [event for event, _ in measurement.journal.events if event.endswith("_delivered")]
     state = measurement._mg_slot_state
     assert not state.attached
@@ -244,7 +244,7 @@ def test_header_without_full_block_does_not_commit() -> None:
 def test_envelope_budget_defers_lowest_priority_whole_items_first() -> None:
     measurement = _Measurement()
     jit = "[CLAUSES FOR src/core.py]\nKeep the result stable."
-    wire.carry("jit_clauses", jit)
+    wire.carry("clause_block", jit)
     low = _offer(measurement, "caller", "low.py", priority=5, body="x")
     middle = _offer(measurement, "edit", "middle.py", priority=3, body="longer body")
     high = _offer(measurement, "red", "high.py", priority=1, body="é")
@@ -266,12 +266,12 @@ def test_envelope_budget_defers_lowest_priority_whole_items_first() -> None:
 def test_envelope_budget_keeps_jit_when_every_micrograph_item_is_deferred() -> None:
     measurement = _Measurement()
     jit = "[CLAUSES FOR src/core.py]\nKeep the result stable."
-    wire.carry("jit_clauses", jit)
+    wire.carry("clause_block", jit)
     edit = _offer(measurement, "edit", "src/core.py")
     slot.queue_on_wire(measurement, request_id="r1", fits_wire=lambda _: False)
     assert _dispatch(measurement, "r1") == jit
     assert [event for event, _ in measurement.journal.events if event.endswith("_delivered")] == [
-        "jit_clauses_delivered",
+        "clause_block_delivered",
     ]
     slot.queue_on_wire(measurement, request_id="r2")
     assert _dispatch(measurement, "r2") == edit
@@ -280,7 +280,7 @@ def test_envelope_budget_keeps_jit_when_every_micrograph_item_is_deferred() -> N
 def test_carrier_keeps_newest_user_suffix_contiguous() -> None:
     measurement = _Measurement()
     jit = "[CLAUSES FOR src/core.py]\nKeep the result stable."
-    wire.carry("jit_clauses", jit)
+    wire.carry("clause_block", jit)
     edit = _offer(measurement, "edit", "src/core.py")
     slot.queue_on_wire(measurement, request_id="r1")
     task = {"role": "user", "content": "Task: Keep the result stable."}

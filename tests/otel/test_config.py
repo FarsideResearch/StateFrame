@@ -91,7 +91,7 @@ def _export_gate(result):
 
 @pytest.fixture(scope="module")
 def base_export_gates(tmp_path_factory):
-    baseline = pinned_tree("8bb12dad3a8be50871e1ab3bd6b4b7c86cedb61f", tmp_path_factory)
+    baseline = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
     inputs = {
         **dict.fromkeys(_ADDITIONAL_EXPORT_CONTROLS, _VETO_INPUTS),
         _LEGACY_VETO: [*_VETO_INPUTS, "true", "false"],

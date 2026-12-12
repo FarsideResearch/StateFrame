@@ -354,7 +354,7 @@ def test_real_worker_three_call_batch_has_one_prepare_per_send(tmp_path, monkeyp
         monkeypatch.setenv("STATEFRAME_GREEN_LOCK", "terminal")
         monkeypatch.setenv("STATEFRAME_GREENLOCK_MENU_AUTHORITY", "on")
         monkeypatch.setenv("STATEFRAME_EMPIRICAL_FIXES", "on")
-        monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "off")
+        monkeypatch.setenv("STATEFRAME_STABLE_TOOL_HEAD", "off")  # engine carrier for keep_tool_definitions
         import kernel_greenlock_menu_authority as authority
 
         original_decide = authority.decide

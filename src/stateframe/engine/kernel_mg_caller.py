@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
-from kernel_jit_clauses import EDIT_TOOLS
+from kernel_design_clauses import EDIT_TOOLS
 from kernel_mg_text import byte_len, clip, path_label
 from kernel_product_manifest import DEFAULT_EXCLUDED_DIRS
 

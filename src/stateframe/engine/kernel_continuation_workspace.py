@@ -167,7 +167,9 @@ class ContinuationWorkspace:
             and isinstance(task_row.get("files"), Mapping)
             and not task_row["files"]
         )
-        if target is None and not targetless_discovery:
+        from kernel_empty_tree import TARGETLESS, is_empty_tree_row
+        targetless_empty_tree = target is None and is_empty_tree_row(task_row)
+        if target is None and not (targetless_discovery or targetless_empty_tree):
             # Audit 2026-10-05 #3: batches 889/894 died with AttributeError
             # ('NoneType'.resolve) here; fail typed and journaled instead.
             journal = getattr(runtime, "journal", None)
@@ -194,6 +196,8 @@ class ContinuationWorkspace:
         }
         if targetless_discovery:
             initial["scope_source"] = "discovery"
+        elif targetless_empty_tree:
+            initial["targetless"] = TARGETLESS
         self._write("initialized.json", initial)
         runtime.journal.emit("continuation_workspace_bound",
             directory=str(self.directory), root=str(root),

@@ -2,21 +2,23 @@
 from __future__ import annotations
 
 import hashlib
-from http.server import ThreadingHTTPServer
-from io import BytesIO
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-from threading import Thread
+from http.server import ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
 from textwrap import dedent
+from threading import Thread
 
 from _hero_profile import historical_profile_args
-from stateframe.runner import final_candidate
-from stateframe.scripted_endpoint import Script, make_handler
+from _journal import measurement_events
+from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
 from tools.pinned_tree import pinned_tree
 
+from stateframe.runner import final_candidate
+from stateframe.scripted_endpoint import Script, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "fe31666bd5e3a8d1e109c5f3cd7638ab176adcbe"
@@ -184,16 +186,38 @@ def _user_messages(raw):
 
 def test_f002_dashboard_brief_names_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
-    expected = _provider_requests(base, tmp_path / "base", reference=base)
-    # The historical profile enabled clearing lines, but they never reached this wire
-    # until 0.12.1. Isolate dashboard parity from that independent delivery fix.
-    profile = json.loads((base / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    history = tmp_path / "base"
+    historic = _provider_requests(base, history, reference=base)
+    parser, = [event for event in measurement_events(history / "run")
+               if event.get("kind") == "outline_parser_capability"]
+    identity = (parser["parser"], parser["language"], parser["capability"], parser["completeness"])
+    # The pinned engine can discover different source windows with the installed HTML parser.
+    # Each observed parser capability binds both complete requests to its physical capture.
+    historic_digests = {
+        ("lexical", "unknown", "DEGRADED", "UNKNOWN"): (
+            "09fc4af553dc941902911fa213035d45a27ea2dc094ea70c91b4425fdc70cd38",
+            "b750c72f166d8637a30a768a119b5bd98e7769da7408acbbb08dbd832e61bc28",
+        ),
+        ("tree-sitter", "html", "AVAILABLE", "KNOWN"): (
+            "54dcdf736f94e9863c39875f3e48084809719b4b021d27470524e0f73015fb1f",
+            "3b990132cf4e26b122050c3960f454ab9bf9fe5dc93a3cb2e60120c0d1f4964a",
+        ),
+    }
+    assert identity in historic_digests, f"unrecognized historical HTML parser capability: {identity}"
+    assert tuple(hashlib.sha256(body).hexdigest() for body in historic) == historic_digests[identity]
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    shared = write_shared_profile(base, tmp_path / "parity-profile.json", adjacent, ROOT)
+    profile = json.loads(shared.read_bytes())
     profile["switches"][CLEARING_LINES_SWITCH] = "off"
-    parity_profile = tmp_path / "parity-profile.json"
-    parity_profile.write_text(json.dumps(profile), encoding="utf-8")
-    assert _provider_requests(ROOT, tmp_path / "unset", reference=base, profile=parity_profile) == expected
-    assert _provider_requests(ROOT, tmp_path / "false", "false",
-                              reference=base, profile=parity_profile) == expected
+    shared.write_text(json.dumps(profile), encoding="utf-8")
+
+    expected = _provider_requests(adjacent, tmp_path / "adjacent", reference=base, profile=shared)
+    product = final_candidate(tmp_path / "base/run")
+    assert product == final_candidate(tmp_path / "adjacent/run") == {PATH: PROMOTED_DASHBOARD.encode()}
+    for label, level in (("unset", None), ("false", "false")):
+        work = tmp_path / label
+        assert _provider_requests(ROOT, work, level, reference=base, profile=shared) == expected
+        assert final_candidate(work / "run") == product
 
 
 def test_f002_dashboard_brief_names_default_clearing_notice_reaches_wire(tmp_path):
@@ -206,9 +230,12 @@ def test_f002_dashboard_brief_names_default_clearing_notice_reaches_wire(tmp_pat
     )
     messages = _user_messages(first)
     cue, = [message for message in messages if message.startswith(CUE_LABEL + "\n")]
-    assert messages.count(notice) == 1
-    assert messages.index(notice) < messages.index(cue)
-    assert notice not in _user_messages(second)
+    # The wire carrier folds every carried notice (this one and the front-door contract line)
+    # into one user row, so match by containment rather than whole-message equality.
+    carriers = [message for message in messages if notice in message]
+    assert len(carriers) == 1
+    assert messages.index(carriers[0]) < messages.index(cue)
+    assert not any(notice in message for message in _user_messages(second))
 
 
 def test_f002_dashboard_brief_names_switch_defaults_off(tmp_path):

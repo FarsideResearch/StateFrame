@@ -197,3 +197,15 @@ def test_mutations_failure_json_is_one_document(error, status, json_mode, monkey
         assert result == {"error": captured.err.strip(), "exit_code": status, "succeeded": False}
     else:
         assert captured.out == ""
+
+
+def test_parser_range_guidance_survives_redaction_but_values_do_not():
+    from stateframe.redaction import redact_output_text
+
+    guidance = "argument --keep-last: must be zero or a positive integer"
+    assert redact_output_text(guidance) == guidance
+    assert redact_output_text("argument --older-than: must be a nonnegative number of days").endswith("days")
+    assert "hunter2" not in redact_output_text("argument --api-key: must be hunter2")
+    for flag in ("--api-key", "--token", "--secret", "--password"):
+        for word in ("correcthorsebattery", "a positive integer"):
+            assert word not in redact_output_text(f"argument {flag}: must be {word}"), (flag, word)

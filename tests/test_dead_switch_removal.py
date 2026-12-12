@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from _stateframe_home import isolated_stateframe_home
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "stateframe"
 sys.path.insert(0, str(SRC / "engine"))
@@ -55,7 +57,9 @@ def test_removed_switch_is_not_a_runner_switch(name):
 
 
 @pytest.mark.parametrize("name", REMOVED)
-def test_removed_switch_is_retired_not_unknown(name):
+def test_removed_switch_is_retired_not_unknown(name, monkeypatch):
+    # The registry preflight resolves state under STATEFRAME_HOME; keep it off the real ~/.stateframe.
+    monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
     if name.partition("_")[0] != "STATEFRAME":
         pytest.skip("only STATEFRAME_ switches pass through the registry preflight")
     assert name in registry.RETIRED_SWITCHES

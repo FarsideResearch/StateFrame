@@ -33,7 +33,7 @@ SITE_TAG = re.compile(
 )
 
 PLANNER_REVIEWED = frozenset({
-    BroadExceptSite("comment_facts", "_blame_committer_times", "Exception", "215f5cf813c6"),
+    BroadExceptSite("comment_facts", "_blame_committer_times", "Exception", "860df7c4fde0"),
     BroadExceptSite("comment_facts", "_blame_committer_times", "Exception", "5ec7bd7971dc"),
     BroadExceptSite("comment_facts", "_blame_committer_times", "Exception", "e8d0effc58aa"),
     BroadExceptSite("comment_facts", "_comment_lines", "Exception", "a3d7002d4842"),
@@ -119,7 +119,7 @@ class _Ask:
 # documented fail-soft, so a failure drops the hint (abstain) and never yields a wrong verdict.
 
 def test_blame_subprocess_failure_drops_age_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """SITE[comment_facts|_blame_committer_times|Exception|215f5cf813c6] (DEGRADE-OK): git blame unavailable -> empty age map, no raise."""
+    """SITE[comment_facts|_blame_committer_times|Exception|860df7c4fde0] (DEGRADE-OK): git blame unavailable -> empty age map, no raise."""
     calls: list[object] = []
 
     def boom(cmd, **_kwargs):

@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from _journal import measurement_journal_paths
+from _timeouts import scaled
 from kernel_agent_schemas import measure_schemas
 from kernel_agent_tools import AgentTools
 from kernel_custom_tools import CustomToolSet
@@ -147,7 +148,7 @@ def test_interrupted_schema_measurement_propagates(tmp_path, monkeypatch, error_
 
 
 @contextmanager
-def tokenizer(*, trickle, trickle_posts=1, posts_received=None):
+def tokenizer(*, trickle, trickle_posts=1, posts_received=None, release=None):
     script = Script(json.loads((ROOT / "examples/discount_bug.script.json").read_text()))
     schema_posts = []
     posts_lock = Lock()
@@ -170,7 +171,9 @@ def tokenizer(*, trickle, trickle_posts=1, posts_received=None):
                 self._send(200, {"tokens": [1, 2, 3]})
                 return
             if trickle == "withhold":
-                shutting_down.wait()
+                while not shutting_down.wait(0.05):
+                    if release is not None and release.is_set():
+                        break
                 self.close_connection = True
                 return
             # Each byte arrives within the socket timeout, but the full body takes over a second.
@@ -573,14 +576,18 @@ def test_startup_fallback_is_journaled_and_replayed_byte_for_byte(
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("STATEFRAME_CHECKPOINT", "off")
     monkeypatch.delenv("LLAMA_CPP_TOKENIZE_URL", raising=False)
-    # This test needs one admitted POST and a deadline fallback, even while
-    # the host is starting an entire engine process and preparing its run.
-    replay_cap = 2.0
+    # This test needs one admitted POST and a deadline fallback. Load can delay
+    # the measuring thread past any fixed cap before it sends, so the child
+    # expires the startup deadline only after the tokenizer holds the POST.
+    admitted = tmp_path / "schema-post-admitted"
+    expired = tmp_path / "schema-deadline-expired"
+    admit_wait = scaled(60.0)
     child = tmp_path / "child.py"
     child.write_text(f"""
 import json
 import runpy
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, {str(runner.CHILD.parent)!r})
@@ -588,14 +595,34 @@ engine = runpy.run_path({str(runner.CHILD)!r}, run_name="schema_deadline_child")
 state = engine["main"].__globals__
 install_identity = state["install_run_identity"]
 
-def install_test_cap(seed):
+def install_test_deadline(seed):
     install_identity(seed)
     spec = json.loads((Path(sys.argv[1]) / "spec.json").read_text())
     sys.path.insert(0, spec["engine_dir"])
+    import kernel_agent_tools
     import kernel_request_diet
-    kernel_request_diet.TOKENIZE_REQUEST_TIMEOUT_CAP_SECONDS = {replay_cap!r}
+    # The held schema POST must stay held until the test expires the
+    # deadline, so its transport cap is the admission bound too.
+    kernel_request_diet.TOKENIZE_REQUEST_TIMEOUT_CAP_SECONDS = {admit_wait!r}
+    finish = kernel_agent_tools.AgentTools._finish_schema_budget
 
-state["install_run_identity"] = install_test_cap
+    def finish_after_admitted_post(self):
+        waiting = self._pending_schema_budget
+        if waiting is not None:
+            marker = Path({str(admitted)!r})
+            limit = time.monotonic() + {admit_wait!r}
+            while not marker.exists() and time.monotonic() < limit:
+                time.sleep(0.01)
+            self._pending_schema_budget = (time.monotonic(), *waiting[1:])
+        try:
+            return finish(self)
+        finally:
+            if waiting is not None:
+                Path({str(expired)!r}).touch()
+
+    kernel_agent_tools.AgentTools._finish_schema_budget = finish_after_admitted_post
+
+state["install_run_identity"] = install_test_deadline
 raise SystemExit(engine["_run_cli"](sys.argv))
 """)
     monkeypatch.setattr(runner, "CHILD", child)
@@ -608,7 +635,22 @@ raise SystemExit(engine["_run_cli"](sys.argv))
         return resolve_journal_blob_refs(started["manifest"], journal).get("startup_schema_budget")
 
     posts_received = Event()
-    with tokenizer(trickle="withhold", posts_received=posts_received) as (endpoint, schema_posts):
+    release = Event()
+
+    def relay_progress():
+        # Admit once the POST is held; release it once the fallback is taken,
+        # so nothing in the child waits out the held request's transport cap.
+        if not posts_received.wait(admit_wait):
+            return
+        admitted.touch()
+        limit = time.monotonic() + admit_wait
+        while not expired.exists() and time.monotonic() < limit:
+            time.sleep(0.01)
+        release.set()
+
+    Thread(target=relay_progress, daemon=True).start()
+    with tokenizer(trickle="withhold", posts_received=posts_received,
+                   release=release) as (endpoint, schema_posts):
         assert cli.main(["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
                          "--profile", "r2hc3", "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                          "--test-python", sys.executable, "--no-run-env",
@@ -617,9 +659,12 @@ raise SystemExit(engine["_run_cli"](sys.argv))
         live = wire.read_bytes()
         record = startup_record()
         assert record == expected_startup_fallback
-        posts_received.wait(timeout=2)
+        assert posts_received.is_set()
+        # The held POST proves admission. With the deadline expired by the
+        # test rather than the transport cap, the abandoned measuring thread
+        # may count further schemas before the child exits; they are discarded.
         posts_after_live = len(schema_posts)
-        assert posts_after_live == 1
+        assert posts_after_live >= 1
         # Reclassify the completed first exchange as interrupted so resume replays it.
         (run / "engine-result.json").write_text(json.dumps({"result": {"result": "CANCELLED"}}))
         if archive_moved:

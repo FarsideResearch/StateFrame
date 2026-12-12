@@ -139,6 +139,7 @@ def test_capture_limit_failure_journal_body_tracks_writer_anchor_switch(
 
 @pytest.mark.host_sandbox
 def test_explicitly_disabled_e28_switches_preserve_every_base_request(tmp_path, tmp_path_factory):
+    import hashlib
     import json
     import os
     import subprocess
@@ -147,10 +148,15 @@ def test_explicitly_disabled_e28_switches_preserve_every_base_request(tmp_path, 
 
     from _hero_profile import historical_profile_args
     from _stateframe_home import isolated_stateframe_home
+    from tools.adjacent_release import ADJACENT_RELEASE
     from tools.pinned_tree import pinned_tree
 
-    base = pinned_tree("1886f919", tmp_path_factory)
+    # 0.10.9 introduced E28 and compared it with 0.10.3 using their own shipped profiles.
+    base = pinned_tree("1886f91950f1bd0c7c9456359e04e39607ca094b", tmp_path_factory)
+    introduced = pinned_tree("c7430d681e2706cdce673b6f17d40d7b912a076e", tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     candidate = Path(__file__).resolve().parents[1]
+    _, shared = historical_profile_args(candidate, adjacent, {})
     e28_switches = (
         "STATEFRAME_ALLOCATOR_SKIP_NORMALIZATION",
         "STATEFRAME_CATALOG_COMPARE_BYTES",
@@ -178,18 +184,31 @@ with pytest.MonkeyPatch.context() as patch:
                                           Path(sys.argv[1]), **options)
 print(json.dumps(hashes))
 """
-    hashes = []
-    for tree, label in ((base, "base"), (candidate, "candidate")):
+    def capture_requests(tree, label, *, disabled, profile=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("STATEFRAME_")}
         env["STATEFRAME_HOME"] = isolated_stateframe_home()
         env["PYTHONPATH"] = os.pathsep.join(str(tree / subdir)
                                             for subdir in ("tests", "src", "src/stateframe/engine"))
         args = [sys.executable, "-c", driver, str(tmp_path / label)]
-        if label == "candidate":
+        if disabled:
             env.update(dict.fromkeys(e28_switches, "off"))
-            _, profile = historical_profile_args(tree, base, env)
-            args.append(profile)
+        if profile is not None:
+            args.append(str(profile))
         result = subprocess.run(args, cwd=tree, env=env, capture_output=True, text=True, timeout=600)
-        assert result.returncode == 0, result.stderr[-4000:]
-        hashes.append(json.loads(result.stdout.splitlines()[-1]))
-    assert hashes[0] and hashes[0] == hashes[1]
+        assert result.returncode == 0, (label, result.stderr[-4000:])
+        run = tmp_path / label / "run"
+        requests = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
+        hashes = json.loads(result.stdout.splitlines()[-1])
+        assert hashes and [hashlib.sha256(raw).hexdigest() for raw in requests] == hashes, label
+        effective = json.loads((run / "spec.json").read_bytes())["environment"]
+        expected = dict.fromkeys(e28_switches, "off") if disabled else {}
+        assert {name: effective[name] for name in e28_switches if name in effective} == expected, label
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert summary["engine_result"] == "SUBMITTED" and summary["check_outcome"] == "pass", label
+        assert summary["product_files_changed"] == ["shop/pricing.py"], label
+        return requests, (run / "workspace/shop/pricing.py").read_bytes()
+
+    assert capture_requests(base, "historical-base", disabled=False) == capture_requests(
+        introduced, "e28-off", disabled=True)
+    assert capture_requests(adjacent, "adjacent-off", disabled=True, profile=shared) == capture_requests(
+        candidate, "candidate-off", disabled=True, profile=shared)

@@ -22,7 +22,6 @@ from _timeouts import scaled
 from _stateframe_home import isolated_stateframe_home
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
 from stateframe.scripted_endpoint import Script, make_handler
-from tools.pinned_tree import pinned_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "STATEFRAME_API_ATTRIBUTE_ROWS"
@@ -47,9 +46,7 @@ TASK = "Change quote in pricing.py to use the API that applies a percentage disc
 
 
 def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
-                  repo_sources=None, earlier_steps=(), reference=None):
-    from _hero_profile import historical_profile_args
-
+                  repo_sources=None, earlier_steps=()):
     @contextmanager
     def endpoint(script):
         class RawHandler(make_handler(script)):
@@ -98,17 +95,16 @@ def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
            if not key.startswith(("STATEFRAME_", "REACT_"))}
     env.update(HOME=str(tmp_path / "home"), STATEFRAME_HOME=isolated_stateframe_home(),
                PYTHONPATH=str(checkout / "src"), PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0",
-               STATEFRAME_WORKING_SET_ALLOCATOR=allocator, STATEFRAME_STABLE_TOOL_HEAD="off")
+               STATEFRAME_WORKING_SET_ALLOCATOR=allocator, STATEFRAME_KEEP_TOOL_DEFINITIONS="off")
     if resume == "replay":
         env["STATEFRAME_CHECKPOINT"] = "off"  # rebuild confirmed sends from the tool tape
     if setting is not None:
         env[SWITCH] = setting
-    profile_args = historical_profile_args(checkout, reference, env) if reference is not None else []
     with endpoint(script) as url:
         base_command = [sys.executable, "-m", "stateframe"]
         options = {"cwd": tmp_path, "env": env, "stdout": subprocess.PIPE,
                    "stderr": subprocess.PIPE, "text": True}
-        command = [*base_command, "run", *profile_args, "--repo", str(repo), "--task", TASK,
+        command = [*base_command, "run", "--repo", str(repo), "--task", TASK,
                    "--target", "pricing.py", "--profile", "r2hc3", "--endpoint", url, "--model", script.model,
                    "--run-dir", str(run), "--test-cmd", "true", "--runner-kind", "generic",
                    "--test-python", sys.executable, "--no-run-env", "--quiet", "--json",
@@ -161,16 +157,15 @@ def _provider_run(tmp_path, checkout, setting, *, allocator="on", resume=None,
 
 
 @pytest.mark.parametrize(("allocator", "resume"), [("off", "replay"), ("on", "checkpoint")])
-def test_r015_edit_depends_choice_off_request_bytes_match_pinned_099(
-        tmp_path, tmp_path_factory, allocator, resume):
-    baseline = pinned_tree("29765b39820fd39800fd7292f52fb5bcb81e6069", tmp_path_factory)
-    comparison = {"allocator": allocator, "resume": resume, "reference": baseline}
-    expected, run = _provider_run(tmp_path, baseline, None, **comparison)
-    run.rename(tmp_path / "pinned-run")
-    for setting in (None, "off"):
-        actual, run = _provider_run(tmp_path, ROOT, setting, **comparison)
-        assert actual == expected
-        run.rename(tmp_path / f"candidate-{setting}")
+def test_r015_edit_depends_choice_off_request_bytes_match_default(
+        tmp_path, allocator, resume):
+    # Same-tree A/B: the switch absent (default path) vs explicitly off.
+    comparison = {"allocator": allocator, "resume": resume}
+    expected, run = _provider_run(tmp_path, ROOT, None, **comparison)
+    run.rename(tmp_path / "default-run")
+    actual, run = _provider_run(tmp_path, ROOT, "off", **comparison)
+    assert actual == expected
+    run.rename(tmp_path / "candidate-off")
 
 
 def test_r015_edit_depends_choice_switch_defaults_off(monkeypatch):

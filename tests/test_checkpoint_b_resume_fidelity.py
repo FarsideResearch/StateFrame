@@ -52,11 +52,12 @@ class InterruptedRun:
 
 
 class PauseAfterActions(Script):
-    """Hold the next reply before and after resume, without running later example steps."""
+    """Hold the next ordinary reply before and after resume."""
 
     def __init__(self, document: dict[str, object], completed_actions: int) -> None:
         super().__init__(document)
         self.completed_actions = completed_actions
+        self._served_actions = 0
         self.waiting = threading.Event()
         self.release = threading.Event()
         self.interrupted = threading.Event()
@@ -66,22 +67,57 @@ class PauseAfterActions(Script):
         self.pause_count = 0
 
     def next_call(self, offered: list[str]) -> dict:
-        if self.position == self.completed_actions:
-            self.pause_count += 1
-            if self.pause_count == 1:
-                waiting, release, interrupted = self.waiting, self.release, self.interrupted
-            elif self.pause_count == 2:
-                waiting, release, interrupted = (
-                    self.resumed_waiting, self.resumed_release, self.resumed_interrupted,
-                )
-            else:
-                raise AssertionError("test endpoint received an unexpected third target request")
-            waiting.set()
-            if not release.wait(scaled(180)):
-                raise TimeoutError("test did not release the paused scripted reply")
-            interrupted.set()
-            raise ScriptStepUnavailable("request interrupted before a response")
-        return super().next_call(offered)
+        if self._served_actions < self.completed_actions:
+            # An unavailable optional step advances the script position without sending a reply.
+            step = super().next_call(offered)
+            self._served_actions += 1
+            return step
+        self.pause_count += 1
+        if self.pause_count == 1:
+            waiting, release, interrupted = self.waiting, self.release, self.interrupted
+        elif self.pause_count == 2:
+            waiting, release, interrupted = (
+                self.resumed_waiting, self.resumed_release, self.resumed_interrupted,
+            )
+        else:
+            raise AssertionError("test endpoint received an unexpected third target request")
+        waiting.set()
+        if not release.wait(scaled(180)):
+            raise TimeoutError("test did not release the paused scripted reply")
+        interrupted.set()
+        raise ScriptStepUnavailable("request interrupted before a response")
+
+    def next_forced_call(self, offered: list[str], tool_name: str) -> dict:
+        step = super().next_forced_call(offered, tool_name)
+        self._served_actions += 1
+        return step
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["ordinary", "forced"])
+def test_pause_after_actions_ignores_skipped_optional_steps(forced):
+    script = PauseAfterActions({"steps": [
+        {"tool": "spec_obligations_answer", "required": False},
+        {"tool": "decide2_answer", "required": False},
+        {"tool": "file_create"},
+        {"tool": "run_tests"},
+    ]}, completed_actions=1)
+    offered = ["file_create", "run_tests"]
+    first = script.next_forced_call(offered, "file_create") if forced else script.next_call(offered)
+    assert first["tool"] == "file_create"
+    assert not script.waiting.is_set()
+
+    script.release.set()
+    with pytest.raises(ScriptStepUnavailable, match="request interrupted before a response"):
+        script.next_call(offered)
+    assert script.waiting.is_set() and script.interrupted.is_set()
+    assert not script.resumed_waiting.is_set()
+
+    script.resumed_release.set()
+    with pytest.raises(ScriptStepUnavailable, match="request interrupted before a response"):
+        script.next_call(offered)
+    assert script.resumed_waiting.is_set() and script.resumed_interrupted.is_set()
+    with pytest.raises(AssertionError, match="unexpected third target request"):
+        script.next_call(offered)
 
 
 def _rows(path: Path) -> list[dict[str, object]]:
@@ -222,6 +258,7 @@ def _environment(home: Path, *, restore_hook: Path | None = None) -> dict[str, s
     environment["HOME"] = str(home)
     environment["STATEFRAME_HOME"] = str(home / ".stateframe")
     environment.pop("STATEFRAME_STABLE_TOOL_HEAD", None)
+    environment.pop("STATEFRAME_KEEP_TOOL_DEFINITIONS", None)
     return environment
 
 
@@ -254,7 +291,7 @@ def _run_control(example: str, repo: Path, run_dir: Path,
                      launcher, profile),
             env=_environment(home), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        _wait_for_pause(script.waiting, process, 360, "uninterrupted control")
+        _wait_for_pause(script.waiting, process, scaled(360), "uninterrupted control")
         _wait_for_checkpoint(run_dir, process, COMPLETED_ACTIONS)
         requests = _requests(run_dir)
         assert NEXT_REQUEST in requests, sorted(requests)
@@ -416,7 +453,7 @@ def _run_interrupted(example: str, repo: Path, run_dir: Path, launcher: Path,
                      shell=shell, task=task),
             env=_environment(home), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        _wait_for_pause(script.waiting, process, 360, "first attempt")
+        _wait_for_pause(script.waiting, process, scaled(360), "first attempt")
 
         checkpoint_dir, checkpoint_meta = _wait_for_checkpoint(
             run_dir, process, checkpoint_sends,
@@ -447,7 +484,7 @@ def _run_interrupted(example: str, repo: Path, run_dir: Path, launcher: Path,
             env=_environment(home, restore_hook=restore_hook),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        _wait_for_pause(script.resumed_waiting, resume_process, 360, "resumed attempt")
+        _wait_for_pause(script.resumed_waiting, resume_process, scaled(360), "resumed attempt")
         if expect_unfaithful_restore:
             resume_spec = json.loads((run_dir / "spec.json").read_text()).get("resume", {})
             refusal = resume_spec.get("checkpoint_refused")
@@ -704,35 +741,53 @@ def test_progressing_check_rebuilds_full_pending_request_from_earlier_checkpoint
 def test_progressing_check_preserves_entire_request_bodies_and_healthy_receipts(
         tmp_path, tmp_path_factory, monkeypatch):
     from _journal import measurement_events
-    from test_hook_wiring_parity import _expected_no_hooks_requests, _run_checkout, _write_launchers
+    from test_hook_wiring_parity import _run_checkout, _write_launchers
+    from tools.adjacent_release import ADJACENT_RELEASE
     from tools.pinned_tree import pinned_tree
 
-    # Compare the watchdog with its 0.7.50 base, which already omits empty
-    # sanitized_addopts from the test artifact policy in the request.
+    # 0.7.72 shipped the watchdog and this exact raw comparison to 0.7.50.
     baseline = pinned_tree("96c675e7a23e0a5deee21108b4d5945eb681e857", tmp_path_factory)
+    watchdog = pinned_tree("510d2ee2dcc025b677f3e27f2191f29ada2a2ae9", tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     repo = _progressing_discount_repo(tmp_path / "repo")
     launcher, wrapper = tmp_path / "launcher.py", tmp_path / "child.py"
     _write_launchers(launcher, wrapper)
     monkeypatch.setenv("STATEFRAME_LOG_LEVEL", "debug")
     run = tmp_path / "run"
 
-    def capture(tree, trace, *, stable_tool_head, final_cache_layout):
-        requests, *_ = _run_checkout(tree, repo, run, launcher, wrapper, tmp_path / trace,
-                                     stable_tool_head=stable_tool_head,
-                                     final_cache_layout=final_cache_layout, profile_reference=baseline)
+    def capture(tree, label, profile_reference, *, stable_tool_head, final_cache_layout):
+        requests, *_ = _run_checkout(
+            tree, repo, run, launcher, wrapper, tmp_path / f"{label}.json",
+            stable_tool_head=stable_tool_head, final_cache_layout=final_cache_layout,
+            profile_reference=profile_reference,
+        )
+        assert len(requests) == 4, label
         audit_keys = {"timestamp_ns", "previous_hash", "record_hash", "run_id",
                       "task_id", "event_id", "sequence"}
         receipts = [{key: value for key, value in event.items() if key not in audit_keys}
                     for event in measurement_events(run) if event["kind"] == "check_receipt"]
-        assert receipts and any(event["outcome"] == "PASS" for event in receipts)
-        return requests, receipts
+        assert receipts and any(event["outcome"] == "PASS" for event in receipts), label
+        summary = json.loads((run / "summary.json").read_text())
+        run.rename(tmp_path / label)
+        return requests, receipts, summary
 
-    base_requests, base_receipts = capture(baseline, "base.json", stable_tool_head="off",
-                                           final_cache_layout="off")
-    run.rename(tmp_path / "base")
-    requests, receipts = capture(ROOT, "current.json", stable_tool_head="off",
-                                 final_cache_layout="off")
-    assert requests == _expected_no_hooks_requests(base_requests)
-    assert receipts == base_receipts
-    summary = json.loads((run / "summary.json").read_text())
-    assert summary["problems"]["by_cause"]["degrade:execution_progress"]["count"] >= 3
+    # The original watchdog test used each archived release's own r2hc3 profile.
+    baseline_requests, baseline_receipts, baseline_summary = capture(
+        baseline, "historical", baseline, stable_tool_head="off", final_cache_layout="off")
+    watchdog_requests, watchdog_receipts, watchdog_summary = capture(
+        watchdog, "historical-watchdog", watchdog, stable_tool_head="off", final_cache_layout="off")
+
+    # The modern pair runs with the same adjacent release profile.
+    prior_requests, prior_receipts, prior_summary = capture(
+        adjacent, "adjacent", adjacent, stable_tool_head="off", final_cache_layout="off")
+    requests, receipts, summary = capture(
+        ROOT, "current", adjacent, stable_tool_head="off", final_cache_layout="off")
+
+    assert watchdog_requests == baseline_requests
+    assert watchdog_receipts == baseline_receipts
+    assert requests == prior_requests
+    assert receipts == prior_receipts
+    progress = "degrade:execution_progress"
+    assert progress not in baseline_summary["problems"]["by_cause"]
+    for outcome in (watchdog_summary, prior_summary, summary):
+        assert outcome["problems"]["by_cause"][progress]["count"] >= 3

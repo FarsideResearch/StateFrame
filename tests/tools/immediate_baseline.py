@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from stateframe.engine.kernel_git_env import scrubbed_git_env
 
 from tools.pinned_tree import pinned_tree
 from tools.sandbox_temp import timeout_scale
@@ -32,6 +33,7 @@ def _git_text(*arguments: str, root: Path | None = None) -> str | None:
     try:
         result = subprocess.run(
             ["git", "-C", str(repository), *arguments],
+            env=scrubbed_git_env(),
             capture_output=True,
             text=True,
             check=False,

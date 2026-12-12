@@ -68,7 +68,7 @@ def apply_gap_request_hooks(runtime: object, frame: Mapping[str, object],
     outgoing.append({"role": "user", "content": content})
     emit(journal, "gaps_runtime_projection", producer=PRODUCER, enabled_value=True,
          request=str(request_id), truth_count=len(audit["truth"]),
-         guidance=False, projected_tokens=_approx_tokens(content))
+         projected_tokens=_approx_tokens(content))
     return outgoing, audit
 
 

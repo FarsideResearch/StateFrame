@@ -16,14 +16,11 @@ import pytest
 from _timeouts import scaled
 from engine_run import run_monitored
 from kernel_stateframe_runtime import ViableAlternatives, viable_alternatives_enabled
-from _hero_profile import historical_profile_args
-from tools.pinned_tree import pinned_tree
 
 from stateframe.runner import OPT_IN_SWITCHES, resolve_opt_in_switches
 from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
 
 CHECKOUT = Path(__file__).resolve().parents[1]
-PINNED = "29765b39820fd39800fd7292f52fb5bcb81e6069"
 SWITCH = "STATEFRAME_VIABLE_ALTERNATIVES"
 PAIR = {
     "evidence_path": "contract.json", "key": "format",
@@ -100,22 +97,21 @@ def _serve_raw(script, *, capacity_retry):
 
 
 def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry=False,
-         pre_resume_check=None, reference=None, profile=None):
+         pre_resume_check=None, profile=None):
     repo = _repo(case)
     env = _env(case, checkout, switch)
     server, bodies = _serve_raw(script, capacity_retry=capacity_retry)
     run_dir = case / "run"
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-    common = ["--profile", "r2hc3", "--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    resume_common = ["--endpoint", endpoint, "--model", script.model, "--quiet", "--json"]
+    common = ["--profile", "r2hc3", *resume_common]  # resume keeps the recorded profile
     command = [
         sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
         "--task", "Inspect app.py and contract.json to determine the decoder format.",
         "--target", "app.py", "--run-dir", str(run_dir), "--keep-checkpoints",
         "--max-turns", str(len(script.steps)), "--runner-kind", "generic",
-        "--test-cmd", "true", *common,
+        "--test-cmd", "true", "--test-python", sys.executable, *common,
     ]
-    if reference is not None:
-        command.extend(historical_profile_args(checkout, reference, env))
     if profile is not None:
         command.extend(("--profile", str(profile)))
     process = None
@@ -143,7 +139,7 @@ def _run(case, checkout, script, *, switch=None, interrupt=False, capacity_retry
                 from _journal import measurement_events
 
                 pre_resume_check(run_dir, bodies, measurement_events(run_dir))
-            command = [sys.executable, "-m", "stateframe", "resume", str(run_dir), *common]
+            command = [sys.executable, "-m", "stateframe", "resume", str(run_dir), *resume_common]
         result = run_monitored(command, env=env, cwd=case, capture_output=True, text=True,
                                 expected_seconds=scaled(180), check=False)
     finally:
@@ -188,18 +184,22 @@ def _typed_frame(raw):
 
 
 @pytest.mark.parametrize("switch", [None, "false"], ids=["unset", "explicit-false"])
-def test_r052_still_viable_interpretations_off_request_bytes_match_pinned_099(
-    tmp_path, tmp_path_factory, switch,
+def test_r052_still_viable_interpretations_off_request_bytes_match_pinned_release_fixture(
+    tmp_path, switch,
 ):
+    """Unset and explicit-false send the bytes of an explicit "off" run of this tree, and those bytes
+    are the pinned release's plus cited recaptures (see tests/_off_wire_pin.py).
+    """
     from _journal import measurement_events
+    from _off_wire_pin import check_header, fixture_dir, recapturing
+    from test_parallel_worker_prep import _assert_wire_bytes
 
     steps = [_read("app.py"), DONE]
-    baseline = pinned_tree(PINNED, tmp_path_factory)
     capacity_retry = switch == "false"
-    original, expected = _run(tmp_path / "base", baseline, _InterruptAfterFirstRead(steps),
-                              interrupt=True, capacity_retry=capacity_retry, reference=baseline)
+    original, expected = _run(tmp_path / "off", CHECKOUT, _InterruptAfterFirstRead(steps),
+                              switch="off", interrupt=True, capacity_retry=capacity_retry)
     current, actual = _run(tmp_path / "current", CHECKOUT, _InterruptAfterFirstRead(steps),
-                           switch=switch, interrupt=True, capacity_retry=capacity_retry, reference=baseline)
+                           switch=switch, interrupt=True, capacity_retry=capacity_retry)
     assert len(expected) == len(actual) == 3 + capacity_retry
     assert expected[1] == expected[2]
     assert actual == expected
@@ -209,6 +209,16 @@ def test_r052_still_viable_interpretations_off_request_bytes_match_pinned_099(
         retries = [event for event in measurement_events(run_dir)
                    if event["kind"] == "capacity_retry"]
         assert len(retries) == int(capacity_retry)
+    prefix = f"r052_off_{'false' if capacity_retry else 'unset'}_"
+    directory = fixture_dir()
+    if recapturing():
+        for index, raw in enumerate(actual, 1):
+            (directory / f"{prefix}{index}.request.json").write_bytes(raw)
+    check_header()
+    for send, raw in enumerate(actual, 1):
+        _assert_wire_bytes((directory / f"{prefix}{send}.request.json").read_bytes(), raw,
+                           send=send, name=f"r052 off {prefix}{send}")
+    assert len(list(directory.glob(f"{prefix}*"))) == len(actual)
 
 
 def test_r052_still_viable_interpretations_switch_defaults_off(monkeypatch):

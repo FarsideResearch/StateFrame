@@ -20,7 +20,6 @@ from .test_resume_completion import _interrupted_run
 
 pytestmark = pytest.mark.host_sandbox
 TASK = 'Create answer.json with the JSON object {"answer":42}.'
-PARITY_TASK = 'Create the JSON output with the object {"answer":42}.'
 
 
 def _script(path: Path, steps: list[dict]) -> Path:
@@ -96,7 +95,10 @@ def test_file_create_submits_and_preserves_bytes_until_first_done(tmp_path):
     case = run_case(tmp_path, str(script), repo=repo, task=TASK,
                     flags=("--shell", "off"), default_test_cmd=False)
 
-    summary = _assert_submitted(case.run_dir)
+    # No tests and no check: the host verifies the named output (exists, parses) as acceptance.
+    summary = _assert_submitted(case.run_dir, check_outcome="pass")
+    assert summary["check_source"] == "acceptance"
+    assert summary["acceptance"]["host_total"] == summary["acceptance"]["host_passed"] >= 1
     assert case.process.returncode == 0, case.process.stdout + case.process.stderr
     assert summary["engine_terminal"]["done_facts"]["no_host_checks"] is True
     assert len(_sent_hashes(case.run_dir)) == 2
@@ -136,7 +138,8 @@ def test_done_submit_off_requests_match_base(tmp_path, baseline_checkout):  # no
         profile["switches"]["STATEFRAME_DONE_IS_SUBMIT"] = "off"
         profile_path = work / "profile.json"
         profile_path.write_text(json.dumps(profile))
-        case = run_case(work, str(script), repo=_repo(work / "repo"), task=PARITY_TASK,
+        # Name the output so both action menus authorize the scripted creation.
+        case = run_case(work, str(script), repo=_repo(work / "repo"), task=TASK,
                         flags=("--shell", "off", "--profile", str(profile_path), "--max-turns", "3"),
                         default_test_cmd=False,
                         env_overrides=env)
@@ -144,6 +147,7 @@ def test_done_submit_off_requests_match_base(tmp_path, baseline_checkout):  # no
         assert spec["environment"]["STATEFRAME_DONE_IS_SUBMIT"] == "off"
         assert len(case.requests) == 3, (name, case.summary)
         assert "created answer.json" in json.dumps(case.requests[1]["messages"])
+        assert (case.run_dir / "workspace/answer.json").read_bytes() == b'{"answer":42}\n'
         wire = tuple(path.read_bytes() for path in sorted((case.run_dir / "wire").glob("*.request.json")))
         assert len(wire) == 3
         assert tuple(hashlib.sha256(body).hexdigest() for body in wire) == _sent_hashes(case.run_dir)
@@ -204,6 +208,8 @@ def test_host_check_output_survives_a_genuine_repair(tmp_path):
     repo = _repo(tmp_path / "repo")
     (repo / "verify.sh").write_text("printf 'completed\\n' > check-output.txt\n"
                                     "grep -qx 'value = 2' app.py\n")
+    # The baseline check is recorded red, so the completion skeptic refuses the first done once
+    # before the public-change gate is consulted; the second done is the one assessed NEEDS_WORK.
     script = _script(tmp_path / "repair.json", [
         _done(), _done(),
         {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": "value = 1",
@@ -273,7 +279,7 @@ def test_resume_replays_applied_file_create_before_done(tmp_path):
     with Endpoint(second) as endpoint:
         resumed = run_monitored(
             [sys.executable, "-m", "stateframe", "resume", str(run_dir),
-             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "scripted", "--quiet"],
+             "--endpoint", endpoint.url, "--model", "scripted", "--quiet"],
             capture_output=True, text=True, env=environment(),
             expected_seconds=scaled(240), check=False)
 
@@ -292,13 +298,20 @@ def test_chat_task_submits_applied_file_create(tmp_path):
         base = runner.RunOptions(
             repo=repo, task="", endpoint=StateFrameEndpoint.from_args(endpoint.url, "scripted", None),
             max_turns=4, quiet=True, no_project_hooks=True,
+            # The hosted default asks for a 262144-token server slot; the scripted endpoint offers 65536.
+            profile=profiles.LOCAL,
+            # Name the test interpreter like run_case's --test-python: the launchers put StateFrame's own
+            # venv first on PATH, and the host refuses to guess that environment as the project's.
+            test_python=sys.executable,
         )
         session = chat.Session(repo=repo, home=tmp_path / "session", base=base)
         session.start(printer=lambda *_: None)
         record = session.run_task(TASK, printer=lambda *_: None)
 
-    assert record.result == "SUBMITTED"
+    assert record.result == "SUBMITTED", record.error
     assert record.kept is True
     run_dir = Path(record.run_dir)
-    _assert_submitted(run_dir)
+    # No tests and no check: the host verifies the named output as acceptance (as in the run path).
+    summary = _assert_submitted(run_dir, check_outcome="pass")
+    assert summary["check_source"] == "acceptance"
     assert len(_sent_hashes(run_dir)) == 2

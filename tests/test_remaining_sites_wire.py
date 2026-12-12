@@ -42,7 +42,6 @@ def test_current_green_panel_reaches_the_scripted_provider(tmp_path):
     profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
     profile["switches"].update({
         "STATEFRAME_AUTO_VERIFY": "on",
-        "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_REQUIREMENT_RECHECK": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",

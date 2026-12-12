@@ -140,10 +140,13 @@ def test_finish_on_first_green_check_completes_with_graded_success(tmp_path: Pat
     # The finish line must actually have held a host receipt; otherwise this proves nothing.
     events = measurement_events(run_dir)
     sources = [e.get("source") for e in events if e.get("kind") == "host_check_bundle_source"]
-    assert any(isinstance(row, dict) and row.get("kind") == "static_bundle" for row in sources), sources
+    # The shipped r2hc3 profile compiles its host checks (boundary compiler), which takes precedence over a
+    # frozen checks/<task>.json; that compiled bundle is what holds the receipt at the finish line. A frozen
+    # bundle alone (boundary compiler off) never runs a host check on a first-green finish, so it cannot
+    # exercise this path.
+    assert any(isinstance(row, dict) and row.get("kind") == "boundary_compiler" for row in sources), sources
     checks = [e for e in events if e.get("kind") == "host_obligation_check"]
-    assert any(e.get("check_id") == "get-missing"
-               and (e.get("receipt") or {}).get("status") == "PASS" for e in checks), checks
+    assert any((e.get("receipt") or {}).get("status") == "PASS" for e in checks), checks
     assert "Traceback" not in output, output[-4000:]
     assert result.returncode == 0, output[-4000:]
     summary_path = run_dir / "summary.json"

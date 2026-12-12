@@ -1261,23 +1261,67 @@ def _test_status(runtime: object) -> tuple[bool, bool]:
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             current_binding = None
     for receipt in receipts:
-        if isinstance(receipt, Mapping):
-            value = str(receipt.get("result_class", receipt.get("status", ""))).upper()
-            exit_code = receipt.get("exit_code")
-            receipt_binding = receipt.get("binding", receipt.get("after_binding"))
-        else:
-            value = str(getattr(receipt, "result_class", getattr(receipt, "status", ""))).upper()
-            exit_code = getattr(receipt, "exit_code", None)
-            receipt_binding = getattr(receipt, "binding", getattr(receipt, "after_binding", None))
+        value, exit_code, receipt_binding = _receipt_fields(receipt)
         if current_binding is not None and receipt_binding is not None and receipt_binding != current_binding:
             continue
-        green |= value in {"GREEN", "PASS", "PASSED"} or exit_code == 0
-        red |= value in {"RED", "FAIL", "FAILED", "REJECTED"} or (
-            isinstance(exit_code, int) and exit_code != 0)
+        if _environment_result(value, exit_code):
+            continue   # no test ran: inconclusive, never red or green (disclosed by the skeptic)
+        green |= value in {"GREEN", "PASS", "PASSED"} or (not value and exit_code == 0)
+        # A classified receipt is read by its class; a bare exit code decides only when there is no class.
+        red |= value in {"RED", "FAIL", "FAILED", "REJECTED", "BEHAVIOR_FAIL"} or (
+            not value and isinstance(exit_code, int) and exit_code != 0)
     last_exit = getattr(getattr(runtime, "owner", None), "last_test_exit", None)
-    red |= isinstance(last_exit, int) and last_exit != 0
-    green |= isinstance(last_exit, int) and last_exit == 0
+    if not _environment_result("", last_exit):
+        red |= isinstance(last_exit, int) and last_exit != 0
+        green |= isinstance(last_exit, int) and last_exit == 0
     return green, red
+
+
+# A check that could not run (sandbox could not exec the interpreter, command not found, host refused) is an
+# environment error: no test ran, so it is evidence of neither red nor green (12-10: the done-path skeptic,
+# d170e7f2, refused done on exit 126 "test interpreter not found inside the check sandbox", where 0.12.8 finished).
+_ENVIRONMENT_RESULTS = frozenset({
+    "ENVIRONMENT", "ENVIRONMENT_BLOCKED", "ENVIRONMENT_ERROR", "ENV_ERROR", "HOST_ERROR", "HOST_REFUSED",
+    "HARNESS_ERROR", "INFRA_ERROR", "NOT_RUN",
+})
+_ENVIRONMENT_EXIT_CODES = frozenset({126, 127})
+
+
+def _receipt_fields(receipt: object) -> tuple[str, object, object]:
+    """(class, exit code, binding). The canonical ``outcome`` wins over ``result_class``/``status``.
+
+    A check that could not run is recorded with outcome ENVIRONMENT even where an older field still says
+    RED (12-10: receipts carried result_class RED, status HOST_REFUSED, outcome ENVIRONMENT, exit 126).
+    """
+    def get(name: str) -> object:
+        return receipt.get(name) if isinstance(receipt, Mapping) else getattr(receipt, name, None)
+
+    value = ""
+    for name in ("outcome", "result_class", "status"):
+        candidate = str(get(name) or "").upper()
+        if candidate and candidate != "UNKNOWN":
+            value = candidate
+            break
+    return value, get("exit_code"), get("binding") or get("after_binding")
+
+
+def _environment_result(value: str, exit_code: object) -> bool:
+    """The receipt's own class decides; exit 126/127 counts only when the receipt carries no class.
+
+    A project script may legitimately exit 127 for its own reasons: with a class (e.g. FAIL) that stays red.
+    """
+    if value:
+        return value in _ENVIRONMENT_RESULTS
+    return isinstance(exit_code, int) and exit_code in _ENVIRONMENT_EXIT_CODES
+
+
+def _environment_inconclusive(runtime: object) -> bool:
+    """True when any current check could not run (disclosed with the completion decision)."""
+    receipts = (*getattr(runtime, "test_receipts", ()), *getattr(runtime, "probe_receipts", ()),
+                *getattr(runtime, "fault_receipts", ()))
+    last_exit = getattr(getattr(runtime, "owner", None), "last_test_exit", None)
+    return _environment_result("", last_exit) or any(
+        _environment_result(*_receipt_fields(receipt)[:2]) for receipt in receipts)
 
 
 def before_completion(runtime: object, admissible: bool, kwargs: Mapping[str, object]) -> dict[str, object] | None:
@@ -1393,7 +1437,11 @@ def skeptic_before_completion(runtime: object, admissible: bool) -> dict[str, ob
         "suspicion_score": score,
         "breakdown": breakdown,
         "contract_digest": _digest(contract),
+        "environment_inconclusive": _environment_inconclusive(runtime),
     })
+    if admissible and not red and _environment_inconclusive(runtime):
+        _notice(runtime, "[skeptic] a check could not run (environment error, no test ran); "
+                         "it is inconclusive and does not block completion")
     if not admissible or not red or getattr(runtime, "_v46_skeptic_refused", False):
         return None
     runtime._v46_skeptic_refused = True

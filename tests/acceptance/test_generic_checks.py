@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from pathlib import Path
 
 import pytest
 
-from ._support import environment, read_measurement_events, run_case
+from ._support import ROOT, environment, read_measurement_events, run_case, tree_python
 
 
 pytestmark = pytest.mark.host_sandbox
@@ -52,6 +54,28 @@ def _assert_shipped_spec(case, protection: str):
     assert case.summary["profile"] == "r2hc3"
     assert case.summary["protect_tests"] == protection
     return spec
+
+
+def _stub_npm_run(tmp_path: Path) -> dict[str, object]:
+    """run_case options that give the run a hermetic npm which the check sandbox can execute.
+
+    The sandbox mounts /usr, /bin, /lib*, the running interpreter's prefix and the workspace, and
+    refuses any other PATH tool ("check command not found in the check sandbox", see
+    stateframe.preflight.missing_program_message). A per-user npm therefore never runs. The stub
+    lives in a private venv's bin, which is the one test-writable place the sandbox does mount, and
+    the CLI runs under that venv's interpreter so its prefix is the mounted one.
+    """
+    python = tree_python(ROOT / "src", tmp_path / "npm-stub-env")
+    stub = Path(python).parent / "npm"
+    stub.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" != run ] || [ -z "${2:-}" ]; then echo "stub npm: unsupported: $*" >&2; exit 2; fi\n'
+        'script=$(sed -n "s/.*\\"$2\\": *\\"\\([^\\"]*\\)\\".*/\\1/p" package.json)\n'
+        '[ -n "$script" ] || { echo "stub npm: missing script $2" >&2; exit 1; }\n'
+        'exec sh -c "$script"\n')
+    stub.chmod(0o755)
+    return {"python": python, "test_python": python,
+            "env_overrides": {"PATH": f"{stub.parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"}}
 
 
 def _edit_results(case, *paths: str):
@@ -164,6 +188,7 @@ def test_shell_done_without_check_is_refused_before_success(tmp_path):
         reply, = (message for message in messages
                   if message["role"] == "tool" and message["tool_call_id"] == call["id"])
         assert reason in reply["content"]
+    case.assert_reply("run the exact failing public check")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -226,16 +251,15 @@ def test_go_test_runner_fixes_bug(tmp_path):
     case.assert_reply("REJECTED")
 
 
-@pytest.mark.skipif(shutil.which("node") is None or shutil.which("npm") is None,
-                    reason="node and npm are required for package build discovery")
 def test_no_tests_package_build_is_verified_by_build_only(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "app.js").write_text("module.exports = { value: 'bad' };\n")
-    (repo / "verify.js").write_text("if (require('./app').value !== 'good') process.exit(1);\n")
-    (repo / "package.json").write_text('{"scripts":{"build":"node verify.js"}}\n')
+    (repo / "verify.sh").write_text("grep -q \"value: 'good'\" app.js\n")
+    (repo / "package.json").write_text('{"scripts":{"build":"sh verify.sh"}}\n')
     case = run_case(tmp_path, str(_script(tmp_path, "app.js", "'bad'", "'good'")),
-                    repo=repo, flags=("--target", "app.js"), default_test_cmd=False)
+                    repo=repo, flags=("--target", "app.js"), default_test_cmd=False,
+                    **_stub_npm_run(tmp_path))
     assert case.summary["tests_before"]["exit_code"] == 1
     assert case.summary["tests_after"]["exit_code"] == 0
     assert case.summary["verification"] == "verified by build only"
@@ -243,7 +267,6 @@ def test_no_tests_package_build_is_verified_by_build_only(tmp_path):
     assert case.summary["succeeded"] is True
 
 
-@pytest.mark.skipif(shutil.which("npm") is None, reason="npm is required for package build discovery")
 def test_build_printing_test_count_keeps_build_result(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -252,7 +275,8 @@ def test_build_printing_test_count_keeps_build_result(tmp_path):
         '. ./app.sh\n[ "$VALUE" = good ] || exit 1\necho "Tests: 1 passed, 1 total"\n')
     (repo / "package.json").write_text('{"scripts":{"build":"sh verify.sh"}}\n')
     case = run_case(tmp_path, str(_script(tmp_path, "app.sh", "VALUE=bad", "VALUE=good")),
-                    repo=repo, flags=("--target", "app.sh"), default_test_cmd=False)
+                    repo=repo, flags=("--target", "app.sh"), default_test_cmd=False,
+                    **_stub_npm_run(tmp_path))
     assert case.summary["check_source"] == "build"
     assert case.summary["test_execution_evidence"] is False
     assert case.summary["verification"] == "verified by build only"
@@ -300,8 +324,16 @@ def test_no_tests_no_build_is_unverified(tmp_path):
     ])
     case = run_case(tmp_path, str(script), repo=repo,
                     flags=("--target", "app.sh"), default_test_cmd=False)
-    assert case.summary["verification"] == "unverified: review the diff"
-    assert case.summary["tests_after"]["passed"] is None
+    # No tests, no build: host-checked acceptance (app.sh still parses) replaces "review the diff";
+    # the clause the host cannot check stays attested and never counts toward the pass.
+    block = case.summary["acceptance"]
+    assert case.summary["check_source"] == "acceptance"
+    assert case.summary["verification"] == (
+        f"host-verified {block['host_passed']}/{block['host_total']}; "
+        f"attested {block['attested']} (model self-review, not host-verified)")
+    assert block["host_total"] >= 1
+    assert all(item.get("passed") is None for item in block["items"] if item["verify"] == "attested")
+    assert case.summary["tests_after"]["passed"] is (block["host_passed"] == block["host_total"])
     assert case.summary["succeeded"] is True
 
 
@@ -326,7 +358,9 @@ def test_no_tests_agent_written_check_is_verified_by_red_green_pair(tmp_path):
     ])
     case = run_case(tmp_path, str(script), repo=repo, task="The value should be good",
                     flags=("--target", "app.py"), default_test_cmd=False)
-    assert case.summary["tests_after"]["passed"] is None
+    # Host acceptance also runs (no tests, no check); the agent-written check stays the verification.
+    assert case.summary["check_source"] == "acceptance"
+    assert case.summary["tests_after"]["passed"] is True
     assert case.summary["verification"] == "verified by an agent-written check"
     assert case.summary["authored_check_receipt_id"].startswith("authored-lifecycle:")
     assert case.summary["succeeded"] is True

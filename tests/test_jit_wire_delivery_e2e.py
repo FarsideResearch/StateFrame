@@ -1,9 +1,8 @@
-"""Wire-level proof: after-write JIT clauses reach the provider request bytes through the real loop.
+"""Wire-level proof: carried content reaches the provider request bytes through the real loop.
 
-0.12.0 runs journaled `jit_clauses_attached` eight times while 0 of 314 wire requests carried the
-block: the block rode the edit's tool reply in the loop's local history, the host then injected an
-auto_verify exchange, and the frame rebuild kept only the newest complete exchange. A journal event
-about content computed or appended locally proves nothing about the wire.
+Content attached to a tool reply in the loop's local history can be folded away when the host injects an
+auto_verify exchange and the frame is rebuilt. A journal event about content computed or appended locally
+proves nothing about the wire.
 
 This drives the real CLI/turn loop against a scripted endpoint that records every raw request body
 and audits the bytes the endpoint received, not any intermediate view. The negative control disables
@@ -40,11 +39,6 @@ MARKER = b"[CLAUSES FOR pkg/"
 CLEARING = b"cite this receipt for that observation"
 TASK = ("Fix pkg/core.py so that add(a, b) returns the sum of its arguments. "
         "Keep the module importable and make tests/test_core.py pass.")
-DESIGN_NOTE = (
-    "Design for the fix.\n\n"
-    "Clause 1: the `pkg/core.py` add function must return the arithmetic sum of both arguments "
-    "and must not mutate or coerce them.\n\n"
-    "Clause 2: an unrelated note about packaging that concerns nothing in the edited module.")
 # The first edit is a deliberate near-miss: the visible test stays red after the host's auto_verify
 # run, so the next request is an ordinary solver turn (a green edit makes it a terminal-submit turn).
 EDIT = {"path": "pkg/core.py", "old_str": "return a - b", "new_str": "return a + b + 1"}
@@ -121,9 +115,6 @@ def _scripted_design(note: str, *, steps=None):
 def _profile(tmp_path: Path, *, source: Path = ROOT) -> Path:
     document = json.loads((source / "src/stateframe/profiles/r2hc3.json").read_text())
     document["switches"].update({
-        "STATEFRAME_DESIGN_CALL": "on",
-        "STATEFRAME_JIT_CLAUSES": "on",
-        "STATEFRAME_JIT_CLAUSES_TIMING": "after",
         "STATEFRAME_JIT_CLEARING_LINES": "on",
         "STATEFRAME_AUTO_VERIFY": "on",
         # Keep the scripted tool menu to the solver: no witness authoring side calls.
@@ -150,9 +141,9 @@ def _repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _drive(tmp_path: Path, *, patch: str = "", patched: str = "kernel_jit_clauses.py",
+def _drive(tmp_path: Path, *, patch: str = "", patched: str = "kernel_wire_delivery.py",
            switches: dict[str, str] | None = None, max_turns: int = 10, task: str = TASK):
-    script, handler, sides = _scripted_design(DESIGN_NOTE)
+    script, handler, sides = _scripted_design("")
     repo, run = _repo(tmp_path), tmp_path / "run"
     package_root = ROOT / "src"
     if patch:
@@ -164,7 +155,7 @@ def _drive(tmp_path: Path, *, patch: str = "", patched: str = "kernel_jit_clause
         target = package_root / "stateframe" / "engine" / patched
         target.write_text(target.read_text() + "\n" + patch)
     pythonpath = [str(package_root), str(package_root / "stateframe" / "engine")]
-    home = tmp_path / "home"  # fresh: a cached design note would skip the design call
+    home = tmp_path / "home"
     home.mkdir()
     environment = {key: value for key, value in os.environ.items() if not key.startswith("STATEFRAME_")}
     with pytest.MonkeyPatch.context() as env:
@@ -204,25 +195,15 @@ def _first_solver_request_after_edit(bodies: list[bytes]) -> bytes:
 
 
 @pytest.mark.host_sandbox
-def test_after_write_clauses_reach_the_wire_through_the_real_loop(tmp_path: Path) -> None:
+def test_clearing_lines_reach_the_wire_through_the_real_loop(tmp_path: Path) -> None:
     bodies, sides, events, detail = _drive(tmp_path)
     kinds = [_kind(event) for event in events]
-    assert "jit_clauses_computed" in kinds, detail
-    # Side calls (the design call itself) must never see the block.
-    assert sides, "the design call never reached the endpoint"
-    assert all(b"[CLAUSES FOR" not in raw for raw in sides)
-    assert any(b"Clause 1" in raw or b"design" in raw.lower() for raw in sides)
-    assert MARKER in _first_solver_request_after_edit(bodies), (
-        "the clause block never reached the first request after the edit")
-    assert "jit_clauses_delivered" in kinds, kinds
-    # JIT_CLEARING_LINES delivered 0 bytes in every engine run through 0.12.0 (same fold): the
-    # receipt line rendered after auto_verify must now reach a solver request too.
     solver = [raw for raw in bodies if json.loads(raw).get("tools")]
     assert any(CLEARING in raw for raw in solver), "no clearing line reached any solver request"
     assert "jit_clearing_lines_delivered" in kinds, sorted(set(kinds))
     missed = [event for event in events
               if _kind(event) in {"content_delivery_missed", "content_delivery_lost"}
-              and event.get("content") in {"jit_clauses", "jit_clearing_lines"}]
+              and event.get("content") == "jit_clearing_lines"]
     assert not missed, missed
 
 
@@ -231,15 +212,10 @@ def test_disabled_delivery_hook_is_loud_and_block_is_absent(tmp_path: Path) -> N
     bodies, sides, events, detail = _drive(tmp_path, patch="def append_carried(*args, **kwargs):\n    return False\n",
                                            patched="kernel_wire_delivery.py")
     kinds = [_kind(event) for event in events]
-    assert "jit_clauses_computed" in kinds, detail
-    assert all(MARKER not in raw for raw in bodies), "block reached the wire with the hook disabled"
     assert all(CLEARING not in raw for raw in bodies if json.loads(raw).get("tools"))
-    assert "jit_clauses_delivered" not in kinds and "jit_clearing_lines_delivered" not in kinds
+    assert "jit_clearing_lines_delivered" not in kinds
     missed = {event.get("content") for event in events if _kind(event) == "content_delivery_missed"}
-    assert {"jit_clauses", "jit_clearing_lines"} <= missed, missed
-    missed = [event for event in events
-              if _kind(event) == "content_delivery_missed" and event.get("content") == "jit_clauses"]
-    assert missed, f"old behaviour must journal content_delivery_missed; kinds={sorted(set(kinds))}"
+    assert "jit_clearing_lines" in missed, f"expected content_delivery_missed; kinds={sorted(set(kinds))}\n{detail}"
 
 
 @pytest.mark.host_sandbox
@@ -251,14 +227,22 @@ from hashlib import sha256
 import kernel_working_set_live as working_set
 from kernel_wire_delivery import carry, carried_pending
 
+def _edited(runtime):
+    from kernel_post_edit_refresh import _EDIT_KINDS
+    return any(isinstance(row, dict) and row.get("kind") in _EDIT_KINDS and row.get("result_class") == "APPLIED"
+               for row in getattr(getattr(runtime, "owner", None), "_receipts", ()))
+
+_CLAUSE = "[CLAUSES FOR pkg/core.py] The sum must be returned unchanged."
+
 _render_candidate = render_candidate
 _prepare_live = working_set.prepare_live
 _target_request = None
 
 def render_candidate(capture, runtime, body):
     global _target_request
-    if _target_request is None and any(name == "jit_clauses" for name, _ in carried_pending()):
+    if _target_request is None and _edited(runtime):
         _target_request = capture.request_id
+        carry("design_clause", _CLAUSE)
         carry("fixture_small", _small)
         carry("fixture_large", _large)
     return _render_candidate(capture, runtime, body)
@@ -316,12 +300,12 @@ working_set.prepare_live = _trace_prepare
     carrier = next(row["content"] for row in messages if small in str(row.get("content")))
     assert sha256(carrier.encode()).hexdigest() == passes[-1]["carrier_sha256"]
     assert MARKER in sent and large_heading.encode() not in sent
-    delivered = [event for event in receipts if _kind(event) in {"jit_clauses_delivered", "fixture_small_delivered"}]
-    assert claim["contents"] == ["jit_clauses", "fixture_small"]
+    delivered = [event for event in receipts if _kind(event) in {"design_clause_delivered", "fixture_small_delivered"}]
+    assert claim["contents"] == ["design_clause", "fixture_small"]
     assert claim["body_sha256"] == submission["payload_sha256"]
     (submitted,) = [event for event in receipts if _kind(event) == "request_submitted"]
     assert receipts.index(submitted) < receipts.index(claim)
-    assert {event["kind"] for event in delivered} == {"jit_clauses_delivered", "fixture_small_delivered"}
+    assert {event["kind"] for event in delivered} == {"design_clause_delivered", "fixture_small_delivered"}
     assert claim["content_bytes"] == sum(event["content_bytes"] for event in delivered)
     assert [event["content"] for event in receipts if _kind(event) == "content_delivery_missed"] == [
         "fixture_large"]
@@ -337,9 +321,15 @@ def test_carried_blocks_survive_guaranteed_floor_recovery(tmp_path: Path, oversi
     patch = f"_oversized = {oversized!r}\n" + """
 from hashlib import sha256
 from kernel_guaranteed_floor import FloorRequired
-from kernel_jit_untouched import _deliver as queue_coverage
 import kernel_working_set_live as working_set
 from kernel_wire_delivery import carry, carried_pending
+
+def _edited(runtime):
+    from kernel_post_edit_refresh import _EDIT_KINDS
+    return any(isinstance(row, dict) and row.get("kind") in _EDIT_KINDS and row.get("result_class") == "APPLIED"
+               for row in getattr(getattr(runtime, "owner", None), "_receipts", ()))
+
+_CLAUSE = "[CLAUSES FOR pkg/core.py] The sum must be returned unchanged."
 
 _detached_context = detached_context
 _render_candidate = render_candidate
@@ -351,11 +341,11 @@ _clearing = "Receipt for floor fixture: cite this receipt for that observation."
 
 def detached_context(capture, runtime):
     global _target_request
-    if _target_request is None and any(name == "jit_clauses" for name, _ in carried_pending()):
+    if _target_request is None and _edited(runtime):
         _target_request = capture.request_id
+        carry("design_clause", _CLAUSE)
         # The live runtime owns the slot even when the first offer creates it.
-        queue_coverage(runtime, [("pkg/__init__.py", ["Keep the package importable."])],
-                       "green", coverage=True)
+        carry("extra_clause", "[EXTRA CLAUSES FOR pkg/__init__.py] Keep the package importable.")
         # This fixture's normal clearing lines are emitted on other turns.
         carry("jit_clearing_lines", _clearing)
         carry("mg_invariant", _mg_text + (" scope" * 60000 if _oversized else ""))
@@ -388,7 +378,7 @@ def _prepare_with_floor(capture, runtime, body, **kwargs):
 working_set.prepare_live = _prepare_with_floor
 """
     bodies, _, events, detail = _drive(
-        tmp_path, patched="kernel_request_candidate.py", switches={"STATEFRAME_JIT_COVERAGE": "on"},
+        tmp_path, patched="kernel_request_candidate.py",
         max_turns=2 if oversized else 10, patch=patch,
     )
     (recovery,) = [event for event in events if _kind(event) == "guaranteed_floor_recovery"
@@ -403,12 +393,12 @@ working_set.prepare_live = _prepare_with_floor
     assert [event["mg_included"] for event in passes] == ([True, True, False] if oversized else [True, True])
     sent = _first_solver_request_after_edit(bodies)
     assert sent.count(MARKER) == sent.count(b"Receipt for floor fixture: " + CLEARING) == 1
-    assert sent.count(b"[CLAUSES NOT YET COVERED: pkg/__init__.py]") == 1
+    assert sent.count(b"[EXTRA CLAUSES FOR pkg/__init__.py]") == 1
     assert sent.count(b"[Micrograph invariant]") == (0 if oversized else 1)
     assert sent.count(b"Preserve this follow-up from the user.") == 1
     receipts = [event for event in events if event.get("request_id") == request_id]
     assert {event["kind"] for event in receipts} >= {
-        "request_submitted", "jit_clauses_delivered", "jit_coverage_delivered",
+        "request_submitted", "design_clause_delivered", "extra_clause_delivered",
         "jit_clearing_lines_delivered",
     }, detail
     missed = [event["content"] for event in receipts if _kind(event) == "content_delivery_missed"]

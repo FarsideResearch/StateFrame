@@ -24,9 +24,11 @@ _LOCAL_COMMAND_TIMEOUT_SECONDS = 120
 
 
 def _run_local(arguments: list[str], **options) -> subprocess.CompletedProcess:
+    from stateframe.engine.kernel_git_env import scrubbed_git_env
+
     try:
         return subprocess.run(
-            arguments, capture_output=True, check=False,
+            arguments, capture_output=True, check=False, env=scrubbed_git_env(),
             timeout=_LOCAL_COMMAND_TIMEOUT_SECONDS * timeout_scale(), **options,
         )
     except subprocess.TimeoutExpired:

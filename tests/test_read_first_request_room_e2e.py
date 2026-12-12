@@ -8,14 +8,16 @@ from __future__ import annotations
 import json
 import sys
 
-import pytest
-
-import kernel_design_call
 import kernel_read_first_phase as phase
 import kernel_request_budget as krb
 from kernel_request_budget import FREE_STAGE, HARD_MAX_REQUEST_BYTES, apply_budget
 
 BLOCKED = "required_request_sections_exceed_max_request_bytes"
+NOTE_PREFIX = "[CLAUSE NOTES] "
+
+
+def _note(text):
+    return {"role": "user", "content": NOTE_PREFIX + text}
 
 
 def _webhook_sized_repo(root):
@@ -47,7 +49,7 @@ def _turn_one(block):
         {"role": "system", "content": "s" * 14_000},
         {"role": "user", "content": "Task: " + "issue text " * 300},
         {"role": "user", "content": block},
-        {"role": "user", "content": "[DESIGN NOTES] " + "clause prose " * 850},   # ~11 KB, a large design note
+        {"role": "user", "content": NOTE_PREFIX + "clause prose " * 850},   # ~11 KB, a large note
     ]}
 
 
@@ -83,8 +85,8 @@ def test_uncapped_block_reproduces_the_rf3_block(tmp_path, monkeypatch):
 
 
 def _live_turn_one(block, note_bytes=15_000):
-    """Live 12-02 shape: read-first block + design note + 19.3 KB tools + evidence section."""
-    note = kernel_design_call.message("clause prose " * (note_bytes // 13))
+    """Live 12-02 shape: read-first block + note + 19.3 KB tools + evidence section."""
+    note = _note("clause prose " * (note_bytes // 13))
     return {"model": "m", "max_tokens": 24_000, "tools": _tools(), "messages": [
         {"role": "system", "content": "s" * 14_000},
         {"role": "user", "content": "Task: " + "issue text " * 300},
@@ -124,19 +126,7 @@ def test_live_turn_one_degrades_read_first_instead_of_blocking(tmp_path):
     kept = [m for m in body["messages"] if str(m.get("content", "")).startswith(phase.MARKER)]
     assert len(kept) == 1 and len(kept[0]["content"]) < len(block)
     assert any(kind == "request_budget_degraded" for kind, _ in events)
-    assert any(str(m.get("content", "")).startswith(kernel_design_call.NOTE_PREFIX) for m in body["messages"])
-
-
-def test_design_note_dropped_when_smallest_rung_is_not_enough(tmp_path):
-    block = _live_block(tmp_path)
-    body = _live_turn_one(block, note_bytes=15_000)
-    body["messages"].append({"role": "user", "content": "[EVIDENCE PIN 2] " + "e" * 24_000})
-    decision, _ = _apply(body)
-    assert decision.reason != "budget_exceeded"
-    assert "degraded:design_note" in decision.dropped_sections
-    assert not any(str(m.get("content", "")).startswith(kernel_design_call.NOTE_PREFIX)
-                   for m in body["messages"])
-    assert decision.after_request_bytes <= HARD_MAX_REQUEST_BYTES
+    assert any(str(m.get("content", "")).startswith(NOTE_PREFIX) for m in body["messages"])
 
 
 def test_still_blocks_when_nothing_helps(tmp_path):
@@ -159,7 +149,7 @@ def test_tools_form_turn_one_shrinks_injected_reads_instead_of_blocking(tmp_path
     messages = [{"role": "system", "content": "s" * 14_000},
                 {"role": "user", "content": "Task: " + "issue text " * 300}]
     phase.insert(messages, built)
-    messages += [kernel_design_call.message("clause prose " * 1_150),
+    messages += [_note("clause prose " * 1_150),
                  {"role": "user", "content": "[EVIDENCE PIN] " + "e" * 6_000}]
     body = {"model": "m", "max_tokens": 24_000, "tools": _tools(), "messages": messages}
     assert krb._wire_bytes(body) > HARD_MAX_REQUEST_BYTES
@@ -170,7 +160,7 @@ def test_tools_form_turn_one_shrinks_injected_reads_instead_of_blocking(tmp_path
     tool_rows = [m for m in body["messages"] if m.get("role") == "tool"]
     assert len(tool_rows) == calls                       # shrunk, never dropped
     assert any(kind == "request_budget_degraded" and f.get("degrader") == "read_first" for kind, f in events)
-    assert any(str(m.get("content", "")).startswith(kernel_design_call.NOTE_PREFIX) for m in body["messages"])
+    assert any(str(m.get("content", "")).startswith(NOTE_PREFIX) for m in body["messages"])
 
 
 def test_largest_message_degrades_first(monkeypatch):

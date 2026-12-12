@@ -33,6 +33,20 @@ RETIRED_SWITCHES = {
     "STATEFRAME_SPEC_OBLIGATIONS": "removed: the independent witnesses replaced the spec-obligation done gate",
     "STATEFRAME_CONVERGENCE_OBSERVER": "removed: the repeated-evidence observer never showed a measurable gain",
     "STATEFRAME_CONVERGENCE_OBSERVER_N": "removed with STATEFRAME_CONVERGENCE_OBSERVER",
+    # Before 0.12.10 these could be set in an operator profile or its process environment.
+    "STATEFRAME_DESIGN_CALL": "removed: the pre-solve design call was retired",
+    "STATEFRAME_DESIGN_CALL_PROMPT": "removed with the pre-solve design call",
+    "STATEFRAME_JIT_CLAUSES": "removed: the first-write clause hint was retired",
+    "STATEFRAME_JIT_CLAUSES_BYTES": "removed with the first-write clause hint",
+    "STATEFRAME_JIT_CLAUSES_TIMING": "removed with the first-write clause hint",
+    "STATEFRAME_JIT_COVERAGE": "removed: the design-note coverage hint was retired",
+    "STATEFRAME_JIT_UNTOUCHED": "removed: the untouched-module hint was retired",
+    # Never-acting gap switches; profiles and environments from before 0.12.8 may still set them.
+    "STATEFRAME_GAPS_FAILURE_CARDS": "removed: the gap failure cards never acted",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS": "removed: the gap guidance models never acted",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "removed: the gap hypothesis guidance never acted",
+    "STATEFRAME_GAPS_NAVIGATION": "removed: the gap navigation never acted",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE": "removed: the gap surface coverage never acted",
 }
 RETIRED_TABLE_NAME = "RETIRED_SWITCHES"
 

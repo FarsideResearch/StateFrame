@@ -22,6 +22,12 @@ from fixtures.process_signals import (
     signal_run_owned,
     signal_run_verified,
 )
+from tools.adjacent_release import (
+    ADJACENT_RELEASE,
+    PROFILE_PATH,
+    SWITCH_REGISTRY,
+    write_shared_profile,
+)
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
@@ -31,16 +37,7 @@ from stateframe.scripted_endpoint import Script, serve
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
 PUBLIC = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
-PROFILE = Path("src/stateframe/profiles/r2hc3.json")
-REGISTRY = Path("src/stateframe/engine/switch-registry.json")
 SOURCE_EVIDENCE = "STATEFRAME_HERO_SOURCE_EVIDENCE"
-RETIRED_GAPS = {
-    "STATEFRAME_GAPS_FAILURE_CARDS": "on",
-    "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
-    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
-    "STATEFRAME_GAPS_NAVIGATION": "on",
-    "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
-}
 SWITCH = "STATEFRAME_REPORT_CHRONOLOGY"
 HEADER = "[REPORT CHRONOLOGY]"
 REPORT = (
@@ -49,8 +46,11 @@ REPORT = (
 )
 DRIVER = """
 import secrets, sys
+from pathlib import Path
 from types import SimpleNamespace
 from stateframe import cli, profiles, runner
+
+assert Path(cli.__file__).resolve().is_relative_to(Path.cwd() / "src")
 
 if sys.argv[1] == 'ordinary':
     # Discovery has no starting file hint and uses the ordinary prompt.
@@ -75,6 +75,8 @@ from types import SimpleNamespace
 import kernel_request_reprepare as reprepare
 import kernel_request_source_window as source_window
 from kernel_request_evidence_closure import source_revision
+
+assert Path(reprepare.__file__).resolve().is_relative_to(Path.cwd() / "src")
 
 root = Path(sys.argv[1]).resolve()
 root.mkdir(parents=True, exist_ok=True)
@@ -251,22 +253,6 @@ def _exercise(tree, work, *, switch=None, report=REPORT, view="operational", res
         server.server_close()
 
 
-def _shared_profile(base, published, path):
-    profile = json.loads((base / PROFILE).read_bytes())
-    switches = profile["switches"]
-    historical = set(json.loads((base / REGISTRY).read_bytes())["switches"])
-    assert SOURCE_EVIDENCE not in historical and SOURCE_EVIDENCE not in switches
-    for tree in (published, ROOT):
-        registry = set(json.loads((tree / REGISTRY).read_bytes())["switches"])
-        retired = switches.keys() & (historical - registry)
-        assert {name: switches[name] for name in retired} == RETIRED_GAPS
-        assert SOURCE_EVIDENCE in registry
-    for name in RETIRED_GAPS:
-        del switches[name]
-    path.write_text(json.dumps(profile), encoding="utf-8")
-    return path
-
-
 def _files(root):
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*.py")}
 
@@ -302,13 +288,22 @@ def _assert_request_bytes(expected, actual, label):
         assert reference == observed, f"{label}, request {number}: {first_difference(reference, observed)}"
 
 
-def _assert_parity(base, published, work, **settings):
-    shared = _shared_profile(base, published, work / "shared-profile.json")
+def _assert_parity(base, published, adjacent, work, **settings):
+    trees = (published, adjacent, ROOT)
+    assert SOURCE_EVIDENCE not in json.loads((base / SWITCH_REGISTRY).read_bytes())["switches"]
+    assert SOURCE_EVIDENCE not in json.loads((base / PROFILE_PATH).read_bytes())["switches"]
+    for tree in trees:
+        assert SOURCE_EVIDENCE in json.loads((tree / SWITCH_REGISTRY).read_bytes())["switches"]
+    shared = write_shared_profile(base, work / "shared-profile.json", *trees)
     traces, effects = {}, {}
     repaired = settings.get("resume") == "checkpoint"
     for label, tree, switch, profile in (
-        ("historical", base, None, base / PROFILE), ("historical-shared", base, None, shared),
-        ("published", published, None, shared), ("unset", ROOT, None, shared),
+        ("historical", base, None, base / PROFILE_PATH),
+        ("historical-shared", base, None, shared),
+        ("published", published, None, shared),
+        ("adjacent-unset", adjacent, None, shared),
+        ("adjacent-false", adjacent, "false", shared),
+        ("unset", ROOT, None, shared),
         ("false", ROOT, "false", shared),
     ):
         traces[label] = _exercise(tree, work, switch=switch, profile=profile,
@@ -317,10 +312,13 @@ def _assert_parity(base, published, work, **settings):
 
     _assert_request_bytes(traces["historical"], traces["historical-shared"], "0.9.9 original/shared profile")
     projected = [expected_current_request(body, REPORT) for body in traces["published"]]
-    _assert_request_bytes(projected, traces["unset"], "0.12.8/current shared profile")
-    _assert_request_bytes(traces["unset"], traces["false"], "current unset/explicit false")
+    _assert_request_bytes(projected, traces["adjacent-unset"], "0.12.8/0.12.9 shared profile")
+    _assert_request_bytes(traces["adjacent-unset"], traces["adjacent-false"], "0.12.9 unset/explicit false")
+    _assert_request_bytes(traces["adjacent-unset"], traces["unset"], "0.12.9/0.12.10 shared profile")
+    _assert_request_bytes(traces["unset"], traces["false"], "0.12.10 unset/explicit false")
     assert effects["historical"] == effects["historical-shared"]
-    assert effects["published"] == effects["unset"] == effects["false"]
+    for label in ("adjacent-unset", "adjacent-false", "unset", "false"):
+        assert effects[label] == effects["published"], label
     return traces
 
 
@@ -328,24 +326,51 @@ def _assert_parity(base, published, work, **settings):
 def test_r001_bug_told_out_off_request_bytes_match_pinned_099(tmp_path, tmp_path_factory, view, resume):
     base = pinned_tree(BASE, tmp_path_factory)
     published = pinned_tree(PUBLIC, tmp_path_factory)
-    _assert_parity(base, published, tmp_path, view=view, resume=resume)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    _assert_parity(base, published, adjacent, tmp_path, view=view, resume=resume)
 
 
 def test_r001_bug_told_out_off_requalification_bytes_match_pinned_099(
         tmp_path, tmp_path_factory):
     base = pinned_tree(BASE, tmp_path_factory)
     published = pinned_tree(PUBLIC, tmp_path_factory)
+    adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     requalified = _source_requalification_wire(base, tmp_path / "pinned-requalification")
     assert _source_requalification_wire(published, tmp_path / "published-requalification") == requalified
+    assert _source_requalification_wire(adjacent, tmp_path / "adjacent-requalification") == requalified
     assert _source_requalification_wire(ROOT, tmp_path / "current-requalification") == requalified
     requalified_body = json.loads(requalified)
     assert requalified_body["messages"][0]["content"].endswith(
         "Coverage: lines 1-1, columns 0-0; current bytes are delivered for this range.")
     assert "x = 1\n" in requalified_body["messages"][0]["content"]
 
-    traces = _assert_parity(base, published, tmp_path, capacity_limit=32768, first_only=True)
+    traces = _assert_parity(base, published, adjacent, tmp_path, capacity_limit=32768, first_only=True)
     for trace in traces.values():
         assert len(trace) == 2 and trace[0] != trace[1]
+
+
+@pytest.mark.parametrize(("view", "resume"), [("ordinary", "replay"), ("operational", "checkpoint")])
+def test_r001_bug_told_out_off_request_bytes_match_default(tmp_path, view, resume):
+    comparison = {"view": view, "resume": resume}
+    expected = _exercise(ROOT, tmp_path / "default", receipt="unset", **comparison)
+    observed = _exercise(ROOT, tmp_path / "false", receipt="false", switch="false", **comparison)
+    _assert_request_bytes(expected, observed, "0.12.10 shipped profile unset/explicit false")
+    assert _effects(tmp_path / "default/unset", repaired=resume == "checkpoint") == _effects(
+        tmp_path / "false/false", repaired=resume == "checkpoint")
+
+
+def test_r001_bug_told_out_off_requalification_bytes_match_default(tmp_path):
+    requalified = _source_requalification_wire(ROOT, tmp_path / "default-requalification")
+    assert _source_requalification_wire(ROOT, tmp_path / "again-requalification") == requalified
+    requalified_body = json.loads(requalified)
+    assert requalified_body["messages"][0]["content"].endswith(
+        "Coverage: lines 1-1, columns 0-0; current bytes are delivered for this range.")
+    assert "x = 1\n" in requalified_body["messages"][0]["content"]
+
+    settings = {"capacity_limit": 32768, "first_only": True}
+    expected = _exercise(ROOT, tmp_path / "default-capacity", **settings)
+    assert len(expected) == 2 and expected[0] != expected[1]
+    assert _exercise(ROOT, tmp_path / "false-capacity", switch="false", **settings) == expected
 
 
 def test_r001_bug_told_out_switch_defaults_off(monkeypatch):

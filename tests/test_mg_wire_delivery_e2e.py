@@ -16,7 +16,7 @@ from _stateframe_home import isolated_stateframe_home
 from engine_run import run_monitored
 from probes import react_repair
 from stateframe.scripted_endpoint import Script, make_handler
-from test_jit_wire_delivery_e2e import _scripted_design, scripted_http_server
+from test_jit_wire_delivery_e2e import scripted_http_server
 from tools.compare_no_mcp_requests import write_launcher
 from tools.pinned_tree import pinned_tree
 
@@ -89,13 +89,12 @@ def _project(tmp_path: Path) -> Path:
 
 
 def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-           *, package_root: Path = ROOT / "src", replay: bool = False, design_note: str = "",
+           *, package_root: Path = ROOT / "src", replay: bool = False,
            prompt_budget: int | None = None, task: str = TASK, actions: list[dict] | None = None,
            cli_scope: tuple[str, ...] = ()):
     document = json.loads((package_root / "stateframe/profiles/r2hc3.json").read_text())
     document["switches"].update({
         "STATEFRAME_AUTO_VERIFY": "on",
-        "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",
         "STATEFRAME_BEHAVIOR_WITNESS": "off",
@@ -120,11 +119,8 @@ def _drive(tmp_path: Path, repo: Path, switches: dict[str, str], monkeypatch: py
               new_str="return self.entries[key]"),
         _step("done", summary="Fixed the batch result."),
     ]
-    if design_note:
-        script, handler, _ = _scripted_design(design_note, steps=steps)
-    else:
-        script = Script({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": steps})
-        handler = make_handler(script)
+    script = Script({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": steps})
+    handler = make_handler(script)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("STATEFRAME_HOME", str(home / ".stateframe"))
@@ -225,7 +221,7 @@ def pytest_runtest_logreport(report):
     assert marker in sent and evidence in sent, "the compacted pytest request lost the invariant"
 
 
-def test_micrograph_and_jit_survive_guaranteed_floor_recovery(tmp_path, monkeypatch):
+def test_micrograph_survives_guaranteed_floor_recovery(tmp_path, monkeypatch):
     package_root = tmp_path / "patched-src"
     shutil.copytree(ROOT / "src/stateframe", package_root / "stateframe",
                     ignore=shutil.ignore_patterns("__pycache__"))
@@ -244,17 +240,13 @@ def _prepare_live(capture, runtime, body, **kwargs):
         capture.journal.emit("test_carried_pass", request_id=capture.request_id,
                              carried=carried, recovery=kwargs.get("recovery"),
                              attached=len(runtime._mg_slot_state.attached), dispatch=False)
-    if carried and "[CLAUSES FOR pkg/store.py]" in carried and kwargs.get("recovery") == "normal":
+    if carried and kwargs.get("recovery") == "normal":
         raise FloorRequired("test recovery after carrying host content")
     return _original_prepare_live(capture, runtime, body, **kwargs)
 """)
     bodies, events = _drive(tmp_path, _project(tmp_path), {
         "STATEFRAME_MG_INVARIANT": "on",
-        "STATEFRAME_DESIGN_CALL": "on",
-        "STATEFRAME_JIT_CLAUSES": "on",
-        "STATEFRAME_JIT_CLAUSES_TIMING": "after",
-    }, monkeypatch, package_root=package_root,
-        design_note="Clause 1: `pkg/store.py` must preserve the entries mapping on commit.")
+    }, monkeypatch, package_root=package_root)
 
     assert not any("SOURCE_SNAPSHOT_UNSTABLE" in json.dumps(event) for event in events)
     recovery, = [row for row in events if row.get("kind") == "guaranteed_floor_recovery"
@@ -266,15 +258,12 @@ def _prepare_live(capture, runtime, body, **kwargs):
     assert first["carried"] == second["carried"]
     assert first["attached"] == second["attached"] == 0
     sent, = [raw for raw in bodies if b"[INVARIANT FOR pkg/store.py]" in raw]
-    assert b"[CLAUSES FOR pkg/store.py]" in sent
     submitted, = [row for row in events if row.get("kind") == "request_submitted"
                   and row["request_id"] == request_id]
-    for name in ("mg_slot", "jit_clauses"):
-        delivered, = [row for row in events if row.get("kind") == f"{name}_delivered"
-                      and row["request_id"] == request_id]
-        assert events.index(delivered) > events.index(recovery)
-        if name == "mg_slot":
-            assert events.index(delivered) > events.index(submitted)
+    delivered, = [row for row in events if row.get("kind") == "mg_slot_delivered"
+                  and row["request_id"] == request_id]
+    assert events.index(delivered) > events.index(recovery)
+    assert events.index(delivered) > events.index(submitted)
 
 
 @pytest.fixture(scope="module")

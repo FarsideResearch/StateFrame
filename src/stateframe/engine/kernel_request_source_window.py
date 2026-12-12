@@ -2990,6 +2990,20 @@ def bound_runtime_sources(
             setattr(runtime, "_request_source_closure", closure_plan)
             return {"changed": False, "windowed": 0, "paths": (),
                     "deferred_paths": (), "closure": closure_plan}
+        from kernel_empty_tree import TARGETLESS, is_empty_tree_row
+        if target is None and root is not None and is_empty_tree_row(row):
+            # New work in an empty tree: no source to window, but writes stay admitted.
+            closure_plan = build_source_closure(Path(root), (), _ticket_text(runtime)).as_dict()
+            closure_plan["targetless"] = TARGETLESS
+            closure_plan["workspace_authorization"] = {
+                "scope": str(getattr(runtime, "workspace_scope", root)),
+                "generation": str(getattr(runtime, "workspace_revision",
+                                           getattr(runtime, "product_revision", "0"))),
+            }
+            closure_plan["deferred_paths"] = []
+            setattr(runtime, "_request_source_closure", closure_plan)
+            return {"changed": False, "windowed": 0, "paths": (),
+                    "deferred_paths": (), "closure": closure_plan}
         return {"changed": False, "windowed": 0, "paths": ()}
     try:
         _public_path(path)

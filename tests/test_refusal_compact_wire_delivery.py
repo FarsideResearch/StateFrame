@@ -99,8 +99,6 @@ def test_next_solver_request_contains_the_refusal_explanation(tmp_path: Path) ->
     profile = _profile(tmp_path)
     document = json.loads(profile.read_text())
     document["switches"].update({
-        "STATEFRAME_DESIGN_CALL": "off",
-        "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLEARING_LINES": "off",
     })
     profile.write_text(json.dumps(document))

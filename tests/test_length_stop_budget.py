@@ -73,7 +73,7 @@ def test_other_replies_do_not_start_a_streak(on, response):
     assert lsb.response_source(_capture(), response) is None
 
 
-@pytest.mark.parametrize("kind", ["decide2", "design_call", "self_plan", None])
+@pytest.mark.parametrize("kind", ["decide2", "self_plan", None])
 def test_side_calls_never_count(on, kind):
     assert lsb.response_source(_capture(kind=kind), _response()) is None
 
