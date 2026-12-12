@@ -646,7 +646,13 @@ class KernelBolt:
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and n.lineno <= line <= n.end_lineno
             ]
-        except (SyntaxError, RecursionError, ValueError):
+        except (SyntaxError, RecursionError, ValueError) as exc:
+            emit_reason(
+                "fallback", "bolt:sure_target_unparsed", "bolt",
+                "failure frame was not bound to a target definition",
+                "the declared product target could not be parsed",
+                journal=False, dropped=builtin_exception_name(exc),
+            )
             return None
         return definitions[0].name if len(definitions) == 1 else None
 

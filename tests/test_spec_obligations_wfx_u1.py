@@ -120,7 +120,7 @@ def test_live_witness_author_uses_decide2_contract_and_journals_request(
     try:
         runtime = SimpleNamespace(journal=journal)
         ledger = react_repair._initialize_spec_obligations(
-            {"msg": task_text}, repo, runtime, provider, enabled=True,
+            {"msg": task_text}, repo, runtime, provider,
         )
         extracted = getattr(runtime, "_spec_obligations_extracted", ())
         obligations = react_repair._spec_obligations_from_ledger(ledger, extracted)

@@ -47,14 +47,15 @@ def test_wave4_matches_legacy_admission_errors(tmp_path, monkeypatch, case, oper
     component_inode = component.stat().st_ino
     aside = tmp_path / "removed"
 
-    def ignored(name, is_dir):
+    def ignored(name, is_dir, parent=""):
         # The nested parent has already listed component, but the walk has yet to enter it.
         if is_dir and name == component.name:
+            assert parent == component.parent.name
             if case == "removed-directory":
                 component.rename(aside)
             elif case == "permissions-changed":
                 component.chmod(0)
-        return real_ignored(name, is_dir)
+        return real_ignored(name, is_dir, parent)
 
     def scandir(path):
         matches = (os.fstat(path).st_ino == component_inode if isinstance(path, int)
@@ -100,6 +101,7 @@ def test_wave4_matches_legacy_admission_errors(tmp_path, monkeypatch, case, oper
     if operation == "scan":
         reason = f"cannot scan repository directory {victim}: {os.strerror(error_number)}"
         assert legacy == ("refused", reason, ["ignored.pyc"])
+        assert observe(True) == legacy
     elif operation == "read":
         reason = (f"cannot read repository file {victim}: "
                   f"[Errno {error_number}] {os.strerror(error_number)}: '{victim}'")
@@ -176,7 +178,7 @@ def test_eager_copy_checks_space_before_writing_streamed_bytes(tmp_path, monkeyp
     source = tmp_path / "source"
     source.mkdir()
     with (source / "large.bin").open("wb") as stream:
-        stream.truncate((65 << 20))
+        stream.truncate(65 << 20)
     destination = tmp_path / "run" / "workspace"
     monkeypatch.setattr(workcopy, "_reflink",
                         lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "clone unavailable")))

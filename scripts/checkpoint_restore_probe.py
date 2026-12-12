@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+from stateframe import profiles
 from stateframe.replay_tape import normalized_digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,7 +124,7 @@ def disk_bytes(folder: Path) -> tuple[int, int]:
 
 
 def capture(case: Path, point: int, steps: int, checkpoints: bool,
-            step_kind: str = "edit", checkpoint_every: int | None = None
+            step_kind: str = "edit", checkpoint_every: int | None = None, *, profile: str | None = None
             ) -> tuple[Path, bytes, dict, subprocess.Popen[str], str]:
     repo = case / "repo"
     shutil.copytree(FIXTURES / "simple_repo", repo, symlinks=True)
@@ -132,8 +133,14 @@ def capture(case: Path, point: int, steps: int, checkpoints: bool,
             "".join(f"probe step {index}\n" for index in range(1, steps - 1)))
     run = case / "run"
     script = case / "original.script.json"
-    script.write_text(json.dumps({"model": "scripted", "steps": script_steps(steps, step_kind),
-                                  "tokenize": {"mode": "ok"}}))
+    script_data = {"model": "scripted", "steps": script_steps(steps, step_kind),
+                   "tokenize": {"mode": "ok"}}
+    profile_args = []
+    if profile is not None:
+        profile_args = ["--profile", profile]
+        if context_tokens := profiles.load(profile).get("STATEFRAME_CONTEXT_TOKENS"):
+            script_data["slots"] = [int(context_tokens)]
+    script.write_text(json.dumps(script_data))
     task = ("Read the probe file, create probe_complete.txt, and verify it"
             if step_kind == "read" else "Create the requested files and verify them")
     marker = case / "paused"
@@ -143,6 +150,7 @@ def capture(case: Path, point: int, steps: int, checkpoints: bool,
         endpoint, url = start_endpoint(script, marker=marker, pause_at=point)
         env = child_env(checkpoints, checkpoint_every)
         runner = subprocess.Popen([PYTHON, "-m", "stateframe", "run", "--repo", str(repo),
+                                   *profile_args,
                                    "--task", task, "--endpoint", url,
                                    "--model", "scripted", "--run-dir", str(run), "--test-python", PYTHON,
                                    "--test-cmd", "python -m unittest discover -s tests -q",

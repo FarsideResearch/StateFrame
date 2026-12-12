@@ -1,6 +1,7 @@
 import json
 import pickle
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 
 import kernel_named_layer_coverage as layers
 from kernel_coverage_reminders import compact_state
+from kernel_file_digest_memo import RACY_NS
 from kernel_stateframe_notice_dedup import (
     prepare_with_commit,
     render_coverage_notice,
@@ -157,6 +159,61 @@ def test_current_rows_recheck_source_availability_and_proof_inputs(tmp_path, mon
     verify(confidence="UNKNOWN", evidence="unbound")
     ticket = "Update `real.fetch`."
     verify(confidence="confident", diff=False)
+
+
+@pytest.mark.parametrize("reuse_rows", [False, True])
+def test_coverage_observes_new_modules_within_one_directory_tick(tmp_path, monkeypatch, pilot, reuse_rows):
+    pilot.enabled = lambda: reuse_rows
+    stamp = layers._directory_stamp(tmp_path)
+    assert stamp is not None
+    monkeypatch.setattr(layers, "_directory_stamp", lambda path: stamp)
+    monkeypatch.setattr(time, "time_ns", lambda: stamp[3])
+    cache = layers.CoverageFileCache()
+    assert not cache.lookup(tmp_path)
+
+    (tmp_path / "real.py").write_text("def fetch(): pass\n")
+    snapshot = layers.snapshot_workspace(tmp_path)
+    with layers.use_file_cache(tmp_path, cache):
+        report = layers.build_report("Update `real.fetch`.", tmp_path, start_snapshot=snapshot,
+                                     current_snapshot=snapshot)
+    row, = report["rows"]
+    assert row["confidence"] == "confident"
+    assert row["files"] == ["real.py"]
+
+    # A regular file replaced by a link retains its name but loses its binding.
+    real = tmp_path / "real.py"
+    real.unlink()
+    real.symlink_to("missing.py")
+    assert not cache.lookup(tmp_path)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_coverage_rechecks_recent_directory_before_trusting_old_stamp(tmp_path, monkeypatch, changed):
+    assert layers.RACY_NS == RACY_NS == 2_000_000_000
+    (tmp_path / "first.py").touch()
+    stamp = layers._directory_stamp(tmp_path)
+    assert stamp is not None
+    monkeypatch.setattr(layers, "_directory_stamp", lambda path: stamp)
+    now = max(stamp[2:])
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    cache = layers.CoverageFileCache()
+    recent = cache.lookup(tmp_path)
+    assert tuple(recent) == ("first.py",)
+    if changed:
+        (tmp_path / "second.py").touch()
+    now += RACY_NS + 1
+    settled = cache.lookup(tmp_path)
+    if changed:
+        assert tuple(settled) == ("first.py", "second.py")
+    else:
+        assert settled is recent
+
+    def unexpected_scan(path):
+        pytest.fail("Settled directories only need a stamp check")
+
+    with monkeypatch.context() as check:
+        check.setattr(layers.os, "scandir", unexpected_scan)
+        assert cache.lookup(tmp_path) is settled
 
 
 def test_cached_coverage_rechecks_all_sources_after_the_last_read(tmp_path, monkeypatch, pilot):

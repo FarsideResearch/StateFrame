@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +55,7 @@ def test_fake_separates_pending_verdicts_from_proactive_delivery():
 
 
 def _drive(tmp_path, repo, source, outcomes, *, mode="on", shed=False, allocator="off",
-           profile_source=None):
+           profile_source=None, front_door=True):
     package_root = tmp_path / "engine"
     engine = package_root / "stateframe" / "engine"
     shutil.copytree(source / "src" / "stateframe", package_root / "stateframe",
@@ -76,7 +75,7 @@ def _install_test_witness_producer():
     fake = ModuleType("test_witness_execution_producer")
     sys.modules[fake.__name__] = fake
     exec({FAKE.read_text()!r}, vars(fake))
-    assert producer.mode() == {mode!r}
+    assert producer.mode() == {(mode or 'off')!r}
     producer.reds_are_current = lambda runtime: True
     producer.pending_product_reds = fake.pending_product_reds
     producer.mark_delivered = fake.mark_delivered
@@ -89,6 +88,9 @@ def build_qualified_request(capture, runtime, body, **options):
     if capture.step == 1 and not hasattr(runtime, "_test_witness_verdicts"):
         runtime._test_witness_verdicts = tuple(
             _test_witness_producer.WitnessVerdict(*row) for row in {verdicts!r})
+        capture.journal.emit("test_witness_seeded",
+                             receipts=[row.receipt_id for row in runtime._test_witness_verdicts],
+                             dispatch=False)
     return _real_build_qualified_request(capture, runtime, body, **options)
 """)
     if shed:
@@ -128,11 +130,23 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     })
     # 02c6b32b shipped execution off, and 9cfb6e0c enabled the decoupled rail.
     document["switches"].update({
-        "STATEFRAME_WITNESS_EXECUTION": mode,
         "STATEFRAME_WITNESS_DECOUPLED": "off",
         "STATEFRAME_DECOMP_ATOMS": "off",
         "STATEFRAME_DONE_DEFERRAL": "off",
     })
+    execution = "STATEFRAME_WITNESS_EXECUTION"
+    if mode == "on":
+        document["switches"][execution] = "on"
+    elif mode == "off":
+        document["switches"].pop(execution, None)
+    elif profile_source is not None:
+        # Match the older profile except for the setting whose shipped default we exercise.
+        shipped = json.loads((source / "src/stateframe/profiles/r2hc3.json").read_text())["switches"]
+        document["switches"].pop(execution, None)
+        if execution in shipped:
+            document["switches"][execution] = shipped[execution]
+    if not front_door:
+        document["switches"]["STATEFRAME_DETREASON_FRONT_DOOR"] = "off"
     if source == ROOT:
         # This fixture replaces the witness producer and exercises its wire contract.
         document["switches"]["STATEFRAME_VISIBLE_NO_BREAK"] = "off"
@@ -152,6 +166,8 @@ def finalize_frame_candidate(runtime, capture, body, **options):
     environment.update(PYTHONPATH=str(package_root), PYTHONDONTWRITEBYTECODE="1",
                        PYTHONHASHSEED="0", STATEFRAME_HOME=str(tmp_path / "state-home"))
     environment["STATEFRAME_REQUIRED_TEST_LEDGER"] = "off"
+    if mode == "off":
+        environment[execution] = "off"
     run = tmp_path / "run"
     with scripted_http_server(make_handler(script)) as server:
         result = run_monitored(
@@ -247,18 +263,19 @@ def test_partial_red_sheds_and_retries_on_next_wire(tmp_path):
 
 def test_witness_execution_off_preserves_base_wire(tmp_path, tmp_path_factory):
     repo = _repo(tmp_path)
-    base_dir, off_dir = tmp_path / "base", tmp_path / "off"
-    base_dir.mkdir()
-    off_dir.mkdir()
     reference = pinned_tree(BASE, tmp_path_factory)
-    with ThreadPoolExecutor(max_workers=2) as runs:
-        base_run = runs.submit(_drive, base_dir, repo, reference, (), mode="off")
-        off_run = runs.submit(_drive, off_dir, repo, ROOT, ("product_red",), mode="off",
-                              profile_source=reference)
-        base, _ = base_run.result()
-        off, events = off_run.result()
-    # The base tree predates the truthful green-candidate wording: only that sentence may differ.
+    # Match the profiles with the independent front-door notice disabled.
+    # 62fb5c54 changed its wording; the historical green claim still has its exact guard.
+    base, _ = _drive(tmp_path / "base", repo, reference, (), mode=None, front_door=False)
+    default, default_events = _drive(tmp_path / "default", repo, ROOT, ("product_red",),
+                                     mode=None, profile_source=reference, front_door=False)
+    off, off_events = _drive(tmp_path / "off", repo, ROOT, ("product_red",), mode="off",
+                             profile_source=reference, front_door=False)
+    assert off == default
     assert off == rewrite_reference_wires(base, off)
-    assert not _events(events, "witness_red_delivered")
-    assert not _events(events, "witness_red_shed")
-    assert not _events(events, "test_witness_marked")
+    for events in (default_events, off_events):
+        seeded, = _events(events, "test_witness_seeded")
+        assert seeded["receipts"] == ["receipt-0"]
+        assert not _events(events, "witness_red_delivered")
+        assert not _events(events, "witness_red_shed")
+        assert not _events(events, "test_witness_marked")

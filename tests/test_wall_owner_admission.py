@@ -21,6 +21,18 @@ from test_byte_wall_no_stop import (
 )
 
 
+def _resume_args(args):
+    """Resume reuses the run's recorded settings and takes no --profile."""
+    out, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--profile":
+            skip = True
+        else:
+            out.append(arg)
+    return out
+
 def test_over_cap_read_quote_requires_exact_revision_and_keeps_other_replies():
     raw = ("value = " + repr("λ" * 3000) + "\n").encode()
     snapshot, _ = _native_read(raw)
@@ -59,10 +71,10 @@ PATHS = tuple(f"module_{index}.py" for index in range(3))
 READ_PAGE = re.compile(r"read\(([^\n)]*)\)")
 
 
-def _source(label: str) -> str:
+def _source(label: str, lines: int = 1200) -> str:
     return "".join(
         f"VALUE_{line:04d} = {line}  # {label} " + "x" * 112 + "\n"
-        for line in range(1, 1201)
+        for line in range(1, lines + 1)
     )
 
 
@@ -228,11 +240,11 @@ def test_degraded_required_page_keeps_an_executable_deferred_receipt(tmp_path):
 
 
 def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: bool,
-         frame_ceiling: int | None = None):
+         frame_ceiling: int | None = None, lines: int = 1200):
     repo = tmp_path / "repo"
     repo.mkdir()
     for index, path in enumerate(PATHS):
-        (repo / path).write_text(_source(f"page-{index}"), encoding="utf-8")
+        (repo / path).write_text(_source(f"page-{index}", lines), encoding="utf-8")
 
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("STATEFRAME_", "REACT_"))}
@@ -257,11 +269,14 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
         DONE,
     ]
     provider = Provider(steps, -1 if interrupt_at is None else interrupt_at, exact=True)
+    # The mock slot must reflect the configured context at final wire allocation.
+    if context_tokens := env.get("STATEFRAME_CONTEXT_TOKENS"):
+        provider.slots = [int(context_tokens)]
     server = _serve(provider, dense_tokens=False)
     endpoint = f"http://127.0.0.1:{server.server_port}/v1"
     run = tmp_path / "run"
-    common = ["--profile", "r2hc3", "--endpoint", endpoint, "--quiet", "--json"]
-    profile_args = []
+    common = ["--endpoint", endpoint, "--quiet", "--json"]
+    profile_args = ["--profile", "r2hc3"]
     if frame_ceiling is not None:
         profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
         profile["switches"]["STATEFRAME_CEILING"] = str(frame_ceiling)
@@ -277,7 +292,7 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
         if interrupt_at is not None:
             _interrupt(command, env, run, provider, timeout=timeout)
             command = [sys.executable, "-m", "stateframe", "resume", str(run),
-                       "--keep-checkpoints", *common]
+                       "--keep-checkpoints", *_resume_args(common)]
         output, error = _complete(command, env, run, timeout=timeout)
     finally:
         server.shutdown()
@@ -290,16 +305,20 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
 
 
 @pytest.mark.host_sandbox
-@pytest.mark.parametrize(("frame_ceiling", "expected_cap"), [(None, 40_000), (52_000, 49_000)],
+@pytest.mark.parametrize(("frame_ceiling", "expected_cap", "lines"),
+                         [(None, 40_000, 1200), (52_000, 49_000, 1500)],
                          ids=["profile-frame-ceiling", "requested-prompt-ceiling"])
-def test_default_owner_refuses_oversized_whole_source_before_dispatch(tmp_path, frame_ceiling, expected_cap):
+def test_default_owner_refuses_oversized_whole_source_before_dispatch(
+        tmp_path, frame_ceiling, expected_cap, lines):
+    # Each file alone must exceed the cap (1500 lines is over 49k tokens), or the engine keeps
+    # the top-ranked file whole, defers the rest to the scoped index and dispatches (6ff56add).
     summary, wires, provider = _run(tmp_path, 49_000, interrupt_at=None, pageable=False,
-                                    frame_ceiling=frame_ceiling)
+                                    frame_ceiling=frame_ceiling, lines=lines)
     terminal = summary["engine_terminal"]
     assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
     proof = terminal["suspension"]["proof"]
     assert proof["mandatory_bytes"] >= sum(
-        len(_source(f"page-{index}").encode()) for index in range(len(PATHS))
+        len(_source(f"page-{index}", lines).encode()) for index in range(len(PATHS))
     )
     assert proof["measured_tokens"] > proof["token_cap"] == expected_cap
     assert not provider.requests

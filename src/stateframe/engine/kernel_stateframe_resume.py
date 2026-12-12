@@ -279,8 +279,6 @@ def _owner_snapshot(name: str, value: object) -> object | None:
 def _owner_feature_enabled(runtime: object, name: str) -> bool:
     flags = {
         "obligations": ("stateframe_host_closure_mode",),
-        STATE_KEY: ("stateframe_spec_obligations_mode",),
-        SPEC_EXTRACTION_OWNER: ("stateframe_spec_obligations_mode",),
         "requirements": ("stateframe_requirements_ledger_mode", "stateframe_requirement_alignment_mode"),
         "coordinated_ledger": ("stateframe_coordinated_change_mode", "stateframe_coordination_guidance_mode"),
         "findings": ("stateframe_history_findings_mode", "stateframe_settled_findings_mode", "stateframe_host_closure_mode", "stateframe_host_facts_mode"),

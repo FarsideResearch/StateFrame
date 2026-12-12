@@ -260,9 +260,18 @@ def isolated_command(command: list[str], root: Path, env: dict[str, str], *,
                      nproc_budget: int | None = None,
                      selected_python: str | None = None,
                      read_grants_out: list[SandboxReadGrants] | None = None,
-                     private_pid_check: bool = False) -> tuple[list[str], dict[str, str]]:
+                     private_pid_check: bool = False,
+                     workspace_copy_out: list[Path] | None = None) -> tuple[list[str], dict[str, str]]:
+    """Build the isolated argv and environment for one check.
+
+    In container mode there is no sandbox binary: `readonly_workspace=True` then runs the
+    command in a disposable copy of the workspace (see kernel_workspace_copy). The copy
+    directory is appended to `workspace_copy_out` so a caller that owns the run can remove
+    it after reaping; the launcher removes it as well.
+    """
     container = sys.platform.startswith("linux") and container_active()
     executable = None if container else backend()
+    requested_root = str(root)
     root = root.resolve()
     scratch = root / ".test-tmp"
     scratch.mkdir(exist_ok=True)
@@ -481,9 +490,51 @@ def isolated_command(command: list[str], root: Path, env: dict[str, str], *,
         command = [sys.executable, "-I", str(launcher), "--nproc-budget",
                    str(nproc_budget), *command]
     if container:
-        return command, clean
+        return _container_command(command, clean, env, root, requested_root,
+                                  readonly_workspace, workspace_copy_out)
     arguments.extend(["--chdir", str(root), "--", *command])
     return arguments, clean
+
+
+def container_environment(clean: dict[str, str], env: dict[str, str]) -> dict[str, str]:
+    """Container-mode environment: the shared scrub plus the same tool caches bwrap mounts.
+
+    Without a sandbox binary the cache directories cannot be mounted read-only; their
+    variables still point at the real paths so a HOME-relative default resolves after HOME
+    moves to the check scratch directory.
+    """
+    if __package__:
+        from .kernel_sandbox_env import readonly_cache_dirs, scrubbed_env
+    else:
+        from kernel_sandbox_env import readonly_cache_dirs, scrubbed_env
+    keep = set(clean) - {"HOME", "TMPDIR"}
+    scrubbed = scrubbed_env(clean, keep=keep, home=clean.get("HOME"), tmpdir=clean.get("TMPDIR"))
+    scrubbed.update(readonly_cache_dirs(env))
+    return scrubbed
+
+
+def _container_command(command: list[str], clean: dict[str, str], env: dict[str, str],
+                       root: Path, requested_root: str, readonly_workspace: bool,
+                       workspace_copy_out: list[Path] | None) -> tuple[list[str], dict[str, str]]:
+    """No sandbox binary: scrub the environment, and honor read-only with a disposable copy."""
+    clean = container_environment(clean, env)
+    if not readonly_workspace:
+        # Writes must land in the live root (the model's own tools): unchanged behavior.
+        return command, clean
+    if __package__:
+        from . import kernel_workspace_copy as workspace_copy
+    else:
+        import kernel_workspace_copy as workspace_copy
+    copy_dir = workspace_copy.make_copy(root)
+    tree = workspace_copy.tree_of(copy_dir)
+    roots = tuple(dict.fromkeys((str(root), requested_root, os.path.abspath(requested_root))))
+    remapped = [workspace_copy.remap(value, roots, tree) for value in command]
+    for key in ("HOME", "TMPDIR"):
+        if key in clean:
+            clean[key] = workspace_copy.remap(clean[key], roots, tree)
+    if workspace_copy_out is not None:
+        workspace_copy_out.append(copy_dir)
+    return workspace_copy.launcher_command(copy_dir, remapped), clean
 
 
 def _darwin_user_temp_dir() -> Path:

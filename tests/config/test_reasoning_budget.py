@@ -247,7 +247,7 @@ def _field_bytes(requests):
 
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("configured", [
-    "default", "solver", "design", "spec", "witness", "bind_quantity",
+    "default", "solver", "design", "spec", "bind_quantity",
     "witness_before_green", "witness_after_green",
 ])
 def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
@@ -269,13 +269,9 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
     monkeypatch.setenv("STATEFRAME_HOME", str(tmp_path / "stateframe-home"))
     before_green = configured == "witness_before_green"
     after_green = configured == "witness_after_green"
-    decoupled = before_green or after_green
-    configured_role = "witness" if decoupled else configured
+    configured_role = "witness" if before_green or after_green else configured
     budget_key = KEY if configured_role == "solver" else f"{configured_role}_reasoning_budget_tokens"
     switches = {"STATEFRAME_DESIGN_CALL": "on", "STATEFRAME_BIND_QUANTITY": "on"}
-    if not decoupled:
-        # The coupled rail still supports immediate witness authoring when forced on.
-        switches["STATEFRAME_SPEC_OBLIGATIONS"] = "on"
     profile = _profile(tmp_path / "profile.json", **switches)
     requirements = ("Return retry delays as whole milliseconds (1000 milliseconds per second).", "Reject negative delays with ValueError.")
     public_tests = (
@@ -296,7 +292,7 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
             "new_str": "def retry_delay(seconds):\n    if seconds < 0:\n"
                        "        raise ValueError('negative delay')\n    return round(seconds * 1000)",
         }})
-    if not before_green:
+    if after_green:
         steps.append({"tool": "decide2_answer", "arguments": {
             "source": public_tests.replace("1.5", "3.25").replace("1500", "3250").replace("-1", "-0.25"),
         }})
@@ -324,11 +320,11 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
     assert current_json == trace.request_json
     kinds = [_budget_request_role(body) for body in current_json]
     expected_values = default_values.copy()
-    if before_green:
+    if not after_green:
         # Extraction still sends on the shipped rail, but a red starter and a read cannot start authorship.
         del expected_values["witness"]
         assert not any(event["kind"] == "witness_authoring_started" for event in trace.events)
-    elif configured != "default":
+    if configured not in ("default", "witness_before_green"):
         expected_values[configured_role] = budget
     expected_roles = list(expected_values)
     if after_green:
@@ -367,9 +363,7 @@ def test_scripted_budget_wire_matches_base_and_keeps_solver_setting_local(
         assert actual_fields == _field_bytes(base_bytes)
 
     spec = json.loads((trace.run_dir / "spec.json").read_text())
-    if decoupled:
-        assert spec["environment"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
-        assert spec["environment"]["STATEFRAME_WITNESS_DECOUPLED"] == "on"
+    assert spec["environment"]["STATEFRAME_WITNESS_DECOUPLED"] == "on"
     records = spec["reasoning_budgets"]
     assert set(records) == REASONING_BUDGET_SETTINGS.keys()
     assert spec["reasoning_budget"] == records[KEY]
@@ -540,25 +534,6 @@ def _budget_wire_cases():
         kernel_measurement.ACTIVE_REQUEST.reset(token)
     assert "self_plan" in wire
 
-    class AdviserCapture(ReviewCapture):
-        def send(self, body, endpoint, key, **kwargs):
-            return save_case("plan_observation", body, self)
-
-    journal.task_id = "advisory"
-    actor = SimpleNamespace(journal=journal, step=1, snapshot_id="snapshot", endpoint_profile=None)
-    opportunity = kernel_stateframe_runtime._PlanObservation("Which path?", ("module.py",))
-    tools = [{"function": {"name": "read"}}]
-    with (patch.object(kernel_stateframe_runtime, "RequestCapture") as new_capture,
-          patch.object(kernel_stateframe_runtime, "_private_host_authorship"),
-          patch.object(kernel_stateframe_runtime._PlanObservation, "_source", return_value=("revision", "one line")),
-          patch("kernel_provider_dialect.capabilities_for", return_value=capabilities)):
-        adviser = AdviserCapture(journal, 1, "snapshot", call_purpose="plan_observation")
-        new_capture.return_value = adviser
-        kernel_stateframe_runtime._private_host_authorship.return_value = adviser
-        opportunity.propose(runtime, actor, {"model": "scripted", "tools": tools},
-                            "http://127.0.0.1:8080/v1", "", deadline=None)
-    assert "plan_observation" in wire
-
     with patch.object(long_horizon_protocol, "load_validated_tasks", return_value=[]):
         protocol = long_horizon_protocol.build_protocol(
             task_root=".", release="1" * 64, usable_input_tokens=32_768,
@@ -608,7 +583,7 @@ def test_budget_wire_defaults_and_solver_override(baseline_budget_wire):
 @pytest.mark.parametrize("call", [
     "design", "decide2_micro", "decide2_work", "bind_quantity", "spec", "witness",
     "public_review", "plain", "summary", "turtle", "public_identifier_slot",
-    "self_plan", "plan_observation",
+    "self_plan",
     "long_horizon",
 ])
 def test_side_overrides_only_its_wire_call(baseline_budget_wire, call):

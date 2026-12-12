@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 _MANIFEST = "parent-start.json"
 _MAX_OVERLAY_BYTES = 64 << 20
+_MAX_RECHECK_BYTES = 1 << 20
+_MAX_RECHECK_FILES = 128
 _CONTEXT_EXCLUSIONS = frozenset({"__pycache__", ".pytest_cache", ".test-tmp"})
 
 
@@ -355,11 +357,24 @@ class _WorkerGeneration:
     membership_digest: str
     overlay_digest: str
     exclusion_digest: str
+    recheck: tuple[str, ...]
 
 
 _worker: _WorkerGeneration | None = None
 _worker_revoked = False
 _worker_lock = RLock()
+
+
+def _observed_digest(path: Path, signature: _Stamp) -> str:
+    """Read exactly the admitted size, rejecting replacement, growth and short reads."""
+    fd = os.open(path, _READ_FLAGS)
+    with os.fdopen(fd, "rb") as stream:
+        if _stamp(os.fstat(fd)) != signature:
+            raise OSError("worker file changed before reading")
+        data = stream.read(signature[3] + 1)
+        if len(data) != signature[3] or _stamp(os.fstat(fd)) != signature:
+            raise OSError("worker file changed while reading")
+    return hashlib.sha256(data).hexdigest()
 
 
 def finalize_worker(context: _WorkerContext, written: tuple[str, ...]) -> None:
@@ -372,6 +387,7 @@ def finalize_worker(context: _WorkerContext, written: tuple[str, ...]) -> None:
     try:
         inventory = _inventory(root)
         files, overlays = {}, {}
+        rewritten = frozenset(written)
         total = 0
         modes = {}
         for relative, signature in sorted(inventory.items(), key=lambda row: tuple(row[0].split("/"))):
@@ -384,25 +400,25 @@ def finalize_worker(context: _WorkerContext, written: tuple[str, ...]) -> None:
             if not mode & stat.S_IRUSR:
                 return
             known = copied.get(relative)
-            if known is not None and signature == known[1]:
+            if relative not in rewritten and known is not None and signature == known[1]:
                 files[relative] = known[0]
                 continue
             total += signature[3]
             if total > _MAX_OVERLAY_BYTES:
                 return
-            fd = os.open(root / relative, _READ_FLAGS)
-            with os.fdopen(fd, "rb") as stream:
-                if _stamp(os.fstat(fd)) != signature:
-                    return
-                data = stream.read(signature[3] + 1)
-                if len(data) != signature[3] or _stamp(os.fstat(fd)) != signature:
-                    return
-            files[relative] = overlays[relative] = hashlib.sha256(data).hexdigest()
+            files[relative] = overlays[relative] = _observed_digest(root / relative, signature)
+        # The inventory is on one device. A write in its newest ctime tick can
+        # preserve every stamp field. Bound repeated reads or use eager consumers.
+        newest = max((inventory[name][5] for name in files), default=0)
+        recheck = tuple(name for name in files if inventory[name][5] == newest)
+        if (len(recheck) > _MAX_RECHECK_FILES
+                or sum(inventory[name][3] for name in recheck) > _MAX_RECHECK_BYTES):
+            return
         generation = _WorkerGeneration(
             root, os.getpid(), inventory, MappingProxyType(files), MappingProxyType(modes),
             _digest([(relative, mode, files.get(relative)) for relative, mode in modes.items()]),
             _digest([context.declared, context.public_tests, written, list(overlays.items())]),
-            _digest(sorted(_CONTEXT_EXCLUSIONS)))
+            _digest(sorted(_CONTEXT_EXCLUSIONS)), recheck)
     except OSError:
         # The legacy consumers own the per-path error and link semantics.
         return
@@ -429,7 +445,10 @@ def startup_observation(root: Path, purpose: str) -> StartupObservation | None:
             or Path(root).absolute() != worker.root or not purpose):
         return None
     try:
-        unchanged = _inventory(worker.root) == worker.inventory
+        unchanged = _inventory(worker.root) == worker.inventory and all(
+            _observed_digest(worker.root / name, worker.inventory[name]) == worker.files[name]
+            for name in worker.recheck
+        )
     except OSError:
         unchanged = False
     with _worker_lock:

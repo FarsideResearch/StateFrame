@@ -24,7 +24,6 @@ def test_e2e_witnesses_on_author_failure_still_submits(tmp_path: Path) -> None:
 
     document = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
     # Pinned to the shipped witness defaults, independent of future profile edits.
-    document["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "on"
     document["switches"]["STATEFRAME_SPEC_WITNESSES"] = "on"
     document["switches"]["STATEFRAME_REQUIREMENT_RECHECK"] = "off"
     profile = tmp_path / "profile.json"

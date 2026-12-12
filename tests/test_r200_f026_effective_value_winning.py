@@ -16,15 +16,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from _timeouts import scaled
 from _journal import measurement_events
-from acceptance._support import tree_python
+from _stateframe_home import isolated_stateframe_home
+from _timeouts import scaled
+from acceptance._support import assert_tree_imports, tree_python
 from fixtures.process_signals import (
     record_identity,
     signal_run_owned,
     signal_run_verified,
 )
-from _stateframe_home import isolated_stateframe_home
+from test_r200_f038_committing_architecture_plan import _assert_wire_equal
+from test_r200_f060_read_only_view import PROFILE, PUBLIC, _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
 
 from stateframe import runner
@@ -465,50 +468,73 @@ def test_f026_effective_value_winning_off_request_bytes_match_public_predecessor
     assert implicit == baseline
     assert explicit == baseline
     if allocator == "on":
-        # Exercise production assembly, runner requalification and runner replay
-        # against the same pinned baseline. The allocator-off parameter above
-        # still checks the legacy assembly path without repeating full runs.
-        baseline_python = tree_python(reference / "src", tmp_path / "baseline-python")
-        current_python = tree_python(ROOT / "src", tmp_path / "current-python")
-        profile = reference / "src/stateframe/profiles/r2hc3.json"
+        published = pinned_tree(PUBLIC, tmp_path_factory)
+        shared = _shared_profile(reference, published, tmp_path / "shared-profile.json")
+        traces, diffs = {}, {}
         # Public 0.10.9 drops generated-artifact recall from its dynamic green
         # menu. Pin its stable menu so allocation prices identical schemas.
-        with _provider() as baseline_provider:
-            baseline_original, baseline_tape = _run_and_resume(
-                baseline_python, target, tmp_path / "baseline" / "run", baseline_provider,
-                tmp_path=tmp_path, switch=None, profile=profile, stable_tool_head="on",
-                final_cache_layout="off",
+        for label, tree, profile, resume_switch in (
+            ("historical", reference, reference / PROFILE, None),
+            ("historical-shared", reference, shared, None),
+            ("public", published, shared, None),
+            ("current", ROOT, shared, "off"),
+        ):
+            run = tmp_path / label / "run"
+            traces[label] = _off_resume_trace(
+                tmp_path, tree, target, run, profile, stable_tool_head="on", switch=None,
+                resume_switch=resume_switch, hero_source_evidence="off" if tree != reference else None,
             )
-        with _provider() as current_provider:
-            current_original, current_tape = _run_and_resume(
-                current_python, target, tmp_path / "current" / "run", current_provider,
-                tmp_path=tmp_path, switch=None, resume_switch="off", profile=profile,
-                hero_source_evidence="off", stable_tool_head="on", final_cache_layout="off",
-            )
+            diffs[label] = (run / "final.diff").read_bytes()
+        _, baseline_tape = traces["historical"]
         released_tools = json.loads(baseline_tape[0])["tools"]
         assert any(tool["function"]["name"] == "recall_generated_artifact" for tool in released_tools)
         assert all(json.loads(raw)["tools"] == released_tools for raw in baseline_tape)
-        assert current_original == baseline_original
-        assert current_tape == baseline_tape
+        for index, phase in enumerate(("interrupted", "stored")):
+            _assert_wire_equal(traces["historical"][index], traces["historical-shared"][index],
+                               step=f"0.10.9 original/shared {phase}")
+            expected = [expected_current_request(raw, TASK) for raw in traces["public"][index]]
+            _assert_wire_equal(expected, traces["current"][index], step=f"0.12.8/current {phase}")
+        assert len(set(diffs.values())) == 1
+
+
+def _off_resume_trace(tmp_path, tree, target, run, profile, *, stable_tool_head,
+                      switch, resume_switch, hero_source_evidence):
+    python = tree_python(tree / "src", tmp_path / f"{run.parent.name}-python")
+    assert_tree_imports(python, tree / "src", Path(tree.anchor))
+    with _provider() as provider:
+        trace = _run_and_resume(
+            python, target, run, provider, tmp_path=tmp_path, profile=profile, switch=switch,
+            resume_switch=resume_switch, hero_source_evidence=hero_source_evidence,
+            stable_tool_head=stable_tool_head, final_cache_layout="off",
+        )
+    assert all("config_provenance" not in _frame(raw) for raw in trace[1])
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert summary["tests_before"]["passed"] is False and summary["tests_after"]["passed"] is True
+    assert summary["files_changed"] == ["shop/pricing.py"] and not summary["test_files_changed"]
+    assert b"+    return round(price * (100 - percent) / 100, 2)" in (run / "final.diff").read_bytes()
+    return trace
 
 
 @pytest.mark.parametrize("historical_pressure", [False, True], ids=["shipped", "public-pressure"])
 def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_resume(
         tmp_path, tmp_path_factory, target, historical_pressure):
-    python = tree_python(ROOT / "src", tmp_path / "current-python")
-    profile = (pinned_tree(PIN, tmp_path_factory) / "src/stateframe/profiles/r2hc3.json"
-               if historical_pressure else None)
+    if historical_pressure:
+        reference = pinned_tree(PIN, tmp_path_factory)
+        published = pinned_tree(PUBLIC, tmp_path_factory)
+        profile = _shared_profile(reference, published, tmp_path / "shared-profile.json")
+        released = _off_resume_trace(
+            tmp_path, published, target, tmp_path / "public" / "run", profile,
+            stable_tool_head="off", switch=None, resume_switch=None, hero_source_evidence="off",
+        )
+    else:
+        profile = None
     traces = []
     for name, switch, resumed_switch in (("default", None, "off"), ("off", "off", None)):
         run = tmp_path / name / "run"
-        with _provider() as provider:
-            trace = _run_and_resume(
-                python, target, run, provider, tmp_path=tmp_path, switch=switch,
-                resume_switch=resumed_switch, profile=profile,
-                hero_source_evidence="off" if historical_pressure else None,
-                stable_tool_head="off", final_cache_layout="off",
-            )
-        assert all("config_provenance" not in _frame(body) for body in trace[1])
+        trace = _off_resume_trace(
+            tmp_path, ROOT, target, run, profile, switch=switch, resume_switch=resumed_switch,
+            hero_source_evidence="off" if historical_pressure else None, stable_tool_head="off",
+        )
         if historical_pressure:
             bodies = [json.loads(raw) for raw in trace[1]]
             assert bodies[0]["tools"] != bodies[-1]["tools"]
@@ -523,6 +549,11 @@ def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_r
             assert [event["request_bytes"] for event in checked] == [len(raw) for raw in trace[1]]
             assert all(event["status"] == "READY" and event["request_bytes"] <= event["max_request_bytes"]
                        for event in checked)
+            for old, new in zip(released, trace, strict=True):
+                expected = [expected_current_request(raw, TASK) for raw in old]
+                _assert_wire_equal(expected, new, step="0.12.8/current historical pressure")
+            assert (run / "final.diff").read_bytes() == (
+                tmp_path / "public" / "run" / "final.diff").read_bytes()
         traces.append(trace)
     assert traces[0] == traces[1]
 

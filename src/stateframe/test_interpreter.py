@@ -83,7 +83,7 @@ def choose(repo: Path, *, test_python: str | None, python: str | None,
             return str(found), f"project environment {name}/"
     own = Path(own_prefix if own_prefix is not None else sys.prefix)
     search_path = path_env if path_env is not None else os.environ.get("PATH", "")
-    on_path = shutil.which("python3", path=search_path)
+    on_path = _path_interpreter("python3", search_path, own)
     if on_path and not _is_own_environment(Path(on_path), own):
         return on_path, "python3 on PATH (no project environment found)"
     python_on_path = _path_interpreter("python", search_path, own)

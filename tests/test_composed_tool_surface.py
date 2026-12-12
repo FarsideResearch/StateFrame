@@ -16,7 +16,6 @@ from kernel_request_tool_surface import (
 from kernel_stable_tool_head import listed_tools, remember_offerable_tools
 from kernel_tool_surface import (
     OBLIGATIONS_GUIDANCE_GATE_ENV,
-    SPEC_TASK_OBLIGATIONS,
     composed_dispatchable,
 )
 from kernel_wire_stability import VOLATILE_TAIL_MARKER
@@ -24,7 +23,6 @@ from probes import react_repair
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "src/stateframe/profiles/r2hc3.json"
-SPEC_SWITCH = "STATEFRAME_SPEC_OBLIGATIONS"
 
 
 class Journal:
@@ -53,43 +51,29 @@ def _main_request(runtime, tools, request_id="first", *, strict=True):
     return body, surface
 
 
-@pytest.mark.parametrize("profile", ["default", "shipped", "witness-only", "ledger-on"])
+@pytest.mark.parametrize("profile", ["default", "shipped"])
 def test_main_request_tools_have_live_handlers(profile, monkeypatch, tmp_path):
     if profile == "shipped":
         for name, value in json.loads(PROFILE.read_text())["switches"].items():
             if isinstance(value, str):
                 monkeypatch.setenv(name, value)
-    else:
-        monkeypatch.delenv(SPEC_SWITCH, raising=False)
-    if profile == "witness-only":
-        monkeypatch.setenv(SPEC_SWITCH, "off")
-    elif profile == "ledger-on":
-        monkeypatch.setenv(SPEC_SWITCH, "on")
 
-    spec_enabled = react_repair._spec_obligations_enabled()
     runtime = SimpleNamespace(
-        journal=Journal(), _composed_dispatch_decoys=frozenset(),
-        stateframe_spec_obligations_mode="on" if spec_enabled else "off",
-        spec_obligations=Ledger(),
+        journal=Journal(), _composed_dispatch_decoys=frozenset(), spec_obligations=Ledger(),
     )
-    # Witness-only initialization uses the same extraction and storage path.
-    react_repair._initialize_spec_obligations({}, tmp_path, runtime, None, enabled=True)
-    native_tools = react_repair._spec_obligation_tool_surface(
-        [_tool("read"), _tool("done")], enabled=spec_enabled)
-    from kernel_greenlock_menu_authority import _with_spec_obligations_tool
-
-    remember_offerable_tools(runtime, _with_spec_obligations_tool(runtime, native_tools))
+    # Extraction and evidence storage still initialize; no model-visible ledger tool exists.
+    react_repair._initialize_spec_obligations({}, tmp_path, runtime, None)
+    native_tools = [_tool("read"), _tool("done")]
+    remember_offerable_tools(runtime, native_tools)
     body, _ = _main_request(runtime, native_tools)
-    live_names = {"read", "done"} | ({"obligations"} if spec_enabled else set())
     offered = {tool["function"]["name"] for tool in body["tools"]}
-    assert offered == live_names
+    assert offered == {"read", "done"}
     assert all(composed_dispatchable(name, runtime) for name in offered)
-    assert composed_dispatchable("obligations", runtime) == spec_enabled
+    assert not composed_dispatchable("obligations", runtime)
 
 
 @pytest.mark.parametrize("witness", [False, True])
 def test_obligations_off_guidance_uses_receipts_and_task(monkeypatch, witness):
-    monkeypatch.setenv(SPEC_SWITCH, "off")
     monkeypatch.setenv("STATEFRAME_HARNESS_CARD", "on")
     refusal = react_repair._public_requirement_refusal(
         SimpleNamespace(feedback="FINAL_ONLY"), "private detail", witness=witness,
@@ -100,18 +84,7 @@ def test_obligations_off_guidance_uses_receipts_and_task(monkeypatch, witness):
     assert "private detail" not in refusal
 
 
-def test_configured_ledger_guidance_is_hidden_for_inapplicable_task(monkeypatch):
-    monkeypatch.setenv(SPEC_SWITCH, "on")
-    monkeypatch.setenv("STATEFRAME_HARNESS_CARD", "on")
-    token = SPEC_TASK_OBLIGATIONS.set(False)
-    try:
-        assert "obligations" not in compact_system_prompt("g0").lower()
-    finally:
-        SPEC_TASK_OBLIGATIONS.reset(token)
-
-
 def test_historical_guidance_leaves_dispatch_guard_active(monkeypatch):
-    monkeypatch.setenv(SPEC_SWITCH, "off")
     monkeypatch.setenv("STATEFRAME_HARNESS_CARD", "on")
     monkeypatch.setenv(OBLIGATIONS_GUIDANCE_GATE_ENV, "off")
     assert "Obligations are requirements awaiting evidence" in compact_system_prompt("g0")
@@ -193,7 +166,6 @@ def test_production_explains_a_mismatch_even_when_surface_projection_fails(monke
 def test_witness_only_run_does_not_offer_the_ledger(tmp_path):
     document = json.loads(PROFILE.read_text())
     document["switches"].update({
-        SPEC_SWITCH: "off",
         "STATEFRAME_SPEC_WITNESSES": "on",
         "STATEFRAME_REQUIREMENT_RECHECK": "off",
     })

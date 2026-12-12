@@ -227,7 +227,7 @@ def _run_chat(tmp_path: Path, statuses: tuple[int | None, ...], *, dialect: str,
                 endpoint.url, "provider-4xx-test", "SF_PROVIDER_TEST_KEY"),
             max_turns=4, python=sys.executable, test_python=sys.executable,
             timeout_s=120, quiet=True, no_project_hooks=True, instructions="off",
-            tool_settings=ToolSettings(shell="off"),
+            profile="r2hc3", tool_settings=ToolSettings(shell="off"),
         )
         session = chat.Session(repo=repo, home=home, base=options)
         session.start(printer=lines.append)
@@ -292,7 +292,7 @@ def _run_resume(tmp_path: Path, position: str, status: int, *, dialect: str):
             initial.close()
         resumed = _run_process(
             [sys.executable, "-B", "-m", "stateframe", "resume", str(run_dir),
-             "--profile", "r2hc3", "--endpoint", endpoint.url, "--model", "provider-4xx-test",
+             "--endpoint", endpoint.url, "--model", "provider-4xx-test",
              "--api-key-env", "SF_PROVIDER_TEST_KEY", "--max-turns", "4",
              "--quiet", "--json"], run_dir, environment,
         )

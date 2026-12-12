@@ -11,9 +11,40 @@ from types import SimpleNamespace
 import kernel_ship_tree_smoke as smoke
 import pytest
 from kernel_exec_session import CleanupReport, ExecResult
+from kernel_pass_gates_contract import project_menu, validate_final_surface
 from kernel_stateframe_runtime import StateFrameRuntime
 from kernel_workspace_consumers import WorkspaceConsumers, bind_consumers
 from kernel_workspace_state import WorkspaceFence, WorkspaceState
+
+
+@pytest.mark.parametrize("broken_at_baseline", [False, True])
+def test_syntax_smoke_keeps_a_scoped_repair_menu_and_blocks_done(broken_at_baseline):
+    failure = ("app.py", "SyntaxError: invalid syntax")
+    broken = smoke.ShipTreeSmokeResult("FAIL", ("app.py",), (failure,), digest_format=smoke.TREE_DIGEST_FORMAT)
+    healthy = smoke.ShipTreeSmokeResult("PASS", ("app.py",), (), digest_format=smoke.TREE_DIGEST_FORMAT)
+    current = smoke.apply_baseline(broken, broken if broken_at_baseline else healthy)
+    runtime = SimpleNamespace(
+        _ship_tree_smoke_result=current, stateframe_ship_tree_smoke_mode="on",
+        binding=lambda: {"product_revision": "candidate"},
+        _catalog_sync=lambda: None, catalog_completion_blocker=lambda: None, ship_tree_smoke=lambda: current,
+    )
+    tools = [{"function": {"name": name, "parameters": {"type": "object", "properties": properties}}}
+             for name, properties in (("read", {"path": {"type": "string"}}), ("edit", {}), ("done", {}))]
+    vector = StateFrameRuntime.pass_gates_vector(runtime, tools)
+    assert not vector.ready and not vector.unsupported
+    [action] = vector.recoveries
+    assert action["tool"] == "read" and action["arguments"] == {"path": "app.py"}
+    assert validate_final_surface(tools, vector)["status"] == "VALID"
+    assert project_menu(tools, vector) == tools[:2]
+    assert StateFrameRuntime.ship_tree_done_gate(runtime)[0] is False
+    assert StateFrameRuntime.pass_gates_vector(runtime, tools[1:]).unsupported == ("SHIP_TREE_SMOKE",)
+
+
+@pytest.mark.parametrize("path", ["../outside.py", "different.py", "/app.py"])
+def test_smoke_repair_rejects_unbound_file_paths(path):
+    broken = {"checked": ["app.py", "../outside.py", "/app.py"],
+              "failures": [{"path": path, "error": "SyntaxError: invalid syntax"}]}
+    assert smoke.repair_action(broken) is None
 
 
 @pytest.fixture

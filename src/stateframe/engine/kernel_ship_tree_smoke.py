@@ -39,7 +39,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from functools import cache
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Thread
 from typing import TYPE_CHECKING, Final
 
@@ -1141,6 +1141,29 @@ def render_smoke(result: ShipTreeSmokeResult) -> str:
         lines.append(f"({len(result.environment)} other failure(s) are identical at the untouched "
                      "parent revision: environment, not a task obligation.)")
     return "\n".join(lines) + recovery
+
+
+def repair_action(result: ShipTreeSmokeResult | Mapping[str, object]) -> dict[str, object] | None:
+    """Inspect a checked failing module before editing; smoke runs again after edits."""
+    checked = result.get("checked", ()) if isinstance(result, Mapping) else result.checked
+    failures = result.get("failures", ()) if isinstance(result, Mapping) else result.failures
+    if not isinstance(checked, (list, tuple)) or not isinstance(failures, (list, tuple)):
+        return None
+    for failure in failures:
+        if isinstance(failure, Mapping):
+            path = failure.get("path")
+        elif isinstance(failure, (list, tuple)) and len(failure) == 2:
+            path = failure[0]
+        else:
+            continue
+        if not isinstance(path, str) or path not in checked or any(c in path for c in "\0\r\n\\"):
+            continue
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or relative.as_posix() != path or ".." in relative.parts or relative.suffix != ".py":
+            continue
+        return {"tool": "read", "arguments": {"path": path},
+                "reason": "inspect the failing module before repairing it; smoke reruns after edits"}
+    return None
 
 
 _MISSING_IMPORT = re.compile(

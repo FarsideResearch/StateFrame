@@ -1019,6 +1019,10 @@ def _print_summary(summary: dict) -> None:
         measured = parallel.get("measured") or {}
         rows.append(("subframes", len(parallel.get("subframes") or [])))
         rows.append(("subframe speedup", measured.get("speedup")))
+        totals = parallel.get("totals") if isinstance(parallel.get("totals"), dict) else {}
+        if totals.get("tokens_lower_bound"):
+            killed = totals.get("unknown_token_requests")
+            rows.append(("subframe tokens", f"lower bound ({killed} killed request(s) with unknown tokens)"))
         for degraded in parallel.get("degraded") or []:
             rows.append(("subframe degrade", f"{degraded['reason']}: {degraded['detail']}"))
     for label, value in rows:

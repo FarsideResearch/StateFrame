@@ -720,24 +720,51 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
     import subprocess
     import sys
 
+    from tools.front_door_notice import expected_current_request
     from tools.pinned_tree import pinned_tree
 
-    baseline = pinned_tree("6e3b096cf3059f759138a88f7fdf46acd3d75baa", tmp_path_factory)
+    historical = pinned_tree("6e3b096cf3059f759138a88f7fdf46acd3d75baa", tmp_path_factory)
+    published = pinned_tree("3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f", tmp_path_factory)
     current = Path(__file__).resolve().parents[1]
+    relative_profile = Path("src/stateframe/profiles/r2hc3.json")
+    relative_registry = Path("src/stateframe/engine/switch-registry.json")
+    profile = json.loads((historical / relative_profile).read_bytes())
+    switches = profile["switches"]
+    historical_registry = set(json.loads((historical / relative_registry).read_bytes())["switches"])
+    assert sibling_cue.MODE_ENV not in historical_registry
+    assert sibling_cue.MODE_ENV not in switches
+    retired = {
+        "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+        "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+        "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+        "STATEFRAME_GAPS_NAVIGATION": "on",
+        "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+    }
+    for tree in (published, current):
+        registry = set(json.loads((tree / relative_registry).read_bytes())["switches"])
+        assert sibling_cue.MODE_ENV in registry
+        unavailable = switches.keys() & (historical_registry - registry)
+        assert {name: switches[name] for name in unavailable} == retired
+    for name in retired:
+        del switches[name]
+    shared_profile = tmp_path / "historical-profile-for-published-and-current.json"
+    shared_profile.write_text(json.dumps(profile), encoding="utf-8")
+
+    task = "Fix the pricing code so the tests pass."
     driver = "\n".join((
         "import json, sys",
         "from pathlib import Path",
         "import pytest",
         "from test_request_determinism import EXAMPLES, _run_scripted_example",
         "patch = pytest.MonkeyPatch()",
-        f"patch.setenv({sibling_cue.MODE_ENV!r}, 'off')",
+        f"assert EXAMPLES['discount_bug'] == {task!r}",
         "options = {'profile': Path(sys.argv[3])} if len(sys.argv) > 3 else {}",
         "hashes, _requests, _events = _run_scripted_example(",
         "    patch, 'discount_bug', EXAMPLES['discount_bug'], Path(sys.argv[1]), **options)",
         "Path(sys.argv[2]).write_text(json.dumps(hashes), encoding='utf-8')",
     ))
 
-    def provider_hashes(tree: Path, name: str) -> list[str]:
+    def capture(tree: Path, name: str, *, explicit_off: bool) -> tuple[list[bytes], bytes]:
         work = tmp_path / name
         work.mkdir()
         destination = work / "hashes.json"
@@ -751,18 +778,37 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
             str(tree / "tests"),
         ))
         environment["STATEFRAME_HOME"] = str(work / "stateframe-home")
+        if explicit_off:
+            environment[sibling_cue.MODE_ENV] = "off"
         command = [sys.executable, "-c", driver, str(work), str(destination)]
-        if tree == current:
+        if tree != historical:
             environment["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
-            command.append(str(baseline / "src/stateframe/profiles/r2hc3.json"))
+            command.append(str(shared_profile))
         result = subprocess.run(
-            command,
-            cwd=tree, env=environment, capture_output=True, text=True,
-            timeout=600, check=False,
+            command, cwd=tree, env=environment, capture_output=True, text=True, timeout=600, check=False,
         )
-        assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-        hashes = json.loads(destination.read_text(encoding="utf-8"))
-        assert hashes
-        return hashes
+        assert result.returncode == 0, result.stderr + result.stdout
+        run = work / "run"
+        wires = [path.read_bytes() for path in sorted((run / "wire").glob("*.request.json"))]
+        assert len(wires) == 4
+        assert [hashlib.sha256(body).hexdigest() for body in wires] == json.loads(destination.read_bytes())
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert summary["exit_code"] == 0 and summary["succeeded"] is True
+        assert summary["engine_result"] == "SUBMITTED"
+        assert summary["provider_sends"] == len(wires)
+        assert summary["tests_after"]["passed"] is True
+        assert summary["files_changed"] == ["shop/pricing.py"]
+        return wires, (run / "workspace/shop/pricing.py").read_bytes()
 
-    assert provider_hashes(current, "current") == provider_hashes(baseline, "base")
+    # Historical feature absence and current default-off are separate full-wire
+    # controls. Between releases the only expected change is the task notice.
+    published_off, published_edit = capture(published, "published-off", explicit_off=True)
+    current_off, current_edit = capture(current, "current-off", explicit_off=True)
+    current_absent, current_absent_edit = capture(current, "current-absent", explicit_off=False)
+    historical_off, historical_edit = capture(historical, "historical-off", explicit_off=True)
+    historical_absent, historical_absent_edit = capture(historical, "historical-absent", explicit_off=False)
+
+    assert historical_absent == historical_off
+    assert current_absent == current_off
+    assert current_off == [expected_current_request(body, task) for body in published_off]
+    assert historical_edit == historical_absent_edit == published_edit == current_edit == current_absent_edit

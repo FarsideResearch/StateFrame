@@ -1,21 +1,23 @@
 """Live final-layout seal control for a tokenizer outage within one request."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import time
+from collections import Counter
+from io import BytesIO
+from pathlib import Path
 
 import pytest
-
+from _journal import measurement_events, measurement_root_events
 from _stateframe_home import isolated_stateframe_home
-from _journal import measurement_events
 from engine_run import run_monitored
-from tests import test_allocation_replay_corpus as corpus
-from tests.tape_server import TapeServer
 
+from tests import test_allocation_replay_corpus as corpus
+from tests.tape_server import _MAX_BODY_BYTES, TapeServer
 
 CASE_ID = "factory-a-econ-flat-r1"
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +33,7 @@ class FlipTapeServer(TapeServer):
         self.successful_tokenizations = 0
         self.failed_tokenizations = 0
         self.flip_request_id = None
+        self.chat_requests: list[bytes] = []
 
     def _handler(self):
         base = super()._handler()
@@ -60,12 +63,102 @@ class FlipTapeServer(TapeServer):
                     if failed:
                         self._send_json(503, {"error": {"message": "tokenizer unavailable"}})
                         return
-                super().do_POST()
-                if path.endswith("/chat/completions") and not tape.sticky:
+                if not path.endswith("/chat/completions"):
+                    return super().do_POST()
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return super().do_POST()
+                if not 0 <= length <= _MAX_BODY_BYTES:
+                    return super().do_POST()
+                stream = self.rfile
+                raw = stream.read(length)
+                with tape._lock:
+                    tape.chat_requests.append(raw)
+                self.rfile = BytesIO(raw)
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile = stream
+                if not tape.sticky:
                     with tape._lock:
                         tape.armed = False
 
         return Handler
+
+
+def _body_digest(body: bytes) -> str:
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def _attested_sends(events, endpoint_bodies, *, testmaker=False):
+    """Match each transport attempt to the authority for its request body."""
+    frozen_ready = set()
+    final_truth = set()
+    sent = []
+    solver = []
+    bodies = {row["submitted_event_id"]: row for row in events if row["kind"] == "request_body"}
+    for row in events:
+        kind = row["kind"]
+        key = (row.get("run_id"), row.get("request_id"), row.get("body_sha256"))
+        if (kind == "request_budget_final_wire" and row.get("phase") == "frozen_transport_revalidation"
+                and row.get("status") == "READY"):
+            frozen_ready.add(key)
+        if kind == "wire_truth_checked" and row.get("final") is True:
+            if row.get("verdict") == "PASS" and row.get("failed") == []:
+                final_truth.add(key)
+            else:
+                final_truth.discard(key)
+        if kind != "request_submitted":
+            continue
+        request_id, digest = row["request_id"], row["request_body_digest"]
+        identity = (row["run_id"], request_id, digest)
+        body = bodies[row["event_id"]]
+        assert (body["run_id"], body["request_id"], body["payload_sha256"]) == identity
+        assert body.get("transport_attempt") == row.get("transport_attempt"), identity
+        assert digest in endpoint_bodies, f"no endpoint body for {identity}"
+        contract = row.get("side_call_contract")
+        if testmaker:
+            assert identity in final_truth, f"missing TestMaker wire admission for {identity}"
+        elif contract is not None:
+            tool = "spec_obligations_answer"
+            assert contract["tool_name"] == tool and contract["permitted_effect"] == "PROPOSE_ONLY", contract
+            assert contract["decision_id"] and row["provider_permit_id"], identity
+            assert endpoint_bodies[digest]["tool_choice"] == {"type": "function", "function": {"name": tool}}
+            assert identity in final_truth, f"missing side-call wire admission for {identity}"
+        else:
+            assert identity in frozen_ready, f"missing frozen solver proof for {identity}"
+            solver.append((request_id, digest))
+        sent.append(digest)
+    return sent, solver
+
+
+@pytest.mark.parametrize("fault", ["no-side-contract", "other-request", "other-digest"])
+def test_side_wire_admission_cannot_replace_a_missing_transport_proof(fault):
+    tool = "spec_obligations_answer"
+    body = {"tool_choice": {"type": "function", "function": {"name": tool}}}
+    digest = _body_digest(json.dumps(body).encode())
+    submit = {
+        "kind": "request_submitted", "event_id": "run:2", "run_id": "run",
+        "request_id": "request", "request_body_digest": digest, "provider_permit_id": "permit",
+        "side_call_contract": {"tool_name": tool, "permitted_effect": "PROPOSE_ONLY", "decision_id": "decision"},
+    }
+    truth = {
+        "kind": "wire_truth_checked", "final": True, "verdict": "PASS", "failed": [],
+        "run_id": "run", "request_id": "request", "body_sha256": digest,
+    }
+    recorded = {"kind": "request_body", "submitted_event_id": "run:2", "run_id": "run",
+                "request_id": "request", "payload_sha256": digest}
+    endpoint = {digest: body}
+    assert _attested_sends([truth, submit, recorded], endpoint) == ([digest], [])
+    if fault == "no-side-contract":
+        del submit["side_call_contract"]
+    elif fault == "other-request":
+        truth["request_id"] = "other"
+    else:
+        truth["body_sha256"] = _body_digest(b"other")
+    with pytest.raises(AssertionError, match="missing (frozen solver proof|side-call wire admission)"):
+        _attested_sends([truth, submit, recorded], endpoint)
 
 
 def _engine_python(tmp_path: Path, endpoint_url: str, run_dir: Path) -> Path:
@@ -208,15 +301,18 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
         if profile is not None:
             command.extend(("--profile", str(profile)))
         started = time.monotonic()
-        # A 620-second measured window gives the prior 1860-second hard ceiling
-        # at normal load; the shared runner adjusts it for host load and progress.
+        # The one-request arm resumes exact tokenizer work and has reached the
+        # CLI wall with outer checks still unwinding. Give its monitor one
+        # default check-stall window (300s) beyond the unchanged 1800s CLI wall.
+        expected_seconds = 620 if sticky else 700
         process = run_monitored(
-            command, run_dir=run_dir, expected_seconds=620,
+            command, run_dir=run_dir, expected_seconds=expected_seconds,
             env=environment, capture_output=True, text=True, check=False)
         endpoint_requests = endpoint.request_count
         successful = endpoint.successful_tokenizations
         failed = endpoint.failed_tokenizations
         flip_request_id = endpoint.flip_request_id
+        physical_requests = tuple(endpoint.chat_requests)
     summary_path = run_dir / "summary.json"
     summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
     engine_result = summary.get("engine_result")
@@ -256,7 +352,7 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
     # The recorded task may terminate after its transcript diverges under this
     # test-only allocator override. The contract here is the sealed provider
     # request, proved below by matching final-wire and send digests.
-    assert endpoint_requests > 0, detail
+    assert endpoint_requests == len(physical_requests) > 0, detail
     target_proofs = [
         row for row in budget_rows
         if row.get("request_id") == marker["request_id"]
@@ -269,17 +365,19 @@ def test_layout_tokenizer_flip_seals_live_request(tmp_path, sticky):
     assert target_proofs, detail
     sends_path = run_dir / "sends.jsonl"
     sends = [json.loads(line) for line in sends_path.read_text().splitlines() if line.strip()]
-    sent_digests = {"sha256:" + row["request_sha256"] for row in sends if "error" not in row}
-    sealed_digests = {row.get("body_sha256") for row in budget_rows
-                      if row.get("status") == "READY"}
-    assert sent_digests and sent_digests <= sealed_digests, detail
-    assert {row.get("body_sha256") for row in target_proofs} & sent_digests, detail
+    endpoint_digests = [_body_digest(body) for body in physical_requests]
+    (run_dir / "seal-live-endpoint-digests.json").write_text(json.dumps(endpoint_digests) + "\n")
+    endpoint_bodies = dict(zip(endpoint_digests, map(json.loads, physical_requests), strict=True))
+    main_sends, solver_sends = _attested_sends(events, endpoint_bodies)
+    testmaker_events = measurement_root_events(run_dir / "testmaker-tape" / "requests")
+    testmaker_sends, _ = _attested_sends(testmaker_events, endpoint_bodies, testmaker=True)
+    assert Counter(main_sends) == Counter("sha256:" + row["request_sha256"]
+                                          for row in sends if "error" not in row), detail
+    assert Counter(main_sends + testmaker_sends) == Counter(endpoint_digests), detail
+    assert any((row["request_id"], row["body_sha256"]) in solver_sends for row in target_proofs), detail
     assert not blocked_proofs, detail
     if sticky:
-        ready_by_digest = {row.get("body_sha256"): row.get("request_id")
-                           for row in budget_rows if row.get("status") == "READY"}
-        sent_ids = [ready_by_digest.get("sha256:" + row["request_sha256"])
-                    for row in sends if "error" not in row]
+        sent_ids = [request_id for request_id, _ in solver_sends]
         assert flip_request_id in sent_ids and sent_ids.index(flip_request_id) < len(sent_ids) - 1, detail
         deferred = [row for row in budget_rows
                     if row.get("request_id") in sent_ids

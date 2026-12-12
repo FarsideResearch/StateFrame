@@ -127,7 +127,6 @@ def _profile(tmp_path: Path, *, source: Path = ROOT) -> Path:
         "STATEFRAME_JIT_CLEARING_LINES": "on",
         "STATEFRAME_AUTO_VERIFY": "on",
         # Keep the scripted tool menu to the solver: no witness authoring side calls.
-        "STATEFRAME_SPEC_OBLIGATIONS": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",
         "STATEFRAME_BEHAVIOR_WITNESS": "off",

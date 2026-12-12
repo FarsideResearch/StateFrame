@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -70,17 +71,98 @@ def _is_original_test(relpath: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+def _workspace_git(root: Path | str, *args: str) -> list[str]:
+    """Hardened git argv: the workspace .git/config is model-writable (fsmonitor/hooks)."""
+    if __package__:
+        from .kernel_git_view import hardened_workspace_git
+    else:
+        from kernel_git_view import hardened_workspace_git
+    return hardened_workspace_git(root, *args)
+
+
+def _sandboxed_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    command, env = _sandboxed(_workspace_git(root, *args), root, sys.executable)
+    return subprocess.run(command, cwd=root, env=env, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=30, check=False)
+
+
+class GitConfigRefused(OSError):
+    """The workspace repository config names a command git could run during our reads."""
+
+    def __init__(self, keys: list[str]) -> None:
+        super().__init__("workspace git config names commands: " + ", ".join(keys))
+        self.keys = tuple(keys)
+
+
+def _refused_config_keys(root: Path) -> list[str]:
+    """Command keys in the workspace repo config; OSError when the repo cannot be judged."""
+    if __package__:
+        from .kernel_git_view import command_config_keys
+    else:
+        from kernel_git_view import command_config_keys
+    dot_git = root / ".git"
+    if dot_git.is_symlink() or (dot_git.exists() and not dot_git.is_dir()):
+        raise GitConfigRefused([".git (not a plain directory)"])
+    keys: list[str] = []
+    for name in ("config", "config.worktree"):
+        if not (dot_git / name).exists():
+            continue
+        listing = _sandboxed_git(root, "config", "--file", f".git/{name}", "--no-includes",
+                                 "--null", "--list")
+        if listing.returncode != 0:
+            raise GitConfigRefused([f".git/{name} (unreadable)"])
+        keys += command_config_keys(listing.stdout)
+    return sorted(set(keys))
+
+
+def workspace_git_refusal(root: Path | str) -> tuple[str, ...]:
+    """Why the impacted-suite git reads refuse this workspace (offending keys); () when they don't."""
+    try:
+        return tuple(_refused_config_keys(Path(root)))
+    except GitConfigRefused as error:
+        return error.keys
+    except OSError:
+        return ()
+
+
+def _run_git(root: Path | str, *args: str) -> subprocess.CompletedProcess[str]:
+    """A git read on the workspace, behind the read-only offline sandbox.
+
+    The workspace repository is model-writable. Git runs sandboxed with an allowlisted env and
+    command-naming keys overridden; a repo whose config names a command we cannot override
+    (filters, diff drivers, includes) is refused with GitConfigRefused. OSError on refusal or
+    when no sandbox can start; callers treat git as unavailable and never run it bare.
+    """
+    root = Path(root)
+    if keys := _refused_config_keys(root):
+        raise GitConfigRefused(keys)
+    return _sandboxed_git(root, *args)
+
+
+GIT_REFUSED_EVENT = "impacted_suite_git_refused"
+
+
+def _git_refusal_note(root: Path, runtime: object | None) -> str | None:
+    """Loud record when the git reads were refused: journal event, warning log, receipt line."""
+    keys = workspace_git_refusal(root)
+    if not keys:
+        return None
+    _LOG.warning("impacted suite: workspace git config refused (%s); git reads skipped", ", ".join(keys))
+    journal = getattr(runtime, "journal", None)
+    if journal is not None:
+        try:
+            journal.emit(GIT_REFUSED_EVENT, keys=list(keys), skipped="impacted_suite_git_reads",
+                         dispatch=False)
+        except Exception:  # the receipt line below still carries the refusal
+            _LOG.exception("impacted suite: could not journal the git refusal")
+    return (f"Impacted suite: workspace git config names commands ({', '.join(keys)}); git reads "
+            "skipped, every original test treated as impacted.")
+
+
 def _git_tracked_paths(root: Path) -> list[str] | None:
     """Tracked paths under tests/ via git, or None when git cannot answer."""
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--", "tests"],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
+        completed = _run_git(root, "ls-files", "-z", "--", "tests")
     except (OSError, subprocess.SubprocessError):
         return None
     if completed.returncode != 0:
@@ -111,6 +193,9 @@ def test_universe(root: Path | str) -> list[str]:
         for relpath in candidates
         if _is_original_test(relpath) and (root_path / relpath).is_file()
     )
+
+
+test_universe.__test__ = False
 
 
 # ---------------------------------------------------------------------------
@@ -295,18 +380,40 @@ def _store_receipt(cache_dir: Path | str, key: str, receipt: str) -> None:
 def _run_pytest(root: Path, executable: str, targets: list[str], budget_s: float) -> subprocess.CompletedProcess[str]:
     """Run pytest on `targets`. Raises TimeoutExpired / OSError for the caller to map."""
     command = build_command(executable, targets, xdist_available(executable))
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if "-n" in command and _plugin_autoload_off():
+        # Plugin autoload is off inside the sandbox unless the host declared installed
+        # plugins; load xdist explicitly so `-n auto` stays a valid argument.
+        command[3:3] = ["-p", "xdist.plugin"]
+    # Test code runs behind the read-only workspace sandbox with an allowlisted env: it
+    # cannot rewrite delivered files, reach the network, or read engine credentials.
+    # OSError when the sandbox cannot start (caller skips; never runs unsandboxed).
+    sandboxed, sandbox_env = _sandboxed(command, root, executable)
     return subprocess.run(
-        command,
+        sandboxed,
         cwd=root,
-        env=env,
+        env=sandbox_env,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         timeout=budget_s,
         check=False,
     )
+
+
+def _plugin_autoload_off() -> bool:
+    if __package__:
+        from .kernel_test_isolation import host_task_pytest_plugins
+    else:
+        from kernel_test_isolation import host_task_pytest_plugins
+    return host_task_pytest_plugins() != "installed"
+
+
+def _sandboxed(command: list[str], root: Path, executable: str) -> tuple[list[str], dict[str, str]]:
+    if __package__:
+        from .kernel_sandbox_env import sandboxed_workspace_command
+    else:
+        from kernel_sandbox_env import sandboxed_workspace_command
+    return sandboxed_workspace_command(command, root, os.environ, selected_python=executable)
 
 
 def _node_id(listed_line: str) -> str:
@@ -557,16 +664,10 @@ def touched_since_base(root: Path | str) -> list[str] | None:
     try:
         # Only a repository rooted AT the workspace counts: a parent checkout would report
         # someone else's paths and change set.
-        top = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-        )
+        top = _run_git(root, "rev-parse", "--show-toplevel")
         if top.returncode != 0 or Path(top.stdout.strip()).resolve() != Path(root).resolve():
             return None
-        completed = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False,
-        )
+        completed = _run_git(root, "status", "--porcelain", "-z", "--untracked-files=all")
     except (OSError, subprocess.SubprocessError):
         return None
     if completed.returncode != 0:
@@ -615,10 +716,12 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
     if refusal := original_test_refusal(root, row):
         return refusal
     touched = touched_since_base(root)
+    note = None
     if touched is None:
         # Unknown change set: every product module counts as touched (all tests impacted).
         touched = [rel for rel in _workspace_py_files(Path(root)) if not rel.startswith(_TESTS_PREFIX)]
-    return impacted_receipt(
+        note = _git_refusal_note(root, runtime)
+    receipt = impacted_receipt(
         root, executable, touched,
         cache_dir=default_cache_dir(root),
         base_pass_set=_runtime_base_pass_ids(runtime),
@@ -626,6 +729,12 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
         **({"original_tests": row["original_test_hashes"], "protect_tests": row.get("protect_tests", "all")}
            if row.get("original_test_hashes") else {}),
     )
+    if note is None:
+        return receipt
+    if receipt is None:
+        return note
+    header, sep, rest = receipt.partition("\n")  # keep the receipt header first
+    return _fit(header + "\n" + note + sep + rest)
 
 
 def carry_receipt(receipt: str) -> str:
@@ -681,16 +790,9 @@ def _product_modules(touched: list[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _import_env(root: Path) -> dict[str, str]:
-    """Environment that makes both src-layout and flat-root modules importable."""
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    roots = [str(root / "src"), str(root)] if (root / "src").is_dir() else [str(root)]
-    existing = env.get("PYTHONPATH")
-    if existing:
-        roots.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(roots)
-    return env
+def _import_roots(root: Path) -> list[str]:
+    """Import roots that make both src-layout and flat-root modules importable."""
+    return [str(root / "src"), str(root)] if (root / "src").is_dir() else [str(root)]
 
 
 def _last_error_line(stderr: str) -> str:
@@ -703,13 +805,17 @@ def _last_error_line(stderr: str) -> str:
 def _import_failure(root: Path, executable: str, dotted: str) -> str | None:
     """Last error line when `import <dotted>` fails; None when it imports.
 
-    Raises OSError when the interpreter cannot launch (the caller skips the check).
+    Importing runs module top-level code, so it runs behind the read-only workspace sandbox:
+    a script-like module cannot rewrite the files being delivered. Raises OSError when the
+    sandbox or interpreter cannot launch (the caller skips the check, never runs unsandboxed).
     """
+    code = f"import sys; sys.path[:0] = {_import_roots(root)!r}; import {dotted}"
+    command, sandbox_env = _sandboxed([executable, "-c", code], root, executable)
     try:
         completed = subprocess.run(
-            [executable, "-c", f"import {dotted}"],
+            command,
             cwd=root,
-            env=_import_env(root),
+            env=sandbox_env,
             capture_output=True,
             encoding="utf-8",
             errors="replace",

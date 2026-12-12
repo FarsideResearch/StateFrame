@@ -1,4 +1,4 @@
-"""The obligations tool is advertised only while its ledger handler is live."""
+"""The model-visible obligations ledger tool is not part of any solver menu."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -16,7 +16,7 @@ def _step(tool: str, **arguments: object) -> dict[str, object]:
     return {"tool": tool, "required": True, "arguments": arguments}
 
 
-def _scenario(obligations: str) -> Scenario:
+def _scenario() -> Scenario:
     return Scenario(
         files={
             "pkg/__init__.py": b"",
@@ -32,12 +32,10 @@ def _scenario(obligations: str) -> Scenario:
             _step("read", path="pkg/value.py"),
             _step("str_replace", path="pkg/value.py", old_str="return 1", new_str="return 2"),
             _step("run_tests", target="tests"),
-            *([_step("obligations", op="list")] if obligations == "on" else []),
             _step("done", summary="value() returns 2."),
         ],
         switches={
             "LIVE_GRADER_FEEDBACK": "FINAL_ONLY",
-            "STATEFRAME_SPEC_OBLIGATIONS": obligations,
             "STATEFRAME_SPEC_WITNESSES": "on",
         },
         max_turns=10,
@@ -63,8 +61,8 @@ def _unknown_replies(trace) -> list[str]:
             and "Unknown tool `" in str(message.get("content"))]
 
 
-def test_obligations_off_does_not_advertise_the_ledger_tool(tmp_path: Path) -> None:
-    trace = run(_scenario("off"), tmp_path / "off")
+def test_the_ledger_tool_is_never_advertised(tmp_path: Path) -> None:
+    trace = run(_scenario(), tmp_path / "run")
     menus = _solver_tool_names(trace)
     assert menus
     assert all("obligations" not in names for names in menus)
@@ -73,10 +71,3 @@ def test_obligations_off_does_not_advertise_the_ledger_tool(tmp_path: Path) -> N
     assert all("obligations" not in reply.split(". Use ", 1)[-1].rstrip(".").split("/")
                for reply in _unknown_replies(trace))
 
-
-def test_obligations_on_advertises_and_dispatches_the_ledger_tool(tmp_path: Path) -> None:
-    trace = run(_scenario("on"), tmp_path / "on")
-    menus = _solver_tool_names(trace)
-    assert menus
-    assert all("obligations" in names for names in menus)
-    assert not any("`obligations`" in reply for reply in _unknown_replies(trace))

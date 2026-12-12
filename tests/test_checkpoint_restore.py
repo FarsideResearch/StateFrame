@@ -558,11 +558,14 @@ def test_restored_meter_does_not_shift_edit_and_check_ids(monkeypatch, tmp_path)
         def edit_and_check(active_journal, active_meter):
             active_meter.attach_journal(active_journal)
             (repo / "step_016.txt").write_text("completed 16\n")
-            owner = types.SimpleNamespace(
-                audit_journal=active_journal, current_step=15, workspace_revision=15,
-                current_request_id="request", run_id=active_journal.run_id, _receipts=[])
-            kernel_bolt.KernelBolt.receipt(
-                owner, "edit", "create step_016.txt", "completed 16\n", "APPLIED",
+            owner = kernel_bolt.KernelBolt(repo, "", "checkpoint-meter", defer_symbols=True)
+            owner.audit_journal = active_journal
+            owner.current_step = 15
+            owner.workspace_revision = 15
+            owner.current_request_id = "request"
+            owner.run_id = active_journal.run_id
+            owner.receipt(
+                "edit", "create step_016.txt", "completed 16\n", "APPLIED",
                 target_path="step_016.txt")
             edit_id = owner.last_receipt_id
             projected = kernel_vacuity_truth.journal_applied_edit_rows(active_journal.records())

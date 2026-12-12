@@ -29,6 +29,10 @@ DEPRECATED_SWITCH_ALIASES = frozenset({"STATEFRAME_ROUTE_BUDGET"})
 RETIRED_SWITCHES = {
     "STATEFRAME_READ_LOCKOUT": "removed in this release: the engine never hides read routes",
     "STATEFRAME_FRESH_EYES": "removed: the first-done fresh-eyes review never showed a measurable gain",
+    "STATEFRAME_PLAN_OBSERVATION_VALUE": "removed: the extra planning side call showed no measurable gain",
+    "STATEFRAME_SPEC_OBLIGATIONS": "removed: the independent witnesses replaced the spec-obligation done gate",
+    "STATEFRAME_CONVERGENCE_OBSERVER": "removed: the repeated-evidence observer never showed a measurable gain",
+    "STATEFRAME_CONVERGENCE_OBSERVER_N": "removed with STATEFRAME_CONVERGENCE_OBSERVER",
 }
 RETIRED_TABLE_NAME = "RETIRED_SWITCHES"
 

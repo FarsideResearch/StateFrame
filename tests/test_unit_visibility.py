@@ -453,12 +453,16 @@ def test_real_oversized_subframe_has_typed_terminal_and_zero_sends(tmp_path, mon
     import sys
     import time
 
+    from acceptance._support import assert_tree_imports, tree_python
+
     from stateframe.endpoint import Endpoint
     from stateframe.parallel_host import ParallelSupervisor
     from stateframe.runner import RunOptions, prepare
     from test_parallel_host import _request, _snapshot, _worker_diagnostics
 
     root = Path(__file__).parents[1]
+    source_python = tree_python(root / 'src', tmp_path / 'subject')
+    assert_tree_imports(source_python, root / 'src', tmp_path)
     repo = tmp_path / 'repo'
     shutil.copytree(root / 'examples/discount_bug', repo)
     pricing = repo / 'shop/pricing.py'
@@ -466,7 +470,7 @@ def test_real_oversized_subframe_has_typed_terminal_and_zero_sends(tmp_path, mon
     environment = dict(os.environ)
     environment.pop('PYTHONPATH', None)
     endpoint_process = subprocess.Popen([
-        sys.executable, '-I', '-m', 'stateframe.scripted_endpoint', '--script',
+        source_python, '-I', '-B', '-m', 'stateframe.scripted_endpoint', '--script',
         str(root / 'examples/discount_bug.script.json'), '--port', '0',
     ], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=environment)
@@ -480,7 +484,7 @@ def test_real_oversized_subframe_has_typed_terminal_and_zero_sends(tmp_path, mon
                                       'scripted', None)
         options = RunOptions(repo, 'Fix the pricing code so the tests pass.', endpoint,
                              run_dir=tmp_path / 'run', max_turns=16, profile='r2hc3',
-                             parallel_mode='off', python=sys.executable,
+                             parallel_mode='off', python=source_python,
                              test_python=sys.executable)
         options._capabilities['python'] = options.python
         parent_run, _, _ = prepare(options)

@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import stat
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -110,6 +111,8 @@ _INTERFACE_RE = re.compile(
 )
 _MISSING = object()
 _ROW_POLICY_VERSION = 1
+# Keep the same timestamp window as the digest memo without importing it at startup.
+RACY_NS = 2_000_000_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -515,7 +518,11 @@ class _ProjectedFiles(_FileLookup):
         self.modules: dict[str, set[str]] = {}
 
 
-def _directory_stamp(path: Path) -> tuple[int, int, int, int] | None:
+_DirectoryStamp = tuple[int, int, int, int]
+_EntryKinds = frozenset[tuple[str, bool, bool, bool]]
+
+
+def _directory_stamp(path: Path) -> _DirectoryStamp | None:
     try:
         info = path.stat(follow_symlinks=False)
     except OSError:
@@ -525,13 +532,43 @@ def _directory_stamp(path: Path) -> tuple[int, int, int, int] | None:
     return None
 
 
+def _entry_kinds(entries: Iterable[os.DirEntry[str]]) -> _EntryKinds:
+    return frozenset((entry.name, entry.is_file(follow_symlinks=False),
+                      entry.is_dir(follow_symlinks=False), entry.is_symlink())
+                     for entry in entries)
+
+
+@dataclasses.dataclass
+class _DirectoryProof:
+    stamp: _DirectoryStamp
+    members: _EntryKinds | None
+
+    def current(self, path: Path, cutoff: int) -> bool:
+        if _directory_stamp(path) != self.stamp:
+            return False
+        settled = max(self.stamp[2:]) < cutoff
+        if self.members is None:
+            return settled
+        # A same-tick edit may have happened before the directory aged out.
+        # Confirm names and kinds once more before relying on the stamp alone.
+        try:
+            with os.scandir(path) as entries:
+                if _entry_kinds(entries) != self.members:
+                    return False
+        except OSError:
+            return False
+        if settled:
+            self.members = None
+        return True
+
+
 class CoverageFileCache:
     """Reuse admitted path membership and the last verified set of report rows."""
 
     _report: tuple[_FileLookup, tuple[object, ...], tuple[LayerRow, ...]] | None = None
 
     def __init__(self) -> None:
-        self._saved: tuple[Path, _FileLookup, dict[Path, tuple[int, int, int, int]]] | None = None
+        self._saved: tuple[Path, _FileLookup, dict[Path, _DirectoryProof]] | None = None
 
     def __getstate__(self) -> dict[str, object]:
         return {"_saved": None}
@@ -540,8 +577,9 @@ class CoverageFileCache:
         if self._saved is None:
             return False
         saved_root, saved_files, stamps = self._saved
+        cutoff = time.time_ns() - RACY_NS
         return (root == saved_root and files is saved_files
-                and all(_directory_stamp(path) == stamp for path, stamp in stamps.items()))
+                and all(proof.current(path, cutoff) for path, proof in stamps.items()))
 
     def lookup(self, root: Path) -> _FileLookup:
         if self._saved is not None and self._membership_current(root, self._saved[1]):
@@ -582,10 +620,11 @@ class CoverageFileCache:
         return rows
 
     @staticmethod
-    def _scan(root: Path) -> tuple[_FileLookup, dict[Path, tuple[int, int, int, int]]]:
+    def _scan(root: Path) -> tuple[_FileLookup, dict[Path, _DirectoryProof]]:
         files = _FileLookup()
         paths: list[Path] = []
         stamps = {}
+        cutoff = time.time_ns() - RACY_NS
         reusable = True
         pending = [(root, "")]
         while pending:
@@ -597,13 +636,18 @@ class CoverageFileCache:
             try:
                 with os.scandir(directory) as entries:
                     ordered = sorted(entries, key=lambda entry: entry.name)
+                members = _entry_kinds(ordered) if max(stamp[2:]) >= cutoff else None
             except OSError:
                 reusable = False
                 continue
-            stamps[directory] = stamp
+            stamps[directory] = _DirectoryProof(stamp, members)
             subdirectories = []
             for entry in ordered:
                 name = entry.name
+                # Snapshot normalization folds literal backslashes into separators.
+                # A same-stamp replacement can otherwise reuse the old spelling.
+                if "\\" in name:
+                    reusable = False
                 relative = prefix + name
                 if entry.is_dir(follow_symlinks=False):
                     if (name not in _FORBIDDEN_PARTS and name not in _TEST_DIRS

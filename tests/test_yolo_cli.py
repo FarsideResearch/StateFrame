@@ -6,18 +6,30 @@ import os
 import shutil
 import subprocess
 import sys
-import tarfile
 from pathlib import Path
 
 import pytest
+from tools.front_door_notice import expected_current_request
+from tools.pinned_tree import pinned_tree
 
-from _hero_profile import historical_profile_args
 from stateframe.scripted_endpoint import Script, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 YOLO_BASE = "0d82bc7a6fdccc2db2e76c0b56c8d4dbba0701a1"
+PUBLIC_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # 0.12.8
+PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+REGISTRY = Path("src/stateframe/engine/switch-registry.json")
+PRICING_TASK = "Fix the pricing code so the tests pass."
 WARNING = "WARNING: --yolo enables unrestricted host shell execution"
 NOTICE = "NOTICE: --yolo host access is limited by explicit shell settings"
+
+_RETIRED_SWITCHES = {
+    "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+    "STATEFRAME_GAPS_NAVIGATION": "on",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+}
 
 
 def _environment(extra: dict[str, str] | None = None, source: Path = ROOT) -> dict[str, str]:
@@ -32,7 +44,7 @@ def _environment(extra: dict[str, str] | None = None, source: Path = ROOT) -> di
 
 def _cli(args: list[str], *, env: dict[str, str] | None = None, source: Path = ROOT) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "-m", "stateframe.cli", *args], cwd=source,
-                          env=env or _environment(source=source), input="", capture_output=True, text=True)
+                          env=env or _environment(source=source), input="", capture_output=True, text=True, check=False)
 
 
 def _repo(path: Path) -> None:
@@ -43,11 +55,32 @@ def _script() -> Script:
     return Script(json.loads((ROOT / "examples" / "discount_bug.script.json").read_text(encoding="utf-8")))
 
 
-def _run_args(repo: Path, run: Path, url: str, *extra: str) -> list[str]:
-    return ["run", "--repo", str(repo), "--task", "Fix the pricing code so the tests pass.",
+def _run_args(repo: Path, run: Path, url: str, *extra: str, historical_cli: bool = False) -> list[str]:
+    if historical_cli:
+        # The pinned release predates the configuration-file CLI.
+        options = ["--no-project-hooks", "--no-run-env"]
+    else:
+        # The current CLI's negative hooks spelling is a deprecated alias. Set
+        # the operator's canonical boolean to false and keep hooks disabled.
+        settings = run.with_name(run.name + "-operator.toml")
+        settings.write_text("[tools]\nproject_hooks = false\n", encoding="utf-8")
+        options = ["--config", str(settings), "--no-run-environment"]
+    return ["run", "--repo", str(repo), "--task", PRICING_TASK,
             "--profile", "r2hc3", "--endpoint", url, "--model", "scripted", "--run-dir", str(run),
-            "--no-instructions", "--no-project-hooks", "--no-run-env", "--test-python", sys.executable,
+            "--no-instructions", *options, "--test-python", sys.executable,
             *extra]
+
+
+def _assert_json_stderr(stderr: str, capability: dict[str, object]) -> None:
+    expected = [WARNING + "; commands can modify host files and access the network"]
+    assert type(capability["enabled"]) is bool
+    if not capability["enabled"]:
+        detail = capability["detail"]
+        assert isinstance(detail, str) and detail.strip()
+        description = " ".join(detail.split())[:240]
+        expected.append("[stateframe] WARN runner: repo map AST unavailable; "
+                        f"engine uses the text-scan repo map ({description})")
+    assert stderr.splitlines() == expected
 
 
 def _requests(run: Path) -> list[bytes]:
@@ -55,16 +88,21 @@ def _requests(run: Path) -> list[bytes]:
 
 
 def _execute(repo: Path, run: Path, script: Script, *extra: str, json_mode: bool = False,
-             profile_reference: Path | None = None):
+             source: Path = ROOT, profile: Path | None = None,
+             historical_cli: bool = False) -> subprocess.CompletedProcess[str]:
     server = serve(script)
     try:
-        args = _run_args(repo, run, f"http://127.0.0.1:{server.server_port}/v1", *extra)
-        env = _environment({"STATEFRAME_HOME": str(run.parent / f"{run.name}-home")})
-        if profile_reference is not None:
-            args.extend(historical_profile_args(ROOT, profile_reference, env))
+        args = _run_args(
+            repo, run, f"http://127.0.0.1:{server.server_port}/v1", *extra, historical_cli=historical_cli,
+        )
+        env = _environment({"STATEFRAME_HOME": str(run.parent / f"{run.name}-home")}, source=source)
+        if profile is not None:
+            args.extend(("--profile", str(profile)))
+            if not historical_cli:
+                env["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
         if json_mode:
             args.append("--json")
-        result = _cli(args, env=env)
+        result = _cli(args, env=env, source=source)
         script.assert_consumed()
         return result
     finally:
@@ -96,65 +134,116 @@ def test_yolo_explicit_values_are_tracked_and_reported(tmp_path, option, value, 
     assert len([line for line in result.stderr.splitlines() if line.startswith((WARNING, NOTICE))]) == 1
 
 
-def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path):
+def test_yolo_matches_explicit_host_access_and_emits_the_json_warning(tmp_path):
     repo = tmp_path / "repo"
     _repo(repo)
-    results: dict[str, list[bytes]] = {}
-    for name, flags in (
-        ("yolo", ("--yolo",)),
-        ("explicit", ("--shell", "unrestricted", "--shell-sandbox", "off", "--shell-network", "full")),
-        ("disabled", ()),
+    yolo = tmp_path / "yolo"
+    result = _execute(repo, yolo, _script(), "--yolo", json_mode=True)
+    assert result.returncode in (0, 1), result.stderr
+    emitted = json.loads(result.stdout)
+    summary = json.loads((yolo / "summary.json").read_bytes())
+    assert emitted["yolo"] is True
+    assert emitted["capabilities"] == summary["capabilities"]
+    _assert_json_stderr(result.stderr, summary["capabilities"]["repo_map_ast"])
+
+    spec = json.loads((yolo / "spec.json").read_bytes())
+    assert spec["yolo"] is True
+    assert spec["tool_settings"]["shell"] == "unrestricted"
+    assert spec["tool_settings"]["shell_network"] == "full"
+    assert spec["tool_settings"]["host_authorization"]["flags"] == [
+        "--shell unrestricted", "--shell-sandbox off"]
+
+    explicit = tmp_path / "explicit"
+    result = _execute(
+        repo, explicit, _script(),
+        "--shell", "unrestricted", "--shell-sandbox", "off", "--shell-network", "full",
+    )
+    assert result.returncode in (0, 1), result.stderr
+    yolo_requests = _requests(yolo)
+    assert yolo_requests
+    assert yolo_requests == _requests(explicit)
+
+
+def _compatible_profile(historical: Path, release: Path, destination: Path) -> Path:
+    profile = json.loads((historical / PROFILE).read_bytes())
+    old_registry = set(json.loads((historical / REGISTRY).read_bytes())["switches"])
+    switches = profile["switches"]
+    for modern in (release, ROOT):
+        registry = set(json.loads((modern / REGISTRY).read_bytes())["switches"])
+        retired = {key: switches[key] for key in switches.keys() & (old_registry - registry)}
+        assert retired == _RETIRED_SWITCHES
+    for key in _RETIRED_SWITCHES:
+        del switches[key]
+    destination.write_text(json.dumps(profile), encoding="utf-8")
+    return destination
+
+
+def _disabled_run_effects(run: Path) -> dict[str, object]:
+    spec = json.loads((run / "spec.json").read_bytes())
+    assert spec["tool_settings"]["shell"] == "standard"
+    assert spec["tool_settings"]["shell_network"] == "loopback"
+    assert spec["tool_settings"]["host_authorization"] is None
+    assert "yolo" not in spec
+    summary = json.loads((run / "summary.json").read_bytes())
+    assert summary["runtime_outcome"] == "completed"
+    assert summary["provider_sends"] == summary["requests"] == len(_requests(run)) == 4
+    assert summary["artifact"] == "saved"
+    assert summary["files_changed"] == ["shop/pricing.py"]
+    terminal = summary["engine_terminal"]
+    assert terminal["result"] == "SUBMITTED"
+    done = terminal["done_facts"]
+    check = done["last_check_result"]
+    assert check["result"] == "PASS"
+    assert check["current"] is True
+    assert check["selectors"] == ["tests/test_pricing.py"]
+    return {"revision": done["current_revision"], "file_deltas": done["file_deltas"]}
+
+
+def test_yolo_request_byte_parity_and_disabled_matches_pinned_base(tmp_path, tmp_path_factory):
+    historical = pinned_tree(YOLO_BASE, tmp_path_factory)
+    release = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    compatible = _compatible_profile(historical, release, tmp_path / "compatible-profile.json")
+    requests = {}
+    effects = {}
+    for name, source, profile in (
+        ("default", ROOT, None),
+        ("historical", historical, historical / PROFILE),
+        ("historical-compatible", historical, compatible),
+        ("released", release, compatible),
+        ("current", ROOT, compatible),
     ):
-        result = _execute(repo, tmp_path / name, _script(), *flags, json_mode=name == "yolo")
-        assert result.returncode in (0, 1), result.stderr
-        results[name] = _requests(tmp_path / name)
-        if name == "yolo":
-            assert len(result.stderr.splitlines()) == 1
-            assert result.stderr.startswith(WARNING)
-            assert json.loads(result.stdout)["yolo"] is True
-            spec = json.loads((tmp_path / name / "spec.json").read_text(encoding="utf-8"))
-            assert spec["yolo"] is True
-            assert spec["tool_settings"]["shell"] == "unrestricted"
-            assert spec["tool_settings"]["shell_network"] == "full"
-            assert spec["tool_settings"]["host_authorization"]["flags"] == [
-                "--shell unrestricted", "--shell-sandbox off"]
+        arm = tmp_path / name
+        arm.mkdir()
+        repo = arm / "workspace"
+        _repo(repo)
+        run = arm / "run"
+        result = _execute(
+            repo, run, _script(), source=source, profile=profile, historical_cli=source == historical,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        requests[name] = _requests(run)
+        effects[name] = _disabled_run_effects(run)
 
-    base = tmp_path / "base"
-    base.mkdir()
-    archive = subprocess.Popen(["git", "archive", YOLO_BASE, "src"], cwd=ROOT, stdout=subprocess.PIPE)
-    assert archive.stdout is not None
-    with tarfile.open(fileobj=archive.stdout, mode="r|") as bundle:
-        bundle.extractall(base)
-    assert archive.wait() == 0
+    # The original executable verifies that making the pinned profile portable changes no request.
+    assert requests["historical"] == requests["historical-compatible"]
+    # The adjacent public release also exercises every real request and the current CLI's default grant.
+    assert requests["current"] == [expected_current_request(body, PRICING_TASK) for body in requests["released"]]
+    assert effects["historical"] == effects["historical-compatible"]
+    assert effects["released"] == effects["current"] == effects["default"]
 
-    matched = tmp_path / "disabled-matched"
-    current = _execute(repo, matched, _script(), profile_reference=base)
-    assert current.returncode in (0, 1), current.stderr
-    results["disabled-matched"] = _requests(matched)
 
-    base_script = _script()
-    server = serve(base_script)
-    try:
-        baseline_run = tmp_path / "pinned"
-        env = _environment({"STATEFRAME_HOME": str(tmp_path / "pinned-home")}, source=base)
-        args = _run_args(repo, baseline_run, f"http://127.0.0.1:{server.server_port}/v1")
-        args.extend(historical_profile_args(base, base, env))
-        result = _cli(args, env=env, source=base)
-        assert result.returncode in (0, 1), result.stderr
-        results["base"] = _requests(baseline_run)
-        base_script.assert_consumed()
-    finally:
-        server.shutdown()
-        server.server_close()
-    for name in ("disabled", "disabled-matched", "pinned"):
-        default_spec = json.loads((tmp_path / name / "spec.json").read_text(encoding="utf-8"))
-        assert default_spec["tool_settings"]["shell"] == "standard"
-        assert default_spec["tool_settings"]["shell_network"] == "loopback"
-        assert default_spec["tool_settings"]["host_authorization"] is None
-        assert "yolo" not in default_spec
-    assert all(results.values())
-    assert results["yolo"] == results["explicit"]
-    assert results["disabled-matched"] == results["base"]
+@pytest.mark.parametrize("enabled", [True, False])
+def test_json_diagnostics_require_the_exact_warning_and_recorded_capability(enabled):
+    capability = {"enabled": enabled, "detail": "language pack missing"}
+    warning = WARNING + "; commands can modify host files and access the network"
+    fallback = ("[stateframe] WARN runner: repo map AST unavailable; "
+                "engine uses the text-scan repo map (language pack missing)")
+    lines = [warning] if enabled else [warning, fallback]
+    _assert_json_stderr("\n".join(lines), capability)
+    for invalid in (lines[1:], [*lines, warning], [*lines, "unrelated diagnostic"],
+                    [warning, fallback] if enabled else [warning]):
+        with pytest.raises(AssertionError):
+            _assert_json_stderr("\n".join(invalid), capability)
 
 
 def test_yolo_full_network_wire_parity_changes_head_context_and_tail(tmp_path):

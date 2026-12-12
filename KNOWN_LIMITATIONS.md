@@ -1,5 +1,7 @@
 # Known limitations
 
+When several Python environments are on PATH, StateFrame can discover an interpreter but cannot tell which one has your project dependencies. Use `--test-python PATH` to choose it explicitly.
+
 The host can reopen a requirement after an edit invalidates evidence it used. An open requirement can stay untested until a relevant check actually runs. A green visible suite can therefore coexist with open requirements.
 
 An empty `obligations` call opens the first page of the current requirements ledger. Repeating it returns the same page while the ledger is unchanged. Later pages require the cursor returned by the preceding page. Stored runs from 0.11.5 or earlier can show a rejected receipt alongside a valid ledger page. The corrected status applies to newly executed calls.
@@ -20,15 +22,13 @@ On older builds that still offer `STATEFRAME_BOUNDED_EDITS`, leave it off. Pairi
 
 The older `STATEFRAME_FRESH_EYES` option added one model call at the first completion attempt and could defer that attempt once based on the request and visible work. Neither experiment showed an overall improvement, and both have been removed from the current code. The separate `STATEFRAME_DONE_DEFERRAL` gate still blocks completion while a generated product check fails on the current tree.
 
-## Spec obligations and witness execution (opt-in)
-
-`STATEFRAME_SPEC_OBLIGATIONS=on` can lose work: if the obligations gate refuses completion and the run then exhausts its budget, the delivered tree can be the starting tree even when the receipt says it was modified. Versions 0.11.12 and 0.12.0 shipped with spec obligations on. The current shipped profile leaves them off.
+## Specification extraction and witness execution
 
 When specification extraction is enabled, set `STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS` in the run profile to choose the initial output budget. A truncated reply retries with twice the budget where the endpoint has room. If the limit still prevents a complete reply, only complete entries are kept and the extraction is marked incomplete.
 
 For long task briefs, the engine bounds how many named requirements it seeds and records unresolved overflow so later checks can discover it. Overflow still requires follow-up.
 
-The shipped profile can run witnesses with spec obligations off. If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion independently of the obligations ledger. A passing rerun clears that failure; each deferral uses another request within the run budget.
+If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion. A passing rerun clears that failure; each deferral uses another request within the run budget.
 
 ## Configuration and resume
 
@@ -274,6 +274,7 @@ Large tasks or repositories can require more state and source context than fits.
 - Executable-bit changes are refused and restored, including creation of executable files. Shell deletion of an executable is refused; `file_delete` supports intentional removal, while `file_move` refuses executable sources. The sealed candidate does not carry executable-mode changes.
 - A change to a pytest configuration file over 16 MiB is refused. Otherwise workspace reconciliation has no limit on file size, entry count or total bytes.
 - The shipped product profile uses the composed loop. The plain loop accepts foreground shell but refuses background jobs and Git, web or custom tool settings before execution. Lean mode is not supported by the product profile.
+- When the existing checks already pass and a task requirement is still open, the repair menu can refuse a workspace-writing custom tool even though its schema is visible. In a file-generation task, a project check that failed until the requested file had the right contents let the same generator run and its output be verified.
 
 ## Parallel subframes
 
@@ -327,7 +328,7 @@ A Linux public review probe can open up to 256 file descriptors or fewer if the 
 
 Specification extraction and witness authoring use additional calls to the configured provider. The same model can write the tests and implement the feature. A witness can misread the brief, assume the wrong API or fail during setup. Its ledger entry links to the source requirement for review. Ordinary pytest runs collect project tests separately from intact host-authored witnesses. Explicit witness selectors still run them. If a verified host witness fails to import before any test runs, the check stays unsuccessful and the result identifies the collection error. A passing declared check covers its own scope, and a run can reach its time limit with open requirements and no submitted result.
 
-Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` and `checks.spec_obligations` both to `false` to skip extraction and authoring.
+Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` to `false` to skip extraction and authoring.
 
 Early witness observations reflect the product revision and test execution named in the result. The main request must have room for the observation, and a later edit can make it stale. Witness results remain subject to the separate completion checks.
 
@@ -348,6 +349,8 @@ A test result also says how many of the task's declared checks the run covered. 
 Cargo and Go receipts are read from the text of the test run. A test program, for example a Cargo target with its own harness or a Go test that prints result lines and then skips, can print text that looks like a passing test and be counted. The exit status of the command must still be zero.
 
 In a repository with more than 200 source files, only a chosen set of files is editable: the ones named with `--target` and `--edit`, or else up to 12 files chosen from the task text and the chosen checks' imports. A degraded or unparseable task restriction can leave the whole product set editable; if ordinary inference finds no product file, the run stops and asks for `--target` or `--edit`. Repositories with 200 or fewer source files remain unscoped by default. The rest of the repository stays available as read-only context. By default, edit and file-operation tools refuse an existing product file outside that set before changing it. The reply names the path and suggests `--edit PATH` or `--edit-scope widen`. If the automatic choice misses the file the fix needs, rerun with `--edit`, or opt in with `--edit-scope widen` to let edit and file-operation tools admit up to 24 existing product files, including files outside the starting directories. Tests, named checks, hook inputs, links and special files are refused. New-file roots do not grow. A shell command cannot initiate widening: its first write to an existing file outside scope is restored and reported as refused. If a sealed candidate still contains such a change, the host warns and does not report a successful result. Widening turns off checkpoint restore for that run (resume replays instead).
+
+With the shipped context-scope isolation setting, admitting a file through `--edit-scope widen` can stop the run with `ContextScopeError` before submission. If you know which files the task needs, include them at launch with `--edit PATH`.
 
 Each check process runs under a CPU-time limit (`RLIMIT_CPU`) that exists only to stop a runaway: 3,600 CPU seconds per process by default; to change it, set `STATEFRAME_PUBLIC_CHECK_CPU_SECONDS` in a custom profile. It is not a test budget, and a suite that legitimately needs more CPU time per process needs a higher value. A process that reaches it is stopped by `SIGXCPU`, and the check receipt names the limit, for example `RLIMIT_CPU=3600s`. If a check is killed by a signal that none of its own limits explains, the receipt says so (`external_sigkill_unattributed`) together with the CPU time the check had used. The model is then told to re-run the check rather than to treat the kill as a limit or a test result.
 
@@ -390,7 +393,7 @@ This release has an early five-run result on the previously stalled multi-file r
 
 With `STATEFRAME_CODE_BOOKMARKS` on by default, the frame offers current editable product source before repeated-read and navigation bookkeeping. Each editable product path has a coverage line showing which source ranges are in view and whether the source changed since its last read when that comparison is available. Files of at most 60 lines and 2 KiB can be shown whole when the request budget allows. Very large repositories still get selected windows, not every whole file. Bookmarks use a current failing check to keep its test code and related product source in view, but need a usable source location. Setup and collection failures, and failures without a `file:line`, do not activate them. Set `STATEFRAME_CODE_BOOKMARKS=off` to restore 0.2.1 behavior byte for byte.
 
-The `read` tool reports files containing a NUL byte as binary and withholds their contents. UTF-16 files are reported as binary.
+The `read` tool reports files containing a NUL byte as binary and withholds their contents. UTF-16 files are reported as binary. With the shipped r2hc3 profile, a Python source file containing a NUL byte or invalid UTF-8 can fail request validation before the first model call.
 
 Measured so far on one multi-file task that had stopped on every previously observed build: all five current live runs completed and were submitted, with all 14 tests passing (three on an earlier build of this release, two on the release code). This is an early result from five runs, not a general success rate. In an offline rebuild of one recorded request, the frame showed 11 of 11 product files whole, up from 1 of 11; complete request size fell from 85,664 to 77,017 bytes, below the 82,026-byte ceiling.
 
@@ -440,6 +443,8 @@ On llama.cpp hybrid models, reuse also depends on server checkpoint spacing: wit
 Remote endpoints are rejected by default. An explicit override can enable them and warns that source code will leave the machine. A loopback endpoint may also forward elsewhere, so local-only endpoint checks cannot verify the server's upstream route.
 
 ## Mutation units
+
+In the composed loop, enabling authored mutations can list `mutate` in the tool schema while the current action menu refuses it. A refusal happens before the unit starts or changes any files. Use the callable actions shown for that turn.
 
 - Mutation units are opt-in with `--mutations` or `STATEFRAME_MUTATIONS`; the CLI takes precedence over the environment, which takes precedence over the profile, and the default is `off`. Execution is Linux-only. Non-Linux enabled runs and hook attachments are refused with `MUTATION_PLATFORM_UNSUPPORTED`. For `stateframe mutations`, only `list`, `show` and `doctor` remain available. Linux execution requires successful host qualification; a failed or unavailable check refuses mutation calls rather than using weaker containment. Standard-library extensions with missing shared libraries are omitted from the sandbox, so units that import them fail.
 - Inputs are copied to read-only snapshots with at most 16 singly linked regular files, 4 MiB per file and 16 MiB total per request. Paths must be relative and at most 4,096 characters; tail snapshots are limited to 4 MiB. The `mutate` argument string is capped at 16,000 UTF-8 bytes. Mutation read grants and the run's ordinary read scope both apply. Secret-name exclusions do not find secret values embedded in otherwise readable files. `archive_list` does not identify ZIP symlinks. `sqlite_peek` reads an immutable main-file snapshot, reports whether a sibling WAL existed, samples at most 50 tables, 20 rows per table and 100 columns per row, and omits views and WAL contents.

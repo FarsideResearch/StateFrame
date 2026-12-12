@@ -129,12 +129,17 @@ def _post_run_failure(message: str, run_dir: Path, completed: subprocess.Complet
 
 
 def _summary_error(run_dir: Path) -> str:
-    """The engine's own error line from run_dir/summary.json, or an empty string when there is none."""
+    """Read the reported engine reason, with a fallback for older summaries."""
     try:
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
-    error = summary.get("error") if isinstance(summary, dict) else None
+    if not isinstance(summary, dict):
+        return ""
+    reason = summary.get("engine_error_reason")
+    if isinstance(reason, str) and reason:
+        return reason
+    error = summary.get("error")
     return error if isinstance(error, str) else ""
 
 

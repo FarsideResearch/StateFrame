@@ -177,38 +177,6 @@
       "witness_assertion": "assert current.requests == baseline.requests"
     },
     {
-      "scenario_id": "test_spec_obligations_frame_test_work_record_frame_is_byte_identical_when_spec_switch_is_off",
-      "nodeid": "tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off",
-      "item_nodeids": [
-        "tests/test_spec_obligations_frame.py::test_work_record_frame_is_byte_identical_when_spec_switch_is_off"
-      ],
-      "jobs": {
-        "linux": "RUN",
-        "darwin": "RUN"
-      },
-      "prerequisites": [],
-      "optional_prerequisites": [],
-      "baseline": null,
-      "witness_schema": "assertion_match",
-      "witness_assertion": "assert with_ledger == baseline"
-    },
-    {
-      "scenario_id": "test_spec_obligations_fx1_w4_test_work_record_is_byte_identical_when_spec_switch_is_off",
-      "nodeid": "tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off",
-      "item_nodeids": [
-        "tests/test_spec_obligations_fx1_w4.py::test_work_record_is_byte_identical_when_spec_switch_is_off"
-      ],
-      "jobs": {
-        "linux": "RUN",
-        "darwin": "RUN"
-      },
-      "prerequisites": [],
-      "optional_prerequisites": [],
-      "baseline": null,
-      "witness_schema": "assertion_match",
-      "witness_assertion": "assert with_ledger == baseline"
-    },
-    {
       "scenario_id": "test_green_partial_done_continues_on_same_candidate_test_off_wire_parity_with_baseline_including_resume",
       "nodeid": "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume",
       "item_nodeids": [
@@ -2174,6 +2142,23 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert released_green_request_with_recall(old, recall) == expected"
+    },
+    {
+      "scenario_id": "test_mutation_adversarial_parity_test_mutation_l0_adjacent_parity_rejects_tool_head_changes",
+      "nodeid": "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes",
+      "item_nodeids": [
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes[off]",
+        "tests/test_mutation_adversarial_parity.py::test_mutation_l0_adjacent_parity_rejects_tool_head_changes[on]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert [expected_current_request(body, task) for body in public] == current"
     },
     {
       "scenario_id": "test_mutation_adversarial_parity_test_shipped_profile_leaves_mutations_inactive",

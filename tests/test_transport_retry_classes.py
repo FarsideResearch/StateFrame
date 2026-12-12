@@ -536,3 +536,22 @@ def test_r2hc3_keeps_its_request_timeouts_against_a_non_loopback_endpoint(monkey
     assert kernel_measurement.remote_silence_cap_seconds() is None
     expected = float(switches["STATEFRAME_PER_REQUEST_TIMEOUT_S"])
     assert kernel_measurement.request_timeouts() == (expected, expected)
+
+
+def test_strict_mid_stream_tls_failure_resends_once_then_terminal(monkeypatch, tmp_path):
+    wires = _scripted_send(monkeypatch, [
+        _mid_stream(ssl.SSLError(1, "bad record mac")) for _ in range(2)])
+    with pytest.raises(kernel_measurement.HarnessTransportError) as caught:
+        _send(tmp_path, ENDPOINT, dialect="openai-strict")
+    assert wires == [WIRE, WIRE]
+    flagged = [e for e in caught.value.events
+               if e["kind"] == "provider_transport_retry" and e.get("possible_double_bill")]
+    assert len(flagged) == 1
+
+
+def test_non_strict_mid_stream_reset_keeps_three_attempts(monkeypatch, tmp_path):
+    wires = _scripted_send(monkeypatch, [
+        _mid_stream(ConnectionResetError(104, "reset")) for _ in range(6)])
+    with pytest.raises(kernel_measurement.HarnessTransportError):
+        _send(tmp_path, ENDPOINT, dialect="llama.cpp")
+    assert wires == [WIRE] * 3

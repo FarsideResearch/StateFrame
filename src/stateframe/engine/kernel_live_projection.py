@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -357,6 +358,7 @@ class WorkspaceViewStore:
         self._last_boundary_epoch = -1
         self._last_context: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         self._entry_signatures: tuple[tuple[object, ...], ...] = ()
+        self._entries_checked_ns = 0
 
     @staticmethod
     def _context(command: object, run_write_set: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -423,6 +425,27 @@ class WorkspaceViewStore:
             values.append((parts, is_link, stat_signature, link_target))
         return tuple(values)
 
+    def _entries_match_view(self, entries: list[tuple[tuple[str, ...], str, bool]],
+                            view: WorkspaceView) -> bool:
+        checked_ns = time.time_ns()
+        if self._entry_signature(entries) != self._entry_signatures:
+            return False
+        # A same-size write can leave both timestamps unchanged. Check the
+        # previous read's window even if the file has since aged out of it.
+        cutoff = min(self._entries_checked_ns, checked_ns) - kernel_file_digest_memo.RACY_NS
+        for (parts, path, is_link), saved in zip(entries, self._entry_signatures, strict=True):
+            signature = saved[2]
+            if not isinstance(signature, tuple):
+                return False
+            if is_link or max(signature[-2:]) < cutoff:
+                continue
+            key = "/".join(parts)
+            expected = view.product_files.get(key) or view.harness_files.get(key)
+            if expected is not None and _file_value(path) != expected:
+                return False
+        self._entries_checked_ns = checked_ns
+        return True
+
     def current_view(self, boundary: object = None, *, command: object = (),
                      run_write_set: object = ()) -> WorkspaceView:
         boundary_name = str(boundary or "ordinary")
@@ -463,6 +486,7 @@ class WorkspaceViewStore:
                     if start.validate_for_use("workspace-binding"):
                         self._view = view
                         self._entry_signatures = entry_signatures
+                        self._entries_checked_ns = 0
                         self._startup_view = True
                         self._dirty = False
                         self._last_context = context
@@ -480,10 +504,16 @@ class WorkspaceViewStore:
             # Reconcile once at the host-controlled boundary. The same entries
             # feed binding construction so an external write does not cause a
             # second consumer-specific walk.
-            reconcile_entries = _workspace_entries(self.root)
-            if self._entry_signature(reconcile_entries) != self._entry_signatures:
+            try:
+                reconcile_entries = _workspace_entries(self.root)
+                unchanged = self._entries_match_view(reconcile_entries, self._view)
+            except OSError:
+                self.note_mutation((), {"boundary": boundary_name, "reason": "reconciliation_failed"})
+                raise
+            if not unchanged:
                 self.note_mutation((), {"boundary": boundary_name, "reason": "external_change"})
         if self._view is None or self._dirty:
+            checked_ns = time.time_ns()
             entries = reconcile_entries if reconcile_entries is not None else _workspace_entries(self.root)
             before_signatures = self._entry_signature(entries)
             binding = workspace_binding(
@@ -496,6 +526,7 @@ class WorkspaceViewStore:
                 raise OSError("workspace changed while building binding")
             self._view = self._new_view(binding, boundary_name)
             self._entry_signatures = after_signatures
+            self._entries_checked_ns = checked_ns
             self._dirty = False
             self._last_context = context
         # An unchanged reconciliation still crosses the host boundary. Record

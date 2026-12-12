@@ -573,12 +573,11 @@ def test_hero_wire_and_run_spec_pin_output_and_run_visible_check_at_intake(
     source = (b"from feature import is_enabled\r\n\r\n"
               b"def test_feature_shape():\r\n    assert is_enabled(), 'initial feature failure'\r\n")
     import shlex
-    import sys
 
     cli_args = ("--parallel", "off", "--check", path)
     if generic:
-        cli_args += ("--test-cmd", f"{shlex.quote(sys.executable)} -c "
-                     + shlex.quote("raise AssertionError('initial feature failure')"))
+        # The runner resolves this to the same private test interpreter used for pytest.
+        cli_args += ("--test-cmd", shlex.join(("python", "-c", "raise AssertionError('initial feature failure')")))
     trace = run(Scenario(
         files={"feature.py": product, path: source},
         task="Implement the feature in feature.py.",

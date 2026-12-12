@@ -19,6 +19,7 @@ from itertools import pairwise
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 
@@ -26,9 +27,11 @@ FIXTURE = Path(__file__).resolve()
 ROOT = FIXTURE.parents[1]
 BASE = "47db805430cb312c05b5b487cc9ff78771723003"
 UNTOUCHED = "29765b39820fd39800fd7292f52fb5bcb81e6069"  # 0.9.9, the immediate branch base
-PUBLIC_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # 0.10.9
+ARCHIVED_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # 0.10.9
+ADJACENT_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # 0.12.8
 MODEL = "repeat-compaction-mock"
 TASK = "Find NEEDLE in app.py and report its value without changing files."
+QUOTED_TASK = TASK + ' The phrase "3 earlier exchanges trimmed to fit context." is a quote.'
 MATCH = "app.py:1:NEEDLE = 7"
 BATCH_TEXT = "I will search for NEEDLE twice in this response."
 NOTICE = "[host-capacity] fixed test notice"
@@ -145,6 +148,7 @@ def _provider(steps, *, responses=None):
     script = Script({"model": MODEL, "tokenize": {"mode": "ok"}, "steps": [*steps, DONE]})
     script.decisions = []
     script.summaries = []
+    script.wire_order = []
     script.pause = False
     script.arrived = Event()
     script.release = Event()
@@ -169,6 +173,7 @@ def _provider(steps, *, responses=None):
                               else raw)
             if any(_content(message).startswith("Summarize the work so far for another coding-agent turn.")
                    for message in body["messages"]):
+                script.wire_order.append("summary")
                 script.summaries.append(raw)
                 summary = SUMMARY if len(script.summaries) == 1 else FORCED_SUMMARY
                 self._send(200, {
@@ -178,6 +183,7 @@ def _provider(steps, *, responses=None):
                     "usage": {"prompt_tokens": 1, "completion_tokens": 24, "total_tokens": 25},
                 })
                 return
+            script.wire_order.append("decision")
             script.decisions.append(raw)
             if script.pause and script.position == len(steps):
                 script.arrived.set()
@@ -1139,15 +1145,22 @@ def control_trees(tmp_path_factory):
     assert not target.samefile(baseline) and not target.samefile(ROOT)
     assert '[project]' in (target / "pyproject.toml").read_text()
     assert f'version = "{version}"' in (target / "pyproject.toml").read_text()
-    return {"pinned": baseline, "untouched": target, "candidate": ROOT}
+    return {"pinned": baseline, "untouched": target}
+
+
+@pytest.fixture(scope="module")
+def adjacent_repeat_release(tmp_path_factory):
+    from tools.pinned_tree import pinned_tree
+
+    return pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
 
 
 def _parity_case(scratch, case, presentation):
-    """The same driver is executed in isolated Python processes for all three trees."""
+    """Run the same scenario in an isolated Python process for each source tree."""
     steps = [_grep(), _grep("ABSENT")]
     notice = False
     source = "NEEDLE = 7\nABSENT = 0\n"
-    task = TASK
+    task = QUOTED_TASK if case == "quoted" else TASK
     limit = None
     test_command = None
     switches = {"REACT_HISTORY_COMPACTION": "off"}
@@ -1158,8 +1171,6 @@ def _parity_case(scratch, case, presentation):
             switches["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
     if case in {"consecutive", "quoted", "stall"}:
         steps = _repeats()
-        if case == "quoted":
-            task += ' The phrase "3 earlier exchanges trimmed to fit context." is a quote.'
         if case == "stall":
             # Observe genuinely identical result bytes while leaving consecutive
             # query suppression enabled. The ledger's repeat advice varies per call.
@@ -1238,7 +1249,7 @@ def _parity_case(scratch, case, presentation):
     else:
         assert all(not _notes(_messages(raw)) for raw in script.decisions)
         assert not script.summaries
-    return script.decisions, script.summaries
+    return script.decisions, script.summaries, script.wire_order
 
 
 def _product_parity_run(scratch, script, *, switches, source, task, notice, test_command,
@@ -1279,9 +1290,10 @@ from pathlib import Path
 fixture, scratch, case, presentation = sys.argv[1:]
 scratch = Path(scratch)
 scenario = runpy.run_path(fixture)["_parity_case"]
-decisions, summaries = scenario(scratch, case, presentation)
+decisions, summaries, order = scenario(scratch, case, presentation)
 (scratch / "wire.json").write_text(json.dumps(
     [[body.hex() for body in group] for group in (decisions, summaries)]))
+(scratch / "wire-order.json").write_text(json.dumps(order))
 """
 
 
@@ -1315,14 +1327,18 @@ def _assert_cycling_submission(run, decisions, *, current):
         _assert_only_submission_retries(run, decisions, 21)
 
 
-def _compare_control_bytes(tmp_path, control_trees, case, presentation, *, selected_labels=None):
+class _ParityWire(NamedTuple):
+    decisions: list[bytes]
+    summaries: list[bytes]
+    order: list[str]
+
+
+def _capture_parity_wire(tmp_path, trees, case, presentation):
     from _timeouts import scaled
     from engine_run import host_load_factor
 
     captured = {}
-    labels = selected_labels or ("pinned", "untouched", "candidate")
-    for label in labels:
-        root = control_trees[label]
+    for label, root in trees.items():
         scratch = tmp_path / label
         scratch.mkdir()
         environment = _env(root, scratch)
@@ -1332,56 +1348,178 @@ def _compare_control_bytes(tmp_path, control_trees, case, presentation, *, selec
                                 cwd=root, env=environment, capture_output=True, text=True,
                                 timeout=scaled(240 * host_load_factor()), check=False)
         assert result.returncode == 0, f"{case}/{presentation}/{label}\n{result.stdout}{result.stderr}"
-        captured[label] = tuple([bytes.fromhex(raw) for raw in group] for group in
-                                json.loads((scratch / "wire.json").read_text()))
-        decisions, summaries = captured[label]
+        decisions, summaries = ([bytes.fromhex(raw) for raw in group] for group in
+                                json.loads((scratch / "wire.json").read_bytes()))
+        order = json.loads((scratch / "wire-order.json").read_bytes())
+        assert len(order) == len(decisions) + len(summaries)
+        assert order.count("decision") == len(decisions)
+        assert order.count("summary") == len(summaries)
+        captured[label] = _ParityWire(decisions, summaries, order)
         _wire_metrics(f"{case}/{presentation}/{label}", decisions)
         if summaries:
             print(f"{case}/{label} summary bytes {[len(raw) for raw in summaries]}")
-    baseline_label = labels[0]
-    baseline = captured[baseline_label]
-    candidate_expected = baseline
+    return captured
+
+
+def _assert_same_provider_wire(expected, actual, context):
+    for role, expected_group, actual_group in (
+        ("decision", expected.decisions, actual.decisions),
+        ("summary", expected.summaries, actual.summaries),
+    ):
+        assert len(expected_group) == len(actual_group), f"{context}: {role} count changed"
+        for index, (before, after) in enumerate(zip(expected_group, actual_group, strict=True), 1):
+            if before != after:
+                prefix = len(os.path.commonprefix((before, after)))
+                raise AssertionError(f"{context}: {role} {index}: expected {len(before)} bytes, "
+                                     f"got {len(after)}; common prefix {prefix} bytes")
+    assert expected.order == actual.order, f"{context}: provider request order changed"
+
+
+_HOST_DONE_NOTICE = "[host] Available now: done().\n"
+_CONTRACT_GOAL = "[contract] ASK_ONE: goal="
+_CONTRACT_DONE = "; done=target exists: app.py; assumption="
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    assert len(result) == len(pairs), "duplicate key in reference provider JSON"
+    return result
+
+
+def _reference_contract_wording(raw, *, legacy_goal):
+    """Apply 62fb5c54 to one host notice while preserving the raw JSON around it."""
+    body = json.loads(raw, object_pairs_hook=_unique_json_object)
+    assert isinstance(body, dict) and isinstance(body.get("messages"), list)
+    assert all(isinstance(row, dict) for row in body["messages"])
+    notices = [
+        (content, index)
+        for row in body["messages"]
+        if row.get("role") == "user" and isinstance(content := row.get("content"), str)
+        and content.startswith(_HOST_DONE_NOTICE)
+        for index, line in enumerate(content.split("\n"))
+        if line.startswith("[contract] ")
+    ]
+    assert len(notices) == 1, "expected one reference contract notice in the host user message"
+    [(content, index)] = notices
+    lines = content.split("\n")
+    old_prefix = _CONTRACT_GOAL + legacy_goal
+    assert legacy_goal != "the task above" and lines[index].startswith(old_prefix + _CONTRACT_DONE), (
+        "reference contract notice must contain the exact legacy task goal")
+    lines[index] = _CONTRACT_GOAL + "the task above" + lines[index][len(old_prefix):]
+    original_token = json.dumps(content).encode("ascii")
+    updated_token = json.dumps("\n".join(lines)).encode("ascii")
+    assert raw.count(original_token) == 1, "reference notice JSON string is not unique"
+    start = raw.index(original_token)
+    return raw[:start] + updated_token + raw[start + len(original_token):]
+
+
+def _assert_adjacent_product_wire(release, candidate, *, case):
+    # The old task notice clips the quoted fixture at 130 characters. The cycling
+    # fixture's separate system capacity notice leaves its contract goal as TASK.
+    legacy_goal = QUOTED_TASK[:129] + "…" if case == "quoted" else TASK
+    assert release.order and release.order[0] == "decision"
+    first, *later = release.decisions
+    expected = release._replace(
+        decisions=[_reference_contract_wording(first, legacy_goal=legacy_goal), *later])
+    _assert_same_provider_wire(expected, candidate, f"{case}/product: 0.12.9 versus 0.12.8")
+
+
+def test_adjacent_product_wire_binds_other_fields_requests_and_roles():
+    before = _CONTRACT_GOAL + TASK + _CONTRACT_DONE + "fixture assumption"
+    after = _CONTRACT_GOAL + "the task above" + _CONTRACT_DONE + "fixture assumption"
+    messages = [
+        {"role": "user", "content": _HOST_DONE_NOTICE + before + "\n\nunchanged"},
+        {"role": "user", "content": "Quote:\n" + before},
+        {"role": "tool", "content": "Search output:\n" + before, "tool_call_id": "search"},
+    ]
+
+    def encode(rows, *, model="scripted"):
+        return json.dumps({"model": model, "messages": rows}, indent=2).encode("ascii")
+
+    release = _ParityWire([encode(messages), b'{"step":2}'], [b'{"summary":1}'],
+                          ["decision", "summary", "decision"])
+    approved = [{**messages[0], "content": _HOST_DONE_NOTICE + after + "\n\nunchanged"},
+                *messages[1:]]
+    candidate = release._replace(decisions=[encode(approved), release.decisions[1]])
+    _assert_adjacent_product_wire(release, candidate, case="no-repeat")
+
+    for index in range(len(approved)):
+        changed = copy.deepcopy(approved)
+        changed[index]["content"] = changed[index]["content"].replace(
+            "fixture assumption", "changed assumption")
+        with pytest.raises(AssertionError, match="decision 1"):
+            _assert_adjacent_product_wire(
+                release, candidate._replace(decisions=[encode(changed), candidate.decisions[1]]),
+                case="no-repeat")
+    with pytest.raises(AssertionError, match="decision 1"):
+        _assert_adjacent_product_wire(
+            release, candidate._replace(decisions=[encode(approved, model="changed"),
+                                                   candidate.decisions[1]]), case="no-repeat")
+    for changed, failure in (
+        (candidate._replace(decisions=[candidate.decisions[0], b'{"step":3}']), "decision 2"),
+        (candidate._replace(decisions=candidate.decisions[:1]), "decision count"),
+        (candidate._replace(summaries=[b'{"summary":2}']), "summary 1"),
+        (candidate._replace(order=["decision", "decision", "summary"]), "request order"),
+    ):
+        with pytest.raises(AssertionError, match=failure):
+            _assert_adjacent_product_wire(release, changed, case="no-repeat")
+
+
+@pytest.mark.parametrize("fault", ["wrong-role", "wrong-goal", "already-updated", "duplicate"])
+def test_reference_contract_wording_requires_one_legacy_host_notice(fault):
+    goal = {"wrong-goal": "different task", "already-updated": "the task above"}.get(fault, TASK)
+    line = _CONTRACT_GOAL + goal + _CONTRACT_DONE + "fixture assumption"
+    content = _HOST_DONE_NOTICE + line
+    if fault == "duplicate":
+        content += "\n" + line
+    role = "tool" if fault == "wrong-role" else "user"
+    raw = json.dumps({"messages": [{"role": role, "content": content}]}).encode("ascii")
+    with pytest.raises(AssertionError, match="reference contract notice"):
+        _reference_contract_wording(raw, legacy_goal=TASK)
+
+
+def _assert_historical_wire(tmp_path, trees, case, presentation):
+    captured = _capture_parity_wire(tmp_path, trees, case, presentation)
     if (case, presentation) == ("cycling", "product"):
-        for label, (decisions, _) in captured.items():
-            _assert_cycling_submission(tmp_path / label / "run", decisions, current=label == "candidate")
-        # The released runner asked for two retries after the first model done.
-        # Its entire trace remains the control for every historical comparison.
-        candidate_expected = (baseline[0][:-2], baseline[1])
-    for label, actual_group in captured.items():
-        if label == baseline_label:
-            continue
-        expected_groups = candidate_expected if label == "candidate" else baseline
-        for role, expected_group, actual in zip(
-                ("decision", "summary"), expected_groups, actual_group, strict=True):
-            assert len(expected_group) == len(actual), (
-                f"{case}/{label} versus {baseline_label}: {role} count changed")
-            for index, (expected, actual_bytes) in enumerate(zip(expected_group, actual, strict=True), start=1):
-                prefix = len(os.path.commonprefix((expected, actual_bytes)))
-                assert actual_bytes == expected, (
-                    f"{case}/{label} versus {baseline_label}: {role} {index}: "
-                    f"expected {len(expected)} bytes, got {len(actual_bytes)}; "
-                    f"common prefix {prefix} bytes")
-    return baseline
+        for label, trace in captured.items():
+            _assert_cycling_submission(tmp_path / label / "run", trace.decisions, current=False)
+    _assert_same_provider_wire(captured["pinned"], captured["untouched"],
+                               f"{case}/{presentation}: untouched versus pinned")
+    return captured["pinned"]
 
 
 @pytest.mark.parametrize("case", ["no-repeat", "consecutive", "quoted", "stall", "cycling"])
 @pytest.mark.parametrize("presentation", ["history", "product"])
-def test_unaffected_requests_match_pinned_wire_bytes(tmp_path, control_trees, case, presentation):
-    _compare_control_bytes(tmp_path, control_trees, case, presentation)
+def test_unaffected_requests_match_pinned_wire_bytes(tmp_path, control_trees, case, presentation,
+                                                     request):
+    historical = _assert_historical_wire(tmp_path, control_trees, case, presentation)
+    if presentation == "history":
+        candidate = _capture_parity_wire(tmp_path, {"candidate": ROOT}, case, presentation)["candidate"]
+        _assert_same_provider_wire(historical, candidate, f"{case}/history: candidate versus pinned")
+        return
+
+    # The public product profile has evolved since the historical controls.
+    # Compare the same real scenario against the immediate public release.
+    release = request.getfixturevalue("adjacent_repeat_release")
+    captured = _capture_parity_wire(tmp_path, {"adjacent": release, "candidate": ROOT}, case,
+                                    presentation)
+    if case == "cycling":
+        for label, trace in captured.items():
+            _assert_cycling_submission(tmp_path / label / "run", trace.decisions, current=True)
+    _assert_adjacent_product_wire(captured["adjacent"], captured["candidate"], case=case)
 
 
 def test_cycling_product_requests_match_c37_with_hero_off(tmp_path, tmp_path_factory):
     from tools.pinned_tree import pinned_tree
 
-    published = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
-    decisions, summaries = _compare_control_bytes(
-        tmp_path, {"0.10.9": published, "candidate": ROOT}, "cycling", "product",
-        selected_labels=("0.10.9", "candidate"))
+    published = pinned_tree(ARCHIVED_RELEASE, tmp_path_factory)
+    trace = _capture_parity_wire(tmp_path, {"0.10.9": published}, "cycling", "product")["0.10.9"]
+    _assert_cycling_submission(tmp_path / "0.10.9" / "run", trace.decisions, current=False)
     original = json.loads((FIXTURE.parent / "fixtures/repeat_query_cycling_history.json").read_bytes())
     assert original["commit"] == "c37ddf28a802528455988f833cd4f8a6513eefe0"
     assert original["scenario"] == "cycling/product"
-    assert [sha256(body).hexdigest() for body in decisions] == original["decision_sha256"]
-    assert [sha256(body).hexdigest() for body in summaries] == original["summary_sha256"]
+    assert [sha256(body).hexdigest() for body in trace.decisions] == original["decision_sha256"]
+    assert [sha256(body).hexdigest() for body in trace.summaries] == original["summary_sha256"]
 
 
 @pytest.mark.parametrize("typed", ["on", "off"])
@@ -1475,4 +1613,6 @@ assert set(Path.cwd().rglob("*")) == before
 
 
 def test_unsuppressed_four_call_batch_costs_one_summary(tmp_path, control_trees):
-    _compare_control_bytes(tmp_path, control_trees, "four", "history")
+    historical = _assert_historical_wire(tmp_path, control_trees, "four", "history")
+    candidate = _capture_parity_wire(tmp_path, {"candidate": ROOT}, "four", "history")["candidate"]
+    _assert_same_provider_wire(historical, candidate, "four/history: candidate versus pinned")

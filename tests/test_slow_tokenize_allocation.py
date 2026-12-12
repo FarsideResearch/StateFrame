@@ -42,6 +42,33 @@ def test_tape_server_delays_only_configured_tokenize_calls():
     assert endpoint.delayed_tokenize_calls == (2,)
 
 
+def test_tape_server_tokenizer_recovers_after_slow_turn():
+    script = {
+        "turns": [{"message": {"role": "assistant", "content": "done"}}],
+        "tokenize_delay_s": 0.01,
+        "tokenize_slow_after_requests": 1,
+    }
+    with TapeServer(script) as endpoint:
+        def post(path, payload):
+            request = Request(
+                f"{endpoint.url}/{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=scaled(2)) as response:
+                return json.load(response)
+
+        for turn in range(3):
+            for _ in range(2):
+                assert post("tokenize", {"content": "hello"})["tokens"]
+            if turn < 2:
+                assert post("chat/completions", {"messages": []})["choices"]
+
+    assert [(row["provider_requests"], row["delayed"]) for row in endpoint.tokenize_request_log] == [
+        (0, False), (0, False), (1, True), (1, True), (2, False), (2, False),
+    ]
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.parametrize("case_id", SLOW_CASE_IDS, ids=SLOW_CASE_IDS)
 def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
@@ -49,15 +76,18 @@ def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
         tmp_path,
         case_id,
         tokenize_delay_s=TOKENIZE_DELAY_SECONDS,
-        tokenize_slow_calls=SLOW_TOKENIZE_CALLS,
+        # Hold tokenization slow throughout one actual solver turn, so a
+        # preparatory side call cannot consume the entire injected outage.
+        tokenize_slow_after_requests=1,
         tokenize_timeout_s=TOKENIZE_TIMEOUT_SECONDS,
         historical_allocation=True,
     )
 
-    assert outcome.delayed_tokenize_calls == SLOW_TOKENIZE_CALLS, (
-        f"{case_id}: replay did not reach all selected slow /tokenize calls; "
-        f"calls={outcome.delayed_tokenize_calls}, total={outcome.tokenize_request_count}"
-    )
+    calls = outcome.tokenize_request_log
+    assert any(row["provider_requests"] == 0 and not row["delayed"] for row in calls)
+    delayed = [row for row in calls if row["delayed"]]
+    assert delayed and all(row["provider_requests"] == 1 for row in delayed)
+    assert all(row["delayed"] for row in calls if row["provider_requests"] == 1)
     allocation_errors = [
         error for error in corpus.ALLOCATION_ERRORS if error in outcome.evidence
     ]

@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import kernel_shell_tool
-import kernel_work_record
 import pytest
 from _stateframe_home import isolated_stateframe_home
 from kernel_edit_handles import DeliveredSpan, SpanKind, mint_handles
@@ -76,22 +75,20 @@ def _obligation(obligation_id: str = "O1") -> dict[str, object]:
     }
 
 
-def test_shipped_profile_opts_out_of_spec_obligations_and_keeps_witness_authoring_enabled() -> None:
+def test_shipped_profile_has_no_obligation_ledger_switch_and_keeps_witness_authoring_enabled() -> None:
     candidate = Path(runner.__file__).parents[2]
     profile = json.loads((candidate / "src/stateframe/profiles/r2hc3.json").read_bytes())
 
-    # 6dfd965a made spec obligations opt-in while retaining the witness author setting.
-    assert profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
+    assert "STATEFRAME_SPEC_OBLIGATIONS" not in profile["switches"]
     assert profile["switches"]["STATEFRAME_SPEC_WITNESSES"] == "on"
 
 
-def test_witness_switch_defaults_off_independently_of_the_obligation_ledger(
+def test_witness_switch_defaults_off(
     tmp_path: Path, monkeypatch,
 ) -> None:
     root = tmp_path / "repo"
     root.mkdir()
     monkeypatch.delenv("STATEFRAME_SPEC_WITNESSES", raising=False)
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
     calls: list[str] = []
     state = {
         "spec_obligations": {"obligations": [_obligation()]},
@@ -99,18 +96,7 @@ def test_witness_switch_defaults_off_independently_of_the_obligation_ledger(
             "O1": {"path": "tests/_witness/test_W_O1.py", "sha256": "a" * 64},
         },
     }
-    ledger = Ledger([_obligation()])
     journal = _journal()
-
-    def request_bytes() -> bytes:
-        notice = kernel_work_record._spec_notice(ledger, ())
-        return json.dumps(
-            {"messages": [{"role": "user", "content": notice}]},
-            ensure_ascii=False, separators=(",", ":"),
-        ).encode("utf-8")
-
-    request_without_witness_support = request_bytes()
-    assert request_without_witness_support != b'{"messages":[{"role":"user","content":""}]}'
 
     authored = witness.author_witnesses(
         [_obligation()], spec_text="The public function doubles its input.",
@@ -120,14 +106,11 @@ def test_witness_switch_defaults_off_independently_of_the_obligation_ledger(
     assert task_scope_refusal("tests/_witness/test_W_O1.py", ()) is None
 
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
-    request_with_switch_off = request_bytes()
-
     assert authored == {}
     assert calls == []
     assert journal == {}
     assert not (root / "tests/_witness/test_W_O1.py").exists()
     assert witness.witness_gate(state, {}) == (True, (), "")
-    assert request_with_switch_off == request_without_witness_support
     assert runner.OPT_IN_SWITCHES["STATEFRAME_SPEC_WITNESSES"] == ("off", "on")
     assert runner.OPT_IN_ALIASES["STATEFRAME_SPEC_WITNESSES"] == {
         "0": "off", "false": "off", "1": "on", "true": "on",
@@ -135,83 +118,6 @@ def test_witness_switch_defaults_off_independently_of_the_obligation_ledger(
 
 
 @pytest.mark.host_sandbox
-def test_witnesses_off_preserves_the_native_ledger_contract(tmp_path: Path) -> None:
-    from enginecheck import Scenario, run
-
-    requirements = (
-        "Return the stable public count as 2.",
-        "Preserve the separate count status as ready.",
-    )
-    files = {
-        "counter.py": b"COUNT = 1\nSTATUS = 'pending'\n",
-        "tests/test_counter.py": (
-            b"from counter import COUNT, STATUS\n"
-            b"def test_O1_count():\n    assert COUNT == 2\n"
-            b"def test_O2_status():\n    assert STATUS == 'ready'\n"
-        ),
-    }
-    obligations = [
-        {"id": f"O{index}", "clause": "intro", "obligation": requirement,
-         "check": f"Run test_O{index} in tests/test_counter.py.",
-         "source": {"clause": "intro", "quote": requirement}, "files": ["counter.py"]}
-        for index, requirement in enumerate(requirements, start=1)
-    ]
-    steps = [
-        {"tool": "spec_obligations_answer", "arguments": {"obligations": obligations}},
-        {"tool": "obligations", "arguments": {"op": "list"}},
-        {"tool": "read", "arguments": {"path": "counter.py"}},
-        {"tool": "str_replace", "arguments": {
-            "path": "counter.py", "old_str": "COUNT = 1\nSTATUS = 'pending'",
-            "new_str": "COUNT = 2\nSTATUS = 'ready'",
-        }},
-        {"tool": "run_tests", "arguments": {"target": "tests/test_counter.py"}},
-        {"tool": "done", "arguments": {"summary": "Returned the public count and preserved its status."}},
-    ]
-    candidate = Path(runner.__file__).parents[2]
-    profile = json.loads((candidate / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    for name in ("STATEFRAME_SPEC_WITNESSES", "STATEFRAME_SPEC_WITNESS_PARALLEL"):
-        profile["switches"].pop(name, None)
-        profile.get("sources", {}).pop(name, None)
-    profile_path = tmp_path / "ledger-profile.json"
-    profile_path.write_text(json.dumps(profile), encoding="utf-8")
-    scenario = Scenario(
-        files=files, task=" ".join(requirements), steps=steps,
-        cli_args=("--profile", str(profile_path), "--apply-changes"),
-        switches={"STATEFRAME_SPEC_OBLIGATIONS": "on"},
-        max_turns=12,
-    )
-    ordinary = run(scenario, tmp_path / "absent")
-    explicitly_off = run(replace(scenario, switches={
-        **scenario.switches, "STATEFRAME_SPEC_WITNESSES": "off",
-    }), tmp_path / "explicitly-off")
-
-    for trace in (ordinary, explicitly_off):
-        assert trace.exit_code == 0, trace.output
-        assert (trace.repo / "counter.py").read_bytes() == b"COUNT = 2\nSTATUS = 'ready'\n"
-        assert not (trace.repo / "tests/_witness").exists()
-        assert [row["outcome"] for row in trace.events
-                if row.get("kind") == "spec_obligations_extract"] == ["model"]
-        assert not any(str(row.get("kind", "")).startswith("blind_witness") for row in trace.events)
-        discharges = {
-            (row["event"]["id"], row["event"]["test"], row["event"]["green"])
-            for row in trace.events
-            if row.get("kind") == "spec_obligation_ledger_event" and row["event"].get("op") == "discharge"
-        }
-        assert discharges == {
-            ("O1", "tests/test_counter.py::test_O1_count", True),
-            ("O2", "tests/test_counter.py::test_O2_status", True),
-        }
-        report, = (row for row in trace.events if row.get("kind") == "spec_obligations_final_report")
-        assert report["unmet"] == []
-        assert len(trace.requests) == len(steps)
-        assert any(
-            "O1" in str(message.get("content", "")) and "O2" in str(message.get("content", ""))
-            for body in trace.request_json for message in body["messages"]
-            if message.get("role") == "tool"
-        )
-    assert explicitly_off.requests == ordinary.requests
-
-
 def test_engine_run_path_calls_spec_witness_author_triage_and_gate() -> None:
     engine_path = Path(runner.__file__).parent / "engine" / "probes" / "react_repair.py"
     tree = ast.parse(engine_path.read_text(encoding="utf-8"))
@@ -922,7 +828,6 @@ def test_witness_write_is_refused_when_switch_is_on_and_allowed_when_off(
         reads.append(path)
         return path.read_bytes()
 
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
     assert task_scope_refusal(relpath, ()) == witness.refusal_text(relpath)
     refused = execute_edit_source(
         root, {"edits": [{"handle": handle, "old_text": "assert True", "new_text": "assert False"}]},

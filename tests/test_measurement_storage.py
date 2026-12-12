@@ -4,18 +4,20 @@ from __future__ import annotations
 import hashlib
 import json
 import lzma
+import os
 import pickle
+import struct
 import tarfile
 import zlib
 from types import SimpleNamespace
 
-import pytest
-
+import kernel_checkpoint as checkpoint
 import kernel_journal_store as journal_store
 import kernel_measurement as measurement
-import kernel_checkpoint as checkpoint
+import pytest
 from kernel_checkpoint import _journal_offset, _load_journal_chunk
 from kernel_timeline import TimelineIndex
+
 from stateframe import outcomes, resume, runner
 
 
@@ -163,22 +165,39 @@ def test_pack_torn_tail_retry_succeeds_and_reads_every_blob(tmp_path):
 
 
 def test_pack_torn_tail_and_crc_corruption(tmp_path):
+    for target in (0, 1):
+        for shift_ns in (0, 2_000_000_000):
+            case = tmp_path / f"{target}-{shift_ns}"
+            case.mkdir()
+            _check_torn_pack_crc(case, target, shift_ns)
+
+
+def _check_torn_pack_crc(tmp_path, target, shift_ns):
     directory, journal = _journal(tmp_path)
     first = _blob(directory, b'"first"')
     second = _blob(directory, b'"second"')
     measurement.seal_measurement_run(directory)
     measurement.pack_blobs(directory)
     pack = directory / "blobs" / "pack-0001.sfpk"
+    index = pack.with_suffix(".idx")
+    records = json.loads(index.read_bytes())["records"]
     with pack.open("ab") as stream:
         stream.write(b"SFPK\x00\x00")
-    (directory / "blobs" / "pack-0001.idx").unlink()
+    index.unlink()
     assert measurement._read_journal_blob(journal, first) == b'"first"'
     assert measurement._read_journal_blob(journal, second) == b'"second"'
+
+    # Digest order can differ from creation order. Corrupt only the requested record's CRC.
+    digest = (first, second)[target]
+    offset, length = records[digest]
+    before = pack.stat()
     data = bytearray(pack.read_bytes())
-    data[40] ^= 1
+    data[offset + struct.calcsize(journal_store._PACK_HEADER) + length] ^= 1
     pack.write_bytes(data)
+    # Check both a cached index and a rescan after the filesystem clock advances.
+    os.utime(pack, ns=(before.st_atime_ns, before.st_mtime_ns + shift_ns))
     with pytest.raises((ValueError, FileNotFoundError)):
-        measurement._read_journal_blob(journal, first)
+        measurement._read_journal_blob(journal, digest)
 
 
 def test_stale_pack_index_rebuilds(tmp_path):

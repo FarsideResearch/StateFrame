@@ -436,6 +436,13 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
         env["STATEFRAME_BYTE_WALL_DEGRADE"] = "on"
     if prompt_budget is not None:
         env["STATEFRAME_PROMPT_BUDGET"] = str(prompt_budget)
+    # This recording scripts the solver only. Keep the shipped sizing settings
+    # while disabling the independent witness and TestMaker side calls.
+    profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_bytes())
+    solver_only = {"STATEFRAME_SPEC_WITNESSES": "off", "STATEFRAME_TESTMAKER": "off"}
+    profile["switches"].update(solver_only)
+    profile_path = work / "quota-profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
     run_dir = work / "run"
     script = _QuotaScript(case["read_batches"])
     server = serve(script)
@@ -444,7 +451,7 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
             [
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
                 "--task", case["task"], "--model", script.model,
-                "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+                "--profile", str(profile_path), "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                 "--run-dir", str(run_dir), "--test-python", sys.executable,
                 "--max-turns", str(max_turns or len(script.steps) + 1),
                 "--no-run-env", "--quiet", "--json",
@@ -465,10 +472,12 @@ def _run_quota(work: Path, case: dict, *, historical: bool, degrade: bool,
     effective_env = json.loads((run_dir / "spec.json").read_bytes())["environment"]
     assert hero_source_evidence_enabled(effective_env) is (not historical)
     assert byte_wall_degrade_enabled(effective_env) is degrade
+    assert {name: effective_env[name] for name in solver_only} == solver_only
     if not summary["engine_result"] or summary["engine_result"].startswith("ERR"):
         pytest.fail(f"HERO replay failed before reaching a typed outcome: {summary}")
-    if summary["provider_sends"] != len(script.requests):
-        pytest.fail(f"HERO replay did not reach the expected provider boundary: {summary}")
+    wires = sorted((run_dir / "wire").glob("*.request.json"))
+    assert [wire.read_bytes() for wire in wires] == script.request_bytes
+    assert summary["provider_sends"] == len(wires), summary
     terminal = summary.get("engine_terminal") or {}
     if terminal.get("allocation_reason_code") == WALL:
         suspension = terminal["suspension"]

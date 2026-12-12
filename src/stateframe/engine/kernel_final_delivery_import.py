@@ -15,6 +15,87 @@ _SWITCH = "STATEFRAME_FINAL_DELIVERY_IMPORT"
 _MAX_CHECK_OUTPUT = 4000
 _TEST_DIRS = {"test", "tests", "testing"}
 _PYTEST_CONFIGS = {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
+# STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S is an IDLE window: the import child is
+# stopped only after this long without a progress record (one per module started),
+# so a slow walk on a loaded host keeps going while a hung module is caught.
+_DEFAULT_IDLE_TIMEOUT_S = 10.0
+_MAX_IDLE_TIMEOUT_S = 300.0
+# Ceiling for one import walk that keeps progressing; the run deadline still applies.
+_MAX_IMPORT_WALL_S = 900.0
+_PROGRESS_MARKERS = ('"stateframe_final_delivery_import"', '"stateframe_static_delivery_check"')
+
+
+class _ChildTimeout(subprocess.TimeoutExpired):
+    """A check child was stopped; ``reason`` is ``no_progress`` or ``deadline``."""
+
+    def __init__(self, cmd: object, elapsed: float, *, reason: str, idle_for: float,
+                 output: str, stderr: str) -> None:
+        super().__init__(cmd, elapsed, output=output, stderr=stderr)
+        self.reason = reason
+        self.elapsed = elapsed
+        self.idle_for = idle_for
+
+
+def _run_child(command: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float,
+               idle_timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Run one check child; with ``idle_timeout`` stop it only when progress records stop."""
+    import threading
+    from time import monotonic
+
+    started = monotonic()
+    last_progress = [started]
+    process = subprocess.Popen(
+        list(command), cwd=cwd, env=dict(env), stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, errors="replace")
+    stdout_rows: list[str] = []
+    stderr_rows: list[str] = []
+
+    def _pump(stream: object, sink: list[str], tracks_progress: bool) -> None:
+        for line in stream:  # type: ignore[attr-defined]
+            sink.append(line)
+            if tracks_progress and any(marker in line for marker in _PROGRESS_MARKERS):
+                last_progress[0] = monotonic()
+
+    pumps = [threading.Thread(target=_pump, args=(process.stdout, stdout_rows, True), daemon=True),
+             threading.Thread(target=_pump, args=(process.stderr, stderr_rows, False), daemon=True)]
+    for pump in pumps:
+        pump.start()
+    reason = ""
+    while True:
+        try:
+            process.wait(timeout=0.05)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        now = monotonic()
+        if now - started >= timeout:
+            reason = "deadline"
+        elif idle_timeout is not None and now - last_progress[0] >= idle_timeout:
+            reason = "no_progress"
+        if reason:
+            from kernel_reason_log import emit_kill
+
+            emit_kill("final_delivery_import", target="delivery check child", pid=process.pid,
+                      why=reason, elapsed_s=now - started)
+            process.kill()
+            process.wait()
+            break
+    for pump in pumps:
+        # A grandchild that inherited the pipes must not hold the check open.
+        pump.join(timeout=2.0)
+    stdout, stderr = "".join(stdout_rows), "".join(stderr_rows)
+    if reason:
+        now = monotonic()
+        raise _ChildTimeout(command, now - started, reason=reason,
+                            idle_for=now - last_progress[0], output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(list(command), process.returncode, stdout, stderr)
+
+
+def _load_1m() -> float | None:
+    try:
+        return round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        return None
 
 
 def enabled() -> bool:
@@ -279,12 +360,14 @@ def _run_check(
     })
     environment.pop("PYTEST_ADDOPTS", None)
     try:
-        timeout_budget = float(environment.get("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "10"))
+        timeout_budget = float(environment.get(
+            "STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", str(_DEFAULT_IDLE_TIMEOUT_S)))
     except (TypeError, ValueError):
-        timeout_budget = 10.0
+        timeout_budget = _DEFAULT_IDLE_TIMEOUT_S
     if timeout_budget != timeout_budget:
-        timeout_budget = 10.0
-    timeout_budget = min(30.0, max(0.1, timeout_budget))
+        timeout_budget = _DEFAULT_IDLE_TIMEOUT_S
+    # Idle window per progress record for the import walk; wall window for collection.
+    timeout_budget = min(_MAX_IDLE_TIMEOUT_S, max(0.1, timeout_budget))
     interpreter = selected_test_python()
     import_paths = [str(path) for path in import_roots]
     import_lines = [
@@ -433,12 +516,21 @@ def _run_check(
     import_command = [interpreter, "-c", import_code]
     collect_args = ["--collect-only", "-q", "-p", "no:cacheprovider",
                     "-o", "addopts=", *visible_tests]
-    collect_code = ("import sys; sys.path[:0] = " + repr(import_paths)
-                    + "; import pytest; raise SystemExit(pytest.main(" + repr(collect_args) + "))")
+    # The plugin reports each collector as it starts, so collection is progress-timed too.
+    collect_code = "\n".join((
+        "import json, sys",
+        f"sys.path[:0] = {import_paths!r}",
+        "import pytest",
+        "class _StateframeCollectProgress:",
+        "    def pytest_collectstart(self, collector):",
+        "        print(json.dumps({'stateframe_final_delivery_import': {'event': 'collecting', 'module': collector.nodeid or '.'}}), flush=True)",
+        f"raise SystemExit(pytest.main({collect_args!r}, plugins=[_StateframeCollectProgress()]))",
+    ))
     collect_command = [interpreter, "-c", collect_code]
     results: dict[str, object] = {"import": None, "collect": None}
     child_timed_out = False
-    check_deadline = monotonic() + timeout_budget
+    check_started = monotonic()
+    check_deadline = check_started + _MAX_IMPORT_WALL_S
     run_remaining = _remaining_check_time(terminal=terminal)
     if run_remaining is not None:
         check_deadline = min(check_deadline, monotonic() + run_remaining)
@@ -488,6 +580,9 @@ def _run_check(
             results[phase] = {"status": "skipped_no_visible_tests", "module": None,
                               "summary": "no visible test paths were declared"}
             continue
+        if phase == "collect":
+            # Collection gets its own walk ceiling; progress records drive its idle window.
+            check_deadline = monotonic() + _MAX_IMPORT_WALL_S
         timeout = _remaining()
         if timeout <= 0:
             results[phase] = {
@@ -519,9 +614,9 @@ def _run_check(
                         "summary": "static delivery check timed out before its child could start",
                     }
                 break
-            completed = subprocess.run(
-                sandboxed_command, cwd=root, env=sandboxed_environment, capture_output=True,
-                text=True, timeout=timeout, check=False,
+            completed = _run_child(
+                sandboxed_command, cwd=root, env=sandboxed_environment, timeout=timeout,
+                idle_timeout=timeout_budget,
             )
             output = (completed.stdout or "") + "\n" + (completed.stderr or "")
             protocol = _protocol(completed.stdout)
@@ -574,11 +669,6 @@ def _run_check(
                     "status": "timeout", "findings": [],
                     "summary": "static delivery child exceeded its bounded timeout",
                 }
-                if visible_tests:
-                    check_deadline = monotonic() + timeout_budget
-                    run_remaining = _remaining_check_time(terminal=terminal)
-                    if run_remaining is not None:
-                        check_deadline = min(check_deadline, monotonic() + run_remaining)
             else:
                 if phase == "import" and static_enabled:
                     results["static"] = {
@@ -592,14 +682,26 @@ def _run_check(
                         _text(error.stdout), phase=phase))
                     status = "failed"
                 else:
+                    collecting = next((row for row in reversed(protocol)
+                                       if row.get("event") == "collecting"), None)
                     failing_module = (
                         str(progress_record.get("module"))
                         if phase == "import" and progress_record is not None
                         and progress_record.get("module") else fallback_module)
-                    failure_summary = (
-                        f"{phase} check timed out while importing {progress_record.get('module')}"
-                        if phase == "import" and progress_record is not None
-                        and progress_record.get("module") else f"{phase} check timed out")
+                    reason = getattr(error, "reason", "deadline")
+                    if phase == "import" and reason == "no_progress":
+                        failure_summary = (
+                            f"import of {failing_module} made no progress for "
+                            f"{timeout_budget:g} s")
+                    elif phase == "collect" and reason == "no_progress":
+                        target = (collecting or {}).get("module") or "visible tests"
+                        failure_summary = (
+                            f"collection of {target} made no progress for {timeout_budget:g} s")
+                    else:
+                        failure_summary = (
+                            f"{phase} check timed out while importing {progress_record.get('module')}"
+                            if phase == "import" and progress_record is not None
+                            and progress_record.get("module") else f"{phase} check timed out")
                     status = "timeout"
                 results[phase] = {
                     "status": status,
@@ -607,6 +709,14 @@ def _run_check(
                     "module": failing_module,
                     "summary": failure_summary,
                 }
+                if status == "timeout":
+                    results[phase].update({
+                        "reason": getattr(error, "reason", "deadline"),
+                        "elapsed_s": round(float(getattr(error, "elapsed", 0.0) or 0.0), 2),
+                        "idle_budget_s": timeout_budget,
+                        "wall_budget_s": round(float(error.timeout or 0.0), 2),
+                        "load_1m": _load_1m(),
+                    })
         except (OSError, RuntimeError) as error:
             results[phase] = {
                 "status": "failed", "module": module if phase == "import" else "pytest_collection",
@@ -804,8 +914,44 @@ def _run_product_check(runtime: object, *, terminal: bool = False,
         return {"status": "skipped", "failing_module": None,
                 "error": "local Python package could not be identified", "checks": {}}
     module, import_roots = project
-    return _run_check(runtime, root, module, import_roots, _visible_tests(runtime, root),
-                      terminal=terminal)
+    outcome = _run_check(runtime, root, module, import_roots, _visible_tests(runtime, root),
+                         terminal=terminal)
+    if outcome.get("status") == "timeout":
+        _journal_timeout(runtime, outcome, terminal=terminal)
+    return outcome
+
+
+def _timeout_details(outcome: Mapping[str, object]) -> dict[str, object]:
+    """The timed-out check's module, reason, elapsed and budgets for journal and receipt."""
+    checks = outcome.get("checks")
+    phase, timed = "import", {}
+    if isinstance(checks, Mapping):
+        for key in ("import", "collect"):
+            check = checks.get(key)
+            if isinstance(check, Mapping) and check.get("status") == "timeout":
+                phase, timed = key, check
+                break
+    return {
+        "failing_module": outcome.get("failing_module"),
+        "phase": phase,
+        "reason": timed.get("reason", "deadline" if timed.get("child_started") else "not_started"),
+        "elapsed_s": timed.get("elapsed_s"),
+        "idle_budget_s": timed.get("idle_budget_s"),
+        "wall_budget_s": timed.get("wall_budget_s"),
+        "load_1m": timed.get("load_1m", _load_1m()),
+    }
+
+
+def _journal_timeout(runtime: object, outcome: Mapping[str, object], *, terminal: bool) -> None:
+    journal = getattr(runtime, "journal", None)
+    if journal is None:
+        return
+    journal.emit(
+        "final_delivery_import_timeout", producer="kernel_final_delivery_import",
+        terminal=terminal, step=getattr(runtime, "current_step", None),
+        error=str(outcome.get("error") or "")[:_MAX_CHECK_OUTPUT],
+        **_timeout_details(outcome), dispatch=False,
+    )
 
 
 def _retry_deferred_terminal_check(
@@ -844,6 +990,19 @@ def _notice(result: Mapping[str, object]) -> str:
     )
 
 
+def _turn_limit(runtime: object) -> int | None:
+    """The limit that ``step`` counts against, so a repair turn is never planned past the last one.
+
+    Under a response budget ``runtime.step_limit`` is the tool-call cap (responses times the tool
+    multiplier) while checkpoint steps count responses, so the response limit applies there, as in
+    the runtime's own steps-left accounting.
+    """
+    budget = getattr(runtime, "decision_budget", None)
+    if budget is not None and getattr(budget, "mode", "decision") == "response":
+        return getattr(budget, "limit", None)
+    return getattr(runtime, "step_limit", None)
+
+
 def observe_closed_action(runtime: object, record: Mapping[str, object], messages: Sequence[dict]) -> None:
     static_enabled = os.environ.get("STATEFRAME_STATIC_DELIVERY_CHECK", "off").strip().lower() in {
         "on", "1", "true", "yes",
@@ -861,6 +1020,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
         state.pop("latest_static", None)
         return
     state.pop("terminal_recheck_attempted", None)
+    state.pop("inconclusive", None)
     if state.get("timed_out"):
         state["timed_out"] = False
         state["latest_failure"] = None
@@ -888,16 +1048,30 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if outcome.get("status") == "passed":
         state["latest_failure"] = None
         state["notice_delivered"] = False
+        state["notice_pending"] = None
         state.pop("terminal_restore", None)
         _capture_checkpoint(runtime, state, record)
         return
     if outcome.get("status") == "timeout":
+        previous = state.get("latest_failure")
         state["latest_failure"] = outcome
         state["failure_step"] = step
         state["timed_out"] = True
-        state["notice_delivered"] = True
-        state["notice_pending"] = None
-        state["repair_step"] = None
+        if outcome.get("retryable_terminal_check") is True or state.get("repair_used"):
+            # The engine deadline stopped the check before it ran; nothing to show.
+            state["notice_delivered"] = True
+            state["notice_pending"] = None
+        else:
+            # A hung module is a red the model can fix, like an import exception.
+            state["notice_delivered"] = False
+            state["notice_pending"] = _notice(outcome)
+            if (previous is None and state.get("repair_step") is None):
+                try:
+                    limit = _turn_limit(runtime)
+                    if limit is None or int(step) + 1 < int(limit):
+                        state["repair_step"] = int(step) + 1
+                except (TypeError, ValueError):
+                    pass
         runtime.journal.emit(
             "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
             status="timeout", failing_module=outcome.get("failing_module"),
@@ -944,7 +1118,7 @@ def observe_closed_action(runtime: object, record: Mapping[str, object], message
     if previous is None and not state.get("repair_used") and state.get("repair_step") is None:
         try:
             current_step = int(step)
-            limit = getattr(runtime, "step_limit", None)
+            limit = _turn_limit(runtime)
             if limit is None or current_step + 1 < int(limit):
                 state["repair_step"] = current_step + 1
         except (TypeError, ValueError):
@@ -1100,21 +1274,12 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
             return None
         if failure.get("status") == "timeout" or state.get("timed_out"):
             state["timed_out"] = True
-            checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
-            state["terminal_restore"] = {
-                "checkpoint_used": checkpoint_used,
-                "restore_status": restore_status,
-                "failing_module": failure.get("failing_module"),
-                "error": failure.get("error") or "import check timed out",
-                "status": "timeout",
-            }
-            runtime.journal.emit(
-                "final_delivery_import_checkpoint", producer="kernel_final_delivery_import",
-                status="timeout_before_done", checkpoint_id=checkpoint_used,
-                restore_status=restore_status, failing_module=failure.get("failing_module"),
-                step=current_step, dispatch=False,
-            )
-            return None
+            if not (not state.get("repair_used") and not state.get("notice_delivered")
+                    and state.get("repair_step") == current_step + 1):
+                # A timeout is inconclusive, never evidence of a broken tree: no restore.
+                _record_inconclusive(runtime, state, failure, stage="done", step=current_step)
+                return None
+            # Otherwise the hung module gets the same repair turn as an import exception.
     if (not state.get("repair_used") and not state.get("notice_delivered")
             and state.get("repair_step") == current_step + 1):
         state["notice_delivered"] = True
@@ -1148,6 +1313,18 @@ def close_before_done(runtime: object, messages: Sequence[dict], current_step: i
         failing_module=failure.get("failing_module"), step=current_step, dispatch=False,
     )
     return None
+
+
+def _record_inconclusive(runtime: object, state: dict[str, object],
+                         outcome: Mapping[str, object], *, stage: str, step: object) -> None:
+    """Journal a timed-out check loudly; the receipt row repeats these details."""
+    details = {**_timeout_details(outcome),
+               "error": str(outcome.get("error") or "import check timed out")[:_MAX_CHECK_OUTPUT]}
+    state["inconclusive"] = details
+    runtime.journal.emit(
+        "final_delivery_import_inconclusive", producer="kernel_final_delivery_import",
+        stage=stage, step=step, action="deliver_as_is", **details, dispatch=False,
+    )
 
 
 def begin_turn(runtime: object, current_step: int) -> None:
@@ -1217,14 +1394,20 @@ def prepare_submission(runtime: object, *, workspace_root: Path | None = None) -
         if not isinstance(latest, Mapping):
             return False
         outcome = latest
-    if outcome.get("status") == "timeout":
-        state["timed_out"] = True
     if outcome.get("status") in {"passed", "skipped"}:
         state["timed_out"] = False
         state["latest_failure"] = None
         return False
     state["latest_failure"] = outcome
     state["failure_step"] = getattr(runtime, "current_step", None)
+    if outcome.get("status") == "timeout":
+        # Inconclusive at submission: deliver the work as is; only exceptions restore.
+        state["timed_out"] = True
+        state["notice_pending"] = None
+        state["notice_delivered"] = True
+        _record_inconclusive(runtime, state, outcome, stage="submission",
+                             step=state["failure_step"])
+        return False
     state["notice_pending"] = None
     state["notice_delivered"] = True
     checkpoint_used, restore_status = _restore_checkpoint(runtime, state, workspace_root)
@@ -1326,6 +1509,21 @@ def _publish_restored_candidate(runtime: object, store: object, checkpoint: obje
     return True
 
 
+def _deliver_inconclusive(runtime: object, state: dict[str, object],
+                          failure: Mapping[str, object], result: Mapping[str, object]) -> None:
+    """Receipt row for a timed-out check: the current tree ships and nothing is restored."""
+    details = state.get("inconclusive")
+    if not isinstance(details, Mapping):
+        _record_inconclusive(runtime, state, failure, stage="final", step=state.get("failure_step"))
+        details = state["inconclusive"]
+    runtime.journal.emit(
+        "final_delivery_import", producer="kernel_final_delivery_import",
+        status="check_inconclusive", action="deliver_as_is", checkpoint_used=None,
+        restore_status="not_attempted", terminal_result=str(result.get("result", "unknown")),
+        **dict(details), dispatch=False,
+    )
+
+
 def finalize_delivery(runtime: object, result: Mapping[str, object], messages: Sequence[dict] | None) -> None:
     if not enabled():
         return
@@ -1347,23 +1545,13 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
         failure = state.get("latest_failure")
         timed_out = bool(state.get("timed_out")) or (
             isinstance(failure, Mapping) and failure.get("status") == "timeout")
-    if timed_out:
+    restored_for_failure = (isinstance(terminal_restore, Mapping)
+                            and terminal_restore.get("restore_status") == "ACTIVATED"
+                            and terminal_restore.get("status") != "timeout")
+    if timed_out and not restored_for_failure:
         state["timed_out"] = True
-        if isinstance(terminal_restore, Mapping):
-            checkpoint_used = terminal_restore.get("checkpoint_used")
-            restore_status = str(terminal_restore.get("restore_status") or "not_attempted")
-        else:
-            checkpoint_used, restore_status = _restore_checkpoint(runtime, state)
-        restored = restore_status == "ACTIVATED"
-        failure = failure if isinstance(failure, Mapping) else {}
-        runtime.journal.emit(
-            "final_delivery_import", producer="kernel_final_delivery_import",
-            status="timeout", failing_module=failure.get("failing_module"),
-            action="restored_checkpoint" if restored else "deliver_as_is",
-            checkpoint_used=checkpoint_used, restore_status=restore_status,
-            error=str(failure.get("error") or "import check timed out")[:_MAX_CHECK_OUTPUT],
-            terminal_result=str(result.get("result", "unknown")), dispatch=False,
-        )
+        _deliver_inconclusive(runtime, state, failure if isinstance(failure, Mapping) else {},
+                              result)
         return
     if (isinstance(terminal_restore, Mapping)
             and terminal_restore.get("restore_status") == "ACTIVATED"
@@ -1381,16 +1569,7 @@ def finalize_delivery(runtime: object, result: Mapping[str, object], messages: S
     if outcome.get("status") == "timeout":
         state["timed_out"] = True
         state["latest_failure"] = outcome
-        checkpoint_used, action = _restore_checkpoint(runtime, state)
-        restored = action == "ACTIVATED"
-        runtime.journal.emit(
-            "final_delivery_import", producer="kernel_final_delivery_import",
-            status="timeout", failing_module=outcome.get("failing_module"),
-            action="restored_checkpoint" if restored else "deliver_as_is",
-            checkpoint_used=checkpoint_used, restore_status=action,
-            error=str(outcome.get("error") or "import check timed out")[:_MAX_CHECK_OUTPUT],
-            terminal_result=str(result.get("result", "unknown")), dispatch=False,
-        )
+        _deliver_inconclusive(runtime, state, outcome, result)
         return
     if outcome.get("status") == "skipped":
         runtime.journal.emit(

@@ -16,6 +16,54 @@ _REF = re.compile(r"(?:refs/)?[A-Za-z0-9_./-]+(?:[~^][0-9]*)*\Z")
 _MAX_OUTPUT = 64 * 1024
 
 
+# Repository config is untrusted (a workspace .git can be written by the model): these
+# overrides keep fsmonitor, hooks and pagers from running commands for read-only git calls.
+HARDENING_FLAGS: tuple[str, ...] = ("--no-pager", "-c", "core.fsmonitor=false",
+                                    "-c", "core.hooksPath=empty-hooks")
+
+
+def hardened_git_env(home: str) -> dict[str, str]:
+    """Environment for git reads: no system/global config, no prompts, no optional locks."""
+    return {"PATH": os.defpath, "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C", "HOME": home}
+
+
+def hardened_workspace_git(root: Path | str, *args: str) -> list[str]:
+    """git argv for a read on a workspace checkout whose .git/config is untrusted."""
+    # Repo config is model-writable: neutralize every command-naming key we can override
+    # (a relative hooksPath would also resolve inside the worktree, hence /dev/null).
+    overrides = [flag for setting in _NEUTRALIZE for flag in ("-c", setting)]
+    return ["git", "-C", str(root), "--no-pager", "--no-optional-locks", *overrides, *args]
+
+
+# Config keys whose command can run during a workspace read (status refreshes run clean
+# filters and process filters; textconv/external diff and merge drivers run when diffs or
+# merges happen) and that a command-line -c cannot reliably neutralize (filter and diff
+# drivers are named by attributes; includes pull in files that can live anywhere). Refused.
+# Everything else that names a command (hooksPath, pagers, credential helpers, sshCommand,
+# protocol allow-lists, fsmonitor) cannot fire on status/ls-files/rev-parse and is also
+# overridden by hardened_workspace_git, so it is neutralized rather than refused: husky and
+# lefthook repos set core.hooksPath in .git/config.
+_COMMAND_KEYS = re.compile(
+    r"(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command)|diff\.external|"
+    r"merge\..+\.driver|include\.path|includeif\..+\.path)\Z")
+# Applied to every workspace read: these override repo config for anything that names a command.
+_NEUTRALIZE = ("core.fsmonitor=false", f"core.hooksPath={os.devnull}", "core.pager=cat",
+               "core.sshCommand=false", "credential.helper=", "protocol.allow=never",
+               "protocol.ext.allow=never", "core.askPass=false", "diff.external=")
+
+
+def command_config_keys(listing: str) -> list[str]:
+    """Keys in a `git config --null --list` listing that would run a command we cannot neutralize."""
+    found: set[str] = set()
+    for entry in listing.split("\0"):
+        key = entry.partition("\n")[0].lower()
+        if key and _COMMAND_KEYS.match(key):
+            found.add(key)
+    return sorted(found)
+
+
 class GitRequestError(ValueError):
     """A git request is unsafe or outside the read-only surface."""
 
@@ -191,10 +239,8 @@ class GitView:
         return view
 
     def env(self) -> dict[str, str]:
-        return {"PATH": os.defpath, "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.workspace),
-                "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0",
-                "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C", "HOME": str(self.git_dir / "scratch-home")}
+        return {**hardened_git_env(str(self.git_dir / "scratch-home")),
+                "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.workspace)}
 
     def _scope(self) -> list[str]:
         # Git pathspec exclusions are a first barrier; filter_output is the second.
@@ -221,8 +267,7 @@ class GitView:
         extra = set(params) - allowed
         if extra:
             raise GitRequestError(f"unsupported {action} parameters: {', '.join(sorted(extra))}")
-        base = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace}",
-                "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=empty-hooks"]
+        base = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace}", *HARDENING_FLAGS]
         if action in {"status", "diff"}:
             against = params.get("against", "baseline")
             if against not in {"baseline", "HEAD"}:

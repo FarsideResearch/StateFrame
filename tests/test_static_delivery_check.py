@@ -15,6 +15,7 @@ import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import EngineRunTimeout, run_monitored
 from stateframe.scripted_endpoint import Script, serve
 from tools.pinned_tree import pinned_tree
 import kernel_final_delivery_import as final_delivery
@@ -139,9 +140,9 @@ def _run_scripted_engine(
     ]
     try:
         try:
-            result = subprocess.run(command, cwd=engine_root, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
-        except subprocess.TimeoutExpired:
+            result = run_monitored(command, cwd=engine_root, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
+        except EngineRunTimeout:
             pytest.fail(f"scripted {label} run did not reach its terminal response", pytrace=False)
         script.assert_consumed()
         return result, list(script.request_bytes), measurement_events(run_dir), run_dir
@@ -199,9 +200,9 @@ def test_done_refuses_importable_but_statically_broken_package(tmp_path: Path) -
     ]
     try:
         try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
-        except subprocess.TimeoutExpired:
+            result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
+        except EngineRunTimeout:
             pytest.fail("scripted permission turn loop did not reach the repaired done response",
                         pytrace=False)
         assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
@@ -400,7 +401,7 @@ def test_import_walk_timeout_during_static_check_is_nonblocking(monkeypatch, tmp
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 1),
                                         output=passed)
 
-    monkeypatch.setattr(subprocess, "run", timed_out)
+    monkeypatch.setattr(final_delivery, "_run_child", timed_out)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), (), terminal=False)
     assert outcome["status"] == "skipped", outcome
@@ -467,9 +468,9 @@ def test_static_delivery_check_off_matches_absent_profile_request_bytes(tmp_path
         ]
         try:
             try:
-                result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                        text=True, timeout=scaled(240), check=False)
-            except subprocess.TimeoutExpired:
+                result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                        text=True, expected_seconds=scaled(240), check=False)
+            except EngineRunTimeout:
                 pytest.fail(f"static switch {mode} run did not reach its done response",
                             pytrace=False)
             assert result.returncode == 0, result.stdout[-2_000:] + result.stderr[-4_000:]
@@ -514,7 +515,7 @@ def test_static_timeout_still_collects_a_deleted_visible_test(monkeypatch, tmp_p
             command, 4, stdout="",
             stderr="FileNotFoundError: tests/test_deleted.py\nno tests collected\n")
 
-    monkeypatch.setattr(subprocess, "run", run_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_child)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), ("tests/test_deleted.py",), terminal=False)
 
@@ -568,9 +569,10 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         return real_monotonic() + (11.0 if clock["exhausted"] else 0.0)
 
     monkeypatch.setattr(time, "monotonic", logical_monotonic)
-    real_run = subprocess.run
+    real_run = final_delivery._run_child
     calls: list[list[str]] = []
     requested_timeouts: list[float] = []
+    idle_windows: list[float | None] = []
     timed_out_output: list[bytes | str] = []
 
     def run_real_child(command: list[str], *args, **kwargs):
@@ -578,6 +580,7 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         run_kwargs = dict(kwargs)
         requested_timeout = run_kwargs.pop("timeout")
         requested_timeouts.append(requested_timeout)
+        idle_windows.append(run_kwargs.get("idle_timeout"))
         actual_timeout = min(requested_timeout, 5.0) if len(calls) == 1 else requested_timeout
         monkeypatch.setattr(time, "monotonic", real_monotonic)
         try:
@@ -591,12 +594,13 @@ def test_import_failure_and_visible_collection_survive_static_child_timeout(
         finally:
             monkeypatch.setattr(time, "monotonic", logical_monotonic)
 
-    monkeypatch.setattr(subprocess, "run", run_real_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_real_child)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path / "src",),
         ("tests/test_visible.py",), terminal=False)
 
-    assert 9.9 <= requested_timeouts[0] <= 10.0, requested_timeouts
+    # The default 10 s budget is the import child's idle window, not its wall.
+    assert idle_windows[0] == 10.0, idle_windows
     output = timed_out_output[0]
     output_bytes = output.encode() if isinstance(output, str) else output
     assert b"fixture.broken" in output_bytes, timed_out_output

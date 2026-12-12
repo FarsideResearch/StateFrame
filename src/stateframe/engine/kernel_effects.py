@@ -137,10 +137,24 @@ class ContentStore:
         finally:
             os.close(fd)
 
+    def _capture_link(self, workspace: Path, relative: str, entry: Entry) -> None:
+        """Save a link's own target text (never the target's content) by digest."""
+        try:
+            text = os.readlink(Path(workspace) / relative)
+        except OSError as error:
+            raise EffectError(f"workspace changed while capturing {relative}") from error
+        data = text.encode("utf-8", errors="surrogateescape")
+        if hashlib.sha256(data).hexdigest() != entry.digest or len(data) != entry.size:
+            raise EffectError(f"workspace changed while capturing {relative}")
+        self.put(data)
+
     def capture(self, workspace: Path, manifest: Manifest) -> None:
         """Seed pre-call bytes; reject a workspace changed since its manifest was scanned."""
         _validate_manifest_limits(manifest)
         for relative, entry in manifest.items():
+            if entry.kind == "symlink":
+                self._capture_link(workspace, relative, entry)
+                continue
             if entry.kind != "file":
                 continue
             with _capture_source(workspace, relative, entry) as fd:
@@ -833,6 +847,19 @@ def _remove(path: Path) -> None:
         os.unlink(path)
 
 
+def _restore_link(target: Path, relative: str, old: Entry, store: EffectReader) -> None:
+    """Recreate a pre-call symlink with its exact saved text; never follow any link."""
+    if old.digest is None:
+        raise EffectError(f"pre-call symlink has no digest: {relative}")
+    data = store.get(old.digest)  # digest-verified; raises when the bytes are unavailable
+    if hashlib.sha256(data).hexdigest() != old.digest or len(data) != old.size:
+        raise EffectError(f"saved symlink target does not match its record: {relative}")
+    text = data.decode("utf-8", errors="surrogateescape")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _remove(target)  # lstat-based: unlinks a link itself, never its target
+    os.symlink(text, target)
+
+
 def _restore(
     root: Path,
     relative: str,
@@ -845,6 +872,9 @@ def _restore(
     old = before.get(relative)
     if old is None:
         _remove(target)
+        return
+    if old.kind == "symlink":
+        _restore_link(target, relative, old, store)
         return
     if old.kind not in {"file", "dir"}:
         raise EffectError(f"cannot restore pre-call {old.kind} at {relative}")

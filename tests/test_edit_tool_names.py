@@ -33,7 +33,7 @@ NON_EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "dispute", "dispute_check", "done", "edit_receipt", "fact", "file_list",
     "git", "grep", "job_kill", "job_output", "job_status", "job_stop",
     "job_wait", "launch_job", "list_dir", "list_files", "localization_frontier",
-    "localize", "new_contract", "new_contract_fact", "note_retrieve",
+    "localize", "new_contract", "new_contract_fact", "outline", "note_retrieve",
     "note_update", "parallel", "predict", "probe", "pytest", "question_gate",
     "read", "read_check_receipt", "read_file", "read_ticket", "recall",
     "recall_evidence", "references", "reproduce", "requirement_table",
@@ -72,7 +72,6 @@ OFFER_REVIEWED: dict[str, str] = {
     'src/stateframe/engine/kernel_done_is_submit_authority.py:_OWNERLESS_PROGRESS_TOOLS': 'Selects the recovery actions named in the ownerless refusal.',
     'src/stateframe/engine/kernel_capability_floor.py:CAPABILITY_GROUPS': 'Keeps the existing capability floor and its tool order.',
     'src/stateframe/engine/kernel_capability_floor.py:SCOPE_TURN_PREFERRED_TOOLS': 'Pins the preferred order and receipt for scoped edit turns.',
-    'src/stateframe/engine/kernel_convergence_observer.py:_route': 'Keeps both ordered recovery suggestions in the model-facing notice.',
     'src/stateframe/engine/kernel_frame_budget.py:_EDIT_TOOLS': 'Limits the schemas offered by each frame-budget gear.',
     'src/stateframe/engine/kernel_frame_budget.py:CONTRACT_TOOLS': 'Pins which provider schemas bypass compaction.',
     'src/stateframe/engine/kernel_request_budget.py:_CORE_TOOLS': 'Pins schema priority during provider request trimming.',
@@ -106,7 +105,6 @@ REVIEWED_OFFER_COUNTS: dict[str, int] = {
     "src/stateframe/engine/kernel_stateframe_runtime.py:StateFrameRuntime._host_closure_for_done": 2,
     "src/stateframe/engine/kernel_readiness_authority.py:menu_violations": 2,
     "src/stateframe/engine/kernel_done_readiness_authority.py:_candidate_recoveries": 2,
-    "src/stateframe/engine/kernel_convergence_observer.py:_route": 2,
     "src/stateframe/engine/kernel_tokenlab_stall_breaker.py:_project_stallwire_menu": 2,
 }
 

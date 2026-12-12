@@ -300,7 +300,6 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
     sent = []
     root = Path(__file__).resolve().parents[1]
     profile = json.loads((root / "src/stateframe/profiles/r2hc3.json").read_bytes())
-    profile["switches"]["STATEFRAME_SPEC_OBLIGATIONS"] = "off"
     profile["switches"]["STATEFRAME_SPEC_WITNESSES"] = "off"
     profile_path = tmp_path / "cutoff-only-profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -356,7 +355,6 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
 
     output = capsys.readouterr()
     spec = json.loads((run / "spec.json").read_bytes())
-    assert spec["environment"]["STATEFRAME_SPEC_OBLIGATIONS"] == "off"
     assert spec["environment"]["STATEFRAME_SPEC_WITNESSES"] == "off"
     assert len(sent) == 3, output.out + output.err
     assert len(set(sent)) == 3
@@ -510,7 +508,6 @@ def test_native_thinking_length_bounds_exactly_one_next_primary(tmp_path, monkey
     monkeypatch.setenv("STATEFRAME_HOME", isolated_stateframe_home())
     monkeypatch.setenv("STATEFRAME_ENDPOINT_REQUEST_FORMAT", "llama.cpp")
     monkeypatch.setenv("REACT_REASONING_BUDGET_TOKENS", "-1")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "off")
     profile = json.loads(profiles.profile_path(profiles.LOCAL).read_bytes())
     # Exercise cutoff recovery with an unbounded request before the reserve can cap it.

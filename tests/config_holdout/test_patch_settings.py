@@ -40,9 +40,6 @@ track_clause_footnotes = true
 [observability]
 route_settings_evidence = true
 telemetry_phase_spans = true
-
-[experimental]
-estimate_planning_evidence_value = true
 """
 
 PATCH_CARRIERS = {
@@ -60,7 +57,6 @@ PATCH_CARRIERS = {
     "STATEFRAME_VISIBLE_REFRESH": "off",
     "STATEFRAME_PROPOSITION_FOOTNOTES": "on",
     "STATEFRAME_CONFIG_PROVENANCE": "on",
-    "STATEFRAME_PLAN_OBSERVATION_VALUE": "on",
 }
 
 

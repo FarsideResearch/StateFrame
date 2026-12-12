@@ -49,6 +49,24 @@ _ORIGIN_LOCKS_GUARD = threading.Lock()
 _JOURNAL_GUARD = threading.Lock()
 
 
+# Provider capability: dialects whose hosted providers stream replies as OpenAI-style SSE
+# (OpenAI-compatible hosted APIs). llama.cpp stays non-streamed so its request bytes hold.
+STREAMING_DIALECTS = frozenset({OPENAI_STRICT})
+# Hosted profiles set the remote silence cap; local-model profiles never do.
+HOSTED_PROFILE_ENV = "STATEFRAME_REMOTE_SILENCE_CAP_S"
+
+
+def supports_streaming(dialect: str) -> bool:
+    """Whether the dialect's provider capability includes streamed (SSE) replies."""
+    return dialect in STREAMING_DIALECTS
+
+
+def streams_replies(dialect: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether requests in this dialect go out streamed: a streaming dialect on a hosted profile."""
+    source = os.environ if environ is None else environ
+    return supports_streaming(dialect) and bool(str(source.get(HOSTED_PROFILE_ENV, "")).strip())
+
+
 @dataclass(frozen=True)
 class ProbeDegradation:
     """Why an unreachable /props forced the openai-strict fallback (no message text)."""
@@ -90,6 +108,10 @@ class ProviderCapabilities:
     @property
     def continuation(self) -> bool:
         return self.dialect == LLAMA_CPP
+
+    @property
+    def streaming(self) -> bool:
+        return supports_streaming(self.dialect)
 
     def to_record(self) -> dict[str, object]:
         return {

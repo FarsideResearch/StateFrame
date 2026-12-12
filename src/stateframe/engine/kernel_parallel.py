@@ -30,6 +30,7 @@ if __package__:
     from .kernel_parallel_contracts import _module_map, project_interface, verify_contracts
     from .kernel_parallel_projection import project_unit
     from .kernel_parallel_budget import BudgetStore
+    from .kernel_parallel_unit_accounting import inflight_usage, killed_rows, log_truncations
     from .kernel_parallel_records import (
         AdmissionResult, CanonicalSignature, CheckReceipt, CheckRecipe, EngineBinding, ExecutionState,
         ConsumeSpec, ExportSpec, FileDelta, HostAnswer, HostRequest, ParallelLimits, ParallelMeasured,
@@ -47,6 +48,7 @@ else:
     from kernel_parallel_contracts import _module_map, project_interface, verify_contracts
     from kernel_parallel_projection import project_unit
     from kernel_parallel_budget import BudgetStore
+    from kernel_parallel_unit_accounting import inflight_usage, killed_rows, log_truncations
     from kernel_parallel_records import (
         AdmissionResult, CanonicalSignature, CheckReceipt, CheckRecipe, EngineBinding, ExecutionState,
         ConsumeSpec, ExportSpec, FileDelta, HostAnswer, HostRequest, ParallelLimits, ParallelMeasured,
@@ -2032,10 +2034,23 @@ def _usage(run_dir: Path) -> UnitUsage:
     frame_tokens = _initial_frame_tokens(run_dir)
     if records and frame_tokens is None:
         raise ParallelError(f"subframe request records lack an initial frame-token measurement: {run_dir}")
-    return UnitUsage(len(records), physical,
-                     sum(int(item.get("prompt_tokens") or 0) for item in records),
-                     sum(int(item.get("completion_tokens") or 0) for item in records),
-                     frame_tokens)
+    # A killed child's in-flight request has no sends.jsonl row; count it with its
+    # tokens unknown so the totals are flagged as lower bounds, never silently low.
+    inflight, inflight_prompt, inflight_completion, unknown = inflight_usage(run_dir)
+    return UnitUsage(len(records) + inflight, physical,
+                     sum(int(item.get("prompt_tokens") or 0) for item in records) + inflight_prompt,
+                     sum(int(item.get("completion_tokens") or 0) for item in records) + inflight_completion,
+                     frame_tokens, unknown)
+
+
+def _journal_unit_accounting(context, call_root: Path, unit_id: str) -> None:
+    """Journal host-side accounting facts for a unit before its terminal event."""
+    for item in log_truncations(call_root / "units" / unit_id):
+        context.runtime.journal.emit("parallel_unit_log_truncated", unit=unit_id,
+                                     incarnation=item["incarnation"], dropped_bytes=item["dropped_bytes"])
+    for row in killed_rows(call_root / "units" / unit_id):
+        context.runtime.journal.emit("parallel_unit_send_killed", unit=unit_id, send=row["send"],
+                                     tokens_unknown=row.get("tokens_unknown") is True)
 
 
 def _empty_usage() -> UnitUsage:
@@ -3389,6 +3404,7 @@ def execute_parallel(context: ParallelContext, args: Mapping, *, host: HostClien
                                       producer, None, (), None, "NOT_RUN", _empty_usage(), 0.0, 0.0)
                 _record_outcome(call_root, outcome, budget, parent_steps)
                 outcomes[unit_id] = outcome
+                _journal_unit_accounting(context, call_root, unit_id)
                 context.runtime.journal.emit("parallel_unit_terminal", unit=unit_id,
                                              terminal="CANCELLED", reason="PRODUCER_FAILED")
                 continue
@@ -3482,6 +3498,7 @@ def execute_parallel(context: ParallelContext, args: Mapping, *, host: HostClien
                             unknown[pair.a, pair.b] = pair
                 _record_outcome(call_root, outcome, budget, parent_steps)
                 outcomes[unit_id] = outcome
+                _journal_unit_accounting(context, call_root, unit_id)
                 context.runtime.journal.emit("parallel_unit_terminal", unit=unit_id,
                                              terminal=outcome.status, reason=outcome.reason)
                 continue
@@ -3641,6 +3658,7 @@ def execute_parallel(context: ParallelContext, args: Mapping, *, host: HostClien
                     _journal_salvage(context, unit_id, str(terminal or "ENGINE_ERROR"), salvage)
             _record_outcome(call_root, outcome, budget, parent_steps)
             outcomes[unit_id] = outcome
+            _journal_unit_accounting(context, call_root, unit_id)
             context.runtime.journal.emit("parallel_unit_terminal", unit=unit_id,
                                          terminal=outcome.status, reason=outcome.reason)
             del active[unit_id]

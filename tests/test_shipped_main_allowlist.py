@@ -38,6 +38,9 @@ ALLOWLIST = {
     "stateframe/engine/kernel_liveness.py": "liveness diagnostic",
     "stateframe/engine/kernel_release_switch_registry.py": "release registry maintenance command",
     "stateframe/engine/kernel_stateframe_thinking_router.py": "operator routing command",
+    # Stdlib-only, run with `python -I` by kernel_test_isolation via launcher_command:
+    # runs the check argv in the disposable copy, forwards signals, removes the copy.
+    "stateframe/engine/kernel_workspace_copy.py": "read-only workspace copy launcher child process",
     "stateframe/engine/probes/apply_corpus_fixes.py": "explicit corpus repair command",
     "stateframe/engine/prompt_ledger.py": "ledger diagnostic command",
     "stateframe/engine/protected_tree_guard.py": "protected tree check command",
@@ -594,6 +597,69 @@ def test_every_process_launch_requires_its_target_argument(name: str, target_as_
     ) == [name]
 
 
+def _workspace_copy_launch_reaches_factory(entry: Path, root: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Observe the final production argv after container routing and copy construction."""
+    from stateframe.engine import kernel_execution_boundary as boundary
+    from stateframe.engine import kernel_execution_policy as policy
+
+    detected = boundary.Detection("container", ("mount:docker",), {"pid": "4026533000"}, 1)
+    monkeypatch.setattr(boundary, "_active_boundary", boundary.Boundary(boundary.BACKEND_CONTAINER, detected))
+    root.mkdir()
+    command = [sys.executable, "-c", "pass"]
+    launched = []
+
+    class ObservedLaunch(Exception):
+        pass
+
+    def observe(argv, **kwargs):
+        launched.extend(argv)
+        raise ObservedLaunch
+
+    # This is the same call site as subprocess.Popen. Stopping there keeps the
+    # probe independent of child scheduling while exercising the real builders.
+    with pytest.raises(ObservedLaunch):
+        policy.sandboxed_popen(command, root, readonly_workspace=True, popen_factory=observe)
+    return (len(launched) >= 6 + len(command)
+            and launched[:4] == [str(Path(sys.executable).resolve()), "-I", str(entry), "run"]
+            and launched[5] == "--" and launched[-len(command):] == command)
+
+
+# This entry's argv crosses module boundaries before it reaches the process
+# factory. Its registration requires a live probe of that argument position.
+RUNTIME_LAUNCH_SITES = {
+    "stateframe/engine/kernel_workspace_copy.py": _workspace_copy_launch_reaches_factory,
+}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="container execution requires Linux")
+@pytest.mark.parametrize("name,probe", RUNTIME_LAUNCH_SITES.items())
+def test_runtime_launch_site_reaches_process_factory(name, probe, tmp_path, monkeypatch):
+    entry = (Path(__file__).resolve().parents[1] / "src" / name).resolve()
+    assert probe(entry, tmp_path / "workspace", monkeypatch)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="container execution requires Linux")
+@pytest.mark.parametrize("wrong_command", ["unused-builder", "target-as-data"])
+def test_workspace_copy_launch_rejects_dead_or_unrelated_command(wrong_command, tmp_path, monkeypatch):
+    from stateframe.engine import kernel_test_isolation, kernel_workspace_copy
+
+    entry = Path(kernel_workspace_copy.__file__).resolve()
+    if wrong_command == "unused-builder":
+        # The real launcher builder still exists but the container caller bypasses it.
+        def bypass(command, clean, *args):
+            return command, clean
+
+        monkeypatch.setattr(kernel_test_isolation, "_container_command", bypass)
+    else:
+        # Merely mentioning the audited file as data must not prove execution.
+        def wrong_builder(copy_dir, command):
+            return [sys.executable, "-c", "pass", str(entry), "run", str(copy_dir), "--", *command]
+
+        monkeypatch.setattr(kernel_workspace_copy, "launcher_command", wrong_builder)
+    assert not _workspace_copy_launch_reaches_factory(entry, tmp_path / "workspace", monkeypatch)
+
+
 def test_allowlisted_mains_retain_entry_points_and_process_launch_sites() -> None:
     repo = Path(__file__).resolve().parents[1]
     sources = {
@@ -609,7 +675,9 @@ def test_allowlisted_mains_retain_entry_points_and_process_launch_sites() -> Non
     assert not stale, f"allowlisted entry points missing their main block: {stale}"
 
     process_entries = {name for name, purpose in ALLOWLIST.items() if purpose.endswith("process")}
-    assert process_entries == set(PROCESS_LAUNCH_SITES), "child processes need reviewed launch sites"
+    assert process_entries == set(PROCESS_LAUNCH_SITES) | set(RUNTIME_LAUNCH_SITES), (
+        "child processes need reviewed launch sites"
+    )
     missing = missing_launch_sites(sources, PROCESS_LAUNCH_SITES)
     assert not missing, f"allowlisted child processes missing launch sites: {missing}"
 

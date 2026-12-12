@@ -19,6 +19,7 @@ import kernel_completion_authority as authority_module
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import run_monitored
 from fixtures.process_signals import signal_run_owned
 from stateframe.scripted_endpoint import Script, serve
 
@@ -757,8 +758,8 @@ def test_public_loopback_completion_run_needs_no_sidecar(tmp_path):
         "--max-turns", "3", "--quiet",
     ]
     try:
-        result = subprocess.run(
-            command, env=env, capture_output=True, text=True, timeout=scaled(180),
+        result = run_monitored(
+            command, env=env, capture_output=True, text=True, expected_seconds=scaled(180),
         )
     finally:
         server.shutdown()
@@ -791,6 +792,7 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
     run = tmp_path / "run"
     script = Script({"steps": [
         {"tool": "done", "arguments": {"summary": "finished"}},
+        {"tool": "done", "arguments": {"summary": "recheck the declared command"}},
         {"tool": "run_tests", "arguments": {"target": "sample.py"}},
         {"tool": "run_tests", "arguments": {"target": "sample.py"}},
     ]})
@@ -816,36 +818,40 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
 
     try:
         if resume_before_second_recovery:
-            initial = subprocess.run(
-                run_command(2), env=env, capture_output=True, text=True,
-                timeout=scaled(180),
+            initial = run_monitored(
+                run_command(3), env=env, capture_output=True, text=True,
+                expected_seconds=scaled(180),
             )
-            assert len(script.requests) == 2, (
+            assert len(script.requests) == 3, (
                 "initial attempt should stop after the first recovery result",
                 initial.stdout, initial.stderr,
             )
-            resumed = subprocess.run(
+            # With checkpoints off this starts a new attempt from the saved inputs.
+            resumed = run_monitored(
                 [sys.executable, "-m", "stateframe", "resume", str(run),
-                 "--endpoint", endpoint, "--model", "scripted", "--max-turns", "3",
+                 "--endpoint", endpoint, "--model", "scripted", "--max-turns", "4",
                  "--quiet"],
-                env=env, capture_output=True, text=True, timeout=scaled(180),
+                env=env, capture_output=True, text=True, expected_seconds=scaled(180),
             )
             result = resumed
         else:
-            result = subprocess.run(
-                run_command(3), env=env, capture_output=True, text=True,
-                timeout=scaled(180),
+            result = run_monitored(
+                run_command(4), env=env, capture_output=True, text=True,
+                expected_seconds=scaled(180),
             )
     finally:
         server.shutdown()
         server.server_close()
 
-    assert len(script.requests) >= 3, result.stdout + result.stderr
+    # The plain attempt has four sends. A restart has the initial three, plus up to four.
+    assert 4 <= len(script.requests) <= (7 if resume_before_second_recovery else 4), (
+        result.stdout, result.stderr)
     script.assert_consumed()
-    second_recovery_request = script.requests[2]
-    assert second_recovery_request.get("messages")
-    _assert_request_has_no_internal_recovery_fields(second_recovery_request)
+    for request in script.requests:
+        assert request.get("messages")
+        _assert_request_has_no_internal_recovery_fields(request)
     rows = measurement_events(run)
+    assert any(event["kind"] == "skeptic_fired" for event in rows)
     assessments = [event["outcome"] for event in rows if event["kind"] == "public_change_assessed"]
     assert assessments and set(assessments) == {"NEEDS_WORK"}
     assert not any(event["kind"] == "done_sealed" for event in rows)

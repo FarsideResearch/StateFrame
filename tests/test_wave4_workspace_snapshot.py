@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -130,21 +131,20 @@ def test_membership_modes_and_independent_copies(original, tmp_path, monkeypatch
     assert _inventory(admitted.snapshot) == _inventory(eager.snapshot)
 
 
-def test_admission_detects_source_change_during_copy(original, tmp_path, monkeypatch):
+def test_admission_detects_source_change_during_copy(original, tmp_path, monkeypatch, coarse_clock):
     original_file = original / "app.py"
     original_bytes = original_file.read_bytes()
-    copy_file = snapshot._Copies.file
-
-    def replace_during_copy(self, source, target, info, *, data=None, writable=False, before_write=None):
-        result = copy_file(self, source, target, info, data=data, writable=writable,
-                           before_write=before_write)
-        if target.name == "app.py" and target.parent.name == "workspace":
-            original_file.write_bytes(original_bytes.replace(b"0", b"2"))
-        return result
-
-    monkeypatch.setattr(snapshot._Copies, "file", replace_during_copy)
+    # The retry must encounter another real edit. Rewriting the same value
+    # twice could instead leave a correct second copy on a coarse clock.
+    versions = [original_bytes.replace(b"0", digit) for digit in (b"2", b"3")]
+    assert len({original_bytes, *versions}) == 3
+    assert all(len(data) == len(original_bytes) for data in versions)
+    attempts = _same_tick_writes(original_file, monkeypatch, versions)
+    destination = tmp_path / "run" / "workspace"
     with pytest.raises(workcopy.WorkCopyError, match="changed during"):
-        workcopy.create(original, tmp_path / "run" / "workspace", admit_snapshot=True)
+        workcopy.create(original, destination, admit_snapshot=True)
+    assert len(attempts) == 2
+    assert not destination.exists()
 
 
 def test_clone_refusal_mid_start_disables_further_clone_attempts(tmp_path, monkeypatch):
@@ -477,6 +477,98 @@ def test_before_first_consumer_mutation_uses_eager_facts(original, tmp_path, act
     assert budget.artifact_revision(runtime) == budget._digest({"files": budget._artifact_files(runtime, root)})
 
 
+@pytest.fixture
+def coarse_clock(monkeypatch):
+    # A whole materialization and the next write fit in one filesystem tick.
+    stamp = snapshot._stamp
+
+    def same_tick(info):
+        saved = stamp(info)
+        return (*saved[:4], 1234567890, 1234567890, *saved[6:])
+
+    monkeypatch.setattr(snapshot, "_stamp", same_tick)
+    monkeypatch.setattr(workcopy, "_stamp", same_tick)
+
+
+@pytest.mark.parametrize(("relative", "replacement"), [
+    ("tests/test_app.py", b"assert None\n"),
+    ("app.py", b"VALUE = 2\r\n"),
+    (".visible-to-notices", b"two\n"),
+])
+def test_same_tick_write_revokes_generation(original, tmp_path, coarse_clock, relative, replacement):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = _worker(work, tmp_path / "worker", admitted=True)
+    first = snapshot.startup_observation(root, "artifact")
+    assert first is not None
+    file = root / relative
+    before = file.read_bytes()
+    assert replacement != before and len(replacement) == len(before)
+    file.write_bytes(replacement)
+    assert snapshot._stamp(file.stat()) == first.stamps[relative]
+    assert not first.validate_for_use("artifact")
+    assert snapshot.startup_observation(root, "binding") is None
+
+
+def test_same_tick_public_overlay_supersedes_copy_digest(original, tmp_path, coarse_clock):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = tmp_path / "worker"
+    root.mkdir()
+    context = snapshot.materialize_worker(work.snapshot, root, None, {})
+    assert context is not None
+    relative = "tests/test_app.py"
+    effective = b"assert True \n"
+    (root / relative).write_bytes(effective)
+    assert snapshot._stamp((root / relative).stat()) == context.copied[relative][1]
+    snapshot.finalize_worker(context, (relative,))
+    observed = snapshot.startup_observation(root, "binding")
+    assert observed is not None
+    assert observed.files[relative] == hashlib.sha256(effective).hexdigest()
+
+
+@pytest.mark.parametrize("limit", ["_MAX_RECHECK_BYTES", "_MAX_RECHECK_FILES"])
+def test_same_tick_recheck_over_budget_uses_eager_facts(original, tmp_path, coarse_clock, monkeypatch, limit):
+    monkeypatch.setattr(snapshot, limit, 1)
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = _worker(work, tmp_path / "worker", admitted=True)
+    assert snapshot.startup_observation(root, "binding") is None
+
+
+def test_recheck_reads_only_newest_tick_and_revokes_on_error(original, tmp_path, monkeypatch):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = tmp_path / "worker"
+    root.mkdir()
+    context = snapshot.materialize_worker(work.snapshot, root, None, {})
+    assert context is not None
+    latest = root / "overlay"
+    latest.write_bytes(b"abc")
+    inode = latest.stat().st_ino
+    tick = max(value[5] for value in snapshot._inventory(root).values()) + 1
+    stamp = snapshot._stamp
+
+    def distinct_tick(info):
+        saved = stamp(info)
+        return (*saved[:5], tick, *saved[6:]) if info.st_ino == inode else saved
+
+    monkeypatch.setattr(snapshot, "_stamp", distinct_tick)
+    snapshot.finalize_worker(context, ("overlay",))
+    reads = []
+    original_digest = snapshot._observed_digest
+
+    def measured_digest(path, signature):
+        reads.append(path)
+        if len(reads) > 1:
+            raise PermissionError("became unreadable")
+        return original_digest(path, signature)
+
+    monkeypatch.setattr(snapshot, "_observed_digest", measured_digest)
+    observed = snapshot.startup_observation(root, "artifact")
+    assert observed is not None and reads == [latest]
+    assert not observed.validate_for_use("artifact")
+    assert reads == [latest, latest]
+    assert snapshot.startup_observation(root, "artifact") is None
+    assert reads == [latest, latest]
+
+
 @pytest.mark.parametrize("consumer", ["binding", "view", "artifact"])
 def test_workspace_consumers_recheck_files_changed_after_admission(original, tmp_path, monkeypatch, consumer):
     work = _create(original, tmp_path / "run", admitted=True)
@@ -564,3 +656,118 @@ def test_recorded_choice_is_host_only(monkeypatch):
         assert "STATEFRAME_SEND1_WAVE4" not in os.environ
         assert active == [True]
     assert not active
+
+
+def test_copy_window_matches_digest_memo_without_importing_it():
+    # Other tests load the engine at collection time. Check a fresh host process.
+    probe = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from stateframe import workcopy
+assert "stateframe.engine.kernel_file_digest_memo" not in sys.modules
+from stateframe.engine import kernel_file_digest_memo
+assert workcopy.RACY_NS == kernel_file_digest_memo.RACY_NS == 2_000_000_000
+"""
+    source = Path(workcopy.__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-IB", "-c", probe, str(source)], check=True, timeout=30)
+
+
+def _same_tick_writes(path, monkeypatch, versions):
+    # Metadata cannot distinguish these writes. Keep the source in the copy's
+    # timestamp window even if the test process is descheduled.
+    now = path.stat().st_ctime_ns
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    copy_file = snapshot._Copies.file
+    attempts = []
+
+    def replace_during_copy(self, source, target, info, **kwargs):
+        result = copy_file(self, source, target, info, **kwargs)
+        if target.name == path.name and target.parent.name == "workspace":
+            assert info.st_size == len(versions[len(attempts)])
+            path.write_bytes(versions[len(attempts)])
+            attempts.append(target)
+        return result
+
+    monkeypatch.setattr(snapshot._Copies, "file", replace_during_copy)
+    return attempts
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_same_tick_copy_retries_then_keeps_stable_bytes(original, tmp_path, monkeypatch, coarse_clock, admitted):
+    path = original / "app.py"
+    fresh = path.read_bytes().replace(b"0", b"2")
+    assert fresh != path.read_bytes()
+    attempts = _same_tick_writes(path, monkeypatch, [fresh, fresh])
+    work = _create(original, tmp_path / "run", admitted=admitted)
+    assert len(attempts) == 2
+    assert (work.copy / path.name).read_bytes() == (work.snapshot / path.name).read_bytes() == fresh
+    assert work.baseline[path.name] == hashlib.sha256(fresh).hexdigest()
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_same_tick_copy_skips_unstable_large_file(tmp_path, monkeypatch, coarse_clock, admitted):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "data.bin"
+    prefix = b"x" * (1 << 20)
+    path.write_bytes(prefix + b"a")
+    attempts = _same_tick_writes(path, monkeypatch, [prefix + b"b", prefix + b"c"])
+    work = _create(root, tmp_path / "run", admitted=admitted)
+    assert len(attempts) == 2
+    assert work.skip_reasons == {path.name: "changed while copying"}
+    assert path.name not in work.baseline
+    assert not (work.copy / path.name).exists() and not (work.snapshot / path.name).exists()
+
+
+def test_settled_copy_has_no_payload_recheck(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "data.txt"
+    path.write_bytes(b"stable")
+    future = path.stat().st_ctime_ns + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: future)
+
+    def unexpected_read(*args):
+        raise AssertionError("settled file was read again")
+
+    monkeypatch.setattr(os, "pread", unexpected_read)
+    work = _create(root, tmp_path / "run", admitted=True)
+    assert (work.copy / path.name).read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["short", "io", "symlink"])
+def test_copy_recheck_refuses_uncertain_bytes(tmp_path, monkeypatch, fault):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "app.py"
+    path.write_bytes(b"payload")
+    now = path.stat().st_ctime_ns
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    calls = []
+    real_open = os.open
+    real_pread = os.pread
+    link = tmp_path / "link"
+    link.symlink_to(path)
+
+    def redirected(target, flags, *args, **kwargs):
+        if Path(target).name == path.name and Path(target).parent.name == "workspace":
+            calls.append(flags)
+            return real_open(link, flags, *args, **kwargs)
+        return real_open(target, flags, *args, **kwargs)
+
+    def bad_read(fd, count, offset):
+        calls.append(count)
+        if fault == "io":
+            raise OSError(errno.EIO, "cannot verify bytes")
+        return real_pread(fd, count - 1, offset)
+
+    if fault == "symlink":
+        monkeypatch.setattr(os, "open", redirected)
+    else:
+        monkeypatch.setattr(os, "pread", bad_read)
+    expected = workcopy.WorkCopyError if fault == "short" else workcopy.WorkCopyScanError
+    with pytest.raises(expected):
+        workcopy.create(root, tmp_path / "run" / "workspace", admit_snapshot=False)
+    assert len(calls) == (2 if fault == "short" else 1)
+    if fault == "symlink":
+        assert calls[0] & os.O_NOFOLLOW

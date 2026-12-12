@@ -445,7 +445,7 @@ SAFE_TAIL = frozenset({
     "optional_work_deferred_for_submission",
     "witness_red_reshow_shed",  # A missing re-show leaves its request flag pending.
     # Decoupled witness audit records: the witness state checkpoint carries every decision.
-    "witness_decoupled_ignored", "witness_done_open", "witness_repair_verified",
+    "witness_done_open", "witness_repair_verified",
     "witness_construction_error",  # A construction verdict stays off the wire.
     # Generated-check atoms: a refused atom is never registered, and a route is derived from the
     # checkpointed witness verdicts; neither record is read back, so resume rebuilds from state.
@@ -458,7 +458,7 @@ SAFE_TAIL = frozenset({
     "length_stop_budget_raised",
     # Plateau stop: audit copies. Resume rebuilds the count from response records and the window
     # from the latest plateau_window record; the stop itself ends the attempt.
-    "plateau_stop", "plateau_window", "plateau_stop_error",
+    "plateau_stop", "plateau_window", "plateau_stop_error", "plateau_stop_deferred",
     "context_verified",  # Endpoint capacity is checked again on live requests.
     "provider_context_limit",  # Audit copy. Resume binds capacity from the checked run spec.
     "read_attempt", "read_result",  # audit only; never source/selection authority
@@ -512,7 +512,6 @@ SAFE_TAIL = frozenset({
     # State-changing ops (e.g. decision_cache_op_accepted) must NOT be listed here.
     "system_prompt_variant", "thinking_router_classified", "pattern_cards_rendered",
     "decision_cache_render", "tokens_row6_delivery_audit", "tool_sidecar_stripped",
-    "convergence_notice_rendered", "convergence_notice_delivered", "v46_mechanism_notice_superseded",
     # Census emissions record request preparation and the serialized wire; none
     # changes continuation state or performs an effect. Packet/digest facts are
     # derived from the checkpoint-bound workspace and request. Timing/cache fields
@@ -520,12 +519,6 @@ SAFE_TAIL = frozenset({
     "callsite_census_outcome", "callsite_census_prepared",
     "callsite_census_wire_outcome", "callsite_census_fired",
     "callsite_census_shadow", "callsite_census_incremental_shadow",
-    # Plan-observation audits carry no dispatch authority. The proposal and
-    # selected read are rebuilt from the replayed advisory exchange and source;
-    # delivery follows the sealed request replay, and commitment follows the
-    # replayed completion decision.
-    "plan_observation_proposal", "plan_observation_selected",
-    "plan_observation_delivered", "plan_observation_commitment",
     # STATEFRAME_PERPETUAL_SOAK=on prepare audit event (no state change).  Found by the
     # real-child soak: without it every soak resume refused (fix round, perpetual_soak).
     "perpetual_soak_prepare",
@@ -553,10 +546,9 @@ SAFE_TAIL = frozenset({
     "requested_evidence_probe_trigger", "requested_evidence_probe_response",
     "requested_evidence_probe_read", "requested_evidence_probe_used",
     # Refused writes preserve workspace bytes. The action receipt owns the refusal.
-    "blind_witness_edit_refused", "obligation_test_shrink",
-    # These audit projections carry no authority. The fixed spec gate configuration
-    # determines supersession and the existing completion check owns any refusal.
-    "exposure_manifest", "requirement_recheck_superseded", "tokenlab_v19_counterexample_refusal",
+    "blind_witness_edit_refused",
+    # These audit projections carry no authority.
+    "exposure_manifest", "tokenlab_v19_counterexample_refusal",
     "request_token_meter_observer_failed", "run_vitals",
     # Check-receipt execution-binding scope could not be resolved; the receipt falls back
     # to the unpinned scope. Audit only (dispatch=False), re-derived from the same pinned
@@ -573,6 +565,13 @@ SAFE_TAIL = frozenset({
     "remaining_sites_failed",  # Advisory preparation or reporting failed for this request id only.
     "remaining_sites_shed",  # The flag deduplicates the notice while preserving the request's frozen retry bytes.
     "spec_first_red_applied",  # The composer reapplies the constant addendum independently of this audit.
+    # Skip diagnostics for the done-time obligation gate and the skeptic: they only say why a
+    # check stayed quiet. The once-per-run flags and any repair live in memory/snapshot state, so
+    # a resumed attempt re-evaluates the same done afresh (same family as done_refused_open_obligations).
+    "done_open_obligations_skipped", "skeptic_skipped",
+    # Stream ended without a usage chunk: the spend is recorded as unknown, never zero. Audit only
+    # (dispatch=False); calibration and budgets re-derive from the request body and later samples.
+    "provider_usage_unknown",
 }) | _CAPACITY_SAFE_TAIL
 CHALLENGE_BUDGET_SAFE_TAIL = frozenset({
     "challenge_budget_state", "done_challenge_once", "done_challenge_overridden",
@@ -684,7 +683,6 @@ DOCUMENTED_REJECT: dict[str, str] = {
         continuation_return_ready continuation_return_reconciled continuation_source_refresh_refused
         continuation_stranded continuation_transition continuation_transition_rejected continuation_unit_charged
         continuation_worker_checkpoint continuation_worker_stopped continuation_workspace_bound contract_orphan
-        convergence_observer_menu_projected convergence_observer_reset convergence_observer_summary
         coverage_reminders_evidence decide2_advisory_completed decide2_advisory_episode
         decide2_checkpoint_skipped decide2_completed decide_notice_suppressed decision_cache_seeded
         decision_cache_state decision_continuity_delta_rejected decision_continuity_organ_projection_failed
@@ -1174,6 +1172,12 @@ DOCUMENTED_REJECT.update({
     "parallel_unit_salvaged": (
         "A salvaged subframe candidate is parent-call evidence that only the parallel host reconciles."
     ),
+    "parallel_unit_log_truncated": (
+        "Subframe unit accounting is journaled only as the unit ends; only the parallel host reconciles it."
+    ),
+    "parallel_unit_send_killed": (
+        "A killed subframe send is unit accounting that only the parallel host reconciles, not tail restore."
+    ),
     "parallel_unit_started": (
         "A started subframe unit is a live child whose state only the parallel host reconciles."
     ),
@@ -1333,23 +1337,14 @@ DOCUMENTED_REJECT.update({
     "obligations_truncated": (
         "A length-cut extraction reply grows the next request budget or ends extraction as truncated."
     ),
-    "spec_obligation_gate_refused": (
-        "The refusal updates the progress-keyed completion budget and the action response."
-    ),
     "spec_obligation_ledger_event": (
         "The obligation ledger moved beyond its checkpointed hash chain."
-    ),
-    "spec_obligation_witness_triage_merged": (
-        "The final report includes the results of executed witness triage that restore has not reconciled."
     ),
     "spec_obligations_call_failed": (
         "An extraction side call was attempted and may have consumed the provider allocation."
     ),
     "spec_obligations_extract": (
         "The extractor selected the obligation set used to initialize the checkpointed ledger."
-    ),
-    "spec_obligations_final_report": (
-        "The spec gate accepted a progress marker and may have recorded unmet obligations in the ledger."
     ),
     "spec_obligations_parse_failed": (
         "The extraction side call returned an invalid result that changes its retry or fallback path."
@@ -1426,8 +1421,17 @@ DOCUMENTED_REJECT.update({
     "final_delivery_import_error": (
         "A delivery check raised after it may already have changed repair state or activated a candidate."
     ),
+    "final_delivery_import_timeout": (
+        "A stopped import check changes repair state and the delivery verdict for the current tree."
+    ),
+    "final_delivery_import_inconclusive": (
+        "A timed-out check fixed the delivery verdict: the current tree ships without a restore."
+    ),
     "final_delivery_import_repair_turn": (
         "The worker consumes a pending repair notice and may defer completion for another turn."
+    ),
+    "impacted_suite_git_refused": (
+        "A refused workspace git config widens the impacted suite to every original test and changes the receipt."
     ),
     "jit_clauses_computed": (
         "The first-edit path and selected paragraphs are marked seen before the block is queued."

@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
+    "tests/test_rp3_generated_artifact_work.py::test_receipt_history_is_encoded_once_across_duplicate_subscribers",
     "tests/test_request_determinism.py::test_wire_ids_rederive_from_disk_replayed_action_receipt_history",
     "tests/test_wave4_startup_journal.py::test_event_bytes_and_receipt_references_match_through_resume",
     "tests/test_resume_safe_tail.py::test_authenticated_spec_tail_distinguishes_audit_from_witness_state[False]",

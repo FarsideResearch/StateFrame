@@ -110,6 +110,11 @@ class CapabilityReport:
     memory_limited: bool
     output_bounded: bool
     reason: str | None = None
+    # How readonly_workspace=True is honored: "readonly" (sandbox mounts the root read-only),
+    # "copy" (container mode: the command runs in a disposable copy), "none" (no execution).
+    workspace_isolation: str = "none"
+    # Copy mode only: where copies go and whether the last one was a reflink clone.
+    workspace_copy: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -123,6 +128,8 @@ class CapabilityReport:
             "memory_limited": self.memory_limited,
             "output_bounded": self.output_bounded,
             "reason": self.reason,
+            "workspace_isolation": self.workspace_isolation,
+            "workspace_copy": self.workspace_copy,
         }
 
 
@@ -200,9 +207,38 @@ def capability_report() -> CapabilityReport:
         cpu_limited=limits_available,
         memory_limited=memory_available,
         output_bounded=True,
-        reason=("container boundary; network, path, and secret isolation unknown"
-                if container else "; ".join(reasons) if reasons else None),
+        reason=("container boundary: no network cut, no path containment; read-only "
+                "workspace runs use a disposable copy" if container
+                else "; ".join(reasons) if reasons else None),
+        workspace_isolation=("none" if not available else "copy" if container else "readonly"),
+        workspace_copy=_workspace_copy_status() if container else None,
     )
+
+
+def _workspace_copy_status() -> str:
+    """Copy location policy plus what the most recent copy in this process used."""
+    if __package__:
+        from .kernel_workspace_copy import last_copy
+    else:
+        from kernel_workspace_copy import last_copy
+    policy = "beside the workspace when writable on the same filesystem, else the temp directory"
+    record = last_copy()
+    if record is None:
+        return f"{policy}; no copy made yet"
+    where = "beside the workspace" if record["beside_workspace"] else "temp directory (tmpfs costs RAM)"
+    return f"{policy}; last copy: {where} at {record['root']}, reflink={'yes' if record['reflink'] else 'no'}"
+
+
+def discard_workspace_copy(copy_dir: Path) -> None:
+    """Remove a container-mode disposable workspace copy; never raises."""
+    if __package__:
+        from .kernel_workspace_copy import discard
+    else:
+        from kernel_workspace_copy import discard
+    try:
+        discard(Path(copy_dir))
+    except OSError as error:
+        _LOGGER.error("workspace copy cleanup failed for %s: %s", Path(copy_dir).name, error)
 
 
 def available() -> bool:
@@ -983,6 +1019,7 @@ def _prepared(command: Sequence[object], root: Path, env: Mapping[object, object
               check_tool_root: str | None = None,
               isolation_builder: Callable[..., tuple[list[str], dict[str, str]]] = isolated_command,
               read_grants_out: list[SandboxReadGrants] | None = None,
+              workspace_copy_out: list[Path] | None = None,
               ) -> tuple[list[str], dict[str, str], CapabilityReport]:
     report = require_capabilities()
     arguments = _arguments(command)
@@ -995,6 +1032,8 @@ def _prepared(command: Sequence[object], root: Path, env: Mapping[object, object
         isolation_options["nproc_budget"] = int(_limit_value("nproc", nproc, maximum=256))
     if read_grants_out is not None:
         isolation_options["read_grants_out"] = read_grants_out
+    if workspace_copy_out is not None:
+        isolation_options["workspace_copy_out"] = workspace_copy_out
     if (platform.system() == "Linux" and internal_env
             and "STATEFRAME_CHECK_TOKEN" in internal_env):
         isolation_options["private_pid_check"] = True
@@ -1028,12 +1067,16 @@ def sandboxed_popen(command: Sequence[object], root: str | os.PathLike[str], *,
                     popen_factory: Callable[..., subprocess.Popen] | None = None) -> tuple[subprocess.Popen[bytes], CapabilityReport]:
     """Start an argv child behind the required sandbox and resource policy."""
     contained = _contained_root(root)
+    # Container mode honors readonly_workspace with a disposable copy; only the builder
+    # this module owns knows that keyword (tests inject builders without it).
+    copies: list[Path] | None = [] if isolation_builder is isolated_command else None
     command_line, clean, report = _prepared(
         command, contained, env, internal_env, readonly_workspace, nproc,
         generic_check=generic_check,
         check_tool_root=check_tool_root,
         isolation_builder=isolation_builder,
-        read_grants_out=read_grants_out)
+        read_grants_out=read_grants_out,
+        workspace_copy_out=copies)
     factory = popen_factory or subprocess.Popen
     memory_reader = memory_writer = None
     report_memory = os.name != "nt" and factory is subprocess.Popen
@@ -1075,7 +1118,13 @@ def sandboxed_popen(command: Sequence[object], root: str | os.PathLike[str], *,
                     os.close(fd)
                 except OSError:
                     pass
+        for copy_dir in copies or ():
+            discard_workspace_copy(copy_dir)
         raise
+    if copies:
+        # The launcher removes the copy when its command ends; run_sandboxed also removes it
+        # after reaping, which covers a launcher killed by SIGKILL.
+        process._stateframe_workspace_copy = copies[0]
     if memory_writer is not None:
         os.close(memory_writer)
     capture_launch_identity(process, session_leader=True)
@@ -1720,6 +1769,9 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
                 os.close(profile_reader)
             except OSError:
                 pass
+        copy_dir = getattr(process, "_stateframe_workspace_copy", None)
+        if copy_dir is not None and child_reaped:
+            discard_workspace_copy(copy_dir)
         if cgroup is not None:
             if child_reaped:
                 if not _remove_command_cgroup(cgroup):

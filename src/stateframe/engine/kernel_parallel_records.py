@@ -683,6 +683,20 @@ class UnitUsage(Record):
     prompt_tokens: int
     completion_tokens: int
     initial_frame_tokens: int | None
+    # Requests a killed child authorized but never recorded. Their tokens are unknown,
+    # so any nonzero count makes prompt_tokens and completion_tokens lower bounds.
+    unknown_token_requests: int = 0
+
+    @property
+    def tokens_lower_bound(self) -> bool:
+        return self.unknown_token_requests > 0
+
+    @classmethod
+    def from_json(cls, value: dict[str, Any]):
+        # Results written before unknown_token_requests existed carry no unknown requests.
+        if isinstance(value, dict) and "unknown_token_requests" not in value:
+            value = {**value, "unknown_token_requests": 0}
+        return super().from_json(value)
 
 
 @dataclass(frozen=True)

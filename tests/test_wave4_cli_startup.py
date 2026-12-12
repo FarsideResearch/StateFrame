@@ -104,18 +104,18 @@ def test_skill_commands_manage_and_report_bundles(tmp_path, monkeypatch, capsys)
 @pytest.fixture(scope="module")
 def startup_wheel(tmp_path_factory):
     directory = tmp_path_factory.mktemp("startup-wheel")
-    result = subprocess.run(
+    result = run_monitored(
         [sys.executable, "-I", "-B", "-c",
          "import runpy, sys\nrunpy.run_path(sys.argv[1])['build_wheel'](sys.argv[2])",
          str(ROOT / "_build" / "sf_backend.py"), str(directory)],
-        capture_output=True, text=True, timeout=scaled(60),
+        capture_output=True, text=True, expected_seconds=scaled(60),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     wheel, = directory.glob("stateframe-*.whl")
     installer = directory / "installer"
-    result = subprocess.run(
+    result = run_monitored(
         [sys.executable, "-I", "-m", "venv", str(installer)],
-        capture_output=True, text=True, timeout=scaled(60),
+        capture_output=True, text=True, expected_seconds=scaled(60),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return wheel, installer / "bin" / "python"
@@ -140,7 +140,7 @@ def test_installed_startup_sends_through_bash_from_a_relocated_directory(tmp_pat
          "install", "--no-index", "--no-deps", "--no-cache-dir", "--no-compile",
          "--disable-pip-version-check", str(wheel)],
     ):
-        result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=scaled(60))
+        result = run_monitored(command, cwd=directory, capture_output=True, text=True, expected_seconds=scaled(60))
         assert result.returncode == 0, result.stdout + result.stderr
 
     repo = directory / "source"

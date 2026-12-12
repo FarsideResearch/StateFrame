@@ -67,7 +67,8 @@ def commands(source: Path) -> tuple[ExampleCommand, ...]:
         task = "Follow the example specification and make its checks pass:\n" + readme.read_text()
         found.append(ExampleCommand(
             f"{readme.relative_to(source)}: stateframe run --repo examples/{name} --task <README>",
-            ("run", "--repo", f"examples/{name}", "--task", task), name,
+            # Synthetic commands run on the local scripted provider's 65,536-token slot.
+            ("run", "--profile", "r2hc3", "--repo", f"examples/{name}", "--task", task), name,
         ))
     if not found:
         raise AssertionError("no runnable example commands were discovered")
@@ -146,7 +147,8 @@ def sweep(source: Path, work: Path, *, cases: tuple[ExampleCommand, ...] | None 
             from fixtures.barrier_endpoint import BarrierEndpoint
 
             scenario = json.loads(script.read_text())
-            with BarrierEndpoint(scenario["parent"], scenario["subframes"]) as server:
+            # The local mock must also fit the real default hosted profile used by the example README.
+            with BarrierEndpoint(scenario["parent"], scenario["subframes"], slot_context=262_144) as server:
                 process = run_case(server.url)
                 try:
                     server.assert_consumed()

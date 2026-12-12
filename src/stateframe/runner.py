@@ -59,6 +59,7 @@ from .storage_gc import _fsync_directory, _write_json_atomic
 from . import best_checkpoint
 # The candidate/checkpoint codecs are also loaded by the standalone engine.
 from .best_checkpoint import workspace_engine_imports as _workspace_engine_imports
+from ._own_tree import own_tree_command
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -1248,7 +1249,6 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_UNIT_PLAN_V2": ("off", "on"),  # index-ordered multi-file unit plan
     "STATEFRAME_SEAM_RECALL": ("off", "on"),  # cross-file seam_violations recall
     "STATEFRAME_VIABLE_ALTERNATIVES": ("off", "on"),
-    "STATEFRAME_SPEC_OBLIGATIONS": ("off", "on"),  # task spec ledger and in-world done gate
     "STATEFRAME_SPEC_WITNESSES": ("off", "on"),  # independent, host-authored spec acceptance witnesses
     "STATEFRAME_WITNESS_DECOUPLED": ("on", "off"),
     "STATEFRAME_DONE_DEFERRAL": ("on", "off"),
@@ -1262,7 +1262,6 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_DATA_WORKSPACE": ("off", "on"),  # data workspace evidence packets; off is byte-identical
     "STATEFRAME_REPORT_DENOMINATORS": ("off", "on"),
     WRITE_FIGURES_SENTENCE_SWITCH: ("off", "on"),  # draft source-bound comparison captions before renderer choice
-    "STATEFRAME_PLAN_OBSERVATION_VALUE": ("off", "on"),
     "STATEFRAME_PROPOSITION_FOOTNOTES": ("off", "on"),
     "STATEFRAME_LENGTH_CUT_TOOL_REFUSAL": ("off", "on"),
     "STATEFRAME_LENGTH_STOP_BUDGET": ("off", "on"),  # a main turn cut at the length limit without acting gets more output room
@@ -1429,10 +1428,8 @@ OPT_IN_ALIASES = {
     "STATEFRAME_VIABLE_ALTERNATIVES": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_TASK_HIERARCHY": {"false": "off"},
     "STATEFRAME_PUBLIC_IDENTIFIER_SLOT": {"false": "off", "0": "off"},
-    "STATEFRAME_PLAN_OBSERVATION_VALUE": {"0": "off", "false": "off"},
     "STATEFRAME_PROPOSITION_FOOTNOTES": {"false": "off", "0": "off"},
     "STATEFRAME_R200_F070_TURN_CAPTIONS_CENTRAL": {"true": "on", "1": "on", "false": "off", "0": "off"},
-    "STATEFRAME_SPEC_OBLIGATIONS": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_SPEC_WITNESSES": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_WITNESS_DECOUPLED": {"0": "off", "false": "off", "1": "on", "true": "on"},
     "STATEFRAME_DONE_DEFERRAL": {"0": "off", "false": "off", "1": "on", "true": "on"},
@@ -1656,8 +1653,7 @@ def resolve_opt_in_switches(engine_dir: Path = ENGINE_DIR, *,
         chosen[name] = value
     configured = {**(profile or {}), **chosen, **(overrides or {})}
     decoupled = (configured.get("STATEFRAME_WITNESS_DECOUPLED") == "on"
-                 and configured.get("STATEFRAME_SPEC_WITNESSES") == "on"
-                 and configured.get("STATEFRAME_SPEC_OBLIGATIONS") != "on")
+                 and configured.get("STATEFRAME_SPEC_WITNESSES") == "on")
     if (configured.get("STATEFRAME_TESTMAKER") == "on" and "STATEFRAME_DECOMP_ATOMS" not in configured
             and (decoupled or configured.get("STATEFRAME_WITNESS_EXECUTION") != "off")
             and "STATEFRAME_DECOMP_ATOMS" in engine_switches(engine_dir)):
@@ -2014,6 +2010,7 @@ import importlib
 import importlib.metadata
 import io
 import json
+import os
 
 def check(module, distribution, attribute=None):
     try:
@@ -2038,9 +2035,15 @@ yaml = check("yaml", "PyYAML")
 install_error = None
 try:  # the product's per-language grammar packages, exposed under the pack's module name
     from stateframe import ts_grammars
+    own_root = globals().get("STATEFRAME_OWN_ROOT")
+    if own_root is not None and not os.path.abspath(ts_grammars.__file__).startswith(
+            os.path.join(os.path.abspath(own_root), "")):
+        raise ImportError("grammar adapter outside the engine tree")
     adapter = ts_grammars.install_as_language_pack()
 except Exception as error:
     adapter, install_error = False, type(error).__name__
+    if isinstance(error, ModuleNotFoundError) and error.name:
+        install_error += " (" + error.name + ")"
 if install_error is not None:
     # Never fall back to an importable bundle: only the audited grammar packages are ever used.
     repo_map = {"enabled": False, "detail": "grammar install failed: " + install_error}
@@ -2077,7 +2080,9 @@ def _probe_capabilities(options: RunOptions) -> dict[str, object]:
         # -P omits cwd from imports without hiding user-site packages that the
         # engine child can use. The allowlisted environment also drops PYTHONPATH.
         probe_env = {k: v for k, v in os.environ.items() if k in PASS_ENV}
-        command = [options.python, "-P", "-B", "-c", _CAPABILITY_PROBE]
+        # The probe imports the running engine's own stateframe tree (see _own_tree), never one
+        # from the workspace or a different install.
+        command = own_tree_command(options.python, ("-P", "-B"), _CAPABILITY_PROBE)
         if options._execution_boundary is None:
             probe = subprocess.run(command, cwd=PACKAGE, env=probe_env,
                                    capture_output=True, text=True, check=False,
@@ -2110,6 +2115,13 @@ def _probe_capabilities(options: RunOptions) -> dict[str, object]:
                                 type(error).__name__, level="WARN")
         receipt = {key: {"enabled": None, "detail": "probe unavailable: " + type(error).__name__}
                    for key in labels}
+    repo_map = receipt["repo_map_ast"]
+    if repo_map["enabled"] is False:
+        # Loud and typed: a missing repo map AST is a quality drop, never a silent receipt line.
+        _reason_log.emit_reason("fallback", "repo_map_ast_unavailable", "runner",
+                                "repo map AST unavailable; engine uses the text-scan repo map",
+                                " ".join(repo_map["detail"].split())[:240], level="WARN",
+                                python=options.python)
     parts = []
     for key, label in labels.items():
         item = receipt[key]
@@ -4151,9 +4163,20 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                 watchdog.start()
             output = _EngineOutput(process.stdout.fileno(), process.stdout.encoding)
             drain_until = None
+            # After engine_end the engine is killed only once its process tree shows no
+            # progress for ENGINE_TEARDOWN_SECONDS; a slow teardown on a loaded host is alive.
+            teardown = None
+            next_teardown_sample = 0.0
             from .engine.kernel_exec_tracker import child_exited_unreaped
             while True:
                 exited = child_exited_unreaped(process)
+                if teardown is not None and not exited:
+                    if time.monotonic() >= next_teardown_sample:
+                        teardown.observe()
+                        next_teardown_sample = time.monotonic() + TEARDOWN_SAMPLE_SECONDS
+                    if (drain_until is not None and time.monotonic() >= drain_until
+                            and not teardown.stalled(ENGINE_TEARDOWN_SECONDS)):
+                        drain_until = next_teardown_sample
                 if drain_until is None and (exited or timed_out.is_set()):
                     if parallel_supervisor is not None:
                         parallel_supervisor.cancel_all("parent engine child exited")
@@ -4194,6 +4217,9 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                                 watchdog.cancel()
                             until = time.monotonic() + ENGINE_TEARDOWN_SECONDS
                             drain_until = until if drain_until is None else min(drain_until, until)
+                            if teardown is None:
+                                from .engine.kernel_exec_session import NoProgressWindow
+                                teardown = NoProgressWindow(process)
                     if cache_writer is not None and event.get("kind") == "request_sealed":
                         cache_writer.seal()
                     _warn_checkpoint_event(event, checkpoint_warned)
@@ -4245,6 +4271,7 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
 
 OUTPUT_DRAIN_SECONDS = 10.0
 ENGINE_TEARDOWN_SECONDS = 5.0
+TEARDOWN_SAMPLE_SECONDS = 0.5
 
 
 def _result_generation(path: Path) -> tuple[int, int, int] | None:
@@ -4819,7 +4846,7 @@ def _parallel_summary(run: Path) -> dict[str, object]:
     degraded: list[dict[str, object]] = []
     totals = {"requests": 0, "physical_sends": 0, "prompt_tokens": 0, "completion_tokens": 0,
               "initial_frame_tokens": 0, "subframes": 0, "subframes_with_initial_frame_tokens": 0,
-              "subframes_with_wall": 0}
+              "subframes_with_wall": 0, "unknown_token_requests": 0, "tokens_lower_bound": False}
     parallel_walls: list[float] = []
     unit_walls: list[float] = []
     if root.is_symlink():
@@ -4902,12 +4929,16 @@ def _parallel_summary(run: Path) -> dict[str, object]:
                     "reason": outcome.reason, "usage": usage,
                     "requests": usage["requests"], "physical_sends": usage["physical_sends"],
                     "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
-                    "initial_frame_tokens": usage["initial_frame_tokens"], "wall_seconds": wall}
+                    "initial_frame_tokens": usage["initial_frame_tokens"], "wall_seconds": wall,
+                    "tokens_lower_bound": outcome.usage.tokens_lower_bound}
             call_subframes.append(subframe)
             subframes.append(subframe)
             totals["subframes"] += 1
-            for key in ("requests", "physical_sends", "prompt_tokens", "completion_tokens"):
+            for key in ("requests", "physical_sends", "prompt_tokens", "completion_tokens",
+                        "unknown_token_requests"):
                 totals[key] += usage[key]
+            # A killed in-flight request has unknown tokens: the token totals are only a floor.
+            totals["tokens_lower_bound"] = totals["unknown_token_requests"] > 0
             if usage["initial_frame_tokens"] is not None:
                 totals["initial_frame_tokens"] += usage["initial_frame_tokens"]
                 totals["subframes_with_initial_frame_tokens"] += 1

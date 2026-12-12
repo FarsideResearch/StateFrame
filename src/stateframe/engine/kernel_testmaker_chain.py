@@ -317,6 +317,9 @@ def test_sources(code: str) -> dict[str, str]:
     return sources
 
 
+test_sources.__test__ = False
+
+
 def _generation(payload: object, tag: str, *, repaired: bool) -> Generation:
     fields = _string_fields(payload, ("filename", "code"))
     if fields is None or not fields["code"].strip():

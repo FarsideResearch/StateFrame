@@ -210,6 +210,14 @@ def _emit(runtime: object, kind: str, payload: Mapping[str, object]) -> None:
          payload=dict(payload), dispatch=False)
 
 
+def _skeptic_skipped(runtime: object, reason: str, **fields: object) -> None:
+    """Journal why the skeptic stayed quiet on this done; diagnostics never block done."""
+    try:
+        _emit(runtime, "skeptic_skipped", {"reason": reason, **fields})
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return
+
+
 def _mechanism_error(runtime: object, phase: str, mechanism: str, error: Exception) -> None:
     """Journal a loud, payload-free failure; no corresponding fired event is emitted."""
     details = _exception_journal_details(error)
@@ -383,7 +391,8 @@ def task_start(runtime: object, row: Mapping[str, object], root: Path) -> None:
             })
             _notice(
                 runtime,
-                f"[contract] {contract['verdict']}: goal={_clip(contract['goal'], 130)}; "
+                # The goal is the task text, already on the wire once; point to it, never restate it.
+                f"[contract] {contract['verdict']}: goal=the task above; "
                 f"done={','.join(str(x) for x in contract['done_criteria'][:3])}; "
                 f"assumption={_clip(contract['assumptions'][0], 150)}{question_line}",
             )
@@ -1336,6 +1345,7 @@ def skeptic_before_completion(runtime: object, admissible: bool) -> dict[str, ob
     Refusal is bounded: ``_v46_skeptic_refused`` allows one refusal per run.
     """
     if not enabled("skeptic"):
+        # Switch off is the parity-neutral state: no skeptic events at all, so off runs journal as before.
         return None
     if admissible:
         try:
@@ -1374,6 +1384,7 @@ def skeptic_before_completion(runtime: object, admissible: bool) -> dict[str, ob
         score, breakdown = suspicion_score(claim)
     except Exception as error:  # noqa: BLE001 - enabled mechanisms must fail loudly
         _mechanism_error(runtime, "before_completion", "skeptic", error)
+        _skeptic_skipped(runtime, "error", error_type=type(error).__name__)
         return None
     _emit(runtime, "skeptic_fired", {
         "admissible": bool(admissible),
@@ -1402,7 +1413,11 @@ def done_submit_skeptic_finding(runtime: object, admissible: bool) -> dict[str, 
     Fail-open like the ordinary hook; the refusal itself is bounded by
     ``_v46_skeptic_refused``.
     """
-    if not admissible or getattr(runtime, "_v46_skeptic_running", False):
+    if not admissible:
+        _skeptic_skipped(runtime, "not_admissible")
+        return None
+    if getattr(runtime, "_v46_skeptic_running", False):
+        _skeptic_skipped(runtime, "already_running")
         return None
     binding = getattr(runtime, "binding", None)
     try:
@@ -1410,6 +1425,7 @@ def done_submit_skeptic_finding(runtime: object, admissible: bool) -> dict[str, 
     except Exception:  # noqa: BLE001 - binding is only a dedupe key
         key = "unbound"
     if getattr(runtime, "_v46_skeptic_done_submit_key", None) == key:
+        _skeptic_skipped(runtime, "same_binding")
         return None
     runtime._v46_skeptic_done_submit_key = key
     try:
@@ -1420,6 +1436,7 @@ def done_submit_skeptic_finding(runtime: object, admissible: bool) -> dict[str, 
             _mechanism_error(runtime, "before_completion", "skeptic_done_submit", error)
         except Exception:  # noqa: BLE001 - never let reporting break done
             pass
+        _skeptic_skipped(runtime, "error", error_type=type(error).__name__)
         return None
     finally:
         runtime._v46_skeptic_running = False

@@ -1,4 +1,4 @@
-"""Scripted CLI coverage for the opt-in spec obligation ledger."""
+"""Scripted CLI parity coverage: with no obligation ledger the run matches the public release."""
 from __future__ import annotations
 
 import json
@@ -6,62 +6,71 @@ import re
 import sysconfig
 import venv
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import enginecheck as enginecheck_module
 import pytest
-from enginecheck import Scenario, isolated_stateframe_home, run
+from enginecheck import Scenario, Trace, isolated_stateframe_home, run
 
 pytestmark = pytest.mark.host_sandbox
 
 SPEC_BASE_RELEASE = "df93d35211487a7591b00b5e10b4fb3f2e204254"  # v0.11.1
-SWITCHES = {
-    "STATEFRAME_SPEC_OBLIGATIONS": "on",
-    "STATEFRAME_SPEC_WITNESSES": "off",
-    "LIVE_GRADER_FEEDBACK": "FINAL_ONLY",
-}
+SIGNED_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # v0.12.8
+PROFILE = Path("src/stateframe/profiles/r2hc3.json")
+REGISTRY = Path("src/stateframe/engine/switch-registry.json")
+
+
+def _validated_clock_profile(tmp_path: Path, historical: Path, signed: Path, current: Path) -> Path:
+    profile = json.loads((historical / PROFILE).read_bytes())
+    switches = profile["switches"]
+    retired = {
+        "STATEFRAME_GAPS_FAILURE_CARDS": "on",
+        "STATEFRAME_GAPS_GUIDANCE_MODELS": "",
+        "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE": "on",
+        "STATEFRAME_GAPS_NAVIGATION": "on",
+        "STATEFRAME_GAPS_SURFACE_COVERAGE": "on",
+    }
+    historical_keys = set(json.loads((historical / REGISTRY).read_bytes())["switches"])
+    for tree in (signed, current):
+        keys = set(json.loads((tree / REGISTRY).read_bytes())["switches"])
+        assert {key: switches[key] for key in switches.keys() & (historical_keys - keys)} == retired
+    for key in retired:
+        del switches[key]
+    shared = tmp_path / "shared-profile.json"
+    shared.write_text(json.dumps(profile, sort_keys=True) + "\n", encoding="utf-8")
+    return shared
+
+
+def _clock_saved_result(trace: Trace) -> str:
+    summary = json.loads((trace.run_dir / "summary.json").read_bytes())
+    assert trace.exit_code == summary["exit_code"] == 0
+    assert summary["engine_result"] == "SUBMITTED" and summary["artifact"] == "saved"
+    assert summary["provider_sends"] == len(trace.requests) == 2
+    assert summary["edits"] == 0 and summary["product_files_changed"] == []
+    assert (trace.run_dir / "final.diff").read_bytes() == b""
+    assert (trace.repo / "target.py").read_bytes() == b"VALUE = 2\n"
+    digest = summary["candidate_artifact_digest"]
+    assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+    return digest
+
+
+def _clock_delivery(trace: Trace) -> dict[str, object]:
+    from _journal import delivery_events
+
+    digest = _clock_saved_result(trace)
+    receipt, = delivery_events(trace.run_dir)
+    receipt_id = receipt.pop("receipt_id")
+    assert re.fullmatch(r"[a-f0-9]{32}", receipt_id)
+    assert receipt["kind"] == "delivery_receipt"
+    assert receipt["revision"] == digest
+    assert receipt["exit_reason"] == receipt["selection_reason"] == "accepted"
+    assert receipt["diff_bytes"] == 0
+    return receipt
 
 
 def _step(tool: str, **arguments: object) -> dict[str, object]:
     return {"tool": tool, "required": True, "arguments": arguments}
-
-
-def _ledger_events(trace) -> list[dict[str, object]]:
-    events = []
-    for row in trace.events:
-        if row.get("kind") != "spec_obligation_ledger_event":
-            continue
-        event = row.get("event")
-        if isinstance(event, Mapping):
-            events.append(dict(event))
-    return events
-
-
-def _tool_payloads(trace) -> list[dict[str, object]]:
-    payloads = []
-    for request in trace.request_json:
-        for message in request.get("messages", ()):
-            if not isinstance(message, Mapping) or message.get("role") != "tool":
-                continue
-            content = message.get("content")
-            if not isinstance(content, str):
-                continue
-            try:
-                value = json.loads(content)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                payloads.append(value)
-    return payloads
-
-
-def _request_text(trace) -> str:
-    return "\n".join(
-        str(message.get("content") or "")
-        for request in trace.request_json
-        for message in request.get("messages", ())
-        if isinstance(message, Mapping)
-    )
 
 
 def _canonical_off_journal(run_dir: Path) -> bytes:
@@ -165,240 +174,6 @@ def _contains_spec_ledger_state(value: object) -> bool:
     if isinstance(value, list):
         return any(_contains_spec_ledger_state(item) for item in value)
     return False
-
-
-def _main_scenario() -> Scenario:
-    first_clause = "1. Return the stable public value from pkg/value.py."
-    second_clause = "2. Make sure the unavailable remote cache service is exercised."
-    return Scenario(
-        files={
-            "pkg/__init__.py": b"",
-            "pkg/value.py": b"def value():\n    return 1\n",
-            "tests/test_O1_vacuous.py": (
-                b"from pkg.value import value\n"
-                b"def test_O1_vacuous():\n"
-                b"    value()\n"
-            ),
-            "tests/test_O3_O4_value.py": (
-                b"from pkg.value import value\n"
-                b"def test_O3_O4_value():\n"
-                b"    assert value() == 2\n"
-            ),
-        },
-        task=f"{first_clause}\n{second_clause}",
-        steps=[
-            _step("spec_obligations_answer", obligations=[
-                {
-                    "id": "O1", "clause": "1",
-                    "obligation": "Return the stable public value from pkg/value.py.",
-                    "check": "tests/test_O3_O4_value.py",
-                    "depends_on": [], "files": ["pkg/value.py"],
-                    "source": {"quote": first_clause, "clause": "1"},
-                    "why": "Callers depend on the stable return value.", "kind": "compat",
-                },
-                {
-                    "id": "O2", "clause": "2",
-                    "obligation": "Exercise the unavailable remote cache service.",
-                    "check": "a remote cache integration test",
-                    "depends_on": ["O1"], "files": [],
-                    "source": {"quote": second_clause, "clause": "2"},
-                    "why": "The remote service is outside this local fixture.", "kind": "behavior",
-                },
-            ]),
-            _step("obligations", op="list"),
-            _step("str_replace", path="pkg/value.py", old_str="return 1", new_str="return 2"),
-            _step("run_tests", target="tests/test_O1_vacuous.py"),
-            _step("done", summary="The requested obligations are complete."),
-            _step("obligations", op="split", id="O1", children=[
-                {"obligation": "Keep value() callable from the public module."},
-                {"obligation": "Return the stable value from value()."},
-            ]),
-            _step("obligations", op="dispute", id="O2",
-                  reason="blocked by the environment",
-                  evidence="the remote cache service is not available in this fixture"),
-            _step("run_tests", target="tests/test_O3_O4_value.py"),
-            _step("str_replace", path="pkg/value.py", old_str="return 2", new_str="return 3"),
-            _step("run_tests", target="tests/test_O3_O4_value.py"),
-            _step("str_replace", path="pkg/value.py", old_str="return 3", new_str="return 2"),
-            _step("run_tests", target="tests"),
-            _step("done", summary="The public value is verified and the cache limitation is recorded."),
-        ],
-        switches=SWITCHES,
-        cli_args=("--apply-changes",),
-        max_turns=24,
-    )
-
-
-@pytest.mark.parametrize("source_evidence", ["on", "off"])
-def test_native_obligations_receipts_match_the_dispatched_operation(
-    tmp_path: Path, source_evidence: str,
-) -> None:
-    base = _main_scenario()
-    steps = [
-        _step("obligations"),
-        _step("obligations", op="list"),
-        _step("obligations", op="source", id="O1"),
-        _step("obligations", op="source", id="O99"),
-        _step("obligations", op="link", id="O1", path="missing.py"),
-        _step("obligations", op="note", id="O1", text="Check the public return value."),
-        _step("obligations", op="unknown"),
-    ]
-    trace = run(Scenario(
-        files=base.files, task=base.task,
-        steps=[base.steps[0], *steps, _step("read", path="pkg/value.py")],
-        switches={**SWITCHES, "STATEFRAME_FRAME_EDIT_INTEGRITY": "on",
-                  "STATEFRAME_HERO_SOURCE_EVIDENCE": source_evidence},
-        max_turns=len(steps) + 1,
-    ), tmp_path)
-    receipts = [row for row in trace.events
-                if row.get("kind") == "native_batch_call_receipt" and row.get("tool") == "obligations"]
-    closed = {row["tool_call_id"]: row["result"] for row in trace.events
-              if row.get("kind") == "native_batch_action_closed"}
-    assert [(closed[row["tool_call_id"]], row["receipt_status"]) for row in receipts] == [
-        ("OK", "APPLIED"), ("OK", "APPLIED"), ("OK", "APPLIED"),
-        ("SELECTOR_ERROR", "ERROR"), ("REJECTED", "REJECTED"), ("ACCEPTED", "APPLIED"),
-        ("REJECTED_CONTRACT", "REJECTED"),
-    ]
-    for receipt in receipts:
-        call_id = receipt["tool_call_id"]
-        subsequent = [request for request in trace.request_json if any(
-            m.get("role") == "tool" and m.get("tool_call_id") == call_id
-            for m in request["messages"])]
-        assert subsequent, call_id
-        frame = "\n".join(str(m.get("content") or "") for m in subsequent[0]["messages"])
-        prefix = f"call {receipt['batch_index']} obligations: "
-        panel = [line for line in frame.splitlines() if line.startswith(prefix)]
-        status = receipt["receipt_status"]
-        if source_evidence == "on" and status == "APPLIED":
-            # Source-first frames deliver the result and omit uneventful successes.
-            assert panel == []
-        else:
-            assert len(panel) == 1
-            assert panel[0].removeprefix(prefix).partition("(")[0] == status
-        assert "LEDGER_RESPONSE" not in frame
-    payloads = _tool_payloads(trace)
-    assert any(payload.get("ok") is True and payload.get("items") for payload in payloads)
-    assert any(payload.get("ok") is True and payload.get("linked") is False for payload in payloads)
-    assert any(payload.get("ok") is False and "O99" in payload.get("error", "") for payload in payloads)
-
-
-def test_scripted_spec_ledger_extracts_refuses_splits_discharges_regresses_and_finishes(
-    tmp_path: Path,
-) -> None:
-    trace = run(_main_scenario(), tmp_path)
-
-    assert trace.exit_code == 0, trace.output
-    assert (trace.repo / "pkg/value.py").read_bytes() == b"def value():\n    return 2\n"
-    extracted = next(row for row in trace.events if row.get("kind") == "spec_obligations_extract")
-    assert extracted["outcome"] == "model"
-    first_event = next(event for event in _ledger_events(trace) if event.get("op") == "extracted")
-    extracted_rows = first_event["obligations"]
-    assert extracted_rows[1]["depends_on"] == ["O1"]
-    assert extracted_rows[0]["source"]["start"] >= 0
-
-    listings = [payload["items"] for payload in _tool_payloads(trace) if "items" in payload]
-    assert listings
-    assert listings[0][0]["id"] == "O1" and listings[0][0]["status"] == "READY"
-    assert listings[0][1]["id"] == "O2" and listings[0][1]["status"] == "BLOCKED"
-
-    corpus = _request_text(trace)
-    assert "MENU: obligations is not offered" not in corpus
-    assert "VACUOUS O1:" in corpus and "asserts nothing" in corpus
-    assert "[kernel-gate] DONE REFUSED: open spec obligations:" in corpus
-
-    ledger_events = _ledger_events(trace)
-    ops = [event.get("op") for event in ledger_events]
-    assert "split" in ops and "dispute" in ops
-    assert any(event.get("op") == "discharge" and event.get("green") is True
-               and event.get("id") in {"O3", "O4"} for event in ledger_events)
-    regressions = [event for event in ledger_events if event.get("op") == "regress"]
-    assert {event.get("id") for event in regressions} == {"O3", "O4"}
-    assert all("edit" in event for event in regressions)
-    assert "REGRESSION O3:" in corpus or "REGRESSION O4:" in corpus
-
-    reports = [row for row in trace.events if row.get("kind") == "spec_obligations_final_report"]
-    assert reports
-    report = reports[-1]["report"]
-    assert report["DISPUTED"][0]["id"] == "O2"
-    assert report["DISPUTED"][0]["disputes"][0]["reason"] == "blocked by the environment"
-    assert reports[-1]["unmet"] == []
-
-
-def test_three_no_progress_refusals_accept_done_with_unmet_report(tmp_path: Path) -> None:
-    clause = "1. Keep VALUE equal to two in pkg/value.py."
-    public_status = "2. Keep STATUS equal to ready in pkg/value.py."
-    scenario = Scenario(
-        files={
-            "pkg/__init__.py": b"",
-            "pkg/value.py": b"VALUE = 1\nSTATUS = 'ready'\n",
-            "tests/test_value.py": (
-                b"from pkg.value import STATUS, VALUE\n"
-                b"def test_value():\n"
-                b"    assert VALUE == 2\n"
-                b"def test_O2_status():\n"
-                b"    assert STATUS == 'ready'\n"
-            ),
-        },
-        task=f"{clause}\n{public_status}",
-        steps=[
-            _step("spec_obligations_answer", obligations=[{
-                "id": "O1", "clause": "1",
-                "obligation": "Keep VALUE equal to two in pkg/value.py.",
-                "check": "the public value test", "depends_on": [], "files": ["pkg/value.py"],
-                "source": {"quote": clause, "clause": "1"},
-                "why": "The public constant is consumed by clients.", "kind": "compat",
-            }, {
-                "id": "O2", "clause": "2", "obligation": "Keep STATUS equal to ready in pkg/value.py.",
-                "check": "Run test_O2_status in tests/test_value.py.",
-                "depends_on": [], "files": ["pkg/value.py"],
-                "source": {"quote": public_status, "clause": "2"},
-                "why": "Callers consume the public status.", "kind": "compat",
-            }]),
-            _step("str_replace", path="pkg/value.py", old_str="VALUE = 1", new_str="VALUE = 2"),
-            _step("run_tests", target="tests/test_value.py"),
-            _step("done", summary="The independent public check passes."),
-            _step("done", summary="The independent public check passes."),
-            _step("done", summary="The independent public check passes."),
-            _step("done", summary="The independent public check passes."),
-        ],
-        switches=SWITCHES,
-        max_turns=16,
-    )
-    trace = run(scenario, tmp_path)
-
-    assert trace.exit_code == 0, trace.output
-    refusals = [row for row in trace.events if row.get("kind") == "spec_obligation_gate_refused"]
-    assert [row["refusal"] for row in refusals] == [1, 2, 3]
-    done_requests = []
-    responses = sorted((trace.run_dir / "wire").glob("*.response.json"))
-    assert len(responses) == len(trace.request_json)
-    for request, response_path in zip(trace.request_json, responses, strict=True):
-        response = json.loads(response_path.read_text())
-        calls = response["choices"][0]["message"].get("tool_calls", ())
-        if any(call["function"]["name"] == "done" for call in calls):
-            done_requests.append(request)
-
-    assert len(done_requests) == 4
-    for index, request in enumerate(done_requests):
-        contents = "\n".join(str(message.get("content") or "") for message in request["messages"])
-        # The public check stays green and done stays callable throughout the refusal cap.
-        assert "green_state: GREEN" in contents
-        assert any(tool["function"]["name"] == "done" for tool in request["tools"])
-        assert "Calling done now will submit it" not in contents
-        assert "done now: submits" not in contents
-        assert "done_dispatch_outcome: UNCERTIFIED_SUBMIT" not in contents
-        assert "done_dispatch_outcome: CERTIFIED_SUBMIT" not in contents
-        assert "(certified=false)" in contents
-        if index < 3:
-            assert "done_dispatch_outcome: REFUSED_OPEN_REQUIREMENTS" in contents
-            assert "done now: refused while specification requirements remain open" in contents
-        else:
-            assert "done_dispatch_outcome: WAIVED_OPEN_REQUIREMENTS" in contents
-            assert "requirements remain unmet and other completion gates still apply" in contents
-    reports = [row for row in trace.events if row.get("kind") == "spec_obligations_final_report"]
-    assert len(reports) == 1
-    assert reports[0]["unmet"] == ["O1"]
-    assert reports[0]["report"]["UNMET"] == ["O1"]
 
 
 def test_spec_obligations_off_matches_public_release_requests_and_journal(
@@ -505,8 +280,10 @@ if _is_engine_child:
     ))
     monkeypatch.setattr(enginecheck_module.sys, "executable", str(engine_python))
 
-    def fixed_timing_environment(switches: dict[str, str]) -> dict[str, str]:
-        environment = original_environment(switches)
+    def fixed_timing_environment(
+        switches: dict[str, str], *, source_root: Path | None = None,
+    ) -> dict[str, str]:
+        environment = original_environment(switches, source_root=source_root)
         home = clock_home
         home.mkdir(parents=True, exist_ok=True)
         environment["HOME"] = str(home)
@@ -523,33 +300,72 @@ if _is_engine_child:
 
     monkeypatch.setattr(enginecheck_module, "_engine_environment", fixed_timing_environment)
     baseline_root = pinned_tree(SPEC_BASE_RELEASE, tmp_path_factory)
+    signed_root = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
+    current_root = Path(__file__).resolve().parents[1]
+    archived_profile = baseline_root / PROFILE
+    archived_bytes = archived_profile.read_bytes()
+    shared_profile = _validated_clock_profile(tmp_path, baseline_root, signed_root, current_root)
     scenario = Scenario(
         files={"target.py": b"VALUE = 2\n"},
         task="Read target.py and summarize its value.",
         steps=[_step("read", path="target.py"), _step("done", summary="VALUE is two.")],
         switches={"LIVE_GRADER_FEEDBACK": "FINAL_ONLY"},
         max_turns=4,
-        cli_args=("--profile", str(baseline_root / "src/stateframe/profiles/r2hc3.json")),
     )
-    monkeypatch.setattr(enginecheck_module, "ROOT", baseline_root)
-    baseline = run(scenario, tmp_path / "baseline")
-    marker = clock_markers[-1]
-    assert marker.is_file(), "fixed-clock shim did not patch the baseline engine child"
-    assert "kernel_measurement" in marker.read_text().splitlines()
 
-    monkeypatch.setattr(enginecheck_module, "ROOT", Path(__file__).resolve().parents[1])
-    current = run(scenario, tmp_path / "current")
-    marker = clock_markers[-1]
-    assert marker.is_file(), "fixed-clock shim did not patch the current engine child"
-    assert "kernel_measurement" in marker.read_text().splitlines()
+    def clocked_trace(name: str, source: Path, profile: Path, checks: str | None = None) -> Trace:
+        work = tmp_path / name
+        args = ("--profile", str(profile))
+        if checks is not None:
+            work.mkdir()
+            config = work / "operator.toml"
+            config.write_text(checks, encoding="utf-8")
+            args += ("--config", str(config))
+        trace = run(replace(scenario, cli_args=args), work, source_root=source)
+        marker = clock_markers[-1]
+        assert marker.is_file(), f"fixed-clock shim did not patch the {name} engine child"
+        assert "kernel_measurement" in marker.read_text().splitlines()
+        return trace
 
-    assert baseline.exit_code == current.exit_code == 0
-    assert current.requests == baseline.requests
+    historical = clocked_trace("historical", baseline_root, archived_profile)
+    projected = clocked_trace("historical-projected", baseline_root, shared_profile)
+    assert archived_profile.read_bytes() == archived_bytes
+    assert historical.requests == projected.requests
+    assert _clock_saved_result(historical) == _clock_saved_result(projected)
+
+    signed = clocked_trace("signed", signed_root, shared_profile)
+    baseline = clocked_trace("baseline", current_root, shared_profile, "[checks]\nspec_obligations = false\n")
+    current = clocked_trace("current", current_root, shared_profile, "[checks]\n")
+
+    retired_notice = "stateframe: checks.spec_obligations is retired and ignored"
+    assert retired_notice in baseline.output and retired_notice not in current.output
+    assert _clock_delivery(signed) == _clock_delivery(current) == _clock_delivery(baseline)
+    signed_first, signed_second = signed.requests
+    current_first, current_second = current.requests
+    signed_notice = b"[contract] ASK_ONE: goal=Read target.py and summarize its value.; done=target exists: target.py;"
+    current_notice = b"[contract] ASK_ONE: goal=the task above; done=target exists: target.py;"
+    assert signed_first.count(signed_notice) == current_first.count(current_notice) == 1
+    assert signed_first.replace(signed_notice, current_notice) == current_first
+    assert signed_second == current_second
+
+    signed_events = enginecheck_module.measurement_events(signed.run_dir)
     baseline_events = enginecheck_module.measurement_events(baseline.run_dir)
     current_events = enginecheck_module.measurement_events(current.run_dir)
-    assert [row.get("kind") for row in current_events] == [row.get("kind") for row in baseline_events]
-    assert not any(str(row.get("kind", "")).startswith("spec_obligation") for row in current_events)
-    assert not _contains_spec_ledger_state(current_events)
+    signed_kinds = [row["kind"] for row in signed_events]
+    current_kinds = [row["kind"] for row in current_events]
+    at = signed_kinds.index("done_submit_requested")
+    assert signed_kinds[at - 1] == "early_done_gate_skipped"
+    assert current_kinds == (signed_kinds[:at] + ["skeptic_fired", "done_open_obligations_skipped"]
+                             + signed_kinds[at:])
+    skeptic, skipped = current_events[at:at + 2]
+    assert skeptic["dispatch"] is False and skeptic["payload"]["breakdown"]["kind"] == "completion"
+    assert skipped["dispatch"] is False and skipped["reason"] == "no_open_ids"
+
+    assert current.requests == baseline.requests
+    assert [row["kind"] for row in baseline_events] == current_kinds
+    for events in (baseline_events, current_events):
+        assert not any(str(row["kind"]).startswith("spec_obligation") for row in events)
+        assert not _contains_spec_ledger_state(events)
     current_journal = _canonical_off_journal(current.run_dir)
     baseline_journal = _canonical_off_journal(baseline.run_dir)
     if current_journal != baseline_journal:

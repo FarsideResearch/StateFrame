@@ -6,11 +6,8 @@ import subprocess
 
 import pytest
 from _sandbox_capability import require_host_user_namespace
-from jsonschema import Draft202012Validator
 from stateframe.engine.kernel_obligation_ledger import (
-    OBLIGATIONS_TOOL,
     Ledger,
-    handle_obligations_tool,
     vacuous_reason,
 )
 
@@ -25,7 +22,7 @@ def _ids(items: list[dict[str, object]]) -> set[str]:
     return {str(item["id"]) for item in items}
 
 
-def test_hash_chain_detects_tampering_and_tool_has_no_edit_or_delete() -> None:
+def test_hash_chain_detects_tampering_and_has_no_edit_or_delete() -> None:
     class RecordingJournal:
         def __init__(self) -> None:
             self.records: list[dict[str, object]] = []
@@ -44,14 +41,6 @@ def test_hash_chain_detects_tampering_and_tool_has_no_edit_or_delete() -> None:
     assert len(journal.records) == len(ledger.events)
     assert journal.records[-1]["sha256"] == ledger.events[-1]["sha256"]
 
-    parameters = OBLIGATIONS_TOOL["function"]["parameters"]
-    assert isinstance(parameters, dict)
-    operations = parameters["properties"]["op"]["enum"]
-    assert set(operations) == {
-        "add", "split", "depend", "note", "dispute", "link", "list", "source", "supersede",
-    }
-    assert "delete" not in operations and "edit" not in operations
-
     event_count = len(ledger.events)
     assert not ledger.apply({"op": "delete", "id": "O1"})["ok"]
     assert not ledger.apply({"op": "edit", "id": "O1", "obligation": "rewritten"})["ok"]
@@ -61,44 +50,6 @@ def test_hash_chain_detects_tampering_and_tool_has_no_edit_or_delete() -> None:
     tampered["events"][0]["obligation"] = "rewritten after the fact"
     with pytest.raises(ValueError, match="chain|hash|integrity"):
         Ledger.from_state(tampered)
-
-
-def test_tool_schema_validates_every_operation_and_only_one_tool_is_exposed() -> None:
-    assert OBLIGATIONS_TOOL["function"]["name"] == "obligations"
-    schema = OBLIGATIONS_TOOL["function"]["parameters"]
-    validator = Draft202012Validator(schema)
-    operations = [
-        {"op": "add", "obligation": "Implement the behavior."},
-        {"op": "split", "id": "O1", "children": ["one", "two"]},
-        {"op": "depend", "id": "O1", "on": []},
-        {"op": "note", "text": "Approach: preserve current semantics."},
-        {"op": "dispute", "id": "O1", "reason": "untestable here", "evidence": "service is absent"},
-        {"op": "link", "id": "O1", "path": "src/module.py"},
-        {"op": "list"},
-        {"op": "list", "cursor": "1:3"},
-        {"op": "source", "id": "O1"},
-        {"op": "supersede", "id": "O1", "obligation": "Replace it.",
-         "reason": "the contract changed", "quote": "verbatim source"},
-    ]
-    assert all(validator.is_valid(operation) for operation in operations)
-    assert not validator.is_valid({"op": "delete", "id": "O1"})
-    assert not validator.is_valid({"op": "list", "cursor": 3})
-    assert not validator.is_valid({"op": "list", "cursor": "1:" + "9" * 31})
-    assert not validator.is_valid({"op": "source", "id": "O1", "cursor": "1:3"})
-
-
-def test_empty_tool_call_reads_the_ledger_without_recording_an_event() -> None:
-    ledger = Ledger()
-    _add(ledger, "Preserve existing task behavior.")
-    events = copy.deepcopy(ledger.to_state())
-    validator = Draft202012Validator(OBLIGATIONS_TOOL["function"]["parameters"])
-
-    assert validator.is_valid({})
-    assert handle_obligations_tool(ledger, {}) == handle_obligations_tool(ledger, {"op": "list"})
-    for arguments in ({"id": "O1"}, {"cursor": "1:0"}, {"text": "add a note"}, {"op": ""}):
-        assert not validator.is_valid(arguments)
-        assert handle_obligations_tool(ledger, arguments)["ok"] is False
-    assert ledger.to_state() == events
 
 
 def test_split_parent_closes_only_after_every_child_closes() -> None:
@@ -187,40 +138,6 @@ def test_vacuous_test_requires_product_code_and_assertion() -> None:
     assert vacuous_reason(stdlib_only, "test_O12_math_only") == "O12's test asserts nothing about product behavior"
 
 
-def test_progress_marker_changes_for_each_progress_kind() -> None:
-    ledger = Ledger()
-    markers = [ledger.progress_marker()]
-    assert ledger.apply({"op": "note", "text": "record an approach"})["ok"]
-    assert ledger.progress_marker() == markers[0]
-
-    parent = _add(ledger, "Implement a coordinated operation.")
-    markers.append(ledger.progress_marker())
-    split = ledger.apply({"op": "split", "id": parent, "children": [
-        {"obligation": "Implement the write."}, {"obligation": "Implement the verification."},
-    ]})
-    assert split["ok"], split
-    markers.append(ledger.progress_marker())
-
-    disputed_id = _add(ledger, "Document an environment limitation.")
-    markers.append(ledger.progress_marker())
-    assert ledger.apply({"op": "dispute", "id": disputed_id,
-                         "reason": "untestable here", "evidence": "no service fixture"})["ok"]
-    markers.append(ledger.progress_marker())
-
-    green_id = _add(ledger, "Add a product-backed check.")
-    markers.append(ledger.progress_marker())
-    assert ledger.apply({"op": "discharge", "id": green_id, "test": "test_O9_behavior", "green": True})["ok"]
-    markers.append(ledger.progress_marker())
-    assert len(set(markers)) == len(markers)
-
-    assert ledger.apply({"op": "regress", "id": green_id, "test": "test_O9_behavior",
-                         "edit": "changed the behavior"})["ok"]
-    regressed_marker = ledger.progress_marker()
-    assert regressed_marker == markers[-1]
-    assert ledger.apply({"op": "discharge", "id": green_id, "test": "test_O9_behavior", "green": True})["ok"]
-    assert ledger.progress_marker() != regressed_marker
-
-
 def test_regression_remains_open_with_edit_and_red_then_green_is_reported() -> None:
     ledger = Ledger()
     obligation_id = _add(ledger, "Keep the calculation correct.")
@@ -261,7 +178,8 @@ def test_links_auto_link_existing_paths_and_note_bad_paths(tmp_path) -> None:
         "Update src/existing.py, src/missing.py, and src/ignored.py."
     )})
     assert added["ok"], added
-    assert ledger.links_for_open() == ("src/existing.py",)
+    link_events = [event for event in ledger.events if event["op"] == "link"]
+    assert [event["path"] for event in link_events] == ["src/existing.py"]
     note_events = [event for event in ledger.events if event["op"] == "note"]
     assert any("src/missing.py" in str(event.get("text")) for event in note_events)
     assert any("src/ignored.py" in str(event.get("text"))
@@ -270,10 +188,10 @@ def test_links_auto_link_existing_paths_and_note_bad_paths(tmp_path) -> None:
     bad = ledger.apply({"op": "link", "id": added["id"], "path": "../outside.py", "why": "bad path"})
     assert bad["ok"] and bad["linked"] is False
     assert "../outside.py" in str(bad["message"])
-    assert ledger.links_for_open() == ("src/existing.py",)
+    assert [event["path"] for event in ledger.events if event["op"] == "link"] == ["src/existing.py"]
 
-    handled = handle_obligations_tool(ledger, {"op": "link", "id": added["id"], "path": "src/existing.py"})
-    assert handled["ok"]
+    again = ledger.apply({"op": "link", "id": added["id"], "path": "src/existing.py"})
+    assert again["ok"]
 
 
 def test_to_state_from_state_round_trip_preserves_projection(tmp_path) -> None:
@@ -292,7 +210,6 @@ def test_to_state_from_state_round_trip_preserves_projection(tmp_path) -> None:
     assert restored.verify_chain()
     assert restored.events == ledger.events
     assert restored.open_items() == ledger.open_items()
-    assert restored.links_for_open() == ledger.links_for_open()
     assert restored.final_report() == ledger.final_report()
 
 
@@ -330,40 +247,3 @@ def test_source_and_quote_backed_supersede_are_retained_in_final_report():
     assert ledger.verify_chain()
 
 
-@pytest.mark.parametrize("path_exists", [True, False])
-def test_generated_path_hints_do_not_choose_the_first_coding_clause(tmp_path, path_exists):
-    if path_exists:
-        (tmp_path / "existing.py").write_text("value = 1\n")
-    rows = [
-        {"id": "O1", "clause": "1", "obligation": "Provide the new public operation."},
-        {"id": "O2", "clause": "2", "obligation": "Keep existing behavior.",
-         "files": ["existing.py"]},
-    ]
-    ledger = Ledger(rows, repo_root=tmp_path)
-    assert ledger.current_clause() == "1"
-    assert Ledger.from_state(ledger.to_state()).current_clause() == "1"
-    assert ledger.apply({"op": "note", "id": "O2", "text": "Working on this requirement."})["ok"]
-    assert ledger.current_clause() == "2"
-
-
-def test_deliberate_link_selects_its_clause_even_with_the_generated_reason(tmp_path):
-    (tmp_path / "existing.py").write_text("value = 1\n")
-    ledger = Ledger([
-        {"id": "O1", "clause": "1", "obligation": "Add a public operation."},
-        {"id": "O2", "clause": "2", "obligation": "Retain existing behavior."},
-    ], repo_root=tmp_path)
-    assert ledger.current_clause() == "1"
-    assert ledger.apply({"op": "link", "id": "O2", "path": "existing.py",
-                         "why": "named in the obligation"})["ok"]
-    assert Ledger.from_state(ledger.to_state()).current_clause() == "2"
-
-
-def test_older_automatic_links_do_not_change_focus_on_restore():
-    ledger = Ledger([
-        {"id": "O1", "clause": "1", "obligation": "Add a new operation."},
-        {"id": "O2", "clause": "2", "obligation": "Retain existing behavior."},
-    ])
-    ledger._append_event("link", id="O2", path="existing.py", why="named in the obligation")
-    restored = Ledger.from_state(ledger.to_state())
-    assert restored.verify_chain()
-    assert restored.current_clause() == "1"

@@ -49,6 +49,7 @@ def _run_frozen_case(monkeypatch, tmp_path, *, fault_steps=(1,), max_turns=5):
         expected_output_tokens=45_000,
         prompt_budget=None,
         task_text=_TASK,
+        check_requested_docstring=True,
         script_steps=_SCRIPT_STEPS,
         max_turns=max_turns,
         assert_consumed=not (len(fault_steps) > 1),

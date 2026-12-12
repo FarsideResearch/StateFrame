@@ -19,6 +19,7 @@ import pytest
 
 from kernel_continuation_journal import ContinuationJournal
 from test_turn_end_to_end_budget import _qualification_fixture, repository  # noqa: F401
+import kernel_measurement
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,7 +40,14 @@ def all_turn_switches(monkeypatch):
 
 @pytest.fixture
 def switched_turn_fixture(all_turn_switches, _qualification_fixture):
-    return _qualification_fixture
+    # A prior journal can warm just one sampled sequence number. Start cold
+    # once and retain normal cache behavior throughout all 200 turns.
+    cache = kernel_measurement._canonical_immutable_bytes
+    cache.cache_clear()
+    try:
+        yield _qualification_fixture
+    finally:
+        cache.cache_clear()
 
 
 def _trace_turn(action):
@@ -164,3 +172,15 @@ def test_receipt_cursor_index_keeps_gaps_deduplication_and_replay(tmp_path):
         assert "receipt-1" in journal.receipt_refs_at()
     finally:
         journal.close()
+
+
+def test_switched_turn_fixture_starts_without_cached_sequences(request):
+    # Simulate another journal on this worker encoding a sampled sequence.
+    cache = kernel_measurement._canonical_immutable_bytes
+    kernel_measurement.canonical_bytes(52)
+    request.getfixturevalue("switched_turn_fixture")
+    before = cache.cache_info()
+    assert kernel_measurement.canonical_bytes(52) == b"52"
+    assert cache.cache_info().misses == before.misses + 1
+    assert kernel_measurement.canonical_bytes(52) == b"52"
+    assert cache.cache_info().hits == before.hits + 1

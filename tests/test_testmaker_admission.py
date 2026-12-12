@@ -146,7 +146,6 @@ def _switches(monkeypatch):
 def frozen_green(tmp_path, monkeypatch):
     monkeypatch.setenv("STATEFRAME_DONE_DEFERRAL", "on")
     monkeypatch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
-    monkeypatch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "off")
     runtime, root, atoms = _frozen_case(tmp_path)
     assert producer.drain(runtime) == 1
     red, = _execute_frozen(runtime, root)

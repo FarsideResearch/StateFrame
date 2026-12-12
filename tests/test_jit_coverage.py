@@ -355,10 +355,20 @@ def test_real_loop_coverage_boundaries(tmp_path, case, budget_unit):
     assert fired == ([] if case == "covered" else [case])
     assert sum(_kind(event) == "jit_coverage_refused_done" for event in events) == int(case == "done")
     solver = [raw for raw in script.request_bytes if json.loads(raw).get("tools")]
-    assert [index for index, raw in enumerate(solver) if MARKER in raw] == (
-        [] if case == "covered" else [len(solver) - 1])
-    receipt = "jit_clauses_delivered" if case == "covered" else "jit_coverage_delivered"
-    assert sum(_kind(event) == receipt for event in events) == 1
+    receipt_kind = "jit_clauses_delivered" if case == "covered" else "jit_coverage_delivered"
+    delivered, = [event for event in events if _kind(event) == receipt_kind]
+    on_wire = [index for index, raw in enumerate(solver) if MARKER in raw]
+    if case == "covered":
+        assert on_wire == []
+    else:
+        # The first done must return coverage on the immediately following solver request.
+        # A separate completion challenge can add another solver request after delivery.
+        expected_index = 2 if case == "done" else len(solver) - 1
+        assert on_wire == [expected_index]
+        wire_digest = "sha256:" + sha256(solver[expected_index]).hexdigest()
+        request, = [row for row in events if _kind(row) == "request_body"
+                    and row["payload_sha256"] == wire_digest]
+        assert delivered["request_id"] == request["request_id"]
     terminal = json.loads((run / "engine-result.json").read_text())["result"]["result"]
     if case == "limit":
         assert terminal == ("STEP_BUDGET_EXHAUSTED" if budget_unit == "decision" else "RESPONSE_BUDGET_EXHAUSTED")

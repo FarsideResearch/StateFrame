@@ -24,7 +24,7 @@ AUTHOR = _step(
     "decide2_answer",
     source="from pkg.core import add\n\ndef test_O1_negative():\n    assert add(-2, 3) == 1\n",
 )
-NEW_EVENTS = {"witness_authoring_started", "witness_done_open", "witness_decoupled_ignored"}
+NEW_EVENTS = {"witness_authoring_started", "witness_done_open"}
 
 # The copied child uses bare engine imports. Observe calls at the executor seam,
 # while leaving witness receipts, their wire carrier and completion reporting active.
@@ -45,7 +45,7 @@ patch(__name__ + ".execute_current", _observe_execute_current).start()
 """
 
 
-def _scenario(tmp_path: Path, steps: list[dict], *, starter: str, obligations: str,
+def _scenario(tmp_path: Path, steps: list[dict], *, starter: str,
               profile_source: Path = ROOT,
               profile_switches: dict[str, str] | None = None) -> enginecheck.Scenario:
     profile = _profile(tmp_path, source=profile_source)
@@ -61,7 +61,6 @@ def _scenario(tmp_path: Path, steps: list[dict], *, starter: str, obligations: s
         "STATEFRAME_GREEN_LOCK_REPAIR": "off",
         "STATEFRAME_JIT_CLAUSES": "off",
         "STATEFRAME_JIT_CLEARING_LINES": "off",
-        "STATEFRAME_SPEC_OBLIGATIONS": obligations,
         "STATEFRAME_SPEC_WITNESSES": "on",
         "STATEFRAME_VISIBLE_REFRESH": "off",
         "STATEFRAME_WITNESS_EXECUTION": "on",
@@ -108,18 +107,13 @@ def test_first_changed_public_green_enables_step_execution_and_open_done(tmp_pat
         AUTHOR,
         _step("read", path="pkg/core.py"),
         DONE,
-    ], starter="return a + b", obligations="off")
+        DONE,  # the first done is refused once by the open-obligations backstop
+    ], starter="return a + b")
     trace = enginecheck.run(replace(scenario, switches={
         SWITCH: "on", "STATEFRAME_VISIBLE_NO_BREAK": "off",
     }), tmp_path / "decoupled")
     assert trace.exit_code == 0, trace.output
     assert [row["outcome"] for row in _events(trace, "spec_obligations_extract")] == ["model"]
-    assert not _events(trace, "spec_obligation_ledger_event")
-    assert not any(
-        tool["function"]["name"] == "obligations"
-        for request in trace.request_json for tool in request.get("tools", [])
-    )
-    assert b"[STATE: OPEN SPEC OBLIGATIONS]" not in b"".join(trace.requests)
 
     start, = _events(trace, "witness_authoring_started")
     passes = [row for row in _events(trace, "check_receipt") if row["outcome"] == "PASS"]
@@ -129,40 +123,35 @@ def test_first_changed_public_green_enables_step_execution_and_open_done(tmp_pat
     assert passes[0]["sequence"] < changed_pass["sequence"] < start["sequence"]
     author, = _events(trace, "blind_witness_author_request")
     executions = _events(trace, "fixture_witness_step")
-    assert len(executions) == 2
+    # The open O1 witness makes the one-time backstop refuse the first done, which costs one more step.
+    assert len(_events(trace, "done_refused_open_obligations")) == 1
+    assert len(executions) == 3
     assert trace.events.index(start) < trace.events.index(author) < trace.events.index(executions[0])
 
     delivered, = _events(trace, "witness_red_delivered")
     assert delivered["obligation_id"] == "O1"
     assert any(b"[generated check, failing]" in raw and b"negative operand" in raw
                for raw in trace.requests)
-    at_done, = _events(trace, "witness_done_open")
-    assert at_done["open_ids"] == ["O1"]
-    assert at_done["pending_reds"] == []
+    first_done, second_done = _events(trace, "witness_done_open")
+    for at_done in (first_done, second_done):
+        assert at_done["open_ids"] == ["O1"]
+        assert at_done["pending_reds"] == []
     assert b"blind acceptance witnesses are incomplete" not in b"".join(trace.requests)
     assert json.loads((trace.run_dir / "engine-result.json").read_text())["result"]["result"] == "SUBMITTED"
 
 
 @pytest.mark.host_sandbox
-def test_decoupled_off_is_inert_and_obligations_take_precedence(tmp_path):
+def test_decoupled_off_is_inert(tmp_path):
     scenario = _scenario(tmp_path, [
         EXTRACTION,
         AUTHOR,
         _step("str_replace", path="pkg/core.py", old_str="return a - b", new_str="return a + b"),
         PUBLIC_CHECK,
         DONE,
-    ], starter="return a - b", obligations="on")
+    ], starter="return a - b")
     off = enginecheck.run(replace(scenario, switches={SWITCH: "off"}), tmp_path / "off")
-    ignored = enginecheck.run(replace(scenario, switches={SWITCH: "on"}), tmp_path / "ignored")
-    assert off.exit_code == ignored.exit_code == 0, off.output + ignored.output
-    assert off.requests == ignored.requests
-    assert _events(off, "blind_witness_authored")
-    assert _events(off, "spec_obligation_ledger_event")
+    assert off.exit_code == 0, off.output
     assert not {row.get("kind") for row in off.events} & NEW_EVENTS
-    ignored_event, = _events(ignored, "witness_decoupled_ignored")
-    assert ignored_event["reason"] == "spec obligations on"
-    assert not _events(ignored, "witness_authoring_started")
-    assert not _events(ignored, "witness_done_open")
 
 
 @pytest.mark.host_sandbox
@@ -180,7 +169,7 @@ def test_solver_sees_a_visible_regression_during_witness_repair(tmp_path):
         _step("str_replace", path="pkg/core.py", old_str=regression, new_str="return b + a"),
         PUBLIC_CHECK,
         DONE,
-    ], starter=initial, obligations="off", profile_switches={"STATEFRAME_HOST_AUTOPILOT": "off"})
+    ], starter=initial, profile_switches={"STATEFRAME_HOST_AUTOPILOT": "off"})
     trace = enginecheck.run(
         replace(scenario, switches={SWITCH: "on", "STATEFRAME_TESTMAKER": "on"}), tmp_path / "repair")
     assert trace.exit_code == 0, trace.output
@@ -235,7 +224,7 @@ def test_full_suite_result_lists_failing_generated_checks_compactly(tmp_path):
         _step("run_tests", target="tests"),
         _step("read", path="pkg/core.py"),
         DONE,
-    ], starter="return a + b", obligations="off")
+    ], starter="return a + b")
     trace = enginecheck.run(replace(scenario, switches={SWITCH: "on"}), tmp_path / "decoupled")
     assert trace.exit_code == 0, trace.output
     wire = b"".join(trace.requests).decode("utf-8", "replace").replace("\\n", "\n")

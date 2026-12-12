@@ -128,7 +128,7 @@ def _decoupled_active() -> bool:
     else:
         from kernel_blind_witness import enabled
 
-    return enabled() and os.environ.get("STATEFRAME_SPEC_OBLIGATIONS", "off").lower() != "on"
+    return enabled()
 
 
 RED_LABEL = "generated check, failing"

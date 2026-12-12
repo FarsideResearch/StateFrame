@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 from io import BytesIO
 import json
 import os
@@ -22,6 +23,7 @@ PREVIOUS_RELEASE = "626a0150d3556d3422a5cde8006490e95862bcb6"
 PROFILE_PATH = Path("src/stateframe/profiles/r2hc3.json")
 TASK = "Change VALUE from one to two in pkg/value.py and keep the module importable."
 PROMPT_BUDGET = 25000
+PAGEABLE_PROVIDER_SLOT = "SF_TEST_PAGEABLE_PROVIDER_SLOT"
 SWITCH = "STATEFRAME_TRUTHFUL_READ_PANELS"
 PANEL = "Required source paths are not attached; read one only if your edit needs it:"
 PARTIAL_PANEL = "Source paths with deferred ranges (read only if needed):"
@@ -99,10 +101,11 @@ def _run_environment(path: Path, tree: Path) -> dict[str, str]:
     }
 
 
-def _script():
+def _script(*, slots: tuple[int, ...] = ()):
     from stateframe.scripted_endpoint import Script
 
-    return Script({"model": "scripted", "steps": _cli_steps(), "tokenize": {"mode": "ok"}})
+    return Script({"model": "scripted", "steps": _cli_steps(), "tokenize": {"mode": "ok"},
+                   "slots": slots})
 
 
 def _wire_requests(run: Path) -> list[bytes]:
@@ -301,8 +304,11 @@ def test_cli_request_builder_labels_partially_delivered_source(tmp_path, pageabl
     run, args = _run_inputs(tmp_path, ROOT, "on", 8080, pageable=pageable)
     # The child installs process-wide state. Isolate that state while keeping
     # runner and child together inside the socket-free test process.
+    env = _run_environment(tmp_path, ROOT)
+    if pageable:
+        env[PAGEABLE_PROVIDER_SLOT] = "65536"
     result = subprocess.run(
-        [sys.executable, "-B", __file__, *args], env=_run_environment(tmp_path, ROOT),
+        [sys.executable, "-B", __file__, *args], env=env,
         capture_output=True, text=True, check=False,
     )
     if not pageable:
@@ -329,7 +335,27 @@ def test_cli_request_builder_labels_partially_delivered_source(tmp_path, pageabl
     assert spec["environment"][SWITCH] == "on"
     assert "STATEFRAME_EXISTENCE_ORACLE" not in spec["environment"]
     assert spec["environment"]["STATEFRAME_WORKING_SET_ALLOCATOR"] == "on"
+    from _journal import measurement_events
+
+    assert any(row.get("kind") == "context_verified" and row.get("source") == "slot"
+               and row.get("value") == 65536 for row in measurement_events(run))
     _assert_switch_on(_wire_requests(run))
+
+
+@pytest.mark.parametrize(("slot", "refusal"), [
+    pytest.param("", "requires a live server slot of 65536 tokens; observed None", id="slot-unavailable"),
+    pytest.param("32768", "the server's context slot holds 32,768 tokens; StateFrame needs 65,536 per slot.",
+                 id="slot-undersized"),
+])
+def test_pageable_cli_refuses_unverified_context_before_provider_send(tmp_path, slot, refusal):
+    run, args = _run_inputs(tmp_path, ROOT, "on", 8080, pageable=True)
+    result = subprocess.run(
+        [sys.executable, "-B", __file__, *args],
+        env={**_run_environment(tmp_path, ROOT), PAGEABLE_PROVIDER_SLOT: slot},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 2 and not _wire_requests(run)
+    assert refusal in result.stderr, result.stdout + result.stderr
 
 
 def _in_process_cli(args: list[str]) -> int:
@@ -346,7 +372,8 @@ def _in_process_cli(args: list[str]) -> int:
             raise PermissionError("unexpected socket in the in-process CLI test")
 
     sys.addaudithook(no_sockets)
-    script = _script()
+    fixture_slot = os.environ.get(PAGEABLE_PROVIDER_SLOT)
+    script = _script(slots=(int(fixture_slot),) if fixture_slot else ())
     handler_type = make_handler(script)
     received = []
 
@@ -361,7 +388,23 @@ def _in_process_cli(args: list[str]) -> int:
             handler.do_GET()
         else:
             handler.do_POST()
+        if fixture_slot == "" and handler.path == "/props":
+            # The endpoint identifies its dialect but has no reported capacity.
+            payload = json.loads(reply[1])
+            payload["default_generation_settings"].pop("n_ctx")
+            reply[1] = json.dumps(payload).encode()
         return reply
+
+    def get_capacity_response(connection):
+        return connection._frame_fixture_response
+
+    def request_capacity(connection, method, path, *, headers):
+        assert (connection.host, connection.port, method) == ("127.0.0.1", 8080, "GET")
+        assert path in {"/slots", "/props"}
+        status, raw = exchange(path, headers=headers.items())
+        response = BytesIO(raw)
+        response.status = status
+        connection._frame_fixture_response = response
 
     def open_in_memory(_opener, request, *args, **kwargs):
         url = request.full_url
@@ -423,9 +466,15 @@ def _in_process_cli(args: list[str]) -> int:
     execution.run_sandboxed = child_check
     runner.drive = drive_child
     _child.watch_parent = lambda: None
+    if fixture_slot is not None:
+        # Route the real HTTP capacity probe over the same socket-free endpoint.
+        http.client.HTTPConnection.request = request_capacity
+        http.client.HTTPConnection.getresponse = get_capacity_response
     run = Path(args[args.index("--run-dir") + 1])
     status = cli.main(args)
     if status:
+        if fixture_slot is not None:
+            assert _wire_requests(run) == received
         trace = run / "child-traceback.txt"
         if trace.exists():
             print(trace.read_text(), file=sys.stderr)

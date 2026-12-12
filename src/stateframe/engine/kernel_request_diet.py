@@ -951,7 +951,13 @@ def _exact_token_count_cache_enabled() -> bool:
 def _accepts_weak_observers(subscribe: object) -> bool:
     try:
         return "weak" in inspect.signature(subscribe).parameters
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        emit_reason(
+            "fallback", "request_diet:observer_signature", "request_diet",
+            "observer subscription uses strong references",
+            "the subscribe signature could not be inspected",
+            journal=False, dropped=builtin_exception_name(exc),
+        )
         return False
 
 

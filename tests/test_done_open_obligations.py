@@ -37,7 +37,7 @@ def _env(monkeypatch):
 
 
 def _open(monkeypatch, ids):
-    monkeypatch.setattr(mod, "_open_ids", lambda _rt: tuple(ids))
+    monkeypatch.setattr(mod, "_open_ids", lambda _rt, _receipts: tuple(ids))
 
 
 def _kinds(events):
@@ -71,7 +71,8 @@ def test_no_open_obligations_no_refusal_and_unchanged_decision(monkeypatch):
     assert "done_refused_open_obligations" not in _kinds(events)
     assert (with_hook.accepted, with_hook.reason_codes, with_hook.detail, with_hook.repair_action) == (
         baseline.accepted, baseline.reason_codes, baseline.detail, baseline.repair_action)
-    assert _kinds(events) == _kinds(baseline_events)
+    # The skip diagnostic is the only added journal row.
+    assert [k for k in _kinds(events) if k != "done_open_obligations_skipped"] == _kinds(baseline_events)
     assert not hasattr(runtime, "_done_open_obligations_refused")
 
 

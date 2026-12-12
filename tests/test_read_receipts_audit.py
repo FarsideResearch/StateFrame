@@ -346,8 +346,6 @@ def test_grep_symbol_switch_selects_indexed_and_legacy_rendering(tmp_path, monke
 
 @pytest.mark.parametrize("native,allocator", [(True, "on"), (True, "off"), (False, "on")])
 def test_complete_grep_receipt_binds_only_allocator_native_calls(tmp_path, monkeypatch, native, allocator):
-    from functools import partial
-
     from kernel_bolt import KernelBolt
     from kernel_navigation_pages import search_repository
 
@@ -356,8 +354,8 @@ def test_complete_grep_receipt_binds_only_allocator_native_calls(tmp_path, monke
     rt = runtime(tmp_path)
     rt.current_tool_call_id = "grep-call" if native else None
     rt.completed_receipt = lambda *args: None
-    bolt = SimpleNamespace(measurement=rt, sure_observe=lambda *a: None)
-    bolt.receipt = partial(KernelBolt.receipt, bolt)
+    bolt = KernelBolt(tmp_path, "", "grep-receipt-audit", defer_symbols=True)
+    bolt.measurement = rt
 
     reply = _grep(rt, tmp_path, native=native, bolt=bolt)
     receipt = bolt._receipts[-1]

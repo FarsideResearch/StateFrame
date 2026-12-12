@@ -22,6 +22,8 @@ _SOURCE_NAMES = ("reds", "clauses", "exports")
 # Deferrals allowed on one unchanged missing-export set before done is accepted with the gap disclosed.
 EXPORT_DEFERRAL_LIMIT = 3
 DISCLOSED_GAPS_ATTR = "_done_disclosed_export_gaps"
+# Set when decide() let a done through; cleared when it defers. Lets read-only probes know no deferral holds that done.
+PASSED_ATTR = "_done_deferral_passed"
 _sources: dict[str, Callable[[object], Sequence[str]]] = {}
 
 
@@ -117,7 +119,9 @@ def decide(runtime, journal) -> Mapping[str, list[str]] | None:
                          dispatch=False)
             payload["exports"] = []
     if not any(payload.values()):
+        setattr(runtime, PASSED_ATTR, True)
         return None
+    setattr(runtime, PASSED_ATTR, False)
     step = getattr(getattr(runtime, "owner", None), "current_step", None)
     journal.emit("done_deferred", **payload, step=step, dispatch=False)
     if payload["reds"]:

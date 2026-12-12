@@ -38,8 +38,79 @@ from stateframe.parallel_worker import WorkerLaunchError, WorkerPreparationError
 
 
 _DEFAULT_ENGINE_TIMEOUT = 300
-_OFF_RELEASE_COMMIT = "39f73ee6960e582e079312afb5982fd07bf1c1b4"  # StateFrame 0.8.5
-_OFF_WIRE_PROFILE_RELEASE = "1955adc4b7c1ee323dbeb42e8f7d03762d0e1f6e"  # StateFrame 0.10.9
+# PIN RULE: parallel-off parity compares against the release this tree derives from.
+# - At each release cut, move the pin (_OFF_RELEASE_VERSION/_COMMIT) to the release just cut
+#   and recapture tests/fixtures/parallel/off_wire_main_<sha>/ (see off_wire_capture.py).
+# - When an intended wire change lands between cuts, recapture in its own commit that names
+#   the change. Never relax the byte comparison instead.
+# - The live released-vs-candidate comparison applies _INTENDED_WIRE_CHANGES to the released
+#   side only: one commit-cited row per intended change, each row must match at least once, and
+#   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
+#   released run spec in the live comparison.
+# test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
+_OFF_RELEASE_VERSION = "0.12.8"
+_OFF_RELEASE_COMMIT = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"  # StateFrame 0.12.8
+_OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
+_OFF_WIRE_FIXTURE = "off_wire_main_3bdb42fd"
+
+# Intended wire changes since the pinned release, applied to the released side only when it is
+# compared with the candidate. Each row names its commit and must match at least once; clear the
+# list whenever the pin moves to a newer release.
+_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
+    # 87560503: the front-door contract notice points at the task instead of restating it.
+    ("87560503", re.compile(rb"(\[contract\] PROCEED: goal=)[^;]*;"), rb"\1the task above;"),
+)
+
+
+# Intended run-spec changes since the pinned release, applied to the released spec only when it is
+# compared with the candidate's. A "removed" row drops the named keys wherever they occur in the
+# released spec. Each row names its commit and must match at least once; clear the list
+# whenever the pin moves to a newer release.
+_INTENDED_SPEC_CHANGES: tuple[tuple[str, str, frozenset[str]], ...] = (
+    # ee3ef58b: deleted the plan-observation, spec-obligations and convergence-observer settings.
+    ("ee3ef58b", "removed", frozenset({
+        "plan_observation_reasoning_budget_tokens", "estimate_planning_evidence_value",
+        "spec_obligations", "convergence_observer", "convergence_observer_n"})),
+)
+
+
+def _apply_intended_spec_changes(released: dict) -> dict:
+    """Return the released spec with the intended changes applied; fail on a stale row."""
+    used = {commit: 0 for commit, _, _ in _INTENDED_SPEC_CHANGES}
+
+    def walk(old: object) -> object:
+        if not isinstance(old, dict):
+            return old
+        out = {}
+        for key, value in old.items():
+            dropped = [c for c, kind, keys in _INTENDED_SPEC_CHANGES if kind == "removed" and key in keys]
+            if dropped:
+                for commit in dropped:
+                    used[commit] += 1
+                continue
+            out[key] = walk(value)
+        return out
+
+    result = walk(released)
+    stale = sorted(commit for commit, count in used.items() if not count)
+    assert not stale, f"intended run-spec change rows never matched: {stale}"
+    assert isinstance(result, dict)
+    return result
+
+
+def _apply_intended_wire_changes(run_dir: Path, out_dir: Path) -> Path:
+    """Copy a released run's wire with the intended changes applied; fail on a stale row."""
+    wire = out_dir / "wire"
+    wire.mkdir(parents=True)
+    used = {commit: 0 for commit, _, _ in _INTENDED_WIRE_CHANGES}
+    for name, body in _wire_requests(run_dir).items():
+        for commit, pattern, replacement in _INTENDED_WIRE_CHANGES:
+            body, count = pattern.subn(replacement, body)
+            used[commit] += count
+        (wire / name).write_bytes(body)
+    stale = sorted(commit for commit, count in used.items() if not count)
+    assert not stale, f"intended wire change rows never matched the released wire: {stale}"
+    return out_dir
 
 
 def _engine_timeout_seconds() -> int:
@@ -159,6 +230,42 @@ def _wire_requests(run_dir: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in sorted(wire_dir.glob("*.request.json"))}
 
 
+def _scripted_wire_totals(run_dir: Path) -> dict[str, int]:
+    from stateframe.scripted_endpoint import _usage
+
+    bodies = _wire_requests(run_dir).values()
+    assert bodies, "scripted provider received no requests"
+    return {
+        "request_bytes_sent": sum(map(len, bodies)),
+        "max_request_bytes": max(map(len, bodies)),
+        "prompt_tokens_sent": sum(_usage(json.loads(body))["prompt_tokens"] for body in bodies),
+    }
+
+
+def test_scripted_summary_is_bound_to_the_size_and_usage_of_each_request(tmp_path):
+    wire = tmp_path / "wire"
+    wire.mkdir()
+    requests = [
+        {"messages": [{"role": "user", "content": "one"}]},
+        {"messages": [{"role": "user", "content": "three times as long"}]},
+    ]
+    encoded = [json.dumps(body).encode() for body in requests]
+    for number, body in enumerate(encoded, start=1):
+        (wire / f"{number:04d}.request.json").write_bytes(body)
+    totals = _scripted_wire_totals(tmp_path)
+    assert totals == {
+        "request_bytes_sent": sum(map(len, encoded)),
+        "max_request_bytes": max(map(len, encoded)),
+        "prompt_tokens_sent": sum(len(json.dumps(body["messages"])) // 4 for body in requests),
+    }
+    expected = {**totals, "wall_seconds": 1.0}
+    for field in totals:
+        with pytest.raises(AssertionError, match=field):
+            _assert_default_off_timed_mapping_parity(
+                expected, {**expected, field: totals[field] + 1}, "wall_seconds", "summaries",
+            )
+
+
 def _first_wire_component(left: object, right: object, path: str = "") -> str:
     if type(left) is not type(right):
         return path or "body"
@@ -273,6 +380,15 @@ def _pin_off_cache_switches(switches: dict[str, str]) -> dict[str, str]:
     return switches
 
 
+_RETIRED_NEVER_ACTING_SWITCHES = (
+    "STATEFRAME_GAPS_FAILURE_CARDS",
+    "STATEFRAME_GAPS_SURFACE_COVERAGE",
+    "STATEFRAME_GAPS_NAVIGATION",
+    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE",
+    "STATEFRAME_GAPS_GUIDANCE_MODELS",
+)
+
+
 def _write_off_cache_profile(
         tmp_path: Path, *, released_profile: Path | None = None, switch_overrides: dict[str, str] | None = None,
 ) -> Path:
@@ -283,6 +399,11 @@ def _write_off_cache_profile(
     # candidate creates a journal event for a setting this wire case does not use.
     if released_profile is not None and switches.get("STATEFRAME_READ_LOCKOUT") == "off":
         del switches["STATEFRAME_READ_LOCKOUT"]
+    if released_profile is not None:
+        # 438803d2 removed these never-acting switches; the candidate refuses to seal a request
+        # while the historical profile still names them, and the historical engine ignores them.
+        for name in _RETIRED_NEVER_ACTING_SWITCHES:
+            switches.pop(name, None)
     if switch_overrides:
         switches.update(switch_overrides)
     path = tmp_path / "r2hc3-off.json"
@@ -315,7 +436,7 @@ def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, tmp_pat
     assert len(captured) >= 3
     evidence = json.loads((tmp_path / "capture/evidence.json").read_bytes())
     assert evidence["checks"][0] == "FAIL" and evidence["checks"][-1] == "PASS"
-    fixture = root / "tests/fixtures/parallel/off_wire_main_b520a637"
+    fixture = root / "tests/fixtures/parallel" / _OFF_WIRE_FIXTURE
     for send, stage in enumerate(("initial", "failed-check", "applied-edit"), 1):
         name = f"{send:04}.request.json"
         raw = captured[name]
@@ -330,6 +451,44 @@ def test_parallel_off_exact_main_wire_fixture_and_on_companion(tmp_path, tmp_pat
     assert "TESTS FAILED" in captured["0002.request.json"].decode()
     assert _has_applied_edit_in_frame(json.loads(captured["0003.request.json"]))
     assert bool(evidence["dispatch"]) == (mode == "2")
+
+
+def _release_tuple(version: str) -> tuple[int, int, int]:
+    major, minor, patch = (int(part) for part in version.split("."))
+    return major, minor, patch
+
+
+def test_off_release_pin_is_at_most_one_release_behind():
+    """The parity pin moves at every cut; a stale pin turns every intended change into a red."""
+    root = Path(__file__).resolve().parents[1]
+    current = re.search(r'^version = "([0-9.]+)"', (root / "pyproject.toml").read_text(), re.M)
+    assert current, "pyproject.toml has no version"
+    tree = _release_tuple(current.group(1))
+    pinned = _release_tuple(_OFF_RELEASE_VERSION)
+    # A tree between the pinned release's last commit and its release commit still carries
+    # the previous version number, so the pin may lead the tree by exactly one release.
+    assert pinned[:2] == tree[:2] and pinned[2] - tree[2] <= 1 or pinned <= tree, (
+        "the parity pin names a release more than one ahead of this tree")
+    behind = pinned < tree and (tree[0] != pinned[0] or tree[1] - pinned[1] > 1
+              or (tree[1] == pinned[1] and tree[2] - pinned[2] > 1)
+              or (tree[1] != pinned[1] and tree[2] > 0))
+    assert not behind, (
+        f"parallel-off parity pin {_OFF_RELEASE_VERSION} is more than one release behind "
+        f"{current.group(1)}: move _OFF_RELEASE_* to the previous release and recapture "
+        f"tests/fixtures/parallel/off_wire_main_<sha>/")
+    assert (root / "tests/fixtures/parallel" / _OFF_WIRE_FIXTURE).is_dir()
+    assert _OFF_WIRE_FIXTURE == f"off_wire_main_{_OFF_RELEASE_COMMIT[:8]}"
+    pinned_version = subprocess.run(
+        ["git", "-C", str(root), "show", f"{_OFF_RELEASE_COMMIT}:pyproject.toml"],
+        capture_output=True, text=True, check=False)
+    if pinned_version.returncode != 0:
+        pytest.skip("pinned release is not in this checkout's Git object store")
+    pinned_tree_version = re.search(r'^version = "([0-9.]+)"', pinned_version.stdout, re.M)
+    assert pinned_tree_version
+    pinned_tree = _release_tuple(pinned_tree_version.group(1))
+    assert pinned_tree == pinned or (pinned_tree[:2] == pinned[:2]
+                                     and pinned[2] - pinned_tree[2] == 1), (
+        "the pinned commit is not the named release or its final pre-release tree")
 
 
 def _assert_default_off_spec_parity(released: dict, candidate: dict,
@@ -369,7 +528,7 @@ def _assert_default_off_timed_mapping_parity(released: dict, candidate: dict,
         f"{_first_wire_component(released_without_seconds, candidate_without_seconds)}")
 
 
-# These intentional default-off summary fields postdate the 0.8.5 parity reference.
+# Intentional default-off summary fields the candidate may add over the pinned reference.
 _DEFAULT_OFF_CANDIDATE_ONLY_SUMMARY_KEYS = {
     "no_change": "StateFrame 0.9.6 FALSE-SUCCESS",
     "start_files_skipped": "StateFrame 0.9.4 START",
@@ -2014,7 +2173,7 @@ def _archive_off_release(root: Path, destination: Path) -> None:
                                   stdout=output, stderr=subprocess.PIPE, check=False,
                                   timeout=_scaled_test_timeout(120))
     assert archived.returncode == 0, (
-        f"Could not archive release 0.8.5 ({_OFF_RELEASE_COMMIT}) from the checkout's Git object store:\n"
+        f"Could not archive release {_OFF_RELEASE_VERSION} ({_OFF_RELEASE_COMMIT}) from the checkout's Git object store:\n"
         f"{archived.stderr.decode(errors='replace')}")
     with tarfile.open(archive) as source:
         source.extractall(destination, filter="data")
@@ -2090,8 +2249,10 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
             python, script, repo, tmp_path / "new-run", parallel_off=True,
             env_overrides=env_overrides, **script_options)
         _assert_wire_parity(old_a, endpoint_a, old_b, endpoint_b)
-        _assert_wire_parity(old_a, endpoint_a, new_run, new_endpoint)
-        _assert_wire_parity(old_b, endpoint_b, new_run, new_endpoint)
+        intended_a = _apply_intended_wire_changes(old_a, tmp_path / "intended-a")
+        intended_b = _apply_intended_wire_changes(old_b, tmp_path / "intended-b")
+        _assert_wire_parity(intended_a, endpoint_a, new_run, new_endpoint)
+        _assert_wire_parity(intended_b, endpoint_b, new_run, new_endpoint)
         new_effect_run, _ = _run_scripted_engine(
             python, directory_effect_script, repo, tmp_path / "new-directory-effect",
             parallel_off=True, allow_incomplete=True, env_overrides=env_overrides, **script_options)
@@ -2131,6 +2292,7 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
     expected_spec = {**old_spec_a, "engine_source": candidate_build,
                      "environment": expected_environment, "environment_sources": expected_sources,
                      "provider_capabilities": expected_capabilities}
+    expected_spec = _apply_intended_spec_changes(expected_spec)
     _assert_default_off_spec_parity(expected_spec, new_spec, old_a, endpoint_a, new_run, new_endpoint)
 
     planted_extra = {**new_spec, "planted_unexpected_spec_key": "must fail parity"}
@@ -2151,9 +2313,16 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
         old_summary_a, old_summary_b, "wall_seconds", "reference summaries")
     assert old_summary_a["engine_source_hash"] == released_build["source_hash"]
     assert old_summary_a["engine_shipped_hash"] == released_build["shipped_hash"]
+    for historical_run, summary in ((old_a, old_summary_a), (old_b, old_summary_b)):
+        measured = _scripted_wire_totals(historical_run)
+        assert {key: summary[key] for key in measured} == measured
+    # Derive the candidate's expected accounting from the independently projected
+    # release requests, whose full bytes were compared above.
+    expected_totals = _scripted_wire_totals(intended_a)
+    assert expected_totals == _scripted_wire_totals(intended_b)
     expected_summary = {**old_summary_a, "engine_source_hash": candidate_build["source_hash"],
                         "engine_shipped_hash": candidate_build["shipped_hash"],
-                        "provider_capabilities": expected_capabilities}
+                        "provider_capabilities": expected_capabilities, **expected_totals}
     _assert_default_off_timed_mapping_parity(
         expected_summary, new_summary, "wall_seconds", "summaries",
         candidate_only_keys=_DEFAULT_OFF_CANDIDATE_ONLY_SUMMARY_KEYS)
@@ -2167,3 +2336,23 @@ def test_default_parallel_off_wire_and_public_artifacts_match_merged_main(tmp_pa
         _assert_default_off_result_parity(released_result, candidate_result, released_run, released_endpoint,
                                           new_run, new_endpoint)
         _assert_default_off_result_bytes_parity(released_result_bytes, candidate_result_bytes)
+
+
+def test_intended_wire_changes_rewrite_released_side_and_refuse_stale_rows(tmp_path, monkeypatch):
+    released = tmp_path / "released" / "wire"
+    released.mkdir(parents=True)
+    (released / "0001.request.json").write_bytes(
+        b'{"c": "x\\n\\n[contract] PROCEED: goal=Fix the pricing code.; done=t"}')
+    out = _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out")
+    assert (out / "wire" / "0001.request.json").read_bytes() == (
+        b'{"c": "x\\n\\n[contract] PROCEED: goal=the task above; done=t"}')
+    (released / "0001.request.json").write_bytes(b'{"c": "no notice"}')
+    with pytest.raises(AssertionError, match="87560503"):
+        _apply_intended_wire_changes(tmp_path / "released", tmp_path / "out2")
+
+
+def test_intended_spec_changes_apply_to_released_side_and_refuse_stale_rows():
+    released = {"reasoning_budgets": {"plan_observation_reasoning_budget_tokens": 4, "plain": 1}}
+    assert _apply_intended_spec_changes(released) == {"reasoning_budgets": {"plain": 1}}
+    with pytest.raises(AssertionError, match="ee3ef58b"):
+        _apply_intended_spec_changes({"reasoning_budgets": {"plain": 1}})

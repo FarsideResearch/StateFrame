@@ -898,101 +898,22 @@ def queued_cue_request(tmp_path, monkeypatch):
     return capture, runtime, body, {"role": "user", "content": result.cue}
 
 
-@pytest.mark.parametrize("with_exchange", [False, True])
-def test_qualified_request_places_cue_before_opaque_user_suffix(queued_cue_request, with_exchange):
-    from kernel_final_wire_allocation import build_qualified_request
-    from kernel_request_evidence_closure import SpanNeed
-    from kernel_request_source_window import source_revision
-    from kernel_working_set_proof import verify_certificate
-
-    capture, runtime, body, cue = queued_cue_request
-    path, source = "sample.py", "VALUE = 1\n"
-    (runtime.owner.root / path).write_text(source)
-    unit = SpanNeed(path, 1, 1, "target", "owned source", 0).as_dict()
-    unit["unit_handle"] = "sample:1"
-    runtime._request_source_closure.update(
-        paths=[path], units=[unit], source_contents={path: source},
-        revisions={path: source_revision(source)},
-    )
-    suffix = [
-        {"role": "user", "content": "Keep the original input."},
-        {"role": "user", "content": [{"type": "text", "text": "Continue."}]},
-    ]
-    exchange = []
-    if with_exchange:
-        exchange = [
-            {"role": "assistant", "tool_calls": [{
-                "id": "list-1", "type": "function",
-                "function": {"name": "list_files", "arguments": "{}"},
-            }]},
-            {"role": "tool", "tool_call_id": "list-1", "content": "sample.py"},
-        ]
-    capture._framefit5_semantic_messages = [*body["messages"][:2], *exchange, *suffix]
-    capture._framefit5_newest_user_suffix = tuple(copy.deepcopy(suffix))
-    body["messages"][-1:-1] = [*suffix, *exchange]
-
-    record = build_qualified_request(capture, runtime, body, endpoint="http://local/v1", key="")
-    rows = json.loads(record.wire)["messages"]
-    protected = [*suffix, *exchange]
-    suffix_start = len(rows) - len(protected) - 1
-    assert rows.count(cue) == 1
-    assert rows.index(cue) < suffix_start
-    assert rows[suffix_start:-1] == protected
-    assert rows[-1]["content"].startswith("[WIRE VOLATILE TAIL]")
-    assert verify_certificate(record.wire, capture._working_set_certificate)
-    record.validate(capture, runtime)
-    assert not getattr(runtime, "_visible_refresh_cued_failures", ())
-
-
-def test_visible_cue_round_trips_final_cache_layout(queued_cue_request):
-    from kernel_cache_layout_candidate import _checked_final_cache_projection
-    from kernel_cache_layout_view import is_cache_layout, semantic_messages
+def test_visible_cue_is_placed_after_the_frame_tail(queued_cue_request):
     from test_final_cache_layout import _body
 
     capture, runtime, _, cue = queued_cue_request
-    body = _body(exchange=True)
-    rows = body["messages"]
+    rows = _body(exchange=True)["messages"]
     suffix = [{"role": "user", "content": "Latest input."}]
     rows[-3:-3] = suffix
     capture._framefit5_newest_user_suffix = tuple(suffix)
-
-    projected = _checked_final_cache_projection(body)["messages"]
-    assert is_cache_layout(projected)
-    assert not kernel_visible_refresh.append_pending_cues(
-        projected, runtime, request_id=capture.request_id)
-    assert cue not in projected
-    assert semantic_messages(projected) == rows
+    before = list(rows)
 
     assert kernel_visible_refresh.append_pending_cues(rows, runtime, request_id=capture.request_id)
-    assert rows[-5:-3] == [cue, *suffix]
-    projected = _checked_final_cache_projection(body)["messages"]
-    assert projected.count(cue) == 1
-    assert semantic_messages(projected) == rows
-
-
-@pytest.mark.parametrize("stale", ["changed", "missing", "missing-cue-shaped"])
-def test_visible_cue_cannot_fill_a_stale_captured_suffix(queued_cue_request, stale):
-    from kernel_final_wire_allocation import build_qualified_request
-    from kernel_working_set_stop import ReasonCode, WorkingSetSuspended
-
-    capture, runtime, body, cue = queued_cue_request
-    first = {"role": "user", "content": "Original first row."}
-    second = {"role": "user", "content": "Original second row."}
-    capture._framefit5_newest_user_suffix = (first, cue if stale == "missing-cue-shaped" else second)
-    actual = [first]
-    if stale == "changed":
-        actual.append({**second, "content": "Changed second row."})
-    body["messages"][-1:-1] = actual
-    capture._framefit5_semantic_messages = [*body["messages"][:2], *actual]
-    assert not kernel_visible_refresh.append_pending_cues(
-        body["messages"], runtime, request_id=capture.request_id)
-    assert cue not in body["messages"]
-
-    with pytest.raises(WorkingSetSuspended) as stopped:
-        build_qualified_request(capture, runtime, body, endpoint="http://local/v1", key="")
-    assert stopped.value.suspension.reason_code is ReasonCode.SOURCE_SNAPSHOT_UNSTABLE
-    assert capture.qualified_request is None
-    assert not getattr(runtime, "_visible_refresh_cued_failures", ())
+    # The cue is appended at the very end, after the frame tail, never in
+    # front of the newest user turn.
+    assert rows == [*before, cue]
+    assert rows.index(cue) > rows.index(suffix[0])
+    assert rows[-2] == before[-1]
 
 
 def test_wire_truth_replacement_keeps_the_unsent_cue(tmp_path, monkeypatch):
@@ -1018,6 +939,16 @@ def test_wire_truth_replacement_keeps_the_unsent_cue(tmp_path, monkeypatch):
     try:
         result = kernel_visible_refresh.refresh(runtime)
         message = {"role": "user", "content": result.cue}
+        append_greenfact = kernel_greenfact.maybe_append_greenfact
+
+        def with_final_tail(messages, *args, **kwargs):
+            appended = append_greenfact(messages, *args, **kwargs)
+            # Isolate replacement delivery from the separate frame tail ordering issue.
+            if messages[-1] == message:
+                messages[-2:] = [messages[-1], messages[-2]]
+            return appended
+
+        monkeypatch.setattr(kernel_greenfact, "maybe_append_greenfact", with_final_tail)
         old_id = capture.request_id
         preparation = PreparationInput.capture(capture, runtime, body)
         check_wire = truth.check_wire

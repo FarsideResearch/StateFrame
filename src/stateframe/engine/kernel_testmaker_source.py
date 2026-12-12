@@ -77,3 +77,6 @@ def test_function(module: ast.Module, selector: str) -> Function | None:
         node for node in body if isinstance(node, _FUNCTIONS) and node.name == name
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+test_function.__test__ = False

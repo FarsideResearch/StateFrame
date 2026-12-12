@@ -1216,14 +1216,6 @@ def observe_closed_action(runtime: object, action: object, observation: object,
                           *, receipt: Mapping[str, object] | None = None
                           ) -> StallWireSignal | None:
     """Join the runtime's settled receipt to the one STALLWIRE reducer."""
-    # CONVERGE is a separate opt-in observer.  It must see the same settled
-    # receipt even when the older STALLWIRE switch is off, and its state is
-    # advisory: a reducer failure cannot block the action stream.
-    try:
-        from kernel_convergence_observer import observe_closed_action as observe_convergence
-        observe_convergence(runtime, action, observation, receipt=receipt)
-    except (ImportError, AttributeError, OSError, TypeError, ValueError):
-        pass
     if not stallwire_enabled(runtime):
         return None
     row = dict(receipt) if isinstance(receipt, Mapping) else {}
@@ -1584,11 +1576,6 @@ def apply_menu(runtime: object, tools: Sequence[dict]) -> list[dict]:
             except (ImportError, AttributeError, TypeError, ValueError):
                 projected = _apply_menu_v20(runtime, projected)
         projected = _project_stallwire_menu(runtime, projected)
-    try:
-        from kernel_convergence_observer import apply_menu as apply_convergence_menu
-        projected = apply_convergence_menu(runtime, projected)
-    except (ImportError, AttributeError, OSError, TypeError, ValueError):
-        pass
     return finish(projected)
 
 

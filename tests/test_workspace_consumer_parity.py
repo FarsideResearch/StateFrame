@@ -164,7 +164,7 @@ def test_smoke_root_cache_inputs(tmp_path, monkeypatch):
     )
 
 
-def test_foreground_shell_uses_distinct_pre_call_and_protected_sources(tmp_path):
+def test_foreground_shell_uses_distinct_pre_call_and_protected_sources(tmp_path, isolated_pilot_context):
     from contextlib import nullcontext
     from kernel_exec_session import CleanupReport, ExecResult
     from kernel_shell_tool import ShellTool

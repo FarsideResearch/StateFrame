@@ -188,17 +188,6 @@ def coalesce_on(v2_on, monkeypatch):
     return v2_on
 
 
-@pytest.fixture(params=[False, True], ids=["spec-off", "spec-on"])
-def spec_obligations_active(request):
-    from kernel_tool_surface import SPEC_TASK_OBLIGATIONS
-
-    token = SPEC_TASK_OBLIGATIONS.set(request.param)
-    try:
-        yield request.param
-    finally:
-        SPEC_TASK_OBLIGATIONS.reset(token)
-
-
 def _coalesce():
     import unit_coalesce
     return unit_coalesce
@@ -699,8 +688,7 @@ def test_review_13_switch_is_sampled_once_per_gate(coalesce_on, monkeypatch):
 
 
 @pytest.mark.parametrize("setting", [None, "off", "on"])
-def test_review_04_host_test_command_proves_complete_gate(coalesce_on, monkeypatch, setting,
-                                                         spec_obligations_active):
+def test_review_04_host_test_command_proves_complete_gate(coalesce_on, monkeypatch, setting):
     """ON regression; OFF/unset cases are parity pins, expected to pass on the base."""
     from kernel_original_tests import edited_check_paths
     from probes import react_repair as react
@@ -716,21 +704,19 @@ def test_review_04_host_test_command_proves_complete_gate(coalesce_on, monkeypat
                  and any(isinstance(arg, ast.Constant) and arg.value == "--no-header"
                          for arg in ast.walk(n.value)))
     parent = next(n for n in ast.walk(runner) if isinstance(getattr(n, "body", None), list) and block in n.body)
-    start = next(i for i, n in enumerate(parent.body) if isinstance(n, ast.Assign)
-                 and ast.unparse(n.targets[0]) == "_spec_obligations_active")
+    start = parent.body.index(block)
     end = next(i for i, n in enumerate(parent.body) if isinstance(n, ast.ImportFrom)
                and n.module == "kernel_step_contract")
-    assert start < parent.body.index(block) < end
+    assert start < end
     code = compile(ast.Module(body=parent.body[start:end], type_ignores=[]), "host-pytest-command", "exec")
     scope = {"executable": sys.executable, "root": coalesce_on, "targets": ["t.py"],
              "kexpr": None, "_nearest_pytest_config_args": lambda *args: [],
-             "_spec_obligations_enabled": react._spec_obligations_enabled,
              "edited_check_paths": edited_check_paths}
     exec(code, scope)  # noqa: S102 -- execute only the trusted command construction, no subprocess
     prefix = [sys.executable, "-m", "pytest", "-x"]
     suffix = ["--no-header", "-p", "no:cacheprovider"]
-    baseline_verbosity = "-vv" if spec_obligations_active else "-q"
-    active_verbosity = "--verbosity=1" if setting == "on" and not spec_obligations_active else baseline_verbosity
+    baseline_verbosity = "-q"
+    active_verbosity = "--verbosity=1" if setting == "on" else baseline_verbosity
     assert scope["_cmd"] == prefix + [active_verbosity] + suffix
     monkeypatch.delenv(v2.MODE_ENV, raising=False)
     exec(code, scope)  # noqa: S102 -- same trusted construction with the v2 switch off
@@ -1399,7 +1385,6 @@ def _r3_gate(bolt, root, observation, messages=None):
           "_unit_gate_observation": observation, "msgs": messages if messages is not None else []})
 
 
-@pytest.mark.usefixtures("spec_obligations_active")
 def test_review_04_spec_verbosity_needs_all_collected_cases(coalesce_on, monkeypatch):
     from unit_gate_evidence import statuses
 

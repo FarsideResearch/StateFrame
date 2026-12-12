@@ -45,7 +45,6 @@ _EDIT = {
 }
 # The pinned release predates these switches. Match its menu, guidance, and public check path.
 _SPEC_OFF_PARITY_SWITCHES = {
-    "STATEFRAME_SPEC_OBLIGATIONS": "off",
     "STATEFRAME_SPEC_WITNESSES": "off",
     "STATEFRAME_MENU_AVAILABILITY_TAIL": "off",
     "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": "off",
@@ -321,12 +320,6 @@ def _model_tool_calls(answers: object) -> list[tuple[str, dict[str, object]]]:
     return found
 
 
-def _ledger_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
-    return [dict(event) for row in events
-            if row.get("kind") == "spec_obligation_ledger_event"
-            and isinstance((event := row.get("event")), Mapping)]
-
-
 def _run_live_case(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -369,7 +362,6 @@ def _run_live_case(
     with monkeypatch.context() as patch:
         patch.setenv("HOME", str(home))
         patch.setenv("STATEFRAME_HOME", str(stateframe_home))
-        patch.setenv("STATEFRAME_SPEC_OBLIGATIONS", "on")
         patch.setenv("STATEFRAME_SPEC_WITNESSES", "on")
         # This script places a solver read between successive author calls.
         patch.setenv("STATEFRAME_SPEC_WITNESS_PARALLEL", "1")
@@ -539,11 +531,23 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
     _assert_witness_responses_match_requests(case)
     assert any(name == "str_replace" and arguments == _EDIT
                for name, arguments in case.model_calls), "model did not write test_O3_x"
-    assert any(
-        event.get("op") == "discharge" and event.get("id") == "O3"
-        and event.get("green") is True and "test_O3_x" in str(event.get("test"))
-        for event in _ledger_events(case.events)
-    ), "green full-suite receipt did not close O3"
+    extracted, = [event["event"]["obligations"] for event in case.events
+                  if event.get("kind") == "spec_obligation_ledger_event"
+                  and event["event"]["op"] == "extracted"]
+    o3, = [item for item in extracted if item["id"] == "O3"]
+    assert o3["check"] == "Run tests/test_behavior.py::test_O3_x."
+    edit, = [event["receipt"] for event in case.events
+             if event.get("kind") == "action_receipt_amended"
+             and event["receipt"].get("target_path") == _EDIT["path"]]
+    full_check, = [event["receipt"] for event in case.events
+                   if event.get("kind") == "action_receipt_amended"
+                   and event["receipt"]["kind"] == "test"
+                   and event["receipt"]["intent"] == "bare-run"]
+    assert edit["result_class"] == "APPLIED"
+    assert full_check["result_class"] == "GREEN"
+    assert set(full_check["selectors"]) == set(_CHECKS)
+    assert edit["turn"] < full_check["turn"]
+    assert edit["after_digest"] == full_check["before_digest"] == full_check["after_digest"]
 
     author_requests = [
         body for body in case.script.requests
@@ -559,6 +563,12 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
                    and event.get("id") == "O3")
     assert dropped.get("reason") == "setup"
     assert case.triages and case.triages[0]["dropped_invalid"] == ["O3"]
+    triage = case.triages[0]
+    assert triage["final_report"]["witnesses"]["O3"]["status"] == "witness dropped (setup)"
+    assert {path: receipt["status"] for path, receipt in triage["receipts"].items()} == {
+        "tests/_witness/test_W_O1.py": "passed",
+        "tests/_witness/test_W_O2.py": "passed",
+    }
     recent_events = [
         {key: event.get(key) for key in ("kind", "code", "reason", "detail", "result")}
         for event in case.events[-15:]
@@ -567,21 +577,30 @@ def test_live_loop_extracts_after_restore_closes_o3_and_reports_setup_drop(
         f"witness gate was skipped: result={case.result!r}; recent events={recent_events!r}"
     )
     assert case.gates[0][0], "a setup-dropped witness should not block a closed O3"
+    assert not case.gates[0][1]
+    assert not any(event.get("kind") == "done_refused_open_obligations" for event in case.events)
+    done, = [event for event in case.events if event.get("kind") == "action_receipt"
+             and event["receipt"]["kind"] == "done"]
+    receipt = done["receipt"]
+    response, = [event for event in case.events if event.get("kind") == "response_received"
+                 and event.get("request_id") == receipt["request_id"]]
+    assert _model_tool_calls(response["response"]["choices"][0]["message"]["tool_calls"]) == [
+        ("done", {"summary": "The answer behavior is verified."}),
+    ]
+    assert full_check["turn"] < receipt["turn"] == response["step"]
+    assert response["sequence"] < dropped["sequence"] < done["sequence"]
+    submissions = [event for event in case.events if event.get("kind") == "done_submit_requested"]
+    seals = [event for event in case.events if event.get("kind") == "done_sealed"]
     if done_submit_mode == "on":
-        assert any(event.get("kind") == "done_submit_requested" for event in case.events), (
-            "the shipped direct-submit branch was not exercised"
-        )
-
-    merged_index = next(i for i, event in enumerate(case.events)
-                        if event.get("kind") == "spec_obligation_witness_triage_merged")
-    report_index = next(i for i, event in enumerate(case.events)
-                        if event.get("kind") == "spec_obligations_final_report")
-    assert merged_index < report_index
-    report = case.events[report_index].get("report")
-    assert isinstance(report, Mapping)
-    witnesses = report.get("witnesses")
-    assert isinstance(witnesses, Mapping)
-    assert witnesses["O3"]["status"] == "witness dropped (setup)"
+        assert len(submissions) == 1, "the shipped direct-submit branch was not exercised exactly once"
+        submission, = submissions
+        seal, = seals
+        assert submission["source"] == seal["source"] == "model"
+        assert receipt["result_class"] == "SUBMIT_PENDING" and seal["stored"] is True
+        assert dropped["sequence"] < submission["sequence"] < done["sequence"] < seal["sequence"]
+    else:
+        assert receipt["result_class"] == "ACCEPTED"
+        assert not submissions and not seals
 
 
 @pytest.mark.parametrize("done_submit_mode", ["off", "on"])
@@ -600,10 +619,6 @@ def test_live_red_witness_refuses_done_after_green_full_suite(
     _assert_one_extraction_after_restore(case)
     _assert_full_suite_run_was_green(case)
     _assert_witness_responses_match_requests(case)
-    assert any(
-        event.get("op") == "discharge" and event.get("id") == "O3"
-        and event.get("green") is True for event in _ledger_events(case.events)
-    ), "O3 must be closed before the independent witness veto is evaluated"
     assert case.triages and case.triages[0]["receipts"][
         "tests/_witness/test_W_O3.py"]["status"] == "failed"
     assert case.gates and all(not allowed for allowed, _ids, _tail, _receipts in case.gates)
@@ -766,7 +781,7 @@ def test_both_spec_switches_off_preserve_stable_public_check_request_bytes(
 
     candidate_run = run_current(candidate_profile_path, "both-switches-off")
     implicit_profile_path = tmp_path / "implicit-off-profile.json"
-    for name in ("STATEFRAME_SPEC_OBLIGATIONS", "STATEFRAME_SPEC_WITNESSES"):
+    for name in ("STATEFRAME_SPEC_WITNESSES",):
         del candidate_profile["switches"][name]
     implicit_profile_path.write_text(json.dumps(candidate_profile), encoding="utf-8")
     implicit_run = run_current(implicit_profile_path, "both-switches-unset")

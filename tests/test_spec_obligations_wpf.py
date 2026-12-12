@@ -473,11 +473,15 @@ def test_parallel_author_calls_inherit_parent_runtime_and_stop_at_shared_budget(
     assert allowed[0]["reason"] == f"blind witness {calls[0]}"
     receipt_events = journal[witness.WITNESS_EVENTS_KEY]
     assert isinstance(receipt_events, list)
-    assert [(event["event"], event["id"]) for event in receipt_events] == [
-        ("blind_witness_authored", "O1") if "O1" in authored else ("blind_witness_missing", "O1"),
-        ("blind_witness_authored", "O2") if "O2" in authored else ("blind_witness_missing", "O2"),
-        ("blind_witness_authored", "O3") if "O3" in authored else ("blind_witness_missing", "O3"),
-    ]
+    expected: list[tuple[str, str]] = []
+    for obligation_id in ("O1", "O2", "O3"):
+        if obligation_id in authored:
+            expected.append(("blind_witness_authored", obligation_id))
+        else:
+            # An author failure is journaled as missing plus a non-blocking warning.
+            expected.extend([("blind_witness_missing", obligation_id),
+                             ("blind_witness_warning", obligation_id)])
+    assert [(event["event"], event["id"]) for event in receipt_events] == expected
 
 
 def test_runner_registers_and_logs_invalid_parallelism(tmp_path: Path, monkeypatch) -> None:

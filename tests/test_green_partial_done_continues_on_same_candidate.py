@@ -87,11 +87,14 @@ def connect(address, timeout=None, source_address=None, *, all_errors=False):
 socket.create_connection = connect
 original_popen = subprocess.Popen
 
-def popen(args, *positional, **kwargs):
-    if (isinstance(args, list) and args[-1] in {"--http-child", "--probe-child"}
-            and any(str(arg).endswith("/kernel_bounded_http.py") for arg in args)):
-        args = [arg for arg in args if arg != "-I"]
-    return original_popen(args, *positional, **kwargs)
+# A Popen subclass, not a function: the engine's orphan reaper hooks
+# subprocess.Popen._execute_child at start (5e1435a9).
+class popen(original_popen):
+    def __init__(self, args, *positional, **kwargs):
+        if (isinstance(args, list) and args[-1] in {"--http-child", "--probe-child"}
+                and any(str(arg).endswith("/kernel_bounded_http.py") for arg in args)):
+            args = [arg for arg in args if arg != "-I"]
+        super().__init__(args, *positional, **kwargs)
 
 subprocess.Popen = popen
 

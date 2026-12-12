@@ -41,18 +41,22 @@ ALLOWLIST: dict[str, int] = {
     "kernel_execution_policy.py": 2,
     "kernel_final_delivery_import.py": 1,  # Launches the read-only sandbox argv built by isolated_command.
     "kernel_hook_driver.py": 1,
-    # Host-side impacted-suite checks: git index/root reads, git status, the xdist import probe, the impacted
-    # pytest run and touched-module imports run workspace code on the host, as in 0.12.0 (documented limitation).
-    "kernel_impacted_suite.py": 6,
+    # Impacted-suite checks: sandboxed git reads (one helper), the xdist import probe, and the
+    # impacted pytest run and touched-module imports, which launch read-only sandbox argv (kernel_sandbox_env).
+    "kernel_impacted_suite.py": 4,
     "kernel_mcp_driver.py": 1,
     "kernel_mutate_exec.py": 1,
     "kernel_mutate_store.py": 1,
     "kernel_mutate_sweep.py": 1,
-    "kernel_original_suite_receipt.py": 1,  # Host-side original-suite pytest run (documented limitation).
+    "kernel_original_suite_receipt.py": 1,  # Launches the read-only sandbox argv (kernel_sandbox_env).
     "kernel_read_first_suite.py": 1,  # Host-side pytest over the starter snapshot (documented limitation).
     "kernel_test_isolation.py": 3,
     "kernel_unit_policy.py": 4,
     "kernel_working_backwards.py": 1,
+    # Container-mode read-only runs (no bwrap): one fixed host `cp -a --reflink` of the workspace,
+    # and the copy launcher that runs the check argv inside the disposable copy; it waits for its
+    # child, forwards SIGTERM/SIGINT/SIGHUP, sets PDEATHSIG SIGKILL, and removes the copy.
+    "kernel_workspace_copy.py": 2,
     "probes/react_repair.py": 3,
     "protected_tree_guard.py": 1,
     "realtask_benchmark.py": 1,

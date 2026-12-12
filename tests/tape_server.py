@@ -69,6 +69,10 @@ class TapeServer:
         self._tokenize_delay_s = float(delay)
         self._props_delay_s = float(props_delay)
         self._tokenize_slow_calls = frozenset(slow_calls)
+        slow_turn = script.get("tokenize_slow_after_requests")
+        if slow_turn is not None and (type(slow_turn) is not int or slow_turn < 0):
+            raise ValueError("tokenize_slow_after_requests must be a non-negative request count")
+        self._tokenize_slow_after_requests = slow_turn
         slots = script.get("slots", [65536] * 8)
         self._slots = tuple(slots) if isinstance(slots, Sequence) and not isinstance(slots, (str, bytes)) else (65536,)
         self._lock = threading.Lock()
@@ -189,11 +193,13 @@ class TapeServer:
                     with tape._lock:
                         tape._tokenize_request_count += 1
                         call_number = tape._tokenize_request_count
-                        should_delay = call_number in tape._tokenize_slow_calls
+                        should_delay = (call_number in tape._tokenize_slow_calls
+                                        or tape._request_count == tape._tokenize_slow_after_requests)
                         if should_delay:
                             tape._delayed_tokenize_calls.append(call_number)
                         tape._tokenize_request_log.append({
                             "call": call_number,
+                            "provider_requests": tape._request_count,
                             "timestamp_ns": time.time_ns(),
                             "content_bytes": len(content_bytes),
                             "content_sha256": hashlib.sha256(content_bytes).hexdigest(),

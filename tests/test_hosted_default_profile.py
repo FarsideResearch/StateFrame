@@ -278,8 +278,8 @@ def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
 
 
 # The local profile is the "unchanged" profile local users rely on. Any edit to r2hc3.json must be
-# deliberate: update this pin in the same change and say why. Pinned at 0.12.8.
-LOCAL_PROFILE_SHA256 = "5e2dfe5237b8398bd5558c27272b2d79d0045df320a8e60d98bd92953e93b944"
+# deliberate: update this pin in the same change and say why. Pinned at 0.12.8; re-pinned when the retired obligations switch left the profile.
+LOCAL_PROFILE_SHA256 = "b1584a24c9d965494d629b10ffeeb6324b894415f48da910bce35d5f9ab93f64"
 
 
 def test_local_profile_bytes_are_pinned():

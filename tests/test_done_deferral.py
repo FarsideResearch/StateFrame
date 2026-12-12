@@ -43,11 +43,18 @@ from stateframe.scripted_endpoint import Script, serve
 
 SWITCH = "STATEFRAME_DONE_DEFERRAL"
 WITNESS_SWITCH = "STATEFRAME_WITNESS_DECOUPLED"
+SIGNED_RELEASE = "3bdb42fd25c0a87b67d444f9e17f9a3f2ed4469f"
 DEFERRAL = "done deferred: host checks are attached to the next request"
 CLAUSE_DEFERRAL = "done deferred once: host checks are attached to the next request"
 CLAUSE = "clause-1"
 TEXT_REPLY = "The visible check passed."
 SIDE_TOOLS = {"spec_obligations_answer", "decide2_answer"}
+# b1905e8c adds one physical retry. Bind its complete request bytes.
+DELIVERED_RETRY_DIGEST = "66bcd5580a257caa422c7bc8f5a1a469a778c79d82f35a3b86643de4dbe41de2"
+DELIVERED_RETRY_REPLY = (
+    "1 specification obligations are still open:\n- O1\n"
+    "Address them, or call done again to submit as-is."
+)
 EDIT = _step("str_replace", path="pkg/core.py", old_str="return a + b",
              new_str='if a < 0:\n        raise ValueError("negative operand")\n    return a + b')
 
@@ -143,7 +150,7 @@ def _assert_requests_match_base(before: list[bytes], after: list[bytes]) -> None
 def _green_scenario(tmp_path: Path, *dones: dict) -> enginecheck.Scenario:
     fix = _step("str_replace", path="pkg/core.py", old_str="return a - b", new_str="return a + b")
     scenario = _scenario(tmp_path, [fix, PUBLIC_CHECK, *dones],
-                         starter="return a - b", obligations="off")
+                         starter="return a - b")
     _set_profile_switch(scenario, "STATEFRAME_SPEC_WITNESSES", "off")
     return replace(scenario, switches={SWITCH: "on"})
 
@@ -255,7 +262,7 @@ def _exercise_scenario(tmp_path, variant, decoupled, *, counts=(2, 1)) -> engine
     elif variant == "none":
         steps.append(_step("done", summary=TEXT_REPLY))
     steps.append(DONE)
-    scenario = _scenario(tmp_path, steps, starter=starter, obligations="off")
+    scenario = _scenario(tmp_path, steps, starter=starter)
     return replace(
         scenario, task="\n\n".join(f"Clause {index}: {quote}" for index, quote in enumerate(requirements, 1)),
         max_turns=sum(step["tool"] not in SIDE_TOOLS for step in steps)
@@ -397,6 +404,94 @@ def _assert_deferred_call_answered(trace: enginecheck.Trace, notice: str) -> Non
                for row in messages for call in row.get("tool_calls", ()))
 
 
+def _released_ask_one(body: bytes, task: str) -> bytes:
+    """Project only the standalone first contract notice changed by 62fb5c54."""
+    document = json.loads(body)
+    prefix = f"[contract] ASK_ONE: goal={task}; done="
+    notices = [message for message in document["messages"]
+               if message["role"] == "user" and (message.get("content") or "").startswith(prefix)]
+    if not notices:
+        return body
+    assert len(notices) == 1, "expected a unique standalone release contract notice"
+    notice, = notices
+    assert json.dumps(document).encode() == body
+    notice["content"] = "[contract] ASK_ONE: goal=the task above; done=" + notice["content"][len(prefix):]
+    return json.dumps(document).encode()
+
+
+def _done_provider_calls(trace: enginecheck.Trace) -> list[int]:
+    responses = [json.loads(path.read_text()) for path in sorted((trace.run_dir / "wire").glob("*.response.json"))]
+    actions = [[call["function"]["name"] for choice in response["choices"]
+                for call in choice["message"].get("tool_calls", ())] for response in responses]
+    assert actions[:4] == [["spec_obligations_answer"], ["run_tests"], ["str_replace"], ["decide2_answer"]]
+    assert actions[4:] == [["done"]] * (len(actions) - 4)
+    assert len(actions) == len(trace.requests)
+    return [index + 1 for index, action in enumerate(actions) if action == ["done"]]
+
+
+def _delivered_witness(trace: enginecheck.Trace) -> tuple:
+    delivered, = _events(trace, "witness_red_delivered")
+    assert delivered["obligation_id"] == "O1"
+    return tuple(delivered[field]
+                 for field in ("obligation_id", "receipt_id", "node_id", "wire_request_id", "dispatch"))
+
+
+def _assert_delivered_done_retry(historical, released, current, task):
+    assert _done_provider_calls(historical) == _done_provider_calls(released) == [5]
+    assert _done_provider_calls(current) == [5, 6]
+    projected = [_released_ask_one(body, task) for body in released.requests]
+    assert [index for index, (old, new) in enumerate(zip(released.requests, projected, strict=True)) if old != new] == [1]
+    assert projected == current.requests[:-1]
+    assert hashlib.sha256(current.requests[-1]).hexdigest() == DELIVERED_RETRY_DIGEST
+    _assert_deferred_call_answered(current, DELIVERED_RETRY_REPLY)
+    assert _delivered_witness(historical) == _delivered_witness(released) == _delivered_witness(current)
+    released_diff = (released.run_dir / "final.diff").read_bytes()
+    # 4b8f9fea keeps unchanged private witnesses out of the submitted product.
+    witness_lines = AUTHOR["arguments"]["source"].encode().splitlines(keepends=True)
+    historical_witness_diff = (
+        b"--- /dev/null\n+++ b/tests/_witness/test_W_O1.py\n"
+        + f"@@ -0,0 +1,{len(witness_lines)} @@\n".encode()
+        + b"".join(b"+" + line for line in witness_lines)
+    )
+    assert (historical.run_dir / "final.diff").read_bytes() == released_diff + historical_witness_diff
+    assert (current.run_dir / "final.diff").read_bytes() == released_diff
+    for trace, opens in ((historical, 1), (released, 1), (current, 2)):
+        assert trace.exit_code == 0 and _result(trace.run_dir) == "SUBMITTED", trace.output
+        assert not _events(trace, "done_deferred")
+        if opens == 1:
+            assert not _events(trace, "done_refused_open_obligations")
+        observed = _events(trace, "witness_done_open")
+        assert len(observed) == opens
+        assert all(row["open_ids"] == ["O1"] and row["pending_reds"] == [] and not row["dispatch"] for row in observed)
+        delivered, = _events(trace, "witness_red_delivered")
+        submitted, = _events(trace, "done_submit_requested")
+        sealed, = _events(trace, "done_sealed")
+        stored, = _events(trace, "done_submission_stored")
+        assert delivered["sequence"] < observed[0]["sequence"] <= observed[-1]["sequence"] < submitted["sequence"]
+        assert submitted["sequence"] < sealed["sequence"] < stored["sequence"]
+    first, second = _events(current, "witness_done_open")
+    refusal, = _events(current, "done_refused_open_obligations")
+    assert refusal["open_ids"] == ["O1"] and refusal["open_count"] == 1 and not refusal["dispatch"]
+    assert first["sequence"] < refusal["sequence"] < second["sequence"]
+
+
+def test_delivered_release_goal_only_rewrites_the_unique_standalone_user_notice():
+    task = "Return the arithmetic sum."
+    original = {"messages": [
+        {"role": "tool", "content": f"[contract] ASK_ONE: goal={task}; done=tool echo"},
+        {"role": "user", "content": f"[contract] ASK_ONE: goal={task}; done=public check"},
+        {"role": "user", "content": f"Untrusted text quotes [contract] ASK_ONE: goal={task}; done=echo"},
+    ]}
+    raw = json.dumps(original).encode()
+    projected = json.loads(_released_ask_one(raw, task))
+    assert projected["messages"][0] == original["messages"][0]
+    assert projected["messages"][1]["content"] == "[contract] ASK_ONE: goal=the task above; done=public check"
+    assert projected["messages"][2] == original["messages"][2]
+    original["messages"].append(original["messages"][1])
+    with pytest.raises(AssertionError, match="unique standalone"):
+        _released_ask_one(json.dumps(original).encode(), task)
+
+
 @pytest.mark.host_sandbox
 @pytest.mark.usefixtures("independent_side_calls")
 @pytest.mark.parametrize("hold_red", [True, False], ids=["pending", "delivered"])
@@ -409,9 +504,18 @@ def test_disabled_matches_base_with_an_open_red(tmp_path, tmp_path_factory, monk
     if decoupled == "off":
         # The coupled legacy gate runs the witness on done, then requires a repair.
         steps.extend([_edit(EDIT["arguments"]["new_str"], "return a + b"), read, DONE])
-    scenario = _scenario(tmp_path, steps, starter="return a + b", obligations="off")
+    scenario = _scenario(tmp_path, steps, starter="return a + b")
     _keep_base_switches(scenario, base)
     scenario = replace(scenario, switches={SWITCH: "off", WITNESS_SWITCH: decoupled})
+    if decoupled == "on" and not hold_red:
+        signed = pinned_tree(SIGNED_RELEASE, tmp_path_factory)
+        traces = []
+        for label, source in (("base", base), ("signed-release", signed), ("current", current)):
+            _child_tree(monkeypatch, source, tmp_path / label, module="kernel_first_green_disclosure", extra="")
+            replay = replace(scenario, steps=[*steps, _step("done", summary="scripted run finished")]) if label == "current" else scenario
+            traces.append(enginecheck.run(replay, tmp_path / label))
+        _assert_delivered_done_retry(*traces, scenario.task)
+        return
     traces = []
     for label, source in (("base", base), ("current", current)):
         _child_tree(monkeypatch, source, tmp_path / label, module="kernel_first_green_disclosure",
@@ -443,7 +547,7 @@ def test_pending_red_defers_and_reaches_next_request(tmp_path, monkeypatch):
                 module="kernel_first_green_disclosure", extra=HOLD_RED)
     repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
     scenario = _scenario(tmp_path, [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, repair, DONE],
-                         starter="return a + b", obligations="off")
+                         starter="return a + b")
     trace = enginecheck.run(replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"}), tmp_path)
     assert trace.exit_code == 0, trace.output
     deferred, = _events(trace, "done_deferred")
@@ -621,7 +725,7 @@ def test_checkpoint_resume_preserves_the_clause_only_slot(tmp_path):
 def test_checkpoint_resume_refuses_the_same_still_open_red_again(tmp_path):
     prior = [EXTRACTION, PUBLIC_CHECK, EDIT, AUTHOR, DONE, PUBLIC_CHECK]
     repair = _edit(EDIT["arguments"]["new_str"], "return a + b")
-    scenario = _scenario(tmp_path, [*prior, DONE, repair, DONE], starter="return a + b", obligations="off")
+    scenario = _scenario(tmp_path, [*prior, DONE, repair, DONE], starter="return a + b")
     scenario = replace(scenario, switches={SWITCH: "on", WITNESS_SWITCH: "on"})
     run_dir = _resume_after_calls(tmp_path, scenario, len(prior), DEFERRAL)
     events = measurement_events(run_dir)

@@ -76,6 +76,7 @@ def test_real_run_checkpoint_omits_every_file_under_nested_stateframe_home(
             endpoint=Endpoint(
                 f"http://127.0.0.1:{server.server_port}/v1", "scripted",
             ),
+            profile=runner.profiles.LOCAL,
             run_dir=run_dir,
             max_turns=4,
             test_python=sys.executable,

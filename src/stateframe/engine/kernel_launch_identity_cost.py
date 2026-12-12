@@ -655,6 +655,26 @@ def assert_global_reasoning_off(body: Mapping[str, object]) -> None:
         )
 
 
+STREAM_REQUEST_FIELDS = {"stream": True, "stream_options": {"include_usage": True}}
+
+
+def apply_stream_request(body: dict[str, object], dialect: str, *,
+                         environ: Mapping[str, str] | None = None) -> dict[str, object]:
+    """Ask a streaming-capable hosted provider for an SSE reply with a final usage chunk.
+
+    Only these two keys change; every other request byte stays as the non-streamed body.
+    Idempotent: re-enforcing a streamed body leaves it byte-identical.
+    """
+    try:
+        from .kernel_provider_dialect import streams_replies
+    except ImportError:
+        from kernel_provider_dialect import streams_replies
+    if streams_replies(dialect, environ):
+        for name, value in STREAM_REQUEST_FIELDS.items():
+            body[name] = copy.deepcopy(value)
+    return body
+
+
 def enforce_provider_body(
     body: Mapping[str, object],
     *,
@@ -670,6 +690,7 @@ def enforce_provider_body(
             raise ProviderBoundaryContractError(
                 "request_not_mapping", "provider request must be a mapping")
         result = _openai_body(body, selected, environ=environ, side_call=side_call)
+        apply_stream_request(result, dialect, environ=environ)
         assert_openai_chat_body(result)
         return result
     if dialect != "llama.cpp":

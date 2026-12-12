@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from _timeouts import scaled
+from engine_run import run_monitored
 from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
 import kernel_checkpoint
 from stateframe import resume
@@ -231,11 +232,11 @@ def test_old_checkpoint_refuses_by_engine_release_without_restore(
         run_spec = (run_dir / "spec.json").read_bytes()
 
         # The public resume guard must refuse before restoring or changing the stopped run.
-        resumed = subprocess.run(
+        resumed = run_monitored(
             [PYTHON, "-m", "stateframe", "resume", str(run_dir), "--endpoint", url,
              "--model", "scripted", "--quiet", "--keep-checkpoints"],
             capture_output=True, text=True, env=_environment(ROOT, home, checkpoint_every=999),
-            timeout=scaled(240), check=False,
+            expected_seconds=scaled(240), check=False,
         )
         output = resumed.stdout + resumed.stderr
         assert resumed.returncode != 0, output

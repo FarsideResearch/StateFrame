@@ -43,10 +43,10 @@ def test_r048_grounded_migration_edit_off_request_bytes_match_pinned_099(
     import io
     import os
     import shutil
-    import subprocess
     import sys
 
     from _timeouts import scaled
+    from engine_run import run_monitored
     from acceptance._support import tree_python
     from stateframe.scripted_endpoint import Script, serve
 
@@ -89,9 +89,9 @@ def test_r048_grounded_migration_edit_off_request_bytes_match_pinned_099(
         environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "on"
 
         def invoke(*args):
-            return subprocess.run(
+            return run_monitored(
                 [python, "-m", "stateframe", *args], env=environment,
-                capture_output=True, text=True, timeout=scaled(360))
+                capture_output=True, text=True, expected_seconds=scaled(360))
 
         try:
             first = invoke("run", "--repo", str(repo), "--task",
@@ -123,10 +123,10 @@ def test_r048_off_request_bytes_match_pinned_099_without_allocator(
     import io
     import os
     import shutil
-    import subprocess
     import sys
 
     from _timeouts import scaled
+    from engine_run import run_monitored
     from acceptance._support import tree_python
     from stateframe.scripted_endpoint import Script, serve
 
@@ -169,9 +169,9 @@ def test_r048_off_request_bytes_match_pinned_099_without_allocator(
             environment[SWITCH] = setting
 
         def invoke(*args):
-            return subprocess.run(
+            return run_monitored(
                 [python, "-m", "stateframe", *args], env=environment,
-                capture_output=True, text=True, timeout=scaled(360))
+                capture_output=True, text=True, expected_seconds=scaled(360))
 
         try:
             first = invoke("run", "--repo", str(fixture), "--task",
@@ -707,11 +707,11 @@ def test_r048_rebound_producers_are_ineligible():
 
 @pytest.mark.host_sandbox
 def test_r048_switch_on_reaches_scripted_provider(tmp_path, monkeypatch):
-    import subprocess
     import sys
 
     from _journal import measurement_events
     from _timeouts import scaled
+    from engine_run import run_monitored
     from acceptance._support import tree_python
     from kernel_r200_r048_grounded_migration_edit import DELIVERY_ACTION, EDIT_ACTION, HEADER
     from stateframe.scripted_endpoint import Script, serve
@@ -746,13 +746,13 @@ def test_r048_switch_on_reaches_scripted_provider(tmp_path, monkeypatch):
     server = serve(script)
     run = tmp_path / "run"
     try:
-        result = subprocess.run(
+        result = run_monitored(
             [python, "-m", "stateframe", "run", "--repo", str(repo), "--run-dir", str(run),
              "--task", "Migrate Widget constructor callers from old to new.",
              "--edit", "factory.py", "--edit", "client.py",
              "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
              "--test-python", sys.executable, "--max-turns", "16", "--quiet"],
-            capture_output=True, text=True, timeout=scaled(240))
+            capture_output=True, text=True, expected_seconds=scaled(240))
         failures = [row for row in measurement_events(run)
                     if row["kind"] in {"framefit_fail_closed", "engine_error"}]
         assert result.returncode == 0, (result.stdout + result.stderr, failures)
@@ -832,7 +832,6 @@ def test_r048_forwarded_old_keyword_stays_exceptional_after_new_keyword(tmp_path
 def test_r048_off_request_bytes_match_pinned_099_after_missing_source_requalification(
         tmp_path, tmp_path_factory, monkeypatch):
     import os
-    import subprocess
     import sys
     import textwrap
     import urllib.request
@@ -840,6 +839,7 @@ def test_r048_off_request_bytes_match_pinned_099_after_missing_source_requalific
     from threading import Thread
 
     from _timeouts import scaled
+    from engine_run import run_monitored
 
     pinned = pinned_tree(BASE, tmp_path_factory)
     script = tmp_path / "framefit5_missing_source_requalification.py"
@@ -1000,9 +1000,9 @@ def test_r048_off_request_bytes_match_pinned_099_after_missing_source_requalific
             }
             environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
             environment["STATEFRAME_SOURCE_REQUALIFY"] = "on"
-            result = subprocess.run(
+            result = run_monitored(
                 [sys.executable, str(script), str(checkout), str(work), str(output)],
-                env=environment, capture_output=True, text=True, timeout=scaled(180),
+                env=environment, capture_output=True, text=True, expected_seconds=scaled(180),
             )
             assert result.returncode == 0, result.stdout + result.stderr
             for setting in ("unset", "false"):

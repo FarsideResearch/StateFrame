@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from engine_run import run_monitored
 
 import kernel_continuation_restart as restart
 from kernel_stateframe_runtime import StateFrameRuntime
@@ -953,6 +954,58 @@ def test_shadow_mismatch_and_bypass_kinds_remain_per_call(tmp_path, monkeypatch,
     assert not _rows(bypass)
 
 
+def _authoritative_wire_requests(run_dir):
+    requests = {}
+    mirrors = {}
+    wire_root = Path("wire")
+    blob_pool = Path("checkpoints/blob-pool")
+    for path in sorted(run_dir.rglob("*.request.json")):
+        relative = path.relative_to(run_dir)
+        if relative.is_relative_to(wire_root):
+            requests[relative.as_posix()] = path.read_bytes()
+        else:
+            assert relative.is_relative_to(blob_pool / wire_root), f"unexpected request path: {relative}"
+            mirrors[relative.relative_to(blob_pool).as_posix()] = path.read_bytes()
+
+    assert requests
+    for path, body in mirrors.items():
+        assert path in requests, f"checkpoint mirror without provider request: {path}"
+        assert body == requests[path], f"checkpoint mirror differs from provider request: {path}"
+    return requests
+
+
+def test_authoritative_wire_requests_verify_optional_checkpoint_mirrors(tmp_path):
+    names = ["wire/0001.request.json", "wire/nested/0002.request.json"]
+    bodies = dict(zip(names, (b'{"first":true}', b'{"second":true}'), strict=True))
+    for name, body in bodies.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+    assert _authoritative_wire_requests(tmp_path) == bodies
+    mirror = tmp_path / "checkpoints/blob-pool" / names[1]
+    mirror.parent.mkdir(parents=True)
+    mirror.write_bytes(bodies[names[1]])
+    assert _authoritative_wire_requests(tmp_path) == bodies
+
+
+@pytest.mark.parametrize(("path", "body", "error"), [
+    ("checkpoints/blob-pool/wire/0002.request.json", b'{"ok":true}', "without provider request"),
+    ("checkpoints/blob-pool/wire/0001.request.json", b'{"ok":false}', "differs from provider request"),
+    ("checkpoints/foreign/wire/0001.request.json", b'{"ok":true}', "unexpected request path"),
+])
+def test_authoritative_wire_requests_refuse_invalid_checkpoint_mirror(tmp_path, path, body, error):
+    request = tmp_path / "wire/0001.request.json"
+    request.parent.mkdir()
+    request.write_bytes(b'{"ok":true}')
+    mirror = tmp_path / path
+    mirror.parent.mkdir(parents=True)
+    mirror.write_bytes(body)
+
+    with pytest.raises(AssertionError, match=error):
+        _authoritative_wire_requests(tmp_path)
+
+
 def test_scripted_session_parity_within_same_build(tmp_path, monkeypatch):
     current_root = Path(__file__).resolve().parents[1]
 
@@ -1003,17 +1056,18 @@ def test_scripted_session_parity_within_same_build(tmp_path, monkeypatch):
             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{endpoint.server_port}/v1",
             "--model", "scripted", "--run-dir", str(run_dir), "--quiet", "--json",
             "--max-turns", "8", "--runner-kind", "generic",
-            "--test-cmd",
-            "bash -c 'ulimit -v 16000000; nice -n 15 "
-            "~/work/venv-sf/bin/python -m pytest -n 2 -q "
-            "--basetemp=\"$TMPDIR/pytest-public-fact\" tests/test_public_fact_fixture.py'",
+            # The runner binds "python" to the sandbox's selected interpreter.
+            # -qq drops pytest timing lines from the provider-visible result.
+            "--test-cmd", "python -m pytest -qq -p no:cacheprovider tests/test_public_fact_fixture.py",
             "--test-python", sys.executable,
         ]
         try:
-            process = subprocess.run(
+            # Liveness is a no-progress watchdog on the run dir, not a fixed wall timeout:
+            # this child runs at nice 15, so a loaded host can stretch a healthy run.
+            process = run_monitored(
                 ["bash", "-c", 'ulimit -v 16000000; exec nice -n 15 "$@"',
                  "bash", sys.executable, "-c", bootstrap, str(source_root / "src"), *args],
-                cwd=source_root, env=env, capture_output=True, text=True, timeout=900,
+                cwd=source_root, env=env, run_dir=run_dir,
             )
         finally:
             endpoint.shutdown()
@@ -1021,10 +1075,16 @@ def test_scripted_session_parity_within_same_build(tmp_path, monkeypatch):
         assert process.returncode in {0, 1}, process.stdout[-1000:] + process.stderr[-1000:]
         script.assert_consumed()
         assert (run_dir / "wire").is_dir()
+        summary = json.loads((run_dir / "summary.json").read_bytes())
+        for stage in ("tests_before", "tests_after"):
+            check = summary[stage]
+            assert check["passed"] is True and check["exit_code"] == 0, (stage, check)
         from tests._journal import measurement_events
+
         events = measurement_events(run_dir)
-        requests = {path.relative_to(run_dir).as_posix(): path.read_bytes()
-                    for path in sorted(run_dir.rglob("*.request.json"))}
+        checks = [row for row in events if row.get("kind") == "test_subprocess_completed"]
+        assert checks and all(row.get("exit_code") == 0 for row in checks), checks
+        requests = _authoritative_wire_requests(run_dir)
         assert requests
         return events, requests
 

@@ -32,10 +32,11 @@ class _DisconnectingWriter(io.BytesIO):
         return super().write(value)
 
 
-def _handler(endpoint: BarrierEndpoint, method: str, error: type[OSError], fail_on_write: int):
+def _handler(endpoint: BarrierEndpoint, method: str, error: type[OSError], fail_on_write: int,
+             *, body: bytes | None = None):
     handler_type = endpoint._handler()
     handler = handler_type.__new__(handler_type)
-    body = _body()
+    body = _body() if body is None else body
     handler.command = method
     handler.request_version = "HTTP/1.1"
     handler.requestline = f"{method} / HTTP/1.1"
@@ -121,3 +122,55 @@ def test_other_os_errors_on_response_write_still_propagate_from_get():
 
     with pytest.raises(OSError, match="client disconnected"):
         handler.do_GET()
+
+
+@pytest.mark.parametrize("side_call", ["spec_obligations_answer", "decide2_answer"])
+def test_forced_side_call_preserves_parent_steps_and_arrival_count(side_call):
+    endpoint = BarrierEndpoint([{"tool": "read"}, {"tool": "done"}], {})
+    payload = json.loads(_body())
+    payload["tools"] = [{"function": {"name": side_call}}]
+    payload["tool_choice"] = {"type": "function", "function": {"name": side_call}}
+    handler = _handler(endpoint, "POST", OSError, 0, body=json.dumps(payload).encode())
+
+    handler.do_POST()
+
+    assert b"409 Conflict" in handler.wfile.getvalue()
+    assert b"forced function call is not served by the script" in handler.wfile.getvalue()
+    assert endpoint.errors == ()
+    assert not endpoint.wait_for_requests("parent", timeout=0)
+    assert len(endpoint.requests) == 1
+    assert endpoint._step("parent", ["read", "done"])["tool"] == "read"
+    assert endpoint._step("parent", ["read", "done"])["tool"] == "done"
+    endpoint.assert_consumed()
+
+
+def test_ordinary_call_cannot_skip_a_required_parent_step():
+    endpoint = BarrierEndpoint([{"tool": "read"}, {"tool": "done"}], {})
+    payload = json.loads(_body())
+    payload["tools"] = [{"function": {"name": "done"}}]
+    handler = _handler(endpoint, "POST", OSError, 0, body=json.dumps(payload).encode())
+
+    handler.do_POST()
+
+    assert b"409 Conflict" in handler.wfile.getvalue()
+    with pytest.raises(AssertionError, match=r"required parent script step 1 \('read'\) is not offered"):
+        endpoint.assert_consumed()
+
+
+
+@pytest.mark.parametrize("capacity", [None, 262_144])
+def test_slots_report_the_configured_per_slot_context(capacity):
+    options = {} if capacity is None else {"slot_context": capacity}
+    endpoint = BarrierEndpoint([], {}, slots=2, **options)
+    handler = _handler(endpoint, "GET", OSError, 0)
+    handler.path = "/slots"
+
+    handler.do_GET()
+
+    expected = 65_536 if capacity is None else capacity
+    headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+    assert b"200 OK" in headers
+    assert json.loads(body) == [
+        {"id": 0, "n_ctx": expected, "is_processing": False},
+        {"id": 1, "n_ctx": expected, "is_processing": False},
+    ]

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
+from engine_run import run_monitored
 import kernel_final_delivery_import as final_delivery
 import kernel_test_isolation
 from stateframe.scripted_endpoint import Script, serve
@@ -37,14 +38,14 @@ def _product_check(
         "stateframe.__path__, stateframe.__name__ + '.')); "
         "tuple(map(importlib.import_module, modules))"
     )
-    imported = subprocess.run(
+    imported = run_monitored(
         [sys.executable, "-c", import_code], cwd=repo, env=environment,
-        capture_output=True, text=True, timeout=scaled(20), check=False)
-    collected = subprocess.run(
+        capture_output=True, text=True, expected_seconds=scaled(20), check=False)
+    collected = run_monitored(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
          "tests/test_visible.py"],
         cwd=repo, env=environment, capture_output=True, text=True,
-        timeout=scaled(30), check=False)
+        expected_seconds=scaled(30), check=False)
     return imported, collected
 
 
@@ -96,8 +97,8 @@ def test_final_budget_stop_restores_latest_importable_checkpoint(tmp_path: Path)
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
 
@@ -178,8 +179,8 @@ def test_final_budget_stop_restores_when_unloaded_submodule_import_breaks(tmp_pa
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
@@ -239,7 +240,7 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
     user_home.mkdir()
     profile = json.loads((ROOT / "src" / "stateframe" / "profiles" / "r2hc3.json").read_text(
         encoding="utf-8"))
-    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "0.5"
+    profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "3"
     profile["sources"]["STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S"] = "env"
     profile_path = tmp_path / "timeout-profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -258,20 +259,24 @@ def test_final_delivery_import_timeout_is_journaled_and_does_not_retry(tmp_path:
         "--profile", str(profile_path), "--in-place", "--quiet",
     ]
     try:
-        started = time.monotonic()
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
-        elapsed = time.monotonic() - started
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
-        assert elapsed < scaled(90), f"timeout delivery took {elapsed:.2f}s"
         events = measurement_events(run_dir)
+        # Bounded means the hung child was stopped well before its 30 s sleep ended;
+        # the product measures that itself, so host load cannot fail this check.
+        timeouts = [row for row in events if row.get("kind") == "final_delivery_import_timeout"]
+        assert timeouts, events
+        assert all(row.get("reason") == "no_progress" for row in timeouts), timeouts
+        assert all(float(row.get("elapsed_s") or 0) < 30 for row in timeouts), timeouts
         delivery = [row for row in events if row.get("kind") == "final_delivery_import"]
         repairs = [row for row in events if row.get("kind") == "final_delivery_import_repair_turn"]
         assert len(delivery) == 1, delivery
-        assert delivery[0].get("status") == "timeout", delivery[0]
+        assert delivery[0].get("status") == "check_inconclusive", delivery[0]
+        assert delivery[0].get("action") == "deliver_as_is", delivery[0]
         assert delivery[0].get("failing_module") == "stateframe.sleeping", delivery[0]
-        assert "import check timed out" in str(delivery[0].get("error", "")), delivery[0]
+        assert "made no progress" in str(delivery[0].get("error", "")), delivery[0]
         assert not repairs, repairs
     finally:
         server.shutdown()
@@ -336,8 +341,8 @@ def test_intermediate_timeout_is_rechecked_after_corrective_edit(tmp_path: Path)
         "--profile", str(profile_path), "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         workspace = run_dir / "workspace"
@@ -406,8 +411,8 @@ def test_import_failure_is_shown_for_one_available_repair_turn(tmp_path: Path) -
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         assert len(script.requests) == 3, script.requests
@@ -477,8 +482,8 @@ def test_done_after_import_failure_delivers_latest_passing_checkpoint(tmp_path: 
         "--in-place", "--quiet",
     ]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                text=True, timeout=scaled(240), check=False)
+        result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                text=True, expected_seconds=scaled(240), check=False)
         assert result.returncode in {0, 1}, result.stdout[-2_000:] + result.stderr[-4_000:]
         script.assert_consumed()
         assert len(script.requests) == 3, script.requests
@@ -565,8 +570,8 @@ def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) ->
             "--profile", str(profile_path), "--in-place", "--quiet",
         ]
         try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                    text=True, timeout=scaled(240), check=False)
+            result = run_monitored(command, cwd=ROOT, env=environment, capture_output=True,
+                                    text=True, expected_seconds=scaled(240), check=False)
             assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
             script.assert_consumed()
             assert len(script.request_bytes) == 2, script.request_bytes
@@ -644,8 +649,8 @@ def test_import_guard_off_matches_release_head_request_bytes(
             "--test-python", sys.executable, "--profile", str(profile_path), "--in-place", "--quiet",
         ]
         try:
-            result = subprocess.run(command, cwd=source_root, env=environment,
-                                    capture_output=True, text=True, timeout=scaled(240), check=False)
+            result = run_monitored(command, cwd=source_root, env=environment,
+                                    capture_output=True, text=True, expected_seconds=scaled(240), check=False)
             assert result.returncode == 1, result.stdout[-2_000:] + result.stderr[-4_000:]
             script.assert_consumed()
             summary = json.loads(
@@ -714,7 +719,7 @@ def test_final_check_runs_through_restricted_check_sandbox(tmp_path, monkeypatch
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-secret")
     monkeypatch.setenv("HTTP_PROXY", "http://host-proxy.invalid")
 
@@ -813,14 +818,14 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
     root = tmp_path / "repo"
     package, _import_root = _check_tree(root)
     slow_module = package / "sleeping.py"
-    slow_module.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    slow_module.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
     runtime = _GuardRuntime(
         root, tmp_path / "run" / "worker" / "measurement" / "a" / "j.jsonl",
         {"entry": {"path": "src/stateframe/sleeping.py"},
          "test_file_paths": [],
     })
     monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT", "on")
-    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "0.4")
+    monkeypatch.setenv("STATEFRAME_FINAL_DELIVERY_IMPORT_TIMEOUT_S", "2")
     original_check = final_delivery._run_product_check
     check_calls = 0
 
@@ -837,11 +842,12 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
     elapsed = time.monotonic() - started
 
     state = final_delivery._state(runtime)
-    assert elapsed < 2.0, f"import timeout was not bounded: {elapsed:.2f}s"
+    assert elapsed < 20.0, f"import timeout was not bounded: {elapsed:.2f}s"
     assert state["timed_out"] is True
     assert state["latest_failure"]["failing_module"] == "stateframe.sleeping"
-    assert state["notice_pending"] is None
-    assert state["repair_step"] is None
+    # A hung module before done is a red the model can repair.
+    assert "import of stateframe.sleeping made no progress for 2 s" in state["notice_pending"]
+    assert state["repair_step"] == 2
 
     final_delivery.finalize_delivery(runtime, {"result": "BUDGET_STOP"}, None)
 
@@ -849,9 +855,10 @@ def test_final_check_timeout_is_bounded_and_finalization_does_not_retry(tmp_path
                   if kind == "final_delivery_import"]
     assert check_calls == 1
     assert len(deliveries) == 1
-    assert deliveries[0]["status"] == "timeout"
+    assert deliveries[0]["status"] == "check_inconclusive"
+    assert deliveries[0]["action"] == "deliver_as_is"
     assert deliveries[0]["failing_module"] == "stateframe.sleeping"
-    assert "import check timed out" in deliveries[0]["error"]
+    assert "made no progress" in deliveries[0]["error"]
 
 
 def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch):
@@ -871,7 +878,7 @@ def test_check_timeout_uses_remaining_run_finalize_window(tmp_path, monkeypatch)
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
 
     result = final_delivery._run_check(
         runtime, root, "stateframe", (import_root,), (), terminal=True)
@@ -901,16 +908,16 @@ def test_static_timeout_does_not_hide_a_reported_import_failure(tmp_path, monkey
     observed_timeouts: list[float] = []
 
     def timed_out(command, **options):
-        observed_timeouts.append(options["timeout"])
+        observed_timeouts.append(options["idle_timeout"])
         raise subprocess.TimeoutExpired(
             command, options["timeout"], output="\n".join(
                 (failure, passed, static_started)).encode())
 
-    monkeypatch.setattr(subprocess, "run", timed_out)
+    monkeypatch.setattr(final_delivery, "_run_child", timed_out)
     outcome = final_delivery._run_check(
         object(), tmp_path, "fixture", (tmp_path,), ())
 
-    assert observed_timeouts and 9.0 < observed_timeouts[0] <= 10.0
+    assert observed_timeouts == [10.0]
     assert outcome["status"] == "failed", outcome
     assert outcome["failing_module"] == "fixture.broken", outcome
     assert outcome["checks"]["import"]["status"] == "failed", outcome
@@ -950,7 +957,7 @@ def test_static_timeout_after_repair_clears_the_previous_import_failure(
                 passed + "\n" + static_started).encode())
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(subprocess, "run", run_child)
+    monkeypatch.setattr(final_delivery, "_run_child", run_child)
     monkeypatch.setattr(
         final_delivery, "_run_product_check",
         lambda _runtime, **_kwargs: final_delivery._run_check(
@@ -1058,7 +1065,7 @@ def test_visible_collection_clears_pytest_addopts_and_config_addopts(tmp_path, m
 
     monkeypatch.setenv("PYTEST_ADDOPTS", "tests/test_undeclared.py")
     monkeypatch.setattr(kernel_test_isolation, "isolated_command", isolated)
-    monkeypatch.setattr(final_delivery.subprocess, "run", run)
+    monkeypatch.setattr(final_delivery, "_run_child", run)
 
     result = final_delivery._run_check(
         runtime, root, "stateframe", (import_root,), ("tests/test_visible.py",))
@@ -1325,7 +1332,7 @@ def test_final_delivery_rechecks_when_engine_deadline_prevented_child_start(
         child_runs.append(command)
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(final_delivery.subprocess, "run", complete_child)
+    monkeypatch.setattr(final_delivery, "_run_child", complete_child)
 
     failure = final_delivery._run_product_check(runtime)
 

@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -20,7 +19,8 @@ import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
-from engine_run import EngineRunTimeout, run_monitored
+from engine_run import run_monitored
+from engine_run import EngineRunTimeout
 from tests.tape_server import TapeServer
 
 
@@ -422,9 +422,9 @@ def test_request_capped_engine_python_runs_extra_bootstrap_before_main(tmp_path)
         ),
     )
     child = _source_root() / "stateframe" / "_child.py"
-    result = subprocess.run(
+    result = run_monitored(
         [str(wrapper), "-B", str(child), str(tmp_path / "unused-run")],
-        capture_output=True, text=True, timeout=scaled(15), check=False,
+        capture_output=True, text=True, expected_seconds=scaled(15), check=False,
     )
     assert result.returncode == 0, result.stderr
     assert marker.read_text(encoding="ascii") == "ready"
@@ -434,6 +434,7 @@ def _run_case(
         tmp_path: Path, case_id: str, *, break_deferral: bool = False,
         tokenize_delay_s: float | None = None,
         tokenize_slow_calls: tuple[int, ...] = (),
+        tokenize_slow_after_requests: int | None = None,
         tokenize_timeout_s: float | None = None,
         tokenize_reprobe_after_requests: int | None = None,
         props_available: bool | None = None,
@@ -469,6 +470,8 @@ def _run_case(
     if tokenize_delay_s is not None:
         tape_script["tokenize_delay_s"] = tokenize_delay_s
         tape_script["tokenize_slow_calls"] = list(tokenize_slow_calls)
+        if tokenize_slow_after_requests is not None:
+            tape_script["tokenize_slow_after_requests"] = tokenize_slow_after_requests
     if props_available is not None:
         tape_script["props_available"] = props_available
     run_dir = tmp_path / "run"

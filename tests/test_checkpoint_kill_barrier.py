@@ -188,6 +188,19 @@ APPROVED_TEST_SIGNALS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("test_workspace_object_contention.py", "test_workspace_object_read_write_contention_is_bounded",
      "worker.kill()"):
         (1, "stops only helper workers launched by this contention test after its deadline"),
+    # Exec RPC progress fixture tears down the supervisor process it started; no StateFrame run.
+    ("test_exec_rpc_progress.py", "supervised", "process.kill()"):
+        (1, "kills the exec supervisor this fixture started; no StateFrame run"),
+    # Workspace-copy launcher tests stop only their own sleeper/launcher, never a StateFrame run.
+    ("test_container_workspace_copy.py", "test_sweep_keeps_live_copy_and_removes_dead_owner_copy",
+     "holder.kill()"):
+        (1, "stops the live-owner sleeper this test launched"),
+    ("test_container_workspace_copy.py", "test_launcher_sigterm_removes_copy",
+     "process.send_signal(signal.SIGTERM)"):
+        (1, "SIGTERMs the copy launcher under test; no StateFrame run"),
+    ("test_container_workspace_copy.py", "test_launcher_sigkill_takes_command_down_and_sweep_removes_copy",
+     "process.kill()"):
+        (1, "SIGKILLs the copy launcher under test; no StateFrame run"),
 }
 
 

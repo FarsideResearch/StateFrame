@@ -23,6 +23,9 @@ from engine_run import run_monitored
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 PYTHON = sys.executable
+GENERATED_FILE = "generated.py"
+GENERATED_CONTENTS = 'GENERATED = "ready"\n'
+GENERATION_CHECK = "tests/test_generation.py"
 _PASS_ENV = ("PATH", "HOME", "LANG", "TMPDIR")
 
 # Slowest stateframe subprocess wall time per case, in seconds. The acceptance cases use
@@ -170,6 +173,17 @@ def copy_repo(tmp_path: Path, name: str = "simple_repo") -> Path:
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURES / name, repo, symlinks=True)
     return repo
+
+
+def add_generation_check(repo: Path) -> None:
+    """Make the declared output part of the repository's default check suite."""
+    (repo / GENERATION_CHECK).write_text(
+        "import unittest\n"
+        "from pathlib import Path\n\n\n"
+        "class GenerationTest(unittest.TestCase):\n"
+        "    def test_generated_output(self):\n"
+        f"        self.assertEqual(Path({GENERATED_FILE!r}).read_text(), {GENERATED_CONTENTS!r})\n"
+    )
 
 
 def script_path(tmp_path: Path, name: str, substitutions: dict[str, str] | None = None) -> Path:

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import kernel_generated_artifacts as artifacts
 import pytest
+from _journal_reason_log import fresh_reason_log  # noqa: F401
 from kernel_continuation_journal import ContinuationJournal
 from kernel_measurement import JOURNAL_BLOB_THRESHOLD_BYTES, canonical_bytes
 
@@ -35,6 +36,7 @@ def _canonical_digest(event):
     return sha256(encoded.encode()).hexdigest()
 
 
+@pytest.mark.usefixtures("fresh_reason_log")
 def test_receipt_history_is_encoded_once_across_duplicate_subscribers(tmp_path, monkeypatch):
     # Isolate CPU work from storage latency while exercising real, detached deliveries.
     monkeypatch.setattr("os.fsync", lambda _fd: None)

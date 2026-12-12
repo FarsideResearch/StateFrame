@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 
 import pytest
 
-from ._support import run_case
+from ._support import copy_repo, run_case
 from .test_skills import script, skill_dir
-
 
 pytestmark = pytest.mark.host_sandbox
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/mcp_server.py"
@@ -44,12 +44,23 @@ def _hooks_file(tmp_path: Path, *, submit_gate: bool = False) -> Path:
     if submit_gate:
         hooks.append({"name": "submit-gate", "event": "stop", "max_blocks": 1,
                       "argv": [sys.executable, "-c",
-                               "import json,sys;d=json.load(sys.stdin)['data'];"
-                               "deny=d['checks'].get('status')!='PASS' or d['blocks_so_far']==0;"
-                               "sys.stderr.write('review the passing check' if deny else '');"
-                               "sys.exit(2 if deny else 0)"]})
+                               ("import json,sys;d=json.load(sys.stdin)['data'];"
+                                "deny=d['checks'].get('status')!='PASS' or d['blocks_so_far']==0;"
+                                "sys.stderr.write('review the passing check' if deny else '');"
+                                "sys.exit(2 if deny else 0)")]})
     path.write_text(json.dumps({"schema": "stateframe-hooks/1", "hooks": hooks}))
     return path
+
+
+def _app_repo_with_red_check(tmp_path: Path) -> Path:
+    repo = copy_repo(tmp_path)
+    check = repo / "tests/test_app.py"
+    source = check.read_text(encoding="utf-8")
+    accepts_initial_value = 'self.assertIn(app.VALUE, {"before", "after"})'
+    assert source.count(accepts_initial_value) == 1
+    check.write_text(source.replace(accepts_initial_value, 'self.assertIn(app.VALUE, {"after"})'),
+                     encoding="utf-8")
+    return repo
 
 
 def test_hooks_gate_skill_and_mcp_calls_in_one_run(tmp_path):
@@ -65,9 +76,12 @@ def test_hooks_gate_skill_and_mcp_calls_in_one_run(tmp_path):
     ]
     case = run_case(tmp_path, str(script(tmp_path, steps)), flags=(
         "--skill", str(selected), "--mcp", str(_mcp_file(tmp_path)),
-        "--hooks", str(_hooks_file(tmp_path)), "--no-run-env"))
+        "--hooks", str(_hooks_file(tmp_path)), "--no-run-env"),
+        repo=_app_repo_with_red_check(tmp_path))
     assert case.summary is not None and case.summary["succeeded"] is True, (
         case.process.stdout + case.process.stderr)
+    assert case.summary["tests_before"]["passed"] is False
+    assert case.summary["tests_after"]["passed"] is True
 
     spec = json.loads((case.run_dir / "spec.json").read_text())
     assert spec["skills"][0]["name"] == "edit-app"
@@ -105,11 +119,19 @@ def test_hooks_gate_skill_and_mcp_calls_in_one_run(tmp_path):
 @pytest.mark.parametrize("no_tests", (False, True))
 def test_submit_hook_follows_test_runner_gate_with_skills_and_mcp(tmp_path, no_tests):
     selected = skill_dir(tmp_path)
-    repo = None
     if no_tests:
         repo = tmp_path / "repo"
         repo.mkdir()
         (repo / "app.py").write_text('VALUE = "before"\n')
+        verify = ("import compileall; import app; "
+                  "assert compileall.compile_file('app.py', quiet=2); "
+                  "assert app.VALUE == 'after'")
+        check = shlex.join((sys.executable, "-c", verify))
+        check_args = ("--check-cmd", check, "--target", "app.py")
+    else:
+        repo = _app_repo_with_red_check(tmp_path)
+        check_args = ("--test-cmd", shlex.join((sys.executable, "-m", "unittest",
+                                                "discover", "-s", "tests", "-q")))
     steps = [
         {"tool": "skill_load", "arguments": {"name": "edit-app"}},
         {"tool": ECHO, "arguments": {"value": "ready", "why": "check the fixture"}},
@@ -125,13 +147,12 @@ def test_submit_hook_follows_test_runner_gate_with_skills_and_mcp(tmp_path, no_t
         "--skill", str(selected), "--mcp", str(_mcp_file(tmp_path)),
         "--hooks", str(_hooks_file(tmp_path, submit_gate=True)),
         "--protect-tests", "all", "--no-run-env",
-        *(('--check-cmd', f'{sys.executable} -m compileall -q app.py') if no_tests else
-          ('--test-cmd', f'{sys.executable} -m unittest discover -s tests -q')),
-        *(("--target", "app.py") if no_tests else ())),
+        *check_args),
         repo=repo, default_test_cmd=not no_tests)
     assert case.summary is not None and case.summary["succeeded"] is True, (
         case.process.stdout + case.process.stderr)
     assert case.summary["protect_tests"] == "all"
+    assert case.summary["tests_before"]["passed"] is False
     assert case.summary["tests_after"]["passed"] is True
     if no_tests:
         assert case.summary["verification"] == "verified by check command"

@@ -1,9 +1,10 @@
 """Capture raw requests on main or the candidate, with deterministic external inputs.
 
-Regenerate from an unmodified b520a637 tree, from this checkout's root:
+Regenerate from an unmodified tree of the pinned release, from this checkout's root:
     PYTHONHASHSEED=0 PYTHONNOUSERSITE=1 .venv/bin/python \
         tests/fixtures/parallel/off_wire_capture.py MAIN_TREE OUTPUT_DIR omitted
-Copy OUTPUT_DIR/run/wire/000{1,2,3}.request.json verbatim to off_wire_main_b520a637/.
+Copy OUTPUT_DIR/run/wire/000{1,2,3}.request.json verbatim to off_wire_main_<sha>/ (the
+parallel-off pin in tests/test_parallel_worker_prep.py; b520a637 stays for other tests).
 The capture pins the optional parser input to the installation without tree-sitter
 used by the fixture. Provider tokenization/replies and check-process results are
 simulated. Request construction, failed-check recording, edits, CLI option parsing

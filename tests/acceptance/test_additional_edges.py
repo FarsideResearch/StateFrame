@@ -11,6 +11,8 @@ from ._support import FIXTURES, run_case
 
 pytestmark = pytest.mark.host_sandbox
 
+RED_CHECK = 'python -c "import sys; sys.exit(1)"'
+
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
 def test_u13_data_work_with_jq(tmp_path):
@@ -63,9 +65,15 @@ def test_e15_binary_output_is_typed_and_frame_survives(tmp_path):
     "http://[fc00::1]/",
 ))
 def test_e26_private_addresses_refused_before_network(tmp_path, url):
-    case = run_case(tmp_path, "one_web.script.json",
-                    substitutions={"URL": url}, flags=("--web",))
+    # A green start narrows the first menu to the post-green work set, which omits
+    # web_fetch (the menu refuses the call before the address guard runs). A red
+    # start check keeps observation tools callable, so the fetch guard is what answers.
+    case = run_case(tmp_path, "one_web.script.json", substitutions={"URL": url},
+                    flags=("--web", "--test-cmd", RED_CHECK), default_test_cmd=False)
     case.assert_reply("REFUSED WEB_REFUSED_ADDRESS:")
+    # The refusal text comes from the pre-connect address vetting, not from a transport error.
+    assert "non-public address" in case.transcript
+    assert "unavailable under this turn's tool authority" not in case.transcript
 
 
 def test_e30_custom_network_exceeding_host_setting_fails_preflight(tmp_path):

@@ -309,3 +309,36 @@ def test_coverage_preserves_start_path_normalization_after_fallback(tmp_path, mo
             ambiguous.write_text(source)
     assert results[0] == results[1]
     assert results[1][0]["rows"][0]["diff_from_start"] is False
+
+
+@pytest.mark.parametrize("ambiguous_name", [r"pkg\cli.py", r"pkg\tools/cli.py"])
+def test_legacy_coverage_rechecks_ambiguous_paths_at_the_same_stamp(tmp_path, monkeypatch, ambiguous_name):
+    ambiguous = tmp_path / ambiguous_name
+    ambiguous.parent.mkdir(parents=True, exist_ok=True)
+    source = "def run():\n    pass\n"
+    ambiguous.write_text(source)
+    directory_stamp = layers._directory_stamp
+    stamps = {path: directory_stamp(path) for path in {tmp_path, ambiguous.parent}}
+    assert all(stamp is not None for stamp in stamps.values())
+
+    def same_stamp(path):
+        # A directory can report the same mtime and ctime for nearby writes.
+        return stamps[path] if path in stamps else directory_stamp(path)
+
+    monkeypatch.setattr(layers, "_directory_stamp", same_stamp)
+    cache = layers.CoverageFileCache()
+    assert tuple(cache.lookup(tmp_path)) == (ambiguous_name,)
+
+    ambiguous.unlink()
+    normalized = ambiguous_name.replace("\\", "/")
+    new_path = tmp_path / normalized
+    new_path.parent.mkdir(parents=True)
+    new_path.write_text(source)
+
+    assert tuple(cache.lookup(tmp_path)) == (normalized,)
+
+    if ambiguous.parent != tmp_path:
+        ambiguous.parent.rmdir()
+    canonical = cache.lookup(tmp_path)
+    assert tuple(canonical) == (normalized,)
+    assert cache.lookup(tmp_path) is canonical

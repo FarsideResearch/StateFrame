@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from time import monotonic_ns
@@ -176,7 +177,13 @@ def test_cold_launch_reaches_http_without_foreground_indexes(tmp_path, monkeypat
     assert requests and "Unavailable" not in log, diagnostic
     assert counts == {}, diagnostic
     first = json.loads(requests[0][1])
-    assert {tool["function"]["name"] for tool in first["tools"]} == {"list_files", "read"}
+    # With STATEFRAME_CONSTANT_TOOL_MENU (on in r2hc3, e0f83059) the first request lists the run's
+    # schemas, while only navigation stays callable; the callable set is what minimal launch owns.
+    listed = {tool["function"]["name"] for tool in first["tools"]}
+    assert {"list_files", "read"} <= listed, diagnostic
+    callable_now = re.findall(r"callable now: ([a-z_, ]+)\.", requests[0][1].decode("utf-8"))
+    assert callable_now and {name.strip() for name in callable_now[-1].split(",")} == {
+        "list_files", "read"}, diagnostic
     assert len(requests) >= 2, diagnostic
     assert LAST.encode() in requests[1][1] and b"return 2999" in requests[1][1], diagnostic
     # Work counts are the deterministic launch budget. Allow loaded hosts time

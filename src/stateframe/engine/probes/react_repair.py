@@ -37,9 +37,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import kernel_parallel_retirement as parallel_retirement
 from kernel_shell_tool import SHELL_SCHEMA
 from kernel_tool_surface import (
-    SPEC_TASK_OBLIGATIONS as _SPEC_TASK_OBLIGATIONS,
     composed_dispatchable,
-    spec_obligations_dispatchable,
     spec_obligations_guidance_enabled,
 )
 from unit_planner_v2 import capture_incomplete_gate_observation
@@ -108,6 +106,18 @@ def _results_dir() -> pathlib.Path:
         root = POC / "results"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _continuation_workspaces_dir() -> pathlib.Path:
+    """Parent of this worker's continuation workspaces (worker/continuation-workspaces).
+
+    Real runs rebind POC to the run's worker dir, which resume and checkpoint restore read back.
+    If POC is still the package engine dir (probe or test helper invoked without a run dir), use
+    a per-user temp dir so no workspace (repo checkout, allocation.json) lands under the package.
+    """
+    if POC == _PACKAGE_POC:
+        return pathlib.Path(tempfile.gettempdir()) / f"stateframe-continuation-{os.getuid()}"
+    return POC / "continuation-workspaces"
 logger = logging.getLogger(__name__)
 
 
@@ -2457,21 +2467,6 @@ def _annotate_receipt(bolt, *, paths: Sequence[str], scope: Sequence[str],
         })
     else:
         receipts[-1]["failure_tail"] = _bounded_failure_tail(failure_tail)
-    if (root is not None and receipts[-1].get("kind") == "test"
-            and _spec_obligations_enabled()):
-        raw_spec_scope = receipts[-1].get("selector_scope", ())
-        spec_scope = (
-            tuple(str(item) for item in raw_spec_scope)
-            if isinstance(raw_spec_scope, Sequence)
-            and not isinstance(raw_spec_scope, (str, bytes)) else ()
-        )
-        native_results = _spec_test_results_from_native_outputs(
-            measurement, root, spec_scope,
-        )
-        if native_results:
-            receipts[-1]["per_test_results"] = native_results
-        if hasattr(measurement, "_spec_test_run_output_handles"):
-            setattr(measurement, "_spec_test_run_output_handles", ())
     if measurement is not None:
         measurement.amend_receipt(receipts[-1])
 
@@ -4750,7 +4745,6 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
     timeout_retry_attempt: int | None = None
     skip_capped_length_retry = skip_capped_length_retry_enabled()
     mt, output_ceiling = output_token_limits(mt)
-    ended_with_length = False
     from kernel_step_contract import action_schema_enabled
     action_schema_mode = action_schema_enabled()
     from kernel_response_truncation import enabled as _truncation_typed
@@ -4953,9 +4947,6 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
             future_timeout = _transport_future_timeout(
                 capture, wall_timeout, frozen_timeout_retry_active)
             choice = fut.result(timeout=future_timeout)
-            ended_with_length = choice.get("finish_reason") == "length"
-            if capture is not None:
-                capture._spec_response_ended_length_without_tool = False
             if capture is not None:
                 activate_turn_timing(capture.journal)
             if capture is not None and "_kernel_response_event_id" in choice:
@@ -5106,7 +5097,6 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
                         EVENT, request_id=capture.request_id, step=capture.step, attempt=attempt,
                         truncation=truncations, max_tokens=mt, result_class=RESULT_CLASS,
                         retry_scheduled=False, dispatch=False)
-                    capture._spec_response_ended_length_without_tool = True
                 return MODEL_NOTE, []
             if skip_capped_length_retry and ceiling_exhausted:
                 if capture is not None:
@@ -5173,11 +5163,7 @@ def ask_tools(messages, mt=4000, temp=None, tools=None, known_refs=None, *, dead
             if decision_cache_enabled() and isinstance(m, Mapping) and "memory" in m:
                 calls = [copy.deepcopy(call) for call in calls]
                 calls[0]["memory"] = copy.deepcopy(m.get("memory"))
-        if capture is not None and ended_with_length and not calls:
-            capture._spec_response_ended_length_without_tool = True
         return content, calls
-    if capture is not None and ended_with_length:
-        capture._spec_response_ended_length_without_tool = True
     if action_schema_mode:
         return '[action-schema] No complete action within the response limit.', []
     if os.environ.get('REACT_STEP_CONTRACT', '0') == '1':
@@ -5259,7 +5245,6 @@ def ask(messages, mt=4000, temp=None, *, deadline=None):
     timeout_retry_attempt: int | None = None
     skip_capped_length_retry = skip_capped_length_retry_enabled()
     send_limits = {"deadline": deadline} if deadline is not None else {}
-    ended_with_length = False
     # DEFECT #36 — our own rule 11d, unapplied in our own harness. mt was 1200 and
     # finish_reason was never inspected: any complete-function edit larger than ~1200 tokens
     # truncated BEFORE its closing ``` fence, the block regex matched nothing, and the loop
@@ -5320,9 +5305,6 @@ def ask(messages, mt=4000, temp=None, *, deadline=None):
             future_timeout = _transport_future_timeout(
                 capture, wall_timeout, frozen_timeout_retry_active)
             choice = fut.result(timeout=future_timeout)
-            ended_with_length = choice.get("finish_reason") == "length"
-            if capture is not None:
-                capture._spec_response_ended_length_without_tool = False
             if capture is not None:
                 activate_turn_timing(capture.journal)
         except _cf.TimeoutError:
@@ -5427,12 +5409,8 @@ def ask(messages, mt=4000, temp=None, *, deadline=None):
                                      if retry_available and not ceiling_exhausted else None),
                     tool_dispatched=False)
             if ceiling_exhausted or not retry_available:
-                if capture is not None:
-                    capture._spec_response_ended_length_without_tool = True
                 return ""
         mt = next_max_tokens
-    if capture is not None and ended_with_length:
-        capture._spec_response_ended_length_without_tool = True
     return text  # three truncations in a row: hand back what we have, the loop's nudge names it
 
 
@@ -6862,11 +6840,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             and row.get("python")
             else selected_test_python()
         )
-        _spec_obligations_active = _spec_obligations_enabled()
-        # Quiet progress has one symbol per collected instance but no node IDs;
-        # verbose statuses let the obligation receipt attribute parametrized items.
-        _pytest_verbosity = ["-vv"] if _spec_obligations_active else ["-q"]
-        _cmd = ([executable, "-m", "pytest", "-x", *_pytest_verbosity, "--no-header"]
+        _cmd = ([executable, "-m", "pytest", "-x", "-q", "--no-header"]
                 + (["-k", kexpr] if kexpr else []) + ["-p", "no:cacheprovider"]
                 + _nearest_pytest_config_args(root, targets))
         if edited_check_paths(root):
@@ -6952,10 +6926,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                 selector=explicit or ", ".join(str(target) for target in targets),
                 sequence=getattr(getattr(_runtime, "owner", None), "current_step", None),
                 binding=_test_binding,
-                selector_scope=(
-                    (kexpr,) if kexpr and _spec_obligations_enabled()
-                    else tuple(str(target) for target in targets)
-                ),
+                selector_scope=tuple(str(target) for target in targets),
                 execution_id=_profile.execution_id if _profile else None,
             )
         if _profile and _execution_id:
@@ -8169,21 +8140,6 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
         check_options = {"cause_excerpt": cause_excerpt} if cause_excerpt is not None else {}
         observation, code = check_result(root, row, **check_options)
         return coalesce_observation(observation, "", code, complete=False), (code,)
-    _spec_runtime = None
-    _spec_receipt_ids_before: set[str] = set()
-    if _spec_obligations_enabled():
-        from kernel_pilot import ACTIVE_RUNTIME
-
-        _spec_runtime = ACTIVE_RUNTIME.get()
-        if _spec_runtime is not None:
-            setattr(_spec_runtime, "_spec_test_run_output_handles", ())
-            _existing_receipts = getattr(_spec_runtime, "host_check_receipts", ())
-            if isinstance(_existing_receipts, Sequence) and not isinstance(
-                    _existing_receipts, (str, bytes)):
-                _spec_receipt_ids_before = {
-                    str(item.get("receipt_id")) for item in _existing_receipts
-                    if isinstance(item, Mapping) and item.get("receipt_id")
-                }
     observations: list[str] = []
     gate_observations: list[str] = []
     codes: list[int] = []
@@ -8193,15 +8149,6 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
         observations.append(f"[{selector}]\n{observation}")
         gate_observations.append(observation)
         codes.append(code if code is not None else -1)
-    if _spec_runtime is not None:
-        _new_receipts = getattr(_spec_runtime, "host_check_receipts", ())
-        _handles = tuple(
-            str(item.get("receipt_id")) for item in _new_receipts
-            if isinstance(item, Mapping) and item.get("receipt_id")
-            and str(item.get("receipt_id")) not in _spec_receipt_ids_before
-        ) if isinstance(_new_receipts, Sequence) and not isinstance(
-            _new_receipts, (str, bytes)) else ()
-        setattr(_spec_runtime, "_spec_test_run_output_handles", _handles)
     if not codes:
         return coalesce_observation("no multi-file selectors supplied", "", None, complete=False), ()
     refused = [obs for obs in observations if obs.split("\n", 1)[-1].startswith(HOST_REFUSED_PREFIX)]
@@ -8299,17 +8246,6 @@ def run_probe(root: pathlib.Path, code: str, *, row=None, question: str | None =
         run_observation_probe(root, code, question, row=row, runner=runner))
 
 
-_SPEC_FRAME_MARKER = "\n\n[STATE: OPEN SPEC OBLIGATIONS]\n"
-
-
-def _spec_obligations_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    return spec_obligations_dispatchable(environ=environ)
-
-
-def _should_run_spec_obligation_gate(feedback: str, *, enabled: bool) -> bool:
-    return feedback != "FINAL_ONLY" or enabled
-
-
 def _public_requirement_refusal(information, detail: str, *, witness: bool = False) -> str:
     """Report a host requirement without exposing final-only grader diagnostics."""
     if information.feedback != "FINAL_ONLY":
@@ -8322,150 +8258,6 @@ def _public_requirement_refusal(information, detail: str, *, witness: bool = Fal
     else:
         guidance = "Review the task and its public check results for remaining work."
     return f"[kernel-gate] DONE REFUSED: {reason}. {guidance}"
-
-
-def _record_spec_response_nudge(runtime: object, *, enabled: bool,
-                                ended_with_length: bool, has_tool_call: bool) -> None:
-    """Keep the output-limit reminder until a later response makes a tool call."""
-    if not enabled:
-        return
-    if has_tool_call:
-        setattr(runtime, "_spec_obligations_length_nudge", False)
-    elif ended_with_length:
-        setattr(runtime, "_spec_obligations_length_nudge", True)
-
-
-def _spec_obligation_tool_surface(tools: list[dict], *, enabled: bool) -> list[dict]:
-    """Add the one ledger tool only on the opt-in path."""
-    if not enabled:
-        return tools
-    from kernel_obligation_ledger import OBLIGATIONS_TOOL
-
-    if any(tool.get("function", {}).get("name") == "obligations" for tool in tools):
-        raise ValueError("the obligations tool is already registered")
-    selected = list(tools)
-    tool = copy.deepcopy(OBLIGATIONS_TOOL)
-    function = tool.get("function")
-    if not isinstance(function, dict):
-        raise ValueError("the obligations tool has an invalid function schema")
-    parameters = function.get("parameters")
-    if not isinstance(parameters, dict):
-        raise ValueError("the obligations tool has an invalid parameter schema")
-    properties = parameters.get("properties")
-    operation_schemas = parameters.get("oneOf")
-    cursor_schema = {"type": "string", "maxLength": 32}
-    if (operation_schemas is None
-            and parameters.get("additionalProperties", True) is not False
-            and (properties is None or isinstance(properties, dict))):
-        # Older open object schemas accept arbitrary operation fields. Declare
-        # the cursor there for compatibility; closed schemas must expose the
-        # list operation explicitly below.
-        properties = properties if isinstance(properties, dict) else {}
-        properties["cursor"] = cursor_schema
-        parameters["properties"] = properties
-        function["description"] = (
-            str(function.get("description") or "")
-            + " For list, pass next_cursor back as cursor to continue until next_cursor is null."
-        )
-        selected.append(tool)
-        return selected
-    if not isinstance(properties, dict) or not isinstance(operation_schemas, list):
-        raise ValueError("the obligations tool schema cannot expose list cursors")
-    list_schema = next((schema for schema in operation_schemas
-                        if isinstance(schema, dict)
-                        and isinstance(schema.get("properties"), dict)
-                        and isinstance(schema["properties"].get("op"), Mapping)
-                        and schema["properties"]["op"].get("const") == "list"), None)
-    if not isinstance(list_schema, dict):
-        raise ValueError("the obligations tool schema has no list operation")
-    list_properties = list_schema.get("properties")
-    if not isinstance(list_properties, dict):
-        raise ValueError("the obligations list schema is invalid")
-    if properties.get("cursor") == cursor_schema and list_properties.get("cursor") == cursor_schema:
-        selected.append(tool)
-        return selected
-    properties["cursor"] = cursor_schema
-    list_properties["cursor"] = cursor_schema
-    function["description"] = (
-        str(function.get("description") or "")
-        + " For list, pass next_cursor back as cursor to continue until next_cursor is null."
-    )
-    selected.append(tool)
-    return selected
-
-
-def _spec_obligations_list_page(
-    ledger: object, cursor: object = None,
-) -> tuple[dict[str, object], str]:
-    """Return one valid JSON-sized ledger page and reject cursors made stale by edits."""
-    apply = getattr(ledger, "apply", None)
-    if not callable(apply):
-        return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}, "UNAVAILABLE"
-    result = apply({"op": "list"})
-    if not isinstance(result, Mapping) or result.get("ok") is not True:
-        return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}, "UNAVAILABLE"
-    items = result.get("items")
-    if not isinstance(items, list):
-        return {"ok": False, "error": "obligation list is unavailable", "items": [],
-                "next_cursor": None}, "UNAVAILABLE"
-
-    events = getattr(ledger, "events", ())
-    generation = str(len(events)) if isinstance(events, Sequence) else "0"
-    offset = 0
-    if cursor is not None:
-        if not isinstance(cursor, str):
-            return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}, "SELECTOR_ERROR"
-        parts = cursor.split(":")
-        if (len(parts) != 2 or any(not part or not part.isascii() or not part.isdigit()
-                                   for part in parts)):
-            return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}, "SELECTOR_ERROR"
-        if parts[0] != generation:
-            return {"ok": False, "error": "ledger changed; restart list", "items": [],
-                    "next_cursor": f"{generation}:0"}, "SELECTOR_ERROR"
-        offset = int(parts[1])
-        if offset > len(items):
-            return {"ok": False, "error": "invalid list cursor", "items": [],
-                    "next_cursor": None}, "SELECTOR_ERROR"
-
-    page: list[object] = []
-    next_offset = offset
-    for index in range(offset, len(items)):
-        candidate_page = [*page, items[index]]
-        candidate_offset = index + 1
-        candidate_cursor = (f"{generation}:{candidate_offset}"
-                            if candidate_offset < len(items) else None)
-        candidate = {**dict(result), "items": candidate_page, "next_cursor": candidate_cursor}
-        candidate_text = json.dumps(candidate, ensure_ascii=False, sort_keys=True, default=str)
-        if page and len(candidate_text) > 1800:
-            break
-        page.append(items[index])
-        next_offset = candidate_offset
-        if len(candidate_text) > 1800:
-            # A single ledger row may exceed the page budget; keep it whole and valid.
-            break
-
-    next_cursor = f"{generation}:{next_offset}" if next_offset < len(items) else None
-    return {**dict(result), "items": page, "next_cursor": next_cursor}, "OK"
-
-
-def _spec_obligation_action(
-    ledger: object | None, arguments: dict[str, object],
-) -> tuple[dict[str, object], str]:
-    if ledger is None:
-        return {
-            "ok": False,
-            "error": "spec obligations are unavailable because task-start extraction failed",
-        }, "UNAVAILABLE"
-    if isinstance(arguments, Mapping) and (not arguments or arguments.get("op") == "list"):
-        return _spec_obligations_list_page(ledger, arguments.get("cursor"))
-    apply_tool = getattr(ledger, "apply_tool_with_receipt", None)
-    if not callable(apply_tool):
-        return {"ok": False, "error": "obligation ledger is unavailable"}, "UNAVAILABLE"
-    return apply_tool(arguments)
 
 
 def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: int,
@@ -9102,12 +8894,8 @@ def _initialize_spec_obligations(
     root: pathlib.Path,
     runtime: object,
     provider: Callable[..., object],
-    *,
-    enabled: bool,
 ) -> object | None:
     """Extract once before the first model turn and attach resumable ledger state."""
-    if not enabled:
-        return None
     import inspect
 
     import kernel_spec_obligations as _spec_module
@@ -9116,11 +8904,6 @@ def _initialize_spec_obligations(
     STATE_KEY = _spec_module.STATE_KEY
     SpecObligationState = getattr(_spec_module, "SpecObligationState", None)
     extract_spec_obligations = _spec_module.extract_spec_obligations
-    # Witness-only runs also initialize this evidence store. The run's explicit
-    # ledger switch still controls whether the public tools and gate are active.
-    if getattr(runtime, "stateframe_spec_obligations_mode", None) is None:
-        setattr(runtime, "stateframe_spec_obligations_mode", "on")
-    setattr(runtime, "_spec_obligation_gate_state", {})
     task_text = str(task.get("_bridge_ordinary_brief") or task.get("msg")
                     or task.get("symptom") or "")
     extraction_state = getattr(runtime, "_spec_obligation_extraction_state", None)
@@ -9159,26 +8942,6 @@ def _spec_value(value: object) -> dict[str, object] | None:
         result = serializer()
         return dict(result) if isinstance(result, Mapping) else None
     return None
-
-
-def _spec_model_extraction_succeeded(runtime: object) -> bool:
-    """Return the persisted model extraction outcome, excluding numbered fallback rows."""
-    try:
-        import kernel_spec_obligations as _spec_module
-    except ImportError:
-        return False
-    STATE_KEY = getattr(_spec_module, "STATE_KEY", "spec_obligations")
-    SpecObligationState = getattr(_spec_module, "SpecObligationState", None)
-    if not isinstance(SpecObligationState, type):
-        return False
-    state = getattr(runtime, "_spec_obligation_extraction_state", None)
-    value = state.get(STATE_KEY) if isinstance(state, Mapping) else None
-    if isinstance(value, Mapping):
-        try:
-            value = SpecObligationState.from_state(value)
-        except ValueError:
-            return False
-    return isinstance(value, SpecObligationState) and value.model_extraction_succeeded
 
 
 def _spec_obligations_from_ledger(ledger: object,
@@ -9246,774 +9009,7 @@ def _spec_obligations_from_ledger(ledger: object,
 
 
 def _spec_obligation_state(runtime: object) -> object | None:
-    existing = getattr(runtime, "spec_obligations", None)
-    if existing is not None:
-        return existing
-    if not _spec_obligations_enabled():
-        return None
-    from kernel_spec_obligations import STATE_KEY
-
-    return getattr(runtime, STATE_KEY, None)
-
-
-def _repo_test_sources(root: pathlib.Path) -> dict[str, str]:
-    """Read in-world Python test files only; held-out graders are outside this tree."""
-    sources: dict[str, str] = {}
-    resolved_root = root.resolve()
-    for directory in (root / "tests", root / "test"):
-        if not directory.is_dir() or directory.is_symlink():
-            continue
-        for current, dirnames, filenames in os.walk(directory, followlinks=False):
-            current_path = pathlib.Path(current)
-            dirnames[:] = [name for name in dirnames
-                           if not (current_path / name).is_symlink()]
-            for filename in filenames:
-                if not (filename.startswith("test_") or filename.endswith("_test.py")):
-                    continue
-                if not filename.endswith(".py"):
-                    continue
-                path = current_path / filename
-                try:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    resolved = path.resolve(strict=True)
-                    if not resolved.is_relative_to(resolved_root):
-                        continue
-                    sources[path.relative_to(root).as_posix()] = path.read_text(
-                        encoding="utf-8", errors="replace")
-                except (OSError, RuntimeError, ValueError):
-                    continue
-    return sources
-
-
-def _graph_spec_states(graph: object) -> dict[str, tuple[str, str]]:
-    states: dict[str, tuple[str, str]] = {}
-    obligations = getattr(graph, "obligations", ())
-    citing_tests = getattr(graph, "spec_test_hints", {})
-    citing_tests = citing_tests if isinstance(citing_tests, Mapping) else {}
-    if not isinstance(obligations, Sequence):
-        return states
-    for item in obligations:
-        kind = getattr(item, "kind", None)
-        kind = getattr(kind, "value", kind)
-        if kind != "spec":
-            continue
-        raw_metadata = getattr(item, "metadata", {})
-        if isinstance(raw_metadata, Mapping):
-            metadata = raw_metadata
-        elif isinstance(raw_metadata, Sequence) and not isinstance(raw_metadata, (str, bytes)):
-            metadata = {
-                str(pair[0]): pair[1] for pair in raw_metadata
-                if isinstance(pair, Sequence) and not isinstance(pair, (str, bytes))
-                and len(pair) == 2
-            }
-        else:
-            metadata = {}
-        ident = metadata.get("spec_id") or metadata.get("id")
-        key = str(getattr(item, "key", ""))
-        if not isinstance(ident, str) or not ident:
-            ident = key.removeprefix("spec:")
-        if not ident:
-            continue
-        state = getattr(item, "state", "UNKNOWN")
-        state = str(getattr(state, "value", state)).upper()
-        test = str(metadata.get("test") or metadata.get("test_name") or "")
-        hint = citing_tests.get(ident)
-        if (isinstance(hint, Sequence) and not isinstance(hint, (str, bytes))
-                and hint and isinstance(hint[0], str) and hint[0]):
-            test = hint[0]
-        states[ident] = (state, test)
-    return states
-
-
-def _receipt_test_name(receipts: Sequence[object], *, result_classes: set[str]) -> str:
-    for receipt in reversed(receipts):
-        if not isinstance(receipt, Mapping) or receipt.get("kind") != "test":
-            continue
-        if str(receipt.get("result_class") or "").upper() not in result_classes:
-            continue
-        return str(receipt.get("material") or receipt.get("intent") or "in-world test")[:240]
-    return "in-world test"
-
-
-def _spec_execution_scope(root: pathlib.Path, fn: str, explicit: str,
-                          selected: Sequence[str], *, multifile: bool) -> tuple[str, ...]:
-    """Keep spec receipts scoped to the selectors the runner actually executes."""
-    def discovered(needle: str) -> tuple[str, ...]:
-        relative: list[str] = []
-        repository = root.resolve()
-        for value in _discover_test_targets(root, needle):
-            try:
-                relative.append(pathlib.Path(value).resolve().relative_to(repository).as_posix())
-            except (OSError, RuntimeError, ValueError):
-                continue
-        return tuple(dict.fromkeys(relative))
-
-    unit_module = sys.modules.get("kernel_unit_policy")
-    active_unit_fn = getattr(unit_module, "active", None)
-    active_unit = active_unit_fn() if callable(active_unit_fn) else None
-    if active_unit is not None:
-        check = getattr(getattr(getattr(active_unit, "spec", None), "contract", None), "check", None)
-        selectors = getattr(check, "selectors", ())
-        if isinstance(selectors, Sequence) and not isinstance(selectors, (str, bytes)):
-            return tuple(dict.fromkeys(str(value) for value in selectors if str(value)))
-    if multifile and not explicit:
-        return tuple(dict.fromkeys(str(value) for value in selected if str(value)))
-    if not explicit:
-        return discovered(fn)
-
-    scope: list[str] = []
-    for selector in selected:
-        candidate = str(selector)
-        if (candidate.startswith("test_") and "/" not in candidate
-                and "::" not in candidate and not candidate.endswith(".py")):
-            k_expression = candidate.split("[", 1)[0].casefold()
-            for path in discovered(f"def {candidate.split('[', 1)[0]}"):
-                try:
-                    tree = ast.parse((root / path).read_text(
-                        encoding="utf-8", errors="replace"))
-                except (OSError, SyntaxError, UnicodeError):
-                    continue
-                for node in tree.body:
-                    if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                            and node.name.startswith("test")
-                            and k_expression in node.name.casefold()):
-                        scope.append(f"{path}::{node.name}")
-                    elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                        for member in node.body:
-                            if (isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-                                    and member.name.startswith("test")
-                                    and k_expression in (
-                                        f"{node.name}::{member.name}".casefold())):
-                                scope.append(f"{path}::{node.name}::{member.name}")
-        else:
-            scope.append(candidate)
-    return tuple(dict.fromkeys(scope))
-
-
-def _spec_test_node_ids(root: pathlib.Path, selectors: Sequence[object], *,
-                        sources: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Resolve scoped file, node, and bare-name selectors to in-world test node IDs."""
-    root = pathlib.Path(root).resolve()
-    test_sources = dict(sources) if isinstance(sources, Mapping) else _repo_test_sources(root)
-    node_ids: list[str] = []
-
-    def relative_test_path(value: str) -> str:
-        candidate = pathlib.Path(value)
-        try:
-            resolved = (
-                candidate.resolve() if candidate.is_absolute()
-                else (root / candidate).resolve()
-            )
-            return resolved.relative_to(root).as_posix()
-        except (OSError, RuntimeError, ValueError):
-            return ""
-
-    def add_file_cases(path: str, source: str, *, needle: str = "",
-                       class_name: str = "", function_name: str = "") -> None:
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:
-            return
-        for item in tree.body:
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if (item.name.startswith("test")
-                        and (not function_name or item.name == function_name)
-                        and (not needle or needle.casefold() in item.name.casefold())):
-                    node_ids.append(f"{path}::{item.name}")
-            elif isinstance(item, ast.ClassDef) and item.name.startswith("Test"):
-                if class_name and item.name != class_name:
-                    continue
-                for member in item.body:
-                    if (isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-                            and member.name.startswith("test")
-                            and (not function_name or member.name == function_name)
-                            and (not needle or needle.casefold() in member.name.casefold())):
-                        node_ids.append(f"{path}::{item.name}::{member.name}")
-
-    for raw in selectors:
-        selector = str(raw or "").strip().replace("\\", "/")
-        if not selector:
-            continue
-        path_value, separator, node = selector.partition("::")
-        relative = relative_test_path(path_value)
-        if relative and relative in test_sources:
-            source = test_sources[relative]
-            if not separator:
-                add_file_cases(relative, source)
-                continue
-            node_parts = [part.split("[", 1)[0] for part in node.split("::") if part]
-            if not node_parts:
-                continue
-            if len(node_parts) == 1 and node_parts[0].startswith("test"):
-                add_file_cases(relative, source, function_name=node_parts[0])
-            elif len(node_parts) == 1:
-                add_file_cases(relative, source, class_name=node_parts[0])
-            else:
-                add_file_cases(relative, source, class_name=node_parts[-2],
-                               function_name=node_parts[-1])
-            continue
-
-        if relative and not separator:
-            candidate = pathlib.Path(path_value)
-            if not candidate.is_absolute():
-                candidate = root / candidate
-            if candidate.is_dir() and not candidate.is_symlink():
-                prefix = relative.rstrip("/")
-                prefix = f"{prefix}/" if prefix and prefix != "." else ""
-                for path, source in sorted(test_sources.items()):
-                    if path.startswith(prefix):
-                        add_file_cases(path, source)
-                continue
-
-        if separator or "/" in selector or selector.endswith(".py"):
-            continue
-        needle = path_value.split("[", 1)[0]
-        for path, source in sorted(test_sources.items()):
-            add_file_cases(path, source, needle=needle)
-
-    return tuple(dict.fromkeys(node_ids))
-
-
-def _spec_node_selector_key(root: pathlib.Path, selector: str) -> str:
-    path_value, separator, node = str(selector).strip().replace("\\", "/").partition("::")
-    if not separator:
-        return ""
-    root_path = pathlib.Path(root).resolve()
-    try:
-        path = pathlib.Path(path_value)
-        resolved = path.resolve() if path.is_absolute() else (root_path / path).resolve()
-        relative = resolved.relative_to(root_path).as_posix()
-    except (OSError, RuntimeError, ValueError):
-        return ""
-    nodes = [part.split("[", 1)[0] for part in node.split("::") if part]
-    return "::".join((relative, *nodes)) if nodes else ""
-
-
-def _pytest_progress_passes(
-    output: str, node_ids: Sequence[str], failed_nodes: set[str], *, root: pathlib.Path,
-) -> set[str]:
-    """Map quiet progress dots only when their order agrees with the failed node ID."""
-    events: list[str] = []
-    for line in str(output or "").replace("\r", "\n").splitlines():
-        stripped = line.strip()
-        if stripped and all(symbol in _PYTEST_PROGRESS_SYMBOLS for symbol in stripped):
-            events.extend(stripped)
-    failure_indexes = [
-        index for index, node_id in enumerate(node_ids)
-        if _spec_node_selector_key(root, node_id) in failed_nodes
-    ]
-    terminal_index = next(
-        (index for index, event in enumerate(events) if event in {"F", "E"}), None)
-    if (len(failure_indexes) != 1 or terminal_index is None
-            or terminal_index != failure_indexes[0] or len(events) != terminal_index + 1):
-        return set()
-    return {node_ids[index] for index, event in enumerate(events[:terminal_index])
-            if event == "."}
-
-
-def _pytest_verbose_results(output: str, node_ids: Sequence[str], *,
-                            root: pathlib.Path) -> dict[str, str]:
-    """Map pytest's verbose per-item status lines back to scoped test functions."""
-    node_by_key: dict[str, str] = {}
-    for node_id in node_ids:
-        key = _spec_node_selector_key(root, node_id)
-        if key:
-            node_by_key.setdefault(key, node_id)
-
-    results: dict[str, str] = {}
-    for line in str(output or "").splitlines():
-        match = _PYTEST_NODE_RESULT_LINE.match(line)
-        if match is None:
-            continue
-        key = _spec_node_selector_key(root, match.group("selector"))
-        node_id = node_by_key.get(key)
-        if node_id is not None:
-            results[node_id] = "PASS" if match.group("status") == "PASSED" else "FAIL"
-    return results
-
-
-def _spec_test_results_from_native_outputs(
-    runtime: object, root: pathlib.Path, selector_scope: Sequence[str],
-) -> dict[str, str]:
-    """Keep each selector's native pass/failure beside the aggregate test receipt."""
-    handles = getattr(runtime, "_spec_test_run_output_handles", None)
-    if not isinstance(handles, Sequence) or isinstance(handles, (str, bytes)):
-        return {}
-    outputs = getattr(runtime, "_check_output_receipts", {})
-    if not isinstance(outputs, Mapping):
-        return {}
-    sources = _repo_test_sources(pathlib.Path(root))
-    selected_nodes = set(_spec_test_node_ids(root, selector_scope, sources=sources))
-    if not selected_nodes:
-        return {}
-
-    results: dict[str, str] = {}
-    for handle in handles:
-        private = outputs.get(str(handle))
-        if not isinstance(private, Mapping):
-            continue
-        raw_scope = private.get("selector_scope")
-        native_scope = (raw_scope if isinstance(raw_scope, Sequence)
-                        and not isinstance(raw_scope, (str, bytes)) else ())
-        if not native_scope:
-            native_scope = (private.get("selector", ""),)
-        native_nodes = _spec_test_node_ids(root, native_scope, sources=sources)
-        relevant = tuple(node_id for node_id in native_nodes if node_id in selected_nodes)
-        if not relevant:
-            continue
-
-        outcome = str(private.get("outcome") or private.get("status") or "").upper()
-        if outcome in {"PASS", "PASSED", "GREEN"}:
-            from kernel_obligations import pytest_all_selected_passed
-
-            if pytest_all_selected_passed(private):
-                results.update(dict.fromkeys(relevant, "PASS"))
-            else:
-                # Pytest can exit zero with skipped or expected-failure cases.
-                # One parameter variant passing cannot certify its entire function.
-                raw_output = "\n".join(str(private.get(name) or "") for name in
-                                       ("stdout", "stderr", "assertion_context"))
-                for line in raw_output.splitlines():
-                    match = _PYTEST_NODE_RESULT_LINE.match(line)
-                    if match and match["status"] == "PASSED" and "[" not in match["selector"]:
-                        key = _spec_node_selector_key(root, match["selector"])
-                        if key in relevant:
-                            results[key] = "PASS"
-            continue
-
-        failed_nodes: set[str] = set()
-        passed_nodes: set[str] = set()
-        if outcome in {"BEHAVIOR_FAIL", "FAIL", "FAILED", "RED"}:
-            output = "\n".join(
-                str(private.get(name) or "")
-                for name in ("stdout", "stderr", "assertion_context", "runner_tail")
-            )
-            progress_output = "\n".join(
-                str(private.get(name) or "") for name in ("stdout", "stderr")
-            )
-            for match in _FAILED_SELECTOR_LINE.finditer(output):
-                key = _spec_node_selector_key(root, match.group("selector"))
-                if key:
-                    failed_nodes.add(key)
-            verbose_results = _pytest_verbose_results(
-                progress_output, native_nodes, root=root,
-            )
-            passed_nodes = _pytest_progress_passes(
-                progress_output, native_nodes, failed_nodes, root=root,
-            )
-        else:
-            verbose_results = {}
-        for node_id in relevant:
-            key = _spec_node_selector_key(root, node_id)
-            if key in failed_nodes:
-                results[node_id] = "FAIL"
-            elif verbose_results.get(node_id) == "FAIL":
-                results[node_id] = "FAIL"
-            elif verbose_results.get(node_id) == "PASS":
-                results[node_id] = "PASS"
-            elif node_id in passed_nodes:
-                results[node_id] = "PASS"
-            elif outcome in {"BEHAVIOR_FAIL", "FAIL", "FAILED", "RED"}:
-                # Omit unexecuted siblings: an UNKNOWN node result would replace
-                # earlier evidence when receipts from separate calls are replayed.
-                continue
-    return results
-
-
-def _receipt_edit_name(receipts: Sequence[object]) -> str:
-    red = {"ASSERTION_FAIL", "COLLECTION_ERROR", "ERROR", "FAILED", "FAIL",
-           "HARNESS_ERROR", "INFRA_ERROR", "MISSING", "NO_TESTS", "RED",
-           "SELECTOR_ERROR", "TIMEOUT"}
-    for index in range(len(receipts) - 1, -1, -1):
-        receipt = receipts[index]
-        if (not isinstance(receipt, Mapping) or receipt.get("kind") != "test"
-                or str(receipt.get("result_class") or "").upper() not in red):
-            continue
-        for preceding in reversed(receipts[:index]):
-            if isinstance(preceding, Mapping) and preceding.get("kind") == "edit":
-                return str(preceding.get("intent") or preceding.get("material") or "edit")[:240]
-        break
-    for receipt in reversed(receipts):
-        if isinstance(receipt, Mapping) and receipt.get("kind") == "edit":
-            return str(receipt.get("intent") or receipt.get("material") or "edit")[:240]
-    return "edit"
-
-
-def _ledger_test_results(ledger: object) -> dict[tuple[str, str], bool]:
-    serializer = getattr(ledger, "to_state", None)
-    state = serializer() if callable(serializer) else None
-    events = state.get("events", ()) if isinstance(state, Mapping) else ()
-    results: dict[tuple[str, str], bool] = {}
-    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
-        return results
-    for event in events:
-        if not isinstance(event, Mapping):
-            continue
-        payload = event.get("data", event.get("payload", event))
-        if not isinstance(payload, Mapping):
-            continue
-        kind_candidates = {str(event.get(name) or "").lower()
-                           for name in ("event", "kind", "type", "op")}
-        kind_candidates.add(str(payload.get("op") or "").lower())
-        kind = next((candidate for candidate in kind_candidates
-                     if candidate in {"discharge", "regress"}), "")
-        ident, test = payload.get("id"), payload.get("test")
-        if not isinstance(ident, str) or not isinstance(test, str):
-            continue
-        if kind == "regress":
-            results[(ident, test)] = False
-        elif kind == "discharge" and type(payload.get("green")) is bool:
-            results[(ident, test)] = bool(payload["green"])
-    return results
-
-
-def _ledger_green_discharges(ledger: object) -> set[tuple[str, str]]:
-    return {pair for pair, green in _ledger_test_results(ledger).items() if green}
-
-
-def _feed_clause_review_spec(ledger: object, result: object) -> None:
-    """Feed only host-executed clause witnesses into the spec ledger."""
-    if not isinstance(result, Mapping) or result.get("status") != "CASES_EXECUTED":
-        return
-    rows = result.get("receipts")
-    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
-        return
-    ids_for_clause = getattr(ledger, "ids_for_clause", None)
-    satisfied_for_clause = getattr(ledger, "satisfied_ids_for_clause", None)
-    apply = getattr(ledger, "apply", None)
-    if not callable(ids_for_clause) or not callable(satisfied_for_clause) or not callable(apply):
-        return
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        clause_id = str(row.get("clause_id") or "")
-        case_id = str(row.get("case_id") or row.get("receipt_id") or "clause-review")
-        outcome = str(row.get("result") or "").upper()
-        evidence = f"clause_review:{clause_id}"
-        if outcome in {"ACCEPTED", "CERTIFIED", "GREEN", "OK", "PASS", "PASSED"}:
-            for ident in ids_for_clause(clause_id):
-                apply({"op": "discharge", "id": ident, "test": evidence, "green": True})
-        elif outcome in {"FAIL", "FAILED", "RED", "ASSERTION_FAIL", "ERROR"}:
-            edit = f"clause review witness {case_id} failed"
-            for ident in satisfied_for_clause(clause_id):
-                apply({"op": "regress", "id": ident, "test": evidence, "edit": edit})
-
-
-def _refresh_spec_obligations(
-    task: Mapping[str, object],
-    root: pathlib.Path,
-    bolt: object,
-    runtime: object,
-    *,
-    frame_messages: Sequence[object] = (),
-) -> None:
-    """Discharge from repository tests and agent-run receipts, then publish frame hints."""
-    ledger = _spec_obligation_state(runtime)
-    if ledger is None:
-        return
-    receipts = tuple(getattr(bolt, "_receipts", ()) or ())
-    specs = _spec_obligations_from_ledger(
-        ledger, getattr(runtime, "_spec_obligations_extracted", ()))
-    from kernel_obligations import (
-        compile_obligation_graph,
-        discharge_spec,
-        update_obligation_graph,
-    )
-    from kernel_witness_execution import execute_current
-    from kernel_witness_execution import mode as witness_execution_mode
-
-    oracle_ids = tuple(
-        ident for ident in (getattr(bolt, "f2p_ids", ()) or ())
-        if (root / str(ident).split("::", 1)[0]).is_file()
-    )
-    graph = compile_obligation_graph(
-        task, oracle_ids=oracle_ids, unit_plan=getattr(bolt, "unit_plan", None), spec=specs)
-    graph = update_obligation_graph(graph, receipts)
-    check_outputs = getattr(runtime, "_check_output_receipts", {})
-    exact_witnesses = witness_execution_mode() == "on"
-    witness_state = getattr(runtime, "_blind_witness_state", None)
-    verdicts = (execute_current(root, witness_state, runtime.journal)
-                if exact_witnesses and isinstance(witness_state, dict) else ())
-    witness_options = {"witness_verdicts": verdicts} if verdicts else {}
-    graph = discharge_spec(
-        graph, test_files=_repo_test_sources(root), receipts=receipts,
-        check_outputs=check_outputs if isinstance(check_outputs, Mapping) else None,
-        **witness_options)
-    previous = getattr(runtime, "_spec_obligation_graph", None)
-    before = _graph_spec_states(previous) if previous is not None else {}
-    after = _graph_spec_states(graph)
-    ledger_test_results = _ledger_test_results(ledger)
-    graph_test_results = getattr(graph, "spec_test_results", {})
-    if not isinstance(graph_test_results, Mapping):
-        graph_test_results = {}
-    if exact_witnesses:
-        from kernel_blind_witness import is_witness_path
-
-        for (ident, test), green in ledger_test_results.items():
-            if (green and is_witness_path(test.partition("::")[0])
-                    and graph_test_results.get(ident, {}).get(test, (None,))[0] != "SATISFIED"):
-                ledger.apply({"op": "regress", "id": ident, "test": test,
-                              "edit": "the witness has no current passing receipt"})
-                ledger_test_results[(ident, test)] = False
-    for raw_ident, raw_tests in graph_test_results.items():
-        ident = str(raw_ident)
-        if not isinstance(raw_tests, Mapping):
-            continue
-        previous_state = before.get(ident, ("UNKNOWN", ""))[0]
-        for raw_test, raw_result in raw_tests.items():
-            test = str(raw_test)
-            if (not isinstance(raw_result, Sequence)
-                    or isinstance(raw_result, (str, bytes))
-                    or not raw_result):
-                continue
-            test_state = str(raw_result[0]).upper()
-            key = (ident, test)
-            recorded_state = ledger_test_results.get(key)
-            if test_state == "SATISFIED" and recorded_state is not True:
-                ledger.apply({"op": "discharge", "id": ident,
-                              "test": test, "green": True})
-                ledger_test_results[key] = True
-            elif test_state == "MISSING" and (
-                    recorded_state is True
-                    or (recorded_state is None and previous_state == "SATISFIED")):
-                ledger.apply({"op": "regress", "id": ident, "test": test,
-                              "edit": _receipt_edit_name(receipts)})
-                ledger_test_results[key] = False
-    recorded_discharges = {
-        pair for pair, green in ledger_test_results.items() if green
-    }
-    for ident, (state, test) in after.items():
-        if ident in graph_test_results:
-            continue
-        previous_state, previous_test = before.get(ident, ("UNKNOWN", ""))
-        if (state == "SATISFIED"
-                and (previous_state != "SATISFIED" or (test and test != previous_test))):
-            discharge_test = test or _receipt_test_name(receipts, result_classes={
-                "ACCEPTED", "CERTIFIED", "GREEN", "OK", "PASS", "PASSED",
-                "SUCCESS", "SUCCEEDED"})
-            if (ident, discharge_test) in recorded_discharges:
-                continue
-            ledger.apply({"op": "discharge", "id": ident,
-                          "test": discharge_test, "green": True})
-            recorded_discharges.add((ident, discharge_test))
-            ledger_test_results[(ident, discharge_test)] = True
-        elif state == "MISSING" and previous_state == "SATISFIED":
-            regression_test = test or _receipt_test_name(receipts, result_classes={
-                              "ASSERTION_FAIL", "ERROR", "FAILED", "FAIL", "HARNESS_ERROR",
-                               "INFRA_ERROR", "RED", "TIMEOUT"})
-            ledger.apply({"op": "regress", "id": ident,
-                          "test": regression_test,
-                          "edit": _receipt_edit_name(receipts)})
-            ledger_test_results[(ident, regression_test)] = False
-    runtime._spec_obligation_graph = graph
-    bolt.obgraph = graph
-    links = getattr(ledger, "links_for_open", None)
-    runtime.linked_keep_first = tuple(links()) if callable(links) else ()
-    cycles = getattr(ledger, "cycles", None)
-    cycle_rows = tuple(cycles()) if callable(cycles) else ()
-    open_items = [dict(item) for item in ledger.open_items()]
-    graph_rows = getattr(graph, "obligations", ())
-    vacuous_by_id: dict[str, str] = {}
-    if isinstance(graph_rows, Sequence):
-        for item in graph_rows:
-            kind = getattr(getattr(item, "kind", None), "value", getattr(item, "kind", None))
-            if kind != "spec":
-                continue
-            reason = str(getattr(item, "reason", "") or "")
-            if "asserts nothing" not in reason.lower():
-                continue
-            metadata = getattr(item, "metadata", ())
-            if isinstance(metadata, Mapping):
-                ident = metadata.get("spec_id") or metadata.get("id")
-            else:
-                ident = next((pair[1] for pair in metadata
-                              if isinstance(pair, Sequence) and len(pair) == 2
-                              and pair[0] in {"spec_id", "id"}), None)
-            if not isinstance(ident, str):
-                ident = str(getattr(item, "key", "")).removeprefix("spec:")
-            if ident:
-                vacuous_by_id[ident] = reason
-    for item in open_items:
-        if str(item.get("id", "")) in vacuous_by_id:
-            item["vacuous"] = vacuous_by_id[str(item["id"])]
-    try:
-        from kernel_work_record import render_open_spec
-        current_clause = getattr(ledger, "current_clause", None)
-        rendered = render_open_spec(
-            open_items, cycles=cycle_rows,
-            current_clause=current_clause() if callable(current_clause) else "",
-            obligation_graph=graph)
-    except (ImportError, AttributeError):
-        rendered = _render_spec_open_fallback(open_items, cycle_rows)
-    hidden_links = tuple(getattr(runtime, "_spec_linked_files_not_shown", ()) or ())
-    if hidden_links:
-        from kernel_work_record import linked_files_not_shown_note
-        rendered = (rendered + "\n" if rendered else "") + linked_files_not_shown_note(hidden_links)
-    if getattr(runtime, "_spec_obligations_length_nudge", False):
-        rendered = (rendered + "\n" if rendered else "") + (
-            "last reply hit the output limit with no tool call; make the first edit now")
-    if isinstance(witness_state, Mapping) and "author_schedule" in witness_state:
-        from kernel_blind_witness import pending_witness_ids
-
-        pending = pending_witness_ids(witness_state["author_schedule"])
-        if pending:
-            rendered = (rendered + "\n" if rendered else "") + (
-                f"Independent checks awaiting authoring: {len(pending)}.")
-    runtime.spec_obligations_frame = rendered
-    _install_spec_frame(frame_messages, rendered, runtime=runtime)
-
-
-def _render_spec_open_fallback(open_items: Sequence[object], cycles: Sequence[object]) -> str:
-    rows: list[str] = []
-    visible = 0
-    total_open = len(open_items)
-    for raw in open_items[:12]:
-        item = _spec_value(raw) or {}
-        ident = str(item.get("id") or "?")
-        obligation = " ".join(str(item.get("obligation") or "").split())
-        blockers = item.get("blocking_ids", item.get("blocked_by", ()))
-        if isinstance(blockers, Sequence) and not isinstance(blockers, (str, bytes)) and blockers:
-            line = f"BLOCKED-BY {','.join(map(str, blockers))}: {ident} {obligation}".rstrip()
-        else:
-            line = f"READY: {ident} {obligation}".rstrip()
-        candidate = [*rows, line]
-        omitted = total_open - visible - 1
-        if omitted:
-            candidate.append(f"+{omitted} more open")
-        if len("\n".join(candidate).encode("utf-8")) > 1600:
-            break
-        rows.append(line)
-        visible += 1
-    omitted = total_open - visible
-    if omitted:
-        rows.append(f"+{omitted} more open")
-    cycle_count = 0
-    for cycle in cycles[:12]:
-        line = str(cycle)
-        candidate = [*rows, line]
-        remaining = len(cycles) - cycle_count - 1
-        if remaining:
-            candidate.append(f"+{remaining} more cycles")
-        if len("\n".join(candidate).encode("utf-8")) > 1600:
-            break
-        rows.append(line)
-        cycle_count += 1
-    remaining = len(cycles) - cycle_count
-    if remaining:
-        note = f"+{remaining} more cycles"
-        if len("\n".join([*rows, note]).encode("utf-8")) <= 1600:
-            rows.append(note)
-    return "\n".join(rows)
-
-
-def _install_spec_frame(message_batches: Sequence[object], rendered: str,
-                        *, runtime: object | None = None) -> None:
-    """Replace this runtime's owned frame row by object identity, never its text."""
-    payload = _SPEC_FRAME_MARKER + rendered if rendered else ""
-    owned_rows = getattr(runtime, "_spec_obligation_frame_messages", None)
-    if not isinstance(owned_rows, dict):
-        owned_rows = {}
-    for batch in message_batches:
-        if not isinstance(batch, list):
-            continue
-        owned = owned_rows.get(id(batch))
-        owned_index = next((index for index, message in enumerate(batch)
-                            if message is owned), None)
-        if owned_index is not None:
-            if payload:
-                owned["content"] = payload
-            else:
-                del batch[owned_index]
-                owned_rows.pop(id(batch), None)
-            continue
-        if payload:
-            system_indices = [index for index, message in enumerate(batch)
-                              if isinstance(message, dict) and message.get("role") == "system"]
-            owned = {"role": "system", "content": payload}
-            batch.insert((system_indices[-1] + 1) if system_indices else 0, owned)
-            owned_rows[id(batch)] = owned
-    if runtime is not None:
-        setattr(runtime, "_spec_obligation_frame_messages", owned_rows)
-
-
-def _spec_refusal_text(open_items: Sequence[object], cycles: Sequence[object],
-                       red_test_tail: str, *, obligation_graph: object | None = None) -> str:
-    try:
-        from kernel_work_record import render_open_spec
-        rendered = render_open_spec(
-            open_items, cycles=cycles, obligation_graph=obligation_graph)
-    except (ImportError, AttributeError):
-        rendered = _render_spec_open_fallback(open_items, cycles)
-    parts = ["[kernel-gate] DONE REFUSED: open spec obligations:", rendered]
-    if red_test_tail.strip():
-        parts.append("Latest in-world red test tail:\n" + red_test_tail[-900:])
-    return "\n".join(part for part in parts if part)[:2700]
-
-
-def _spec_obligation_done_gate(
-    ledger: object,
-    *,
-    gate_state: dict[str, object],
-    journal: object = None,
-    red_test_tail: str = "",
-    obligation_graph: object | None = None,
-    witness_result: Mapping[str, object] | None = None,
-) -> tuple[bool, str]:
-    from kernel_spec_done import gate_snapshot
-
-    gate = gate_snapshot(ledger, gate_state, journal)
-    marker, open_items, refusals = gate.marker, gate.open_items, gate.refusals
-    gate_state.update(marker=marker, refusals=refusals)
-
-    def emit_final_report(report: dict[str, object], unmet: list[str]) -> None:
-        emit = getattr(journal, "emit", None)
-        if not callable(emit):
-            return
-        triage_report = (witness_result.get("final_report")
-                         if isinstance(witness_result, Mapping) else None)
-        witnesses = triage_report.get("witnesses") if isinstance(triage_report, Mapping) else None
-        statuses = {
-            obligation_id: row["status"]
-            for obligation_id, row in witnesses.items()
-            if isinstance(obligation_id, str) and isinstance(row, Mapping)
-            and isinstance(row.get("status"), str)
-        } if isinstance(witnesses, Mapping) else {}
-        if statuses:
-            emit("spec_obligation_witness_triage_merged",
-                 statuses=statuses,
-                 progress_marker=str(marker), dispatch=False)
-        emit("spec_obligations_final_report", report=report, unmet=unmet,
-             progress_marker=str(marker), dispatch=False)
-
-    if not open_items:
-        report_value = (ledger.final_report(witness_result) if witness_result is not None
-                        else ledger.final_report())
-        report = dict(report_value) if isinstance(report_value, Mapping) else {"report": report_value}
-        gate_state["accepted_marker"] = marker
-        emit_final_report(report, [])
-        return True, ""
-    ids = list(gate.open_ids)
-    if not gate.refuses_done:
-        note = "UNMET: " + " ".join(ids)
-        ledger.apply({"op": "note", "text": note})
-        report_value = (ledger.final_report(witness_result) if witness_result is not None
-                        else ledger.final_report())
-        report = dict(report_value) if isinstance(report_value, Mapping) else {"report": report_value}
-        report["UNMET"] = ids
-        gate_state["accepted_marker"] = marker
-        gate_state["refusals"] = refusals
-        emit_final_report(report, ids)
-        return True, ""
-    gate_state["refusals"] = refusals + 1
-    cycles_method = getattr(ledger, "cycles", None)
-    cycles = tuple(cycles_method()) if callable(cycles_method) else ()
-    reason = _spec_refusal_text(
-        open_items, cycles, red_test_tail, obligation_graph=obligation_graph)
-    if hasattr(journal, "emit"):
-        journal.emit("spec_obligation_gate_refused", open_ids=ids,
-                     progress_marker=str(marker), refusal=refusals + 1, dispatch=False)
-    return False, reason
+    return getattr(runtime, "spec_obligations", None)
 
 
 def _journal_obligation_gate_error(journal: object, error: BaseException) -> None:
@@ -10036,58 +9032,31 @@ def inworld_obligation_gate(
     receipts: Sequence[object],
     *,
     unit_plan: object | None = None,
-    spec_enabled: bool = False,
-    spec_ledger: object | None = None,
-    spec_gate_state: dict[str, object] | None = None,
-    journal: object = None,
-    runtime: object = None,
-    witness_result: Mapping[str, object] | None = None,
 ) -> tuple[bool, str]:
-    """Gate on in-world oracle receipts and, when enabled, the spec ledger."""
-    if not oracle_ids and not (spec_enabled and spec_ledger is not None):
+    """Gate on in-world oracle receipts."""
+    if not oracle_ids:
         return True, ""
     blockers: list[str] = []
-    if oracle_ids:
-        try:
-            from kernel_obligations import (
-                compile_obligation_graph,
-                done_gate_refusal,
-                update_obligation_graph,
-            )
+    try:
+        from kernel_obligations import (
+            compile_obligation_graph,
+            done_gate_refusal,
+            update_obligation_graph,
+        )
 
-            graph = compile_obligation_graph(
-                task,
-                oracle_ids=oracle_ids,
-                unit_plan=unit_plan,
-            )
-            graph = update_obligation_graph(graph, receipts)
-            if not graph.complete_enough():
-                blockers.append("[kernel-gate] " + done_gate_refusal(graph)[:900])
-        except Exception as error:  # noqa: BLE001 - preserve and report the legacy fail-open route
-            if spec_enabled:
-                _journal_obligation_gate_error(journal, error)
-            if (os.environ.get("REACT_STEP_CONTRACT", "0") == "1"
-                    or os.environ.get("REACT_NATIVE_TOOL_BATCHES", "0") == "1"):
-                blockers.append(
-                    "[kernel-gate] Completion unverified: obligation computation failed.")
-    if spec_enabled and spec_ledger is not None:
-        try:
-            allowed, reason = _spec_obligation_done_gate(
-                spec_ledger,
-                gate_state=spec_gate_state if spec_gate_state is not None else {},
-                journal=journal,
-                red_test_tail=_red_test_tail(receipts, runtime=runtime),
-                obligation_graph=getattr(runtime, "_spec_obligation_graph", None),
-                witness_result=witness_result,
-            )
-            if not allowed:
-                blockers.append(reason)
-        except Exception as error:  # noqa: BLE001 - ledger failures are observable, never silent
-            _journal_obligation_gate_error(journal, error)
-            if (os.environ.get("REACT_STEP_CONTRACT", "0") == "1"
-                    or os.environ.get("REACT_NATIVE_TOOL_BATCHES", "0") == "1"):
-                blockers.append(
-                    "[kernel-gate] Completion unverified: spec obligation computation failed.")
+        graph = compile_obligation_graph(
+            task,
+            oracle_ids=oracle_ids,
+            unit_plan=unit_plan,
+        )
+        graph = update_obligation_graph(graph, receipts)
+        if not graph.complete_enough():
+            blockers.append("[kernel-gate] " + done_gate_refusal(graph)[:900])
+    except Exception:  # noqa: BLE001 - preserve the legacy fail-open route
+        if (os.environ.get("REACT_STEP_CONTRACT", "0") == "1"
+                or os.environ.get("REACT_NATIVE_TOOL_BATCHES", "0") == "1"):
+            blockers.append(
+                "[kernel-gate] Completion unverified: obligation computation failed.")
     if blockers:
         return False, "\n".join(blockers)[:3600]
     return True, ""
@@ -10401,7 +9370,6 @@ def _triage_blind_witness_completion(
     state: object,
     witness_journal: object,
     audit_journal: object,
-    spec_context: tuple[Mapping[str, object], object] | None = None,
 ) -> tuple[dict[str, object] | None, bool, tuple[str, ...], str]:
     """Run witness triage and its completion gate for either done path."""
     if initialization_failed or state is None or witness_journal is None:
@@ -10412,7 +9380,6 @@ def _triage_blind_witness_completion(
     try:
         from kernel_blind_witness import (
             triage_witnesses,
-            witness_execution_mode,
             witness_gate,
             witness_paths,
         )
@@ -10442,9 +9409,6 @@ def _triage_blind_witness_completion(
     try:
         receipts = result.get("receipts", {})
         allowed, open_ids, why = witness_gate(state, receipts)
-        if spec_context is not None and witness_execution_mode() == "on":
-            task, bolt = spec_context
-            _refresh_spec_obligations(task, pathlib.Path(root), bolt, runtime)
         normalized_ids = tuple(str(item) for item in open_ids if str(item))
         return result, bool(allowed), normalized_ids, str(why or "")
     except Exception as error:  # noqa: BLE001 - witness gate fails closed
@@ -10456,37 +9420,6 @@ def _triage_blind_witness_completion(
         )
         return result, False, ("witness_gate",), \
             "blind witness execution could not be verified"
-
-
-def _red_test_tail(receipts: Sequence[object], *, runtime: object = None) -> str:
-    red = {"ASSERTION_FAIL", "COLLECTION_ERROR", "ERROR", "FAILED", "FAIL",
-           "HARNESS_ERROR", "INFRA_ERROR", "MISSING", "NO_TESTS", "RED",
-           "SELECTOR_ERROR", "TIMEOUT"}
-    for receipt in reversed(receipts):
-        if not isinstance(receipt, Mapping) or receipt.get("kind") != "test":
-            continue
-        if str(receipt.get("result_class") or "").upper() not in red:
-            continue
-        tail = receipt.get("failure_tail") or receipt.get("test_output") or receipt.get("detail")
-        if isinstance(tail, str) and tail.strip():
-            return tail[-900:]
-        handle = receipt.get("check_output_receipt")
-        if runtime is not None and isinstance(handle, str) and handle:
-            try:
-                from kernel_check_receipts import retrieve_check_output
-
-                counts = receipt.get("check_output_omission_counts")
-                counts = counts if isinstance(counts, Mapping) else {}
-                total = sum(int(counts.get(key, 0) or 0)
-                            for key in ("stdout_bytes", "stderr_bytes"))
-                page = retrieve_check_output(
-                    runtime, handle, stream="combined", offset=max(0, total - 900), limit=900)
-                content = page.get("content") if isinstance(page, Mapping) else None
-                if page.get("status") == "OK" and isinstance(content, str) and content:
-                    return content[-900:]
-            except Exception:  # noqa: BLE001 - tail enrichment cannot block done evaluation
-                pass
-    return ""
 
 
 def _memory_identity_fields(row: Mapping[str, object]) -> dict[str, object]:
@@ -11899,15 +10832,14 @@ def work(d, *, resume=None):
         from kernel_continuation_workspace import ContinuationWorkspace
         from kernel_measurement import digest
         continuation_workspace = (ContinuationWorkspace.create(
-            POC / "continuation-workspaces", task_digest=digest(d)) if resume is None else
-            resume.open_workspace(POC / "continuation-workspaces", task_digest=digest(d)))
+            _continuation_workspaces_dir(), task_digest=digest(d)) if resume is None else
+            resume.open_workspace(_continuation_workspaces_dir(), task_digest=digest(d)))
         sbox = continuation_workspace.directory
     else:
         sbox = pathlib.Path(tempfile.mkdtemp(prefix="react_"))
     measurement = None
     _final_product_manifest_written = False
     _final_product_manifest_write_failed = False
-    _spec_task_token = _SPEC_TASK_OBLIGATIONS.set(False)
     try:
         if resume is not None:
             from kernel_continuation_restart import execution_paths
@@ -12178,13 +11110,11 @@ def work(d, *, resume=None):
         _dependency_fact_on = dependency_fact_mode() == "on"
         from kernel_witness_execution import atom_checks, decomp_atoms_enabled, decoupled
 
-        _spec_obligations_on = _spec_obligations_enabled(os.environ)
         _route_witness_atoms = decomp_atoms_enabled()
         _decoupled_requested = decoupled()
-        _decoupled_ignored = _decoupled_requested and _spec_obligations_on
         _spec_witnesses_on = os.environ.get("STATEFRAME_SPEC_WITNESSES", "off").strip().lower() \
             in {"on", "1", "true"}
-        if _spec_obligations_on or _spec_witnesses_on:
+        if _spec_witnesses_on:
             from kernel_spec_obligations import applicable as spec_checks_applicable
             _spec_product_paths = (fileset.paths if multifile else
                                    (target.relative_to(root).as_posix(),) if target is not None else ())
@@ -12196,11 +11126,9 @@ def work(d, *, resume=None):
                 product_paths=_spec_product_paths, check_paths=_spec_check_paths,
                 runner_kind=d.get("runner_kind", "pytest"),
             )
-            _spec_obligations_on = _spec_obligations_on and _spec_task_applicable
             _spec_witnesses_on = _spec_witnesses_on and _spec_task_applicable
-        _witness_decoupled = _spec_witnesses_on and _decoupled_requested and not _decoupled_ignored
+        _witness_decoupled = _spec_witnesses_on and _decoupled_requested
         _done_deferral_on = os.environ.get("STATEFRAME_DONE_DEFERRAL", "off").strip().lower() == "on"
-        _SPEC_TASK_OBLIGATIONS.set(_spec_obligations_on)
         _spec_ledger = None
         _witness_state: dict[str, object] | None = None
         _witness_journal: _BlindWitnessRunJournal | None = None
@@ -12215,8 +11143,6 @@ def work(d, *, resume=None):
         _sweep_fixes_on = _sweep_fixes_enabled()
         _base_tools = work_record_tool_surface(
             _base_tools, intent_only=_host_closure_mode() == "on")
-        _base_tools = _spec_obligation_tool_surface(
-            _base_tools, enabled=_spec_obligations_on)
         if d.get("runner_kind") == "generic":
             _base_tools = [copy.deepcopy(tool) for tool in _base_tools]
             for tool in _base_tools:
@@ -13231,7 +12157,6 @@ def work(d, *, resume=None):
             step_limit=_budget.tool_attempt_limit,
             multi_file=multifile, edit_contract=_edit_contract, workspace=continuation_workspace, resume=resume,
             startup_schema_budget=_agent_tools.startup_schema_budget if _agent_tools is not None else None)
-        measurement.stateframe_spec_obligations_mode = "on" if _spec_obligations_on else "off"
         measurement._composed_dispatch_decoys = active_decoy_names
         # The done gate reads the task text to confirm task-named exports exist.
         measurement._issue_task_text = str(
@@ -14414,10 +13339,7 @@ def work(d, *, resume=None):
                 sys.modules["kernel_mutate_runtime"].rebind_after_checkpoint()
             except Exception as _error:  # noqa: BLE001 - a failed rebind must fall back to replay
                 _kernel_checkpoint.refuse_restored_setup(POC.parent, _error)
-        if _decoupled_ignored and not (_checkpoint_restored or resume is not None):
-            measurement.journal.emit(
-                "witness_decoupled_ignored", reason="spec obligations on", dispatch=False)
-        if _spec_obligations_on or _spec_witnesses_on:
+        if _spec_witnesses_on:
             try:
                 _spec_runtime = measurement
                 if (_spec_witnesses_on
@@ -14446,27 +13368,12 @@ def work(d, *, resume=None):
                     _spec_ledger = _spec_obligation_state(measurement)
                     if _spec_ledger is None and not _checkpoint_restored:
                         _spec_ledger = _initialize_spec_obligations(
-                            d, pathlib.Path(root), _spec_runtime, _decide2_provider,
-                            enabled=True)
+                            d, pathlib.Path(root), _spec_runtime, _decide2_provider)
                     elif _spec_ledger is None:
                         _journal_obligation_gate_error(
                             measurement.journal,
                             RuntimeError("restored checkpoint has no obligation ledger state"),
                         )
-                    if _spec_ledger is not None and _spec_obligations_on:
-                        _refresh_spec_obligations(
-                            d, pathlib.Path(root), bolt, measurement, frame_messages=(msgs,))
-                        _spec_gate_state = getattr(measurement, "_spec_obligation_gate_state", None)
-                        if not _spec_gate_state:
-                            from kernel_spec_done import gate_snapshot
-
-                            _spec_gate = gate_snapshot(
-                                _spec_ledger, {},
-                                measurement.journal if _checkpoint_restored or resume is not None else None,
-                            )
-                            measurement._spec_obligation_gate_state = {
-                                "marker": _spec_gate.marker, "refusals": _spec_gate.refusals,
-                            }
                     if _spec_witnesses_on and _spec_ledger is not None:
                         _witness_obligations = _spec_obligations_from_ledger(
                             _spec_ledger, getattr(measurement, "_spec_obligations_extracted", ()))
@@ -14477,7 +13384,7 @@ def work(d, *, resume=None):
                     if _witness_decoupled and not _witness_resuming:
                         _witness_state["starter_product_revision"] = _witness_starter_revision
                     if (_done_deferral_on and not _witness_resuming
-                            and not (_witness_decoupled or _spec_obligations_on)):
+                            and not _witness_decoupled):
                         _witness_state["hold_proactive_reds"] = True
                     try:
                         _witness_window = int(os.environ.get(
@@ -14490,8 +13397,7 @@ def work(d, *, resume=None):
                 _journal_obligation_gate_error(measurement.journal, _error)
                 if _spec_witnesses_on:
                     _witness_initialization_failed = True
-        if _spec_obligations_on or _spec_witnesses_on or hasattr(measurement, "_spec_obligation_done_gate_on"):
-            measurement._spec_obligation_done_gate_on = _spec_obligations_on
+        if _spec_witnesses_on:
             measurement._spec_witness_done_gate_on = _spec_witnesses_on and not _witness_decoupled
             measurement._blind_witness_initialization_failed = _witness_initialization_failed
         if os.environ.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off").strip().lower() == "on":
@@ -14646,12 +13552,6 @@ def work(d, *, resume=None):
                         visible_check=lambda state=_step_witness_state: _check_witness_repair_public(
                             measurement, state, pathlib.Path(root), fn, d),
                     )
-            if _spec_obligations_on and _spec_obligation_state(measurement) is not None:
-                try:
-                    _refresh_spec_obligations(
-                        d, pathlib.Path(root), bolt, measurement, frame_messages=(msgs,))
-                except Exception as _error:  # noqa: BLE001 - retain last verified frame on refresh failure
-                    _journal_obligation_gate_error(measurement.journal, _error)
             if os.environ.get("STATEFRAME_REQUIREMENT_RECHECK", "off").strip().lower() in {"clauses", "clauses_diff"}:
                 # First visible-green step after a product change queues the requirement check for solver requests.
                 from kernel_requirement_recheck import green_check as _requirement_green_check
@@ -15756,11 +14656,6 @@ def work(d, *, resume=None):
                     raise terminal from error
 
                 while True:
-                    if _spec_obligations_on:
-                        # RequestCapture is the allocator's request-local handoff for
-                        # linked_keep_first; the hint never changes the body by itself.
-                        _prepared.capture.linked_keep_first = tuple(
-                            getattr(measurement, "linked_keep_first", ()))
                     delivery_journal = None
                     original_journal_emit = None
                     if getattr(measurement, "viable_alternatives", None) is not None:
@@ -16104,13 +14999,6 @@ def work(d, *, resume=None):
                     if _edit_nturn_session is not None and _edit_nturn_session.pending:
                         _edit_nturn_session.request_started()
                         _edit_nturn_request_active = True
-                    _record_spec_response_nudge(
-                        measurement,
-                        enabled=_spec_obligations_on,
-                        ended_with_length=bool(getattr(
-                            _prepared.capture, "_spec_response_ended_length_without_tool", False)),
-                        has_tool_call=bool(calls),
-                    )
                     # STATEFRAME_LENGTH_CUT_TOOL_REFUSAL (default off): calls from a length-cut reply never run.
                     from kernel_length_cutoff import (
                         LENGTH_CUT_TOOL_REFUSAL_ACTION,
@@ -16465,8 +15353,6 @@ def work(d, *, resume=None):
                         )
                         _non_owner_menu_refusal = (
                             _unhandled_for_run
-                            or (_name == "obligations"
-                                and not spec_obligations_dispatchable(measurement))
                             or _bootstrap_refusal
                         )
                         if (_non_owner_menu_refusal or not request_menu_action_admissible(
@@ -17457,8 +16343,6 @@ def work(d, *, resume=None):
                         elif _name == "dependency_fact":
                             line = "dependency_fact"
                             tool_dependency_fact_args = dict(_args)
-                        elif _name == "obligations" and spec_obligations_dispatchable(measurement):
-                            line = "obligations"
                         elif (_name == "dispute_check"
                               and _runner_dispatchable(_name, runtime=measurement)):
                             line = "dispute_check"
@@ -18311,17 +17195,6 @@ def work(d, *, resume=None):
                     msgs.append(_tool_reply_for_call(msgs, tool_call_id, _legacy_grounding_feedback) if tool_call_id else
                                 {"role": "user", "content": _legacy_grounding_feedback})
                     continue
-            if line == "obligations":
-                _spec_result, _spec_outcome = _spec_obligation_action(
-                    _spec_obligation_state(measurement), _args)
-                _spec_reply = json.dumps(
-                    _spec_result, ensure_ascii=False, sort_keys=True, default=str)
-                bolt.receipt("obligation", "obligations", json.dumps(_args, sort_keys=True),
-                             _spec_outcome, detail=_spec_reply[:240])
-                measurement.observe(line, _spec_reply)
-                msgs.append(_tool_reply_for_call(msgs, tool_call_id, _spec_reply)
-                            if tool_call_id else {"role": "user", "content": _spec_reply})
-                continue
             if line in {"read_ticket", "dispute"}:
                 from kernel_tool_surface import tool_allowed as _tool_surface_allowed
                 if not _tool_surface_allowed(line, runtime=measurement):
@@ -18659,9 +17532,6 @@ def work(d, *, resume=None):
                                     _review_result = execute_packet(
                                         measurement, tool_probe_args.get("packet"),
                                         observation_probe_runner)
-                                    if _spec_obligations_on:
-                                        _feed_clause_review_spec(
-                                            _spec_obligation_state(measurement), _review_result)
                                 else:
                                     _review_result = assess_packet(
                                         measurement, tool_probe_args.get("assessment"))
@@ -19048,26 +17918,11 @@ def work(d, *, resume=None):
                             msgs, tool_call_id, observation, no_id_role="user",
                         ))
                         continue
-                    # Spec obligations replace only the legacy sentence checklist; the clause modes carry the
-                    # issue's own clauses and the model's diff, which obligations do not show.
-                    _spec_recheck_superseded = (
-                        _spec_obligations_on and _spec_model_extraction_succeeded(measurement)
-                        and os.environ.get("STATEFRAME_REQUIREMENT_RECHECK", "off").strip().lower()
-                        not in {"clauses", "clauses_diff"})
-                    if _spec_recheck_superseded:
-                        measurement.journal.emit(
-                            "requirement_recheck_superseded",
-                            producer="kernel_spec_obligations",
-                            superseded_by="spec_obligations",
-                            dispatch=False,
-                        )
-                        _recheck = None
-                    else:
-                        from kernel_requirement_recheck import closing_refusal as _requirement_recheck
-                        _recheck = _requirement_recheck(
-                            measurement, d, _remaining_budget_units(),
-                            root=pathlib.Path(root) if root is not None else None,
-                            initial_sources=locals().get("_initial_product_sources"))
+                    from kernel_requirement_recheck import closing_refusal as _requirement_recheck
+                    _recheck = _requirement_recheck(
+                        measurement, d, _remaining_budget_units(),
+                        root=pathlib.Path(root) if root is not None else None,
+                        initial_sources=locals().get("_initial_product_sources"))
                     if _jit_coverage_on:
                         _another_turn = (_remaining_budget_units() != 0
                                          and _budget.model_decisions_remaining != 0
@@ -19166,30 +18021,7 @@ def work(d, *, resume=None):
                             state=_witness_state,
                             witness_journal=_witness_journal,
                             audit_journal=measurement.journal,
-                            spec_context=(d, bolt) if _spec_obligations_on else None,
                         )
-                    _spec_done_ledger = _spec_obligation_state(measurement)
-                    if _spec_obligations_on and _spec_done_ledger is not None:
-                        _spec_done_allowed, _spec_done_detail = inworld_obligation_gate(
-                            d, (), (), spec_enabled=True,
-                            spec_ledger=_spec_done_ledger,
-                            spec_gate_state=getattr(
-                                measurement, "_spec_obligation_gate_state", None),
-                            journal=measurement.journal, runtime=measurement,
-                            witness_result=_witness_result,
-                        )
-                        if not _spec_done_allowed:
-                            observation = str(_spec_done_detail) + (
-                                "\n" + _jobs_stopped if _jobs_stopped else "")
-                            bolt.receipt(
-                                "done", line, "open spec obligations", "NEEDS_WORK",
-                                detail=observation,
-                            )
-                            measurement.observe(line, observation)
-                            msgs.append(_tool_reply_for_call(
-                                msgs, tool_call_id, observation, no_id_role="user",
-                            ))
-                            continue
                     if _spec_witnesses_on and not _witness_ok:
                         from kernel_reason_log import emit_refusal
 
@@ -19217,6 +18049,35 @@ def work(d, *, resume=None):
                         msgs.append(_tool_reply_for_call(
                             msgs, tool_call_id, observation, no_id_role="user",
                         ))
+                        continue
+                    # Skeptic audit: same reason as below, the submit path never reaches completion_decision.
+                    from kernel_v46_mechanism_wiring import done_submit_skeptic_finding
+                    _skeptic = done_submit_skeptic_finding(measurement, True)
+                    if _skeptic is not None:
+                        observation = (str(_skeptic.get("finding", "skeptic finding")) + "\nnext: "
+                                       + str(_skeptic.get("next_action", "run the failing check"))
+                                       + ("\n" + _jobs_stopped if _jobs_stopped else ""))
+                        bolt.receipt("done", line, "skeptic", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, observation, no_id_role="user"))
+                        continue
+                    # Backstop: the once-per-run refusal of a done that would submit with spec obligations open.
+                    # Model dones under done-is-submit end in request_submission below and never reach
+                    # completion_decision, so the backstop has to be asked here.
+                    from kernel_done_open_obligations import done_open_obligations_finding
+                    _open_obligations = done_open_obligations_finding(
+                        measurement, True,
+                        witness_receipts=(_witness_result.get("receipts", {})
+                                          if _witness_result is not None else None),
+                    )
+                    if _open_obligations is not None:
+                        observation = str(_open_obligations["finding"]) + (
+                            "\n" + _jobs_stopped if _jobs_stopped else "")
+                        bolt.receipt("done", line, "open obligations", "NEEDS_WORK", detail=observation)
+                        measurement.observe(line, observation)
+                        msgs.append(_tool_reply_for_call(
+                            msgs, tool_call_id, observation, no_id_role="user"))
                         continue
                     # STATEFRAME_IMPACTED_SUITE (default off): the first submit-bound done carries the finish
                     # ritual (touched-module import check + impacted receipt). Information only; never refuses.
@@ -19718,11 +18579,8 @@ def work(d, *, resume=None):
                         state=_witness_state,
                         witness_journal=_witness_journal,
                         audit_journal=measurement.journal,
-                        spec_context=(d, bolt) if _spec_obligations_on else None,
                     )
-                if ((interventions or _spec_obligations_on) and ok_finish
-                        and _should_run_spec_obligation_gate(
-                            information.feedback, enabled=_spec_obligations_on)):
+                if interventions and ok_finish and information.feedback != "FINAL_ONLY":
                     # E513: only IN-WORLD oracle ids are obligations the agent can
                     # observe; held-out f2p tests (absent by design in repair lanes)
                     # are graded by the E448 rerun + final grading, never by this gate.
@@ -19734,12 +18592,6 @@ def work(d, *, resume=None):
                         _inworld,
                         getattr(bolt, "_receipts", ()),
                         unit_plan=getattr(bolt, "unit_plan", None),
-                        spec_enabled=_spec_obligations_on,
-                        spec_ledger=_spec_obligation_state(measurement),
-                        spec_gate_state=getattr(measurement, "_spec_obligation_gate_state", None),
-                        journal=measurement.journal,
-                        runtime=measurement,
-                        witness_result=_witness_result,
                     )
                     if not _obligations_ok:
                         ok_finish = False
@@ -21247,9 +20099,6 @@ def work(d, *, resume=None):
                 from kernel_public_evidence import requested_check_targets
                 _test_selectors = (tuple(requested_check_targets(root, rest)) if rest else
                                    tuple(getattr(bolt, "f2p_ids", ())))
-                _spec_scope = (_spec_execution_scope(
-                    root, fn, rest, _test_selectors, multifile=multifile)
-                    if _spec_obligations_on else ())
                 from kernel_check_receipts import (
                     SETUP_FAILURE_PHASES,
                     check_failure_phases,
@@ -21464,12 +20313,6 @@ def work(d, *, resume=None):
                              run_test_result_class,
                              anchor=_anch, test_output=obs,
                              **({"failure_phases": _test_failure_phases} if _test_failure_phases else {}))
-                if _spec_obligations_on and getattr(bolt, "_receipts", None):
-                    _spec_receipt = bolt._receipts[-1]
-                    _spec_receipt["selector_scope"] = list(_spec_scope)
-                    _amend_spec_receipt = getattr(measurement, "amend_receipt", None)
-                    if callable(_amend_spec_receipt):
-                        _amend_spec_receipt(_spec_receipt)
                 if getattr(measurement, "structure_facts_mode", "off") == "on":
                     measurement.record_structure_test_facts(
                         obs, preferred_paths=(str(d.get("rel", "")),))
@@ -23315,7 +22158,6 @@ def work(d, *, resume=None):
                             error_type=type(_terminal_fact_error).__name__,
                         )
         finally:
-            _SPEC_TASK_OBLIGATIONS.reset(_spec_task_token)
             if continuation_workspace is None:
                 shutil.rmtree(sbox, ignore_errors=True)
             else:

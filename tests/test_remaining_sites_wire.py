@@ -44,7 +44,6 @@ def test_current_green_panel_reaches_the_scripted_provider(tmp_path):
         "STATEFRAME_AUTO_VERIFY": "on",
         "STATEFRAME_DESIGN_CALL": "off",
         "STATEFRAME_REQUIREMENT_RECHECK": "off",
-        "STATEFRAME_SPEC_OBLIGATIONS": "off",
         "STATEFRAME_SPEC_WITNESSES": "off",
         "STATEFRAME_AUTHORED_WITNESS": "off",
         "STATEFRAME_GAPS_WITNESSES": "off",

@@ -460,7 +460,7 @@ def test_native_whole_task_uses_hero_reserve_only_when_negotiable(tmp_path, mode
         PYTHONPATH=str(ROOT / "src"), STATEFRAME_HOME=isolated_stateframe_home(),
         STATEFRAME_CONTEXT_TOKENS=str(window), STATEFRAME_WORKING_SET_ALLOCATOR="on",
         STATEFRAME_HERO_SOURCE_EVIDENCE="on",
-        STATEFRAME_SPEC_OBLIGATIONS="off", STATEFRAME_SPEC_WITNESSES="off",
+        STATEFRAME_SPEC_WITNESSES="off",
     )
     if mode == "explicit-prompt":
         environment["STATEFRAME_PROMPT_BUDGET"] = "28512"

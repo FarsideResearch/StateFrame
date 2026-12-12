@@ -138,6 +138,7 @@ def test_shell_done_without_check_is_refused_before_success(tmp_path):
                                   "steps": [
                                       {"tool": "read", "arguments": {"path": "app.sh"}},
                                       {"tool": "done", "arguments": {"summary": "Check passed."}},
+                                      {"tool": "done", "arguments": {"summary": "Check passed."}},
                                       {"tool": "str_replace", "arguments": {
                                           "path": "app.sh", "old_str": "VALUE=bad",
                                           "new_str": "VALUE=good"}},
@@ -149,7 +150,20 @@ def test_shell_done_without_check_is_refused_before_success(tmp_path):
 
     _assert_red_green(case, "app.sh", "VALUE=good")
     case.assert_reply("RESULT_NEEDS_WORK")
-    case.assert_reply("no check has passed on the current revision")
+    # The first claim conflicts with the red check. The second must still
+    # be refused on the unchanged source after that one-time veto is spent.
+    assert case.summary["provider_sends"] == len(case.requests) == 6
+    for request, reason in zip(case.requests[2:4], (
+        "completion claim conflicts with a recorded red check",
+        "NEEDS_WORK PUBLIC_CHANGE_OUTSTANDING: No files changed.",
+    ), strict=True):
+        messages = request["messages"]
+        attempt = next(message for message in reversed(messages) if message["role"] == "assistant")
+        call, = attempt["tool_calls"]
+        assert call["function"]["name"] == "done"
+        reply, = (message for message in messages
+                  if message["role"] == "tool" and message["tool_call_id"] == call["id"])
+        assert reason in reply["content"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

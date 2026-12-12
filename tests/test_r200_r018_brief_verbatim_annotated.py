@@ -13,13 +13,24 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
-from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
-from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
+from fixtures.process_signals import (
+    record_identity,
+    signal_run_owned,
+    signal_run_verified,
+)
+from test_r200_f038_committing_architecture_plan import (
+    PUBLIC_RELEASE,
+    _assert_wire_equal,
+    _wire,
+)
+from test_r200_f060_read_only_view import _shared_profile
+from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
+
+from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "29765b39820fd39800fd7292f52fb5bcb81e6069"
@@ -62,7 +73,8 @@ def test_historical_profile_preserves_the_release_settings_and_current_default(t
 
 
 def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
-              route_escalation=False, forced_route_requalification=False, profile_tree=None):
+              route_escalation=False, forced_route_requalification=False, profile_tree=None,
+              compatible_profile=None):
     from _hero_profile import worker_profile
 
     work.mkdir()
@@ -84,6 +96,12 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     waiting, release = threading.Event(), threading.Event()
     raw_requests = []
     profile = worker_profile(tree, reference=profile_tree)
+    if compatible_profile is not None:
+        compatible = json.loads(compatible_profile.read_bytes())
+        if "STATEFRAME_HERO_SOURCE_EVIDENCE" in profile["switches"]:
+            compatible["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"] = (
+                profile["switches"]["STATEFRAME_HERO_SOURCE_EVIDENCE"])
+        profile = compatible
     if route_escalation:
         profile["switches"]["STATEFRAME_ROUTING_SCHEMA"] = "2"
     profile_path = work / "profile.json"
@@ -167,7 +185,7 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     if switch is not None:
         environment[SWITCH] = switch
     command = [sys.executable, "-c", _LAUNCH]
-    options = dict(cwd=work, env=environment, text=True)
+    options = {"cwd": work, "env": environment, "text": True}
     run_args = [
         "run", "--repo", str(repo), "--task", brief, "--endpoint", endpoint,
         "--model", "scripted", "--run-dir", str(run), "--test-python", sys.executable,
@@ -181,7 +199,7 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     process = None
     try:
         if resume is None:
-            finished = subprocess.run(command + run_args, **options, capture_output=True,
+            finished = subprocess.run(command + run_args, **options, capture_output=True, check=False,
                                       timeout=scaled(600))
         else:
             process = subprocess.Popen(command + run_args, **options, stdout=subprocess.PIPE,
@@ -202,7 +220,7 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
             process.communicate(timeout=scaled(60))
             finished = subprocess.run(
                 command + ["resume", str(run), "--endpoint", endpoint, "--quiet", "--keep-checkpoints"],
-                **options, capture_output=True, timeout=scaled(600),
+                **options, capture_output=True, check=False, timeout=scaled(600),
             )
         assert finished.returncode == 0, finished.stdout + finished.stderr
         if resume is not None:
@@ -242,6 +260,49 @@ def _requests(tree, work, switch, *, brief=BRIEF, entry=True, resume=None,
     return raw_requests
 
 
+def _compare_disabled_requests(tmp_path, tmp_path_factory, switches, **scenario):
+    historical = pinned_tree(BASE, tmp_path_factory)
+    public = pinned_tree(PUBLIC_RELEASE, tmp_path_factory)
+    shared = _shared_profile(historical, public, tmp_path / "shared-profile.json")
+    task = scenario.get("brief", BRIEF)
+    released_switch = "on" if switches == ("on",) else None
+    requests = {}
+    for label, tree, switch, profile in (
+        ("historical", historical, None, None),
+        ("historical-shared", historical, None, shared),
+        ("public", public, released_switch, shared),
+        *((switch or "unset", ROOT, switch, shared) for switch in switches),
+    ):
+        work = tmp_path / label
+        raw = _requests(tree, work, switch, profile_tree=historical if profile else None,
+                        compatible_profile=profile, **scenario)
+        run = work / "run"
+        reconstructed = raw if scenario.get("resume") is None else raw[:2] + raw[3:]
+        _assert_wire_equal(reconstructed, _wire(run), step=f"{label} archived wire")
+        assert all(b"Annotated example" not in body for body in raw)
+        summary = json.loads((run / "summary.json").read_bytes())
+        assert summary["succeeded"] and summary["artifact"] == "saved", summary
+        assert summary["tests_before"]["passed"] is False and summary["tests_after"]["passed"] is True
+        assert summary["files_changed"] == ["shop/pricing.py"], summary
+        assert "+    return round(price * (100 - percent) / 100, 2)" in (run / "final.diff").read_text()
+        if scenario.get("route_escalation"):
+            assert json.loads(raw[0])["model"] == "reader"
+            forced = json.loads(raw[1])
+            assert forced["model"] == "editor"
+            assert any("A previous step proposed these changes against revision" in
+                       (row.get("content") or "") for row in forced["messages"])
+            if not scenario.get("forced_route_requalification"):
+                events = measurement_events(run)
+                assert sum(event.get("kind") == "route_proposal_preserved" for event in events) == 1
+        requests[label] = raw
+    _assert_wire_equal(requests["historical"], requests["historical-shared"], step="0.9.9 original/shared profile")
+    expected = [expected_current_request(body, task) for body in requests["public"]]
+    for switch in switches:
+        _assert_wire_equal(expected, requests[switch or "unset"], step=f"0.12.8/current {switch or 'unset'}")
+    if switches == (None, "off"):
+        _assert_wire_equal(requests["unset"], requests["off"], step="current unset/explicit off")
+
+
 def _assert_forced_route_annotation(requests):
     forced = json.loads(requests[1])
     assert forced["model"] == "editor"
@@ -274,25 +335,11 @@ def test_r018_brief_verbatim_annotated_off_request_bytes_match_pinned_099(
     tmp_path, tmp_path_factory, entry, resume, brief, switches,
     route_escalation, forced_route_requalification,
 ):
-    baseline = pinned_tree(BASE, tmp_path_factory)
-    expected = _requests(
-        baseline, tmp_path / "base", None, brief=brief, entry=entry, resume=resume,
+    _compare_disabled_requests(
+        tmp_path, tmp_path_factory, switches, brief=brief, entry=entry, resume=resume,
         route_escalation=route_escalation,
         forced_route_requalification=forced_route_requalification,
     )
-    if forced_route_requalification:
-        assert json.loads(expected[0])["model"] == "reader"
-        forced = json.loads(expected[1])
-        assert forced["model"] == "editor"
-        assert any("A previous step proposed these changes against revision" in
-                   (row.get("content") or "") for row in forced["messages"])
-    for switch in switches:
-        actual = _requests(ROOT, tmp_path / (switch or "unset"), switch,
-                           brief=brief, entry=entry, resume=resume,
-                           route_escalation=route_escalation,
-                           forced_route_requalification=forced_route_requalification,
-                           profile_tree=baseline)
-        assert actual == expected
 
 
 def test_r018_brief_verbatim_annotated_switch_defaults_off(monkeypatch):
@@ -403,18 +450,7 @@ def test_r018_brief_verbatim_annotated_accepts_customer_slug_binding():
 def test_r018_brief_verbatim_annotated_routed_edit_requalification_matches_pinned_099(
     tmp_path, tmp_path_factory,
 ):
-    baseline = pinned_tree(BASE, tmp_path_factory)
-    expected = _requests(baseline, tmp_path / "base-routed", None, route_escalation=True)
-    actual = _requests(ROOT, tmp_path / "off-routed", "off", route_escalation=True,
-                       profile_tree=baseline)
-    assert json.loads(expected[0])["model"] == "reader"
-    assert json.loads(expected[1])["model"] == "editor"
-    assert any("A previous step proposed these changes against revision" in
-               (row.get("content") or "") for row in json.loads(expected[1])["messages"])
-    assert actual == expected
-    for work in (tmp_path / "base-routed", tmp_path / "off-routed"):
-        events = measurement_events(work / "run")
-        assert sum(event.get("kind") == "route_proposal_preserved" for event in events) == 1
+    _compare_disabled_requests(tmp_path, tmp_path_factory, ("off",), route_escalation=True)
 
 
 @pytest.mark.host_sandbox

@@ -2007,7 +2007,9 @@ def attach_typed_state(
     if report_rows:
         # Optional derived data goes to the volatile tail after evidence fitting.
         result["report_denominators"] = report_rows
-    result.pop("open_edit_site", None)
+    # With no next site, keep the anchor the inventory was planned from. Dropping
+    # it lets a later _next_sites (allocation validation, floor replan) fall
+    # through to an older ledger read and find a site the plan never had.
     site = typed_state.get("next_site")
     if isinstance(site, Mapping):
         result["open_edit_site"] = copy.deepcopy(dict(site))
@@ -3188,14 +3190,6 @@ def assemble_framefit5_request(
         micrograph_fact = "micrograph: " + canonical_bytes(
             wire.projection()).decode("utf-8")
     result = finalize_frame_only_wire_order(result, micrograph_fact=micrograph_fact)
-    opportunity = getattr(runtime, "_plan_observation", None)
-    if opportunity is not None and opportunity.offering:
-        panel = opportunity.panel()
-        if (_PLAN_OBSERVATION_PREFIX + panel in str(result[-1].get("content"))
-                and (opportunity.current_result(runtime, result) != opportunity.result_hash
-                     or getattr(getattr(runtime, "_active_capture", None),
-                                "_capacity_retry_limits", None) is not None)):
-            result = plan_observation_tail(result, panel, add=False)
     if not allocator_on and frame_request_allocation is not None:
         from kernel_request_source_window import project_model_source_messages
 
@@ -4174,41 +4168,6 @@ def _attach_arithmetic_units(messages, runtime, owner_presentation, source_plan,
                     replay_advisory=replay_advisory())
     if content is not None:
         tail["content"] = content
-_PLAN_OBSERVATION_PREFIX = "\n\n[Architecture observation] "
-
-
-def plan_observation_tail(messages: Sequence[dict], line: str, *, add: bool) -> list[dict]:
-    """Edit only the canonical tail, preserving all existing text and exchange bytes."""
-    result = copy.deepcopy(list(messages))
-    if not result or not _is_volatile_tail_message(result[-1]):
-        return result
-    tail = result[-1]
-    payload = _split_volatile_tail_content(tail["content"])
-    payload, greenfacts = _split_host_greenfact(payload)
-    if payload is not None and not isinstance(payload, str):
-        return result
-    block = _PLAN_OBSERVATION_PREFIX + line
-    content = tail["content"]
-    if not add:
-        tail["content"] = content.replace(block, "")
-    elif block not in content:
-        position = len(content) - (len(greenfacts))
-        tail["content"] = content[:position] + block + content[position:]
-    return result
-
-
-def plan_observation_wire_panel(body: Mapping[str, object], line: str) -> tuple[int, dict]:
-    """Erase the exact host panel for an equality check, including final cache layout."""
-    from kernel_cache_layout_view import semantic_messages
-
-    result = copy.deepcopy(dict(body))
-    messages = semantic_messages(result["messages"])
-    content = messages[-1].get("content") if messages else None
-    count = (content.count(_PLAN_OBSERVATION_PREFIX + line)
-             if messages and _is_volatile_tail_message(messages[-1])
-             and isinstance(content, str) else 0)
-    result["messages"] = plan_observation_tail(messages, line, add=False)
-    return count, result
 
 
 def _fit_migration_site_partition(messages, runtime, owner_contract, sources, allocation):
@@ -5227,10 +5186,9 @@ def _refresh_framefit5_sources(
 
     if isinstance(action_context, dict) and frame_request_allocation is None:
         action_context["framefit5"] = copy.deepcopy(current_frame)
+        # No next site: keep the planning anchor so the inventory stays stable.
         if isinstance(next_site, Mapping):
             action_context["open_edit_site"] = copy.deepcopy(dict(next_site))
-        else:
-            action_context.pop("open_edit_site", None)
 
 
 def _validated_exchange_and_volatile_tail(
