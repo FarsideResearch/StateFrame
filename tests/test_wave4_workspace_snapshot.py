@@ -477,6 +477,98 @@ def test_before_first_consumer_mutation_uses_eager_facts(original, tmp_path, act
     assert budget.artifact_revision(runtime) == budget._digest({"files": budget._artifact_files(runtime, root)})
 
 
+@pytest.fixture
+def coarse_clock(monkeypatch):
+    # A whole materialization and the next write fit in one filesystem tick.
+    stamp = snapshot._stamp
+
+    def same_tick(info):
+        saved = stamp(info)
+        return (*saved[:4], 1234567890, 1234567890, *saved[6:])
+
+    monkeypatch.setattr(snapshot, "_stamp", same_tick)
+    monkeypatch.setattr(workcopy, "_stamp", same_tick)
+
+
+@pytest.mark.parametrize(("relative", "replacement"), [
+    ("tests/test_app.py", b"assert None\n"),
+    ("app.py", b"VALUE = 2\r\n"),
+    (".visible-to-notices", b"two\n"),
+])
+def test_same_tick_write_revokes_generation(original, tmp_path, coarse_clock, relative, replacement):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = _worker(work, tmp_path / "worker", admitted=True)
+    first = snapshot.startup_observation(root, "artifact")
+    assert first is not None
+    file = root / relative
+    before = file.read_bytes()
+    assert replacement != before and len(replacement) == len(before)
+    file.write_bytes(replacement)
+    assert snapshot._stamp(file.stat()) == first.stamps[relative]
+    assert not first.validate_for_use("artifact")
+    assert snapshot.startup_observation(root, "binding") is None
+
+
+def test_same_tick_public_overlay_supersedes_copy_digest(original, tmp_path, coarse_clock):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = tmp_path / "worker"
+    root.mkdir()
+    context = snapshot.materialize_worker(work.snapshot, root, None, {})
+    assert context is not None
+    relative = "tests/test_app.py"
+    effective = b"assert True \n"
+    (root / relative).write_bytes(effective)
+    assert snapshot._stamp((root / relative).stat()) == context.copied[relative][1]
+    snapshot.finalize_worker(context, (relative,))
+    observed = snapshot.startup_observation(root, "binding")
+    assert observed is not None
+    assert observed.files[relative] == hashlib.sha256(effective).hexdigest()
+
+
+@pytest.mark.parametrize("limit", ["_MAX_RECHECK_BYTES", "_MAX_RECHECK_FILES"])
+def test_same_tick_recheck_over_budget_uses_eager_facts(original, tmp_path, coarse_clock, monkeypatch, limit):
+    monkeypatch.setattr(snapshot, limit, 1)
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = _worker(work, tmp_path / "worker", admitted=True)
+    assert snapshot.startup_observation(root, "binding") is None
+
+
+def test_recheck_reads_only_newest_tick_and_revokes_on_error(original, tmp_path, monkeypatch):
+    work = _create(original, tmp_path / "run", admitted=True)
+    root = tmp_path / "worker"
+    root.mkdir()
+    context = snapshot.materialize_worker(work.snapshot, root, None, {})
+    assert context is not None
+    latest = root / "overlay"
+    latest.write_bytes(b"abc")
+    inode = latest.stat().st_ino
+    tick = max(value[5] for value in snapshot._inventory(root).values()) + 1
+    stamp = snapshot._stamp
+
+    def distinct_tick(info):
+        saved = stamp(info)
+        return (*saved[:5], tick, *saved[6:]) if info.st_ino == inode else saved
+
+    monkeypatch.setattr(snapshot, "_stamp", distinct_tick)
+    snapshot.finalize_worker(context, ("overlay",))
+    reads = []
+    original_digest = snapshot._observed_digest
+
+    def measured_digest(path, signature):
+        reads.append(path)
+        if len(reads) > 1:
+            raise PermissionError("became unreadable")
+        return original_digest(path, signature)
+
+    monkeypatch.setattr(snapshot, "_observed_digest", measured_digest)
+    observed = snapshot.startup_observation(root, "artifact")
+    assert observed is not None and reads == [latest]
+    assert not observed.validate_for_use("artifact")
+    assert reads == [latest, latest]
+    assert snapshot.startup_observation(root, "artifact") is None
+    assert reads == [latest, latest]
+
+
 @pytest.mark.parametrize("consumer", ["binding", "view", "artifact"])
 def test_workspace_consumers_recheck_files_changed_after_admission(original, tmp_path, monkeypatch, consumer):
     work = _create(original, tmp_path / "run", admitted=True)

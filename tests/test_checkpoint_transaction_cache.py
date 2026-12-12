@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import signal
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from fixtures.process_signals import record_identity, signal_run_verified
@@ -25,6 +27,7 @@ def staged_pool_file(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint, "_SECRETS", [])
     monkeypatch.setattr(checkpoint, "_SECRET_GENERATION", 0)
     monkeypatch.setattr(checkpoint, "_VERIFIED_POOL_IDENTITIES", set())
+    monkeypatch.setattr(checkpoint, "_STABLE_POOL_IDENTITIES", set(), raising=False)
     monkeypatch.setattr(checkpoint, "_POOL_KNOWN", {})
     monkeypatch.setattr(checkpoint, "_SAVE", {
         "artifact_root": artifacts, "pool_root": root / checkpoint.POOL_DIR,
@@ -105,6 +108,64 @@ def test_published_pool_mutation_invalidates_transferred_verification(staged_poo
 
     with pytest.raises(checkpoint.CheckpointError, match="pooled file changed"):
         checkpoint._capture_snapshot_file(source, target, known=identity, new_pool_files=[])
+
+
+@pytest.mark.parametrize("use", ["capture", "existing", "direct"])
+def test_recent_pool_identity_requires_matching_bytes(staged_pool_file, monkeypatch, use):
+    root, pending, source, target, staged, identity = staged_pool_file
+    mode = staged.stat().st_mode & 0o777
+    staged.chmod(0o600)
+    with staged.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as view:
+        # An already dirty shared page can change bytes without advancing either clock.
+        view[:] = source.read_bytes()
+        staged.chmod(mode)
+        checkpoint._publish_staged_artifacts(root, pending)
+        assert _cached(target, identity)
+        assert target.read_bytes() == source.read_bytes()
+        view[:] = b'{"value":"evil"}'
+        assert target.read_bytes() != source.read_bytes()
+        if use == "existing":
+            # Simulate the next lookup occurring after the ambiguity window.
+            monkeypatch.setattr(checkpoint, "_RACY_WINDOW_NS", 0)
+        with pytest.raises(checkpoint.CheckpointError, match="pooled file changed"):
+            if use == "direct":
+                checkpoint._check_snapshot_file(target, digest_hint=identity[1])
+            else:
+                known = identity if use == "capture" else None
+                checkpoint._capture_snapshot_file(source, target, known=known, new_pool_files=[])
+        assert not _cached(target, identity)
+
+
+def test_recent_source_identity_requires_matching_bytes(staged_pool_file):
+    root, pending, source, target, _staged, identity = staged_pool_file
+    checkpoint._publish_staged_artifacts(root, pending)
+    with source.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as view:
+        view[:] = target.read_bytes()
+        assert checkpoint._check_snapshot_file(source, force_scan=True) == identity
+        view[:] = b'{"value":"evil"}'
+        assert source.read_bytes() != target.read_bytes()
+        with pytest.raises(checkpoint.CheckpointError, match="pooled file changed"):
+            checkpoint._capture_snapshot_file(source, target, known=identity, new_pool_files=[])
+        assert not _cached(source, identity)
+
+
+def test_pool_identity_needs_one_clean_read_after_window(staged_pool_file, monkeypatch):
+    root, pending, source, target, _staged, identity = staged_pool_file
+    checkpoint._publish_staged_artifacts(root, pending)
+    hashes = []
+    original = checkpoint.hashlib.sha256
+
+    def observe(*args, **kwargs):
+        digest = original(*args, **kwargs)
+        hashes.append(digest)
+        return digest
+
+    monkeypatch.setattr(checkpoint, "hashlib", SimpleNamespace(sha256=observe))
+    monkeypatch.setattr(checkpoint, "_RACY_WINDOW_NS", 0)
+    for _ in range(2):
+        assert checkpoint._capture_snapshot_file(
+            source, target, known=identity, new_pool_files=[])[0] == identity
+    assert [digest.hexdigest() for digest in hashes] == [identity[1], identity[1]]
 
 
 def test_staged_capture_refuses_pool_file_linked_to_live_source(staged_pool_file):

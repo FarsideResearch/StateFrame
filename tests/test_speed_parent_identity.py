@@ -392,3 +392,114 @@ def test_comparison_retries_when_generation_changes_mid_scan(tmp_path, monkeypat
     assert result == (True, runtime.binding()["product_revision"], "product_file_digests_differ_from_parent")
     assert green_lock.product_revision_change_from_parent(runtime) == result
     assert scans == [0, 1]
+
+
+def _freeze_file_identity(target, monkeypatch):
+    import os
+    import time
+
+    saved = target.lstat()
+    real_stat = os.lstat
+
+    def same_stamp(path, *args, **kwargs):
+        return saved if str(path) == str(target) else real_stat(path, *args, **kwargs)
+
+    clock = SimpleNamespace(now=max(saved.st_mtime_ns, saved.st_ctime_ns) + 1)
+    monkeypatch.setattr(os, "lstat", same_stamp)
+    monkeypatch.setattr(time, "time_ns", lambda: clock.now)
+    return clock
+
+
+@pytest.mark.parametrize("settles", [False, True])
+def test_warm_parent_rechecks_same_stamp_at_external_boundary(tmp_path, monkeypatch, settles):
+    source = tmp_path / "one.py"
+    source.write_bytes(b"VALUE = 1\n")
+    clock = _freeze_file_identity(source, monkeypatch)
+    monkeypatch.setenv("STATEFRAME_HOST_STEP_BUDGET2_CACHE", "on")
+    runtime = _runtime(tmp_path, ["one.py"])
+    scan = green_lock._workspace_product_file_digests
+    scans = []
+
+    def measured(runtime, paths):
+        scans.append(tuple(paths))
+        return scan(runtime, paths)
+
+    monkeypatch.setattr(green_lock, "_workspace_product_file_digests", measured)
+    for _ in range(2):
+        assert green_lock.product_parent_proven_unchanged(runtime)
+    before = runtime.current_view("external")
+    assert runtime.current_view() is before
+    binding_epoch = runtime._binding_epoch
+    source.write_bytes(b"VALUE = 2\n")
+    if settles:
+        clock.now += kernel_file_digest_memo.RACY_NS + 1
+    after = runtime.current_view("external")
+    assert after.mutation_epoch == before.mutation_epoch + 1
+    assert after.product_files["one.py"] == "sha256:" + hashlib.sha256(b"VALUE = 2\n").hexdigest()
+    assert runtime._binding_epoch == binding_epoch
+    for _ in range(2):
+        assert not green_lock.product_parent_proven_unchanged(runtime)
+    assert scans == [("one.py",)] * 2
+
+
+def test_warm_view_rechecks_same_stamp_harness_after_clock_rollback(tmp_path, monkeypatch):
+    import kernel_live_projection as projection
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    target = tests / "test_app.py"
+    target.write_bytes(b"assert True\n")
+    clock = _freeze_file_identity(target, monkeypatch)
+    clock.now += kernel_file_digest_memo.RACY_NS + 1
+    store = WorkspaceViewStore(tmp_path, "test-environment")
+    initial = store.current_view()
+    calls = Counter()
+    walk = projection._workspace_entries
+    read = Path.read_bytes
+
+    def measured_walk(path):
+        calls["walk"] += 1
+        return walk(path)
+
+    def measured_read(path):
+        if path == target:
+            calls["read"] += 1
+        return read(path)
+
+    monkeypatch.setattr(projection, "_workspace_entries", measured_walk)
+    monkeypatch.setattr(Path, "read_bytes", measured_read)
+    assert store.current_view("external") is initial
+    assert store.current_view("external") is initial
+    assert calls == {"walk": 1}
+    clock.now -= kernel_file_digest_memo.RACY_NS + 1
+    target.write_bytes(b"assert None\n")
+    changed = store.current_view("test")
+    assert changed.test_harness_revision != initial.test_harness_revision
+    assert changed.product_revision == initial.product_revision
+    assert changed.mutation_epoch == initial.mutation_epoch + 1
+    assert calls["walk"] == 3
+    assert store.current_view() is changed
+    assert store.current_view("external") is changed
+    assert calls["walk"] == 4
+
+
+def test_failed_same_stamp_recheck_invalidates_warm_view(tmp_path, monkeypatch):
+    import kernel_live_projection as projection
+
+    target = tmp_path / "one.py"
+    target.write_bytes(b"old")
+    _freeze_file_identity(target, monkeypatch)
+    store = WorkspaceViewStore(tmp_path, "test-environment")
+    initial = store.current_view()
+    target.write_bytes(b"new")
+
+    def unavailable(_path):
+        raise PermissionError("unreadable at boundary")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "_file_value", unavailable)
+        with pytest.raises(PermissionError, match="unreadable at boundary"):
+            store.current_view("external")
+    recovered = store.current_view()
+    assert recovered.mutation_epoch == initial.mutation_epoch + 1
+    assert recovered.product_files["one.py"] == "sha256:" + hashlib.sha256(b"new").hexdigest()

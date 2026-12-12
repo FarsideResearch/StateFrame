@@ -437,7 +437,9 @@ _OWN_MODULE = __name__
 _SECRETS: list[bytes] = []
 _SECRET_CHECKPOINT_ERROR = "a registered secret would be written into the checkpoint"
 _SECRET_GENERATION = 0
-_VERIFIED_POOL_IDENTITIES: set[tuple[int, int, int, int, int, int, str]] = set()
+_PoolIdentity = tuple[int, int, int, int, int, int, str]
+_VERIFIED_POOL_IDENTITIES: set[_PoolIdentity] = set()
+_STABLE_POOL_IDENTITIES: set[_PoolIdentity] = set()
 LEGACY_DIRECT_ENGINE_ENV = "STATEFRAME_CHECKPOINT_LEGACY_DIRECT_ENGINE"
 _HOME_IDENTITY_UNSET = object()
 _RUNNER_HOME_IDENTITY_CONFIGURED = False
@@ -555,6 +557,7 @@ def register_secret(value: str | bytes) -> None:
     if added:
         _SECRET_GENERATION += 1
         _VERIFIED_POOL_IDENTITIES.clear()
+        _STABLE_POOL_IDENTITIES.clear()
 
 
 # Structural bundle traversal keeps its own parse budget. The lexical byte
@@ -625,7 +628,7 @@ def _register_legacy_home_secret() -> None:
 
 
 def _snapshot_file_cache_key(info: os.stat_result, generation: int, digest: str
-                             ) -> tuple[int, int, int, int, int, int, str]:
+                             ) -> _PoolIdentity:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
             generation, digest)
 
@@ -744,11 +747,25 @@ def _check_snapshot_file(path: Path, *, digest_hint: str | None = None,
         raise _StateFileSecretError(_SECRET_CHECKPOINT_ERROR)
 
     generation = _SECRET_GENERATION
-    if digest_hint and cache_verified and not force_scan:
-        cached = _snapshot_file_cache_key(before, generation, digest_hint)
-        if cached in _VERIFIED_POOL_IDENTITIES:
-            return before.st_size, digest_hint
+    return _verify_snapshot_bytes(path, before, generation, digest_hint,
+                                  cache_verified=cache_verified, force_scan=force_scan)
 
+
+def _verify_snapshot_bytes(path: Path, before: os.stat_result, generation: int,
+                           digest_hint: str | None, *, cache_verified: bool = True,
+                           force_scan: bool = False) -> tuple[int, str]:
+    # A scan can share a coarse clock tick with a later rewrite. Time passing alone does
+    # not make it trustworthy. Match the scanned digest once outside the window first.
+    recheck = False
+    if digest_hint and cache_verified:
+        key = _snapshot_file_cache_key(before, generation, digest_hint)
+        if not force_scan and key in _VERIFIED_POOL_IDENTITIES:
+            if key in _STABLE_POOL_IDENTITIES:
+                return before.st_size, digest_hint
+            recheck = True
+        _VERIFIED_POOL_IDENTITIES.discard(key)
+        _STABLE_POOL_IDENTITIES.discard(key)
+    started = time.time_ns()
     descriptor = None
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -766,11 +783,13 @@ def _check_snapshot_file(path: Path, *, digest_hint: str | None = None,
             block = os.read(descriptor, 1 << 20)
             if not block:
                 break
-            tail = _check_registered_secrets(
-                block, tail, final=False, failure_type=_StateFileSecretError)
+            if not recheck:
+                tail = _check_registered_secrets(
+                    block, tail, final=False, failure_type=_StateFileSecretError)
             digest.update(block)
             _writer_progress()
-        _check_registered_secrets(b"", tail, failure_type=_StateFileSecretError)
+        if not recheck:
+            _check_registered_secrets(b"", tail, failure_type=_StateFileSecretError)
         after = os.fstat(descriptor)
         if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
                 opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns):
@@ -781,8 +800,11 @@ def _check_snapshot_file(path: Path, *, digest_hint: str | None = None,
         if _snapshot_file_cache_key(os.lstat(path), generation, value) != (
                 _snapshot_file_cache_key(opened, generation, value)):
             raise CheckpointError("run file changed during checkpoint capture")
-        if cache_verified:
-            _VERIFIED_POOL_IDENTITIES.add(_snapshot_file_cache_key(opened, generation, value))
+        if cache_verified and generation == _SECRET_GENERATION:
+            key = _snapshot_file_cache_key(opened, generation, value)
+            _VERIFIED_POOL_IDENTITIES.add(key)
+            if max(opened.st_mtime_ns, opened.st_ctime_ns) < started - _RACY_WINDOW_NS:
+                _STABLE_POOL_IDENTITIES.add(key)
         return opened.st_size, value
     except OSError as error:
         raise CheckpointError("run file could not be scanned for registered secrets") from error
@@ -2561,7 +2583,10 @@ def _capture_snapshot_file(
                 and target_info.st_size == known[0]
                 and (target_info.st_dev, target_info.st_ino)
                 != (source_info.st_dev, source_info.st_ino)):
-            return known, False
+            _verify_snapshot_bytes(source, source_info, generation, known[1])
+            _verify_snapshot_bytes(target, target_info, generation, known[1])
+            if generation == _SECRET_GENERATION:
+                return known, False
 
     staged_target = None
     artifact_root = _SAVE.get("artifact_root")
@@ -2655,11 +2680,9 @@ def _capture_snapshot_file(
         if new_pool_files is not None and current_target is not None and stat.S_ISREG(
                 current_target.st_mode):
             expected_digest = known[1] if known is not None else identity[1]
-            if (_snapshot_file_cache_key(current_target, _SECRET_GENERATION, expected_digest)
-                    not in _VERIFIED_POOL_IDENTITIES):
-                target_identity = _check_snapshot_file(target, digest_hint=expected_digest)
-                if known is not None and target_identity != known:
-                    raise CheckpointError("pooled file identity changed during checkpoint capture")
+            target_identity = _check_snapshot_file(target, digest_hint=expected_digest)
+            if known is not None and target_identity != known:
+                raise CheckpointError("pooled file identity changed during checkpoint capture")
         target_shares_source = (
             current_target is not None
             and (current_target.st_dev, current_target.st_ino)
@@ -2686,10 +2709,10 @@ def _capture_snapshot_file(
         if new_pool_files is not None and scan_generation == _SECRET_GENERATION:
             _VERIFIED_POOL_IDENTITIES.add(
                 _snapshot_file_cache_key(source_info, scan_generation, identity[1]))
-            verified_target = capture_target if replace_target else target
-            target_after_publish = os.lstat(verified_target)
-            _VERIFIED_POOL_IDENTITIES.add(
-                _snapshot_file_cache_key(target_after_publish, scan_generation, identity[1]))
+            if replace_target:
+                target_after_publish = os.lstat(capture_target)
+                _VERIFIED_POOL_IDENTITIES.add(
+                    _snapshot_file_cache_key(target_after_publish, scan_generation, identity[1]))
         return identity, cloned
     except OSError as error:
         raise CheckpointError("run file could not be captured for checkpoint") from error
@@ -3794,6 +3817,7 @@ def _cleanup_checkpoint_transaction(root: Path, tmp: Path) -> None:
     finally:
         _POOL_KNOWN.clear()
         _VERIFIED_POOL_IDENTITIES.clear()
+        _STABLE_POOL_IDENTITIES.clear()
         shutil.rmtree(tmp, ignore_errors=True)
         try:
             _prune_objects(root)
@@ -3881,6 +3905,7 @@ def save(frame, step: int, run_dir: Path, *, background: bool = False) -> Path:
     cache_run = os.path.realpath(run_dir)
     if _STATE.get("verified_pool_cache_run") != cache_run:
         _VERIFIED_POOL_IDENTITIES.clear()
+        _STABLE_POOL_IDENTITIES.clear()
         _DIGEST_MEMO.clear()
         _POOL_KNOWN.clear()
         _STATE["verified_pool_cache_run"] = cache_run
