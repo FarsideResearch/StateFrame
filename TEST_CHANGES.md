@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Journal checksums | A fixed byte offset could damage a different record from the one read. | Locate each record by digest and corrupt its own checksum. Check both cached and rescanned offsets. | Either record must reject damage, regardless of pack order or filesystem time. |
+| Child bootstrap | A rapid rewrite could share the original filesystem change time. | Observe the next filesystem tick outside the home, then perform one in-place rewrite and verify its inode and change time. | The child must reject a changed filesystem identity even if its launch specification also changes. |
 | Coverage directory changes | A cached listing could hide a new module until the filesystem clock advanced. | Hold timestamps fixed across additions and link replacements, then check the final listing before resuming timestamp-only checks. | Both coverage modes need the current files even after a directory was empty. |
 | Startup imports | The copy check loaded the digest cache to obtain its timestamp window. | Check the copy module in a fresh interpreter and compare both local windows with the digest cache. | The startup module inventory must stay unchanged. |
 | Worker environment recording | The parent could read an empty JSON file during a write. | Publish the complete fixture with a rename in the same directory. | File presence tells the parent that the record is ready. |

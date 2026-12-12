@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import errno
-import time
 import json
 import os
+import time
 from pathlib import Path
 
+import kernel_checkpoint as checkpoint
 import pytest
 
-import kernel_checkpoint as checkpoint
 from stateframe import _child
 from stateframe.engine import kernel_request_auth_identity as auth
 
@@ -90,7 +90,22 @@ def test_bootstrap_never_adopts_replacement_key_or_rewritten_spec(
     _child.install_environment(spec)
     key = home / "identity.key"
     if replacement == "rewrite":
+        # The pin records filesystem identity. On coarse clocks, prepare a distinct
+        # ctime tick outside the home before the single in-place rewrite.
+        before = key.stat()
+        probe = home.parent / "rewrite-clock"
+        deadline = time.monotonic() + 2
+        while True:
+            probe.write_bytes(b".")
+            if probe.stat().st_ctime_ns > before.st_ctime_ns:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail("fixture filesystem change time did not advance")
+            time.sleep(0.001)
         key.write_bytes(b"a-replacement-installation-key!!")
+        after = key.stat()
+        assert os.path.samestat(before, after)
+        assert after.st_ctime_ns > before.st_ctime_ns
     else:
         candidate = home / "replacement.key"
         candidate.write_bytes(b"a-replacement-installation-key!!")
