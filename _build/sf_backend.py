@@ -29,7 +29,7 @@ SDIST_TOP_LEVEL = frozenset({"LICENSE", "NOTICE", "README.md", "install.sh", "py
 # Onboarding guide for developers and AI coding assistants (AGENTS.md and llms.txt point here).
 SDIST_DOCS = frozenset({f"docs/guide/{name}.md" for name in (
     "concepts", "request-lifecycle", "code-map", "running", "extending", "troubleshooting",
-    "design", "observability", "configuration")})
+    "design", "observability", "configuration", "mutations", "tools")})
 SDIST_DOCS = SDIST_DOCS | {
     "docs/assets/stateframe-banner.webp",  # README banner (relative link)
     "docs/assets/observability-dashboard.json",
@@ -37,6 +37,11 @@ SDIST_DOCS = SDIST_DOCS | {
 }
 # The installer verifies the bundled wheels with this standalone helper.
 SDIST_SCRIPTS = frozenset({"scripts/build_wheelhouse.py", "scripts/installed_smoke.sh", "scripts/otel_demo.sh"})
+# Source-only guest build inputs. Never package local kernels, disk images or signed binaries.
+SDIST_MACOS_GUEST = frozenset(f"tools/macos-mutations/{name}" for name in (
+    "Dockerfile", "build.py", "early-init", "guest.py", "guest.sh", "init", "main.swift",
+    "verify.py", "virtualization.plist",
+))
 # Product regression tests belong to the maintainer tree, not an installed release.
 SDIST_TESTS: frozenset[str] = frozenset()
 SDIST_WHEELHOUSE = frozenset({
@@ -157,6 +162,7 @@ SDIST_EXAMPLES = frozenset({
     "examples/brief_to_report/report/README.md", "examples/brief_to_report/tests/test_report.py",
 })
 SDIST_FILES = (SDIST_TOP_LEVEL | SDIST_DOCS | SDIST_SCRIPTS | SDIST_TESTS | SDIST_EXAMPLES | SDIST_WHEELHOUSE
+               | SDIST_MACOS_GUEST
                | {"_build/sf_backend.py"} | {f"src/stateframe/{name}" for name in PACKAGE_DATA})
 
 

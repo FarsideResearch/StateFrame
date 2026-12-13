@@ -38,7 +38,7 @@ Linux runs units in the host sandbox. Apple silicon runs offline units in dispos
 
 ## Apple silicon setup
 
-Use macOS 13 or later with virtualization available. From the root of a trusted source checkout matching the installed StateFrame version, use Python 3.11 or newer, the Xcode command line tools and a local Docker builder with Linux ARM64 support. The build downloads the base image and Debian packages. It compiles and locally signs the Virtualization.framework helper. No administrator access is required.
+Use macOS 13 or later with virtualization available. Start in the unpacked StateFrame source distribution or a trusted checkout matching your installed version. You need Python 3.11 or newer, the Xcode command line tools and a local Docker builder with Linux ARM64 support. The build downloads the base image and Debian packages. It compiles and locally signs the Virtualization.framework helper. No administrator access is required.
 
 ~~~sh
 python3 tools/macos-mutations/build.py

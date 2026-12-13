@@ -17,6 +17,9 @@ import pytest
 # maintainer task driver and are deliberately absent from both release artifacts.
 ALLOWLIST = {
     "scripts/build_wheelhouse.py": "sdist installer dependency build tool",
+    "tools/macos-mutations/build.py": "local Apple silicon guest build tool",
+    "tools/macos-mutations/guest.py": "single-job init inside the offline guest",
+    "tools/macos-mutations/verify.py": "installed guest verification on disposable files",
     "stateframe/__main__.py": "python -m stateframe command (guarded so package import checks can load it)",
     "stateframe/_child.py": "isolated engine child process",
     "stateframe/cli.py": "registered stateframe command",
@@ -667,7 +670,7 @@ def test_allowlisted_mains_retain_entry_points_and_process_launch_sites() -> Non
         for path in (repo / "src" / "stateframe").rglob("*.py")
     }
     sources.update({name: (repo / name).read_bytes()
-                    for name in ALLOWLIST if name.startswith("scripts/")})
+                    for name in ALLOWLIST if name.startswith(("scripts/", "tools/macos-mutations/"))})
     unlisted = unlisted_mains(sources)
     assert not unlisted, f"unreviewed main blocks: {unlisted}"
     stale = [name for name in ALLOWLIST if name not in sources or not any(

@@ -1,5 +1,6 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Mutation distribution | A source archive could omit the Mac setup files. | Check each guest source against the checkout and audit its executable entry points. | Keep locally built guests and signing artifacts out of the distribution. |
 | Apple silicon mutations | All non-Linux execution was refused. | Check guest identity, framing, admission, cleanup, edit scope and failure paths. Run the installed guest with real authored reads and writes. | Keep guest output separate from trusted host actions. |
 | Mutation receipts | Enabled calls could be refused by the menu or lack an execution receipt. | Cover enabled and disabled dispatch, pending work, typed observations and refusals. | Close each call without granting edit credit to observations. |
 | Adjacent release | Parallel and checkpoint requests referenced 0.12.15. | Compare the ten requests against signed 0.12.16. | Preserve byte-for-byte comparison with the preceding release. |
