@@ -86,3 +86,41 @@ def test_host_path_scan_skips_an_executable_removed_during_iteration(tmp_path, m
     assert directories == [str(directory.resolve())]
     assert str(directory.resolve() / "kept") in roots
     assert not any(root.endswith("temp.dpkg-new") for root in roots)
+
+
+def test_live_path_scan_excludes_protected_links_without_losing_neighbors(tmp_path, monkeypatch):
+    import stateframe.engine.kernel_exec_capability as packaged
+
+    directory = tmp_path.resolve() / "bin"
+    directory.mkdir()
+    kept = directory / "kept"
+    kept.write_text("#!/bin/sh\n", encoding="utf-8")
+    kept.chmod(0o755)
+    denied = directory / "protected"
+    denied.symlink_to(tmp_path / "private")
+    late = directory / "late"
+    late.symlink_to(kept)
+    is_file = Path.is_file
+    read_roots = packaged.executable_read_roots
+    access = os.access
+
+    def probe(path):
+        if path == denied:
+            raise PermissionError(path)
+        return is_file(path)
+
+    def resolve(path):
+        if path == late:
+            raise PermissionError(path)
+        return read_roots(path)
+
+    monkeypatch.setattr(os, "get_exec_path", lambda *_args: [str(directory)])
+    monkeypatch.setattr(Path, "is_file", probe)
+    monkeypatch.setattr(packaged, "executable_read_roots", resolve)
+    monkeypatch.setattr(os, "access", lambda path, mode, **kw: (
+        True if Path(path).parent == directory else access(path, mode, **kw)))
+
+    directories, roots = shell_host._live_path_authority()
+
+    assert directories == [str(directory)]
+    assert set(roots) == set(map(str, read_roots(kept)))

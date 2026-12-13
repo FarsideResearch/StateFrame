@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| macOS startup | A protected symlink or missing wait API could abort a run. | Exercise both permission checks and verify that observing exit leaves the status available to the parent. | Preserve executable scope and process identity through cleanup. |
+| Adjacent release | Parallel and checkpoint requests referenced 0.12.14. | Compare the ten requests against signed 0.12.15. | Preserve byte-for-byte comparison with the preceding release. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.13. | Carry the ten captured requests from signed 0.12.14. | Compare exact requests with the previous release. |
 | Broken starting project | An initial syntax or import error could prevent comparison of later edits. | Check recovery, selection identity, custom commands, test phases, incomplete checks and expired budgets. | Only a full pass under comparable conditions should replace a later regression. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.12. | Carry the ten recorded requests from signed 0.12.13. | Keep the comparison against the previous release exact. |

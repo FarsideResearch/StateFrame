@@ -72,6 +72,10 @@ If the starting project could not import, inspect the delivered diff
 before continuing. A complete pass on the original pytest cases can
 preserve an earlier repair after a later regression.
 
+On macOS, leave protected system commands alone. StateFrame skips
+inaccessible links while scanning your PATH. If you need a particular
+command, check that your user can run it.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:

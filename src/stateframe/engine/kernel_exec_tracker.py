@@ -157,9 +157,26 @@ def recorded_launch_identity(process) -> LaunchIdentity | None:
     return identity if isinstance(identity, LaunchIdentity) else None
 
 
+def _darwin_exited_child(pid: int) -> bool:
+    """Use libSystem when CPython does not expose Darwin's non-reaping wait."""
+    # Darwin sys/wait.h and sys/signal.h (LP64). siginfo_t starts with
+    # signo, errno, code, pid. Reserve the entire aligned structure for libc.
+    p_pid, wexited, wnohang, wnowait = 1, 4, 1, 32
+    info = (ctypes.c_uint64 * 13)()
+    waitid = ctypes.CDLL(None, use_errno=True).waitid
+    waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int)
+    waitid.restype = ctypes.c_int
+    result = waitid(p_pid, pid, ctypes.byref(info), wexited | wnohang | wnowait)
+    return result == 0 and struct.unpack_from("=i", info, 12)[0] == pid
+
+
 def _unreaped_child(pid: int) -> bool:
     """An exited child left waitable by WNOWAIT still reserves its launch PID."""
+    if pid <= 0:
+        return False
     try:
+        if sys.platform == "darwin" and not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+            return _darwin_exited_child(pid)
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except (ChildProcessError, OSError):
         return False

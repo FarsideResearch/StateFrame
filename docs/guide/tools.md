@@ -9,6 +9,12 @@ The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
+## Starting checks on macOS
+
+During setup, StateFrame records the executable locations it can inspect. A protected link in a system directory no longer prevents it from finding other tools. You can leave macOS permissions unchanged.
+
+While draining check output, the parent observes child exit without consuming the exit status. On Python builds without `os.waitid`, it uses the same operation through macOS's system library. The parent can still wait for the original process and collect its result.
+
 ## Recovering a passing repair
 
 A run can fix an import, make a second edit that breaks a calculation, then run out of turns. Even if the starting project could not be scored because of a syntax or import error, the checkpoint selector can now deliver the earlier fix. It needs a complete pass on the same original pytest cases that exposed the later regression.

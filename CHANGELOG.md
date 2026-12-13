@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.16 (2026-12-13)
+
+- Fixed two startup failures on macOS. A protected symlink could stop PATH discovery, and Python builds without `os.waitid` could crash before the first check finished.
+
 ## 0.12.15 (2026-12-13)
 
 - Checkpoint delivery can recover a passing repair even when the starting code failed to parse or import. Previously that failure could stop comparison and leave a later regression in the delivered files. Recovery requires matching, complete results from the original pytest cases.

@@ -365,6 +365,34 @@ def test_unreaped_zombie_leader_still_authorizes_its_group(monkeypatch):
     assert calls == [(leader.pid, signal.SIGKILL)]
 
 
+def test_exit_observation_preserves_status_until_wait():
+    with subprocess.Popen([sys.executable, "-c", "raise SystemExit(23)"]) as child:
+        deadline = time.monotonic() + scaled(5)
+        while not tracker.child_exited_unreaped(child) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert tracker.child_exited_unreaped(child)
+        assert child.returncode is None
+        assert child.wait(timeout=scaled(5)) == 23
+        assert not tracker._unreaped_child(child.pid)
+
+
+@pytest.mark.parametrize("result, reported, expected", [(0, 42, True), (0, 0, False),
+                                                       (0, 43, False), (-1, 42, False)])
+def test_darwin_wait_without_python_waitid(monkeypatch, result, reported, expected):
+    import ctypes
+    from types import SimpleNamespace
+
+    def waitid(selector, pid, info, flags):
+        assert (selector, pid, flags) == (1, 42, 37)
+        ctypes.cast(info, ctypes.POINTER(ctypes.c_int))[3] = reported
+        return result
+
+    monkeypatch.setattr(tracker, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(tracker, "os", SimpleNamespace())
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace(waitid=waitid))
+    assert tracker._unreaped_child(42) is expected
+
+
 def test_waitable_exited_leader_still_owns_its_group(monkeypatch):
     class Table:
         def identity(self, pid):
@@ -377,13 +405,13 @@ def test_waitable_exited_leader_still_owns_its_group(monkeypatch):
         _waitpid_lock = threading.Lock()
 
     calls = []
-    monkeypatch.setattr(tracker.os, "waitid", lambda *_args: object())
+    monkeypatch.setattr(tracker, "_unreaped_child", lambda _pid: True)
     monkeypatch.setattr(tracker.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
     identity = tracker.LaunchIdentity(43210, (1, 0), tracker._boot_id())
     assert tracker.signal_launch_group(Process(), identity, signal.SIGKILL, table=Table())
     assert calls == [(43210, signal.SIGKILL)]
 
-    monkeypatch.setattr(tracker.os, "waitid", lambda *_args: None)
+    monkeypatch.setattr(tracker, "_unreaped_child", lambda _pid: False)
     calls.clear()
     assert not tracker.signal_launch_group(Process(), identity, signal.SIGKILL, table=Table())
     assert calls == []
