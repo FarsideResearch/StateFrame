@@ -299,7 +299,18 @@ def _selftest_report(home: Path) -> dict[str, object]:
             return {"ok": False, "platform": "macos", "reason": "macOS guest cleanup unverified"}
         except RuntimeError:
             return {"ok": False, "platform": "macos", "reason": "invalid macOS guest installation"}
-        return result.record["report"]
+        report = dict(result.record["report"])
+        if result.ok:
+            try:
+                _engine_module("kernel_mutate_macos_broker").qualify()
+            except (RuntimeError, containment_error):
+                report.update(ok=False, broker="unavailable")
+            else:
+                report["broker"] = "public-web"
+            report["checks"] = [*report["checks"], {"name": "web_broker", "ok": report["ok"],
+                                "detail": "isolated public-web broker" if report["ok"]
+                                else "public-web broker unavailable or cleanup unverified"}]
+        return report
     function = getattr(module, "selftest", None)
     if not callable(function):
         raise RuntimeError("kernel_mutate_qualify does not provide selftest()")
@@ -319,7 +330,7 @@ def _doctor_facts() -> dict[str, object]:
         sandbox = "bwrap available" if bwrap else "bwrap unavailable"
     elif darwin:
         sandbox = ("install with python3 tools/macos-mutations/build.py" if _platform_unsupported()
-                   else "macos-vz: disposable offline Linux ARM64 guest")
+                   else "macos-vz: offline Linux ARM64 guest and separate macOS web broker")
     else:
         sandbox = "unsupported platform"
     if linux:

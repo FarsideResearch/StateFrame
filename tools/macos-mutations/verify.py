@@ -1,4 +1,5 @@
-"""Exercise authored mutations and APFS edits on disposable local files."""
+"""Exercise authored edits locally, or opt in to an example.com fetch with --web."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -88,8 +89,51 @@ def exercise(root):
     print("verified runtime cleanup")
 
 
+def exercise_web(root):
+    """Exercise real broker handoff and denial with a fixed public destination."""
+    configure_replay(root, active=False)
+    repo = root / "workspace"
+    repo.mkdir()
+    scratch = root / "runtime"
+    scratch.mkdir()
+    journal = Journal(root)
+    runtime = MutationRuntime(level="prebuilt", run_dir=root, repo=repo, journal=journal,
+                              policy=MutationPolicy(level="prebuilt", network="public-web",
+                                                    domains=("example.com",)), runtime_root=scratch)
+    try:
+        for call, host in (("denied", "example.invalid"), ("allowed", "example.com")):
+            fields = {"op": "use", "id": "html_extract",
+                      "args": json.dumps({"input": {"url": f"https://{host}/"}})}
+            observation = runtime.dispatch(fields, call)
+            if not observation.startswith("[untrusted mutation observation "):
+                raise RuntimeError("html_extract failed: " + observation[:160])
+            result = json.loads(observation.split("\n", 1)[1])
+            records = [row for row in journal.events() if row.get("call") == call]
+            fetches = [row for row in records if row["kind"] == "BROKER_COMPLETE"]
+            if len(fetches) != 1 or sum(r["kind"] == "BROKER_INTENT" for r in records) != 1:
+                raise RuntimeError("missing or duplicate broker evidence")
+            fetch = fetches[0]
+            if call == "denied":
+                if fetch["error"] != "domain_not_allowed" or fetch["bytes"] or result["error"] != "fetch_error":
+                    raise RuntimeError("domain restriction did not hold")
+            elif (fetch["status"] != 200 or not fetch["bytes"] or result["error"]
+                  or result["title"] != "Example Domain" or "documentation" not in result["text"]
+                  or not isinstance(result["links"], list)):
+                print("status", fetch["status"], "bytes", fetch["bytes"], "error", fetch["error"], result["error"])
+                raise RuntimeError("public HTML did not match the example.com fixture")
+            print("verified", host, fetch["error"] or fetch["status"], fetch["bytes"], "bytes")
+    finally:
+        runtime.close()
+    if scratch.exists():
+        raise RuntimeError("web runtime cleanup did not complete")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--web", action="store_true", help="fetch https://example.com/ with html_extract")
+    options = parser.parse_args()
     if sys.platform != "darwin" or not qualify(Path.home() / ".stateframe").ok:
         raise SystemExit("Run stateframe mutations selftest on the Mac first")
     with tempfile.TemporaryDirectory() as temporary:
-        exercise(Path(temporary).resolve())
+        run = exercise_web if options.web else exercise
+        run(Path(temporary).resolve())

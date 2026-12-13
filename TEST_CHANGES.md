@@ -1,5 +1,9 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | Parallel and checkpoint requests referenced 0.12.16. | Compare the ten requests against signed 0.12.17. | 0.12.18 is reserved. Accept this gap only for 0.12.19 and the exact 0.12.17 commit. |
+| Mac web mutations | Guest qualification skipped html_extract. | Require its recorded HTML fixture, probe the broker separately and offer an opt-in live check with verify.py --web. | Test the full catalog without requiring public connectivity in selftest. |
+| html_extract call format | Invalid calls suggested mounting a local file. | Check the catalog and three malformed calls against the shipped URL input schema. | Make the correction usable without guessing the argument structure. |
+| Broker boundary | A public request could be recorded after the budget ran out. | Check budgets, request identity, DNS, connected peers, metadata bounds, UTF-8 keys, response integrity and worker cleanup. | Avoid ambiguous external outcomes and keep network access out of payloads. |
 | Mutation distribution | A source archive could omit the Mac setup files. | Check each guest source against the checkout and audit its executable entry points. | Keep locally built guests and signing artifacts out of the distribution. |
 | Apple silicon mutations | All non-Linux execution was refused. | Check guest identity, framing, admission, cleanup, edit scope and failure paths. Run the installed guest with real authored reads and writes. | Keep guest output separate from trusted host actions. |
 | Mutation receipts | Enabled calls could be refused by the menu or lack an execution receipt. | Cover enabled and disabled dispatch, pending work, typed observations and refusals. | Close each call without granting edit credit to observations. |

@@ -27,7 +27,7 @@ class Response:
 
 def request_key(url: str, accept: str | None = None) -> str:
     request = {"method": "GET", "url": url, "accept": accept or ""}
-    data = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    data = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 

@@ -69,8 +69,6 @@ def qualify_runtime(home: Path, *, refresh: bool = False) -> object:
 
 
 def validate_ceiling(options: Mapping[str, object], tool_settings: Mapping[str, object]) -> None:
-    if sys.platform == "darwin" and options.get("network") == "public-web":
-        raise ValueError("macOS mutation guests are offline; public-web is unavailable")
     if options.get("network") == "public-web" and tool_settings.get("shell_network") != "full":
         raise ValueError("mutation network requires --shell-network full")
 
@@ -127,11 +125,9 @@ def start(spec: Mapping[str, object], run: Path) -> object | None:
 
         qualification = qualify_runtime(state_home)
         root = private_directory(state_home, "rt", "mutations", str(spec["run_identity_seed"]))
-        if sys.platform == "darwin":
-            return MutationExecutor(root, network_envelope="none",
-                                    qualified_binding=qualification.record["binding"])
         return MutationExecutor(root, network_envelope=(
-            "full" if policy.network == "public-web" else "none"))
+            "full" if policy.network == "public-web" else "none"),
+            qualified_binding=qualification.record["binding"] if sys.platform == "darwin" else None)
 
     runtime = MutationRuntime(level=policy.level, policy=policy, journal=journal,
                               run_dir=Path(run), executor_factory=executor_factory,

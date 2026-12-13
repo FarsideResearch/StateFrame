@@ -34,7 +34,7 @@ stateframe run --repo . --task "Summarize data/scores.csv"
 | `prebuilt` | Shipped helpers with source digests checked at admission. |
 | `authored` | Prebuilt helpers plus authoring and repair episodes. |
 
-Linux runs units in the host sandbox. Apple silicon runs offline units in disposable Linux guests. Without a supported backend, requesting an enabled level or attaching a hook returns `MUTATION_PLATFORM_UNSUPPORTED`. The management commands `list`, `show` and `doctor` remain available.
+Linux runs units in the host sandbox. Apple silicon runs units in disposable Linux guests. Without a supported backend, requesting an enabled level or attaching a hook returns `MUTATION_PLATFORM_UNSUPPORTED`. The management commands `list`, `show` and `doctor` remain available.
 
 ## Apple silicon setup
 
@@ -46,11 +46,25 @@ stateframe mutations doctor --json
 stateframe mutations selftest --json
 ~~~
 
-The build installs the guest in the account’s `~/.stateframe/macos-vz-<engine digest>` directory. Profiles and `STATEFRAME_HOME` cannot redirect executable selection. A changed engine needs its own matching build. The installer preserves an existing directory. Doctor reports the backend. Selftest boots real guests, checks denied operations and exercises each offline prebuilt unit. Look for `"ok": true` and `"backend": "macos-vz"`. To exercise authored units and file edits on disposable data, run `python3 tools/macos-mutations/verify.py` with the Python interpreter from the StateFrame installation.
+The build installs the guest in the account’s `~/.stateframe/macos-vz-<engine digest>` directory. Profiles and `STATEFRAME_HOME` cannot redirect executable selection. A changed engine needs its own matching build. The installer preserves an existing directory. Doctor reports the backend. Selftest boots real guests, checks denied operations and checks all eight prebuilt units using local fixtures, and verifies broker refusals without contacting a public site. Look for `"ok": true`, `"backend": "macos-vz"` and `"broker": "public-web"`. The guest reports `"network": "none"` even when the broker is available. To exercise authored units and file edits on disposable data, run `python3 tools/macos-mutations/verify.py` with the Python interpreter from the StateFrame installation.
 
 Docker is only used to build the kernel and initial filesystem. At execution time the Mac starts a new one-CPU, 768 MiB guest per phase. Only one guest runs at a time per account. The guest has no network adapter, workspace mount, shared home or persistent disk. The host passes bounded snapshots and the unit over a virtual socket. The Linux executor inside the guest applies its normal bubblewrap and seccomp restrictions. The helper releases the response only after confirming shutdown. The host validates the response and any proposed edits. If shutdown cannot be confirmed, the run stops and retains the launch record for recovery.
 
-Try `file_facts` or `structured_peek` first. `--mutations authored` permits offline custom helpers. Use `--mutation-write` to allow proposals within the ordinary edit scope. `--mutation-network public-web` and `html_extract` require Linux. Each validation, smoke check and use includes boot time. The Mac accounts for CPU conservatively using the elapsed time of a single-CPU guest up to the reserved limit.
+Try `file_facts` or `structured_peek` first. Use `--mutation-write` to allow proposals within the ordinary edit scope. Each validation, smoke check and payload phase includes boot time. The Mac accounts for CPU conservatively using the elapsed time of a single-CPU guest up to the reserved limit.
+
+## Public web example
+
+On Linux and Apple silicon, enable public HTTP and HTTPS for one run. This example restricts mutation requests to example.com and its subdomains. It turns off the ordinary shell tool because the mutation domain list cannot restrict shell traffic.
+
+~~~sh
+stateframe run --repo . --task "Use html_extract to read the title of https://example.com/" \
+  --shell off --shell-network full --no-web --mutations prebuilt \
+  --mutation-network public-web --mutation-domain example.com
+~~~
+
+The `--no-web` option disables the separate web tool. To use a custom reader, select `--mutations authored`, declare `"needs":{"network":true}` in `enter`, and call `ctx.fetch(url, accept="text/html")`. The first request stops the payload. The host records the broker response and restarts the unit with the recorded bytes. Keep secrets out of URLs and headers. Requests can leave the machine and the run retains evidence.
+
+On a Mac, run `python3 tools/macos-mutations/verify.py --web` with the installed interpreter after selftest. This optional live check verifies a denied destination, then fetches example.com over HTTPS and checks the title and page text. It requires internet access and depends on the live page.
 
 ## Grants and access
 
@@ -209,7 +223,9 @@ With mutations off, request bytes and tool order remain unchanged. When enabled,
 
 Linux mutation payloads run under bubblewrap and a seccomp boundary. They cannot fork, exec, or create threads. The sandbox mounts the interpreter, standard library, and required shared libraries; it excludes `site-packages`. It exposes `/etc/ld.so.cache` read-only when present so the dynamic loader can locate shared libraries; the rest of `/etc` stays unmounted. If a standard-library extension needs a missing library, qualification reports the exclusion and a unit importing it fails on import.
 
-The host broker is a separate disposable process and has network access only when the public-web grant is active. It mounts resolver files and Python's compiled OpenSSL CA file and directory read-only, validates every DNS answer, and retries only vetted addresses within the fetch deadline. A write proposal is applied only by the host after terminal success and verified cleanup. If Linux qualification fails, the run can still start, but mutation calls answer `REFUSED MUTATION_PLATFORM_UNQUALIFIED` rather than falling back to a weaker boundary. Use `stateframe mutations doctor` for host facts and `stateframe mutations selftest` to run qualification probes. A run start or resume sweeps that run’s runtime root; `prune` attempts cleanup across stale roots. Unprovable runtime identities are left unresolved and reported. Recovery after an interrupted run has not been demonstrated.
+The host broker is a separate disposable process. On Linux it mounts resolver and OpenSSL trust files read-only. On macOS the host verifies the interpreter signature and worker files, then runs the worker with a fixed environment. Its sandbox permits DNS, reads of resolver data and the system CA file, and outbound TCP on ports 80 and 443. The guest has no network adapter. The worker receives one request without any unit, workspace or input files.
+
+Both brokers check each redirect and DNS answer, connect to a vetted public address and verify the connected peer. The runtime requests up to 1 MiB per fetch with a ten-second deadline. A write proposal is applied only by the host after terminal success and verified cleanup. If Linux qualification fails, the run can still start, but mutation calls answer `REFUSED MUTATION_PLATFORM_UNQUALIFIED` rather than falling back to a weaker boundary. Use `stateframe mutations doctor` for host facts and `stateframe mutations selftest` to run qualification probes. A run start or resume sweeps that run’s runtime root; `prune` attempts cleanup across stale roots. Unprovable runtime identities are left unresolved and reported. Recovery after an interrupted run has not been demonstrated.
 
 Mutation results do not replace ordinary tests, review, or completion checks. A smoke pass proves protocol behavior for its fixture, not general correctness.
 

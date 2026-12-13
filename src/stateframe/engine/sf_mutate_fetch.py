@@ -116,6 +116,8 @@ def _request(data: bytes) -> tuple[str, str | None, int, float, tuple[str, ...] 
 def _frame(metadata: dict[str, object], body: bytes) -> bytes:
     encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"),
                          ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_HEADER_BYTES:
+        return _error("headers_too_large")
     return b"SFMB1 " + str(len(encoded)).encode("ascii") + b" " + \
         str(len(body)).encode("ascii") + b"\n" + encoded + body
 
@@ -178,6 +180,9 @@ def run_once(source, destination, *, allow_private_for_tests: bool = False,
 
 
 def main() -> int:
+    if sys.platform == "darwin":
+        from kernel_mutate_macos_broker import confine
+        confine(int(sys.argv[1]))
     return run_once(sys.stdin.buffer, sys.stdout.buffer)
 
 

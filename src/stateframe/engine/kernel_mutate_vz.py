@@ -27,7 +27,7 @@ _ENGINE = Path(__file__).resolve().parent
 _ASSETS = {"owner": 8 << 20, "Image": 128 << 20, "initrd": 192 << 20}
 _MAX_REPLY = 2 << 20
 # Changes to the trusted recipe must also invalidate the engine-bound install.
-RECIPE_SHA256 = "3c26313d41c3ef616f814161e563b00c382d175ad15f3586fe3aa5a168344a76"
+RECIPE_SHA256 = "031380a8df10db63bd75204296538681417cc219677c6e0c12d777c0ddb7d65c"
 
 
 def _digest(path):

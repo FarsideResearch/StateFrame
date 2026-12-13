@@ -119,7 +119,8 @@ def _parse_url(url: str, policy: WebPolicy) -> tuple[str, str, int, str]:
         raise WebRefusal("invalid URL hostname") from exc
     if not _host_allowed(host, policy):
         raise WebRefusal(f"host is outside the web allow list: {host}")
-    port = port or (443 if parts.scheme.lower() == "https" else 80)
+    if port is None:
+        port = 443 if parts.scheme.lower() == "https" else 80
     if port not in (80, 443, *policy.allowed_ports):
         raise WebRefusal(f"port is not allowed: {port}")
     path = urlunsplit(("", "", parts.path or "/", parts.query, ""))
@@ -185,6 +186,10 @@ class _PinnedHTTP(http.client.HTTPConnection):
                 sock = socket.socket(family, socket.SOCK_STREAM)
                 sock.settimeout(timeout)
                 sock.connect((address, self.port))
+                peer, port = sock.getpeername()[:2]
+                if port != self.port or ipaddress.ip_address(peer) != ipaddress.ip_address(address):
+                    sock.close()
+                    raise WebRefusal("connected peer differs from vetted address")
                 return sock
             except OSError as error:
                 if sock is not None:
@@ -434,7 +439,10 @@ def fetch_raw(url: str, policy: WebPolicy, *, accept: str | None = None,
             conn = cls(host, port, addresses, deadline)
             try:
                 default_port = 443 if scheme == "https" else 80
-                conn.request("GET", path, headers={"Host": host if port == default_port else f"{host}:{port}",
+                authority = f"[{host}]" if ":" in host else host
+                if port != default_port:
+                    authority += f":{port}"
+                conn.request("GET", path, headers={"Host": authority,
                                                   "Accept": accept_header,
                                                   "Accept-Encoding": "gzip, deflate", "User-Agent": "StateFrame/1"})
                 response = conn.getresponse()
