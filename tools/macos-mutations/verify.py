@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import uuid
 
 import stateframe
@@ -89,6 +90,40 @@ def exercise(root):
     print("verified runtime cleanup")
 
 
+def benchmark(root):
+    """Time complete calls and the physical launches charged to each call."""
+    configure_replay(root, active=False)
+    repo = root / "workspace"
+    repo.mkdir()
+    (repo / "sample.txt").write_bytes(b"hello\nworld\n")
+    scratch = root / "runtime"
+    scratch.mkdir()
+    journal = Journal(root)
+    policy = MutationPolicy(level="prebuilt", read_globs=("sample.txt",))
+    runtime = MutationRuntime(level=policy.level, run_dir=root, repo=repo, journal=journal,
+                              policy=policy, runtime_root=scratch)
+    try:
+        args = json.dumps({"input": {"input_id": "in0"}, "inputs": ["sample.txt"]})
+        for index in range(3):
+            offset = len(journal.events())
+            started = time.monotonic()
+            reply = runtime.dispatch({"op": "use", "id": "file_facts", "args": args}, f"sample{index}")
+            elapsed = time.monotonic() - started
+            if (not reply.startswith("[untrusted mutation observation ")
+                    or json.loads(reply.split("\n", 1)[1])["size_bytes"] != 12):
+                raise RuntimeError("file_facts failed: " + reply[:160])
+            records = journal.events()[offset:]
+            launches = [round(row["amount"], 3) for row in records
+                        if row["kind"] == "BUDGET_SETTLE" and row["id"].endswith(":payload_wall_s")]
+            if not launches or not any(row["kind"] == "CLEANUP_VERIFIED" for row in records):
+                raise RuntimeError("missing launch evidence")
+            print(json.dumps({"call": index + 1, "elapsed_s": round(elapsed, 3), "launch_s": launches}), flush=True)
+    finally:
+        runtime.close()
+    if scratch.exists():
+        raise RuntimeError("benchmark runtime cleanup did not complete")
+
+
 def exercise_web(root):
     """Exercise real broker handoff and denial with a fixed public destination."""
     configure_replay(root, active=False)
@@ -130,10 +165,12 @@ def exercise_web(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--web", action="store_true", help="fetch https://example.com/ with html_extract")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--web", action="store_true", help="fetch https://example.com/ with html_extract")
+    modes.add_argument("--benchmark", action="store_true", help="time three file_facts calls in fresh guests")
     options = parser.parse_args()
     if sys.platform != "darwin" or not qualify(Path.home() / ".stateframe").ok:
         raise SystemExit("Run stateframe mutations selftest on the Mac first")
     with tempfile.TemporaryDirectory() as temporary:
-        run = exercise_web if options.web else exercise
+        run = benchmark if options.benchmark else exercise_web if options.web else exercise
         run(Path(temporary).resolve())
