@@ -184,10 +184,13 @@ def test_mutation_run_checkpoints_and_resumes_after_engine_sigkill(tmp_path):
         assert process.returncode != 0, process.returncode
 
         # --keep-checkpoints keeps the restored attempt's checkpoint events after it finishes.
+        resumed_at = time.monotonic()
         resumed = subprocess.run([sys.executable, "-m", "stateframe", "resume", str(run),
                                   "--endpoint", endpoint, "--keep-checkpoints"], env=environment,
                                  capture_output=True, text=True, timeout=420)
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        elapsed = json.loads((run / "engine-result.json").read_bytes())["seconds"]
+        assert 0 <= elapsed <= time.monotonic() - resumed_at + 1
         script.assert_consumed()
 
         # Checkpoints kept saving while the executor was alive (asserted before the kill; the
@@ -214,6 +217,9 @@ def test_mutation_run_checkpoints_and_resumes_after_engine_sigkill(tmp_path):
         summary = json.loads((run / "summary.json").read_text())
         assert summary["resume"]["attempt"] == 2, summary["resume"]
         assert summary["resume"]["replayed"] == checkpoint["tail"] >= 1, (summary["resume"], checkpoint)
+        assert summary["resume"]["restored_exchanges"] == checkpoint["sends"]
+        assert summary["resume"]["faithful"] is True
+        assert f"restored {checkpoint['sends']} from checkpoint" in resumed.stdout
         assert sorted(path.name for path in (run / "attempts").iterdir()) == ["1"]
 
         # No mutation launched twice: one use intent per unit, one admission and one result per call.

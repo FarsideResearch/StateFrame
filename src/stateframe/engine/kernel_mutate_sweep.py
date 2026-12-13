@@ -210,6 +210,9 @@ def _verify_guest_stops(rows, proof):
     """Only the owner-ledger recipe syncs STARTED before boot and EXITED after stop."""
     if proof not in (None, "owner-ledger"):
         raise ValueError("unknown guest shutdown protocol")
+    owner_states = {"PREPARED": ("STARTED",), "STARTED": ("RELEASED", "EXITED"),
+                    "RELEASED": ("EXITED",), "EXITED": ("REAPED",)}
+    host_states = {"PREPARED": ("REAPED",)}
     launches = {}
     for row in rows:
         key = row["launch"]
@@ -227,11 +230,7 @@ def _verify_guest_stops(rows, proof):
             previous, original = launches[key]
             if identity != original:
                 raise ValueError("guest launch identity differs")
-            if proof and identity[1] != "broker":
-                expected = {"PREPARED": ("STARTED",), "STARTED": ("RELEASED", "EXITED"),
-                            "RELEASED": ("EXITED",), "EXITED": ("REAPED",)}
-            else:
-                expected = {"PREPARED": ("REAPED",)}
+            expected = owner_states if proof and identity[1] != "broker" else host_states
             if state not in expected.get(previous, ()):
                 raise ValueError("guest teardown unverified")
         launches[key] = state, identity

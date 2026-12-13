@@ -28,7 +28,7 @@ _ENGINE = Path(__file__).resolve().parent
 _ASSETS = {"owner": 8 << 20, "Image": 128 << 20, "initrd": 192 << 20}
 _MAX_REPLY = 2 << 20
 # Changes to the trusted recipe must also invalidate the engine-bound install.
-RECIPE_SHA256 = "0e5cd14919d7eabed883a84402640416c9004de804c00fad00d789b61f7e6bee"
+RECIPE_SHA256 = "4db2e880b8fc0238d355425ad55dcc119efbe471c640a085e6572742f1552083"
 
 
 def _digest(path):
@@ -139,12 +139,15 @@ def _capacity():
             return 0
         match = re.search(rb"System-wide memory free percentage:\s*(\d+)%", pressure.stdout)
         if not match:
-            return 1
-        free = int(match[1])
-        if free < 15:
             return 0
-        if not 30 <= free <= 100:
+        free = int(match[1])
+        if not 15 <= free <= 100:
+            return 0
+        if free < 30:
             return 1
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+    try:
         total = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], cwd="/",
                                         env={}, stderr=subprocess.DEVNULL, timeout=1)
         return 2 if int(total) >= 24 << 30 else 1

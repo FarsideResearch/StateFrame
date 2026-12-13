@@ -48,6 +48,7 @@ final class Owner: NSObject, VZVirtioSocketListenerDelegate, VZVirtualMachineDel
     var connection: VZVirtioSocketConnection?
     var stopping = false
     var cancelled = false
+    var expired = false
 
     init(_ directory: URL) throws {
         let loader = VZLinuxBootLoader(kernelURL: directory.appendingPathComponent("Image"))
@@ -88,14 +89,13 @@ final class Owner: NSObject, VZVirtioSocketListenerDelegate, VZVirtualMachineDel
         guard flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0 else { return false }
         self.connection = connection
         let file = FileHandle(fileDescriptor: connection.fileDescriptor, closeOnDealloc: false)
-        do { try record("RELEASED") } catch {
-            finish(nil)
-            return false
-        }
         DispatchQueue.global().async {
             do {
                 let request = try frame(input, limit: maxRequest)
-                guard parent == getppid() else { throw TransportError.invalid }
+                try DispatchQueue.main.sync {
+                    guard !self.cancelled && parent == getppid() else { throw TransportError.invalid }
+                    try record("RELEASED")
+                }
                 try file.write(contentsOf: request)
                 let response = try frame(file, limit: maxReply)
                 DispatchQueue.main.async { self.finish(response) }
@@ -112,12 +112,13 @@ final class Owner: NSObject, VZVirtioSocketListenerDelegate, VZVirtualMachineDel
         // VZ cannot stop during part of startup. The start callback and
         // watchdog both retry, and no socket is accepted after cancellation.
         cancelled = true
+        expired = expired || timedOut
         guard vm.canStop else { return }
         stopping = true
         vm.stop { error in
             guard error == nil && self.vm.state == .stopped else { exit(71) }
             do { try record("EXITED") } catch { exit(77) }
-            if timedOut { exit(76) }
+            if self.expired { exit(76) }
             guard let response = response, parent == getppid() else { exit(72) }
             do { try output.write(contentsOf: response) } catch { exit(73) }
             exit(0)

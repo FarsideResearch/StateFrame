@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Mac guest lifecycle | One busy guest refused a second call immediately. | Check shared slots, pressure limits, older owners and budget refunds. Compare the guest library inventory with Linux discovery. | Preserve isolation while reducing startup work and contention. |
+| Mac interruption | The host alone could attest to guest shutdown. | Check receipt order, missing stop evidence and held leases. Use the standalone Mac recovery driver to interrupt an authored payload and resume the saved checkpoint. | Keep completed observations and refuse unfinished calls without launching them again. |
+| Checkpoint reporting | The summary counted only the replayed requests against the whole recording. | Require strict verification before crediting a restored prefix. Check elapsed time against the process lifetime on both platforms. | A successful checkpoint resume could report incomplete replay and a negative duration. |
 | Adjacent release | Parallel and checkpoint requests referenced 0.12.16. | Compare the ten requests against signed 0.12.17. | 0.12.18 is reserved. Accept this gap only for 0.12.19 and the exact 0.12.17 commit. |
 | Mac web mutations | Guest qualification skipped html_extract. | Require its recorded HTML fixture, probe the broker separately and offer an opt-in live check with verify.py --web. | Test the full catalog without requiring public connectivity in selftest. |
 | html_extract call format | Invalid calls suggested mounting a local file. | Check the catalog and three malformed calls against the shipped URL input schema. | Make the correction usable without guessing the argument structure. |

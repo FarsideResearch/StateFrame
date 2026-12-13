@@ -464,16 +464,6 @@ class MutationExecutor:
             import kernel_mutate_vz as vz
 
         self._vz = vz
-        self._vz_binding = vz.binding()
-        if qualified_binding is not None and self._vz_binding != qualified_binding:
-            raise MutationPlatformError("macOS guest changed during qualification")
-        if self.network_envelope == "full":
-            if __package__:
-                from . import kernel_mutate_macos_broker as broker
-            else:
-                import kernel_mutate_macos_broker as broker
-            self._broker = broker
-            self._broker_binding = broker.qualify()
         self._vz_failed = False
         self._stage.mkdir(mode=0o700)
         self._ledger = open(self.root / "launches.jsonl", "ab", buffering=0, opener=_exclusive_private)
@@ -485,6 +475,17 @@ class MutationExecutor:
             stream.flush()
             os.fsync(stream.fileno())
         _fsync_dir(self.root)
+        # Publish the locked, empty ledger before any potentially slow probes.
+        self._vz_binding = vz.binding()
+        if qualified_binding is not None and self._vz_binding != qualified_binding:
+            raise MutationPlatformError("macOS guest changed during qualification")
+        if self.network_envelope == "full":
+            if __package__:
+                from . import kernel_mutate_macos_broker as broker
+            else:
+                import kernel_mutate_macos_broker as broker
+            self._broker = broker
+            self._broker_binding = broker.qualify()
 
     def _run_vz(self, spec: LaunchSpec, stage: Path | None, lease: tuple[int, ...] | None,
                 *, request: dict | None = None) -> LaunchOutcome:

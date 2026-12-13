@@ -6560,6 +6560,33 @@ def _sigterm_as_interrupt():
         raise SystemExit(130)
 
 
+def _verified_checkpoint_prefix(run_dir: Path, checkpoint: object, tape: int, replayed: int) -> int:
+    """Only credit a restored prefix after strict replay verified the tail and any pending request."""
+    if not isinstance(checkpoint, dict) or not checkpoint.get("dir") or checkpoint.get("status") == "skipped":
+        return 0
+    prefix = checkpoint.get("sends")
+    if (type(prefix) is not int or prefix <= 0 or checkpoint.get("tail") != replayed
+            or prefix + replayed != tape):
+        return 0
+    pending = checkpoint.get("pending")
+    expected = pending.get("send") if isinstance(pending, dict) else tape
+    try:
+        with (run_dir / "engine.log").open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.startswith(LOG_PREFIX):
+                    continue
+                try:
+                    event = json.loads(line[len(LOG_PREFIX):])
+                except ValueError:
+                    continue
+                if (isinstance(event, dict) and event.get("kind") == "checkpoint_verified"
+                        and event.get("send") == expected and event.get("replayed") == replayed):
+                    return prefix
+    except (OSError, UnicodeError):
+        pass
+    return 0
+
+
 def _resume_record(run_dir: Path, resume: dict, summary: dict) -> dict[str, object]:
     """What this resume actually did: how much of the recorded run it replayed, and whether faithfully."""
     tape = len(resume.get("tape") or [])
@@ -6571,10 +6598,11 @@ def _resume_record(run_dir: Path, resume: dict, summary: dict) -> dict[str, obje
             divergence = json.loads(path.read_text())
         except (OSError, ValueError):
             divergence = {"error": "resume-divergence.json unreadable"}
+    restored = _verified_checkpoint_prefix(run_dir, resume.get("checkpoint"), tape, replayed)
     return {"attempt": resume.get("attempt"), "previous_attempt": resume.get("previous_attempt"),
             "recorded_exchanges": tape, "replayed": replayed,
-            # Faithful = every recorded exchange was replayed against a byte-matching rebuilt request.
-            "faithful": divergence is None and replayed == tape,
+            **({"restored_exchanges": restored} if restored else {}),
+            "faithful": divergence is None and restored + replayed == tape,
             "went_live_at_recorded_exchange": None if divergence is None else divergence.get("tape_position"),
             "divergence": divergence, "model_swap": resume.get("model_swap")}
 

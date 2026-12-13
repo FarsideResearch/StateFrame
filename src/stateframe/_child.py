@@ -2346,7 +2346,9 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
     from kernel_exec_session import ExecSession
     from kernel_shell_tool import configure as configure_shell
     session = ExecSession(run)
-    started = time.monotonic()
+    # Checkpoint restore rebases the engine clock. Measure this process on one clock.
+    attempt_clock = time.monotonic
+    started = attempt_clock()
     result: object = None
     mutation_runtime = None
     try:
@@ -2551,7 +2553,7 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
                     emit("engine_error", error="SlotLeaseCleanupFailed", detail=str(error)[:300])
                     result, status = {"result": "ENGINE_ERROR", "error": "SlotLeaseCleanupFailed"}, 1
         _finish_checkpoint_writer(teardown)
-    elapsed = time.monotonic() - started
+    elapsed = attempt_clock() - started
     atomic_bytes(run / "engine-result.json", json.dumps(
         {"result": result, "seconds": round(elapsed, 3), "exit_status": status},
         default=str, indent=1).encode("utf-8"))

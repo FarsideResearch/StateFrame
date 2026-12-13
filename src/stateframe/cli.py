@@ -16,7 +16,7 @@ from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointKeyEnvironme
 
 _defer_subcommand_imports = _startup_optimization_enabled()
 if not _defer_subcommand_imports:
-    from . import inspect_run
+    from . import inspect_run  # noqa: F401 - eager startup mode
 
 from .task_row import TaskRowError
 from .workcopy import WorkCopyError
@@ -25,7 +25,7 @@ from .engine.kernel_parallel_records import PARALLEL_LIMIT_OPTIONS, display_limi
 from . import instructions as project_instructions
 
 if not _defer_subcommand_imports:
-    from . import skills
+    from . import skills  # noqa: F401 - eager startup mode
 
 from datetime import datetime, timezone
 
@@ -1007,8 +1007,13 @@ def _print_summary(summary: dict) -> None:
         how = ("faithful replay" if resumed.get("faithful") else
                f"replay went live early at recorded exchange {resumed.get('went_live_at_recorded_exchange')}"
                if resumed.get("went_live_at_recorded_exchange") else "replay incomplete")
-        rows.append(("resume", f"attempt {resumed.get('attempt')}: replayed {resumed.get('replayed')}/"
-                               f"{resumed.get('recorded_exchanges')} recorded exchanges ({how})"))
+        restored = resumed.get("restored_exchanges")
+        total = resumed.get("recorded_exchanges")
+        if type(restored) is int and type(total) is int and 0 < restored <= total:
+            counts = f"restored {restored} from checkpoint, replayed {resumed.get('replayed')}/{total - restored} remaining"
+        else:
+            counts = f"replayed {resumed.get('replayed')}/{total} recorded"
+        rows.append(("resume", f"attempt {resumed.get('attempt')}: {counts} exchanges ({how})"))
     if "applied_in_place" in summary:
         rows.append(("applied to repo", ", ".join(summary["applied_in_place"]) or
                      summary.get("in_place_skipped", "nothing")))

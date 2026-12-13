@@ -167,8 +167,12 @@ def verify(root, parallel):
                     runner.terminate()
                     runner.wait(timeout=30)
         with (root / "resume.log").open("x") as log:
+            resumed_at = time.monotonic()
             subprocess.run([*cli, "resume", str(run), "--endpoint", endpoint, "--keep-checkpoints"],
                            env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True)
+        elapsed = json.loads((run / "engine-result.json").read_bytes())["seconds"]
+        if not 0 <= elapsed <= time.monotonic() - resumed_at + 1:
+            raise RuntimeError("invalid resumed attempt duration")
         script.assert_consumed()
         summary = json.loads((run / "summary.json").read_bytes())
         if summary["tests_before"]["exit_code"] == 0 or summary["tests_after"]["exit_code"] != 0:
@@ -177,6 +181,11 @@ def verify(root, parallel):
         calls = use_ids(run)
         if len(restored) != 1 or sorted(calls.values()) != ["file_facts", "slow_reader"]:
             raise RuntimeError("missing checkpoint or duplicate call")
+        receipt = summary["resume"]
+        if (not receipt["faithful"] or receipt.get("restored_exchanges") != restored[0]["sends"]
+                or receipt["recorded_exchanges"] != restored[0]["sends"] + receipt["replayed"]
+                or receipt["replayed"] < 1):
+            raise RuntimeError("checkpoint and replay counts disagree")
         journal = rows(run / "mutations/journal.jsonl")
         for call, name in calls.items():
             kinds = [row["kind"] for row in journal if row.get("call") == call]

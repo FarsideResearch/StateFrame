@@ -8,6 +8,43 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
+@pytest.mark.parametrize("event,tail,verified", [
+    (None, 1, False), ({"kind": "replay_done", "send": 5, "replayed": 1}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 4, "replayed": 1}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 0}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 1}, 0, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 1}, 1, True),
+])
+def test_resume_credits_only_verified_checkpoint_prefix(tmp_path, event, tail, verified):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": tail}
+    resume = {"tape": [1, 2, 3, 4, 5], "checkpoint": checkpoint}
+    if event:
+        (tmp_path / "engine.log").write_text("[sf] {\n" + runner.LOG_PREFIX + json.dumps(event) + "\n")
+    summary = {"replayed_sends": 1}
+    receipt = runner._resume_record(tmp_path, resume, summary)
+    assert receipt["faithful"] is verified
+    assert receipt.get("restored_exchanges", 0) == (4 if verified else 0)
+    assert receipt["recorded_exchanges"] == 5 and receipt["replayed"] == 1
+    checkpoint["status"] = "skipped"
+    assert not runner._resume_record(tmp_path, resume, summary)["faithful"]
+    assert runner._resume_record(tmp_path, resume, {"replayed_sends": 5})["faithful"]
+
+
+def test_checkpoint_pending_verification_and_divergence(tmp_path):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": 0, "pending": {"send": 5}}
+    resume = {"tape": [1, 2, 3, 4], "checkpoint": checkpoint}
+    assert not runner._resume_record(tmp_path, resume, {})["faithful"]
+    event = {"kind": "checkpoint_verified", "send": 5, "replayed": 0}
+    (tmp_path / "engine.log").write_text(runner.LOG_PREFIX + json.dumps(event) + "\n")
+    assert runner._resume_record(tmp_path, resume, {})["faithful"]
+    (tmp_path / "resume-divergence.json").write_text('{"tape_position": 5}')
+    assert not runner._resume_record(tmp_path, resume, {})["faithful"]
+
+
 def test_resume_reconciles_mutation_pending_before_refusal(tmp_path, monkeypatch):
     from stateframe import resume
 

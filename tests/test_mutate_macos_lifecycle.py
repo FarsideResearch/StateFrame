@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 import kernel_mutate_exec as execution
-from kernel_mutate_policy import Budget
+from kernel_mutate_policy import Budget, MutationPolicy
 from kernel_mutate_records import Journal
 from kernel_mutate_runtime import MutationRuntime
 import kernel_mutate_sweep as sweep
@@ -17,6 +17,7 @@ import kernel_mutate_vz as vz
 
 @pytest.mark.parametrize("gib,free,status,capacity", [
     (16, 55, 0, 1), (24, 30, 0, 2), (36, 29, 0, 1), (36, 14, 0, 0), (64, 55, 1, 0),
+    (36, 15, 0, 1), (36, 101, 0, 0), (36, "unknown", 0, 0),
 ])
 def test_capacity_respects_host_headroom(monkeypatch, gib, free, status, capacity):
     monkeypatch.setattr(vz.platform, "system", lambda: "Darwin")
@@ -24,6 +25,16 @@ def test_capacity_respects_host_headroom(monkeypatch, gib, free, status, capacit
     monkeypatch.setattr(vz.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=status, stdout=output))
     monkeypatch.setattr(vz.subprocess, "check_output", lambda *a, **k: str(gib << 30).encode())
     assert vz._capacity() == capacity
+
+
+def test_missing_pressure_blocks_launch_but_unknown_memory_size_only_blocks_second_slot(monkeypatch):
+    monkeypatch.setattr(vz.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(vz.subprocess, "run", Mock(side_effect=OSError("unavailable")))
+    assert vz._capacity() == 0
+    result = SimpleNamespace(returncode=0, stdout=b"System-wide memory free percentage: 42%")
+    monkeypatch.setattr(vz.subprocess, "run", Mock(return_value=result))
+    monkeypatch.setattr(vz.subprocess, "check_output", Mock(side_effect=OSError("unavailable")))
+    assert vz._capacity() == 1
 
 
 def test_slots_exclude_old_owners_and_share_a_hard_cap(tmp_path, monkeypatch):
@@ -66,6 +77,37 @@ def test_prelaunch_contention_refunds_only_unstarted_work(tmp_path):
     with pytest.raises(execution.MutationContainmentError):
         runtime._launch(execution.LaunchSpec("payload", "call", "c" * 32, None, {}, {}, b"{}", spec.limits))
     assert Budget().fold(runtime.journal.events()).remaining()["invocations"] == 39
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_busy_launch_releases_snapshots_and_completes_watch_ticks(tmp_path, monkeypatch, watch):
+    import kernel_mutate_build
+    import kernel_mutate_qualify
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "events.log").write_text("line\n")
+    root = tmp_path / "rt"
+    root.mkdir()
+    runtime = MutationRuntime(level="prebuilt", journal=Journal(tmp_path), repo=repo,
+                              policy=MutationPolicy(level="prebuilt"),
+                              executor_factory=lambda: SimpleNamespace(root=root))
+    args = {"input": {"input_id": "in0"}, "inputs": ["events.log"]}
+    monkeypatch.setattr(kernel_mutate_build, "admit", Mock(return_value=SimpleNamespace(admission_digest="a")))
+    monkeypatch.setattr(kernel_mutate_qualify, "_binding", lambda: {"closure_digest": "c", "sdk_digest": "d"})
+    monkeypatch.setattr(runtime, "_launch", Mock(side_effect=execution.MutationAdmissionBusy("busy")))
+    if watch:
+        args.update(every_turns=1, max_ticks=1)
+        assert "WATCHING" in runtime.dispatch({"op": "watch", "id": "log_watch",
+                                              "args": json.dumps(args)}, "register")
+        assert "REFUSED MUTATION_WATCH busy" in runtime.tick("parent", 1)[0]
+        kinds = [row["kind"] for row in runtime.journal.events()]
+        assert kinds.count("WATCH_TICK_INTENT") == kinds.count("WATCH_TICK_COMPLETE") == 1
+    else:
+        with pytest.raises(execution.MutationAdmissionBusy):
+            runtime._use("file_facts", args, "file")
+    runtime._launch.assert_called_once()
+    assert not list((root / "in").iterdir())
 
 
 def _row(state, *, role="payload", call="call"):

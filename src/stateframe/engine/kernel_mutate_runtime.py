@@ -749,9 +749,9 @@ class MutationRuntime:
                                            result=frame.result, source_digest=staged.source_digest,
                                            input_value=args)
         except BaseException as error:
-            # A budget refusal leaves no snapshot; any other raise keeps the bound input
-            # for the caller that owns the launch, which is torn down with the executor root.
-            keep_snapshot = not isinstance(error, MutationBudgetError)
+            # Prelaunch refusals have no active reader. Retain uncertain launches
+            # until the executor has verified teardown.
+            keep_snapshot = not isinstance(error, (MutationBudgetError, MutationAdmissionBusy))
             raise
         finally:
             if snapshot_root is not None and not keep_snapshot:
@@ -1145,12 +1145,14 @@ class MutationRuntime:
                     watch["identities"].pop(path, None)
                 facts.append({"path": path, "state": state, "identity": identity})
             snapshots = None
+            watch_root = None
             snapshot_error = None
             if all(row["state"] != "deletion" for row in facts):
                 try:
                     executor = self._ensure_executor()
+                    watch_root = executor.root / "in" / uuid.uuid4().hex
                     snapshots = admit_inputs(self.repo, request["inputs"], self.policy,
-                                             snapshot_root=executor.root / "in" / uuid.uuid4().hex,
+                                             snapshot_root=watch_root,
                                              ordinary_read_globs=self.ordinary_read_globs)
                 except (OSError, ValueError) as error:
                     snapshot_error = type(error).__name__
@@ -1195,8 +1197,10 @@ class MutationRuntime:
                                             record_evidence=False)
                 if observation.startswith("REFUSED "):
                     raise ValueError(observation)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, MutationAdmissionBusy) as error:
                 observation = _refuse("WATCH", str(error)[:160])
+            if snapshots is not None and watch_root is not None:
+                _remove_snapshot_root(watch_root)
             watch["ticks"] += 1
             if observation == watch.get("last"):
                 watch["coalesced"] += 1

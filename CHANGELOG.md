@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Apple silicon guests start faster by preparing Python library information at build time. Independent runs can use two guest slots when memory permits. Rebuild the matching Mac guest before using these changes.
+- The Mac guest owner now records shutdown even when the engine is killed. Resume checks that record and the web worker lock before settling interrupted calls.
+- Resume reports verified checkpoint exchanges separately from replayed requests. Engine time measures the current attempt even when the restored engine clock shifts.
+
 ## 0.12.19 (2026-12-13)
 
 - Apple silicon Macs can use `html_extract` and authored public web mutations. A separate sandboxed broker fetches the page while mutation guests stay offline. Rebuild the Mac guest for this release. Public web access remains off by default.
