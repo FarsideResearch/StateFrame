@@ -97,6 +97,7 @@ def test_busy_launch_releases_snapshots_and_completes_watch_ticks(tmp_path, monk
     monkeypatch.setattr(kernel_mutate_qualify, "_binding", lambda: {"closure_digest": "c", "sdk_digest": "d"})
     monkeypatch.setattr(runtime, "_launch", Mock(side_effect=execution.MutationAdmissionBusy("busy")))
     if watch:
+        args["input"]["patterns"] = ["line"]
         args.update(every_turns=1, max_ticks=1)
         assert "WATCHING" in runtime.dispatch({"op": "watch", "id": "log_watch",
                                               "args": json.dumps(args)}, "register")
