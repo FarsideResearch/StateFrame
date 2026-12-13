@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.21 (2026-12-13)
+
+- Fixed a batch editing error that could stop a second edit when the first replacement ended in a newline. Structured whole-file edits now use the same source for retry checks, writing the file and verifying the result.
+
 ## 0.12.20 (2026-12-13)
 
 - Corrected the public API description sent to the independent test writer for properties on Python dataclasses. A generated check could try to call a number or a string and fail before it compared the requested result.

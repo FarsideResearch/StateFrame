@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint examples referenced 0.12.19. | Carry the ten captured requests from signed 0.12.20. | Compare exact requests with the previous release. |
+| Whole-file batches | The first write could lose a newline and block the next edit. | Check exact file contents, retry records, later calls and blank input. | Keep the executor and the batch verifier in agreement. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.17. | Carry the ten captured requests from signed 0.12.19. | Compare exact requests with the previous release. |
 | Mutation handles | The reviewed launch sites moved to a separate method. | Check the same two sites in their current owner, including unexpected counts and request identifiers. | Keep failures deterministic and flag unreviewed sources. |
 | Dataclass properties | Public Python properties could look like callable methods. | Check declaration forms, field conflicts and saved signatures. | Read a property as a value and leave methods callable. |

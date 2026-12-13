@@ -200,6 +200,10 @@ A separate, off-by-default profile switch controls whether the escalation is
 delivered to the model; the `unit_coalesce_escalate` journal event is recorded either way. Advisory helpers fail open on `Exception`, journal/log the
 reason, and preserve completed gate advances; process-control exceptions propagate.
 
+## Whole-file edits in a batch
+
+The structured `edit` tool preserves surrounding whitespace when it replaces an entire file with nonblank source. Function replacements and fenced code blocks use separate parsing rules. A later edit can still be refused if the first edit produces different content from the requested replacement or changes another file.
+
 ## Line endings in files the model did not edit
 
 When a run edits files in place, text files in the edit scope that the model did not change can still be rewritten: Windows (CRLF) line endings, old Mac (CR-only) line endings, mixed line endings and a leading byte-order mark can come back changed. The same changes appear in exported patches, so applying a patch with `git am` carries them too. Files with plain LF line endings and no byte-order mark are not affected.
