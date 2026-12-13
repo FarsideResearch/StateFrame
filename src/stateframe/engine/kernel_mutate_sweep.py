@@ -61,9 +61,10 @@ def _unresolved(root_fd, reason):
     os.fsync(root_fd)
 
 
-def _rows(root_fd):
+def _rows(root_fd, *, locked_fd=None):
     try:
-        fd = os.open("launches.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        fd = (os.dup(locked_fd) if locked_fd is not None else
+              os.open("launches.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd))
     except FileNotFoundError:
         return []
     try:
@@ -205,8 +206,55 @@ def _remove_tree(fd, *, parent_fd, name, inode):
     os.fsync(parent_fd)
 
 
+def _verify_guest_stops(rows, proof):
+    """Only the owner-ledger recipe syncs STARTED before boot and EXITED after stop."""
+    if proof not in (None, "owner-ledger"):
+        raise ValueError("unknown guest shutdown protocol")
+    launches = {}
+    for row in rows:
+        key = row["launch"]
+        state = row["state"]
+        identity = row.get("call"), row.get("role")
+        if not isinstance(key, str) or not key:
+            raise ValueError("invalid guest launch")
+        if proof and (not isinstance(identity[0], str) or not identity[0]
+                      or identity[1] not in ("payload", "validator", "smoke", "broker")):
+            raise ValueError("invalid guest launch identity")
+        if key not in launches:
+            if state != "PREPARED":
+                raise ValueError("missing guest preparation")
+        else:
+            previous, original = launches[key]
+            if identity != original:
+                raise ValueError("guest launch identity differs")
+            if proof and identity[1] != "broker":
+                expected = {"PREPARED": ("STARTED",), "STARTED": ("RELEASED", "EXITED"),
+                            "RELEASED": ("EXITED",), "EXITED": ("REAPED",)}
+            else:
+                expected = {"PREPARED": ("REAPED",)}
+            if state not in expected.get(previous, ()):
+                raise ValueError("guest teardown unverified")
+        launches[key] = state, identity
+    # A bare PREPARED in this protocol never started a VM. Both leases must
+    # already be held by the sweeper, including for an interrupted broker.
+    terminal = ("PREPARED", "EXITED", "REAPED") if proof else ("REAPED",)
+    if any(state not in terminal for state, _ in launches.values()):
+        raise ValueError("missing guest stop receipt")
+
+
+def _take_lease(fd, deadline):
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def sweep(rt_parent: Path, *, run_locks: Callable, boot_id: str | None = None,
-          dry_run: bool = False) -> SweepReport:
+          dry_run: bool = False, guest_wait_s: float = 0) -> SweepReport:
     """Sweep only unlocked roots; unprovable process or inode state leaves a root."""
     parent = Path(rt_parent)
     try:
@@ -253,20 +301,19 @@ def sweep(rt_parent: Path, *, run_locks: Callable, boot_id: str | None = None,
                         lease = os.open("launches.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                         dir_fd=root_fd)
                         try:
-                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            rows = _rows(root_fd)
-                            if owner["boot_id"] == current_boot:
-                                pending = set()
-                                for row in rows:
-                                    key = row["launch"]
-                                    if row["state"] == "PREPARED" and key not in pending:
-                                        pending.add(key)
-                                    elif row["state"] == "REAPED" and key in pending:
-                                        pending.remove(key)
-                                    else:
-                                        raise ValueError("guest teardown unverified")
-                                if pending:
-                                    raise ValueError("missing guest stop receipt")
+                            deadline = time.monotonic() + min(guest_wait_s, 5.0)
+                            _take_lease(lease, deadline)
+                            broker = os.open("owner.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                             dir_fd=root_fd)
+                            try:
+                                if not os.path.samestat(os.fstat(broker), owner_info):
+                                    raise ValueError("guest owner changed")
+                                _take_lease(broker, deadline)
+                                rows = _rows(root_fd, locked_fd=lease)
+                                if owner["boot_id"] == current_boot:
+                                    _verify_guest_stops(rows, owner.get("stop_proof"))
+                            finally:
+                                os.close(broker)
                             _remove_tree(root_fd, parent_fd=parent_fd, name=name,
                                          inode=(info.st_dev, info.st_ino))
                             cleaned.append(name)

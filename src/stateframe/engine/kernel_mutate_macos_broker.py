@@ -142,7 +142,7 @@ def qualify() -> dict:
         raise MutationPlatformError("macOS web broker failed qualification") from error
 
 
-def launch(spec, request: dict, expected: dict):
+def launch(spec, request: dict, expected: dict, *, lease: int | None = None):
     if __package__:
         from .kernel_mutate_exec import CleanupReport, LaunchOutcome, MutationContainmentError
     else:
@@ -158,7 +158,8 @@ def launch(spec, request: dict, expected: dict):
     output = b""
     process = subprocess.Popen(command, cwd="/", env={"SSL_CERT_FILE": _CA, "SSL_CERT_DIR": ""},
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               close_fds=True, start_new_session=True)
+                               close_fds=True, start_new_session=True,
+                               pass_fds=() if lease is None else (lease,))
     try:
         output, overflow = _exchange(process, data, deadline, min(spec.limits.output_bytes, _MAX_FRAME))
     except (TimeoutError, subprocess.TimeoutExpired):

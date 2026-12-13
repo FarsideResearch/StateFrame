@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import asdict
 import fcntl
 import hashlib
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import re
 import stat
 import struct
 import subprocess
@@ -27,7 +28,7 @@ _ENGINE = Path(__file__).resolve().parent
 _ASSETS = {"owner": 8 << 20, "Image": 128 << 20, "initrd": 192 << 20}
 _MAX_REPLY = 2 << 20
 # Changes to the trusted recipe must also invalidate the engine-bound install.
-RECIPE_SHA256 = "031380a8df10db63bd75204296538681417cc219677c6e0c12d777c0ddb7d65c"
+RECIPE_SHA256 = "0e5cd14919d7eabed883a84402640416c9004de804c00fad00d789b61f7e6bee"
 
 
 def _digest(path):
@@ -127,27 +128,78 @@ def _reply(data, spec):
     return record, output
 
 
+def _capacity():
+    """Use a second 768 MiB guest only with ample host headroom."""
+    if platform.system() != "Darwin":
+        return 1
+    try:
+        pressure = subprocess.run(["/usr/bin/memory_pressure", "-Q"], cwd="/", env={},
+                                  capture_output=True, timeout=1)
+        if pressure.returncode:
+            return 0
+        match = re.search(rb"System-wide memory free percentage:\s*(\d+)%", pressure.stdout)
+        if not match:
+            return 1
+        free = int(match[1])
+        if free < 15:
+            return 0
+        if not 30 <= free <= 100:
+            return 1
+        total = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], cwd="/",
+                                        env={}, stderr=subprocess.DEVNULL, timeout=1)
+        return 2 if int(total) >= 24 << 30 else 1
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
+
+
 @contextmanager
-def slot():
-    """Share one launch slot across engine versions, profiles and selftests."""
-    lock = installation().parent / "macos-vz.lock"
+def _lock(lock, mode):
     fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
             raise ValueError("unsafe macOS guest lock")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            if __package__:
-                from .kernel_mutate_exec import MutationStartupTimeout
-            else:
-                from kernel_mutate_exec import MutationStartupTimeout
-            raise MutationStartupTimeout("macOS guest busy, retry after the active launch") from error
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def slot(*, wait_s=0.0):
+    """Older owners take an exclusive lock. Two-slot owners share it plus a numbered lease."""
+    if __package__:
+        from .kernel_mutate_exec import MutationAdmissionBusy
+    else:
+        from kernel_mutate_exec import MutationAdmissionBusy
+
+    root = installation().parent
+    deadline = time.monotonic() + wait_s
+    while True:
+        capacity = _capacity()
+        with ExitStack() as held:
+            leases = None
+            if capacity:
+                try:
+                    mode = fcntl.LOCK_SH if capacity == 2 else fcntl.LOCK_EX
+                    guard = held.enter_context(_lock(root / "macos-vz.lock", mode))
+                    for index in range(capacity):
+                        try:
+                            number = held.enter_context(_lock(root / f"macos-vz.{index}.lock", fcntl.LOCK_EX))
+                        except BlockingIOError:
+                            continue
+                        leases = (guard, number)
+                        break
+                except BlockingIOError:
+                    pass
+            if leases is not None:
+                yield leases
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MutationAdmissionBusy("macOS guest slots busy" if capacity else "macOS memory pressure")
+        time.sleep(min(remaining, 0.2))
 
 
 def launch(spec, stage, leases, expected):
@@ -165,9 +217,10 @@ def launch(spec, stage, leases, expected):
         # Only the trusted, signed owner can write to stdout. It caps the frame
         # and releases it only from VZ's successful stop completion callback.
         budget = math.ceil(spec.limits.wall_s) + 15
-        result = subprocess.run([str(root / "owner"), str(root), str(budget)], cwd="/", env={},
+        result = subprocess.run([str(root / "owner"), str(root), str(leases[0]), spec.launch,
+                                 spec.call, spec.role, str(os.getpid()), str(budget)], cwd="/", env={},
                                 input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=budget + 5, pass_fds=leases)
+                                timeout=budget + 5, pass_fds=leases, start_new_session=True)
         if result.returncode == 76 and not result.stdout:
             return LaunchOutcome(None, True, b"", False, spec.limits.wall_s, None,
                                  CleanupReport(True, 0, (), "VZ stopped on deadline"),

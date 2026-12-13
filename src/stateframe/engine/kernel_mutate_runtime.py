@@ -15,11 +15,11 @@ from typing import Mapping
 if __package__:
     from .kernel_mutate_inputs import admit_inputs, input_id_for, input_path_admitted
     from .kernel_mutate_build import BuildError, _safe_detail
-    from .kernel_mutate_exec import MutationStartupTimeout
+    from .kernel_mutate_exec import MutationAdmissionBusy, MutationStartupTimeout
 else:
     from kernel_mutate_inputs import admit_inputs, input_id_for, input_path_admitted
     from kernel_mutate_build import BuildError, _safe_detail
-    from kernel_mutate_exec import MutationStartupTimeout
+    from kernel_mutate_exec import MutationAdmissionBusy, MutationStartupTimeout
 
 
 LEVELS = ("off", "prebuilt", "authored")
@@ -527,6 +527,10 @@ class MutationRuntime:
                                 id=token + ":" + name)
         try:
             outcome = self._ensure_executor().run(spec)
+        except MutationAdmissionBusy:
+            for name, _ in reservations:
+                self.journal.append("BUDGET_SETTLE", id=token + ":" + name, amount=0)
+            raise
         except MutationStartupTimeout:
             self.retire_hook_executor()
             raise

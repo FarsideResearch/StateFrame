@@ -90,6 +90,35 @@ def test_effect_free_pending_mutation_is_completed_as_interrupted(tmp_path):
     assert completed.observation.startswith("REFUSED MUTATION_INTERRUPTED")
 
 
+def test_mac_resume_waits_for_owner_before_settling_prepared_call(tmp_path: Path, monkeypatch):
+    from stateframe import resume
+    from stateframe.engine import kernel_mutate_records as records
+    from stateframe.engine import kernel_mutate_sweep as sweep
+
+    home = tmp_path / "home"
+    seed = "a" * 32
+    root = home / "rt" / "mutations" / seed
+    root.mkdir(parents=True)
+    (root / "launches.jsonl").write_text(json.dumps({"launch": "launch-1", "state": "PREPARED"}) + "\n")
+    (tmp_path / "spec.json").write_text(json.dumps({"run_identity_seed": seed,
+                                                   "environment": {"STATEFRAME_HOME": str(home)}}))
+    monkeypatch.setattr(resume, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(resume, "_lock_holder", lambda _: None)
+    monkeypatch.setattr(resume, "ToolTape", lambda _: SimpleNamespace())
+    monkeypatch.setattr(records, "reconcile", lambda *a, **kw: SimpleNamespace(
+        refuse=None, actions=[SimpleNamespace(kind="interrupt", call_id="pending")]))
+
+    def deny(parent, *, run_locks, guest_wait_s):
+        assert parent == root.parent and not run_locks(seed) and run_locks("unrelated")
+        assert 0 < guest_wait_s <= 5
+        return SimpleNamespace(unresolved=(seed,))
+
+    monkeypatch.setattr(sweep, "sweep", deny)
+    with pytest.raises(resume.ResumeRefused, match="MUTATION_CONTAINMENT"):
+        resume._reconcile_mutations(tmp_path)
+    assert not records.Journal(tmp_path).events()
+
+
 def test_resume_sweeps_interrupted_launch_before_completing_intent(tmp_path, monkeypatch):
     from stateframe import resume
 

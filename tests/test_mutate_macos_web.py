@@ -7,7 +7,8 @@ import socket
 import subprocess
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +38,7 @@ def _executor(clean=True):
     runner._seen = set()
     runner._vz = SimpleNamespace(slot=lambda: pytest.fail("broker used guest slot"))
     runner._broker_binding = {"python": "qualified"}
+    runner._owner = Path(__file__)
     runner._broker = Mock()
     runner._broker.launch.return_value.cleanup.ok = clean
     runner._record = Mock()
@@ -47,7 +49,8 @@ def test_only_request_reaches_qualified_broker_once():
     runner = _executor()
     spec = _spec()
     assert runner.run(spec).cleanup.ok
-    runner._broker.launch.assert_called_once_with(spec, {"url": "https://example.com/"}, runner._broker_binding)
+    runner._broker.launch.assert_called_once_with(spec, {"url": "https://example.com/"}, runner._broker_binding,
+                                                  lease=ANY)
     assert [call.args[1] for call in runner._record.call_args_list] == ["PREPARED", "REAPED"]
     with pytest.raises(ValueError, match="unique"):
         runner.run(spec)
@@ -114,7 +117,7 @@ def test_worker_isolated_and_reaped_on_failure(monkeypatch, failure):
     assert args[0][:4] == ["/qualified", "-I", "-S", "-B"]
     assert args[0][-1] == str(os.getpid())
     assert kwargs["env"] == {"SSL_CERT_FILE": broker._CA, "SSL_CERT_DIR": ""}
-    assert kwargs["cwd"] == "/" and kwargs["close_fds"] and "pass_fds" not in kwargs
+    assert kwargs["cwd"] == "/" and kwargs["close_fds"] and not kwargs["pass_fds"]
     assert kwargs["stderr"] == subprocess.DEVNULL
     child.kill.assert_called_once()
     child.wait.assert_called_once_with(timeout=3)

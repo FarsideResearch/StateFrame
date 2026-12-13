@@ -129,6 +129,10 @@ class MutationStartupTimeout(Exception):
     code = "MUTATION_STARTUP_TIMEOUT"
 
 
+class MutationAdmissionBusy(MutationStartupTimeout):
+    """Refused before staging, ledger writes or starting any process."""
+
+
 def _fsync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -284,6 +288,21 @@ def _runtime_roots_cached(python_name: str, stdlib_name: str, _python_mtime: int
                                     f"(exit {error.returncode})") from error
     except subprocess.SubprocessError as error:
         raise MutationPlatformError("cannot qualify Python runtime libraries: ldd did not finish") from error
+    return _parse_runtime_libraries(python, stdlib, binaries, output)
+
+
+def _guest_closure(report: str) -> RuntimeClosure:
+    """Only trusted guest init supplies this report, never a payload or host setting."""
+    python = Path(sys.executable).resolve(strict=True)
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
+    binaries = [python, *sorted((stdlib / "lib-dynload").glob("*.so"))]
+    if len(binaries) < 2 or len(report) > 1 << 20:
+        raise MutationPlatformError("invalid guest Python library inventory")
+    return _parse_runtime_libraries(python, stdlib, binaries, report)
+
+
+def _parse_runtime_libraries(python, stdlib, binaries, output) -> RuntimeClosure:
+    dynamic = stdlib / "lib-dynload"
     sections: dict[str, list[str]] = {str(python): []} if len(binaries) == 1 else {}
     current = str(python) if len(binaries) == 1 else None
     expected = {str(binary) for binary in binaries}
@@ -371,9 +390,12 @@ def _broker_config_roots() -> tuple[Path, ...]:
 class MutationExecutor:
     def __init__(self, runtime_root: Path, *, network_envelope: Literal["none", "full"],
                  launch_stage_hook: Callable[[str], None] | None = None, qualified_binding=None,
-                 brokered_inputs: bool = False):
+                 brokered_inputs: bool = False, guest_ldd: str | None = None):
         if network_envelope not in {"none", "full"}:
             raise ValueError("invalid mutation network envelope")
+        if guest_ldd is not None and (not sys.platform.startswith("linux")
+                                     or not brokered_inputs or network_envelope != "none"):
+            raise ValueError("library inventory is reserved for the offline guest")
         requested_root = Path(runtime_root).absolute()
         if requested_root.is_symlink():
             raise ValueError("mutation runtime root cannot be a symlink")
@@ -402,7 +424,7 @@ class MutationExecutor:
                 self._open_vz(qualified_binding)
                 return
             _hook_timing("qualification begin")
-            closure = _runtime_closure()
+            closure = _runtime_closure() if guest_ldd is None else _guest_closure(guest_ldd)
             self._roots = closure.roots
             self._hidden = closure.hidden if sys.platform.startswith("linux") else ()
             self._broker_roots = _broker_config_roots() if network_envelope == "full" else ()
@@ -458,19 +480,25 @@ class MutationExecutor:
         # The VM owner inherits this lease. A sweep never signals a stale Darwin PID.
         fcntl.flock(self._ledger, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with self._owner.open("x") as stream:
-            json.dump({"backend": "macos-vz", "boot_id": _boot_id(), "run_uuid": self.root.name}, stream)
+            json.dump({"backend": "macos-vz", "boot_id": _boot_id(), "run_uuid": self.root.name,
+                       "stop_proof": "owner-ledger"}, stream)
             stream.flush()
             os.fsync(stream.fileno())
         _fsync_dir(self.root)
 
-    def _run_vz(self, spec: LaunchSpec, stage: Path | None, lease: int | None,
+    def _run_vz(self, spec: LaunchSpec, stage: Path | None, lease: tuple[int, ...] | None,
                 *, request: dict | None = None) -> LaunchOutcome:
         try:
             self._record(spec, "PREPARED")
             if spec.role == "broker":
-                outcome = self._broker.launch(spec, request, self._broker_binding)
+                import fcntl
+                # Hold a read-only lease through broker exit. It cannot append
+                # to the lifecycle ledger or certify an external outcome.
+                with self._owner.open("rb") as lease_file:
+                    fcntl.flock(lease_file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    outcome = self._broker.launch(spec, request, self._broker_binding, lease=lease_file.fileno())
             else:
-                outcome = self._vz.launch(spec, stage, (self._ledger.fileno(), lease), self._vz_binding)
+                outcome = self._vz.launch(spec, stage, (self._ledger.fileno(), *lease), self._vz_binding)
                 _verify_unit_bytes(stage / "unit", spec.unit_dir.name)
                 _remove_tree(stage)
             if not outcome.cleanup.ok:
@@ -562,11 +590,11 @@ class MutationExecutor:
         if self._closed:
             raise MutationContainmentError("mutation executor is closed")
         if hasattr(self, "_vz") and spec.role != "broker":
-            with self._vz.slot() as lease:
+            with self._vz.slot(wait_s=0 if spec.budget_after_ready else 5) as lease:
                 return self._run_launch(spec, lease)
         return self._run_launch(spec, None)
 
-    def _run_launch(self, spec: LaunchSpec, lease: int | None) -> LaunchOutcome:
+    def _run_launch(self, spec: LaunchSpec, lease: tuple[int, ...] | None) -> LaunchOutcome:
         if spec.role not in {"payload", "validator", "smoke", "broker"}:
             raise ValueError("invalid launch role")
         if spec.budget_after_ready and (spec.role != "payload" or spec.limits.wall_s > 1.0
