@@ -1,5 +1,9 @@
 # Known limitations
 
+The missing-import check needs a current failure and a name specified by the task. It cannot prove that every conditional export is available. It leaves uncertain cases open to runtime checks, including wildcard imports and dynamic module lookup.
+
+Checkpoint selection recognizes new custom-named pytest files from the original repository configuration and test definitions in each capture. Collection hooks and plugins can discover other files. Keeping a test in the delivered change does not establish that the test passes.
+
 When several Python environments are on PATH, StateFrame can discover an interpreter but cannot tell which one has your project dependencies. Use `--test-python PATH` to choose it explicitly.
 
 The host can reopen a requirement after an edit invalidates evidence it used. An open requirement can stay untested until a relevant check actually runs. A green visible suite can therefore coexist with open requirements.

@@ -16,9 +16,11 @@ from pathlib import Path
 if __package__:
     from . import kernel_witness_execution
     from .kernel_issue_exports import extract_public_exports
+    from .kernel_static_delivery_check import possible_module_bindings
 else:
     import kernel_witness_execution
     from kernel_issue_exports import extract_public_exports
+    from kernel_static_delivery_check import possible_module_bindings
 
 _LOGGER = logging.getLogger(__name__)
 _DOTTED = r"[\w.]+"
@@ -64,23 +66,11 @@ class _Workspace:
         try:
             if path.stat().st_size > _MAX_SOURCE:
                 return None
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            names = possible_module_bindings(tree)
         except (OSError, SyntaxError, ValueError, RecursionError):
             return None
-        names: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-                if node.name == "__getattr__":
-                    return None
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                for alias in node.names:
-                    if alias.name == "*":
-                        return None
-                    names.add((alias.asname or alias.name).partition(".")[0])
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                names.add(node.id)
-        return frozenset(names)
+        return None if names is None else frozenset(names)
 
     def has_name(self, module: str, name: str) -> bool:
         names = self._names(module)

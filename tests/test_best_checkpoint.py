@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from stateframe import best_checkpoint as bc
+from stateframe import test_runners
 from stateframe.best_checkpoint import SWITCH
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,93 @@ def _run(tmp_path: Path, captures: list[dict[str, str]]) -> Path:
 
 def _capture_models(source: str) -> dict[str, str]:
     return {"pkg/models.py": source}
+
+
+def test_checkpoint_keeps_configured_pytest_module_with_future_import(tmp_path, monkeypatch):
+    baseline = _baseline(tmp_path)
+    (baseline / "pytest.ini").write_text(
+        "[pytest]\npython_files = check_*.py\npython_functions = verify_*\ntestpaths = pkg\n",
+        encoding="utf-8",
+    )
+    target = "pkg/check_future.py"
+    source = "from pkg.models import FutureContract\n\ndef verify_future():\n    assert FutureContract\n"
+    latest = {**_capture_models(CLEAN_MODELS), target: source}
+    run = _run(tmp_path, [_capture_models(BASE_MODELS), latest])
+    read_config = test_runners._pytest_config_options
+    reads = []
+
+    def record_config(config):
+        reads.append(config)
+        return read_config(config)
+
+    monkeypatch.setattr(test_runners, "_pytest_config_options", record_config)
+    index, files, report = bc.choose(run, baseline, test_runner=lambda _root: frozenset(), original_tests={})
+
+    assert index == 2
+    assert files[target] == source.encode()
+    assert report["candidates"][2]["import_error"] is None
+    assert reads == [baseline / "pytest.ini"]
+
+
+@pytest.mark.parametrize("change", ["same-path-lookalike", "candidate-config", "outside-testpaths"])
+def test_configured_checkpoint_exemptions_stay_bound_to_baseline_and_candidate_source(tmp_path, change):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg" / "checks").mkdir()
+    (baseline / "pkg" / "checks" / "__init__.py").touch()
+    config = "[pytest]\npython_files = check_*.py\ntestpaths = pkg/checks\n"
+    (baseline / "pytest.ini").write_text(config, encoding="utf-8")
+    expected_test = "pkg/checks/check_future.py"
+    broken_import = "from pkg.models import FutureContract\n"
+    source = broken_import + "\ndef test_future():\n    assert FutureContract\n"
+    previous = {**_capture_models(CLEAN_MODELS), expected_test: source}
+    if change == "same-path-lookalike":
+        current = {**previous, expected_test: broken_import}
+    elif change == "candidate-config":
+        current = {**previous, "pytest.ini": config.replace("pkg/checks", "pkg"),
+                   "pkg/check_outside.py": source}
+    else:
+        current = {**previous, "pkg/check_outside.py": source}
+    run = _run(tmp_path, [previous, current])
+
+    index, files, report = bc.choose(run, baseline, test_runner=lambda _root: frozenset())
+
+    assert index == 1
+    assert files[expected_test] == source.encode()
+    assert "FutureContract" in report["candidates"][2]["import_error"]
+
+
+def test_checkpoint_scores_existing_product_even_with_new_test_function(tmp_path):
+    baseline = _baseline(tmp_path)
+    (baseline / "pytest.ini").write_text("[pytest]\npython_files = check_*.py\ntestpaths = pkg\n")
+    existing = "pkg/check_runtime.py"
+    (baseline / existing).write_text("VALUE = 1\n")
+    replacement = "from pkg.models import FutureContract\n\ndef test_future():\n    assert FutureContract\n"
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), {existing: replacement}])
+
+    index, files, report = bc.choose(run, baseline, original_tests={})
+
+    assert index == 1
+    assert existing not in files
+    assert "FutureContract" in report["candidates"][2]["import_error"]
+
+
+def test_checkpoint_does_not_trust_external_pytest_configuration_symlink(tmp_path, monkeypatch):
+    baseline = _baseline(tmp_path)
+    external = tmp_path / "external.ini"
+    external.write_text("[pytest]\npython_files = check_*.py\ntestpaths = pkg\n")
+    (baseline / "pytest.ini").symlink_to(external)
+    source = "from pkg.models import FutureContract\n\ndef test_future():\n    assert FutureContract\n"
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), {"pkg/check_future.py": source}])
+
+    def reject_read(_path):
+        pytest.fail("out-of-repository pytest configuration must not be read")
+
+    monkeypatch.setattr(test_runners, "_pytest_config_options", reject_read)
+    index, files, report = bc.choose(run, baseline, original_tests={})
+
+    assert index == 1
+    assert "pkg/check_future.py" not in files
+    assert "FutureContract" in report["candidates"][2]["import_error"]
 
 
 @pytest.fixture

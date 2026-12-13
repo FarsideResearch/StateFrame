@@ -57,6 +57,10 @@ If you use [`predict`](docs/guide/tools.md#interpreting-a-prediction), review th
 selected test result and the requirement list separately. An `UNPROBED` item
 still needs its own evidence, even when the selected tests pass.
 
+If a witness reports a missing import, check the exact import from the task.
+For example, a class defined in a submodule may still need to be exposed from
+the package. Rerun the check against the edited workspace.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:

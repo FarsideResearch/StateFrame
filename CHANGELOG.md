@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.12 (2026-12-13)
+
+- Fixed completion overlooking a failed import when a name promised by the task existed only inside a class, function or comprehension. A package can still provide names dynamically.
+- Fixed checkpoint selection dropping a newer change when a new pytest file used the project's custom naming rules and imported an unavailable symbol. Product imports and protection of the original tests still apply.
+
 ## 0.12.11 (2026-12-12)
 
 - Fixed a check shared by multiple requirements crediting all or none of them depending on their order. Each requirement now uses its own consumer coverage.

@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .engine.kernel_original_tests import changed_capture_tests, changed_original_tests
 from .storage_gc import _write_json_atomic
-from .test_runners import original_test_paths, repository_paths
+from .test_runners import load_pytest_discovery, original_test_paths, repository_paths
 from .workcopy import _hash_file
 
 SWITCH = "STATEFRAME_BEST_CHECKPOINT"
@@ -460,9 +460,15 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
                 and (changed := changed_capture_tests(candidate.files, original_tests))):
             candidate.skipped = "original tests changed: " + ", ".join(changed)
         candidates.append(candidate)
+    try:
+        discovery = load_pytest_discovery(baseline_dir, inspect_source=True)
+    except ValueError:
+        # Unusable discovery configuration cannot exempt new paths from product scoring.
+        discovery = None
     with tempfile.TemporaryDirectory(prefix=".best-checkpoint-", dir=run) as scratch_name:
         scratch = Path(scratch_name)
         baseline_changed = _baseline_python(baseline_dir)
+        baseline_python_paths = set(baseline_changed)
         # Without a test runner the score is binary (clean or not) and ties go to the newest capture,
         # so the newest clean capture wins: score the baseline, then captures newest first, and stop
         # at the first clean one. A hanging import costs one IMPORT_TIMEOUT_S per capture scored, so
@@ -490,7 +496,14 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
             except CaptureError as error:
                 candidate.export_error = str(error)
                 continue
-            changed = baseline_changed if candidate.index == 0 else list(graded)
+            if candidate.index == 0:
+                changed = baseline_changed
+            else:
+                # Exempt a new custom-named test using its own source and immutable baseline rules.
+                changed = [path for path, source in graded.items()
+                           if (source is None or discovery is None or not discovery.matches_path(path)
+                               or _is_test_path(path) or Path(path).as_posix() in baseline_python_paths
+                               or not discovery.matches_source(path, source))]
             try:
                 candidate.parse_error, candidate.import_error = _score(tree, changed, package_roots)
                 if (candidate.clean and test_runner is not None

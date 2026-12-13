@@ -10,6 +10,7 @@ import re
 import shlex
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .workcopy import IGNORE_DIRS
@@ -143,15 +144,37 @@ def _pytest_config_options(config: Path) -> dict[str, object] | None:
     return dict(parser.items(section))
 
 
-def discover_pytest_paths(paths: Iterable[str], *, repo: Path | None = None,
-                          source_versions: Sequence[Mapping[str, str | bytes | None]] = ()) -> tuple[str, ...]:
-    """Find pytest modules, optionally requiring test definitions for custom filenames."""
+@dataclass(frozen=True, slots=True)
+class PytestDiscovery:
+    patterns: tuple[str, ...]
+    testpaths: tuple[str, ...]
+    classes: tuple[str, ...]
+    functions: tuple[str, ...]
+
+    def matches_path(self, path: str) -> bool:
+        return (is_runnable_pytest_file(path, self.patterns)
+                and (not self.testpaths or _within_pytest_testpaths(path, self.testpaths)))
+
+    def matches_source(self, path: str, source: str | bytes | None) -> bool:
+        return is_pytest_test_file(path) or _defines_pytest_tests(source, self.classes, self.functions)
+
+
+def load_pytest_discovery(repo: Path | None, *, inspect_source: bool = False) -> PytestDiscovery:
+    """Read the repository's discovery configuration once for a series of source decisions."""
     patterns, testpaths = DEFAULT_PYTEST_FILE_PATTERNS, ()
     classes, functions = ("Test",), ("test",)
     options = None
     if repo is not None:
+        repo = repo.resolve()
         for name in PYTEST_CONFIG_FILES:
             config = repo / name
+            if config.is_symlink():
+                try:
+                    inside = config.resolve().is_relative_to(repo)
+                except (OSError, RuntimeError):
+                    inside = False
+                if not inside:
+                    raise ValueError(f"pytest configuration is outside the repository: {config}")
             if config.is_file() and (options := _pytest_config_options(config)) is not None:
                 break
     if options is not None:
@@ -164,19 +187,24 @@ def discover_pytest_paths(paths: Iterable[str], *, repo: Path | None = None,
             normalized = PurePosixPath(testpath.replace("\\", "/"))
             if normalized.is_absolute() or ".." in normalized.parts:
                 raise ValueError(f"cannot inspect pytest testpaths in {config}: {testpath}")
-        if source_versions:
+        if inspect_source:
             classes = _pytest_option_values(
                 options.get("python_classes"), option="python_classes", config=config, default=classes)
             functions = _pytest_option_values(
                 options.get("python_functions"), option="python_functions", config=config, default=functions)
+    return PytestDiscovery(patterns, testpaths, classes, functions)
+
+
+def discover_pytest_paths(paths: Iterable[str], *, repo: Path | None = None,
+                          source_versions: Sequence[Mapping[str, str | bytes | None]] = ()) -> tuple[str, ...]:
+    """Find pytest modules, optionally requiring test definitions for custom filenames."""
+    discovery = load_pytest_discovery(repo, inspect_source=bool(source_versions))
     matches = []
     for path in paths:
-        if not is_runnable_pytest_file(path, patterns):
+        if not discovery.matches_path(path):
             continue
-        if testpaths and not _within_pytest_testpaths(path, testpaths):
-            continue
-        if source_versions and not is_pytest_test_file(path) and not any(
-                _defines_pytest_tests(sources.get(path), classes, functions) for sources in source_versions):
+        if source_versions and not any(
+                discovery.matches_source(path, sources.get(path)) for sources in source_versions):
             continue
         matches.append(path)
     return tuple(sorted(matches))
