@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.11 (2026-12-12)
+
+- Fixed a check shared by multiple requirements crediting all or none of them depending on their order. Each requirement now uses its own consumer coverage.
+- Fixed a prediction that could mark every requirement satisfied after a single selected test passed. The public check still reports its result. Requirements without matching evidence remain unprobed.
+
 ## 0.12.10 (2026-12-12)
 
 - On tasks without a check, self-review asks for another reply only when the run can afford one. A final `done` can submit the edit, and any marks supplied with that reply count toward the review. The summary lists the remaining gaps.

@@ -456,12 +456,17 @@ def covered_requirement_ids(
     if not revisions:
         revisions = frozenset({str(ledger.get("current_revision", ""))})
     all_receipts = tuple(_sequence(ledger.get("receipts", ()))) + tuple(_sequence(receipts))
-    passed_checks = {
-        str(_field(receipt, "check_id", ""))
-        for receipt in all_receipts
-        if _receipt_passes(receipt, revisions)
-        and _receipt_has_reached_consumers(receipt, ledger)
-    }
+    # Retain the individual observations. A shared check ID does not imply
+    # that it exercised the same consumers for every linked requirement.
+    passed_checks: dict[str, list[Mapping[str, object]]] = {}
+    authored: list[Mapping[str, object]] = []
+    for receipt in all_receipts:
+        if not isinstance(receipt, Mapping) or not _receipt_passes(receipt, revisions):
+            continue
+        if _is_authored(receipt):
+            authored.append(receipt)
+        else:
+            passed_checks.setdefault(str(receipt.get("check_id", "")), []).append(receipt)
     failed_checks = {
         str(_field(receipt, "check_id", ""))
         for receipt in all_receipts
@@ -475,18 +480,15 @@ def covered_requirement_ids(
         if failed_checks.intersection(check_ids):
             blocked_clauses.add(authored_clause)
             continue
-        if passed_checks.intersection(check_ids):
+        if any(_check_covers_scope(receipt, requirement)
+               for check_id in check_ids for receipt in passed_checks.get(check_id, ())):
             covered.add(authored_clause)
-        host_span = _ledger_clause_span(ledger, requirement)
-        if any(
-                _receipt_passes(receipt, revisions)
-                and isinstance(_field(receipt, "provenance", {}), Mapping)
-                and _field(receipt, "provenance", {}).get("kind") == "AUTHORED_CHECK"
-                and _authored_bound(receipt, authored_clause, requirement.get("exact_clause", ""), host_span)
-                and _receipt_has_reached_consumers(receipt, ledger)
-                and _receipt_scope_complete(receipt, requirement)
-                for receipt in all_receipts):
-            covered.add(authored_clause)
+            continue
+        if authored:
+            host_span = _ledger_clause_span(ledger, requirement)
+            if any(_authored_bound(receipt, authored_clause, requirement.get("exact_clause", ""), host_span)
+                   and _check_covers_scope(receipt, requirement) for receipt in authored):
+                covered.add(authored_clause)
     all_witnesses = (
         tuple(_sequence(ledger.get("witness_receipts", ())))
         + tuple(_sequence(witnesses))
@@ -518,32 +520,14 @@ def covered_requirement_ids(
     return frozenset(covered - blocked_clauses)
 
 
-def _receipt_has_reached_consumers(receipt: object, ledger: Mapping[str, object]) -> bool:
-    """Shared obligations need every declared consumer, not one convenient site."""
-    if not isinstance(receipt, Mapping):
+def _check_covers_scope(receipt: Mapping[str, object], requirement: Mapping[str, object]) -> bool:
+    """An explicitly declared but unresolved consumer set cannot be certified."""
+    contract = requirement.get("contract")
+    if (isinstance(contract, Mapping)
+            and ("source_unit_handles" in contract or "consumers" in contract)
+            and not _sequence(contract.get("source_unit_handles", contract.get("consumers")))):
         return False
-    reached = receipt.get("reached_consumers", receipt.get("reached_source_units", ()))
-    reached_set = {str(item) for item in _sequence(reached)}
-    for requirement in _requirement_rows(ledger):
-        check_ids = _check_ids(requirement)
-        if str(receipt.get("check_id", "")) not in check_ids:
-            continue
-        contract = requirement.get("contract", {})
-        declared = isinstance(contract, Mapping) and (
-            "source_unit_handles" in contract or "consumers" in contract)
-        expected = contract.get("source_unit_handles", contract.get("consumers", ())) \
-            if isinstance(contract, Mapping) else ()
-        expected_set = {str(item) for item in _sequence(expected)}
-        if declared and not expected_set:
-            return False
-        if expected_set:
-            return expected_set.issubset(reached_set)
-        contract_map = contract if isinstance(contract, Mapping) else {}
-        universal = str(contract_map.get("quantifier", "")).casefold() in {
-            "universal", "universal_in_stated_scope", "all", "every", "each",
-        } or bool(contract_map.get("shared_scope"))
-        return not universal or receipt.get("coverage_complete") is True
-    return True
+    return _receipt_scope_complete(receipt, requirement)
 
 
 def _receipt_scope_complete(receipt: Mapping[str, object], requirement: Mapping[str, object]) -> bool:

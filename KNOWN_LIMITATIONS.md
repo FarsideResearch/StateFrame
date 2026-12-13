@@ -4,6 +4,8 @@ When several Python environments are on PATH, StateFrame can discover an interpr
 
 The host can reopen a requirement after an edit invalidates evidence it used. An open requirement can stay untested until a relevant check actually runs. A green visible suite can therefore coexist with open requirements.
 
+Coverage depends on the consumers declared for a requirement and the evidence recorded by the check. An undeclared consumer can still be missed. A scratch prediction can report passing public tests and leave every requirement `UNPROBED` when the runner provides no evidence tied to individual requirements.
+
 An empty `obligations` call opens the first page of the current requirements ledger. Repeating it returns the same page while the ledger is unchanged. Later pages require the cursor returned by the preceding page. Stored runs from 0.11.5 or earlier can show a rejected receipt alongside a valid ledger page. The corrected status applies to newly executed calls.
 
 Independent test authors can see declared Python parameter types. Untyped arguments offer no type hint. For input parameters, the signature view omits executable annotation expressions, literal metadata and complex annotations that exceed its rendering limits. A generated test can still fail during setup.
