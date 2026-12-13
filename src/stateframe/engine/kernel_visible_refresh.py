@@ -15,6 +15,7 @@ import zlib
 
 from kernel_gate_switches import VISIBLE_REFRESH_ENV as MODE_ENV
 from kernel_gate_switches import visible_refresh_enabled as enabled
+from kernel_pytest_summary import summary_node
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _FAILURE_LINE = re.compile(r"^\s*(?:FAILED|ERROR)\s+([^\s]+)", re.MULTILINE)
@@ -593,7 +594,7 @@ def _first_failure_id(output: str, selectors: tuple[str, ...]) -> str:
     clean = _ANSI.sub("", output)
     match = _FAILURE_LINE.search(clean)
     if match is not None:
-        return match.group(1).rstrip(":")
+        return summary_node(clean, match.start(1)) or match.group(1).rstrip(":")
     for header in _FAILURE_HEADER.finditer(clean):
         value = header.group(1).strip()
         if "test" in value.casefold() or "::" in value:

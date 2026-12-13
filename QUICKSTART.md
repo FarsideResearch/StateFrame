@@ -64,6 +64,10 @@ the package. Rerun the check against the edited workspace.
 If a Python check fails, compare the first caller example with the function
 signature. Check keyword arguments on later lines of a multiline call.
 
+For a failing pytest example, keep the full name in brackets when you
+rerun it. If a successful command reports `pytest_calls=0`, check why
+pytest skipped the selected tests.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:
