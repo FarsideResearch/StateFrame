@@ -1,5 +1,7 @@
 # Known limitations
 
+On macOS, a PATH entry that cannot be inspected grants no access to its target. A check that actually needs that command can still fail. Exit tracking uses the system wait interface on 64-bit macOS when Python omits it.
+
 Recovery from a broken starting project requires the default pytest command, all original tests protected, matching file selection and complete results for the same cases. It can take additional local test time. It cannot rank two partial repairs by their raw pass counts. Custom commands and incomplete or incomparable results retain the previous fallback.
 
 Pytest retry details need a recognizable failure summary. Truncated output, ambiguous delimiters and custom reporters can still hide part of an example ID. Extra outcome counts require a matching, complete pytest report. One call means pytest entered a test body. It does not establish that a specific assertion or product operation ran. Mixed totals alone cannot identify which example skipped.

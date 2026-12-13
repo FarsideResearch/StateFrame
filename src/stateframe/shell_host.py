@@ -202,13 +202,14 @@ def _live_path_authority() -> tuple[list[str], list[str]]:
         if str(directory) not in directories:
             directories.append(str(directory))
         for executable in directory.iterdir():
-            if executable.is_file() and os.access(executable, os.X_OK):
-                try:
+            try:
+                if executable.is_file() and os.access(executable, os.X_OK):
                     roots.update(map(str, executable_read_roots(executable)))
-                except FileNotFoundError:
-                    # Removed between listing and walking (a package manager's
-                    # temporary name); a missing file has no authority to admit.
-                    continue
+            except (FileNotFoundError, PermissionError):
+                # A package manager may remove an entry mid-scan. macOS also
+                # lists protected symlinks whose targets cannot be inspected.
+                # Neither entry can contribute executable read authority.
+                continue
     return directories, sorted(roots)
 
 

@@ -166,6 +166,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+On Apple silicon, StateFrame can now [start a run and check its result](docs/guide/tools.md#starting-checks-on-macos) when macOS protects a command on your PATH or Python lacks `os.waitid`.
+
 If a run starts with broken Python code and runs out of turns after a later regression, StateFrame can [recover an earlier passing repair](docs/guide/tools.md#recovering-a-passing-repair) using the same protected pytest cases.
 
 [Pytest feedback](docs/guide/tools.md#reading-pytest-results) keeps parameter names such as `gift card-usd` intact in failure details. When pytest skips a check before its body runs, the host can report zero test calls even if the command succeeded.
