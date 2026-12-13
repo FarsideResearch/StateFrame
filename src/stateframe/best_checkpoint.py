@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 from .engine.kernel_original_tests import changed_capture_tests, changed_original_tests
 from .storage_gc import _write_json_atomic
@@ -36,12 +37,17 @@ IMPORT_ERROR_CHARS = 1200
 _IGNORED_NAMES = (".git", "__pycache__", ".pytest_cache")
 _ENGINE_DIR = Path(__file__).resolve().parent / "engine"
 # -I drops the cwd from sys.path, so the child puts the import roots first explicitly.
+_IMPORT_EXCEPTION = "stateframe:module-import-exception"
 _IMPORT_SCRIPT = (
     "import importlib, json, sys\n"
     "payload = json.loads(sys.argv[1])\n"
     "sys.path[:0] = payload['roots']\n"
-    "for name in payload['modules']:\n"
-    "    importlib.import_module(name)\n"
+    "try:\n"
+    "    for name in payload['modules']:\n"
+    "        importlib.import_module(name)\n"
+    "except Exception:\n"
+    f"    print({_IMPORT_EXCEPTION!r}, flush=True)\n"
+    "    raise\n"
 )
 
 # A scorer returns this when the tests never executed (collection or import failure). It is "no
@@ -50,6 +56,31 @@ UNSCORABLE = "unscorable"
 TestResult = frozenset[str] | str | None
 TestRunner = Callable[[Path], TestResult]
 DELIVERY_REASONS = ("last_green", "latest_collecting", "latest_unscorable_error", "starter_only")
+
+
+@dataclass(frozen=True)
+class PinnedChecks:
+    """Normal checkpoint scorer, with stricter evidence available for repair comparisons."""
+
+    run: Callable[[Path, bool], TestResult]
+
+    def __call__(self, root: Path) -> TestResult:
+        return self.run(root, False)
+
+
+class PytestPasses(frozenset[str]):
+    """Passing IDs, with the full selection retained for broken-starter comparisons."""
+
+    selection: frozenset[str] | None
+
+    def __new__(cls, outcomes: Mapping[str, str]) -> Self:
+        passes = super().__new__(cls, (node for node, verdict in outcomes.items() if verdict == "passed"))
+        passes.selection = frozenset(outcomes) if set(outcomes.values()) <= {"passed", "failed"} else None
+        return passes
+
+
+class _ModuleImportError(str):
+    """Reported module exception, distinct from probe startup, timeout or abnormal exit."""
 
 
 class CaptureError(ValueError):
@@ -255,7 +286,10 @@ def _run_import_child(root: Path, roots: Sequence[str], modules: Sequence[str]) 
     if completed.returncode == 0:
         return None
     tail = [line.strip() for line in (completed.stderr or "").strip().splitlines()[-4:]]
-    return (" | ".join(tail))[-IMPORT_ERROR_CHARS:] or f"import check exited {completed.returncode}"
+    detail = (" | ".join(tail))[-IMPORT_ERROR_CHARS:] or f"import check exited {completed.returncode}"
+    if completed.returncode == 1 and (completed.stdout or "").endswith(_IMPORT_EXCEPTION + "\n"):
+        return _ModuleImportError(detail)
+    return detail
 
 
 def _materialize(baseline: Path, files: Mapping[str, bytes | None], destination: Path) -> None:
@@ -478,6 +512,8 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
         newest_first = list(reversed(candidates[1:]))
         order = [*newest_first, candidates[0]] if test_runner is None else [candidates[0], *newest_first]
         deadline = time.monotonic() + SCORE_BUDGET_S
+        starter_error = None
+        selection = None
         found_clean_capture = False
         for candidate in order:
             if candidate.files is None or candidate.skipped:
@@ -508,7 +544,8 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
                 candidate.parse_error, candidate.import_error = _score(tree, changed, package_roots)
                 if (candidate.clean and test_runner is not None
                         and not changed_original_tests(tree.resolve(), original_tests)):
-                    passing = test_runner(tree)
+                    passing = (test_runner.run(tree, True)
+                               if starter_error and isinstance(test_runner, PinnedChecks) else test_runner(tree))
                     if passing is None:
                         candidate.skipped = "checkpoint checks unavailable"
                     elif passing == UNSCORABLE:
@@ -519,6 +556,13 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
                             baseline_passing = frozenset()
                             candidate.tests_kept = 0
                     else:
+                        if starter_error and candidate.edited:
+                            # Identical test files can collect different parameters on each edit.
+                            nodes = passing.selection if isinstance(passing, PytestPasses) else None
+                            if (not nodes or (selection is not None and selection != nodes)
+                                    or any(node.partition("::")[0] not in original_tests for node in nodes)):
+                                raise BaselineUnclean(starter_error)
+                            selection = nodes
                         if candidate.index == 0:
                             baseline_passing = passing
                         candidate.tests_kept = len(passing & baseline_passing)
@@ -530,9 +574,29 @@ def choose(run: Path, baseline_dir: Path, test_runner: TestRunner | None = None,
             found_clean_capture = found_clean_capture or (candidate.index > 0 and candidate.clean)
             if (candidate.index == 0 and test_runner is not None and candidate.tests_kept is None
                     and not candidate.unscorable):
-                raise BaselineUnclean(candidate.parse_error or candidate.import_error
-                                      or candidate.skipped or "baseline unusable")
-        if (test_runner is not None or not found_clean_capture) and not candidates[0].clean:
+                failure = candidate.parse_error or candidate.import_error
+                if (protect_tests != "all" or not original_tests or not isinstance(test_runner, PinnedChecks)
+                        or not (candidate.parse_error or isinstance(failure, _ModuleImportError))):
+                    raise BaselineUnclean(failure or candidate.skipped or "baseline unusable")
+                starter_error = failure
+                # A broken starter can be the repair target. Its tests did not run, so
+                # compare the edits without crediting any retained baseline passes.
+                candidate.unscorable = True
+                baseline_passing = frozenset()
+        if starter_error:
+            # Do not displace a newer unscored edit, or compare two partial repairs.
+            for edit in reversed(candidates[1:]):
+                if edit.export_error:
+                    raise BaselineUnclean(starter_error)
+                if not edit.edited:
+                    continue
+                if not selection or edit.tests_kept is None:
+                    raise BaselineUnclean(starter_error)
+                if edit.originals_passed == len(selection):
+                    break
+            else:
+                raise BaselineUnclean(starter_error)
+        elif (test_runner is not None or not found_clean_capture) and not candidates[0].clean:
             raise BaselineUnclean(candidates[0].parse_error or candidates[0].import_error or "baseline unusable")
     revision, code = select_delivery(candidates, "accepted")
     best = next(c for c in candidates if c.revision == revision)

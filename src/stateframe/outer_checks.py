@@ -132,6 +132,7 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
         runner_kind: str = "pytest", capture_output: bool = False,
         check_settings: dict[str, str] | None = None,
         required_test_ledger: bool = False,
+        require_test_calls: bool = False,
         protected_test_hashes: dict[str, str] | None = None,
         original_test_parent: Path | None = None,
         execution_boundary: dict[str, object] | None = None,
@@ -171,6 +172,8 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
             "runner_kind": runner_kind, "capture_output": capture_output}
     if required_test_ledger:
         spec["required_test_ledger"] = True
+        if require_test_calls:
+            spec["require_test_calls"] = True
     if check_tool_root:
         spec["check_tool_root"] = check_tool_root
     from .engine.kernel_safe_paths import container_active
@@ -440,8 +443,28 @@ def _bound_check_command(command: list[str], workdir: Path, bounded: list[object
     return moved.argv
 
 
+# A normal ledger counts fixture failures as failed test outcomes. A repair
+# comparison additionally requires every selected test body to have run.
+_CHECKPOINT_LEDGER_SOURCE = r"""
+class CheckpointLedger(Ledger):
+    def pytest_collectreport(self, report):
+        super().pytest_collectreport(report)
+        if report.skipped:
+            self.incomplete = True
+
+    def pytest_runtest_logreport(self, report):
+        super().pytest_runtest_logreport(report)
+        if report.skipped or (report.failed and report.when != "call") or hasattr(report, "wasxfail"):
+            self.incomplete = True
+
+
+Ledger = CheckpointLedger
+"""
+
+
 def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
                           env: dict[str, str], *, visible: bool = False,
+                          require_test_calls: bool = False,
                           bounded: list[object] | None = None) -> list[str] | None:
     """Attach a passive pytest plugin to a known launch without adding pytest flags.
 
@@ -497,6 +520,11 @@ def _pytest_ledger_command(arguments: list[str], copy: Path, report_path: Path,
         from kernel_required_tests import PYTEST_VISIBLE_LEDGER_SOURCE
 
         ledger = ledger.replace("\ndef run_with_ledger", PYTEST_VISIBLE_LEDGER_SOURCE + "\ndef run_with_ledger", 1)
+    elif require_test_calls:
+        marker = "\ndef run_with_ledger"
+        if ledger.count(marker) != 1:
+            return None
+        ledger = ledger.replace(marker, _CHECKPOINT_LEDGER_SOURCE + marker, 1)
     wrapped = [*arguments[:offset], program, *flags, "-c", source + ledger, *pytest_args]
     if _argv_fits(wrapped):
         return wrapped
@@ -644,7 +672,9 @@ def _helper() -> int:
                 with tempfile.NamedTemporaryFile(prefix=".stateframe-pytest-", dir=report_directory,
                                                  delete=False) as report_file:
                     report_path = Path(report_file.name)
-                wrapped = _pytest_ledger_command(check_command, copy, report_path, env, bounded=argv_bounded)
+                wrapped = _pytest_ledger_command(
+                    check_command, copy, report_path, env, bounded=argv_bounded,
+                    require_test_calls=spec.get("require_test_calls") is True)
                 if wrapped is not None:
                     check_command, required_report_path = wrapped, report_path
                     required_report_reason = "pytest report was not produced"

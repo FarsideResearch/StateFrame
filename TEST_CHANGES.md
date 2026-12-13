@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint examples referenced 0.12.13. | Carry the ten captured requests from signed 0.12.14. | Compare exact requests with the previous release. |
+| Broken starting project | An initial syntax or import error could prevent comparison of later edits. | Check recovery, selection identity, custom commands, test phases, incomplete checks and expired budgets. | Only a full pass under comparable conditions should replace a later regression. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.12. | Carry the ten recorded requests from signed 0.12.13. | Keep the comparison against the previous release exact. |
 | Pytest retry | Parameter names were truncated in failure details. | Rerun a reported example and confirm its assertion. | A retry must select the original example. |
 | Pytest outcomes | A successful process could report an observation when every selected test skipped during setup. | Compare setup skips, later skips, expected failures and ordinary passes in child reports and native feedback. | Execution counts need evidence from the same run. |

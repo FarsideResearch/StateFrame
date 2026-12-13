@@ -9,6 +9,12 @@ The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
+## Recovering a passing repair
+
+A run can fix an import, make a second edit that breaks a calculation, then run out of turns. Even if the starting project could not be scored because of a syntax or import error, the checkpoint selector can now deliver the earlier fix. It needs a complete pass on the same original pytest cases that exposed the later regression.
+
+This comparison applies to the default pytest command when all original tests are protected and the ordered check paths match the pinned files. A custom command, changed selection, incomplete run, skipped case or fixture error leaves the existing fallback in place. Scoring can run extra local checks within the remaining time budget. It does not request another model response.
+
 ## Reading pytest results
 
 Suppose pytest reports `FAILED test_cart.py::test_total[gift card-usd] - assert 3 == 2`. The failure detail now keeps the full example ID. Use the entire ID as one test target. If you rerun it in a shell, quote it so the space and brackets reach pytest unchanged.

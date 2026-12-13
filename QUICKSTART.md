@@ -68,6 +68,10 @@ For a failing pytest example, keep the full name in brackets when you
 rerun it. If a successful command reports `pytest_calls=0`, check why
 pytest skipped the selected tests.
 
+If the starting project could not import, inspect the delivered diff
+before continuing. A complete pass on the original pytest cases can
+preserve an earlier repair after a later regression.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:
