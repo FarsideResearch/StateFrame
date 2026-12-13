@@ -53,7 +53,12 @@ def test_qualification_cache_fails_closed_when_binding_changes(tmp_path, monkeyp
                                                                "detail": "passed"}]}
 
     monkeypatch.setattr(module, "selftest", fake_selftest)
-    first = qualify(tmp_path)
+    previous = os.umask(0o002)
+    try:
+        first = qualify(tmp_path)
+    finally:
+        os.umask(previous)
+    assert (tmp_path / "mutations/qualified.json").stat().st_mode & 0o777 == 0o600
     second = qualify(tmp_path)
     assert first.ok and second.ok and len(calls) == 1
     monkeypatch.setattr(module, "_binding", lambda: {**first.record["binding"], "kernel": "changed"})

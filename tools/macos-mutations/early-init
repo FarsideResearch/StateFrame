@@ -1,0 +1,7 @@
+#!/bin/busybox sh
+set -eu
+/bin/busybox mount -t tmpfs -o size=512m tmpfs /system
+cd /system
+/bin/busybox cpio -id < /root.cpio
+cd /
+exec /bin/busybox switch_root /system /init

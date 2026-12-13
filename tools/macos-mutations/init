@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/shm /sys/fs/cgroup
+mount -t tmpfs tmpfs /dev/shm
+mount -t cgroup2 none /sys/fs/cgroup
+for mod in virtio-rng vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    insmod /modules/$mod.ko
+done
+exec /usr/local/bin/python3.12 -I -S -B /guest.py

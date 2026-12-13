@@ -10,6 +10,7 @@ import platform
 import re
 import stat
 import sys
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -86,13 +87,43 @@ def _parent(root_fd: int, parts: tuple[str, ...]) -> int:
     fd = os.dup(root_fd)
     try:
         for part in parts[:-1]:
+            if sys.platform == "darwin" and part not in os.listdir(fd):
+                raise OSError("noncanonical edit directory")
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
+            if sys.platform == "darwin" and os.fstat(fd).st_dev != os.fstat(root_fd).st_dev:
+                raise OSError("edit crosses a filesystem boundary")
         return fd
     except OSError as error:
         os.close(fd)
         raise EditConflict("edit parent is missing, replaced or linked") from error
+
+
+def _darwin_special_access(fd: int, info: os.stat_result) -> bool:
+    """Replacement cannot preserve an extended ACL, ownership or special flags."""
+    if info.st_uid != os.getuid() or info.st_flags or info.st_mode & 0o7000:
+        return True
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
+    acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+    if acl:
+        libc.acl_free(ctypes.c_void_p(acl))
+        return True
+    return ctypes.get_errno() != errno.ENOENT
+
+
+def _darwin_has_metadata(fd: int) -> bool:
+    """Darwin does not expose Linux's os.listxattr. Refuse on any query error."""
+    query = ctypes.CDLL(None, use_errno=True).flistxattr
+    query.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    query.restype = ctypes.c_ssize_t
+    # macOS stamps even freshly created receipt files with its own provenance
+    # attribute. Never copy or clear it. Reject quarantine, user metadata and
+    # errors (including an attribute list too big for the bounded buffer).
+    names = ctypes.create_string_buffer(4096)
+    size = query(fd, names, len(names), 0)
+    return size < 0 or names.raw[:size] not in (b"", b"com.apple.provenance\0")
 
 
 def _read_at(parent_fd: int, name: str) -> tuple[bytes | None, int | None]:
@@ -104,6 +135,9 @@ def _read_at(parent_fd: int, name: str) -> tuple[bytes | None, int | None]:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_EDIT_BYTES:
             raise EditConflict("edit target is not a bounded, singly linked regular file")
+        if sys.platform == "darwin" and (name not in os.listdir(parent_fd)
+                                         or _darwin_special_access(fd, info) or _darwin_has_metadata(fd)):
+            raise EditConflict("noncanonical edit target or unsupported metadata")
         data = os.read(fd, MAX_EDIT_BYTES + 1)
         if os.fstat(fd).st_size != len(data):
             raise EditConflict("edit target changed during read")
@@ -140,7 +174,12 @@ _RENAME_EXCHANGE = 2
 def _rename_at2(src_fd: int, src: str, dst_fd: int, dst: str, flags: int) -> None:
     """Use atomic no-clobber or exchange; fail closed where the kernel lacks it."""
     libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
+    if sys.platform == "darwin":
+        # Darwin's RENAME_EXCL and RENAME_SWAP are not the Linux flag pair.
+        flags = {_RENAME_NOREPLACE: 4, _RENAME_EXCHANGE: 2}[flags]
+        renameat2 = getattr(libc, "renameatx_np", None)
+    else:
+        renameat2 = getattr(libc, "renameat2", None)
     if renameat2 is None:
         raise _WriteTimeConflict("atomic edit rename is unavailable")
     renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
@@ -401,9 +440,18 @@ class MutationEdits:
                     raise EditConflict("invalid edit proposal")
                 path = proposal.get("path")
                 parts = _parts(path)
-                if path in seen:
+                key = path
+                if sys.platform == "darwin":
+                    key = unicodedata.normalize("NFD", path).casefold()
+                    folded = tuple(key.split("/"))
+                    if (_collection_or_startup(folded) or folded[-1].startswith("test_")
+                            or any(p in {".git", ".stateframe"} for p in folded)
+                            or any(unicodedata.normalize("NFD", str(p)).casefold() == key
+                                   for p in runtime.protected_paths)):
+                        raise EditConflict("protected edit path or alias")
+                if key in seen:
                     raise EditConflict("duplicate edit path")
-                seen.add(path)
+                seen.add(key)
                 if not any(scope_path_matches(path, glob) for glob in runtime.policy.write_globs):
                     raise EditConflict("edit path exceeds mutation write grant")
                 if runtime.edit_scope is not None and path not in runtime.edit_scope:

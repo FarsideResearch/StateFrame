@@ -49,7 +49,9 @@ stateframe run --profile r2hc3 --repo ~/code/shop \
   --mutations prebuilt
 ```
 
-`structured_peek` handles CSV, TSV, JSON, JSONL, TOML and INI, and needs no network or write grant. The `authored` level also lets the model submit helpers for validation and smoke checks. Mutations are off by default. Public web fetches need `--mutation-network public-web` and `--shell-network full`; unit-proposed repository edits need `--mutation-write GLOB`. Mutation execution currently requires Linux. See the [mutation units guide](docs/guide/mutations.md) for the catalog, grants and sandbox limits.
+`structured_peek` handles CSV, TSV, JSON, JSONL, TOML and INI, and needs no network or write grant. The `authored` level also lets the model submit helpers for validation and smoke checks. Mutations are off by default.
+
+On Apple silicon, [build the offline guest](docs/guide/mutations.md#apple-silicon-setup) once for the installed engine. StateFrame starts a fresh guest for each validation, smoke check and payload. Both Linux and macOS require `--mutation-write GLOB` for proposed edits. Only Linux supports public web fetches with `--mutation-network public-web` and `--shell-network full`. See the [mutation units guide](docs/guide/mutations.md) for the catalog, grants and sandbox limits.
 
 ## Parallel subframes
 

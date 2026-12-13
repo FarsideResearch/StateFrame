@@ -98,10 +98,19 @@ def test_mutation_fixtures_are_in_wheel_and_sdist(tmp_path):
     with zipfile.ZipFile(tmp_path / wheel_name) as wheel:
         _assert_fixture_payload(_wheel_fixtures(wheel), expected)
         _assert_fixture_record(wheel, expected)
+        assert not any(name.startswith("tools/macos-mutations/") for name in wheel.namelist())
 
     sdist_root = sdist_name.removesuffix(".tar.gz")
     with tarfile.open(tmp_path / sdist_name, "r:gz") as sdist:
         _assert_fixture_payload(_sdist_fixtures(sdist, sdist_root), expected)
+        prefix = f"{sdist_root}/tools/macos-mutations/"
+        names = {name.removeprefix(prefix) for name in sdist.getnames() if name.startswith(prefix)}
+        assert names == {"Dockerfile", "build.py", "early-init", "guest.py", "guest.sh", "init",
+                         "main.swift", "verify.py", "virtualization.plist"}
+        for name in names:
+            assert sdist.extractfile(prefix + name).read() == (
+                backend.ROOT / "tools/macos-mutations" / name).read_bytes()
+        assert f"{sdist_root}/docs/guide/mutations.md" in sdist.getnames()
 
 
 def test_mutation_fixture_content_guard_detects_dropped_file():

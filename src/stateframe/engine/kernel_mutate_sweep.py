@@ -1,6 +1,7 @@
 """Identity-checked cleanup of orphan mutation runtime roots."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -36,7 +37,7 @@ def _boot_id():
         return value
     if sys.platform == "darwin":
         value = subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "kern.boottime"], timeout=5).decode("ascii").strip()
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=5).decode("ascii").strip()
         if not value:
             raise ValueError("macOS boot identity is unavailable")
         return "macos:" + value
@@ -246,6 +247,32 @@ def sweep(rt_parent: Path, *, run_locks: Callable, boot_id: str | None = None,
                         raise
                     if not isinstance(owner, dict) or not isinstance(owner.get("boot_id"), str) or not owner["boot_id"]:
                         raise ValueError("invalid owner boot id")
+                    if sys.platform == "darwin" and owner.get("backend") == "macos-vz":
+                        if owner.get("run_uuid") != name:
+                            raise ValueError("guest runtime identity differs")
+                        lease = os.open("launches.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                        dir_fd=root_fd)
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            rows = _rows(root_fd)
+                            if owner["boot_id"] == current_boot:
+                                pending = set()
+                                for row in rows:
+                                    key = row["launch"]
+                                    if row["state"] == "PREPARED" and key not in pending:
+                                        pending.add(key)
+                                    elif row["state"] == "REAPED" and key in pending:
+                                        pending.remove(key)
+                                    else:
+                                        raise ValueError("guest teardown unverified")
+                                if pending:
+                                    raise ValueError("missing guest stop receipt")
+                            _remove_tree(root_fd, parent_fd=parent_fd, name=name,
+                                         inode=(info.st_dev, info.st_ino))
+                            cleaned.append(name)
+                        finally:
+                            os.close(lease)
+                        continue
                     ledger = _rows(root_fd)
                     identities = _identities(ledger, owner["boot_id"],
                                              require_registered=owner["boot_id"] == current_boot)

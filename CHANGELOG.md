@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.17 (2026-12-13)
+
+- Apple silicon Macs can run seven offline prebuilt helpers and validate and use authored units in disposable Linux guests. The host checks edit proposals after the guest stops. Mutations remain off by default.
+- Fixed a tool menu mismatch that could refuse an enabled mutation and a missing receipt that could mark a successful observation as unknown. Oversized results now fail before any proposed edits can land.
+
 ## 0.12.16 (2026-12-13)
 
 - Fixed two startup failures on macOS. A protected symlink could stop PATH discovery, and Python builds without `os.waitid` could crash before the first check finished.

@@ -38,13 +38,13 @@ def _engine_module(name: str) -> object:
     return importlib.import_module(name)
 
 
-def _platform_unsupported() -> str:
+def _platform_unsupported() -> str | None:
     """Load the platform refusal only when a mutation management command needs it."""
     if __package__:
-        from .mutate_host import PLATFORM_UNSUPPORTED
+        from .mutate_host import mutation_platform_error
     else:
-        from mutate_host import PLATFORM_UNSUPPORTED
-    return PLATFORM_UNSUPPORTED
+        from mutate_host import mutation_platform_error
+    return mutation_platform_error(sys.platform, requested=True)
 
 
 def _powerup_consumer() -> object:
@@ -291,6 +291,15 @@ def _profile_guidance(level: str, profile: str | None) -> int:
 
 def _selftest_report(home: Path) -> dict[str, object]:
     module = _engine_module("kernel_mutate_qualify")
+    if sys.platform == "darwin":
+        containment_error = _engine_module("kernel_mutate_exec").MutationContainmentError
+        try:
+            result = module.qualify(home, refresh=True)
+        except containment_error:
+            return {"ok": False, "platform": "macos", "reason": "macOS guest cleanup unverified"}
+        except RuntimeError:
+            return {"ok": False, "platform": "macos", "reason": "invalid macOS guest installation"}
+        return result.record["report"]
     function = getattr(module, "selftest", None)
     if not callable(function):
         raise RuntimeError("kernel_mutate_qualify does not provide selftest()")
@@ -309,7 +318,8 @@ def _doctor_facts() -> dict[str, object]:
     if linux:
         sandbox = "bwrap available" if bwrap else "bwrap unavailable"
     elif darwin:
-        sandbox = "mutation execution unavailable in this release"
+        sandbox = ("install with python3 tools/macos-mutations/build.py" if _platform_unsupported()
+                   else "macos-vz: disposable offline Linux ARM64 guest")
     else:
         sandbox = "unsupported platform"
     if linux:
@@ -475,7 +485,7 @@ def _promote(name: str, destination: Path) -> Path:
 
 def _command(args: argparse.Namespace) -> int:
     action = args.mutations_command
-    if action == "doctor" and sys.platform != "linux":
+    if action == "doctor" and _platform_unsupported():
         platform_limit = _platform_unsupported()
         report = {"ok": False,
                   "reason": platform_limit,
@@ -506,12 +516,12 @@ def _command(args: argparse.Namespace) -> int:
                 raise ValueError("mutation store list_units() must return a list")
         if args.json:
             result = {"units": rows}
-            if sys.platform != "linux":
+            if _platform_unsupported():
                 result["platform_limit"] = _platform_unsupported()
             _json(result)
         else:
             _text_rows(rows)
-            if sys.platform != "linux":
+            if _platform_unsupported():
                 print(f"platform limit: {_platform_unsupported()}")
         return 0
 
@@ -524,12 +534,12 @@ def _command(args: argparse.Namespace) -> int:
             raise _Refusal(f"unknown mutation unit: {args.unit}")
         if args.json:
             result = dict(item)
-            if sys.platform != "linux":
+            if _platform_unsupported():
                 result["platform_limit"] = _platform_unsupported()
             _json(result)
         else:
             _text_record(item)
-            if sys.platform != "linux":
+            if _platform_unsupported():
                 print(f"platform limit: {_platform_unsupported()}")
             for key in ("input_schema", "output_schema", "requires"):
                 if key in item:
@@ -616,8 +626,9 @@ def _command(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     """Run a parsed mutations command with stable refusal and failure exit codes."""
     try:
-        if sys.platform != "linux" and args.mutations_command not in {"list", "show", "doctor"}:
-            raise _Refusal(_platform_unsupported())
+        refusal = _platform_unsupported()
+        if refusal and args.mutations_command not in {"list", "show", "doctor"}:
+            raise _Refusal(refusal)
         return _command(args)
     except _Refusal as error:
         print(f"refused: {error}", file=sys.stderr)

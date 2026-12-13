@@ -85,9 +85,15 @@ def _open_at(root_fd: int, parts: tuple[str, ...]) -> int:
     parent = os.dup(root_fd)
     try:
         for part in parts[:-1]:
+            if sys.platform == "darwin" and part not in os.listdir(parent):
+                raise ValueError("noncanonical input directory")
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
+            if sys.platform == "darwin" and os.fstat(parent).st_dev != os.fstat(root_fd).st_dev:
+                raise ValueError("input crosses a filesystem boundary")
+        if sys.platform == "darwin" and parts[-1] not in os.listdir(parent):
+            raise ValueError("noncanonical input filename")
         return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     finally:
         os.close(parent)

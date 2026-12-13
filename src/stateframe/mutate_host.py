@@ -17,13 +17,22 @@ else:
 LEVEL_ENV = "STATEFRAME_MUTATIONS"
 LEVELS = ("off", "prebuilt", "authored")
 PLATFORM_UNSUPPORTED = (
-    "MUTATION_PLATFORM_UNSUPPORTED: mutations are Linux-only in this release; macOS is planned"
+    "MUTATION_PLATFORM_UNSUPPORTED: mutations require Linux or a matching guest on Apple silicon"
 )
 
 
 def mutation_platform_error(platform_name: str, *, requested: bool) -> str | None:
     """Return the stable refusal for mutation work outside the shipped platform."""
-    return PLATFORM_UNSUPPORTED if requested and platform_name != "linux" else None
+    if not requested or platform_name == "linux":
+        return None
+    if platform_name == "darwin":
+        if __package__:
+            from .engine.kernel_mutate_vz import installed
+        else:
+            from kernel_mutate_vz import installed
+        if installed():
+            return None
+    return PLATFORM_UNSUPPORTED
 
 
 def spec_requests_mutations(spec: Mapping[str, object]) -> bool:
@@ -60,6 +69,8 @@ def qualify_runtime(home: Path, *, refresh: bool = False) -> object:
 
 
 def validate_ceiling(options: Mapping[str, object], tool_settings: Mapping[str, object]) -> None:
+    if sys.platform == "darwin" and options.get("network") == "public-web":
+        raise ValueError("macOS mutation guests are offline; public-web is unavailable")
     if options.get("network") == "public-web" and tool_settings.get("shell_network") != "full":
         raise ValueError("mutation network requires --shell-network full")
 
@@ -114,8 +125,11 @@ def start(spec: Mapping[str, object], run: Path) -> object | None:
     def executor_factory():
         from kernel_mutate_exec import MutationExecutor
 
-        qualify_runtime(state_home)
+        qualification = qualify_runtime(state_home)
         root = private_directory(state_home, "rt", "mutations", str(spec["run_identity_seed"]))
+        if sys.platform == "darwin":
+            return MutationExecutor(root, network_envelope="none",
+                                    qualified_binding=qualification.record["binding"])
         return MutationExecutor(root, network_envelope=(
             "full" if policy.network == "public-web" else "none"))
 

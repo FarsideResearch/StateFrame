@@ -30,14 +30,11 @@ unset PYTHONPATH
 cd "$temp_root"
 
 os_name="$(uname -s 2>/dev/null)" || fail "cannot identify operating system"
-if [[ "$os_name" == "Linux" ]]; then
-  report="$temp_root/selftest.json"
-  errors="$temp_root/selftest.stderr"
-  if "$STATEFRAME_BIN" mutations selftest --json >"$report" 2>"$errors"; then
-    cli_status=0
-  else
-    cli_status=$?
-  fi
+report="$temp_root/selftest.json"
+errors="$temp_root/selftest.stderr"
+cli_status=0
+"$STATEFRAME_BIN" mutations selftest --json >"$report" 2>"$errors" || cli_status=$?
+if [[ "$os_name" == "Linux" || ( "$os_name" == "Darwin" && "$cli_status" == 0 ) ]]; then
   if ! "$STATEFRAME_PYTHON" - "$report" "$cli_status" <<'PY'
 import json
 from pathlib import Path
@@ -80,12 +77,12 @@ PY
     if [[ -s "$errors" ]]; then
       cat "$errors" >&2
     fi
-    fail "Linux selftest did not report ok=true with exit 0"
+    fail "$os_name selftest did not report ok=true with exit 0"
   fi
 else
-  refusal_out="$temp_root/refusal.stdout"
-  refusal_err="$temp_root/refusal.stderr"
-  if "$STATEFRAME_BIN" mutations selftest --json >"$refusal_out" 2>"$refusal_err"; then
+  refusal_out="$report"
+  refusal_err="$errors"
+  if [[ "$cli_status" == 0 ]]; then
     cat "$refusal_out" "$refusal_err" >&2
     fail "mutation selftest unexpectedly succeeded on $os_name"
   fi

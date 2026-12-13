@@ -13,7 +13,6 @@ import re
 import secrets
 import selectors
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -1700,6 +1699,8 @@ def mutation_spec_options(options: RunOptions | None, environment: dict[str, str
                 "read_globs": [], "retain": "run", "audit": "source", "shell_network": "none"}
     if options.mutation_network not in ("none", "public-web"):
         raise RunError("--mutation-network must be none or public-web")
+    if sys.platform == "darwin" and options.mutation_network == "public-web":
+        raise RunError("macOS mutation guests are offline; public-web is unavailable")
     if options.mutation_retain not in ("run", "project", "user"):
         raise RunError("--mutation-retain must be run, project or user")
     if options.mutation_audit not in ("source", "digest"):

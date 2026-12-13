@@ -34,7 +34,23 @@ stateframe run --repo . --task "Summarize data/scores.csv"
 | `prebuilt` | Shipped helpers with source digests checked at admission. |
 | `authored` | Prebuilt helpers plus authoring and repair episodes. |
 
-Mutation execution is Linux-only in this release. On another platform, requesting an enabled level or attaching a mutation hook is refused with `MUTATION_PLATFORM_UNSUPPORTED: mutations are Linux-only in this release; macOS is planned`. The management commands `list`, `show`, and `doctor` remain available and report the platform limit. Other `stateframe mutations` subcommands, including `selftest`, are refused.
+Linux runs units in the host sandbox. Apple silicon runs offline units in disposable Linux guests. Without a supported backend, requesting an enabled level or attaching a hook returns `MUTATION_PLATFORM_UNSUPPORTED`. The management commands `list`, `show` and `doctor` remain available.
+
+## Apple silicon setup
+
+Use macOS 13 or later with virtualization available. Start in the unpacked StateFrame source distribution or a trusted checkout matching your installed version. You need Python 3.11 or newer, the Xcode command line tools and a local Docker builder with Linux ARM64 support. The build downloads the base image and Debian packages. It compiles and locally signs the Virtualization.framework helper. No administrator access is required.
+
+~~~sh
+python3 tools/macos-mutations/build.py
+stateframe mutations doctor --json
+stateframe mutations selftest --json
+~~~
+
+The build installs the guest in the account’s `~/.stateframe/macos-vz-<engine digest>` directory. Profiles and `STATEFRAME_HOME` cannot redirect executable selection. A changed engine needs its own matching build. The installer preserves an existing directory. Doctor reports the backend. Selftest boots real guests, checks denied operations and exercises each offline prebuilt unit. Look for `"ok": true` and `"backend": "macos-vz"`. To exercise authored units and file edits on disposable data, run `python3 tools/macos-mutations/verify.py` with the Python interpreter from the StateFrame installation.
+
+Docker is only used to build the kernel and initial filesystem. At execution time the Mac starts a new one-CPU, 768 MiB guest per phase. Only one guest runs at a time per account. The guest has no network adapter, workspace mount, shared home or persistent disk. The host passes bounded snapshots and the unit over a virtual socket. The Linux executor inside the guest applies its normal bubblewrap and seccomp restrictions. The helper releases the response only after confirming shutdown. The host validates the response and any proposed edits. If shutdown cannot be confirmed, the run stops and retains the launch record for recovery.
+
+Try `file_facts` or `structured_peek` first. `--mutations authored` permits offline custom helpers. Use `--mutation-write` to allow proposals within the ordinary edit scope. `--mutation-network public-web` and `html_extract` require Linux. Each validation, smoke check and use includes boot time. The Mac accounts for CPU conservatively using the elapsed time of a single-CPU guest up to the reserved limit.
 
 ## Grants and access
 
@@ -234,7 +250,7 @@ With no selector, `list` shows prebuilt units. `list --run` shows units admitted
 
 | Message or symptom | What to check |
 |---|---|
-| `MUTATION_PLATFORM_UNSUPPORTED` | Mutation execution is Linux-only in this release. Only `list`, `show`, and `doctor` are available on other platforms. |
+| `MUTATION_PLATFORM_UNSUPPORTED` | No supported backend. Check the [Apple silicon setup](#apple-silicon-setup) or use Linux. |
 | `MUTATION_PLATFORM_UNQUALIFIED` | Run `stateframe mutations doctor` and `stateframe mutations selftest`. Check the reported bwrap, seccomp, namespace, and Python runtime facts. |
 | Mutations are not offered | Check the selected level, `STATEFRAME_MUTATIONS`, profile value, and any explicit `--mutations off`. Use `stateframe mutations list` to see available prebuilt units. |
 | `--mutation-network public-web` is refused | Add `--shell-network full`. Check the broker domain list and fetch budgets. |
@@ -263,13 +279,13 @@ Mutation tool calls return a refusal observation with one of these codes. Run or
 | `MUTATION_GRANT` | The requested network, write, or retention capability was not granted. |
 | `MUTATION_LEVEL` | The operation requires the `authored` level. |
 | `MUTATION_PARENT` | A repair does not identify the current unit revision as its parent. |
-| `MUTATION_PLATFORM_UNQUALIFIED` | Linux sandbox qualification failed. Doctor output may identify a failed or timed-out qualification check. |
+| `MUTATION_PLATFORM_UNQUALIFIED` | Sandbox qualification failed. Run `stateframe mutations selftest --json` to identify a failed or timed-out check. |
 | `MUTATION_PROTOCOL` | A unit exceeded four payload phases or did not return a valid terminal result. |
 | `MUTATION_SCOPE` | The workspace needed by the operation is unavailable. |
 | `MUTATION_UNKNOWN` | The requested watch ID is not active. |
 | `MUTATION_WATCH` | A watch could not take a tick, often because an input changed or became unavailable. |
 | `MUTATION_UNAVAILABLE` | The mutation runtime was not available when the tool call arrived. |
-| `MUTATION_PLATFORM_UNSUPPORTED` | Mutation work was requested on a platform other than Linux. |
+| `MUTATION_PLATFORM_UNSUPPORTED` | The platform lacks a supported mutation backend. |
 | `MUTATION_CONTAINMENT` | Cleanup or an earlier launch could not be verified, so execution or recovery stops. |
 | `MUTATION_INTERRUPTED` | A mutation or watch was interrupted. Resume serves this refusal instead of running the operation again. |
 | `MUTATION_BROKER_UNKNOWN` | A public fetch started but its outcome was not recorded. Resume normally refuses; `--replay-external` accepts it as interrupted without retrying the fetch. |

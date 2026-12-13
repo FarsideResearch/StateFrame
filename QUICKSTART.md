@@ -31,7 +31,7 @@ With no endpoint flags, `stateframe run` uses the default `hosted` profile: expo
 
 For an optional closing check based on the task's own sentences, set `STATEFRAME_REQUIREMENT_RECHECK=on` in the shell before starting StateFrame. It is off by default. See [the running guide](docs/guide/running.md#closing-check-requirement-recheck) for when the check applies and its measured results.
 
-Mutation helpers are optional and off by default, and currently require Linux. From the package directory, run the sandbox selftest, then ask the shipped `file_facts` helper to inspect a bundled file without granting network or write access:
+Mutation helpers are optional and off by default. On Apple silicon, first [build the guest](docs/guide/mutations.md#apple-silicon-setup) from the matching source checkout. Linux uses the host sandbox. From the package directory, run the sandbox selftest, then ask the shipped `file_facts` helper to inspect a bundled file without granting network or write access.
 
 ```bash
 stateframe mutations selftest
@@ -40,7 +40,7 @@ stateframe run --profile r2hc3 --repo examples/discount_bug \
   --mutations prebuilt --mutation-read 'shop/pricing.py'
 ```
 
-`authored` also lets a run submit helper units for sandboxed validation. Network and write access need separate `--mutation-network` and `--mutation-write` grants. See the [mutation units guide](docs/guide/mutations.md) for the available controls and limits.
+`authored` also lets a run submit helper units for sandboxed validation. Workspace proposals require a separate `--mutation-write` grant. The macOS guest stays offline. See the [mutation units guide](docs/guide/mutations.md) for the available controls and limits.
 
 ## Large repositories
 
