@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.15 (2026-12-13)
+
+- Checkpoint delivery can recover a passing repair even when the starting code failed to parse or import. Previously that failure could stop comparison and leave a later regression in the delivered files. Recovery requires matching, complete results from the original pytest cases.
+
 ## 0.12.14 (2026-12-13)
 
 - Preserved complete pytest example IDs in failure details and visible retry cues. Spaces or hyphens in a parameter could previously make a retry select no tests.

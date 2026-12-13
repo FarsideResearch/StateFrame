@@ -904,6 +904,7 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                  runner_kind: str = "pytest", capture_output: bool = False,
                  check_settings: dict[str, str] | None = None,
                  required_test_ledger: bool = False,
+                 require_test_calls: bool = False,
                  protected_test_hashes: dict[str, str] | None = None,
                  original_test_parent: Path | None = None,
                  execution_boundary: dict[str, object] | None = None,
@@ -918,6 +919,7 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                                 pytest_plugins=pytest_plugins, test_python=test_python,
                                 runner_kind=runner_kind, capture_output=capture_output,
                                 required_test_ledger=required_test_ledger,
+                                **({"require_test_calls": True} if require_test_calls else {}),
                                 **({"protected_test_hashes": protected_test_hashes}
                                    if protected_test_hashes is not None else {}),
                                 **({"original_test_parent": original_test_parent}
@@ -4707,7 +4709,7 @@ def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dic
         present = [path for path in original_paths if (root / path).is_file()]
         return shlex.join([python, "-m", "pytest", "-q", *present]) if present else command
 
-    def passing_tests(root: Path) -> frozenset[str] | None:
+    def passing_tests(root: Path, strict: bool = False) -> best_checkpoint.TestResult:
         deadline = time.monotonic() + best_checkpoint.IMPORT_TIMEOUT_S
         if options._deadline is not None:
             deadline = min(deadline, options._deadline)
@@ -4717,6 +4719,7 @@ def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dic
                 test_python=_outer_test_python(options), pytest_plugins=options.pytest_plugins,
                 runner_kind=options.runner_kind, check_settings=check_settings,
                 required_test_ledger=pytest, protected_test_hashes=spec.get("original_test_hashes"),
+                **({"require_test_calls": True} if strict else {}),
                 execution_boundary=execution_boundary, site="checkpoint", **_check_tool_option(spec))
         except RunError:
             return None
@@ -4731,8 +4734,15 @@ def _checkpoint_test_runner(options: RunOptions, spec: dict, check_settings: dic
         report = result.get("required_test_report") or {}
         if not report.get("complete"):
             return None
+        if strict:
+            return best_checkpoint.PytestPasses(report["outcomes"])
         return frozenset(node for node, verdict in report["outcomes"].items() if verdict == "passed")
 
+    # Only the ordinary file command is identical to the pinned scorer.
+    # A declared command can override discovery, markers or repository addopts.
+    if (pytest and options.test_cmd is None and options.check_cmd is None and original_paths
+            and spec.get("public_row", {}).get("public_check_paths") == original_paths):
+        return best_checkpoint.PinnedChecks(passing_tests)
     return passing_tests
 
 

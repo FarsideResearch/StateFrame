@@ -616,3 +616,292 @@ def test_is_test_path():
     assert bc._is_test_path("pkg/tests/helpers.py")
     assert bc._is_test_path("conftest.py") and bc._is_test_path("pkg/foo_test.py")
     assert not bc._is_test_path("pkg/models.py") and not bc._is_test_path("pkg/testament.py")
+
+
+def _pinned(score):
+    def run(tree, strict):
+        assert strict
+        return score(tree)
+
+    return bc.PinnedChecks(run)
+
+
+@pytest.mark.parametrize("starter", [SYNTAX_MODELS, TRUNCATED_MODELS], ids=["syntax", "import"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["late-regression", "late-repair"])
+def test_broken_starter_still_compares_repaired_captures(tmp_path, starter, reverse):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(starter)
+    test = "test_balance.py"
+    (baseline / test).write_text("def test_balance(): pass\n")
+    partial = "class AccountState:\n    balance = 1\n"
+    versions = [CLEAN_MODELS, partial]
+    if reverse:
+        versions.reverse()
+    run = _run(tmp_path, [_capture_models(value) for value in versions])
+    calls = []
+
+    def score(tree):
+        value = (tree / "pkg/models.py").read_text()
+        calls.append(value)
+        return bc.PytestPasses({
+            test + "::test_balance": "passed" if value == CLEAN_MODELS else "failed",
+        })
+
+    index, files, report = bc.choose(run, baseline, _pinned(score), protect_tests="all")
+    assert calls == versions[::-1]
+    assert index == (2 if reverse else 1)
+    assert files == {"pkg/models.py": CLEAN_MODELS.encode()}
+    rows = report["candidates"]
+    assert rows[0]["unscorable"] and rows[0]["tests_kept"] is None
+    assert rows[0]["parse_error" if starter == SYNTAX_MODELS else "import_error"]
+    assert rows[index]["originals_passed"] == 1
+    assert rows[index]["tests_kept"] == 0
+
+
+@pytest.mark.parametrize("score", [None, bc.UNSCORABLE, frozenset(), frozenset({"new.py::test_new"})])
+def test_broken_starter_requires_positive_original_evidence(tmp_path, score):
+    baseline = _baseline(tmp_path)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    (baseline / "pkg/models.py").write_text(TRUNCATED_MODELS)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(SYNTAX_MODELS)])
+    with pytest.raises(bc.BaselineUnclean, match="missing_name"):
+        bc.choose(run, baseline, _pinned(lambda _root: score), protect_tests="all")
+
+
+def test_broken_starter_cannot_bypass_pinned_tests(tmp_path):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    with pytest.raises(bc.BaselineUnclean, match="pinned original test snapshot"):
+        bc.choose(run, baseline, lambda _root: pytest.fail("runner must not be called"),
+                  original_tests={"test_balance.py": "0" * 64})
+
+
+@pytest.mark.parametrize("latest", ["import", "missing", "collection"])
+def test_failed_starter_cannot_displace_a_newer_unscored_edit(tmp_path, latest, monkeypatch):
+    monkeypatch.delenv("OPENING_BALANCE", raising=False)
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(TRUNCATED_MODELS)
+    test = "test_balance.py"
+    (baseline / test).write_text("def test_balance(): pass\n")
+    # Public fixtures can supply initialization absent during a standalone import.
+    configured = "import os\nclass AccountState:\n    balance = os.environ['OPENING_BALANCE']\n"
+    final = configured if latest == "import" else CLEAN_MODELS
+    run = _run(tmp_path, [_capture_models(BASE_MODELS), _capture_models(final)])
+
+    def score(tree):
+        if (tree / "pkg/models.py").read_text() == BASE_MODELS:
+            return bc.PytestPasses({test + "::test_balance": "passed"})
+        assert latest != "import"
+        return None if latest == "missing" else bc.UNSCORABLE
+
+    with pytest.raises(bc.BaselineUnclean, match="missing_name"):
+        bc.choose(run, baseline, _pinned(score), protect_tests="all")
+
+
+@pytest.mark.parametrize("older, newer", [
+    ({"a": "passed", "b": "passed", "c": "passed", "d": "failed"}, {"a": "passed", "b": "passed"}),
+    ({"a": "passed", "b": "passed"}, {"a": "passed", "c": "failed"}),
+    ({"a": "passed", "b": "passed"}, {"a": "passed", "b": "skipped"}),
+    ({"a": "passed", "b": "passed", "c": "failed"}, {"a": "passed", "b": "failed", "c": "failed"}),
+    ({"a": "passed", "b": "skipped"}, {"a": "failed", "b": "failed"}),
+])
+def test_broken_starter_requires_comparable_full_repair(tmp_path, older, newer):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+
+    def score(tree):
+        result = older if (tree / "pkg/models.py").read_text() == CLEAN_MODELS else newer
+        return bc.PytestPasses({"test_balance.py::test_" + key: value for key, value in result.items()})
+
+    with pytest.raises(bc.BaselineUnclean):
+        bc.choose(run, baseline, _pinned(score), protect_tests="all")
+
+
+@pytest.mark.parametrize("problem", ["launch", "timeout", "signal", "exit", "interpreter"])
+def test_unavailable_import_child_does_not_authorize_comparison(tmp_path, monkeypatch, problem):
+    baseline = _baseline(tmp_path)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(True)
+        if problem == "launch":
+            raise OSError("unavailable")
+        if problem == "timeout":
+            raise bc.subprocess.TimeoutExpired(args[0], 1)
+        code = {"signal": -9, "exit": 1, "interpreter": 2}[problem]
+        return bc.subprocess.CompletedProcess(args[0], code, "", "interpreter startup failed")
+
+    monkeypatch.setattr(bc.subprocess, "run", unavailable)
+    with pytest.raises(bc.BaselineUnclean):
+        bc.choose(run, baseline, _pinned(lambda _tree: pytest.fail("no tests expected")), protect_tests="all")
+    assert len(calls) == 1
+
+
+def test_abnormal_exit_of_imported_module_is_not_an_import_exception(tmp_path):
+    baseline = _baseline(tmp_path)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    (baseline / "pkg/models.py").write_text("raise SystemExit(1)\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS)])
+    with pytest.raises(bc.BaselineUnclean):
+        bc.choose(run, baseline, _pinned(lambda _tree: pytest.fail("no tests expected")), protect_tests="all")
+
+
+@pytest.mark.parametrize("stage", ["setup", "teardown", "skip", "assertion"])
+def test_broken_starter_compares_only_executed_original_test_calls(tmp_path, stage):
+    from hashlib import sha256
+
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    test = "test_balance.py"
+    source = f"""import pytest
+from pkg import AccountState
+
+
+@pytest.fixture
+def balance():
+    if AccountState.balance == 0:
+        if {stage!r} == "setup":
+            raise ValueError("setup")
+        if {stage!r} == "skip":
+            pytest.skip()
+    yield AccountState.balance
+    if AccountState.balance == 0 and {stage!r} == "teardown":
+        raise ValueError("teardown")
+
+
+def test_loaded():
+    assert AccountState is not None
+
+
+def test_balance(balance):
+    assert {stage!r} != "assertion" or balance == 5
+"""
+    (baseline / test).write_text(source)
+    spec = {"original_test_hashes": {test: sha256(source.encode()).hexdigest()},
+            "public_row": {"public_check_paths": [test]}}
+    options = runner.RunOptions(repo=baseline, task="", endpoint=None, runner_kind="pytest")
+    options._test_python = _sys.executable
+    scorer = runner._checkpoint_test_runner(options, spec, check_settings={}, execution_boundary=None)
+    assert scorer is not None
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    if stage == "assertion":
+        assert bc.choose(run, baseline, scorer, protect_tests="all")[0] == 1
+    else:
+        with pytest.raises(bc.BaselineUnclean):
+            bc.choose(run, baseline, scorer, protect_tests="all")
+
+
+@pytest.mark.parametrize("middle", ["unavailable", "uncollectable", "parse", "protected", "same", "tie"])
+def test_broken_starter_preserves_latest_on_unknown_or_equal_mixed_scores(tmp_path, middle):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    test = "test_balance.py"
+    (baseline / test).write_text("def test_balance(): pass\n")
+    intermediate = SYNTAX_MODELS if middle == "parse" else BASE_MODELS + "\n"
+    second = _capture_models(intermediate)
+    if middle == "protected":
+        second[test] = "def test_balance(): assert False\n"
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), second, _capture_models(BASE_MODELS)])
+
+    def score(tree):
+        value = (tree / "pkg/models.py").read_text()
+        if value == intermediate:
+            if middle == "unavailable":
+                return None
+            if middle == "uncollectable":
+                return bc.UNSCORABLE
+        green = value == CLEAN_MODELS or middle == "tie"
+        return bc.PytestPasses({test + "::test_balance": "passed" if green else "failed"})
+
+    if middle in {"same", "tie"}:
+        index, _, _ = bc.choose(run, baseline, _pinned(score), protect_tests="all")
+        assert index == (3 if middle == "tie" else 1)
+    else:
+        with pytest.raises(bc.BaselineUnclean):
+            bc.choose(run, baseline, _pinned(score), protect_tests="all")
+
+
+def test_broken_starter_cannot_spend_an_expired_scoring_budget(tmp_path, monkeypatch):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    monkeypatch.setattr(bc, "SCORE_BUDGET_S", -1)
+    with pytest.raises(bc.BaselineUnclean):
+        bc.choose(run, baseline, _pinned(lambda _tree: pytest.fail("budget exhausted")), protect_tests="all")
+
+
+@pytest.mark.parametrize("protection", ["off", "task"])
+def test_broken_starter_keeps_existing_fallback_for_editable_tests(tmp_path, protection):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    test = "test_balance.py"
+    (baseline / test).write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    with pytest.raises(bc.BaselineUnclean):
+        bc.choose(run, baseline, _pinned(lambda _tree: pytest.fail("scoring disabled")), protect_tests=protection)
+
+
+@pytest.mark.parametrize("starter", [SYNTAX_MODELS, BASE_MODELS])
+def test_broken_starter_does_not_add_generic_check_invocations(tmp_path, monkeypatch, starter):
+    from stateframe import runner
+
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(starter)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    calls = []
+
+    def check(command, root, **options):
+        calls.append(command)
+        return {"passed": True}
+
+    monkeypatch.setattr(runner, "run_test_cmd", check)
+    options = runner.RunOptions(repo=baseline, task="", endpoint=None,
+                                runner_kind="generic", test_cmd="make check")
+    options._test_python = _sys.executable
+    scorer = runner._checkpoint_test_runner(options, {}, check_settings={}, execution_boundary=None)
+    assert scorer is not None
+    if starter == SYNTAX_MODELS:
+        with pytest.raises(bc.BaselineUnclean):
+            bc.choose(run, baseline, scorer, protect_tests="all")
+        assert calls == []
+    else:
+        assert bc.choose(run, baseline, scorer, protect_tests="all")[0] == 2
+        assert calls == ["make check"] * 3
+
+
+def test_broken_starter_without_runner_still_uses_import_scores(tmp_path):
+    baseline = _baseline(tmp_path)
+    (baseline / "pkg/models.py").write_text(SYNTAX_MODELS)
+    (baseline / "test_balance.py").write_text("def test_balance(): pass\n")
+    run = _run(tmp_path, [_capture_models(CLEAN_MODELS), _capture_models(BASE_MODELS)])
+    assert bc.choose(run, baseline, None, protect_tests="all")[0] == 2
+
+
+@pytest.mark.parametrize("command, paths, expected", [
+    (None, ["test_a.py", "test_b.py"], True),
+    ("python -m pytest -q -m integration test_a.py", ["test_a.py", "test_b.py"], False),
+    ("python -m pytest -q test_a.py test_b.py", ["test_a.py", "test_b.py"], False),
+    (None, ["test_a.py"], False),
+    (None, ["test_b.py", "test_a.py"], False),
+    (None, ["test_a.py::test_balance"], False),
+    (None, [], False),
+])
+def test_broken_starter_never_substitutes_a_different_check_scope(tmp_path, command, paths, expected):
+    from stateframe import runner
+
+    options = runner.RunOptions(repo=tmp_path, task="", endpoint=None, test_cmd=command,
+                                check_source="tests", runner_kind="pytest")
+    options._test_python = _sys.executable
+    spec = {"original_test_hashes": {"test_b.py": "0" * 64, "test_a.py": "1" * 64},
+            "public_row": {"public_check_paths": paths}}
+    scorer = runner._checkpoint_test_runner(options, spec, check_settings={}, execution_boundary=None)
+    assert isinstance(scorer, bc.PinnedChecks) is expected
