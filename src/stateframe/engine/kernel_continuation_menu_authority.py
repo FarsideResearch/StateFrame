@@ -20,7 +20,7 @@ MODE_ENV = "STATEFRAME_GREENLOCK_MENU_AUTHORITY_CONTINUATION"
 # as a verification action alongside run_tests/test/pytest.  Gated: off-parity is byte-identical.
 PREDICT_MODE_ENV = "STATEFRAME_CONTINUATION_PREDICT"
 CONTROL_TOOLS = frozenset({"done", "continuation_detour", "continuation_reobserve",
-                           "work_update", "note_update", "work"})
+                           "work_update", "note_update", "work", "mutate"})
 EDIT_TOOLS = frozenset({"edit", "str_replace", "file_create", "file_delete", "file_move", "shell", "insert_before", "parallel",
                         *PROTOCOL_EDIT_TOOL_NAMES})
 AUTHORED_CHECK_TOOLS = frozenset({"authored_check"})

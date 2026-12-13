@@ -9,9 +9,15 @@ import pytest
 from stateframe import cli
 
 PLATFORM_REFUSAL = (
-    "stateframe: refused: MUTATION_PLATFORM_UNSUPPORTED: mutations are Linux-only in this release; "
-    "macOS is planned"
+    "stateframe: refused: MUTATION_PLATFORM_UNSUPPORTED: mutations require Linux or a matching guest on Apple silicon"
 )
+
+
+@pytest.fixture(autouse=True)
+def no_installed_guest(monkeypatch):
+    # A real local guest must not change the negative platform test matrix.
+    from stateframe.engine import kernel_mutate_vz
+    monkeypatch.setattr(kernel_mutate_vz, "installed", lambda: False)
 
 
 @pytest.mark.host_sandbox
@@ -145,7 +151,7 @@ def test_mutation_resume_refuses_non_linux_before_reconciliation(tmp_path, monke
     (run_dir / "spec.json").write_text(json.dumps({"mutations": {"level": "authored"}}))
     monkeypatch.setattr(runner.sys, "platform", "darwin")
 
-    with pytest.raises(ResumeRefused, match="MUTATION_PLATFORM_UNSUPPORTED: mutations are Linux-only"):
+    with pytest.raises(ResumeRefused, match="MUTATION_PLATFORM_UNSUPPORTED: mutations require Linux"):
         runner.resume_run(run_dir)
 
 

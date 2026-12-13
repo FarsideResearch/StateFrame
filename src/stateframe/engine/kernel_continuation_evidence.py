@@ -111,6 +111,9 @@ def result_class_disposition(producer: str, result: object) -> str:
         return "unknown"
     if producer == "run_tests":
         return RUN_TEST_RESULT_CLASSES.get(result, "unknown")
+    if producer == "mutate":
+        return {"HOST_OBSERVED": "settled_applied", "REFUSED": "settled_not_applied",
+                "REJECTED_CONTRACT": "settled_not_applied"}.get(result, "unknown")
     if producer == "parallel":
         return {"APPLIED": "settled_applied", "REFUSED": "settled_not_applied"}.get(result, "unknown")
     if producer in {"host_obligation_check", "host_repair_check"}:
@@ -213,6 +216,7 @@ READ_RECEIPT_KINDS = {tool: ("read" if tool in {
 EXECUTION_RECEIPT_CONTRACTS = {
     "done": "completion_control",
     "parallel": "edit_action_receipt",
+    "mutate": "mutation_journal",
     "continuation_detour": "continuation_control",
     "continuation_reobserve": "continuation_control",
     "work_update": "work_record_control",

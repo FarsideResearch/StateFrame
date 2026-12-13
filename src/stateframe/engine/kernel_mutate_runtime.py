@@ -720,6 +720,9 @@ class MutationRuntime:
                 return _refuse("PROTOCOL", "payload exceeded phase limit")
             if frame.kind != "result":
                 return _refuse("PROTOCOL", "payload did not return a terminal result")
+            reply = json.dumps(frame.result, sort_keys=True, ensure_ascii=False)
+            if len(reply.encode()) > 64 << 10:
+                return _refuse("BUDGET", "observation output exceeds limit")
             if record_evidence:
                 self.journal.append("TERMINAL", call=call_id, frame_b64=base64.b64encode(outcome.stdout).decode(),
                                     exit_code=0, stdout_overflow=False, timed_out=False,
@@ -733,9 +736,6 @@ class MutationRuntime:
                                               execution_workspace=execution_workspace)
                 except (ValueError, OSError) as error:
                     return _refuse("EDIT", str(error)[:160])
-            reply = json.dumps(frame.result, sort_keys=True, ensure_ascii=False)
-            if len(reply.encode()) > 64 << 10:
-                return _refuse("BUDGET", "observation output exceeds limit")
             return self.render_observation(unit=name, revision=f"r{manifest['revision']}",
                                            result=frame.result, source_digest=staged.source_digest,
                                            input_value=args)

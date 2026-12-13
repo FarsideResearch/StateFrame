@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -71,6 +72,15 @@ def _digest_file(path: Path) -> str:
 
 
 def _binding() -> dict:
+    if sys.platform == "darwin":
+        if __package__:
+            from .kernel_mutate_vz import binding
+        else:
+            from kernel_mutate_vz import binding
+        try:
+            return binding()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise MutationPlatformError("macOS guest missing or invalid; check the local build") from error
     roots = _runtime_roots()
     runtime = _runtime_closure()
     runtime_excluded = [[name, list(missing)] for name, missing in runtime.excluded]
@@ -195,6 +205,53 @@ def _outside_library(roots: tuple[Path, ...]) -> str:
     raise MutationPlatformError("no outside library available for dlopen qualification")
 
 
+def _guest_probe_passed(outcome, expected: dict) -> bool:
+    if __package__:
+        from .kernel_mutate_wire import parse_stdout
+    else:
+        from kernel_mutate_wire import parse_stdout
+    try:
+        frame = parse_stdout(outcome.stdout, call="selftest", output_schema={"type": "object"},
+                             phase=0, recorded_keys=[])
+    except ValueError:
+        return False
+    return (outcome.exit_code == 0 and frame.kind == "result" and not frame.edits
+            and frame.result.keys() == expected.keys()
+            and all(frame.result[key] is value for key, value in expected.items()))
+
+
+def _guest_denial(name: str, operation: str) -> str:
+    # An unavailable module or unrelated exception cannot prove isolation.
+    errors = {"write_unit": (1, 13, 30), "engine_source": (2, 13)}.get(name, (1, 13))
+    return ("def handle(input, ctx):\n    try:\n"
+            + "\n".join("        " + line for line in operation.splitlines())
+            + "\n    except OSError as error:\n"
+            + f"        return {{'denied': error.errno in {errors!r}}}\n"
+            + "    return {'denied': False}\n")
+
+
+_GUEST_PROBES = {
+    "fork": "import os\nos.fork()",
+    "af_inet": "import socket\nsocket.socket()",
+    "af_unix": "import socket\nsocket.socket(socket.AF_UNIX)",
+    "af_vsock": "import socket\nsocket.socket(socket.AF_VSOCK)",
+    "write_unit": "open('/sf/unit/deny', 'wb')",
+    "engine_source": "open('/engine/kernel_exec_supervisor.py', 'rb')",
+}
+
+
+def _guest_qualified(report: dict) -> bool:
+    checks = report.get("checks")
+    catalog = _ENGINE.parent / "mutations_prebuilt" / "manifest.json"
+    offline = set(json.loads(catalog.read_bytes())["units"]) - {"html_extract"}
+    expected = {"positive", "runtime_exclusions", *_GUEST_PROBES, *("prebuilt:" + name for name in offline)}
+    return (report.get("ok") is True and report.get("platform") == "macos"
+            and report.get("backend") == "macos-vz" and report.get("network") == "none"
+            and isinstance(checks, list) and len(checks) == len(expected)
+            and all(isinstance(check, dict) and check.get("ok") is True for check in checks)
+            and {check.get("name") for check in checks} == expected)
+
+
 def selftest(home: Path) -> dict:
     """Run a positive boot, then deny probes as separate physical launches."""
     platform_name = "macos" if platform.system().lower() == "darwin" else platform.system().lower()
@@ -209,7 +266,11 @@ def selftest(home: Path) -> dict:
     root = Path(tempfile.mkdtemp(prefix="mutate-selftest-", dir=home))
     closed_clean = False
     try:
-        runtime_excluded = [[name, list(missing)] for name, missing in _runtime_closure().excluded]
+        mac = platform_name == "macos"
+        if mac:
+            _binding()
+        else:
+            runtime_excluded = [[name, list(missing)] for name, missing in _runtime_closure().excluded]
         detail = "; ".join(f"{name} (missing {', '.join(missing)})"
                            for name, missing in runtime_excluded) or "none"
         checks.append({"name": "runtime_exclusions", "ok": True, "detail": detail})
@@ -219,30 +280,41 @@ def selftest(home: Path) -> dict:
         runtime.mkdir()
         # The catalog includes a broker-capable unit; payload probes still run
         # with network denied by their per-launch capability.
-        with MutationExecutor(runtime, network_envelope="full") as executor:
-            positive = _unit(units, "positive", "def handle(input, ctx): return {'ok': True}\n")
+        with MutationExecutor(runtime, network_envelope="none" if mac else "full") as executor:
+            body = "def handle(input, ctx): return {'ok': True}\n"
+            if mac:
+                body = ("def handle(input, ctx):\n"
+                        "    import os, socket\n"
+                        "    with open('/sf/unit/main.py', 'rb') as f:\n"
+                        "        return {'ok': bool(f.read(1) and os.fork and socket.AF_VSOCK)}\n")
+            positive = _unit(units, "positive", body)
             positive_check = _run_qualification_check(
                 executor, lambda: _spec(positive), name="positive",
-                accepts=lambda result: (result.exit_code == 0 and result.cleanup.ok
+                accepts=lambda result: _guest_probe_passed(result, {"ok": True}) if mac else (
+                                        result.exit_code == 0 and result.cleanup.ok
                                         and b'"ok":true' in result.stdout),
                 detail=lambda result: f"exit={result.exit_code} cleanup={result.cleanup.ok}",
             )
             checks.append(positive_check)
             if positive_check["ok"]:
-                outside = _outside_library(executor._roots)
-                supervisor_pid = executor._session._process.pid
-                operations = _negative_operations(supervisor_pid, outside, platform_name)
+                if mac:
+                    operations = _GUEST_PROBES
+                else:
+                    outside = _outside_library(executor._roots)
+                    supervisor_pid = executor._session._process.pid
+                    operations = _negative_operations(supervisor_pid, outside, platform_name)
                 if platform_name == "linux" and runtime_excluded:
                     name = runtime_excluded[0][0]
                     host_path = Path(sysconfig.get_path("stdlib")).resolve(strict=True) / "lib-dynload" / name
                     operations["excluded_extension"] = _excluded_extension_operation(name, host_path)
                 for name, operation in operations.items():
-                    body = _probe_body(operation, exception="BaseException")
+                    body = _guest_denial(name, operation) if mac else _probe_body(operation, exception="BaseException")
                     unit = _unit(units, name, body)
                     try:
                         check = _run_qualification_check(
                             executor, lambda unit=unit: _spec(unit), name=name,
-                            accepts=lambda result: (result.exit_code == 0 and result.cleanup.ok
+                            accepts=lambda result: _guest_probe_passed(result, {"denied": True}) if mac else (
+                                                    result.exit_code == 0 and result.cleanup.ok
                                                     and b'"denied":true' in result.stdout),
                             detail=lambda result: (
                                 "exit={} denied={} cleanup={}".format(
@@ -250,7 +322,7 @@ def selftest(home: Path) -> dict:
                                     result.cleanup.ok)
                             ),
                         )
-                    except BaseException as error:
+                    except Exception as error:
                         check = {"name": name, "ok": False, "reason": _UNQUALIFIED_FAILURE,
                                  "detail": f"{type(error).__name__}: {error}"}
                     checks.append(check)
@@ -258,6 +330,8 @@ def selftest(home: Path) -> dict:
                 for unit_dir in sorted(path for path in prebuilt.iterdir() if path.is_dir()):
                     try:
                         manifest = json.loads((unit_dir / "unit.json").read_text("utf-8"))
+                        if mac and manifest["requires"]["network"]:
+                            continue
                         files = {path.name: path.read_bytes() for path in unit_dir.glob("*.py")}
                         staged = stage_unit(files, manifest, runtime, fixture_root=unit_dir)
                         admit(staged, executor, runtime_closure_digest="selftest",
@@ -267,7 +341,7 @@ def selftest(home: Path) -> dict:
                               wall_timeout_s=_QUALIFICATION_WALL_SECONDS)
                         checks.append({"name": "prebuilt:" + unit_dir.name,
                                        "ok": True, "detail": staged.source_digest})
-                    except BaseException as error:
+                    except Exception as error:
                         reason = (_UNQUALIFIED_TIMEOUT if getattr(error, "code", None) == "TIMEOUT"
                                   else _UNQUALIFIED_FAILURE)
                         checks.append({"name": "prebuilt:" + unit_dir.name,
@@ -275,8 +349,10 @@ def selftest(home: Path) -> dict:
                                        "detail": f"{type(error).__name__}: {error}"})
         closed_clean = True
         return {"ok": all(check["ok"] for check in checks),
-                "platform": platform_name, "runtime_excluded": runtime_excluded, "checks": checks}
-    except BaseException as error:
+                "platform": platform_name, "runtime_excluded": runtime_excluded, "checks": checks,
+                **({"backend": "macos-vz", "network": "none", "unavailable": ["html_extract"]}
+                   if mac else {})}
+    except Exception as error:
         checks.append({"name": "setup", "ok": False,
                        "reason": _UNQUALIFIED_FAILURE,
                        "detail": f"{type(error).__name__}: {error}"})
@@ -296,18 +372,32 @@ def qualify(home: Path, *, refresh: bool = False) -> Qualification:
     path = directory / "qualified.json"
     if path.is_file() and not refresh:
         try:
-            record = json.loads(path.read_text("utf-8"))
-            if record.get("binding") == binding and isinstance(record.get("report"), dict):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 1 << 20):
+                    raise ValueError("invalid qualification cache")
+                record = json.loads(stream.read((1 << 20) + 1))
+            if (isinstance(record, dict) and record.get("schema") == "stateframe-mutation-qualified/1"
+                    and record.get("binding") == binding and isinstance(record.get("report"), dict)
+                    and (sys.platform != "darwin" or _guest_qualified(record["report"]))):
                 report = record["report"]
                 return Qualification(report.get("ok") is True, report.get("platform", ""),
                                      [check["name"] for check in report.get("checks", []) if not check["ok"]],
                                      record)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             pass
     report = selftest(home)
     record = {"schema": "stateframe-mutation-qualified/1", "binding": binding, "report": report}
+    if sys.platform == "darwin":
+        if report.get("ok") is not True:
+            return Qualification(False, "macos", [c["name"] for c in report["checks"] if not c["ok"]], record)
+        if not _guest_qualified(report) or _binding() != binding:
+            raise MutationPlatformError("macOS guest changed or qualification incomplete")
     temporary = directory / (".qualified-" + uuid.uuid4().hex)
-    with temporary.open("x") as stream:
+    # The reader rejects group-writable records even on hosts with umask 002.
+    with open(temporary, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump(record, stream, separators=(",", ":"))
         stream.flush()
         os.fsync(stream.fileno())

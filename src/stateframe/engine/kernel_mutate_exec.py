@@ -5,7 +5,6 @@ from collections.abc import Mapping
 import base64
 from dataclasses import dataclass
 from functools import lru_cache
-import hashlib
 import json
 import math
 import os
@@ -370,7 +369,7 @@ def _broker_config_roots() -> tuple[Path, ...]:
 
 class MutationExecutor:
     def __init__(self, runtime_root: Path, *, network_envelope: Literal["none", "full"],
-                 launch_stage_hook: Callable[[str], None] | None = None):
+                 launch_stage_hook: Callable[[str], None] | None = None, qualified_binding=None):
         if network_envelope not in {"none", "full"}:
             raise ValueError("invalid mutation network envelope")
         requested_root = Path(runtime_root).absolute()
@@ -394,6 +393,9 @@ class MutationExecutor:
         self._ledger = None
         self._hidden: tuple[Path, ...] = ()
         try:
+            if sys.platform == "darwin":
+                self._open_vz(qualified_binding)
+                return
             _hook_timing("qualification begin")
             closure = _runtime_closure()
             self._roots = closure.roots
@@ -427,11 +429,52 @@ class MutationExecutor:
                     f"mutation constructor cleanup failed: {cleanup_error}") from error
             raise
 
+    def _open_vz(self, qualified_binding) -> None:
+        import fcntl
+        if __package__:
+            from . import kernel_mutate_vz as vz
+        else:
+            import kernel_mutate_vz as vz
+
+        if self.network_envelope != "none":
+            raise MutationPlatformError("macOS mutation guests are offline")
+        self._vz = vz
+        self._vz_binding = vz.binding()
+        if qualified_binding is not None and self._vz_binding != qualified_binding:
+            raise MutationPlatformError("macOS guest changed during qualification")
+        self._vz_failed = False
+        self._stage.mkdir(mode=0o700)
+        self._ledger = open(self.root / "launches.jsonl", "ab", buffering=0, opener=_exclusive_private)
+        # The VM owner inherits this lease. A sweep never signals a stale Darwin PID.
+        fcntl.flock(self._ledger, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self._owner.open("x") as stream:
+            json.dump({"backend": "macos-vz", "boot_id": _boot_id(), "run_uuid": self.root.name}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _fsync_dir(self.root)
+
+    def _run_vz(self, spec: LaunchSpec, stage: Path, lease: int) -> LaunchOutcome:
+        try:
+            self._record(spec, "PREPARED")
+            outcome = self._vz.launch(spec, stage, (self._ledger.fileno(), lease), self._vz_binding)
+            _verify_unit_bytes(stage / "unit", spec.unit_dir.name)
+            _remove_tree(stage)
+            self._record(spec, "REAPED")
+        except BaseException as error:
+            self._vz_failed = True
+            try:
+                self._record(spec, "CLEANUP_FAILED")
+            finally:
+                raise MutationContainmentError("macOS guest lifecycle unverified") from error
+        return outcome
+
     def _record(self, spec: LaunchSpec, state: str, identity: dict | None = None) -> None:
         row = {"schema": "stateframe-mutation-launch/1", "launch": spec.launch,
                "call": spec.call, "role": spec.role, "state": state,
                "t": time.monotonic_ns(), "identity": identity}
-        self._ledger.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+        line = json.dumps(row, separators=(",", ":")).encode() + b"\n"
+        if self._ledger.write(line) != len(line):
+            raise OSError("short mutation ledger write")
         # A ledger reopened after a checkpoint resume is buffered; flush before the fsync.
         self._ledger.flush()
         os.fsync(self._ledger.fileno())
@@ -489,8 +532,16 @@ class MutationExecutor:
         return stage, {name: str(stage / name) for name in ("ctl", "in", "resp", "unit")}
 
     def run(self, spec: LaunchSpec) -> LaunchOutcome:
+        if getattr(self, "_vz_failed", False):
+            raise MutationContainmentError("previous guest stop unverified")
         if self._closed:
             raise MutationContainmentError("mutation executor is closed")
+        if hasattr(self, "_vz"):
+            with self._vz.slot() as lease:
+                return self._run_launch(spec, lease)
+        return self._run_launch(spec, None)
+
+    def _run_launch(self, spec: LaunchSpec, lease: int | None) -> LaunchOutcome:
         if spec.role not in {"payload", "validator", "smoke", "broker"}:
             raise ValueError("invalid launch role")
         if spec.budget_after_ready and (spec.role != "payload" or spec.limits.wall_s > 1.0
@@ -536,6 +587,8 @@ class MutationExecutor:
                 raise MutationContainmentError(
                     f"mutation stage cleanup could not be verified: {cleanup_error}") from error
             raise
+        if lease is not None:
+            return self._run_vz(spec, stage, lease)
         identity = None
         try:
             mounts["boot"] = str(self._boot)
@@ -554,19 +607,6 @@ class MutationExecutor:
                 else:
                     doc["startup_wait_s"] = startup_window + 2.0
                 stdin = json.dumps(doc, separators=(",", ":")).encode()
-            if sys.platform == "darwin":
-                for row in doc.get("inputs", []):
-                    key = row.get("id")
-                    if key not in spec.inputs or row.get("path") != "/in/" + key:
-                        raise ValueError("mutation input path differs from staged snapshot")
-                    row["path"] = str(stage / "in" / key)
-                for row in doc.get("responses", []):
-                    body = row.get("body")
-                    if body is not None:
-                        key = Path(body).name
-                        if key not in spec.responses or body != "/resp/" + key:
-                            raise ValueError("mutation response path differs from staged snapshot")
-                        row["body"] = str(stage / "resp" / key)
             if len(stdin) > 1 << 20:
                 raise ValueError("mutation stdin document exceeds 1 MiB")
             cap = _fixed_env_capability(
@@ -580,8 +620,7 @@ class MutationExecutor:
                            spec.limits.mem_mb << 20, 1 << 20, 64, 8,
                            spec.limits.output_bytes + (len(_HOOK_READY) if spec.budget_after_ready else 0),
                            True))
-            boot_script = (self._boot / "sf_mutate_boot.py" if sys.platform == "darwin"
-                           else Path("/sf/boot/sf_mutate_boot.py"))
+            boot_script = Path("/sf/boot/sf_mutate_boot.py")
             command = [str(Path(sys.executable).resolve()), "-I", "-S", "-B", str(boot_script)]
             if spec.role == "broker":
                 command += ["--broker", spec.launch, nonce, str(startup_window + 2.0)]
@@ -740,7 +779,15 @@ class MutationExecutor:
 
     def close(self) -> CleanupReport:
         if self._closed:
+            if getattr(self, "_vz_failed", False):
+                raise MutationContainmentError("guest cleanup unverified")
             return CleanupReport(True, 0, (), "")
+        if hasattr(self, "_vz"):
+            self._ledger.close()
+            self._closed = True
+            if self._vz_failed:
+                raise MutationContainmentError("guest cleanup unverified")
+            return CleanupReport(True, 0, (), "VZ owner closed")
         # Stage bytes can still be in use until the supervisor and its children are gone.
         # Retain artifacts on unverified shutdown, but never retain the owned ledger fd.
         stop_failure: BaseException | None = None

@@ -62,6 +62,17 @@ def observe_tool_reply(runtime: object, measurement: object, messages: Sequence[
             return
 
 
+def publish_mutation_receipt(bolt: object, call_id: str, observation: str, *, invalid: bool) -> None:
+    """Close a non-edit tool step without copying guest output into trusted evidence."""
+    if invalid:
+        result, detail = "REJECTED_CONTRACT", "Invalid mutation request."
+    elif observation.startswith("[untrusted mutation observation "):
+        result, detail = "HOST_OBSERVED", "Mutation observation received."
+    else:
+        result, detail = "REFUSED", "Mutation unavailable or refused."
+    bolt.receipt("mutate", "mutate", call_id, result, detail)
+
+
 def publish_mutation_edit_receipts(runtime: object, call_id: str, bolt: object,
                                    measurement: object) -> tuple[str, ...]:
     """Use the native edit ledger and workspace invalidation for committed proposals."""

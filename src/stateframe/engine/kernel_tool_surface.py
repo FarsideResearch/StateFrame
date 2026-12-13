@@ -67,7 +67,7 @@ def composed_dispatchable(name: str, runtime: object) -> bool:
     """Resolve a native tool against installed routes, independent of turn authority."""
     if name in _CORE_ROUTES or name in getattr(runtime, "_composed_dispatch_decoys", ()):
         return True
-    if name in {"shell", "parallel", "dispute_check"}:
+    if name in {"shell", "parallel", "dispute_check", "mutate"}:
         return runner_dispatchable(name, runtime=runtime)
     if name in {"read_ticket", "dispute"}:
         return getattr(runtime, "stateframe_requirements_ledger_mode", "off") == "on"
@@ -77,8 +77,6 @@ def composed_dispatchable(name: str, runtime: object) -> bool:
     if name == "decide":
         return (getattr(runtime, "decisive_factor", None) is not None
                 or os.environ.get("STATEFRAME_DECISIVE_FACTOR", "off").strip().lower() == "on")
-    if name == "mutate":
-        return os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}
     if name == "job":
         from kernel_frame_diet import enabled as frame_diet_enabled
         return getattr(runtime, "job_watch", None) is not None and frame_diet_enabled()
@@ -242,6 +240,8 @@ def runner_dispatchable(name: str, *, runtime: object | None = None) -> bool:
     from kernel_agent_schemas import OBSERVATION_NAMES
     from kernel_git_commit import registered_names
     host = agent_tools_service()
+    if name == "mutate":
+        return os.environ.get("STATEFRAME_MUTATIONS", "off") in {"prebuilt", "authored"}
     if name == "parallel":
         import sys
         return any(

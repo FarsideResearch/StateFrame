@@ -15342,6 +15342,10 @@ def work(d, *, resume=None):
                                         measurement,
                                         request_id=getattr(_active_capture, "request_id", None),
                                         tool_name="edit")
+                            else:
+                                from kernel_mutate_projection import publish_mutation_receipt
+                                publish_mutation_receipt(bolt, tool_call_id, _obs,
+                                                         invalid=bool(_schema_errors or _args_parse_error))
                             msgs.append(_tool_reply_for_call(msgs, tool_call_id, _obs))
                             measurement.observe(_name, _obs)
                             continue
