@@ -53,6 +53,10 @@ to apply a passing submission to your repository. The run records the results
 of any witness checks it generated during verification. A witness failure
 can include the file and line reached by the check.
 
+If you use [`predict`](docs/guide/tools.md#interpreting-a-prediction), review the
+selected test result and the requirement list separately. An `UNPROBED` item
+still needs its own evidence, even when the selected tests pass.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:

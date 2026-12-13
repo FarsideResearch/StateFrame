@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint fixtures referenced 0.12.9. | Compare against signed 0.12.10 and carry its ten captured requests unchanged. | Each release checks the exact request bytes of its immediate predecessor. |
+| Shared check coverage | The first requirement could determine coverage for every requirement sharing a check. | Exercise both orders, partial and complete consumer sets, stale evidence, host bindings and conflicting results. | Reordering the requirements must leave each assessment unchanged. |
+| Scratch predictions | A single public selection could supply a verdict for every requirement. | Check scoped pytest execution, unrelated failures, setup errors and explicit revision mismatches. | Keep the overall result while leaving unsupported requirements unprobed. |
 | Workspace admission errors | The test filter omitted the directory parent and raised before any copy fault could run. | Check and forward the same parent as the repository walker. Exercise scan failures in both copy modes. | A broken fixture must never stand in for a real refusal or a successful copy. |
 | Journal checksums | A fixed byte offset could damage a different record from the one read. | Locate each record by digest and corrupt its own checksum. Check both cached and rescanned offsets. | Either record must reject damage, regardless of pack order or filesystem time. |
 | Child bootstrap | A rapid rewrite could share the original filesystem change time. | Observe the next filesystem tick outside the home, then perform one in-place rewrite and verify its inode and change time. | The child must reject a changed filesystem identity even if its launch specification also changes. |

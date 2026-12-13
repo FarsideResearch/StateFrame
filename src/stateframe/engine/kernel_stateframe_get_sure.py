@@ -324,16 +324,33 @@ class ClauseTable(Mapping[str, object]):
 
 
 def build_table(ticket: object, evidence: object = None, *, revision: object = None) -> ClauseTable:
-    clauses = parse_ticket(ticket)
+    return _table_for_clauses(parse_ticket(ticket), evidence, revision=revision)
+
+
+def _table_for_clauses(
+    clauses: tuple[dict[str, object], ...],
+    evidence: object,
+    *,
+    revision: object,
+    require_clause_id: bool = False,
+) -> ClauseTable:
     current_revision = str(revision) if revision not in (None, "") else None
     evidence_rows = _evidence_rows(evidence)
+    if require_clause_id:
+        # A clause label alone cannot make an old observation or failed setup
+        # evidence for the candidate. Keep the public run result independently.
+        evidence_rows = [
+            row for row in evidence_rows
+            if _clause_id(row) and _revision(row, current_revision) == current_revision
+            and _status(row) not in {"ENVIRONMENT_ERROR", "COLLECTION_ERROR", "SETUP_ERROR", "NOT_RUN"}
+        ]
     rows: list[dict[str, object]] = []
     for clause in clauses:
         matched = [item for item in evidence_rows if _matches(item, clause, len(clauses))]
         # A failed public result without a clause locator is a workspace fact;
         # in a multi-clause ticket it keeps every clause from being presented
         # as complete until a targeted check settles the mapping.
-        if not matched and len(clauses) > 1:
+        if not matched and len(clauses) > 1 and not require_clause_id:
             unmatched_failures = [item for item in evidence_rows if _classify(item, current_revision) == "VIOLATED"]
             if unmatched_failures:
                 matched = unmatched_failures
@@ -629,15 +646,6 @@ def _workspace_fingerprint(root: Path) -> str:
     return canonical_tree_digest("stateframe.get_sure_workspace/2", entries)
 
 
-def _candidate_result_rows(table: ClauseTable, raw: object, public_status: str) -> list[dict[str, object]]:
-    rows = _evidence_rows(raw)
-    if not rows:
-        rows = [{"clause_id": clause["id"], "status": public_status,
-                 "receipt_id": "predict-public", "revision": table.revision or "scratch"}
-                for clause in table.ticket]
-    return rows
-
-
 def _replace_definition(source: str, replacement: str, symbol: str = "") -> str:
     """Replace one top-level definition in scratch when a function candidate is supplied."""
     old_tree = _parse_cache.parse(source)  # shared read-only tree (L112)
@@ -709,11 +717,12 @@ def predict_candidate(root: str | Path, candidate: Mapping[str, object], table: 
             apply_error = str(error)
             public = {"status": "FAIL", "detail": apply_error}
     public_status = _status(public) or str(public.get("status", "NOT_RUN")).upper()
-    result_rows = _candidate_result_rows(parsed, clause_raw, public_status)
-    predicted = build_table(
-        [clause.get("text", "") for clause in parsed.ticket],
-        result_rows,
+    # The aggregate public result carries no evidence about an individual clause.
+    predicted = _table_for_clauses(
+        parsed.ticket,
+        clause_raw,
         revision=parsed.revision or "scratch",
+        require_clause_id=True,
     )
     after = _workspace_fingerprint(root_path)
     return sanitize_model_payload({
