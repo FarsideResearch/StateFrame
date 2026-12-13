@@ -1,5 +1,7 @@
 # Known limitations
 
+Caller ranking uses a bounded Python source index and recognizable pytest traceback locations. A matching method name does not identify its receiver at runtime. Missing stack frames, aliases, dynamic dispatch and multiple calls on one line can leave the relevant caller unresolved.
+
 The missing-import check needs a current failure and a name specified by the task. It cannot prove that every conditional export is available. It leaves uncertain cases open to runtime checks, including wildcard imports and dynamic module lookup.
 
 Checkpoint selection recognizes new custom-named pytest files from the original repository configuration and test definitions in each capture. Collection hooks and plugins can discover other files. Keeping a test in the delivered change does not establish that the test passes.

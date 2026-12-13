@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.13 (2026-12-13)
+
+- When a Python check fails in a known target, the caller examples can now show the call from the traceback first. Repeated uses of an unrelated function or method with the same name could previously fill every example slot.
+
 ## 0.12.12 (2026-12-13)
 
 - Fixed completion overlooking a failed import when a name promised by the task existed only inside a class, function or comprehension. A package can still provide names dynamically.

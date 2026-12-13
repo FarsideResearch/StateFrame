@@ -9,6 +9,12 @@ The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
+## Following a failed call
+
+If a failing pytest check reaches a function in the declared target, the host can use the preceding traceback location to rank indexed examples. For example, several classes might define a method named `apply`. Seeing the arguments at the failing call site can help narrow the cause before editing.
+
+The host checks the file against the indexed source and looks for a single matching call at the reported line. The lookup keeps its usual size limits and can skip stale, ambiguous or oversized examples. This ranking does not change test results or grant any tool permissions.
+
 ## Checking a missing import
 
 Suppose a task asks callers to use `from catalog import Item`. A failed witness import can defer completion if the host finds no such binding in the package. Defining `Item` inside a factory or on a class leaves that import unresolved. Exposing it at module scope can resolve the gap.
