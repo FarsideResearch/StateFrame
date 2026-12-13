@@ -560,6 +560,8 @@ def _salvage_rows(raw: object) -> tuple[SpecObligation, ...]:
             break
         if not isinstance(item, Mapping):
             break
+        if isinstance(item.get("kind"), (list, dict)):
+            continue
         if "kind" in item and item.get("kind") not in _KINDS:
             item = {**item, "kind": "behavior"}
         try:
@@ -592,6 +594,8 @@ def _parse_response(raw: object) -> tuple[tuple[SpecObligation, ...], int]:
     for item in value:
         if not isinstance(item, Mapping):
             raise _ParseError("each obligation must be a JSON object")
+        if isinstance(item.get("kind"), (list, dict)):
+            raise _ParseError("kind cannot be a JSON array or object")
         if "kind" in item and item.get("kind") not in _KINDS:
             item = {**item, "kind": "behavior"}
             coerced += 1

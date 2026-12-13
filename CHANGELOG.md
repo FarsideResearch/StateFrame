@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.20 (2026-12-13)
+
+- Corrected the public API description sent to the independent test writer for properties on Python dataclasses. A generated check could try to call a number or a string and fail before it compared the requested result.
+- Fixed a planning error that could let an explanation replace the structured list of requirements in the same reply. StateFrame also recognizes a reply cut short during planning even if it contains text, so it can retry within the existing limits.
+
 ## 0.12.19 (2026-12-13)
 
 - Apple silicon Macs can use `html_extract` and authored public web mutations. A separate sandboxed broker fetches the page while mutation guests stay offline. Rebuild the Mac guest for this release. Public web access remains off by default.

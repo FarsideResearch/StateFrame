@@ -176,7 +176,9 @@ If a run starts with broken Python code and runs out of turns after a later regr
 
 When a pytest failure points to a function in the target file, StateFrame can show the [calling expression](docs/guide/tools.md#following-a-failed-call) from the traceback first. A multiline call can reveal a keyword argument that was missing from the first line of the failure report.
 
-For a coding task that has several requirements and uses pytest, StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, those signatures show declared input types so a generated test can construct the objects the project expects. The shipped profile turns this on; to change it, set `spec_witnesses` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
+For a coding task that has several requirements and uses pytest, StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, the signatures show declared input types. For a property on a recognized standard dataclass, the test author sees an attribute such as `invoice.total`. Calling `invoice.total()` would try to call the value it returns. The shipped profile turns this on; to change it, set `spec_witnesses` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
+
+When a reply includes both a structured list of requirements and an explanation, StateFrame uses the list to plan these checks.
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.
 
