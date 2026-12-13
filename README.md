@@ -166,6 +166,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+When a pytest failure points to a function in the target file, StateFrame can show the [calling expression](docs/guide/tools.md#following-a-failed-call) from the traceback first. A multiline call can reveal a keyword argument that was missing from the first line of the failure report.
+
 For a coding task that has several requirements and uses pytest, StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, those signatures show declared input types so a generated test can construct the objects the project expects. The shipped profile turns this on; to change it, set `spec_witnesses` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.

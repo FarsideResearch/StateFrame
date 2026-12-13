@@ -7,6 +7,7 @@ does not itself verify an assumption or authorize a subsequent action.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import pathlib
@@ -289,6 +290,33 @@ def read_usage_source(root: pathlib.Path, relative: str) -> str | None:
         return None
 
 
+def _direct_call(tree: ast.Module, call: ast.Call, rendered: str, marker: str) -> bool:
+    """A traceback line alone cannot distinguish branches or argument evaluation."""
+    # Restrict the fallback for traces without columns to a single direct invocation.
+    statements = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.stmt) and node.lineno == call.lineno]
+    if (len(statements) != 1 or not isinstance(statements[0], (ast.Expr, ast.Return, ast.Assign))
+            or statements[0].value is not call):
+        return False
+    if isinstance(statements[0], ast.Assign) and any(
+            not isinstance(target, ast.Name) for target in statements[0].targets):
+        return False
+    if not (isinstance(call.func, ast.Name)
+            or isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
+        return False
+    # Accessing a property, unpacking or computing an argument can itself raise
+    # before the displayed call executes. Never promote that expression.
+    if (any(not isinstance(arg, (ast.Name, ast.Constant)) for arg in call.args)
+            or any(kw.arg is None or not isinstance(kw.value, (ast.Name, ast.Constant)) for kw in call.keywords)):
+        return False
+    if not marker:
+        return True
+    if call.lineno != call.end_lineno or call.end_col_offset is None or not rendered.isascii():
+        return False
+    start = call.col_offset - statements[0].col_offset + len(rendered) - len(rendered.lstrip())
+    return marker.rstrip() == " " * start + "^" * (call.end_col_offset - call.col_offset)
+
+
 class UsageIndex:
     """How THIS codebase uses a symbol. Built once, queried many times."""
 
@@ -336,8 +364,24 @@ class UsageIndex:
             rows = [r for r in rows if r.usage_kind == usage_kind]
         return list(rows[:limit])
 
+    def prefer_call_site(self, symbol: str, path: str, line: int, rendered: str, marker: str) -> UsageIndex:
+        """Rank one verified call from a failing stack first, only for this lookup."""
+        rows = self._by_symbol.get(symbol, ())
+        matches = [row for row in rows if row.path == path and row.line == line
+                   and row.usage_kind in {USE_CALL, USE_ATTR_CALL}]
+        if len(matches) != 1 or matches[0] is rows[0] or matches[0].snippet != rendered.strip():
+            return self
+        if not self.anchored_call_examples(matches, trace=(rendered, marker)):
+            return self
+        selected = matches[0]
+        ranked = [selected, *(row for row in rows if row is not selected)]
+        # Keep the complete inventory and count for the evidence truncation check.
+        view = copy.copy(self)
+        view._by_symbol = {**self._by_symbol, symbol: ranked}
+        return view
+
     def anchored_call_examples(
-        self, rows: Iterable[UsageExemplar], *, max_bytes: int = 1_800,
+        self, rows: Iterable[UsageExemplar], *, max_bytes: int = 1_800, trace: tuple[str, str] | None = None,
     ) -> tuple[str, ...]:
         """Return complete Python call spans from the exact indexed source revision."""
         files: dict[str, tuple[str, ast.Module] | None] = {}
@@ -361,6 +405,8 @@ class UsageIndex:
             if len(matches) != 1:
                 continue
             call = matches[0]
+            if trace is not None and not _direct_call(tree, call, *trace):
+                continue
             key = row.path, row.line, call.col_offset
             expression = ast.get_source_segment(text, call)
             if key in used or not expression or row.end_line - row.line >= 16:

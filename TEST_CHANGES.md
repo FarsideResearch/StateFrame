@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint fixtures referenced 0.12.11. | Carry the ten captured requests from signed 0.12.12. | Compare exact request bytes with the preceding release. |
+| Caller examples | Repeated uses of a name could displace a call from the failing stack. | Exercise functions and methods through actual requests, then check duplicate calls, stale sources and lookup bounds. | Only a verified location should change the order of examples. |
 | Adjacent release | The parallel and checkpoint fixtures referenced 0.12.10. | Compare against signed 0.12.11 and carry its ten captured requests unchanged. | Check exact request bytes against the preceding release. |
 | Missing imports | Nested definitions could hide a failed public import. | Exercise local and module bindings, dynamic lookup and current witness evidence. | Only a module binding can provide the requested import directly. |
 | Checkpoint selection | A newly added custom pytest file could count as a broken product module. | Compare configured tests with product files and changed configuration. | Preserve the latest eligible edit without exempting unrelated imports. |

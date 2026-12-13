@@ -614,8 +614,8 @@ class KernelBolt:
     _SURE_MAX_ROUNDS = 6
     _SURE_COOLDOWN_STEPS = 6
 
-    def _sure_target_from_failure(self, output: str) -> str | None:
-        """Bind a pytest terminal frame in the declared product target to a live definition."""
+    def _sure_target_from_failure(self, output: str) -> tuple[str, tuple[str, int, str, str] | None] | None:
+        """Bind the terminal frame to a definition and retain its nearest caller as a ranking hint."""
         import ast
 
         from detreason.knowledge import read_usage_source
@@ -630,16 +630,16 @@ class KernelBolt:
         )
         if failure is None:
             return None
-        matches = re.findall(
+        matches = list(re.finditer(
             rf"(?m)^{re.escape(path)}:([0-9]{{1,8}}): (?:[A-Za-z_][\w.]*)(?:\r)?$",
             failure[1],
-        )
-        if len(set(matches)) != 1:
+        ))
+        if len({match[1] for match in matches}) != 1:
             return None
         source = read_usage_source(self.root.resolve(), path)
         if source is None:
             return None
-        line = int(matches[0])
+        line = int(matches[0][1])
         try:
             definitions = [
                 n for n in ast.walk(ast.parse(source))
@@ -654,7 +654,22 @@ class KernelBolt:
                 journal=False, dropped=builtin_exception_name(exc),
             )
             return None
-        return definitions[0].name if len(definitions) == 1 else None
+        if len(definitions) != 1:
+            return None
+        site = None
+        if len(matches) == 1 and not definitions[0].decorator_list:
+            prefix = failure[1][:matches[0].start()]
+            callers = list(re.finditer(
+                r"(?m)^([^:\r\n]{1,256}\.py):([1-9][0-9]{0,7}): in \w+\r?$",
+                prefix,
+            ))
+            if callers:
+                caller = callers[-1]
+                lines = prefix[caller.end():].splitlines()
+                if len(lines) >= 3:
+                    marker = lines[2] if lines[2].strip().startswith(("^", "~")) else ""
+                    site = caller[1], int(caller[2]), lines[1], marker
+        return definitions[0].name, site
 
     def sure_orient(self, step: int = 0, *, native_stdout: str | None = None) -> str | None:
         """Bounded get_sure orientation round.
@@ -677,9 +692,12 @@ class KernelBolt:
                        if o.get("kind") == "test" and o.get("primary_anchor")), None)
         exact_callers = native_stdout is not None
         function = self.fn
-        if exact_callers and not function:
-            function = self._sure_target_from_failure(native_stdout)
-            if function is None:
+        site = None
+        if native_stdout is not None:
+            target = self._sure_target_from_failure(native_stdout)
+            if target and (not function or target[0] == function):
+                function, site = target
+            elif not function:
                 return None
         sig = (anchor or "ungrounded").split(":")[0] + ":" + \
               ((anchor or "").split(":") + ["?"])[1]
@@ -718,6 +736,8 @@ class KernelBolt:
                     self._sure_call_index = build_usage_index(self.root, max_files=1_000, confined=True)
                     self._sure_call_index_revision = revision
                 usage_index = self._sure_call_index
+                if site is not None:
+                    usage_index = usage_index.prefer_call_site(function, *site)
             elif usage_index is None:
                 usage_index = self._sure_usage_index = build_usage_index(self.root)
             context = gs.GetSureContext(

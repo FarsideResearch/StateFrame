@@ -61,6 +61,9 @@ If a witness reports a missing import, check the exact import from the task.
 For example, a class defined in a submodule may still need to be exposed from
 the package. Rerun the check against the edited workspace.
 
+If a Python check fails, compare the first caller example with the function
+signature. Check keyword arguments on later lines of a multiline call.
+
 ## Try subframes (optional)
 
 The [pricing example](examples/parallel_fixes/README.md) has separate files and focused checks for several repairs:
