@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.14 (2026-12-13)
+
+- Preserved complete pytest example IDs in failure details and visible retry cues. Spaces or hyphens in a parameter could previously make a retry select no tests.
+- Successful pytest commands that include skips or expected failures can now report how many test calls ran. An expected failure skipped during setup no longer counts as an observed test when the runner supplies that evidence.
+
 ## 0.12.13 (2026-12-13)
 
 - When a Python check fails in a known target, the caller examples can now show the call from the traceback first. Repeated uses of an unrelated function or method with the same name could previously fill every example slot.

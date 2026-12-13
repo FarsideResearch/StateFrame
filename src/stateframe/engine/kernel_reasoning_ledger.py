@@ -34,6 +34,7 @@ from collections.abc import Mapping
 
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 from kernel_context import token_estimate
+from kernel_pytest_summary import summary_node
 
 
 MODE_ENV = "STATEFRAME_REASONING_LEDGER"
@@ -317,7 +318,7 @@ def _after_colon(line: str) -> str:
 def _red_detail(content: str) -> str:
     match = _FAILED_ID_RE.search(content)
     if match:
-        return match.group(1)[:MAX_DETAIL]
+        return (summary_node(content, match.start(1)) or match.group(1))[:MAX_DETAIL]
     match = _ASSERT_HEAD_RE.search(content)
     if match:
         return match.group(1).strip()[:MAX_DETAIL]

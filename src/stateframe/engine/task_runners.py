@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Literal, TypeAlias, cast
 
 from task_manifest import RunnerName, TaskManifest, load_task_manifest
+from kernel_pytest_summary import summary_node
 from kernel_reason_log import emit_timeout
 from kernel_tool_paths import AmbiguousToolPath, recover_by_basename, unique_tool_match
 
@@ -785,7 +786,7 @@ def _pytest_failed_nodes(text: str) -> tuple[str, ...]:
     for line in text.splitlines():
         match = re.match(r"\s*(?:FAILED|ERROR)\s+([^\s-]+)", line)
         if match:
-            nodes.append(match.group(1))
+            nodes.append(summary_node(line, match.start(1)) or match.group(1))
     return tuple(dict.fromkeys(nodes))
 
 

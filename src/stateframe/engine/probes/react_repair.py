@@ -7600,7 +7600,20 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         # A missing product export can fail during collection. Preserve the import lane's verdict.
         _product_import = _missing_export is not None or (p.returncode == 2 and _local_export is not None)
         pytest_evidence = {}
-        if p.returncode in {1, 2, 4} and not (_test_tampering or _product_import or _witness_collection):
+        if p.returncode == 0 and receipt_phase is None:
+            from kernel_test_run_spans import exceptional_pytest_counts
+
+            pytest_counts = exceptional_pytest_counts(_pytest_child_payload, _execution_id)
+            if pytest_counts:
+                pytest_evidence = {"counts": pytest_counts}
+                if pytest_counts["pytest_calls"] == 0:
+                    receipt_reached = False
+                meaning = " ".join(
+                    f"{key}={pytest_counts[key]}"
+                    for key in ("pytest_calls", "passed", "skipped", "xfailed", "xpassed")
+                    if key in {"pytest_calls", "passed"} or pytest_counts[key]
+                )
+        elif p.returncode in {1, 2, 4} and not (_test_tampering or _product_import or _witness_collection):
             from kernel_test_run_spans import parse_child_report
             child_report = parse_child_report(_pytest_child_payload)
             if child_report and child_report.get("execution_id") != _execution_id:

@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint examples referenced 0.12.12. | Carry the ten recorded requests from signed 0.12.13. | Keep the comparison against the previous release exact. |
+| Pytest retry | Parameter names were truncated in failure details. | Rerun a reported example and confirm its assertion. | A retry must select the original example. |
+| Pytest outcomes | A successful process could report an observation when every selected test skipped during setup. | Compare setup skips, later skips, expected failures and ordinary passes in child reports and native feedback. | Execution counts need evidence from the same run. |
 | Adjacent release | The parallel and checkpoint fixtures referenced 0.12.11. | Carry the ten captured requests from signed 0.12.12. | Compare exact request bytes with the preceding release. |
 | Caller examples | Repeated uses of a name could displace a call from the failing stack. | Exercise functions and methods through actual requests, then check duplicate calls, stale sources and lookup bounds. | Only a verified location should change the order of examples. |
 | Adjacent release | The parallel and checkpoint fixtures referenced 0.12.10. | Compare against signed 0.12.11 and carry its ten captured requests unchanged. | Check exact request bytes against the preceding release. |

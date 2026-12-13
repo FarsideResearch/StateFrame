@@ -310,6 +310,7 @@ def _certificate_from_check_receipts(
         isinstance(value, Mapping)
         and all(type(count) is int and count >= 0 for count in value.values())
         and {"collected", "passed", "failed"}.issubset(value)
+        and value.get("setup_xfailed", 0) <= value.get("xfailed", 0)
         for value in maps)
     totals: dict[str, int] = {}
     if valid_counts:
@@ -317,12 +318,17 @@ def _certificate_from_check_receipts(
         for value in maps[1:]:
             common_keys.intersection_update(value)
         totals = {key: sum(value[key] for value in maps) for key in common_keys}
+        # Pytest includes xfail(run=False) in xfailed alongside tests whose
+        # bodies actually ran. Only subtract positively reported setup skips.
+        if "xfailed" in totals and any(value.get("setup_xfailed") for value in maps):
+            totals["setup_xfailed"] = sum(value.get("setup_xfailed", 0) for value in maps)
     counts_tuple = tuple(sorted(totals.items()))
     eligible = totals.get("collected", 0) if valid_counts else 0
-    excluded = totals.get("skipped", 0) + totals.get("deselected", 0) if valid_counts else 0
+    setup_xfailed = totals.get("setup_xfailed", 0)
+    excluded = totals.get("skipped", 0) + totals.get("deselected", 0) + setup_xfailed
     observed = (totals.get("passed", 0) + totals.get("failed", 0)
                 + totals.get("errored", 0) + totals.get("xfailed", 0)
-                + totals.get("xpassed", 0)) if valid_counts else 0
+                + totals.get("xpassed", 0) - setup_xfailed) if valid_counts else 0
     parse_failed = not rows or any(row.get("wrapper_parse_error") for row in rows)
     outcomes = [str(row.get("outcome", "UNKNOWN")).upper() for row in rows]
     failure_phases = tuple(str(row.get("failure_phase", "UNKNOWN")) for row in rows)
@@ -363,8 +369,7 @@ def _certificate_from_check_receipts(
         status, reason = UNKNOWN, "zero tests were observed; this is not PASS evidence"
     elif totals.get("failed", 0) or totals.get("errored", 0):
         status, reason = FAIL, "structured host counts include failed or errored tests"
-    elif (totals.get("passed", 0) + totals.get("xfailed", 0)
-          + totals.get("xpassed", 0)) != eligible - excluded:
+    elif observed != eligible - excluded:
         status, reason = UNKNOWN, "structured counts do not settle every eligible test"
     else:
         status, reason = PASS, f"{observed} structured test observations had no failures"

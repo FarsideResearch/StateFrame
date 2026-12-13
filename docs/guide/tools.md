@@ -9,6 +9,12 @@ The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
+## Reading pytest results
+
+Suppose pytest reports `FAILED test_cart.py::test_total[gift card-usd] - assert 3 == 2`. The failure detail now keeps the full example ID. Use the entire ID as one test target. If you rerun it in a shell, quote it so the space and brackets reach pytest unchanged.
+
+A successful command can still skip every selected test. When the pytest runner reports a complete set of outcomes for that execution, the check result can include `pytest_calls=0 passed=0 skipped=1`. No test body ran in this example. A skip inside a test body counts as a call. Expected failures and unexpected passes appear separately. These counts describe pytest execution and cannot tell you which product lines ran.
+
 ## Following a failed call
 
 If a failing pytest check reaches a function in the declared target, the host can use the preceding traceback location to rank indexed examples. For example, several classes might define a method named `apply`. Seeing the arguments at the failing call site can help narrow the cause before editing.

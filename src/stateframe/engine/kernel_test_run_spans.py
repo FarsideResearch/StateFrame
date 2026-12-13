@@ -26,6 +26,9 @@ _MAX_SPANS = 128
 _MAX_MARKERS = 128
 _MAX_CHILD_RUNS = 8
 _MAX_REPORT_BYTES = 16 * 1024
+_PYTEST_COUNTS = frozenset({
+    "collected", "passed", "failed", "errored", "skipped", "xfailed", "xpassed", "deselected",
+})
 
 
 def mode(environ: Mapping[str, str] | None = None) -> str:
@@ -57,8 +60,8 @@ def parse_child_report(payload: object) -> dict[str, object] | None:
         "child_ready_ns", "pytest_session_start_ns", "collection_start_ns",
         "collection_finish_ns", "session_finish_ns", "child_finished_ns",
         "child_wall_ns", "child_cpu_ns", "pytest_exit_code", "selected_count",
-        "finished_count", "deselected_count", "selected_nodeids_sha256",
-        "outcomes_sha256",
+        "finished_count", "deselected_count", "pytest_calls", "setup_skips",
+        "setup_xfailed", "selected_nodeids_sha256", "outcomes_sha256",
     ):
         item = value.get(key)
         if type(item) is int and item >= 0:
@@ -68,12 +71,10 @@ def parse_child_report(payload: object) -> dict[str, object] | None:
             result[key] = item
 
     counts = value.get("counts")
-    allowed_counts = {"collected", "passed", "failed", "errored", "skipped", "xfailed",
-                      "xpassed", "deselected"}
     if isinstance(counts, Mapping):
         result["counts"] = {
             key: item for key, item in counts.items()
-            if key in allowed_counts and type(item) is int and item >= 0
+            if key in _PYTEST_COUNTS and type(item) is int and item >= 0
         }
     phase_ns = value.get("phase_ns")
     if isinstance(phase_ns, Mapping):
@@ -86,6 +87,37 @@ def parse_child_report(payload: object) -> dict[str, object] | None:
             phase in ("SETUP", "CALL", "TEARDOWN", "COLLECTION") for phase in phases):
         result["failure_phases"] = sorted(set(phases))
     return result
+
+
+def exceptional_pytest_counts(payload: object, execution_id: object) -> dict[str, int]:
+    """Report exceptional exit-zero results only for one complete, matching pytest run."""
+    report = parse_child_report(payload)
+    if (not report or not execution_id or report.get("execution_id") != execution_id
+            or report.get("pytest_exit_code") != 0 or report.get("failure_phases") != []):
+        return {}
+    counts = report.get("counts")
+    if (not isinstance(counts, dict) or counts.keys() != _PYTEST_COUNTS
+            or counts["failed"] or counts["errored"]):
+        return {}
+    # A skip can occur in the body after an assertion. Use the setup and call
+    # reports to distinguish those cases independently of timing and printed text.
+    exceptional = counts["skipped"] + counts["xfailed"] + counts["xpassed"]
+    selected = counts["passed"] + exceptional
+    calls = report.get("pytest_calls")
+    setup_skips = report.get("setup_skips")
+    setup_xfailed = report.get("setup_xfailed")
+    if (not exceptional or selected != report.get("selected_count")
+            or selected != report.get("finished_count")
+            or counts["deselected"] != report.get("deselected_count")
+            or counts["collected"] != selected + counts["deselected"]
+            or not isinstance(calls, int) or not isinstance(setup_skips, int)
+            or not isinstance(setup_xfailed, int)
+            or setup_xfailed > min(setup_skips, counts["xfailed"])
+            or setup_skips - setup_xfailed > counts["skipped"]
+            or calls + setup_skips != selected):
+        return {}
+    return {**counts, "pytest_calls": calls, "setup_skips": setup_skips,
+            **({"setup_xfailed": setup_xfailed} if setup_xfailed else {})}
 
 
 class TestRunProfile:
@@ -450,6 +482,10 @@ except Exception:
     _os.execv(_sys.executable, [_sys.executable, *_fallback])
 
 class _ProfilePlugin:
+    call_count = 0
+    setup_skips = 0
+    setup_xfailed = 0
+
     def pytest_sessionstart(self, session):
         global _session_start_ns
         _session_start_ns = _time.monotonic_ns()
@@ -487,13 +523,18 @@ class _ProfilePlugin:
         if phase in _phase_ns and report.failed:
             # One node can fail in both the test body and fixture teardown.
             _failed_phases_by_node.setdefault(nodeid, set()).add(phase.upper())
-        wasxfail = getattr(report, "wasxfail", None)
+        # A bare xfail marker carries an empty reason, including on XPASS.
+        wasxfail = getattr(report, "wasxfail", None) is not None
         if phase == "setup":
             if getattr(report, "failed", False):
                 _outcomes[nodeid] = "ERROR"
             elif getattr(report, "skipped", False):
+                self.setup_skips += 1
+                if wasxfail:
+                    self.setup_xfailed += 1
                 _outcomes[nodeid] = "XFAILED" if wasxfail else "SKIPPED"
         elif phase == "call":
+            self.call_count += 1
             if wasxfail and getattr(report, "passed", False):
                 _outcomes[nodeid] = "XPASSED"
             elif getattr(report, "failed", False):
@@ -557,6 +598,9 @@ def _build_report(exit_code):
         "selected_count": len(selected),
         "finished_count": len(_outcomes),
         "deselected_count": counts["deselected"],
+        **({"pytest_calls": _plugin.call_count, "setup_skips": _plugin.setup_skips,
+            "setup_xfailed": _plugin.setup_xfailed}
+           if counts["skipped"] or counts["xfailed"] or counts["xpassed"] else {}),
         "selected_nodeids_sha256": _hashlib.sha256("\0".join(selected).encode()).hexdigest(),
         "outcomes_sha256": _hashlib.sha256(
             "\0".join(nodeid + "\0" + outcome for nodeid, outcome in outcome_rows).encode()
@@ -613,7 +657,7 @@ def profiled_pytest_command(command: Sequence[object], execution_id: str) -> tup
 
 __all__ = [
     "CHILD_PROFILE_SCHEMA", "MISMATCH_EVENT", "MODE_ENV", "PROFILE_EVENT",
-    "PROFILE_SCHEMA", "TestRunProfile", "current_profile", "mode",
-    "independent_profile_scope", "parse_child_report", "profile_scope",
+    "PROFILE_SCHEMA", "TestRunProfile", "current_profile", "exceptional_pytest_counts",
+    "independent_profile_scope", "mode", "parse_child_report", "profile_scope",
     "profiled_pytest_command",
 ]

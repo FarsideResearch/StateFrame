@@ -1,5 +1,7 @@
 # Known limitations
 
+Pytest retry details need a recognizable failure summary. Truncated output, ambiguous delimiters and custom reporters can still hide part of an example ID. Extra outcome counts require a matching, complete pytest report. One call means pytest entered a test body. It does not establish that a specific assertion or product operation ran. Mixed totals alone cannot identify which example skipped.
+
 Caller ranking uses a bounded Python source index and recognizable pytest traceback locations. A matching method name does not identify its receiver at runtime. Missing stack frames, aliases, dynamic dispatch and multiple calls on one line can leave the relevant caller unresolved.
 
 The missing-import check needs a current failure and a name specified by the task. It cannot prove that every conditional export is available. It leaves uncertain cases open to runtime checks, including wildcard imports and dynamic module lookup.

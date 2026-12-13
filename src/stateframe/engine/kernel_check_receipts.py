@@ -709,6 +709,10 @@ def classify_check_outcome(
             return selected, phase, reached
         return selected, "ASSERTION", True
     if selected == "PASS" and collected != 0:
+        # Preserve explicit pre-call skip evidence on a successful pytest
+        # process. A counter alone cannot establish where a check stopped.
+        if reached is False and normalized_counts.get("pytest_calls") == 0:
+            return selected, "NONE", False
         return selected, "NONE", True
     if selected == "ENVIRONMENT":
         return selected, "HOST" if status_text in {"HOST_REFUSED", "HARNESS_ERROR"} else "EXECUTION", False
