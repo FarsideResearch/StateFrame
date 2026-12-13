@@ -1,5 +1,9 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint examples referenced 0.12.17. | Carry the ten captured requests from signed 0.12.19. | Compare exact requests with the previous release. |
+| Mutation handles | The reviewed launch sites moved to a separate method. | Check the same two sites in their current owner, including unexpected counts and request identifiers. | Keep failures deterministic and flag unreviewed sources. |
+| Dataclass properties | Public Python properties could look like callable methods. | Check declaration forms, field conflicts and saved signatures. | Read a property as a value and leave methods callable. |
+| Requirement extraction | An explanatory message could hide a structured answer. | Cover mixed replies, malformed and partial arguments, and text-only responses. | Preserve usable requirements and reject ambiguous inputs without changing ordinary decisions. |
 | Adjacent release | Parallel and checkpoint requests referenced 0.12.16. | Compare the ten requests against signed 0.12.17. | 0.12.18 is reserved. Accept this gap only for 0.12.19 and the exact 0.12.17 commit. |
 | Mac web mutations | Guest qualification skipped html_extract. | Require its recorded HTML fixture, probe the broker separately and offer an opt-in live check with verify.py --web. | Test the full catalog without requiring public connectivity in selftest. |
 | html_extract call format | Invalid calls suggested mounting a local file. | Check the catalog and three malformed calls against the shipped URL input schema. | Make the correction usable without guessing the argument structure. |

@@ -232,16 +232,79 @@ def _binding_names(node: ast.AST) -> Iterator[str]:
             yield current.rest
 
 
-def _property_getters(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+_DATACLASS_OPTIONS = frozenset({
+    "init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args",
+    "kw_only", "slots", "weakref_slot",
+})
+
+
+def _standard_dataclass(node: ast.ClassDef, names: set[tuple[str, ...]]) -> bool:
+    """Only the standard decorator on a standalone class, with static options."""
+    if node.bases or len(node.decorator_list) != 1:
+        return False
+    decorator = node.decorator_list[0]
+    if isinstance(decorator, ast.Call):
+        if decorator.args:
+            return False
+        options: dict[str, bool] = {}
+        for option in decorator.keywords:
+            if (option.arg is None or option.arg not in _DATACLASS_OPTIONS or option.arg in options
+                    or not isinstance(option.value, ast.Constant)
+                    or type(option.value.value) is not bool):
+                return False
+            options[option.arg] = option.value.value
+        if ((options.get("order") and not options.get("eq", True))
+                or (options.get("weakref_slot") and not options.get("slots"))):
+            return False
+        decorator = decorator.func
+    if isinstance(decorator, ast.Name):
+        return (decorator.id,) in names
+    return (isinstance(decorator, ast.Attribute) and isinstance(decorator.value, ast.Name)
+            and (decorator.value.id, decorator.attr) in names)
+
+
+def _uncertain_decorator_names(tree: ast.Module) -> set[str]:
+    """Check for redirected globals or writes through imported module aliases."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            names.update(node.names)
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.attr in {"dataclass", "property"}:
+                return {"*"}
+            if isinstance(node.value, ast.Name):
+                names.add(node.value.id)
+        elif isinstance(node, ast.Call) and len(node.args) >= 2:
+            function = node.func
+            name = function.id if isinstance(function, ast.Name) else getattr(function, "attr", "")
+            attr = node.args[1]
+            if name in {"setattr", "delattr"}:
+                if not isinstance(attr, ast.Constant) or attr.value in {"dataclass", "property"}:
+                    return {"*"}
+                if isinstance(node.args[0], ast.Name):
+                    names.add(node.args[0].id)
+    return names
+
+
+def _property_getters(tree: ast.Module, *, allow_dataclasses: bool = True) -> dict[str, ast.FunctionDef]:
     """Recognize descriptors only where their decorators resolve from source."""
     bindings = Counter(_binding_names(tree))
     if bindings["*"]:
         return {}
+    dataclass_names: set[tuple[str, ...]] = set()
     property_names: set[tuple[str, ...]] = set()
+    uncertain_names: set[str] | None = None
     if not bindings["property"]:
         property_names.add(("property",))
     getters: dict[str, ast.FunctionDef] = {}
     for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "dataclasses" and not node.level:
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if alias.name == "dataclass" and bindings[name] == 1:
+                    dataclass_names.add((name,))
         if isinstance(node, ast.ImportFrom) and node.module == "builtins" and not node.level:
             for alias in node.names:
                 name = alias.asname or alias.name
@@ -252,15 +315,32 @@ def _property_getters(tree: ast.Module) -> dict[str, ast.FunctionDef]:
                 name = alias.asname or alias.name
                 if alias.name == "builtins" and bindings[name] == 1:
                     property_names.add((name, "property"))
+                if alias.name == "dataclasses" and bindings[name] == 1:
+                    dataclass_names.add((name, "dataclass"))
         if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
             continue
-        if bindings[node.name] != 1 or node.decorator_list or node.keywords:
+        if bindings[node.name] != 1 or node.keywords:
             continue
+        if node.decorator_list:
+            if not allow_dataclasses or not _standard_dataclass(node, dataclass_names):
+                continue
+            if uncertain_names is None:
+                uncertain_names = _uncertain_decorator_names(tree)
+            if "*" in uncertain_names or node.name in uncertain_names or any(
+                path[0] in uncertain_names for path in dataclass_names | property_names
+            ):
+                continue
         redirected = {
             name for member in node.body for part in _descriptor_scope_nodes(member)
             if isinstance(part, (ast.Global, ast.Nonlocal)) for name in part.names
         }
         class_bindings = {name for member in node.body for name in _binding_names(member)}
+        # Generated slots may replace a property sharing a field name.
+        if node.decorator_list:
+            redirected.update(
+                part.target.id for member in node.body for part in _descriptor_scope_nodes(member)
+                if isinstance(part, ast.AnnAssign) and isinstance(part.target, ast.Name)
+            )
         descriptors: dict[str, ast.FunctionDef] = {}
         for member in node.body:
             getter = None
@@ -349,6 +429,11 @@ def _public_api_signatures(repo_root: str | Path) -> str:
     for definition in definitions:
         by_path.setdefault(definition.path, []).append(definition)
 
+    # A local module/package can shadow an absolute dataclasses import.
+    allow_dataclasses = not any(
+        os.path.lexists(base / name) for base in {root, product_root}
+        for name in ("dataclasses.py", "dataclasses")
+    )
     lines: list[str] = []
     for path in sorted(by_path):
         file_path = product_root / path
@@ -366,7 +451,7 @@ def _public_api_signatures(repo_root: str | Path) -> str:
             for node in ast.walk(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        property_getters = _property_getters(tree)
+        property_getters = _property_getters(tree, allow_dataclasses=allow_dataclasses)
         rendered_properties: set[str] = set()
         docstrings: dict[str, str] = {}
         public_classes: set[str] = set()

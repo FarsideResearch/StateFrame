@@ -22,6 +22,8 @@ An empty `obligations` call opens the first page of the current requirements led
 
 Independent test authors can see declared Python parameter types. Untyped arguments offer no type hint. For input parameters, the signature view omits executable annotation expressions, literal metadata and complex annotations that exceed its rendering limits. A generated test can still fail during setup.
 
+Property recognition uses source declarations without importing the project. It covers simple Python dataclasses with an unambiguous standard decorator. Inheritance, stacked decorators, shadowed imports or field conflicts can leave a property listed as a method. Runtime changes to a class can also invalidate the description. Saved signature snapshots keep their original text.
+
 When public checks already pass on an unchanged workspace, the host can suggest calling `done` even though the task still requires a change. The completion refusal identifies the outstanding requirement.
 
 ## Hosted default model
@@ -349,6 +351,8 @@ Offer and auto rules are evaluated once at run start; a file the agent creates l
 A Linux public review probe can open up to 256 file descriptors or fewer if the runner supplies a lower limit. Inspect the pytest output when a probe reports `PROBE_RED`. A startup exception can produce the same exit code as a failing assertion.
 
 Specification extraction and witness authoring use additional calls to the configured provider. The same model can write the tests and implement the feature. A witness can misread the brief, assume the wrong API or fail during setup. Its ledger entry links to the source requirement for review. Ordinary pytest runs collect project tests separately from intact host-authored witnesses. Explicit witness selectors still run them. If a verified host witness fails to import before any test runs, the check stays unsuccessful and the result identifies the collection error. A passing declared check covers its own scope, and a run can reach its time limit with open requirements and no submitted result.
+
+When extracting requirements, StateFrame expects a single structured answer. It ignores accompanying prose even when the list is empty. Multiple calls or a malformed answer can trigger a retry or a fallback to the task text. If the reply ends early, StateFrame can recover complete entries from the partial list. Some requirements may still be missing.
 
 Large briefs and endpoints with few available slots can delay the first coding turn. In your user configuration, `checks.spec_witness_parallelism` limits concurrent authoring calls. Set `checks.spec_witnesses` to `false` to skip extraction and authoring.
 

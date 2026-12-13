@@ -407,7 +407,7 @@ WIRE_ID_SOURCE_ALLOWLIST = {
     ("src/stateframe/runner.py", "_deliver_run_exit", "receipt_id", "secrets.token_hex"): (
         1, "Host delivery receipt in delivery-events.jsonl, written after the run ends; never read into a request."
     ),
-    ("src/stateframe/engine/kernel_mutate_exec.py", "MutationExecutor.run",
+    ("src/stateframe/engine/kernel_mutate_exec.py", "MutationExecutor._run_launch",
      "handle", "uuid.uuid4"): (
         2, "Local JobHandle is a supervisor control object; its private nonce never enters a provider wire ID."
     ),
@@ -544,7 +544,7 @@ def test_request_path_randomness_is_reviewed():
     scanned = _scan_request_path_random_calls()
     violations = {
         key: {"expected": expected.get(key, 0), "scanned": scanned.get(key, 0)}
-        for key in set(expected) | set(scanned)
+        for key in sorted(set(expected) | set(scanned))
         if expected.get(key, 0) != scanned.get(key, 0)
     }
     expected_count = sum(expected.values())
@@ -698,7 +698,7 @@ def _wire_id_source_violations(
     expected = Counter({key: value[0] for key, value in WIRE_ID_SOURCE_ALLOWLIST.items()})
     return {
         key: {"expected": expected.get(key, 0), "scanned": scanned.get(key, 0)}
-        for key in set(expected) | set(scanned)
+        for key in sorted(set(expected) | set(scanned))
         if expected.get(key, 0) != scanned.get(key, 0)
     }
 
@@ -717,6 +717,33 @@ def test_wire_rendered_id_sources_are_reviewed():
         f"scanned={scanned_count} violated={violated_count}"
     )
     assert not violations, f"unreviewed unstable wire ID sources: {violations}"
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_mutation_launch_review_is_limited_to_two_local_handles(count):
+    path = "src/stateframe/engine/kernel_mutate_exec.py"
+    owner = "MutationExecutor._run_launch"
+    source = (
+        "class MutationExecutor:\n"
+        "    def _run_launch(self):\n"
+        "        nonce = uuid.uuid4().hex\n"
+        + "        handle = self._session._spawn(nonce)\n" * count
+        + "        request_id = nonce\n"
+        + "    def run(self):\n"
+        + "        handle = self._session._spawn(uuid.uuid4().hex)\n"
+    )
+    scanned = _scan_wire_id_sources({path: source})
+    violations = _wire_id_source_violations(scanned)
+    assert list(violations) == sorted(violations)
+    handle = (path, owner, "handle", "uuid.uuid4")
+    assert scanned[handle] == count
+    if count == 2:
+        assert handle not in violations
+    else:
+        assert violations[handle] == {"expected": 2, "scanned": count}
+    unexpected = {"expected": 0, "scanned": 1}
+    assert violations[(path, owner, "request_id", "uuid.uuid4")] == unexpected
+    assert violations[(path, "MutationExecutor.run", "handle", "uuid.uuid4")] == unexpected
 
 
 def test_wire_id_source_scan_rejects_sequence_derivation():

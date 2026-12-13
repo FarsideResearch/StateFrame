@@ -8411,6 +8411,42 @@ def _side_call_completion_tokens(response: Mapping[str, object]) -> int | None:
     return value if type(value) is int else None
 
 
+def _spec_answer_array(calls: object, *, truncated: bool) -> str:
+    """Decode a single dedicated call, never an array found in surrounding text."""
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], Mapping):
+        return ""
+    call = calls[0]
+    function = call.get("function")
+    if (call.get("type", "function") != "function" or not isinstance(function, Mapping)
+            or function.get("name", "spec_obligations_answer") != "spec_obligations_answer"):
+        return ""
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field in specification answer")
+        return fields
+
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments, object_pairs_hook=unique_fields)
+        except json.JSONDecodeError:
+            # Only the extraction owner's bounded length recovery may use a cut array.
+            if truncated and re.match(r'\s*\{\s*"obligations"\s*:\s*\[', arguments):
+                return arguments
+            return ""
+        except (ValueError, RecursionError):
+            return ""
+    if (not isinstance(arguments, Mapping) or set(arguments) != {"obligations"}
+            or not isinstance(arguments["obligations"], list)):
+        return ""
+    try:
+        return json.dumps(arguments["obligations"], ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+
+
 def _spec_side_call_text(response: object) -> str:
     if isinstance(response, Mapping):
         message = response.get("message")
@@ -8421,23 +8457,8 @@ def _spec_side_call_text(response: object) -> str:
                 message = candidate if isinstance(candidate, Mapping) else None
         if isinstance(message, Mapping):
             calls = message.get("tool_calls")
-            if isinstance(calls, Sequence) and calls and isinstance(calls[0], Mapping):
-                function = calls[0].get("function")
-                arguments = function.get("arguments") if isinstance(function, Mapping) else None
-                if isinstance(arguments, str):
-                    try:
-                        structured = json.loads(arguments)
-                    except (TypeError, ValueError):
-                        return arguments
-                    if isinstance(structured, Mapping) and isinstance(
-                            structured.get("obligations"), list):
-                        return json.dumps(structured["obligations"], ensure_ascii=False)
-                    return arguments
-                if isinstance(arguments, Mapping):
-                    obligations = arguments.get("obligations")
-                    if isinstance(obligations, list):
-                        return json.dumps(obligations, ensure_ascii=False)
-                    return json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+            if calls is not None and calls != []:
+                return _spec_answer_array(calls, truncated=_side_call_finish_reason(response) == "length")
             content = message.get("content") or message.get("reasoning_content")
             if isinstance(content, str):
                 return content
@@ -10586,7 +10607,7 @@ def _decide2_max_tokens(body):
     return value
 
 
-def _decide2_provider_result(choice):
+def _decide2_provider_result(choice, *, side_call_contract=None):
     """Unwrap a decide2 choice to its text, keeping the choice when it was cut with no answer.
 
     An empty answer at finish_reason "length" is passed through whole so the ladder can
@@ -10596,6 +10617,10 @@ def _decide2_provider_result(choice):
         return choice
     message = choice.get("message")
     if not isinstance(message, Mapping):
+        return choice
+    # Only the extraction owner decodes this tool and controls its length retry.
+    if (getattr(side_call_contract, "tool_name", None) == "spec_obligations_answer"
+            and (message.get("tool_calls") not in (None, []) or choice.get("finish_reason") == "length")):
         return choice
     content = message.get("content")
     if choice.get("finish_reason") == "length" and not (isinstance(content, str) and content.strip()):
@@ -12291,7 +12316,7 @@ def work(d, *, resume=None):
             from collections.abc import Mapping as _Mapping
             choice = _decide2_length_retry(
                 _decide2_choice, body, measurement.journal, side_call_contract=side_call_contract)
-            return _decide2_provider_result(choice)
+            return _decide2_provider_result(choice, side_call_contract=side_call_contract)
 
         measurement.decide2_provider = _decide2_provider
         try:
