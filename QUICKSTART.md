@@ -40,7 +40,7 @@ stateframe run --profile r2hc3 --repo examples/discount_bug \
   --mutations prebuilt --mutation-read 'shop/pricing.py'
 ```
 
-The `authored` level also lets a run submit helpers for sandboxed validation. Workspace proposals require a separate `--mutation-write` grant. On Linux and Apple silicon, [try html_extract](docs/guide/mutations.md#public-web-example) to read a public page through the broker. The Mac guest stays offline.
+The `authored` level also lets a run submit helpers for sandboxed validation. Workspace proposals require a separate `--mutation-write` grant. On Linux and Apple silicon, [try html_extract](docs/guide/mutations.md#public-web-example) to read a public page through the broker. The Mac guest stays offline. To measure the complete cost of three local `file_facts` calls on a Mac, run `python3 tools/macos-mutations/verify.py --benchmark` from the matching source directory with the installed interpreter.
 
 ## Large repositories
 

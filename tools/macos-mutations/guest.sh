@@ -9,7 +9,7 @@ cp /usr/bin/busybox /bin/bash "$root/bin"
 for applet in sh mkdir mount insmod sleep uname grep sed cat; do
     ln -s busybox "$root/bin/$applet"
 done
-cp /usr/bin/{ldd,bwrap} "$root/usr/bin/"
+cp /usr/bin/bwrap "$root/usr/bin/"
 cp /usr/local/bin/python3.12 "$root/usr/local/bin/"
 cp -a /usr/local/lib/python3.12 "$root/usr/local/lib/"
 cp -a /usr/local/lib/libpython3.12.so* "$root/usr/local/lib/"
@@ -17,7 +17,10 @@ cp /etc/ld.so.cache "$root/etc/"
 printf 'root:x:0:0:root:/root:/bin/sh\nsf:x:1000:1000:sf:/tmp:/bin/sh\n' > "$root/etc/passwd"
 printf 'root:x:0:\nsf:x:1000:\n' > "$root/etc/group"
 # Keep actual paths as reported by the dynamic loader, including the ELF interpreter.
-ldd /usr/bin/bwrap /bin/bash /usr/local/bin/python3.12 /usr/local/lib/python3.12/lib-dynload/*.so |
+# The verified initrd fixes both Python and its libraries. Capture the exact
+# interpreter set once while assembling it. The guest still verifies every path.
+ldd /usr/local/bin/python3.12 /usr/local/lib/python3.12/lib-dynload/*.so > "$root/guest.ldd"
+{ ldd /usr/bin/bwrap /bin/bash; cat "$root/guest.ldd"; } |
     awk '$2 == "=>" && $3 ~ /^\// {print $3}' | sort -u |
     while read -r lib; do cp -L --parents "$lib" "$root"; done
 cp -L /lib/ld-linux-aarch64.so.1 "$root/lib/"
@@ -36,6 +39,9 @@ cp /usr/bin/busybox /early/bin/
 cp /early-init /early/init
 chmod 755 /early/init
 cd "$root"
-find . -print0 | cpio --quiet -o -0 --format=newc --owner=0:0 > /early/root.cpio
+find . -path ./usr/local/lib/python3.12/site-packages -prune -o -print0 |
+    cpio --quiet -o -0 --format=newc --owner=0:0 > /early/root.cpio
 cd /early
-find . -print0 | cpio --quiet -o -0 --format=newc --owner=0:0 | gzip -1 > /artifacts/initrd
+# The local image is never shipped. Avoid inflating the archive on every boot.
+find . -print0 | cpio --quiet -o -0 --format=newc --owner=0:0 > /artifacts/initrd
+test "$(stat --format=%s /artifacts/initrd)" -le $((192 << 20))

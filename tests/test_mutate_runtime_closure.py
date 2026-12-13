@@ -82,6 +82,29 @@ def test_optional_extension_is_excluded_without_its_libraries(fake_runtime, monk
     assert set(closure.hidden) == {excluded, stdlib / "site-packages", stdlib / "dist-packages"}
 
 
+def test_pinned_guest_inventory_uses_the_same_checks_as_live_ldd(fake_runtime, monkeypatch):
+    python, stdlib, excluded, admitted, libraries = fake_runtime
+    entries = [(python, [f"libbase.so => {libraries / 'libbase.so'} (0x1)"]),
+               (admitted, ["statically linked"]), (excluded, ["libtk.so => not found"]),
+               (stdlib / "lib-dynload" / "alias.so", ["statically linked"])]
+    output = _ldd(entries)
+    expected = _scan(monkeypatch, python, stdlib, output)
+    monkeypatch.setattr(execute, "sys", SimpleNamespace(executable=str(python)))
+    monkeypatch.setattr(execute.sysconfig, "get_path", lambda _name: str(stdlib))
+    monkeypatch.setattr(execute.subprocess, "run", lambda *a, **k: pytest.fail("ran ldd in guest"))
+    assert execute._guest_closure(output) == expected
+    for damaged in (_ldd(entries[:-1]), output + output, output.replace("libbase.so", "nonexistent.so", 2),
+                    "x" * ((1 << 20) + 1)):
+        with pytest.raises(execute.MutationPlatformError):
+            execute._guest_closure(damaged)
+
+
+def test_only_offline_guest_accepts_library_inventory(tmp_path):
+    for network, guest in (("none", False), ("full", False), ("full", True)):
+        with pytest.raises(ValueError, match="offline guest"):
+            execute.MutationExecutor(tmp_path, network_envelope=network, brokered_inputs=guest, guest_ldd="")
+
+
 def test_hidden_paths_resolve_inside_the_stdlib(fake_runtime, monkeypatch, tmp_path):
     python, stdlib, excluded, admitted, libraries = fake_runtime
     (stdlib / "dist-packages").rmdir()

@@ -5,9 +5,11 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +39,7 @@ def _executor(clean=True):
     runner._seen = set()
     runner._vz = SimpleNamespace(slot=lambda: pytest.fail("broker used guest slot"))
     runner._broker_binding = {"python": "qualified"}
+    runner._owner = Path(__file__)
     runner._broker = Mock()
     runner._broker.launch.return_value.cleanup.ok = clean
     runner._record = Mock()
@@ -47,7 +50,8 @@ def test_only_request_reaches_qualified_broker_once():
     runner = _executor()
     spec = _spec()
     assert runner.run(spec).cleanup.ok
-    runner._broker.launch.assert_called_once_with(spec, {"url": "https://example.com/"}, runner._broker_binding)
+    runner._broker.launch.assert_called_once_with(spec, {"url": "https://example.com/"}, runner._broker_binding,
+                                                  lease=ANY)
     assert [call.args[1] for call in runner._record.call_args_list] == ["PREPARED", "REAPED"]
     with pytest.raises(ValueError, match="unique"):
         runner.run(spec)
@@ -114,7 +118,7 @@ def test_worker_isolated_and_reaped_on_failure(monkeypatch, failure):
     assert args[0][:4] == ["/qualified", "-I", "-S", "-B"]
     assert args[0][-1] == str(os.getpid())
     assert kwargs["env"] == {"SSL_CERT_FILE": broker._CA, "SSL_CERT_DIR": ""}
-    assert kwargs["cwd"] == "/" and kwargs["close_fds"] and "pass_fds" not in kwargs
+    assert kwargs["cwd"] == "/" and kwargs["close_fds"] and not kwargs["pass_fds"]
     assert kwargs["stderr"] == subprocess.DEVNULL
     child.kill.assert_called_once()
     child.wait.assert_called_once_with(timeout=3)
@@ -234,3 +238,25 @@ def test_ipv6_host_header_keeps_brackets(monkeypatch):
     answer = (socket.AF_INET6, socket.SOCK_STREAM, 0, "", (address, 80, 0, 0))
     web.fetch_raw(f"http://[{address}]/", web.WebPolicy(()), max_bytes=10, resolver=lambda *a, **k: [answer])
     assert connection.request.call_args.kwargs["headers"]["Host"] == f"[{address}]"
+
+
+def test_qualification_launch_ids_do_not_change_worker_inputs(monkeypatch):
+    identity = {"python": sys.executable}
+    observations = []
+
+    def launch(spec, request, expected):
+        assert expected == identity
+        observations.append((spec.launch, request.copy()))
+        reason = "domain_not_allowed" if request["domains"] else "non_public_address"
+        return SimpleNamespace(cleanup=SimpleNamespace(ok=True), timed_out=False,
+                               stdout_overflow=False, exit_code=0, stdout=worker._error(reason))
+
+    monkeypatch.setattr(broker, "binding", lambda: identity)
+    monkeypatch.setattr(broker, "launch", launch)
+    for label in (b"a", b"b"):
+        monkeypatch.setattr(broker, "os", SimpleNamespace(urandom=lambda n, label=label: label * n))
+        assert broker.qualify() == identity
+    assert len(observations) == 4
+    for first, second in zip(observations[:2], observations[2:], strict=True):
+        assert first[0] != second[0]
+        assert first[1] == second[1]

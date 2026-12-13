@@ -656,11 +656,15 @@ def _reconcile_mutations(run: Path, *, replay_external: bool = False) -> None:
         raise ResumeRefused(f"mutation evidence is damaged: {error}") from error
     if result.refuse:
         raise ResumeRefused(str(result.refuse))
-    if any(action.kind == "cleanup" for action in result.actions):
+    # A killed Mac host can leave only PREPARED while the independent
+    # owner is still stopping. Verify both leases before changing the tape.
+    mac_runtime = sys.platform == "darwin" and ledger_path.parent.exists()
+    if mac_runtime or any(action.kind == "cleanup" for action in result.actions):
         from .engine.kernel_mutate_sweep import sweep
 
         runtime_parent = ledger_path.parent.parent
-        swept = sweep(runtime_parent, run_locks=lambda name: name != seed)
+        swept = sweep(runtime_parent, run_locks=lambda name: name != seed,
+                      **({"guest_wait_s": 5.0} if mac_runtime else {}))
         if seed in swept.unresolved or (runtime_parent / seed).exists():
             raise ResumeRefused("MUTATION_CONTAINMENT: interrupted mutation cleanup is unverified")
         # The ledger is ephemeral ownership evidence. The verified sweep removes it;

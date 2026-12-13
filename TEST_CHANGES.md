@@ -1,5 +1,12 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The parallel and checkpoint fixtures used 0.12.20. | Compare all ten physical requests against signed 0.12.21. | Retain exact byte comparisons across releases. |
+| Mac guest lifecycle | One busy guest refused a second call immediately. | Check shared slots, pressure limits, older owners and budget refunds. Compare the guest library inventory with Linux discovery. | Preserve isolation while reducing startup work and contention. |
+| Mac interruption | The host alone could attest to guest shutdown. | Check receipt order, missing stop evidence and held leases. Use the standalone Mac recovery driver to interrupt an authored payload and resume the saved checkpoint. | Keep completed observations and refuse unfinished calls without launching them again. |
+| Checkpoint reporting | The summary counted only the replayed requests against the whole recording. | Require strict verification before crediting a restored prefix. Check elapsed time against the process lifetime on both platforms. | A successful checkpoint resume could report incomplete replay and a negative duration. |
+| Mac host checks | The process and randomness inventories omitted Mac launch sites. | Verify the fixed pressure and memory commands and keep qualification IDs out of worker inputs. | Detect drift in the reviewed launch paths. |
+| Pending checkpoint round | The summary expected the first pending request. | Require verification at the final pending send and refuse malformed records. | Credit restored work only after the complete round. |
+| Mac recovery driver | The interrupted-run fixture used a direct stop and assumed host programs. | Use the checkpoint barrier and verify platform-specific command arguments without launching Mac programs on Linux. | Keep the fixture portable and protect active work. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.19. | Carry the ten captured requests from signed 0.12.20. | Compare exact requests with the previous release. |
 | Whole-file batches | The first write could lose a newline and block the next edit. | Check exact file contents, retry records, later calls and blank input. | Keep the executor and the batch verifier in agreement. |
 | Adjacent release | The parallel and checkpoint examples referenced 0.12.17. | Carry the ten captured requests from signed 0.12.19. | Compare exact requests with the previous release. |
