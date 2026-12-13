@@ -170,6 +170,8 @@ For a coding task that has several requirements and uses pytest, StateFrame can 
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.
 
+If the task asks for a Python import and a current witness cannot import it, StateFrame checks where the name is defined. A class attribute or a local variable cannot satisfy a package import. The [completion check](docs/guide/tools.md#checking-a-missing-import) can return the missing name to the agent for repair.
+
 When one check covers several requirements, StateFrame compares the consumers it reached with the consumers each requirement names. For example, a check that exercises only the command line can support the command-line requirement while the API requirement stays open. A [scratch prediction](docs/guide/tools.md#interpreting-a-prediction) reports the selected checks separately from its assessment of each requirement.
 
 A later unrelated check can add useful evidence while a configured check still fails. StateFrame keeps that confirmed failure visible in the model's compact working context while the source and test evidence are current.

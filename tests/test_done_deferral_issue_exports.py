@@ -74,6 +74,54 @@ def test_reexported_name_is_not_deferred(tmp_path):
     assert _decide(tmp_path, _runtime(root, [IMPORT_ERROR])) is None
 
 
+@pytest.mark.parametrize("source", [
+    "def factory():\n    class ReplayRejected(Exception): pass\n    return ReplayRejected",
+    "async def load():\n    from errors import Fault as ReplayRejected",
+    "class Registry:\n    ReplayRejected = ValueError",
+    "class Registry:\n    def __getattr__(self, name): return ValueError",
+    "values = [ReplayRejected for ReplayRejected in range(2)]",
+    "factory = lambda: (ReplayRejected := ValueError)",
+])
+def test_nested_names_do_not_satisfy_a_module_import(tmp_path, source):
+    root = _product(tmp_path, source)
+    payload = _decide(tmp_path, _runtime(root, [IMPORT_ERROR]))
+    assert payload["exports"] == ["lanternkit does not export ReplayRejected (named in the task)"]
+
+
+def test_nested_name_needs_current_frozen_evidence_and_clears_after_publication(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATEFRAME_WITNESS_EXECUTION", "off")
+    monkeypatch.setenv("STATEFRAME_WITNESS_DECOUPLED", "on")
+    monkeypatch.setenv("STATEFRAME_DECOMP_ATOMS", "on")
+    root = _product(tmp_path, "class Registry:\n    ReplayRejected = ValueError\n")
+    runtime = _runtime(root, [IMPORT_ERROR])
+    rail = runtime._blind_witness_state
+    source = {"node": rail["witness_execution"]["receipts"][0]["node_id"], "sha256": "a" * 64}
+    rail["decomp_atom_checks"] = {"O0": source}
+    rail["witness_execution"].update(decomp_atoms=True, sources={"O0": {**source, "sha256": "b" * 64}})
+    assert _decide(tmp_path, runtime) is None
+    rail["witness_execution"]["sources"] = {"O0": source}
+    assert _decide(tmp_path, runtime)["exports"]
+    (root / "lanternkit" / "__init__.py").write_text("ReplayRejected = ValueError\n")
+    assert _decide(tmp_path, runtime) is None
+
+
+@pytest.mark.parametrize("source", [
+    "if enabled:\n    from errors import Fault as ReplayRejected",
+    "def publish():\n    global ReplayRejected\n    ReplayRejected = ValueError\npublish()",
+    "def factory(default=(ReplayRejected := ValueError)): pass",
+    "factory = lambda default=(ReplayRejected := ValueError): default",
+    "match data:\n    case {**ReplayRejected}: pass",
+    "values = [(ReplayRejected := item) for item in errors]",
+    "def __getattr__(name): return ValueError",
+    "from errors import resolve as __getattr__",
+    "globals()[name] = ValueError",
+    "exec(source)",
+])
+def test_possible_module_exports_are_left_alone(tmp_path, source):
+    root = _product(tmp_path, source)
+    assert _decide(tmp_path, _runtime(root, [IMPORT_ERROR])) is None
+
+
 def test_stale_verdict_does_not_count(tmp_path):
     root = _product(tmp_path)
     assert _decide(tmp_path, _runtime(root, [IMPORT_ERROR], row_revision="sha256:old")) is None

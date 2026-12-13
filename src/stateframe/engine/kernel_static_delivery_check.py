@@ -248,7 +248,7 @@ def _type_checking_import_names(body: Sequence[ast.stmt]) -> set[str]:
     return names
 
 
-def _module_runtime_bindings(tree: ast.Module) -> set[str]:
+def _module_runtime_bindings(tree: ast.Module, *, include_type_only: bool = False) -> set[str]:
     class BindingCollector(ast.NodeVisitor):
         def __init__(self) -> None:
             self.names: set[str] = set()
@@ -276,9 +276,15 @@ def _module_runtime_bindings(tree: ast.Module) -> set[str]:
         def _visit_definition_expressions(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             for decorator in node.decorator_list:
                 self.visit(decorator)
-            for value in (*node.args.defaults,
-                          *[item for item in node.args.kw_defaults if item is not None]):
-                self.visit(value)
+            self._visit_defaults(node.args)
+
+        def _visit_defaults(self, args: ast.arguments) -> None:
+            for value in (*args.defaults, *args.kw_defaults):
+                if value is not None:
+                    self.visit(value)
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            self._visit_defaults(node.args)
 
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             self.names.add(node.name)
@@ -290,7 +296,7 @@ def _module_runtime_bindings(tree: ast.Module) -> set[str]:
                 self.visit(keyword.value)
 
         def visit_If(self, node: ast.If) -> None:
-            branch = _type_checking_branch(node.test)
+            branch = None if include_type_only else _type_checking_branch(node.test)
             self.visit(node.test)
             if branch == "body":
                 for statement in node.orelse:
@@ -344,9 +350,29 @@ def _module_runtime_bindings(tree: ast.Module) -> set[str]:
             if node.name:
                 self.names.add(node.name)
 
+        def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+            if node.rest:
+                self.names.add(node.rest)
+            self.generic_visit(node)
+
     collector = BindingCollector()
     collector.visit(tree)
     return collector.names
+
+
+def possible_module_bindings(tree: ast.Module) -> set[str] | None:
+    """Conservative names for a failed import. Dynamic namespaces remain unknown."""
+    names = _module_runtime_bindings(tree, include_type_only=True)
+    names.update(_IMPLICIT_MODULE_NAMES)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            names.update(node.names)
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return None
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in {"exec", "globals"}):
+            return None
+    return None if "__getattr__" in names else names
 
 
 def _load_modules(package_name: str, roots: Sequence[Path], workspace_root: Path | None) -> dict[str, _Module]:

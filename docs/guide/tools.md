@@ -9,6 +9,12 @@ The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
+## Checking a missing import
+
+Suppose a task asks callers to use `from catalog import Item`. A failed witness import can defer completion if the host finds no such binding in the package. Defining `Item` inside a factory or on a class leaves that import unresolved. Exposing it at module scope can resolve the gap.
+
+The host reads the source without importing it. A wildcard import or a module-level `__getattr__` can make the answer uncertain. The host ignores stale observations and discloses an unchanged export gap after three deferrals.
+
 ## Interpreting a prediction
 
 When the tool menu includes `predict`, it can try a candidate in a scratch workspace. Read `public_tests` for the result of the selected checks. A passing selection can leave other requirements untested. The `clauses` list reports `UNPROBED` for each requirement without its own applicable evidence. A setup failure cannot tell you which requirement failed. Inspect the public result before changing the implementation.
