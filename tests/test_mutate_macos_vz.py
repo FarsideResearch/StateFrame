@@ -102,15 +102,17 @@ def test_binding_change_stops_before_sending_bytes(tmp_path, monkeypatch):
         vz.launch(_spec(tmp_path), tmp_path, 0, {"owner": "qualified"})
 
 
-def test_installed_guest_allows_offline_only(monkeypatch):
+def test_installed_guest_requires_explicit_shell_network_ceiling(monkeypatch):
     from stateframe import mutate_host
     from stateframe.engine import kernel_mutate_vz
 
     monkeypatch.setattr(kernel_mutate_vz, "installed", lambda: True)
     monkeypatch.setattr(mutate_host, "sys", SimpleNamespace(platform="darwin"))
     assert mutate_host.mutation_platform_error("darwin", requested=True) is None
-    with pytest.raises(ValueError, match="offline"):
-        mutate_host.validate_ceiling({"network": "public-web"}, {"shell_network": "full"})
+    for ceiling in ("none", "loopback", None):
+        with pytest.raises(ValueError, match="--shell-network full"):
+            mutate_host.validate_ceiling({"network": "public-web"}, {"shell_network": ceiling})
+    mutate_host.validate_ceiling({"network": "public-web"}, {"shell_network": "full"})
 
 
 def test_guest_recipe_pin_covers_build_inputs():
@@ -143,7 +145,7 @@ def test_ledger_failure_cannot_be_retried_as_clean(tmp_path, monkeypatch, failed
     executor = execution.MutationExecutor.__new__(execution.MutationExecutor)
     executor._closed = executor._vz_failed = False
     executor._ledger = (tmp_path / "ledger").open("xb")
-    executor._vz = SimpleNamespace(launch=lambda *args: None)
+    executor._vz = SimpleNamespace(launch=lambda *args: SimpleNamespace(cleanup=SimpleNamespace(ok=True)))
     executor._vz_binding = {}
     monkeypatch.setattr(execution, "_verify_unit_bytes", lambda *args: None)
     monkeypatch.setattr(execution, "_remove_tree", lambda *args: None)
@@ -164,7 +166,7 @@ def test_ledger_failure_cannot_be_retried_as_clean(tmp_path, monkeypatch, failed
 def test_qualification_requires_all_guest_checks():
     units = json.loads((qualify._ENGINE.parent / "mutations_prebuilt/manifest.json").read_bytes())["units"]
     names = ["runtime_exclusions", "positive", *qualify._GUEST_PROBES]
-    names.extend("prebuilt:" + name for name in units if name != "html_extract")
+    names.extend("prebuilt:" + name for name in units)
     checks = [{"name": name, "ok": True} for name in names]
     report = dict(ok=True, platform="macos", network="none", backend="macos-vz", checks=checks)
     assert qualify._guest_qualified(report)

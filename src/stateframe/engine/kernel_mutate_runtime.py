@@ -577,6 +577,9 @@ class MutationRuntime:
         if remaining < 1:
             raise MutationBudgetError("broker_bytes")
         max_bytes = min(int(remaining), 1 << 20)
+        limits = MutationLimits(wall_s=12, cpu_s=5, output_bytes=max_bytes + (8 << 10) + 64)
+        # An exhausted local budget cannot have started an external request.
+        self._check_launch_budget("broker", limits)
         launch = uuid.uuid4().hex
         key = request_key(request["url"], request["accept"])
         self.journal.append("BUDGET_RESERVE", name="broker_bytes", amount=max_bytes,
@@ -589,7 +592,7 @@ class MutationRuntime:
         spec = LaunchSpec("broker", call_id, launch, None, {}, {}, json.dumps({
             "role": "broker", "call": call_id, "launch": launch,
             "request": broker_request}, separators=(",", ":")).encode(),
-            MutationLimits(wall_s=12, cpu_s=5, output_bytes=max_bytes + (8 << 10) + 64))
+            limits)
         outcome = self._launch(spec)
         if not outcome.cleanup.ok:
             raise MutationContainmentError("broker cleanup is unverified")

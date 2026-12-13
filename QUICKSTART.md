@@ -40,7 +40,7 @@ stateframe run --profile r2hc3 --repo examples/discount_bug \
   --mutations prebuilt --mutation-read 'shop/pricing.py'
 ```
 
-`authored` also lets a run submit helper units for sandboxed validation. Workspace proposals require a separate `--mutation-write` grant. The macOS guest stays offline. See the [mutation units guide](docs/guide/mutations.md) for the available controls and limits.
+The `authored` level also lets a run submit helpers for sandboxed validation. Workspace proposals require a separate `--mutation-write` grant. On Linux and Apple silicon, [try html_extract](docs/guide/mutations.md#public-web-example) to read a public page through the broker. The Mac guest stays offline.
 
 ## Large repositories
 

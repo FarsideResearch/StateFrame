@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import base64
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
@@ -369,7 +370,8 @@ def _broker_config_roots() -> tuple[Path, ...]:
 
 class MutationExecutor:
     def __init__(self, runtime_root: Path, *, network_envelope: Literal["none", "full"],
-                 launch_stage_hook: Callable[[str], None] | None = None, qualified_binding=None):
+                 launch_stage_hook: Callable[[str], None] | None = None, qualified_binding=None,
+                 brokered_inputs: bool = False):
         if network_envelope not in {"none", "full"}:
             raise ValueError("invalid mutation network envelope")
         requested_root = Path(runtime_root).absolute()
@@ -382,6 +384,9 @@ class MutationExecutor:
             raise ValueError("mutation runtime root must be unused")
         self.root.chmod(0o700)
         self.network_envelope = network_envelope
+        # Offline guests and fixture validation can consume recorded responses
+        # and emit a need frame. This never enables the broker launch role.
+        self._brokered_inputs = brokered_inputs
         self._boot = self.root / "boot"
         self._stage = self.root / "stage"
         self._session_dir = self.root / "session"
@@ -436,12 +441,17 @@ class MutationExecutor:
         else:
             import kernel_mutate_vz as vz
 
-        if self.network_envelope != "none":
-            raise MutationPlatformError("macOS mutation guests are offline")
         self._vz = vz
         self._vz_binding = vz.binding()
         if qualified_binding is not None and self._vz_binding != qualified_binding:
             raise MutationPlatformError("macOS guest changed during qualification")
+        if self.network_envelope == "full":
+            if __package__:
+                from . import kernel_mutate_macos_broker as broker
+            else:
+                import kernel_mutate_macos_broker as broker
+            self._broker = broker
+            self._broker_binding = broker.qualify()
         self._vz_failed = False
         self._stage.mkdir(mode=0o700)
         self._ledger = open(self.root / "launches.jsonl", "ab", buffering=0, opener=_exclusive_private)
@@ -453,19 +463,25 @@ class MutationExecutor:
             os.fsync(stream.fileno())
         _fsync_dir(self.root)
 
-    def _run_vz(self, spec: LaunchSpec, stage: Path, lease: int) -> LaunchOutcome:
+    def _run_vz(self, spec: LaunchSpec, stage: Path | None, lease: int | None,
+                *, request: dict | None = None) -> LaunchOutcome:
         try:
             self._record(spec, "PREPARED")
-            outcome = self._vz.launch(spec, stage, (self._ledger.fileno(), lease), self._vz_binding)
-            _verify_unit_bytes(stage / "unit", spec.unit_dir.name)
-            _remove_tree(stage)
+            if spec.role == "broker":
+                outcome = self._broker.launch(spec, request, self._broker_binding)
+            else:
+                outcome = self._vz.launch(spec, stage, (self._ledger.fileno(), lease), self._vz_binding)
+                _verify_unit_bytes(stage / "unit", spec.unit_dir.name)
+                _remove_tree(stage)
+            if not outcome.cleanup.ok:
+                raise MutationContainmentError("macOS worker cleanup unverified")
             self._record(spec, "REAPED")
         except BaseException as error:
             self._vz_failed = True
             try:
                 self._record(spec, "CLEANUP_FAILED")
             finally:
-                raise MutationContainmentError("macOS guest lifecycle unverified") from error
+                raise MutationContainmentError("macOS mutation lifecycle unverified") from error
         return outcome
 
     def _record(self, spec: LaunchSpec, state: str, identity: dict | None = None) -> None:
@@ -522,10 +538,19 @@ class MutationExecutor:
             if not _NAME.fullmatch(key):
                 raise ValueError("invalid input id")
             _copy_regular(Path(source), stage / "in" / key)
+        responses = strict_loads(spec.stdin_doc).get("responses", [])
+        if {row["body"] for row in responses} != {"/resp/" + key for key in spec.responses}:
+            raise ValueError("response files differ from descriptors")
         for key, source in spec.responses.items():
             if not re.fullmatch(r"[0-9a-f]{64}", key):
                 raise ValueError("invalid response digest")
-            _copy_regular(Path(source), stage / "resp" / key)
+            snapshot = stage / "resp" / key
+            _copy_regular(Path(source), snapshot)
+            with snapshot.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if (any(row["bytes"] != size for row in responses if row["body"] == "/resp/" + key)
+                        or hashlib.file_digest(stream, "sha256").hexdigest() != key):
+                    raise ValueError("response snapshot differs from recorded evidence")
         for name in ("in", "resp", "unit", "ctl"):
             _fsync_dir(stage / name)
         _fsync_dir(stage)
@@ -536,7 +561,7 @@ class MutationExecutor:
             raise MutationContainmentError("previous guest stop unverified")
         if self._closed:
             raise MutationContainmentError("mutation executor is closed")
-        if hasattr(self, "_vz"):
+        if hasattr(self, "_vz") and spec.role != "broker":
             with self._vz.slot() as lease:
                 return self._run_launch(spec, lease)
         return self._run_launch(spec, None)
@@ -564,12 +589,20 @@ class MutationExecutor:
             raise ValueError("mutation startup fields are host-reserved")
         if doc.get("launch") != spec.launch or doc.get("call") != spec.call or doc.get("role") != spec.role:
             raise ValueError("mutation stdin identity differs from LaunchSpec")
-        if spec.role != "broker":
+        if spec.role == "broker":
+            if (spec.unit_dir is not None or spec.inputs or spec.responses
+                    or set(doc) != {"call", "launch", "role", "request"}
+                    or not isinstance(doc["request"], dict)):
+                raise ValueError("broker launch needs an isolated request document")
+            if hasattr(self, "_vz"):
+                self._seen.add(spec.launch)
+                return self._run_vz(spec, None, None, request=doc["request"])
+        else:
             grants = doc.get("grants")
             if (not isinstance(grants, dict) or set(grants) != {"network", "writes"}
                     or any(type(value) is not bool for value in grants.values())):
                 raise ValueError("mutation launch grants are invalid")
-            if grants["network"] and self.network_envelope != "full":
+            if grants["network"] and self.network_envelope != "full" and not self._brokered_inputs:
                 raise MutationPlatformError("mutation network exceeds owner envelope")
         if spec.unit_dir is not None:
             _verify_unit_bytes(Path(spec.unit_dir), Path(spec.unit_dir).name)
@@ -596,8 +629,6 @@ class MutationExecutor:
             startup_window = (10.0 * rpc_timeout_seconds() / 15.0
                               if not spec.budget_after_ready else None)
             if spec.role == "broker":
-                if set(doc) != {"call", "launch", "role", "request"} or not isinstance(doc["request"], dict):
-                    raise ValueError("broker launch needs an isolated request document")
                 stdin = json.dumps(doc["request"], separators=(",", ":")).encode()
             else:
                 doc["nonce"] = nonce

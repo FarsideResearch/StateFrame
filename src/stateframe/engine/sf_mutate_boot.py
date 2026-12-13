@@ -128,7 +128,11 @@ def macos_profile(read_paths: tuple[str, ...], *, network_full: bool = False) ->
 
 
 def activate_macos_sandbox(read_paths: tuple[str, ...], *, network_full: bool = False) -> None:
-    profile = macos_profile(read_paths, network_full=network_full).encode("utf-8")
+    activate_macos_profile(macos_profile(read_paths, network_full=network_full))
+
+
+def activate_macos_profile(rules: str) -> None:
+    profile = rules.encode("utf-8")
     library = None
     for name in ("/usr/lib/libsandbox.1.dylib", "/usr/lib/libSystem.B.dylib"):
         try:

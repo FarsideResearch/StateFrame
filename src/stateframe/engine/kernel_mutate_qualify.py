@@ -243,8 +243,8 @@ _GUEST_PROBES = {
 def _guest_qualified(report: dict) -> bool:
     checks = report.get("checks")
     catalog = _ENGINE.parent / "mutations_prebuilt" / "manifest.json"
-    offline = set(json.loads(catalog.read_bytes())["units"]) - {"html_extract"}
-    expected = {"positive", "runtime_exclusions", *_GUEST_PROBES, *("prebuilt:" + name for name in offline)}
+    units = json.loads(catalog.read_bytes())["units"]
+    expected = {"positive", "runtime_exclusions", *_GUEST_PROBES, *("prebuilt:" + name for name in units)}
     return (report.get("ok") is True and report.get("platform") == "macos"
             and report.get("backend") == "macos-vz" and report.get("network") == "none"
             and isinstance(checks, list) and len(checks) == len(expected)
@@ -280,7 +280,8 @@ def selftest(home: Path) -> dict:
         runtime.mkdir()
         # The catalog includes a broker-capable unit; payload probes still run
         # with network denied by their per-launch capability.
-        with MutationExecutor(runtime, network_envelope="none" if mac else "full") as executor:
+        with MutationExecutor(runtime, network_envelope="none" if mac else "full",
+                              brokered_inputs=mac) as executor:
             body = "def handle(input, ctx): return {'ok': True}\n"
             if mac:
                 body = ("def handle(input, ctx):\n"
@@ -330,8 +331,6 @@ def selftest(home: Path) -> dict:
                 for unit_dir in sorted(path for path in prebuilt.iterdir() if path.is_dir()):
                     try:
                         manifest = json.loads((unit_dir / "unit.json").read_text("utf-8"))
-                        if mac and manifest["requires"]["network"]:
-                            continue
                         files = {path.name: path.read_bytes() for path in unit_dir.glob("*.py")}
                         staged = stage_unit(files, manifest, runtime, fixture_root=unit_dir)
                         admit(staged, executor, runtime_closure_digest="selftest",
@@ -350,7 +349,7 @@ def selftest(home: Path) -> dict:
         closed_clean = True
         return {"ok": all(check["ok"] for check in checks),
                 "platform": platform_name, "runtime_excluded": runtime_excluded, "checks": checks,
-                **({"backend": "macos-vz", "network": "none", "unavailable": ["html_extract"]}
+                **({"backend": "macos-vz", "network": "none"}
                    if mac else {})}
     except Exception as error:
         checks.append({"name": "setup", "ok": False,

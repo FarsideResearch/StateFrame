@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.19 (2026-12-13)
+
+- Apple silicon Macs can use `html_extract` and authored public web mutations. A separate sandboxed broker fetches the page while mutation guests stay offline. Rebuild the Mac guest for this release. Public web access remains off by default.
+- Fixed response matching for international domain names and HTTP Host headers for IPv6 literals. Both platforms verify the connected peer and recorded response bytes, bound response metadata and check fetch budgets before recording an external request.
+
 ## 0.12.17 (2026-12-13)
 
 - Apple silicon Macs can run seven offline prebuilt helpers and validate and use authored units in disposable Linux guests. The host checks edit proposals after the guest stops. Mutations remain off by default.

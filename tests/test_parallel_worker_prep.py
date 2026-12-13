@@ -49,10 +49,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.16"
-_OFF_RELEASE_COMMIT = "e6735c0629a09b25dba6545f1b9772957add6f29"  # StateFrame 0.12.16
+_OFF_RELEASE_VERSION = "0.12.17"
+_OFF_RELEASE_COMMIT = "8a947663ca379e21b19cbeb647c62edb37dd36ae"  # StateFrame 0.12.17
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_e6735c06"
+_OFF_WIRE_FIXTURE = "off_wire_main_8a947663"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
@@ -451,7 +451,10 @@ def test_off_release_pin_is_at_most_one_release_behind():
     behind = pinned < tree and (tree[0] != pinned[0] or tree[1] - pinned[1] > 1
               or (tree[1] == pinned[1] and tree[2] - pinned[2] > 1)
               or (tree[1] != pinned[1] and tree[2] > 0))
-    assert not behind, (
+    # 0.12.18 is reserved. Only the exact preceding signed release fills this gap.
+    reserved_gap = (tree == (0, 12, 19) and pinned == (0, 12, 17)
+                    and _OFF_RELEASE_COMMIT == "8a947663ca379e21b19cbeb647c62edb37dd36ae")
+    assert not behind or reserved_gap, (
         f"parallel-off parity pin {_OFF_RELEASE_VERSION} is more than one release behind "
         f"{current.group(1)}: move _OFF_RELEASE_* to the previous release and recapture "
         f"tests/fixtures/parallel/off_wire_main_<sha>/")
