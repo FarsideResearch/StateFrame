@@ -19873,6 +19873,13 @@ def work(d, *, resume=None):
                 _rejection_template_source = (
                     blocks[-1] if blocks and isinstance(blocks[-1], str) else None)
                 _rejection_template_path = p
+                # Only a nonblank, structured whole-file payload declares exact bytes.
+                # Keep retry identity, publication and prefix proof on that same source.
+                _whole_file_edit = multifile and not (
+                    (fileset.entry_path and fileset.entry_fn) or _definition_mode)
+                _edit_source = blocks[-1].strip() if blocks else ""
+                if tool_edit_src and _whole_file_edit and _edit_source:
+                    _edit_source = tool_edit_src
                 if not blocks:
                     # REMEMBER WHICH FILE IS AWAITING A BLOCK. Measured: the agent sent
                     # `edit <path>`, was told a block was needed, supplied the block in the
@@ -19894,7 +19901,7 @@ def work(d, *, resume=None):
                               "the original test contract"))
                     from kernel_action_identity import canonical_edit
                     _edit_attempt2 = canonical_edit(
-                        bolt, p, dialect="replace_fn", old="", new=blocks[-1].strip())
+                        bolt, p, dialect="replace_fn", old="", new=_edit_source)
                     _edit_before = (_source_snapshot(root, fileset.paths)
                                     if multifile else {})
                     bolt.receipt(
@@ -19929,7 +19936,7 @@ def work(d, *, resume=None):
                     _bound_reason2 = _bound_edit_refusal(root, p, tool_target_ref)
                     from kernel_action_identity import canonical_edit
                     _edit_attempt2 = canonical_edit(
-                        bolt, p, dialect="replace_fn", old="", new=blocks[-1].strip())
+                        bolt, p, dialect="replace_fn", old="", new=_edit_source)
                     if _bound_reason2 is not None:
                         obs = _typed_edit_rejection(
                             "BOUND_TARGET", p, root=root, hint=_bound_reason2)
@@ -19955,9 +19962,9 @@ def work(d, *, resume=None):
                         _scope_widen(resolved_path)
                         if _outside_edit_scope(resolved_path) or resolved_path not in fileset.paths:
                             obs = _scope_rejection(resolved_path)
-                        elif (fileset.entry_path and fileset.entry_fn) or _definition_mode:
+                        elif not _whole_file_edit:
                             _definition_name, _definition_error = _top_level_definition_name(
-                                blocks[-1].strip())
+                                _edit_source)
                             if _definition_error is not None:
                                 obs = _typed_edit_rejection(
                                     "INVALID_FUNCTION_SOURCE", p, root=root,
@@ -19965,7 +19972,7 @@ def work(d, *, resume=None):
                             else:
                                 if _hook_gate_route("edit", {"path": str(p)}):
                                     continue
-                                obs = replace_fn(p, _definition_name, blocks[-1].strip(),
+                                obs = replace_fn(p, _definition_name, _edit_source,
                                                   multi_file=True,
                                                   target_ref=tool_target_ref, root=root,
                                                   public_brief=_task_public_brief(d),
@@ -19975,14 +19982,14 @@ def work(d, *, resume=None):
                             if _hook_gate_route("edit", {"path": str(p)}):
                                 continue
                             obs = _replace_file(
-                                p, blocks[-1].strip(), root=root,
+                                p, _edit_source, root=root,
                                 public_brief=_task_public_brief(d),
                                 journal=measurement.journal,
                                 model_read_revisions=model_read_revisions)
                     else:
                         if _hook_gate_route("edit", {"path": str(p)}):
                             continue
-                        obs = replace_fn(p, fn, blocks[-1].strip(),
+                        obs = replace_fn(p, fn, _edit_source,
                                          target_ref=tool_target_ref, root=root,
                                          public_brief=_task_public_brief(d),
                                          journal=measurement.journal,
