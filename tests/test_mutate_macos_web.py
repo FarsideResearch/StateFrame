@@ -14,6 +14,7 @@ import pytest
 import kernel_mutate_exec as execution
 import kernel_mutate_macos_broker as broker
 from kernel_mutate_broker import parse_broker
+from kernel_mutate_policy import MutationPolicy
 from kernel_mutate_records import Journal
 from kernel_mutate_runtime import MutationBudgetError, MutationRuntime
 from kernel_mutate_wire import request_key
@@ -163,6 +164,24 @@ def test_response_snapshot_matches_evidence(tmp_path, body, declared):
     else:
         with pytest.raises(ValueError, match="recorded evidence"):
             runner._stage_spec(spec)
+
+
+@pytest.mark.parametrize("bad", [{"url": "https://example.com/"}, {"input": "https://example.com/"},
+                                 {"input": {"input_id": "in0"}, "inputs": ["https://example.com/"]}])
+def test_html_usage_describes_url_input_not_file_mounts(tmp_path, bad):
+    from kernel_mutate_wire import validate_schema
+
+    runtime = MutationRuntime(level="prebuilt", journal=Journal(tmp_path), repo=tmp_path,
+                              policy=MutationPolicy(level="prebuilt", network="public-web"))
+    reply = runtime.dispatch(dict(op="use", id="html_extract", args=json.dumps(bad)), "attempt")
+    assert reply.startswith("REFUSED ") and "mounted" not in reply
+    usage = reply.split("\nusage: ")[1]
+    assert usage in runtime.dispatch({"op": "catalog"}, "list")
+    raw, _ = json.JSONDecoder().raw_decode(usage.split("args=")[1])
+    args = json.loads(raw)
+    assert args == {"input": {"url": "https://example.com/"}}
+    validate_schema(args["input"], runtime._prebuilt("html_extract")[0]["input_schema"])
+    assert runtime.executor is None
 
 
 def test_exhausted_budget_cannot_leave_ambiguous_external_intent(tmp_path):

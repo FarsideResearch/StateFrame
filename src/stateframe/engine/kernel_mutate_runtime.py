@@ -45,6 +45,8 @@ _SUBMIT_FULL_EXAMPLE = json.dumps({"manifest": {
     "limits": {"wall_s": 10, "cpu_s": 5, "mem_mb": 256}},
     "files": {"main.py": "def handle(input, ctx):\n    data = ctx.input_bytes(input['input_id'])\n"
                          "    return {'bytes': len(data)}\n"}}, separators=(",", ":"))
+_HTML_USAGE = (r'mutate(op="use", id="html_extract", args="{\"input\":{\"url\":\"https://example.com/\"}}")'
+               ' with the requested public URL')
 USAGE = {
     "": 'mutate(op="catalog") lists units; every op passes its fields as args, a JSON object string',
     "catalog": 'mutate(op="catalog", args="{}")',
@@ -1231,6 +1233,9 @@ class MutationRuntime:
         op = fields.get("op") if isinstance(fields, Mapping) else None
         if result.startswith("REFUSED MUTATION_FRAME") and self.episode is not None:
             result += "\nusage: " + USAGE["submit"].split("; full form:", 1)[0]
+        elif (op == "use" and fields.get("id") == "html_extract" and "html_extract" not in self.ready
+              and result.startswith(("REFUSED MUTATION_BAD_ARGUMENTS", "REFUSED MUTATION_ADMISSION SCHEMA_"))):
+            result += "\nusage: " + _HTML_USAGE
         elif result.startswith("REFUSED MUTATION_BAD_ARGUMENTS"):
             result += "\nusage: " + USAGE.get(op if isinstance(op, str) else "", USAGE[""])
         return result
@@ -1584,5 +1589,7 @@ class MutationRuntime:
             if unit.get("name") != name or not isinstance(unit.get("summary"), str):
                 return _refuse("CATALOG", f"unit {name} manifest does not match catalog")
             rows.append(f"{name} {str(unit['summary'])[:120]} {units[name][:19]}")
+            if name == "html_extract" and getattr(self.policy, "network", "none") == "public-web":
+                rows.append("  " + _HTML_USAGE)
         following = f" next_offset={offset + 8}" if offset + 8 < len(names) else ""
         return "mutation catalog:\n" + ("\n".join(rows) or "none") + following
