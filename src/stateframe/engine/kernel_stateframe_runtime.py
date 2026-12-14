@@ -3338,6 +3338,26 @@ def _read_requested_source(
     return None
 
 
+def _reused_public_test_text(
+        declared: Sequence[str], requested: Sequence[str], *, repeat_number: int = 0,
+) -> str:
+    """Report only the scope of the reused public check results."""
+    selected = set(requested)
+    outside = [name for name in dict.fromkeys(declared) if name and name not in selected]
+    lines = [
+        "verification_result REUSED_PASS",
+        "verification_scope requested_public_tests",
+        "new_evidence NONE",
+    ]
+    if outside:
+        lines.append("public_selectors_outside_request " + json.dumps(outside, ensure_ascii=False))
+    if repeat_number == 2:
+        lines.append(
+            "Warning: this is the second identical settled verification request; "
+            "choose a different check or address a specific requirement.")
+    return "\n".join(lines)
+
+
 class StateFrameRuntime:
     _unit_policy = None
 
@@ -15208,17 +15228,7 @@ class StateFrameRuntime:
             from kernel_frame_clarity import enabled as frame_clarity_enabled
             if (getattr(self, "frame_clarity_mode", "off") == "on"
                     or frame_clarity_enabled()):
-                declared_names = list(dict.fromkeys(str(item) for item in declared if str(item)))
-                requested_names = set(str(item) for item in requested)
-                remaining = [item for item in declared_names if item not in requested_names]
-                transition = [
-                    "verification_result REUSED_PASS",
-                    "new_evidence NONE",
-                    "remaining_requirement_reviews " + json.dumps(remaining, ensure_ascii=False),
-                ]
-                if not remaining:
-                    transition.append("completion_eligible true")
-                return "\n".join(transition)
+                return _reused_public_test_text(declared, requested)
             return ('[progress-guard] These exact public checks already passed on the current revision. '
                     'No test subprocess was repeated. Review the requirements and choose done if satisfied, '
                     'or address a specific unmet requirement. Use a different selector for a different check.')
@@ -15269,21 +15279,7 @@ class StateFrameRuntime:
             if refusal is not None:
                 return refusal
         if getattr(self, "frame_clarity_mode", "off") == "on":
-            declared_names = list(dict.fromkeys(str(item) for item in declared if str(item)))
-            requested_names = set(str(item) for item in requested)
-            remaining = [item for item in declared_names if item not in requested_names]
-            transition = [
-                "verification_result REUSED_PASS",
-                "new_evidence NONE",
-                "remaining_requirement_reviews " + json.dumps(remaining, ensure_ascii=False),
-            ]
-            if not remaining:
-                transition.append("completion_eligible true")
-            if repeat_number == 2:
-                transition.append(
-                    "Warning: this is the second identical settled verification request; "
-                    "choose a different check or address a specific requirement.")
-            return "\n".join(transition)
+            return _reused_public_test_text(declared, requested, repeat_number=repeat_number)
         warning = (" Warning: this is the second identical settled verification request; "
                    "choose a different check or address a specific requirement." 
                    if repeat_number == 2 else "")

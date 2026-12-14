@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The request fixtures used 0.12.25. | Compare all ten requests against signed 0.12.26. | Preserve request identity on the adjacent release. |
+| Public test feedback | The previous checks covered receipt validity without checking the scope of a repeated request. | Exercise both response paths with a separate outstanding requirement, partial selections, repeat warnings and stale or failed receipts. | Report only the scope of the reused results and preserve the actual completion decision. |
 | Adjacent release | The request fixtures used 0.12.24. | Compare all ten requests against signed 0.12.25. | Preserve request identity on the adjacent release. |
 | Test summary provenance | Some impacted-suite cases assumed an original suite without providing an inventory. | Supply the original inventory and cover mixed, missing and cached inventories, bounded output and directory reruns. | Retain the original assertions and verify that display changes preserve failures and cache delivery. |
 | Adjacent release | The request fixtures used 0.12.23. | Compare all ten requests against signed 0.12.24. | Preserve request identity on the adjacent release. |

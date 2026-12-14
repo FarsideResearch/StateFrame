@@ -3,8 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import kernel_post_green_menu
+import pytest
+from kernel_completion_disposition import V2Disposition
 from kernel_stateframe_runtime import StateFrameRuntime
-
 
 SELECTORS = ("tests/test_r1.py", "tests/test_r2.py")
 
@@ -93,3 +94,56 @@ def test_current_r1_proof_reuses_while_r2_advisory_stays_open(tmp_path, monkeypa
     )
 
     assert runtime.redundant_verification(SELECTORS[0]) is not None
+
+
+@pytest.fixture(params=(False, True), ids=("progress-guard", "disposition"))
+def clarity_runtime(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("KERNEL_INTERVENTIONS", "1")
+    runtime = _runtime(tmp_path)
+    runtime.stateframe_host_closure_mode = "off"
+    runtime.frame_clarity_mode = "on"
+    runtime.progress_guard = True
+    runtime.disposition_v2 = request.param
+    runtime.v2_disposition = V2Disposition() if request.param else None
+    return runtime
+
+
+@pytest.mark.parametrize("blockers", [(), ({"check_id": "independent-obligation"},)])
+def test_reused_public_pass_does_not_decide_independent_work(clarity_runtime, blockers):
+    runtime = clarity_runtime
+    decision = runtime._readiness_request_decision
+    decision.blockers = blockers
+    feedback = runtime.redundant_verification("")
+
+    assert feedback.splitlines() == [
+        "verification_result REUSED_PASS",
+        "verification_scope requested_public_tests",
+        "new_evidence NONE",
+    ]
+    assert decision.blockers == blockers
+    assert runtime._readiness_request_decision is decision
+    if runtime.disposition_v2:
+        assert "second identical" in runtime.redundant_verification("")
+        assert "STALLED" in runtime.redundant_verification("")
+
+
+def test_other_selectors_are_outside_the_request_even_if_already_green(clarity_runtime):
+    runtime = clarity_runtime
+    runtime.owner.f2p_ids.extend([SELECTORS[1], "tests/test_café.py"])
+    feedback = runtime.redundant_verification(SELECTORS[0])
+
+    assert feedback.splitlines() == [
+        "verification_result REUSED_PASS",
+        "verification_scope requested_public_tests",
+        "new_evidence NONE",
+        'public_selectors_outside_request ["tests/test_r2.py", "tests/test_café.py"]',
+    ]
+
+
+def test_reuse_requires_a_current_public_pass(clarity_runtime):
+    runtime = clarity_runtime
+    runtime.test_receipts[0]["exit_code"] = 1
+    assert runtime.redundant_verification("") is None
+    runtime.test_receipts[0]["exit_code"] = 0
+    runtime.binding = lambda: {"product_revision": "changed"}
+    assert runtime.redundant_verification("") is None
