@@ -49,15 +49,35 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.26"
-_OFF_RELEASE_COMMIT = "be6a02efbf8bb35af35394b10b936da346d86152"  # StateFrame 0.12.26
+_OFF_RELEASE_VERSION = "0.12.27"
+_OFF_RELEASE_COMMIT = "65b17f3e5b9e62070f60b4aaf93114c7b82d9743"  # StateFrame 0.12.27
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_be6a02ef"
+_OFF_WIRE_FIXTURE = "off_wire_main_65b17f3e"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
 # list whenever the pin moves to a newer release.
-_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = ()
+_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
+    # 9fde0d34 settles the automatic rerun. The original failed revalidation
+    # remains visible and no other bytes of the released request may change.
+    ("9fde0d34:binding", re.compile(re.escape(
+        b'{"role": "user", "content": "[OPEN UNKNOWNS] host-owned; only a host receipt '
+        b'(read/grep/test result) closes a row, never a claim. CRITICAL rows block done.'
+        rb'\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -"}, ')), b""),
+    ("9fde0d34:rerun", re.compile(re.escape(
+        rb' or run_tests(target=\"check:8fc0b09770534b5f290dbbb5\")')), b""),
+    ("9fde0d34:refusal", re.compile(re.escape(
+        b"code=CATALOG_UNKNOWN; stale item=continuation binding/dependencies; "
+        b"available refresh action=read the current public check")),
+     b"code=STALE_EVIDENCE; stale item=tests/test_pricing.py; available refresh action=read tests/test_pricing.py"),
+    # On the following verified turn the extra catalog reminder is absent.
+    ("9fde0d34:settled", re.compile(re.escape(
+        b'{"role": "user", "content": "[host] Available now: edit() or str_replace() or read() '
+        rb'or run_tests(target=\"tests/test_pricing.py\") or read_check_receipt() or done().\n'
+        b'[host] Calling done now captures and submits the current candidate, then ends the run. '
+        b'Readiness, certification, evidence currency, open items, counterexamples, coverage, '
+        b'and catalog status are recorded as labels for the grader."}, ') + rb'(?=\{"role": "assistant",)'), b""),
+)
 
 
 # Intended run-spec changes since the pinned release, applied to the released spec only when it is
@@ -674,6 +694,49 @@ def test_prepared_owner_recall_parity_requires_the_exact_menu_addition(changed_f
     assert rejected == (changed_field is not None)
 
 
+def _submitted_wire_facts(raw: bytes) -> dict:
+    from kernel_delivery_manifest import _digest
+
+    body = json.loads(raw)
+    return {
+        "submitted_payload_hash": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "submitted_context_hash": _digest({"messages": body["messages"], "tools": body["tools"]}),
+        "submitted_payload_bytes": len(raw),
+        "submitted_message_count": len(body["messages"]),
+        "submitted_tool_count": len(body["tools"]),
+    }
+
+
+def _project_submitted_wire(manifest: dict, original: bytes, expected: bytes) -> None:
+    # Recompute from the final released send and the declared wire changes alone.
+    # All three copies must attest to the original bytes before projection.
+    before = _submitted_wire_facts(original)
+    after = _submitted_wire_facts(expected)
+    payload = manifest["payload"]
+    records = (manifest["exposure"], payload, payload["exposure"])
+    for record in records:
+        for key, value in before.items():
+            assert type(record[key]) is type(value) and record[key] == value, key
+    for record in records:
+        record.update(after)
+
+
+@pytest.mark.parametrize("copy", ["exposure", "payload", "nested"])
+def test_projected_wire_requires_authenticated_submission(copy):
+    before = b'{"messages":[{"role":"user","content":"old"}],"tools":[]}'
+    after = b'{"messages":[],"tools":[]}'
+    facts = _submitted_wire_facts(before)
+    manifest = {"payload": {**facts, "exposure": facts.copy()}, "exposure": facts.copy()}
+    record = manifest["payload"]["exposure"] if copy == "nested" else manifest[copy]
+    for key, value in facts.items():
+        record[key] = "altered" if isinstance(value, str) else value + 1
+        with pytest.raises(AssertionError, match=key):
+            _project_submitted_wire(manifest, before, after)
+        record[key] = value
+    _project_submitted_wire(manifest, before, after)
+    assert all(record[k] == v for k, v in _submitted_wire_facts(after).items())
+
+
 def _expected_default_off_result_bytes(released: bytes, candidate: bytes,
                                        released_run: Path, candidate_run: Path) -> bytes:
     from kernel_delivery_manifest import _digest
@@ -682,7 +745,19 @@ def _expected_default_off_result_bytes(released: bytes, candidate: bytes,
     old = released_value["result"]["delivery_manifest"]
     new = candidate_value["result"]["delivery_manifest"]
     if old["prompt_hash"] == new["prompt_hash"]:
-        return released
+        if not _INTENDED_WIRE_CHANGES:
+            return released
+        _assert_default_off_delivery_manifest_digest(released_value)
+        _assert_default_off_delivery_manifest_digest(candidate_value)
+        assert json.dumps(released_value, indent=1).encode() == released
+        raw = list(_wire_requests(released_run).values())[-1]
+        expected = raw
+        for _, pattern, replacement in _INTENDED_WIRE_CHANGES:
+            expected = pattern.sub(replacement, expected)
+        assert expected == list(_wire_requests(candidate_run).values())[-1]
+        _project_submitted_wire(old, raw, expected)
+        old["manifest_id"] = _digest({key: value for key, value in old.items() if key != "manifest_id"})
+        return json.dumps(released_value, indent=1).encode()
     _assert_default_off_delivery_manifest_digest(released_value)
     _assert_default_off_delivery_manifest_digest(candidate_value)
     before = _verified_prepared_result_body(old, released_run)

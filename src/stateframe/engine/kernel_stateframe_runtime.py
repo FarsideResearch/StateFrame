@@ -11672,18 +11672,24 @@ class StateFrameRuntime:
         """Cache terminal facts while the journal is still open, including sealed submits."""
         if getattr(self, "stateframe_host_done_facts_mode", "off") != "on":
             return
-        terminal_gates = list(self._host_done_facts_gating_items)
+        terminal_gates = terminal_result.get(
+            "unresolved_gating_items", self._host_done_facts_gating_items)
         terminal_status = str(terminal_result.get("result", "")).upper()
         if sealed_terminal is None and terminal_status in {
                 "HARNESS_ERROR", "HARNESS_SUSPECT", "ATTEMPT_BUDGET_EXHAUSTED",
+                "RESPONSE_BUDGET_EXHAUSTED", "INCOMPLETE", "RUN_INCOMPLETE",
                 "RENDER_OVERFLOW", "STOPPED_INCOMPLETE", "HOOK_BLOCKED",
                 "HOOK_CONTAINMENT", "CONTINUATION_BLOCKED", "BLOCKED", "NEEDS_WORK",
                 "UNCERTIFIED_SUBMIT"}:
-            terminal_gates.append("terminal:" + terminal_status)
+            # An explicit gate list can replace cached findings, never the stop itself.
+            if isinstance(terminal_gates, (str, bytes, bytearray)):
+                terminal_gates = (terminal_gates,)
+            elif not isinstance(terminal_gates, Sequence):
+                terminal_gates = ()
+            terminal_gates = (*terminal_gates, "terminal:" + terminal_status)
         facts = self._compute_host_done_facts(
             claims=terminal_result.get("claims", self._host_done_facts_claims),
-            unresolved_gating_items=terminal_result.get(
-                "unresolved_gating_items", terminal_gates),
+            unresolved_gating_items=terminal_gates,
         )
         terminal_result["done_facts"] = facts.to_dict()
         terminal_result["claims"] = copy.deepcopy(dict(facts.claims))
@@ -18530,7 +18536,9 @@ class StateFrameRuntime:
         self._catalog_assumption_receipts_cache_key = cache_key
         return self._catalog_assumption_receipts_cache
 
-    def _catalog_receipts(self) -> tuple[dict[str, object], ...]:
+    def _catalog_receipts(
+        self, *, native: dict[str, tuple[int, str | None, str | None]] | None = None,
+    ) -> tuple[dict[str, object], ...]:
         """Collect only host-owned receipt streams accepted by Catalog A."""
         task_id, scope = self._catalog_task_scope()
         streams = (
@@ -18544,6 +18552,9 @@ class StateFrameRuntime:
             streams += (("task-catalog", row.get("catalog_receipts", ())),)
 
         def admitted_receipts() -> Iterator[Mapping[str, object]]:
+            from kernel_catalog import native_binding_claim
+            owners: dict[str, str] = {}
+            seen_tests: set[str] = set()
             admitted_count = 0
             for source, stream in streams:
                 if not isinstance(stream, Sequence) or isinstance(stream, (str, bytes, bytearray)):
@@ -18603,6 +18614,20 @@ class StateFrameRuntime:
                         # Exploration and failed/no-op history remain diagnostic;
                         # they are not silently promoted to task completion debt.
                         receipt.setdefault("scope", "diagnostic")
+                    execution = receipt.get("execution_id")
+                    if native is not None and isinstance(execution, str) and execution:
+                        ids = receipt.get("execution_ids")
+                        if (source == "owner" and receipt.get("kind") == "test"
+                                and isinstance(ids, (tuple, list)) and ids and ids[-1] == execution
+                                and isinstance(receipt.get("receipt_id"), str)):
+                            owners.setdefault(execution, receipt["receipt_id"])
+                        elif source == "tests" and owners and execution not in seen_tests:
+                            seen_tests.add(execution)
+                            if native or receipt.get("binding_stable") is False:
+                                current = (value.get("receipt_id") and receipt.get("required_by") in ([task_id], (task_id,))
+                                           and receipt.get("scope") == scope)
+                                claim = native_binding_claim(receipt) if current else None
+                                native[execution] = (offset, owners.get(execution), claim)
                     admitted_count += 1
                     yield receipt
         from kernel_catalog import coalesce_execution_receipts
@@ -18623,8 +18648,13 @@ class StateFrameRuntime:
 
     def _catalog_sync(self):
         """Replay the host receipt stream into the immutable catalog projection."""
-        from kernel_catalog import normalize_receipt, replay
-        receipts = self._catalog_receipts()
+        from kernel_catalog import (
+            prior_check_resolutions,
+            reconcile_aliased_bindings,
+            replay,
+        )
+        native: dict[str, tuple[int, str | None, str | None]] = {}
+        receipts = self._catalog_receipts(native=native)
         prior_projection = getattr(self, "catalog_projection", None)
         prior_unknowns = tuple(getattr(prior_projection, "unknown_records", ()))
         if prior_unknowns:
@@ -18633,58 +18663,24 @@ class StateFrameRuntime:
                 # _catalog_receipts returns an owned snapshot; normalization makes
                 # its own deep copy, while relation fields added here are top-level.
                 current = dict(receipt)
-                normalized = normalize_receipt(current)
-                if (current.get("host_admitted") is True
-                        and str(normalized.get("canonical_outcome", "")).upper() == "PASS"
-                        and normalized.get("binding_stable") is True
-                        and normalized.get("check_identity")):
-                    check_identity = str(normalized["check_identity"])
-                    subject = normalized.get("path") or normalized.get("target")
-                    matches = []
-                    resolution_scopes: dict[str, dict[str, object]] = {}
-                    for unknown in prior_unknowns:
-                        predicate = getattr(unknown, "predicate", "")
-                        # Binding debt is handled chronologically by the catalog reducer.
-                        if predicate == "check.binding" or not str(predicate).startswith("check."):
-                            continue
-                        if str(getattr(unknown, "check_identity", "") or "") != check_identity:
-                            continue
-                        unknown_subject = getattr(unknown, "subject", None)
-                        if subject not in (None, "") and unknown_subject is not None:
-                            known_subject = {
-                                str(getattr(unknown_subject, "entity_id", "")),
-                                str(getattr(unknown_subject, "locator", "")),
-                            }
-                            if str(subject) not in known_subject:
-                                continue
-                        unknown_id = str(getattr(unknown, "unknown_id", ""))
-                        matches.append(unknown_id)
-                        resolution_scopes[unknown_id] = {
-                            "predicate": str(getattr(unknown, "predicate", "check.result")),
-                            "check_identity": check_identity,
-                            "revision": normalized.get("product_revision"),
-                            "subject": subject,
-                            "dependency_fingerprint": getattr(
-                                unknown, "dependency_fingerprint", None),
-                            "supersedes_obsolete": True,
-                        }
-                    if matches:
-                        current["resolves_unknown_ids"] = tuple(matches)
-                        current["resolution_scopes"] = resolution_scopes
-                        relation_id = "resolution:" + digest({
-                            "unknown_ids": tuple(matches), "scopes": resolution_scopes,
-                        })
-                        current["resolution_id"] = relation_id
-                        current["supersession_id"] = relation_id
-                        if len(resolution_scopes) == 1:
-                            current["resolution_scope"] = next(iter(resolution_scopes.values()))
+                matches, resolution_scopes = prior_check_resolutions(current, prior_unknowns)
+                if matches:
+                    current["resolves_unknown_ids"] = tuple(matches)
+                    current["resolution_scopes"] = resolution_scopes
+                    relation_id = "resolution:" + digest({
+                        "unknown_ids": tuple(matches), "scopes": resolution_scopes,
+                    })
+                    current["resolution_id"] = relation_id
+                    current["supersession_id"] = relation_id
+                    if len(resolution_scopes) == 1:
+                        current["resolution_scope"] = next(iter(resolution_scopes.values()))
                 enriched.append(current)
             receipts = tuple(enriched)
-        fingerprint = digest(receipts)
+        fingerprint = digest((receipts, native) if native else receipts)
         if fingerprint == getattr(self, "_catalog_receipt_fingerprint", None):
             return self.catalog_projection
         try:
-            self.catalog_projection = replay(receipts)
+            self.catalog_projection = reconcile_aliased_bindings(replay(receipts), receipts, native)
             self._catalog_receipt_fingerprint = fingerprint
             self._catalog_projection_error = None
         except (TypeError, ValueError, OSError) as error:

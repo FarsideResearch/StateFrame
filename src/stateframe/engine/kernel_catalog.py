@@ -23,6 +23,7 @@ import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
+from itertools import pairwise
 from typing import Protocol
 
 try:
@@ -1896,6 +1897,202 @@ def _resolved_native_check_bindings(
         and required_by == set(item.required_by)
         and item.dependency_fingerprint == dependency
     }
+
+
+def native_binding_claim(row: Receipt) -> str | None:
+    """Pin the native child before coalescing can fill missing fields from an alias."""
+    execution = row.get("execution_id")
+    sequence = row.get("sequence")
+    selectors = row.get("selector_scope")
+    if (row.get("catalog_native_check_binding") is not True or row.get("host_admitted") is not True
+            or row.get("producer") != "test_subprocess" or not _host_admitted(row)
+            or row.get("kind") not in ("test", "test_subprocess_completed")
+            or not isinstance(execution, str) or not execution or _host_execution_id(row) != execution
+            or not isinstance(row.get("receipt_id"), str) or not row.get("receipt_id")
+            or row["receipt_id"] != row["receipt_id"].strip()
+            or row.get("canonical_check_execution_ids") not in ([execution], (execution,))
+            or not isinstance(selectors, (tuple, list)) or not selectors
+            or not all(isinstance(s, str) for s in selectors) or tuple(selectors) != _strings(selectors)
+            or row.get("selectors") != selectors
+            or type(sequence) is not int or sequence < 0 or row.get("admitted_seq", sequence) != sequence
+            or type(row.get("exit_code")) is not int or type(row.get("binding_stable")) is not bool):
+        return None
+    before = _native_check_binding_key(row, "binding")
+    after = _native_check_binding_key(row, "after_binding")
+    entities = _entities(row, "check", _namespace(row))
+    outcome = _canonical_check_outcome(row)
+    if (not before or not after or len(entities) > 1
+            or (row.get("binding_stable") and before != after)
+            or ("before_binding" in row and _native_check_binding_key(row, "before_binding") != before)
+            or row.get("canonical_outcome", outcome) != outcome):
+        return None
+    return _digest((
+        execution, row["receipt_id"], sequence, before, after, row["binding_stable"],
+        _check_identity(row), [e.as_dict() for e in entities], _dependency_fingerprint(row),
+        row.get("scope"), _strings(row.get("required_by")), row["exit_code"],
+        outcome, row.get("execution_complete"), bool(row.get("execution_stop")),
+        row.get("replay_green_injected") is True,
+    ))
+
+
+def _prior_check_predicate(predicate: object) -> bool:
+    # Binding debt is handled chronologically by the catalog reducer.
+    return predicate != "check.binding" and str(predicate).startswith("check.")
+
+
+def prior_check_resolutions(
+    current: Receipt, prior_unknowns: Sequence[UnknownRecord],
+) -> tuple[list[str], dict[str, dict[str, object]]]:
+    """Match the ordinary prior projection against this host observation."""
+    normalized = normalize_receipt(current)
+    matches: list[str] = []
+    resolution_scopes: dict[str, dict[str, object]] = {}
+    if (current.get("host_admitted") is True
+            and str(normalized.get("canonical_outcome", "")).upper() == "PASS"
+            and normalized.get("binding_stable") is True
+            and normalized.get("check_identity")):
+        check_identity = str(normalized["check_identity"])
+        subject = normalized.get("path") or normalized.get("target")
+        for unknown in prior_unknowns:
+            if not _prior_check_predicate(getattr(unknown, "predicate", "")):
+                continue
+            if str(getattr(unknown, "check_identity", "") or "") != check_identity:
+                continue
+            unknown_subject = getattr(unknown, "subject", None)
+            if subject not in (None, "") and unknown_subject is not None:
+                known_subject = {
+                    str(getattr(unknown_subject, "entity_id", "")),
+                    str(getattr(unknown_subject, "locator", "")),
+                }
+                if str(subject) not in known_subject:
+                    continue
+            unknown_id = str(getattr(unknown, "unknown_id", ""))
+            matches.append(unknown_id)
+            resolution_scopes[unknown_id] = {
+                "predicate": str(getattr(unknown, "predicate", "check.result")),
+                "check_identity": check_identity,
+                "revision": normalized.get("product_revision"),
+                "subject": subject,
+                "dependency_fingerprint": getattr(unknown, "dependency_fingerprint", None),
+                "supersedes_obsolete": True,
+            }
+    return matches, resolution_scopes
+
+
+def _competing_check(row: Receipt, change: CatalogChange, earlier: Sequence[UnknownRecord]) -> bool:
+    """Keep the original projection if an independent check can alternate across reads."""
+    # A live replay can already have removed the independent fact. Require
+    # an actual settlement here, not a proposed relation alone.
+    scopes = row.get("resolution_scopes")
+    if isinstance(scopes, Mapping):
+        for key in change.resolved_unknown_ids:
+            scope = scopes.get(key)
+            if isinstance(scope, Mapping) and _prior_check_predicate(scope.get("predicate")):
+                return True
+    # On a cold replay only earlier openings can be settled at this slot.
+    return bool(earlier and prior_check_resolutions(row, earlier)[0])
+
+
+def reconcile_aliased_bindings(
+    state: CatalogState, receipts: Sequence[Receipt],
+    native: Mapping[str, tuple[int, str | None, str | None]],
+) -> CatalogState:
+    """Fold only aliased native binding observations. Never move general catalog facts."""
+    if not native:
+        return state
+    ordered = []
+    for slot, row in enumerate(receipts):
+        execution = row.get("execution_id")
+        if not isinstance(execution, str) or execution not in native:
+            continue
+        order, owner_id, claim = native[execution]
+        if not claim or claim != native_binding_claim(row):
+            continue
+        refs = row.get("source_receipt_ids")
+        prefix = [owner_id, row["receipt_id"]] if owner_id else [row["receipt_id"]]
+        if isinstance(refs, list) and refs[:len(prefix)] == prefix:
+            ordered.append((order, slot, row))
+    ordered.sort(key=lambda entry: entry[0])
+    if not any(b[1] < a[1] for a, b in pairwise(ordered)):
+        return state
+    if any(_sequence(a[2], 0) >= _sequence(b[2], 0) for a, b in pairwise(ordered)):
+        return state
+
+    pending: list[UnknownRecord] = []
+    first: dict[str, UnknownRecord] = {}
+    invalid: set[str] = set()
+    opens: dict[str, set[str]] = {}
+    closes: dict[str, set[str]] = {}
+    evidence = {}
+    for _, _, row in ordered:
+        record = normalize_receipt(row)
+        sequence = _sequence(record, 0)
+        receipt_id = str(record["receipt_id"])
+        entities = _entities(record, "check", _namespace(record))
+        if record["binding_stable"] is False:
+            # The native binding draft depends only on the receipt and its subject.
+            for draft in _unknown_drafts(record, "check", entities, (), {}):
+                if draft.predicate != "check.binding" or not draft.native_check_binding:
+                    continue
+                item, pending = _upsert_unknown(pending, draft=draft, receipt_id=receipt_id, sequence=sequence)
+                key = item.unknown_id
+                # Unknown ID includes entity ID but can merge different generations.
+                if first.setdefault(key, item).subject != draft.subject:
+                    invalid.add(key)
+                opens.setdefault(key, set()).add(receipt_id)
+        else:
+            evidence[receipt_id] = (record, entities, sequence)
+            resolved = _resolved_native_check_bindings(pending, record, entities, sequence)
+            if resolved:
+                closes[receipt_id] = resolved
+                pending = [item for item in pending if item.unknown_id not in resolved]
+
+    # Every contributing opener and every existing resolution must have been
+    # covered by the same trusted inputs. Leave explicit or partial history alone.
+    results = {item.unknown_id: item for item in state.unknown_records if _prior_check_predicate(item.predicate)}
+    by_id = {str(row.get("receipt_id")): row for row in receipts}
+    earlier: list[UnknownRecord] = []
+    for change in state.change_records:
+        # Prior enrichment can come from any admitted PASS, even one that is
+        # ineligible to remeasure a native binding. Preserve the whole projection.
+        row = by_id.get(change.receipt_id)
+        if row is None or _competing_check(row, change, earlier):
+            return state
+        proof = evidence.get(change.receipt_id)
+        for key in change.unknown_ids:
+            if key in results:
+                earlier.append(results[key])
+            if key in opens:
+                if change.receipt_id not in opens[key]:
+                    invalid.add(key)
+                opens[key].discard(change.receipt_id)
+        for key in change.resolved_unknown_ids:
+            if key not in first:
+                continue
+            if (proof is None or key in _resolved_unknown_ids(proof[0])
+                    or key not in _resolved_native_check_bindings((first[key],), *proof)):
+                invalid.add(key)
+    covered = {key for key, missing in opens.items() if not missing} - invalid
+    if not covered:
+        return state
+    remaining = {item.unknown_id: item for item in pending if item.unknown_id in covered}
+    existing = {item.unknown_id: item for item in state.unknown_records}
+    for key, item in remaining.items():
+        if key not in existing or not set(item.receipt_refs).issubset(existing[key].receipt_refs):
+            covered.discard(key)
+    changes = []
+    for change in state.change_records:
+        ids = ((set(change.resolved_unknown_ids) - covered)
+               | (closes.get(change.receipt_id, set()) & covered))
+        if ids != set(change.resolved_unknown_ids):
+            reasons = [s for s in change.reason.split(";") if s not in {"check", "unknown_resolved"}]
+            if ids:
+                reasons.insert(0 if reasons == ["receipt_observed"] else len(reasons), "unknown_resolved")
+            change = replace(change, reason=";".join(reasons) or "check", resolved_unknown_ids=tuple(sorted(ids)))
+        changes.append(change)
+    unknowns = tuple(remaining[item.unknown_id] if item.unknown_id in covered else item
+                     for item in state.unknown_records if item.unknown_id not in covered or item.unknown_id in remaining)
+    return replace(state, change_records=tuple(changes), unknown_records=unknowns)
 
 
 def _resolution_scope_matches(item: UnknownRecord, record: Receipt) -> bool:
