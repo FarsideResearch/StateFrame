@@ -172,6 +172,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+If files change while a test runs, StateFrame can ask for another check. A stable automatic rerun on the same inputs can clear that warning even when the test still fails. The failure still needs a fix.
+
 When StateFrame reuses a passing test result, the receipt covers only the public tests requested. Other requirements can still block completion.
 
 Test summaries distinguish the original test suite from runs that may include tests added during the task. A failure still needs attention in either case.

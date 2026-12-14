@@ -63,7 +63,17 @@ def test_outer_helper_keeps_successful_policy_cleanup_after_collection_error(
         signal.signal(signal.SIGTERM, original_handler)
         sys.path[:] = original_path
 
-    assert packets == [{"error": "collection failed after cleanup"}, {"cleanup_ok": True}]
+    # The copytree double skips file callbacks, but the copy stage still completes once.
+    assert packets == [
+        {"progress": {"sequence": 1, "kind": "copy", "completed": 1}},
+        {"error": "collection failed after cleanup"},
+        {"cleanup_ok": True},
+    ]
+    # Python compares True, 1 and 1.0 as equal. The protocol distinguishes them.
+    progress = packets[0]["progress"]
+    assert type(progress["sequence"]) is int
+    assert type(progress["completed"]) is int
+    assert packets[-1]["cleanup_ok"] is True
     assert kills == [(child, expected_family, expected_launch_identity)]
 
 

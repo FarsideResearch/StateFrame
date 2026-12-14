@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.28 (2026-12-14)
+
+- Fixed a stale workspace change warning after an automatic test rerun. StateFrame now uses the original execution order to match the rerun with the earlier check. Test outcomes are unchanged.
+- Fixed completion records that could mark an unfinished run as accepted after it reached the response limit.
+
 ## 0.12.27 (2026-12-14)
 
 - Removed an incorrect completion signal from reused public test results. The receipt now distinguishes the requested tests from other declared tests.
