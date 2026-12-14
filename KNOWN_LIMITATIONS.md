@@ -48,6 +48,8 @@ If a generated check expects a result without support in the task or visible tes
 
 ## Tasks without a configured check
 
+Chat reports project tests as `UNVERIFIED` when the last retained task has no proof of a passing test run. It reports `UNKNOWN` if the evidence is missing or inconsistent. Neither status means that a test failed. A pass describes that earlier change only. It does not verify later edits.
+
 Acceptance receipts cover concrete requirements the host can verify, such as named files and quoted literals. Subjective items use a separately labelled model self-review. If the host cannot verify any item, the check remains `not_run`.
 
 Repeated instructions can occupy multiple entries in the 64-item checklist. If the run ends before the model reviews all entries, the summary identifies the outstanding items.

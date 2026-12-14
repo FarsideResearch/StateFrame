@@ -154,6 +154,8 @@ engine finished: SUBMITTED in 100.7s
 stateframe chat --profile r2hc3 --repo path/to/your-repo
 ```
 
+When you ask a follow-up in chat, StateFrame reports whether project tests passed on the last change kept in the session. A file check alone cannot establish that the tests passed.
+
 Runs save checkpoints by default, so an interrupted run resumes from where it stopped, with or without the shell. Runs with hooks, per-step models or `--edit-scope widen` resume by replaying the recorded exchanges instead of restoring a checkpoint. To skip checkpoints and their disk use, set `STATEFRAME_CHECKPOINT=off`; see [Checkpoint settings](#checkpoint-settings).
 
 ## Skills

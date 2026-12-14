@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.23 (2026-12-14)
+
+- Fixed a chat error that could tell the next task that project tests passed after StateFrame checked only the requested files. A passing test result must now match the change kept in the session.
+
 ## 0.12.22 (2026-12-13)
 
 - Apple silicon guests start faster by preparing Python library information at build time. Independent runs can use two guest slots when memory permits. Rebuild the matching Mac guest before using these changes.
