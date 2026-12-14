@@ -1,6 +1,7 @@
 """Unit tests for the impacted-suite receipt (original tests affected by a change)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -38,6 +39,11 @@ def _small_repo(root: Path) -> Path:
     _write(root / "tests" / "test_bad.py", "def test_bad():\n    assert False\n")
     _write(root / "tests" / "test_new.py", "def test_new():\n    assert 1 == 2\n")
     return root
+
+
+def _originals(root: Path) -> dict[str, str]:
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (root / "tests").glob("*.py")}
 
 
 def _prime(cache_dir: Path, seconds: float | None) -> None:
@@ -192,8 +198,9 @@ def test_eligibility_recorded_once_and_reused(tmp_path: Path, monkeypatch: pytes
 
     monkeypatch.setattr(kis, "save_state", counting_save)
 
-    first = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
-    second = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    expected = _originals(root)
+    first = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=expected)
+    second = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=expected)
 
     assert first is not None and first.startswith("Full original suite (3 files")
     assert second is not None and second.startswith("Full original suite (3 files")
@@ -215,7 +222,8 @@ def test_failing_original_tests_get_base_markers(tmp_path: Path) -> None:
     _prime(cache, 0.5)
     base = frozenset({"tests/test_ok.py::test_ok", "tests/test_bad.py::test_bad"})
 
-    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, base_pass_set=base)
+    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, base_pass_set=base,
+                                   original_tests=_originals(root))
 
     assert receipt is not None
     assert receipt.splitlines()[0] == (
@@ -243,7 +251,7 @@ def test_impacted_subset_header_counts_only_selected_files(tmp_path: Path, monke
     _prime(cache, None)
     _install_graph(monkeypatch, frozenset({"tests/test_ok.py"}))
 
-    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=_originals(root))
 
     assert receipt is not None
     assert receipt.splitlines()[0] == (
@@ -259,7 +267,7 @@ def test_no_impacted_tests_runs_nothing(tmp_path: Path, monkeypatch: pytest.Monk
     _install_graph(monkeypatch, frozenset())
     pytest_runs = _spy_pytest_runs(monkeypatch)
 
-    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=_originals(root))
 
     assert receipt is not None
     assert receipt.startswith("Impacted suite (0 of 3 original test files")
@@ -275,7 +283,7 @@ def test_graph_import_failure_falls_back_to_all_tests_approximate(
     _prime(cache, None)
     monkeypatch.setitem(sys.modules, "kernel_import_graph", None)  # import raises ImportError
 
-    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    receipt = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=_originals(root))
 
     assert receipt is not None
     assert receipt.splitlines()[0] == (
@@ -386,3 +394,138 @@ def test_no_original_tests_returns_none(tmp_path: Path) -> None:
     _write(tmp_path / "tests" / "_witness" / "test_w.py", "def test_w():\n    pass\n")
 
     assert kis.impacted_receipt(tmp_path, sys.executable, _TOUCHED, cache_dir=tmp_path / "cache") is None
+
+
+def test_suite_origin_depends_on_checked_files_not_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _small_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    expected = _originals(root)
+    _write(root / "tests/test_original.py", "def test_later():\n    assert 3 == 4\n")
+    calls = _spy_pytest_runs(monkeypatch)
+
+    def receipt(inventory: dict[str, str] | None) -> str:
+        text = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=inventory)
+        assert text is not None
+        return text
+
+    mixed = receipt(expected)
+    assert mixed.startswith("Full test suite (4 files; harness witnesses set aside): 1 passed, 3 failed, 0 errors.")
+    assert "FAILED tests/test_original.py::test_later" in mixed
+    assert "repository's own tests" not in mixed
+    assert receipt(expected) == receipt(None) == receipt({}) == kis._as_cached_receipt(mixed)
+    fully_pinned = receipt(_originals(root))
+    assert fully_pinned.startswith("Full original suite (4 files")
+    assert fully_pinned.endswith(kis._FOOTER)
+    assert fully_pinned.splitlines()[1:-1] == mixed.splitlines()[1:-1]
+    assert len(calls) == 1
+
+    from kernel_original_tests import ORIGINAL_TESTS_CHANGED
+
+    _write(root / "tests/test_bad.py", "def test_bad():\n    pass\n")
+    assert receipt(expected).startswith(ORIGINAL_TESTS_CHANGED)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_suite_origin_counts_all_files_even_for_subsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: bool
+) -> None:
+    root = _small_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    _prime(cache, None)
+    expected = _originals(root)
+    _write(root / "tests/user_test.py", "def test_extra():\n    pass\n")
+    targets = frozenset({"tests/test_ok.py"}) if selected else frozenset()
+    _install_graph(monkeypatch, targets)
+    text = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=expected)
+
+    assert text is not None
+    assert text.startswith(f"Impacted suite ({len(targets)} of 4 test files import ")
+    assert text.endswith("1 passed, 0 failed, 0 errors." if selected else "nothing to run.")
+
+
+def test_suite_origin_never_rewrites_failure_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _small_repo(tmp_path / "repo")
+    failure = f"FAILED tests/test_bad.py::test_bad - {kis._FOOTER}"
+    output = f"{failure}\n1 failed in 0.01s\n"
+    fake = subprocess.CompletedProcess(["pytest"], 1, output, "")
+    monkeypatch.setattr(kis, "_run_pytest", lambda *args: fake)
+    text = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=tmp_path / "cache")
+
+    assert text is not None
+    assert text.splitlines()[1] == failure
+    assert text.count(kis._FOOTER) == 1
+
+
+def test_suite_origin_survives_a_capped_legacy_cache_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _small_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    failures = [f"FAILED tests/test_bad.py::test_bad[{i}] - ".ljust(186, "x") for i in range(7)]
+    output = "\n".join([*failures, "7 failed in 0.01s"])
+    fake = subprocess.CompletedProcess(["pytest"], 1, output, "")
+    monkeypatch.setattr(kis, "_run_pytest", lambda *args: fake)
+    known = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache, original_tests=_originals(root))
+    assert known is not None and kis._as_cached_receipt(known).endswith("...")
+
+    current = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    assert current is not None and len(current) <= 1500
+    assert current.splitlines()[1:-1] == failures
+    assert "repository's own tests" not in current
+    assert current.endswith("Resolve these failures before relying on a green visible check.")
+
+
+def test_neutral_receipt_is_relabelled_before_caching_display_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kernel_wire_delivery import carried_pending, reset_carry
+
+    root = _small_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    failures = [f"FAILED tests/test_bad.py::test_bad[{i}] - ".ljust(200, "x") for i in range(7)]
+    failures[-1] = failures[-1][:193]
+    # Double-quiet pytest can list failures without a final count line or host footer.
+    fake = subprocess.CompletedProcess([sys.executable, "-m", "pytest"], 1, "\n".join(failures), "")
+    monkeypatch.setattr(kis, "_run_pytest", lambda *args: fake)
+    fresh = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    cached = kis.impacted_receipt(root, sys.executable, _TOUCHED, cache_dir=cache)
+    assert fresh is not None and cached is not None
+    assert cached.endswith("...") and len(cached) == 1500
+    assert cached == kis._as_cached_receipt(fresh)
+
+    reset_carry()
+    try:
+        assert kis.carry_receipt(fresh) == kis.carry_receipt(cached) == fresh
+        assert carried_pending() == (("impacted_suite_receipt", fresh),)
+    finally:
+        reset_carry()
+
+
+def test_fallback_receipt_is_neutral_only_at_display() -> None:
+    from kernel_wire_delivery import carried_pending, reset_carry
+
+    failure = f"ERROR tests/test_bad.py - {kis._FOOTER}"
+    source = (
+        "Original suite rerun (tests/, host witnesses set aside, no -x): 0 passed, 0 failed, 1 errors.\n"
+        f"{failure}\n{kis._FOOTER}"
+    )
+    reset_carry()
+    try:
+        shown = kis.carry_receipt(source)
+        assert shown.startswith("Test suite rerun (")
+        assert shown.splitlines()[1] == failure
+        assert shown.endswith("Resolve these failures before relying on a green visible check.")
+        assert kis.carry_receipt(source) == shown
+        assert carried_pending() == (("impacted_suite_receipt", shown),)
+    finally:
+        reset_carry()
+
+
+def test_fallback_display_requires_the_exact_host_header() -> None:
+    from kernel_wire_delivery import reset_carry
+
+    diagnostic = f"Original suite rerun (example)\n{kis._FOOTER}"
+    reset_carry()
+    try:
+        assert kis.carry_receipt(diagnostic) == diagnostic
+    finally:
+        reset_carry()

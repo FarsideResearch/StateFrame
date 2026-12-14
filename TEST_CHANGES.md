@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The request fixtures used 0.12.24. | Compare all ten requests against signed 0.12.25. | Preserve request identity on the adjacent release. |
+| Test summary provenance | Some impacted-suite cases assumed an original suite without providing an inventory. | Supply the original inventory and cover mixed, missing and cached inventories, bounded output and directory reruns. | Retain the original assertions and verify that display changes preserve failures and cache delivery. |
 | Adjacent release | The request fixtures used 0.12.23. | Compare all ten requests against signed 0.12.24. | Preserve request identity on the adjacent release. |
 | Additional editable files | A newly admitted path changed the original scope record. | Compare the displayed paths, original grant and retained evidence before and after a change. | Let an authorized edit complete and keep refusing changes to the original grant. |
 | Adjacent release | The request fixtures used 0.12.22. | Compare all ten requests against signed 0.12.23. | Preserve request identity on the adjacent release. |

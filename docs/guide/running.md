@@ -458,6 +458,10 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 `STATEFRAME_SHARED_CHECK_CACHE` (`on` or `off`, engine default `off`; set it in the shell you start StateFrame from, or in a custom profile) lets the check run after each edit and the check run at closure share one cache of proofs keyed by the check's exact instance (snapshot, check, selection, fixture and environment). With it on, a proof that one path ran is reused by the other when the key matches, and the run journal still records each check under its own event kind. The shipped profile sets it to `off`, so the default bytes and check runs are unchanged. With `on`, an identical check is reused rather than run again, so the check runs a session performs can differ from the default.
 
+### Reading test summaries
+
+A summary for affected tests identifies the suite as original only when the initial inventory covers the discovered test files. A directory rerun can pick up additional tests, so its summary uses a neutral label. Cached results use the same rule. The selected checks, failure details and test protections stay in force.
+
 ### Closing check: requirement recheck
 
 `STATEFRAME_FIRST_GREEN_DISCLOSURE_WIRE` defaults off. Set it to `on` in the shell, a custom profile, or the [TOML configuration](configuration.md) to carry each new first-green disclosure on the next solver request. It requires the first-green disclosure policy, which is enabled in the shipped profile. The journal records `first_green_disclosure_delivered` when the submitted request contains the complete disclosure and `content_delivery_missed` if it is absent.
