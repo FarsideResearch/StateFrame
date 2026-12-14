@@ -44,6 +44,7 @@ from kernel_measurement import (
 from kernel_tool_reply import Outcome, tool_reply
 from kernel_v30_token_contracts import install_telemetry_patch, sanitize_final_advice
 from kernel_pilot import ACTIVE_PARENT, ACTIVE_RUNTIME, ActionJournal, ParentMeter
+from kernel_edit_affordance import frame_edit_contract
 from kernel_sidekick import Sidekick
 import kernel_host_authorship as _host_authorship
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
@@ -18030,7 +18031,7 @@ class StateFrameRuntime:
             episode=self.host_repair_episode,
             public_suite=bounded_receipts,
             repair_checks=bounded_receipts,
-            edit_scope=self.edit_contract,
+            edit_scope=frame_edit_contract(self),
             task_row=getattr(self.owner, "task_row", None),
         )
         audit = packet.get("validity_audit") if isinstance(packet, Mapping) else None
@@ -19528,7 +19529,7 @@ class StateFrameRuntime:
             if closure is not None and isinstance(frame.get("budget"), Mapping):
                 frame["budget"] = {**frame["budget"], "closure": closure}
             from kernel_edit_affordance import apply_frame
-            apply_frame(frame, self.edit_contract, path,
+            apply_frame(frame, frame_edit_contract(self), path,
                         authority=self.edit_contract is not None)
         if getattr(self, "bound_edit_target", None) is not None:
             frame["target_ref"] = copy.deepcopy(self.bound_edit_target)
@@ -21298,7 +21299,7 @@ class StateFrameRuntime:
         host_facts_on = getattr(self, "stateframe_host_facts_mode", "off") == "on"
         if host_facts_on:
             from kernel_host_facts import build_current_state, permission_projection
-            permissions = permission_projection(tools, edit_contract=self.edit_contract)
+            permissions = permission_projection(tools, edit_contract=frame_edit_contract(self))
             state = build_current_state(
                 working_view_frame,
                 facts=working_view_frame.get("host_facts"),
@@ -22530,7 +22531,7 @@ class StateFrameRuntime:
         if host_facts_on:
             from kernel_host_facts import build_current_state, permission_projection, render_current_state
             if getattr(self, "_host_facts_state", None) is None:
-                permissions = permission_projection(tools, edit_contract=self.edit_contract)
+                permissions = permission_projection(tools, edit_contract=frame_edit_contract(self))
                 self._host_facts_state = build_current_state(
                     frame,
                     facts=frame.get("host_facts"),
@@ -24524,7 +24525,7 @@ class StateFrameRuntime:
                                            journal_exposure_manifest, permission_projection,
                                            render_current_state)
             if getattr(self, "_host_facts_state", None) is None:
-                permissions = permission_projection(tools, edit_contract=self.edit_contract)
+                permissions = permission_projection(tools, edit_contract=frame_edit_contract(self))
                 self._host_facts_state = build_current_state(
                     frame, facts=frame.get("host_facts"),
                     revision=self._host_facts_revision,

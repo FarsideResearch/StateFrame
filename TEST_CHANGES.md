@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The request fixtures used 0.12.23. | Compare all ten requests against signed 0.12.24. | Preserve request identity on the adjacent release. |
+| Additional editable files | A newly admitted path changed the original scope record. | Compare the displayed paths, original grant and retained evidence before and after a change. | Let an authorized edit complete and keep refusing changes to the original grant. |
 | Adjacent release | The request fixtures used 0.12.22. | Compare all ten requests against signed 0.12.23. | Preserve request identity on the adjacent release. |
 | Chat task scope | A prior result could create unrelated requirements on a follow-up. | Check the actual request, acceptance receipts, file selection and edit restrictions with and without retained files. | Keep session context available without counting it as new work. |
 | Adjacent release | The request fixtures used 0.12.21. | Compare all ten requests against signed 0.12.22. | Preserve request identity on the adjacent release. |

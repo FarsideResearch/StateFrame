@@ -4761,7 +4761,8 @@ def _declared_path_values(runtime: object, target: str | None) -> list[object]:
     values: list[object] = []
     if target:
         values.append(target)
-    contract = getattr(runtime, "edit_contract", None)
+    from kernel_edit_affordance import frame_edit_contract
+    contract = frame_edit_contract(runtime)
     if isinstance(contract, Mapping):
         authority = contract.get("edit_authority")
         for scope in (authority, contract):

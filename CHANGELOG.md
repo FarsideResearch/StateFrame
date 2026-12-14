@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.25 (2026-12-14)
+
+- Fixed a run stopping with `ContextScopeError` after StateFrame admitted an existing file for editing. This affected file discovery and runs using `--edit-scope widen`. The permission rules are unchanged.
+
 ## 0.12.24 (2026-12-14)
 
 - Fixed repeated reviews in chat when StateFrame treated its own session record as new work. File names and check results stay available to the model without becoming requirements.
