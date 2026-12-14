@@ -10166,8 +10166,9 @@ class StateFrameRuntime:
                 else:
                     self.continuation.revalidate_from_green_receipt(
                         _test_receipt_id, _effect_id,
-                        selectors=(tuple(selectors) if expected_selectors is not None else None),
+                        selectors=tuple(selectors),
                         intention_id=expected_intention_id,
+                        edit_receipt=edit_receipt,
                     )
             if getattr(self, "stateframe_tokenlab_host_result_guard_mode", "off") == "on":
                 from kernel_tokenlab_host_result_guard import remember_delivery
@@ -10422,6 +10423,7 @@ class StateFrameRuntime:
             str(pending["test_receipt_id"]), effect_id,
             selectors=tuple(pending.get("selectors", ())),
             intention_id=pending.get("intention_id"),
+            edit_receipt=pending.get("edit_receipt"),
         )
         if refreshed:
             self._auto_verify_deferred_edit = None

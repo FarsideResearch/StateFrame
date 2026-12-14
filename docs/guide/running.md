@@ -460,6 +460,10 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 ### Reading test summaries
 
+Suppose you fix a discount calculation in [`shop/pricing.py`](../../examples/discount_bug/shop/pricing.py) and then change how the total rounds. Both edits request `tests/test_pricing.py`. The check queued by the first edit can run after both changes and pass. The test summary can show that pass while StateFrame still needs evidence for the rounding edit.
+
+If StateFrame still reports stale evidence after the edits settle, request the required tests again. StateFrame can update the evidence when it matches a passing check to the current edit, the requested tests and the unchanged workspace. Other requirements can still block completion.
+
 A workspace change during a test run leaves an open question about which code the test measured. A later automatic run can answer that question if the same tests ran against the resulting workspace without further changes. A stable failure still blocks completion when the test is required. Check the failing assertion before submitting.
 
 If you request the same public tests again without changing the candidate, StateFrame can reuse their passing results. The receipt may list other public tests outside your request. That list describes what you asked to run. A separate requirement check can still fail, even if every public test passed.

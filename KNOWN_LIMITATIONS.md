@@ -50,6 +50,10 @@ If a generated check expects a result without support in the task or visible tes
 
 Chat passes the current file changes and the last retained result to the model. It can use file names to locate previous work. It does not carry forward a transcript of your requests. Repeat any earlier instructions that still apply. Text you paste into a new request counts as part of that request, even if it looks like a session record.
 
+## Checks queued by an earlier edit
+
+A passing result can leave the current edit waiting for verification if StateFrame cannot match the receipt to a single test run for that edit. This can happen when edits overlap and the test setup changes. A fresh check may be necessary and uses the remaining test budget.
+
 ## Changes during a test run
 
 A rerun can clear a workspace change warning only when StateFrame can match the test selection and the state left by the earlier run. If the order is ambiguous or another check also needs that result, the warning can remain. Run the affected tests again after edits settle.

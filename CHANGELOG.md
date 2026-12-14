@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.29 (2026-12-14)
+
+- Fixed a case where StateFrame still treated evidence as stale after automatic tests passed. It now matches the test receipt to the recorded run even when they use different IDs, and checks which edit requested the tests.
+
 ## 0.12.28 (2026-12-14)
 
 - Fixed a stale workspace change warning after an automatic test rerun. StateFrame now uses the original execution order to match the rerun with the earlier check. Test outcomes are unchanged.

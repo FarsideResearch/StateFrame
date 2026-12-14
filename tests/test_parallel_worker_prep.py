@@ -49,34 +49,19 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.27"
-_OFF_RELEASE_COMMIT = "65b17f3e5b9e62070f60b4aaf93114c7b82d9743"  # StateFrame 0.12.27
+_OFF_RELEASE_VERSION = "0.12.28"
+_OFF_RELEASE_COMMIT = "284fbfa5ae2b4b036b496624db0ff2599474f3bd"  # StateFrame 0.12.28
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_65b17f3e"
+_OFF_WIRE_FIXTURE = "off_wire_main_284fbfa5"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
 # list whenever the pin moves to a newer release.
 _INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
-    # 9fde0d34 settles the automatic rerun. The original failed revalidation
-    # remains visible and no other bytes of the released request may change.
-    ("9fde0d34:binding", re.compile(re.escape(
-        b'{"role": "user", "content": "[OPEN UNKNOWNS] host-owned; only a host receipt '
-        b'(read/grep/test result) closes a row, never a claim. CRITICAL rows block done.'
-        rb'\n- CRITICAL check.binding `-`: unstable_binding -> REFRESH: read -"}, ')), b""),
-    ("9fde0d34:rerun", re.compile(re.escape(
-        rb' or run_tests(target=\"check:8fc0b09770534b5f290dbbb5\")')), b""),
-    ("9fde0d34:refusal", re.compile(re.escape(
-        b"code=CATALOG_UNKNOWN; stale item=continuation binding/dependencies; "
-        b"available refresh action=read the current public check")),
-     b"code=STALE_EVIDENCE; stale item=tests/test_pricing.py; available refresh action=read tests/test_pricing.py"),
-    # On the following verified turn the extra catalog reminder is absent.
-    ("9fde0d34:settled", re.compile(re.escape(
-        b'{"role": "user", "content": "[host] Available now: edit() or str_replace() or read() '
-        rb'or run_tests(target=\"tests/test_pricing.py\") or read_check_receipt() or done().\n'
-        b'[host] Calling done now captures and submits the current candidate, then ends the run. '
-        b'Readiness, certification, evidence currency, open items, counterexamples, coverage, '
-        b'and catalog status are recorded as labels for the grader."}, ') + rb'(?=\{"role": "assistant",)'), b""),
+    # The paired host observation refreshed this check. Drop only its stale refusal.
+    ("1c8c085e:receipt", re.compile(re.escape(
+        rb"\n\n[STATEFRAME compact refusal]\ncode=STALE_EVIDENCE; stale item=tests/test_pricing.py; "
+        rb"available refresh action=read tests/test_pricing.py\n[/STATEFRAME compact refusal]")), b""),
 )
 
 

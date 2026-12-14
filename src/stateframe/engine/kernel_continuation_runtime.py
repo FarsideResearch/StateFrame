@@ -1605,48 +1605,68 @@ class LiveContinuation:
     def revalidate_from_green_receipt(
             self, receipt_ref: str, effect_id: str | None, *,
             selectors: tuple[str, ...] | None = None,
-            intention_id: str | None = None) -> bool:
+            intention_id: str | None = None,
+            edit_receipt: Mapping[str, object] | None = None) -> bool:
         """Refresh the active intention only from a settled current green receipt."""
         if getattr(self.runtime, "stateframe_green_revalidate_mode", "off") != "on":
             return False
-        from kernel_green_revalidate import effect_is_settled, trusted_current_receipt
+        from kernel_green_revalidate import (
+            effect_is_settled,
+            matching_edit_trigger,
+            receipt_pair,
+            trusted_current_receipt,
+        )
         if not effect_is_settled(self.runtime, effect_id):
             self.journal.emit("continuation_green_revalidation_rejected",
                               producer="kernel_green_revalidate", receipt_ref=receipt_ref,
                               effect_id=effect_id, reason="effect_not_settled", dispatch=False)
             return False
-        selected = trusted_current_receipt(self.runtime, receipt_ref)
-        identity = self.engine.state.active_id
-        if selected is None or identity is None:
+        pair = receipt_pair(self.runtime, receipt_ref)
+        selected = trusted_current_receipt(self.runtime, pair[0]) if pair else None
+        state = self.engine.state
+        identity = state.active_id
+        if selected is None or pair is None or identity is None:
             self.journal.emit("continuation_green_revalidation_rejected",
                               producer="kernel_green_revalidate", receipt_ref=receipt_ref,
                               effect_id=effect_id, reason="receipt_not_current_trusted_green",
                               dispatch=False)
             return False
         verdict, receipt = selected
-        if selectors is not None or intention_id is not None:
-            test_receipts = getattr(self.runtime, "test_receipts", ())
-            evidence = next((item for item in reversed(test_receipts)
-                             if isinstance(item, dict)
-                             and str(item.get("receipt_id", item.get("event_id", "")))
-                             == receipt.receipt_id), None)
-            same_selectors = (selectors is None
-                              or tuple(str(item) for item in evidence.get("selectors", ()))
-                              == tuple(selectors)) if isinstance(evidence, dict) else False
-            same_effect = (isinstance(evidence, dict)
-                           and evidence.get("continuation_effect_id") == effect_id)
-            same_intention = (intention_id is None
-                              or (isinstance(evidence, dict)
-                                  and evidence.get("continuation_id") == intention_id))
-            if not (same_selectors and same_effect and same_intention):
-                self.journal.emit(
-                    "continuation_green_revalidation_rejected",
-                    producer="kernel_green_revalidate", receipt_ref=receipt.receipt_id,
-                    effect_id=effect_id, reason="receipt_pair_mismatch",
-                    selectors=list(selectors or ()), intention_id=intention_id,
-                    dispatch=False)
-                return False
-        current = self.runtime.binding()
+        _, row = pair
+        effect = state.effects.get(effect_id)
+        try:
+            current = self.runtime.binding()
+            evidence = self.engine._evidence
+            event = evidence.event(receipt.receipt_id, "test_subprocess_completed")
+            if ((receipt_ref != receipt.receipt_id and receipt_ref in evidence.events)
+                    or (edit_receipt is not None and not matching_edit_trigger(
+                        edit_receipt, evidence.receipts, event))):
+                event = None
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            current = event = None
+        # A wire ID is a locator only. Bind the producer's copied row and
+        # the durable host event to the same execution before revalidation.
+        if (effect is None or effect.status != "applied" or effect.intention_id != identity
+                or (intention_id is not None and intention_id != identity)
+                or (selectors is not None and tuple(selectors) != receipt.selectors)
+                or event is None or event.get("event_id") != receipt.receipt_id
+                or event.get("sequence") != receipt.sequence or receipt.sequence <= effect.intent_sequence
+                or event.get("continuation_id") != identity
+                or event.get("continuation_effect_id") != effect_id
+                or not effect.dispatch_ref or event.get("continuation_dispatch_ref") != effect.dispatch_ref
+                or event.get("selectors") != list(receipt.selectors)
+                or current != receipt.binding or event.get("binding") != current
+                or event.get("after_binding") != current
+                or any(row.get(key) != event.get(key) for key in (
+                    "sequence", "run_id", "producer", "binding", "after_binding", "binding_stable",
+                    "exit_code", "selectors", "selector_scope", "continuation_id",
+                    "continuation_effect_id", "continuation_dispatch_ref"))):
+            self.journal.emit(
+                "continuation_green_revalidation_rejected",
+                producer="kernel_green_revalidate", receipt_ref=receipt.receipt_id,
+                effect_id=effect_id, reason="receipt_pair_mismatch",
+                selectors=list(selectors or ()), intention_id=intention_id, dispatch=False)
+            return False
         try:
             self.engine.apply("revalidate", intention_id=identity,
                               receipt_ref=receipt.receipt_id, current_binding=current,
