@@ -118,8 +118,9 @@ def _editable_values(runtime: object) -> list[object]:
         widened = task_row.get(WIDENED_PATHS_KEY, ())
         return list(_path_values(widened))
     values: list[object] = [getattr(runtime, "target", None)]
+    from kernel_edit_affordance import frame_edit_contract
     holders: list[object] = [
-        getattr(runtime, "edit_contract", None),
+        frame_edit_contract(runtime),
         getattr(owner, "edit_contract", None),
         getattr(owner, "task_row", None),
     ]

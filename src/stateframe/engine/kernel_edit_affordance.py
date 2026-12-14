@@ -53,6 +53,25 @@ def _widened_paths(row: object) -> list[str]:
     return [str(path).replace('\\', '/').lstrip('./') for path in raw if str(path).strip()]
 
 
+def frame_edit_contract(runtime: object):
+    """Render host admissions without changing the contract bound to the run."""
+    scope = getattr(runtime, "edit_contract", None)
+    widened = getattr(runtime, "_frame_widened_paths", ())
+    if not widened or not isinstance(scope, dict):
+        return scope
+    authority = scope.get("edit_authority")
+    if not isinstance(authority, dict) or authority.get("editable_all"):
+        return scope
+    listed = authority.get("editable_paths")
+    if not isinstance(listed, list):
+        return scope
+    paths = list(listed)
+    for path in widened:
+        if path not in paths:
+            paths.append(path)
+    return {**scope, "edit_authority": {**authority, "editable_paths": paths}}
+
+
 def _discovery_scope(holder: object, row: object) -> bool:
     return ((isinstance(holder, Mapping) and holder.get('scope_source') == 'discovery')
             or (isinstance(row, Mapping) and row.get('scope_source') == 'discovery'))

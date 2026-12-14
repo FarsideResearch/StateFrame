@@ -174,9 +174,9 @@ def source_delivery_identity(value: Mapping[str, object]) -> dict[str, object] |
 
 def editable_read_paths(runtime: object) -> set[str]:
     """Use edit authority, not readable closure dependencies, for read priority."""
-    contract = getattr(runtime, "edit_contract", None)
+    from kernel_edit_affordance import frame_edit_contract, resolve_editable_paths
+    contract = frame_edit_contract(runtime)
     authority = contract.get("edit_authority") if isinstance(contract, Mapping) else None
-    from kernel_edit_affordance import resolve_editable_paths
     owner = getattr(runtime, "owner", None)
     paths = (resolve_editable_paths(authority, getattr(owner, "task_row", None))
              if isinstance(authority, Mapping) else None)

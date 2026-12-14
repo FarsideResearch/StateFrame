@@ -11524,14 +11524,10 @@ def work(d, *, resume=None):
                 # The parent identity and the EditAuthority the frame renders follow the scope.
                 from kernel_green_lock import admit_widened_editable_path
                 admit_widened_editable_path(measurement, relative)
-                for _contract in (_edit_contract, getattr(measurement, "edit_contract", None)):
-                    _authority = (_contract.get("edit_authority")
-                                  if isinstance(_contract, dict) else None)
-                    _listed = (_authority.get("editable_paths")
-                               if isinstance(_authority, dict) else None)
-                    if (isinstance(_listed, list) and not _authority.get("editable_all")
-                            and relative not in _listed):
-                        _listed.append(relative)
+                # The bound grant is immutable. Only this successful host admission
+                # contributes a path to the frame, never a task or model-supplied list.
+                measurement._frame_widened_paths = (
+                    *getattr(measurement, "_frame_widened_paths", ()), relative)
                 _scope_widen_notes.append(note)
             return note
 
