@@ -158,6 +158,9 @@ RANDOM_CALL_ALLOWLIST = {
             2, "Names a standalone trigger fallback and private launch; live triggers bind to call IDs."
         ),
     },
+    "src/stateframe/engine/kernel_mutate_macos_broker.py": {
+        "os.urandom": (1, "Identifies a local denial probe during qualification, outside model requests."),
+    },
     "src/stateframe/engine/kernel_mutate_qualify.py": {
         "uuid.uuid4": (2, "Names a self-test launch and atomic qualification file outside requests."),
     },

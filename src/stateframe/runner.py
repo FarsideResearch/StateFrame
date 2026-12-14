@@ -6560,10 +6560,54 @@ def _sigterm_as_interrupt():
         raise SystemExit(130)
 
 
+def _verified_checkpoint_prefix(run_dir: Path, checkpoint: object, tape: int, replayed: int) -> int:
+    """Only credit a restored prefix after strict replay verified the tail and any pending request."""
+    if not isinstance(checkpoint, dict) or not checkpoint.get("dir") or checkpoint.get("status") == "skipped":
+        return 0
+    prefix = checkpoint.get("sends")
+    tail = checkpoint.get("tail")
+    if (type(prefix) is not int or prefix <= 0 or type(tail) is not int or tail != replayed
+            or prefix + replayed != tape):
+        return 0
+    pending = checkpoint.get("pending")
+    expected = tape
+    if pending is not None:
+        from .replay_tape import TapeError, pending_records
+
+        if not isinstance(pending, dict):
+            return 0
+        try:
+            records = pending_records(pending)
+        except TapeError:
+            return 0
+        # The child verifies a witness round only after its final in-flight send.
+        for record in records:
+            expected += 1
+            if type(record.get("send")) is not int or record["send"] != expected or "following" in record:
+                return 0
+    try:
+        with (run_dir / "engine.log").open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.startswith(LOG_PREFIX):
+                    continue
+                try:
+                    event = json.loads(line[len(LOG_PREFIX):])
+                except ValueError:
+                    continue
+                if (isinstance(event, dict) and event.get("kind") == "checkpoint_verified"
+                        and type(event.get("send")) is int and event["send"] == expected
+                        and type(event.get("replayed")) is int and event["replayed"] == replayed):
+                    return prefix
+    except (OSError, UnicodeError):
+        pass
+    return 0
+
+
 def _resume_record(run_dir: Path, resume: dict, summary: dict) -> dict[str, object]:
     """What this resume actually did: how much of the recorded run it replayed, and whether faithfully."""
     tape = len(resume.get("tape") or [])
-    replayed = int(summary.get("replayed_sends") or 0)
+    replayed = summary.get("replayed_sends", 0)
+    valid_count = type(replayed) is int and replayed >= 0
     divergence = None
     path = run_dir / "resume-divergence.json"
     if path.is_file():
@@ -6571,10 +6615,11 @@ def _resume_record(run_dir: Path, resume: dict, summary: dict) -> dict[str, obje
             divergence = json.loads(path.read_text())
         except (OSError, ValueError):
             divergence = {"error": "resume-divergence.json unreadable"}
+    restored = _verified_checkpoint_prefix(run_dir, resume.get("checkpoint"), tape, replayed) if valid_count else 0
     return {"attempt": resume.get("attempt"), "previous_attempt": resume.get("previous_attempt"),
-            "recorded_exchanges": tape, "replayed": replayed,
-            # Faithful = every recorded exchange was replayed against a byte-matching rebuilt request.
-            "faithful": divergence is None and replayed == tape,
+            "recorded_exchanges": tape, "replayed": replayed if valid_count else 0,
+            **({"restored_exchanges": restored} if restored else {}),
+            "faithful": valid_count and divergence is None and restored + replayed == tape,
             "went_live_at_recorded_exchange": None if divergence is None else divergence.get("tape_position"),
             "divergence": divergence, "model_swap": resume.get("model_swap")}
 

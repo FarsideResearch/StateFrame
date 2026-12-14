@@ -8,6 +8,86 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
+@pytest.mark.parametrize("event,tail,verified", [
+    (None, 1, False), ({"kind": "replay_done", "send": 5, "replayed": 1}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 4, "replayed": 1}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 0}, 1, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 1}, 0, False),
+    ({"kind": "checkpoint_verified", "send": 5, "replayed": 1}, 1, True),
+])
+def test_resume_credits_only_verified_checkpoint_prefix(tmp_path, event, tail, verified):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": tail}
+    resume = {"tape": [1, 2, 3, 4, 5], "checkpoint": checkpoint}
+    if event:
+        (tmp_path / "engine.log").write_text("[sf] {\n" + runner.LOG_PREFIX + json.dumps(event) + "\n")
+    summary = {"replayed_sends": 1}
+    receipt = runner._resume_record(tmp_path, resume, summary)
+    assert receipt["faithful"] is verified
+    assert receipt.get("restored_exchanges", 0) == (4 if verified else 0)
+    assert receipt["recorded_exchanges"] == 5 and receipt["replayed"] == 1
+    checkpoint["status"] = "skipped"
+    assert not runner._resume_record(tmp_path, resume, summary)["faithful"]
+    assert runner._resume_record(tmp_path, resume, {"replayed_sends": 5})["faithful"]
+
+
+def test_checkpoint_pending_verification_and_divergence(tmp_path):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": 0, "pending": {"send": 5}}
+    resume = {"tape": [1, 2, 3, 4], "checkpoint": checkpoint}
+    assert not runner._resume_record(tmp_path, resume, {})["faithful"]
+    event = {"kind": "checkpoint_verified", "send": 5, "replayed": 0}
+    (tmp_path / "engine.log").write_text(runner.LOG_PREFIX + json.dumps(event) + "\n")
+    assert runner._resume_record(tmp_path, resume, {})["faithful"]
+    (tmp_path / "resume-divergence.json").write_text('{"tape_position": 5}')
+    assert not runner._resume_record(tmp_path, resume, {})["faithful"]
+
+
+@pytest.mark.parametrize("marker,verified", [(6, False), (7, True), (8, False)])
+def test_checkpoint_pending_round_requires_final_send(tmp_path, marker, verified):
+    from stateframe import replay_tape, runner
+
+    pending = replay_tape.pending_batch([{"send": 6}, {"send": 7}])
+    checkpoint = {"dir": "saved", "sends": 4, "tail": 1, "pending": pending}
+    resume = {"tape": [1, 2, 3, 4, 5], "checkpoint": checkpoint}
+    event = {"kind": "checkpoint_verified", "send": marker, "replayed": 1}
+    (tmp_path / "engine.log").write_text(runner.LOG_PREFIX + json.dumps(event) + "\n")
+    receipt = runner._resume_record(tmp_path, resume, {"replayed_sends": 1})
+    assert receipt["faithful"] is verified
+    assert receipt.get("restored_exchanges", 0) == (4 if verified else 0)
+    assert receipt["recorded_exchanges"] == 5 and receipt["replayed"] == 1
+
+
+@pytest.mark.parametrize("pending,marker", [
+    ([], 5), ({}, None), ({"send": True}, 1), ({"send": 6.0}, 6), ({"send": 6}, 6.0),
+    ({"send": 7}, 7), ({"send": 6, "following": {}}, 6), ({"send": 6, "following": [None]}, 6),
+    ({"send": 6, "following": [{"send": 6}]}, 6), ({"send": 6, "following": [{"send": 8}]}, 8),
+    ({"send": 7, "following": [{"send": 6}]}, 6),
+    ({"send": 6, "following": [{"send": 7, "following": [{"send": 8}]}]}, 7),
+])
+def test_checkpoint_rejects_invalid_pending_sequence(tmp_path, pending, marker):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": 1, "pending": pending}
+    event = {"kind": "checkpoint_verified", "send": marker, "replayed": 1}
+    (tmp_path / "engine.log").write_text(runner.LOG_PREFIX + json.dumps(event) + "\n")
+    assert runner._verified_checkpoint_prefix(tmp_path, checkpoint, 5, 1) == 0
+
+
+@pytest.mark.parametrize("tail,count,marker", [(True, 1, 1), (1, True, 1), (1, 1, True)])
+def test_checkpoint_rejects_boolean_counts(tmp_path, tail, count, marker):
+    from stateframe import runner
+
+    checkpoint = {"dir": "saved", "sends": 4, "tail": tail}
+    resume = {"tape": [1, 2, 3, 4, 5], "checkpoint": checkpoint}
+    event = {"kind": "checkpoint_verified", "send": 5, "replayed": marker}
+    (tmp_path / "engine.log").write_text(runner.LOG_PREFIX + json.dumps(event) + "\n")
+    receipt = runner._resume_record(tmp_path, resume, {"replayed_sends": count})
+    assert not receipt["faithful"] and "restored_exchanges" not in receipt
+
+
 def test_resume_reconciles_mutation_pending_before_refusal(tmp_path, monkeypatch):
     from stateframe import resume
 
@@ -88,6 +168,35 @@ def test_effect_free_pending_mutation_is_completed_as_interrupted(tmp_path):
     completed = ToolTape(run).lookup("call-pending")
     assert completed.completed
     assert completed.observation.startswith("REFUSED MUTATION_INTERRUPTED")
+
+
+def test_mac_resume_waits_for_owner_before_settling_prepared_call(tmp_path: Path, monkeypatch):
+    from stateframe import resume
+    from stateframe.engine import kernel_mutate_records as records
+    from stateframe.engine import kernel_mutate_sweep as sweep
+
+    home = tmp_path / "home"
+    seed = "a" * 32
+    root = home / "rt" / "mutations" / seed
+    root.mkdir(parents=True)
+    (root / "launches.jsonl").write_text(json.dumps({"launch": "launch-1", "state": "PREPARED"}) + "\n")
+    (tmp_path / "spec.json").write_text(json.dumps({"run_identity_seed": seed,
+                                                   "environment": {"STATEFRAME_HOME": str(home)}}))
+    monkeypatch.setattr(resume, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(resume, "_lock_holder", lambda _: None)
+    monkeypatch.setattr(resume, "ToolTape", lambda _: SimpleNamespace())
+    monkeypatch.setattr(records, "reconcile", lambda *a, **kw: SimpleNamespace(
+        refuse=None, actions=[SimpleNamespace(kind="interrupt", call_id="pending")]))
+
+    def deny(parent, *, run_locks, guest_wait_s):
+        assert parent == root.parent and not run_locks(seed) and run_locks("unrelated")
+        assert 0 < guest_wait_s <= 5
+        return SimpleNamespace(unresolved=(seed,))
+
+    monkeypatch.setattr(sweep, "sweep", deny)
+    with pytest.raises(resume.ResumeRefused, match="MUTATION_CONTAINMENT"):
+        resume._reconcile_mutations(tmp_path)
+    assert not records.Journal(tmp_path).events()
 
 
 def test_resume_sweeps_interrupted_launch_before_completing_intent(tmp_path, monkeypatch):

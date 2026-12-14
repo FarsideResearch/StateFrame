@@ -56,7 +56,8 @@ def execute(request):
                                         time.monotonic() + request["remaining"]))
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
-    with MutationExecutor(runtime, network_envelope="none", brokered_inputs=True) as executor:
+    with MutationExecutor(runtime, network_envelope="none", brokered_inputs=True,
+                          guest_ldd=Path("/guest.ldd").read_text()) as executor:
         result = executor.run(spec)
         if not result.cleanup.ok:
             raise RuntimeError("unclean launch")

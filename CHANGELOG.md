@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.22 (2026-12-13)
+
+- Apple silicon guests start faster by preparing Python library information at build time. Independent runs can use two guest slots when memory permits. Rebuild the matching Mac guest before using these changes.
+- The Mac guest owner now records shutdown even when the engine is killed. Resume checks that record and the web worker lock before settling interrupted calls.
+- Resume reports verified checkpoint exchanges separately from replayed requests. Engine time measures the current attempt even when the restored engine clock shifts.
+
 ## 0.12.21 (2026-12-13)
 
 - Fixed a batch editing error that could stop a second edit when the first replacement ended in a newline. Structured whole-file edits now use the same source for retry checks, writing the file and verifying the result.

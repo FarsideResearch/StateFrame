@@ -142,11 +142,13 @@ def qualify() -> dict:
         raise MutationPlatformError("macOS web broker failed qualification") from error
 
 
-def launch(spec, request: dict, expected: dict):
+def launch(spec, request: dict, expected: dict, *, lease: int | None = None):
     if __package__:
         from .kernel_mutate_exec import CleanupReport, LaunchOutcome, MutationContainmentError
+        from .kernel_reason_log import emit_kill
     else:
         from kernel_mutate_exec import CleanupReport, LaunchOutcome, MutationContainmentError
+        from kernel_reason_log import emit_kill
 
     if binding() != expected:
         raise MutationContainmentError("macOS broker binding changed")
@@ -154,11 +156,12 @@ def launch(spec, request: dict, expected: dict):
     command = [expected["python"], "-I", "-S", "-B", str(_ENGINE / "sf_mutate_fetch.py"), str(os.getpid())]
     start = time.monotonic()
     deadline = start + min(spec.limits.wall_s, 12)
-    timed_out = overflow = False
+    timed_out = overflow = killed = False
     output = b""
     process = subprocess.Popen(command, cwd="/", env={"SSL_CERT_FILE": _CA, "SSL_CERT_DIR": ""},
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               close_fds=True, start_new_session=True)
+                               close_fds=True, start_new_session=True,
+                               pass_fds=() if lease is None else (lease,))
     try:
         output, overflow = _exchange(process, data, deadline, min(spec.limits.output_bytes, _MAX_FRAME))
     except (TimeoutError, subprocess.TimeoutExpired):
@@ -167,13 +170,19 @@ def launch(spec, request: dict, expected: dict):
         try:
             if process.poll() is None:
                 process.kill()
+                killed = True
             process.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise MutationContainmentError("macOS broker cleanup unverified") from error
         finally:
             process.stdin.close()
             process.stdout.close()
-    elapsed = time.monotonic() - start
+            elapsed = time.monotonic() - start
+            if killed:
+                # Keep diagnostics outside the worker budget and the replay journal.
+                reason = ("exchange deadline exceeded" if timed_out else
+                          "response limit exceeded" if overflow else "exchange interrupted")
+                emit_kill("mutation_macos_broker", target="network worker", why=reason, journal=False)
     return LaunchOutcome(process.returncode, timed_out or process.returncode == -signal.SIGALRM,
                          output, overflow, min(elapsed, spec.limits.wall_s), None,
                          CleanupReport(True, 0, (), "network worker reaped"),

@@ -46,8 +46,12 @@ ALLOWLIST: dict[str, int] = {
     "kernel_impacted_suite.py": 4,
     "kernel_mcp_driver.py": 1,
     "kernel_mutate_exec.py": 1,
+    # Signature check and the bound interpreter for the separate web worker.
+    "kernel_mutate_macos_broker.py": 2,
     "kernel_mutate_store.py": 1,
     "kernel_mutate_sweep.py": 1,
+    # Verify the guest owner, query memory pressure and size, start the bound owner.
+    "kernel_mutate_vz.py": 4,
     "kernel_original_suite_receipt.py": 1,  # Launches the read-only sandbox argv (kernel_sandbox_env).
     "kernel_read_first_suite.py": 1,  # Host-side pytest over the starter snapshot (documented limitation).
     "kernel_test_isolation.py": 3,

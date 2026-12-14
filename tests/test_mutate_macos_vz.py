@@ -128,13 +128,14 @@ def test_guest_recipe_pin_covers_build_inputs():
 def test_slot_shared_between_guest_versions(tmp_path, monkeypatch):
     from kernel_mutate_exec import MutationStartupTimeout
 
+    monkeypatch.setattr(vz, "_capacity", lambda: 1)
     monkeypatch.setattr(vz, "installation", lambda: tmp_path / "a")
     with vz.slot():
         monkeypatch.setattr(vz, "installation", lambda: tmp_path / "b")
         with pytest.raises(MutationStartupTimeout), vz.slot():
             pytest.fail("two guests admitted")
-    with vz.slot() as fd:
-        assert not os.get_inheritable(fd)
+    with vz.slot() as leases:
+        assert all(not os.get_inheritable(fd) for fd in leases)
 
 
 @pytest.mark.parametrize("failed", ["PREPARED", "REAPED"])
@@ -156,7 +157,7 @@ def test_ledger_failure_cannot_be_retried_as_clean(tmp_path, monkeypatch, failed
 
     executor._record = record
     with pytest.raises(execution.MutationContainmentError):
-        executor._run_vz(spec, tmp_path, 1)
+        executor._run_vz(spec, tmp_path, (1, 2))
     for operation in (executor.close, executor.close, lambda: executor.run(spec)):
         with pytest.raises(execution.MutationContainmentError):
             operation()
