@@ -46,6 +46,10 @@ For long task briefs, the engine bounds how many named requirements it seeds and
 
 If a generated check expects a result without support in the task or visible tests, the requirement stays as prose rather than producing a failing check. A grounded product failure can still defer completion. A passing rerun clears that failure; each deferral uses another request within the run budget.
 
+## Following up in chat
+
+Chat passes the current file changes and the last retained result to the model. It can use file names to locate previous work. It does not carry forward a transcript of your requests. Repeat any earlier instructions that still apply. Text you paste into a new request counts as part of that request, even if it looks like a session record.
+
 ## Tasks without a configured check
 
 Chat reports project tests as `UNVERIFIED` when the last retained task has no proof of a passing test run. It reports `UNKNOWN` if the evidence is missing or inconsistent. Neither status means that a test failed. A pass describes that earlier change only. It does not verify later edits.

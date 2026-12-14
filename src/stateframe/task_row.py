@@ -190,6 +190,24 @@ def _output_hint(task: str, product: dict[str, str]) -> str | None:
     return None
 
 
+def _implicit_entry(entry: str | None, product: dict[str, str], *, task: str,
+                    scope_context: str, scoped: bool) -> str | None:
+    """Keep a public start without widening a bounded run's output roots."""
+    if entry is not None and _public_hint(entry):
+        return entry
+    # A scoped hint can grant a new root. Preserve the original selection input
+    # there, including read qualifiers on paths from earlier work. For an open
+    # workspace, prefer a current output over a README beside an earlier path.
+    if scope_context and not scoped:
+        current = _output_hint(task, product)
+        if current is not None:
+            return current
+    hint = _output_hint(task + scope_context, product)
+    if hint is not None or entry is None:
+        return hint
+    return guess_entry({path: text for path, text in product.items() if _public_hint(path)}, {})
+
+
 def _task_scope_entry(entry: str | None, named: tuple[str, ...],
                       product: dict[str, str], baseline: dict[str, str],
                       protected: set[str]) -> str | None:
@@ -575,13 +593,14 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
               edit_paths: list[str] | None = None, runner_kind: str = "pytest",
               test_command: tuple[str, ...] = (),
               protected_test_globs: tuple[str, ...] = (),
-              protect_tests: str = "all", preserve_utf8_bytes: bool = False) -> dict[str, object]:
+              protect_tests: str = "all", preserve_utf8_bytes: bool = False,
+              scope_context: str = "") -> dict[str, object]:
     if runner_kind == "generic":
         return _build_generic_row(
             work, task=task, checks=checks, target=target, task_id=task_id,
             edit_paths=edit_paths, test_command=test_command,
             protected_test_globs=protected_test_globs, protect_tests=protect_tests,
-            preserve_utf8_bytes=preserve_utf8_bytes)
+            preserve_utf8_bytes=preserve_utf8_bytes, scope_context=scope_context)
     if not task.strip():
         raise TaskRowError("--task is empty")
     checks = [repo_relative(path) for path in checks or []]
@@ -637,7 +656,7 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
     # Scoped rows declare only the scope's files editable; the whole repository is still in the
     # sandbox as context. Other tests stay in the repository copy, not the row.
     product, scoped, scope_source = _resolve_edit_scope(
-        task, all_product, target=target, edits=edits, steering=steering,
+        task + scope_context, all_product, target=target, edits=edits, steering=steering,
         parsed_scope=parsed_scope)
     named = parsed_scope.paths
     if not scoped:
@@ -650,13 +669,8 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
         entry = _task_scope_entry(entry, named, product, work.baseline,
                                   set(declared_checks) | locked_tests)
     else:
-        if entry is None:
-            entry = _output_hint(task, product)
-        if entry is not None and not _public_hint(entry):
-            entry = _output_hint(task, product)
-            if entry is None:
-                entry = guess_entry({path: text for path, text in product.items()
-                                     if _public_hint(path)}, {})
+        entry = _implicit_entry(entry, product, task=task, scope_context=scope_context,
+                                scoped=scoped)
     if entry is None and scope_source == "discovery":
         entry = ""
     if entry is None:
@@ -706,7 +720,8 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
                        target: str | None, task_id: str | None,
                        edit_paths: list[str] | None, test_command: tuple[str, ...],
                        protected_test_globs: tuple[str, ...],
-                       protect_tests: str, preserve_utf8_bytes: bool = False) -> dict[str, object]:
+                       protect_tests: str, preserve_utf8_bytes: bool = False,
+                       scope_context: str = "") -> dict[str, object]:
     if not task.strip():
         raise TaskRowError("--task is empty")
     patterns = validate_patterns(list(protected_test_globs))
@@ -752,7 +767,7 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         steered = set(declared) | set(judging_test_paths(tuple(test_files), test_command, ()))
         steering = {path: texts[path] for path in sorted(steered) if path in texts}
     product, scoped, scope_source = _resolve_edit_scope(
-        task, product, target=selected_target, edits=edits, steering=steering,
+        task + scope_context, product, target=selected_target, edits=edits, steering=steering,
         parsed_scope=parsed_scope)
     named = parsed_scope.paths
     source_files = {path: text for path, text in product.items() if path not in test_files}
@@ -768,13 +783,8 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         entry = _task_scope_entry(entry, named, product, work.baseline,
                                   protected | protected_outputs)
     else:
-        if entry is None:
-            entry = _output_hint(task, product)
-        if entry is not None and not _public_hint(entry):
-            entry = _output_hint(task, product)
-            if entry is None:
-                entry = guess_entry({path: text for path, text in product.items()
-                                     if _public_hint(path)}, {})
+        entry = _implicit_entry(entry, product, task=task, scope_context=scope_context,
+                                scoped=scoped)
     if entry is None and scope_source == "discovery":
         entry = ""
     if entry is None and not product and not named:

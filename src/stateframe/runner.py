@@ -672,6 +672,7 @@ class RunOptions:
     target: str | None = None
     run_dir: Path | None = None
     _resolved_run_dir: Path | None = field(default=None, init=False, repr=False)
+    _session_context: str = field(default="", init=False, repr=False)
     _stateframe_home_identity: dict[str, int | str] | None = field(default=None, init=False,
                                                                      repr=False)
     in_place: bool = False
@@ -2599,7 +2600,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     else:
         pin_parent(work, run / "parent")
     work.snapshot = run / "parent"
+    # Large workspaces still need retained paths for automatic file selection.
+    # Only the user's request defines explicit file restrictions and obligations.
     row = build_row(work, task=options.task, checks=options.checks or None, target=options.target,
+                     scope_context=options._session_context,
                      edit_paths=options.edit_paths or None, runner_kind=options.runner_kind,
                      test_command=test_argv, protected_test_globs=protected_globs,
                      protect_tests=options.protect_tests,
@@ -2821,6 +2825,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     if task_acceptance_host.scope_switch(environment, environment_sources,
                                          options.check_source, options.runner_kind):
         task_acceptance_host.prepare(run, row)
+    # The public brief carries the same current facts as before. Keep msg as the
+    # user's request alone for acceptance, review and task identity.
+    if options._session_context:
+        row["_bridge_ordinary_brief"] = row["msg"] + options._session_context
     from .redaction import redact_url_userinfo
 
     provider_records = _provider_preflight_records(options)

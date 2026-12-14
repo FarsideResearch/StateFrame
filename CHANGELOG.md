@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.24 (2026-12-14)
+
+- Fixed repeated reviews in chat when StateFrame treated its own session record as new work. File names and check results stay available to the model without becoming requirements.
+
 ## 0.12.23 (2026-12-14)
 
 - Fixed a chat error that could tell the next task that project tests passed after StateFrame checked only the requested files. A passing test result must now match the change kept in the session.
