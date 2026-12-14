@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from kernel_original_suite_receipt import _HEADER as _FALLBACK_HEADER
 from kernel_original_suite_receipt import (
     _compose,
     _listed_lines,
@@ -51,6 +52,7 @@ _MAX_LINE_CHARS = 200
 _CACHED_SUFFIX = " (cached, same tree)"
 _PARTIAL_HEADER = "Impacted suite: PARTIAL - ran with a {seconds}s cap and did not finish; this is NOT a pass."
 _FOOTER = "These are the repository's own tests; fix them before relying on a green visible check."
+_NEUTRAL_FOOTER = "Resolve these failures before relying on a green visible check."
 _WITNESS_PATH_RE = re.compile(r"tests/_witness/[\w./\-]+")
 
 
@@ -372,12 +374,19 @@ def _as_cached_receipt(text: str) -> str:
     return _fit(first + _CACHED_SUFFIX + sep + rest)
 
 
-def _cached_receipt(cache_dir: Path | str, key: str) -> str | None:
+@dataclass(frozen=True)
+class _CachedReceipt:
+    """Raw hit awaiting the current inventory check before suffix and truncation."""
+
+    text: str
+
+
+def _cached_receipt(cache_dir: Path | str, key: str) -> _CachedReceipt | None:
     try:
         text = _result_path(cache_dir, key).read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
-    return _as_cached_receipt(text)
+    return _CachedReceipt(text)
 
 
 def _store_receipt(cache_dir: Path | str, key: str, receipt: str) -> None:
@@ -529,7 +538,7 @@ def _finish_run(
     budget_s: float,
     cache_dir: Path | str,
     row: Mapping[str, object],
-) -> str | None:
+) -> str | _CachedReceipt | None:
     """Cache lookup, pytest run, receipt composition. None only when the interpreter cannot launch."""
     from kernel_original_tests import edited_check_paths, original_test_integrity
     if refusal := original_test_integrity(root, row):
@@ -570,7 +579,7 @@ def _eligibility_run(
     budget_s: float,
     cache_dir: Path | str,
     row: Mapping[str, object],
-) -> str | None:
+) -> str | _CachedReceipt | None:
     """First-ever call: run the full original suite once and record whether it fits the budget."""
     started = time.monotonic()
     try:
@@ -613,6 +622,26 @@ def _with_contested_notes(root, completed, receipt):
     return "\n".join((receipt, *notes))
 
 
+def _display_receipt(receipt: str, *, all_original: bool) -> str:
+    """Relabel host text while preserving reported failures and contested notes."""
+    if all_original:
+        return receipt
+    header, *lines = receipt.split("\n")
+    if header.startswith("Full original suite ("):
+        header = header.replace("Full original suite (", "Full test suite (", 1)
+    elif header.startswith("Impacted suite ("):
+        header = header.replace(" original test files import ", " test files import ", 1)
+    else:
+        return receipt
+    for i, line in enumerate(lines):
+        if line.startswith("contested original "):
+            break
+        if line == _FOOTER:
+            lines[i] = _NEUTRAL_FOOTER
+            break
+    return "\n".join((header, *lines))
+
+
 def _impacted_receipt(
     root: Path,
     executable: str,
@@ -621,10 +650,8 @@ def _impacted_receipt(
     base_pass_set: frozenset[str] | None,
     budget_s: float,
     row: Mapping[str, object],
-) -> str | None:
-    universe = test_universe(root)
-    if not universe:
-        return None
+    universe: list[str],
+) -> str | _CachedReceipt | None:
     state = load_state(cache_dir)
     if not state.eligibility_checked:
         return _eligibility_run(root, executable, universe, touched, base_pass_set, budget_s, cache_dir, row)
@@ -653,9 +680,9 @@ def impacted_receipt(
     original_tests: Mapping[str, str] | None = None,
     protect_tests: str = "all",
 ) -> str | None:
-    """Bounded receipt for the original tests affected by `touched_relpaths`.
+    """Bounded receipt for the tests affected by `touched_relpaths`.
 
-    Returns None when there are no original tests or the interpreter cannot launch.
+    Returns None when there are no eligible tests or the interpreter cannot launch.
     Never raises.
     """
     touched = sorted(set(touched_relpaths))
@@ -666,7 +693,15 @@ def impacted_receipt(
         with pinned_check_view(root, row) as view:
             if refusal := original_test_integrity(view, row):
                 return refusal
-            return _impacted_receipt(view, executable, touched, cache_dir, base_pass_set, budget_s, row)
+            universe = test_universe(view)
+            if not universe:
+                return None
+            receipt = _impacted_receipt(view, executable, touched, cache_dir, base_pass_set, budget_s, row, universe)
+            all_original = isinstance(original_tests, Mapping) and all(path in original_tests for path in universe)
+            if isinstance(receipt, _CachedReceipt):
+                # Fit the text the recipient actually sees, after applying the current provenance.
+                return _as_cached_receipt(_display_receipt(receipt.text, all_original=all_original))
+            return _display_receipt(receipt, all_original=all_original) if receipt is not None else None
     except Exception:  # boundary guard: a receipt must never break the caller
         _LOG.exception("impacted suite receipt failed")
         return None
@@ -763,6 +798,11 @@ def carry_receipt(receipt: str) -> str:
     """Queue one result even when auto-verify retries before its solver send."""
     from kernel_wire_delivery import carried_pending, carry
 
+    # The fallback reruns a directory. Pytest may pick up files outside the pinned inventory.
+    if receipt.startswith(_FALLBACK_HEADER + ": "):
+        receipt = receipt.replace("Original suite rerun", "Test suite rerun", 1)
+        if receipt.endswith("\n" + _FOOTER):
+            receipt = receipt.removesuffix(_FOOTER) + _NEUTRAL_FOOTER
     name = "impacted_suite_receipt"
     for pending_name, pending in carried_pending():
         if pending_name == name and receipt in (pending, _as_cached_receipt(pending)):

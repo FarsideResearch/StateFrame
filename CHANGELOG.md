@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.26 (2026-12-14)
+
+- Fixed test summaries that could describe newly added tests as part of the original suite. The same rule applies to cached results and directory reruns.
+
 ## 0.12.25 (2026-12-14)
 
 - Fixed a run stopping with `ContextScopeError` after StateFrame admitted an existing file for editing. This affected file discovery and runs using `--edit-scope widen`. The permission rules are unchanged.
