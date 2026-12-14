@@ -460,6 +460,8 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 ### Reading test summaries
 
+If you request the same public tests again without changing the candidate, StateFrame can reuse their passing results. The receipt may list other public tests outside your request. That list describes what you asked to run. A separate requirement check can still fail, even if every public test passed.
+
 A summary for affected tests identifies the suite as original only when the initial inventory covers the discovered test files. A directory rerun can pick up additional tests, so its summary uses a neutral label. Cached results use the same rule. The selected checks, failure details and test protections stay in force.
 
 ### Closing check: requirement recheck

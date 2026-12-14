@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.27 (2026-12-14)
+
+- Removed an incorrect completion signal from reused public test results. The receipt now distinguishes the requested tests from other declared tests.
+
 ## 0.12.26 (2026-12-14)
 
 - Fixed test summaries that could describe newly added tests as part of the original suite. The same rule applies to cached results and directory reruns.

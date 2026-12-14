@@ -172,6 +172,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+When StateFrame reuses a passing test result, the receipt covers only the public tests requested. Other requirements can still block completion.
+
 Test summaries distinguish the original test suite from runs that may include tests added during the task. A failure still needs attention in either case.
 
 On Apple silicon, StateFrame can now [start a run and check its result](docs/guide/tools.md#starting-checks-on-macos) when macOS protects a command on your PATH or Python lacks `os.waitid`.
