@@ -144,11 +144,14 @@ class Session:
             "tests_written_this_session": sorted(set(model_tests)),
         }
 
-    def task_text(self, text: str) -> str:
+    def _session_context(self) -> str:
         facts = self.facts()
         if facts is None:
-            return text
-        return f"{text}\n\nSESSION FACTS:\n{json.dumps(facts, indent=1, sort_keys=True)}"
+            return ""
+        return f"\n\nSESSION FACTS:\n{json.dumps(facts, indent=1, sort_keys=True)}"
+
+    def task_text(self, text: str) -> str:
+        return text + self._session_context()
 
     def run_task(self, text: str, printer=print) -> TaskRecord:
         if self._stopped:
@@ -169,11 +172,12 @@ class Session:
                 self._resolve_project_hooks(printer)
                 same_hook_policy = (base.no_project_hooks == self.base.no_project_hooks
                                     and base.tool_settings.shell_network == self.base.tool_settings.shell_network)
-                options = replace(base, repo=self.copy, task=self.task_text(text),
+                options = replace(base, repo=self.copy, task=text,
                                   run_dir=run_dir, in_place=False, shell_confirm=confirm_shell,
                                   hooks_repo=self.repo.resolve(), project_hooks=self._project_hooks,
                                   project_hooks_digest=self._project_hooks_digest,
                                   project_hooks_resolved=same_hook_policy)
+                options._session_context = self._session_context()
                 options._supplied_fields = base._supplied_fields
                 options._configuration_checked = base._configuration_checked
                 options._configuration = base._configuration

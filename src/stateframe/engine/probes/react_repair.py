@@ -10740,6 +10740,14 @@ def work(d, *, resume=None):
         from kernel_candidate_restart_reconcile import enabled as candidate_reconcile_enabled
         candidate_reconcile_enabled()
     d = information.worker_row(d)
+    # Both fields are public. Use the independently supplied task length. Never
+    # search user text for a marker, even if it contains literal session JSON.
+    _session_context = ""
+    _public_brief = d.get("_bridge_ordinary_brief")
+    if (d.get("tier") == "USER-REPO" and isinstance(_public_brief, str)
+            and _public_brief.startswith(_entry_ticket_text + "\n\nSESSION FACTS:\n")):
+        _session_context = _public_brief[len(_entry_ticket_text):]
+        d["_bridge_ordinary_brief"] = _entry_ticket_text
     _unit_module = _loaded_unit_policy_module()
     _unit = _unit_module.active() if _unit_module is not None else None
     if _unit is not None and not _unit.spec.contract.owns:
@@ -11379,6 +11387,8 @@ def work(d, *, resume=None):
         if d.get("scope_source") == "discovery":
             from kernel_edit_affordance import DISCOVERY_SCOPE_INSTRUCTION
             msgs[1]["content"] += "\n\n" + DISCOVERY_SCOPE_INSTRUCTION
+        if _session_context:
+            msgs[1]["content"] += _session_context
         if resume is None:
             # D11 read-first: host-attached modules, public tests and one suite run (turn 1 only).
             import kernel_read_first_phase as _read_first

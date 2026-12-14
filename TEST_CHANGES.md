@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The request fixtures used 0.12.22. | Compare all ten requests against signed 0.12.23. | Preserve request identity on the adjacent release. |
+| Chat task scope | A prior result could create unrelated requirements on a follow-up. | Check the actual request, acceptance receipts, file selection and edit restrictions with and without retained files. | Keep session context available without counting it as new work. |
 | Adjacent release | The request fixtures used 0.12.21. | Compare all ten requests against signed 0.12.22. | Preserve request identity on the adjacent release. |
 | Chat follow-ups | A passing file check could look like a project test pass. | Require a host test receipt for the retained change. Check missing or inconsistent receipts, failed work and the next request. | Keep follow-ups accurate without changing which successful tasks are retained. |
 | Adjacent release | The parallel and checkpoint fixtures used 0.12.20. | Compare all ten physical requests against signed 0.12.21. | Retain exact byte comparisons across releases. |

@@ -2462,7 +2462,12 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
                 row["protected_test_paths"] = sorted(frozen)
             elif unit_spec is not None:
                 row["protect_tests"] = spec["protect_tests"]
-        row.update(_skip_db=True, _bridge_ordinary_brief=row["msg"],
+        brief = row.get("_bridge_ordinary_brief", row["msg"])
+        if brief != row["msg"] and (
+                row.get("tier") != "USER-REPO" or not isinstance(brief, str)
+                or not brief.startswith(row["msg"] + "\n\nSESSION FACTS:\n")):
+            raise ValueError("session brief does not extend the current task")
+        row.update(_skip_db=True, _bridge_ordinary_brief=brief,
                    _bridge_capture=str(output / "candidates"),
                    information_policy={"information_policy_version": "information-policy/1",
                                        "initial_oracle_symptom": "OFF",
