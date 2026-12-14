@@ -58,6 +58,15 @@ class TaskRecord:
     check_outcome: str = "not_run"
     artifact: str = "none"
     error: str | None = None
+    test_execution_evidence: bool | None = None
+
+    def session_test_status(self) -> str:
+        """Only a bound passing test receipt earns PASS on a follow-up."""
+        if self.test_execution_evidence is True and self.check_outcome == "pass":
+            return "PASS"
+        if self.test_execution_evidence is False:
+            return "UNVERIFIED"
+        return "UNKNOWN"
 
     def outcome_label(self) -> str:
         return (f"runtime={self.runtime_outcome} checks={self.check_outcome} "
@@ -129,7 +138,8 @@ class Session:
             "schema": FACTS_SCHEMA,
             "workspace": "already contains every change listed here (host-verified)",
             "files_changed_since_session_start": changed,
-            "last_outcome": {"engine_result": last.result, "tests_after": "PASS" if last.tests_passed else "FAIL"},
+            "last_outcome": {"engine_result": last.result,
+                             "tests_after": last.session_test_status()},
             # Written by the model earlier in this session: not the user's tests.
             "tests_written_this_session": sorted(set(model_tests)),
         }
@@ -175,6 +185,14 @@ class Session:
             record.artifact = str(projection["artifact"])
             record.result = str(summary.get("engine_result"))
             record.tests_passed = record.check_outcome == "pass"
+            # The host finalized this with the declared command and its output.
+            # Chat's projection above lacks both and cannot reconstruct it.
+            evidence = summary.get("test_execution_evidence")
+            if evidence is False:
+                record.test_execution_evidence = False
+            elif (evidence is True and summary.get("check_source") == "tests"
+                  and summary.get("check_outcome") == "pass" and record.check_outcome == "pass"):
+                record.test_execution_evidence = True
             record.files = list(summary.get("files_changed") or [])
             terminal = summary.get("engine_terminal")
             if isinstance(terminal, dict) and terminal.get("error_type") == "ProviderHTTPError":
