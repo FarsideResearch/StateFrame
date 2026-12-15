@@ -133,7 +133,13 @@ class SecretScanner:
             and (not self.secrets or self._secret_pattern is not None)
             and (not self.hex_secrets or self._hex_pattern is not None)
         )
-        if patterns_valid:
+        # Bounded native literal searches beat regex alternation on large
+        # buffers with few terms. Plain bytes guarantee canonical lowercase
+        # hex. Keep the complete overlap and every decoder's separate check.
+        if patterns_valid and not (
+            len(text) >= 4096 and self.hex_secrets and 2 <= len(self.secrets) <= 8
+            and type(text) is bytes and all(type(value) is bytes for value in self.secrets)
+        ):
             self.found = (self._secret_pattern is not None
                           and self._secret_pattern.search(text) is not None)
             if not self.found and self._hex_pattern is not None:

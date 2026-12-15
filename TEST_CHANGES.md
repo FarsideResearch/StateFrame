@@ -1,5 +1,9 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Adjacent release | The previous comparison used 0.12.28 and removed a stale warning. | Compare all ten requests directly with 0.12.29. | The warning was already removed in that release. No request substitutions apply. |
+| Tool restrictions | Feedback and completion could count the same step twice. | Cover distinct steps, deferred checks, stale feedback and incomplete actions. | Keep useful tools available until the usual limit is reached. |
+| Test selection | A retry notice could separate a native call from its result. | Verify response order and rejection of unmatched tool calls. | An invalid test name should leave a usable next request. |
+| Checkpoint scanning | Large buffers used the same matching strategy for every pattern count. | Compare matching and streaming boundaries against the existing scanner. | Require equivalent detection across buffer splits and encodings. |
 | Adjacent release | The wire fixtures used 0.12.27. | Compare all ten requests with 0.12.28 and remove only the stale refusal on the third ordinary request. | A matching automatic check refreshed that evidence. Checkpoint and capacity retry requests stay identical. |
 | Automatic test receipts | A passing check could leave evidence stale when its receipt and recorded run had different IDs. | Exercise immediate and deferred checks, matching and ambiguous IDs, older results, reordered tests and changed inputs. | Only a unique match to the current passing run can refresh the evidence. |
 | Queued checks | The tests did not distinguish two edits that requested the same tests. | Check the initiating edit for both immediate and deferred results, including a fresh run after the test setup changes. | Keep a delayed check from updating evidence for another edit. |

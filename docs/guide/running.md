@@ -460,6 +460,10 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 ### Reading test summaries
 
+If a test selection fails after an edit, check the file path and the exact test name. For example, after renaming a test, the previous name may no longer select anything. The agent receives the tool result before the retry guidance and can request the current name. A selection error alone does not tell you whether the code passed.
+
+StateFrame limits the tools it offers after repeated actions without progress. When a tool reports the same step during execution and again at completion, StateFrame uses the final result once if it can match both reports to that step.
+
 Suppose you fix a discount calculation in [`shop/pricing.py`](../../examples/discount_bug/shop/pricing.py) and then change how the total rounds. Both edits request `tests/test_pricing.py`. The check queued by the first edit can run after both changes and pass. The test summary can show that pass while StateFrame still needs evidence for the rounding edit.
 
 If StateFrame still reports stale evidence after the edits settle, request the required tests again. StateFrame can update the evidence when it matches a passing check to the current edit, the requested tests and the unchanged workspace. Other requirements can still block completion.
