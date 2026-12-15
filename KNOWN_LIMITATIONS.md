@@ -50,6 +50,10 @@ If a generated check expects a result without support in the task or visible tes
 
 Chat passes the current file changes and the last retained result to the model. It can use file names to locate previous work. It does not carry forward a transcript of your requests. Repeat any earlier instructions that still apply. Text you paste into a new request counts as part of that request, even if it looks like a session record.
 
+## Test discovery and separate checks
+
+A passing suite can miss tests outside its discovery paths. StateFrame can flag conflicting results only for checks it has seen on the current files and environment. A successful rerun on the same files can still leave a narrower summary if an earlier check failed. Inspect both results when a test is intermittent.
+
 ## Retrying a test by name
 
 A successful retry can leave another check unresolved if the two requests selected different tests. A passing file alone cannot confirm that a particular test ran. Check the test names and the latest result before relying on the retry.

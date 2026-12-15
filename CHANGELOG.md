@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.31 (2026-12-15)
+
+- Kept file creation available during a repair when the current permissions and task scope still allow it. An earlier edit passing its checks could leave a later file missing from the same batch.
+- Narrowed the success message when another check failed or stopped on the same files, tests and environment.
+
 ## 0.12.30 (2026-12-15)
 
 - Fixed premature tool restrictions when StateFrame counted feedback from a single action more than once.

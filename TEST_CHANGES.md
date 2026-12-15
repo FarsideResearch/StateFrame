@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Repair menu | File creation could disappear while other file operations remained available. | Check the current schema, existing selection, restricted tool sets and failed admission. | Keep permitted creates available without granting new permissions. |
+| Test summary | A directory pass could hide a failing check. | Exercise both orders, changed inputs, stopped checks and incomplete results. | Limit the success message to what the current evidence supports. |
+| Adjacent release | The previous comparison used 0.12.29. | Compare all ten requests directly with signed 0.12.30. | All ten bodies matched exactly. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.28 and removed a stale warning. | Compare all ten requests directly with 0.12.29. | The warning was already removed in that release. No request substitutions apply. |
 | Tool restrictions | Feedback and completion could count the same step twice. | Cover distinct steps, deferred checks, stale feedback and incomplete actions. | Keep useful tools available until the usual limit is reached. |
 | Test selection | A retry notice could separate a native call from its result. | Verify response order and rejection of unmatched tool calls. | An invalid test name should leave a usable next request. |

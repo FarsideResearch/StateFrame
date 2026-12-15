@@ -19,6 +19,7 @@ CAPABILITY_GROUPS: tuple[tuple[str, ...], ...] = (
     ("run_tests", "authored_check"),
     ("read_check_receipt", "read_receipt"),
     ("done",),
+    ("file_create",),
 )
 CAPABILITY_NAMES = frozenset(name for group in CAPABILITY_GROUPS for name in group)
 SCOPE_TURN_PREFERRED_TOOLS = ("str_replace", "edit", "run_tests", "authored_check")
