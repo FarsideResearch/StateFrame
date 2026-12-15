@@ -13662,6 +13662,7 @@ def work(d, *, resume=None):
             tool_repro_args = None        # model-authored scratch reproduction arguments
             _pytest_prediction = None
             _pytest_note = ""
+            _pending_selector_advisory = False
             tool_predict_args = None      # host-owned scratch prediction arguments
             tool_dependency_fact_args = None  # installed-dependency characterization request
             tool_work_args = None         # typed host-owned work-record operations
@@ -20289,7 +20290,11 @@ def work(d, *, resume=None):
                     _selector_note = _selector_error_repair_note(
                         bolt, rest, step)
                     if _selector_note and interventions:
-                        msgs.append({"role": "user", "content": _selector_note})
+                        if tool_call_id:
+                            # A user message here would separate the call from its tool result.
+                            _pending_selector_advisory = True
+                        else:
+                            msgs.append({"role": "user", "content": _selector_note})
                 # E525 (after the receipt lands — never stale-by-one): fold this test into the obligation graph; a SATISFIED->MISSING
                 # transition renders ONE bounded "REGRESSION: X was passing at turn N,
                 # your edit at M broke it" line (the E464/E510 class, mechanically).
@@ -21052,6 +21057,11 @@ def work(d, *, resume=None):
                 if tool_call_id:
                     _record_repeat_delivery(_repeat_active, ordinal=_repeat_ordinal, message=msgs[-1])
                 _repeat_live_tags[len(msgs) - 1] = ((_repeat_active["occurrence"], _repeat_ordinal, "result"),)
+            if _pending_selector_advisory:
+                # Exit 4 does not establish an import error. Keep path data in the tool result.
+                msgs.append({"role": "user", "content": (
+                    "[kernel] SELECTOR_ERROR on a file edited this run. Check the test path and "
+                    "node name against the current file before retrying. Keep your product edits.")})
             _postgreen_advisory = locals().get("_pending_postgreen_nudge")
             if isinstance(_postgreen_advisory, str) and _postgreen_advisory:
                 msgs.append({"role": "user", "content": _postgreen_advisory})

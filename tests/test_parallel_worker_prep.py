@@ -49,20 +49,15 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.28"
-_OFF_RELEASE_COMMIT = "284fbfa5ae2b4b036b496624db0ff2599474f3bd"  # StateFrame 0.12.28
+_OFF_RELEASE_VERSION = "0.12.29"
+_OFF_RELEASE_COMMIT = "447db3998606df1f4e1ff4a72bc5d0e85f6d355a"  # StateFrame 0.12.29
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_284fbfa5"
+_OFF_WIRE_FIXTURE = "off_wire_main_447db399"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the
 # list whenever the pin moves to a newer release.
-_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = (
-    # The paired host observation refreshed this check. Drop only its stale refusal.
-    ("1c8c085e:receipt", re.compile(re.escape(
-        rb"\n\n[STATEFRAME compact refusal]\ncode=STALE_EVIDENCE; stale item=tests/test_pricing.py; "
-        rb"available refresh action=read tests/test_pricing.py\n[/STATEFRAME compact refusal]")), b""),
-)
+_INTENDED_WIRE_CHANGES: tuple[tuple[str, re.Pattern[bytes], bytes], ...] = ()
 
 
 # Intended run-spec changes since the pinned release, applied to the released spec only when it is

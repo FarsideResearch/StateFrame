@@ -172,6 +172,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+If the agent mistypes the name of a test it just edited, it can [correct the selection](docs/guide/running.md#reading-test-summaries) and continue. StateFrame keeps the failed attempt visible.
+
 After an edit, StateFrame can use a passing automatic check to [update the evidence for that edit](docs/guide/running.md#reading-test-summaries). A check queued by a different edit can still pass while the current change needs verification.
 
 If files change while a test runs, StateFrame can ask for another check. A stable automatic rerun on the same inputs can clear that warning even when the test still fails. The failure still needs a fix.

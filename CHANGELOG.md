@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.30 (2026-12-15)
+
+- Fixed premature tool restrictions when StateFrame counted feedback from a single action more than once.
+- Kept a test selection error next to its tool call so the agent can correct the test name and continue.
+- Reduced the time spent scanning large checkpoint buffers for a small set of sensitive values. The same checks apply to raw and decoded content.
+
 ## 0.12.29 (2026-12-14)
 
 - Fixed a case where StateFrame still treated evidence as stale after automatic tests passed. It now matches the test receipt to the recorded run even when they use different IDs, and checks which edit requested the tests.

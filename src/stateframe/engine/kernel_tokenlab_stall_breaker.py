@@ -1207,6 +1207,119 @@ def note_provider_source_delivery(
     return confirmed
 
 
+def _ordinary_ledger_read(pending: Mapping[str, object], receipt: Mapping[str, object]) -> bool:
+    """Restored or withheld pages have delivery semantics outside the ledger."""
+    from kernel_read_reuse_visibility import source_delivery_identity
+
+    delivery = _mapping(receipt.get("delivery"))
+    evidence = _mapping(pending.get("read_evidence"))
+    content = evidence.get("content")
+    if not isinstance(content, str) or evidence.get("omitted_chars") != 0:
+        return False
+    page = source_delivery_identity({**delivery, "content": content})
+    size = evidence.get("delivered_bytes")
+    return (page is not None and not delivery.get("source_retention")
+            and not delivery.get("restored_after_eviction")
+            and not delivery.get("host_evicted_source_restored")
+            and receipt.get("result_class") == "OK" and delivery.get("host_outcome") == "OBSERVED"
+            and evidence.get("authority") == "HOST_OBSERVED_READ"
+            and evidence.get("producer") == "workspace_read"
+            and evidence.get("path") == page["path"] == receipt.get("target_path")
+            and evidence.get("file_revision") == page["revision"]
+            and evidence.get("start_line") == page["start_line"]
+            and evidence.get("end_line") == page["end_line"]
+            and evidence.get("delivery_status") == delivery.get("delivery_status") == "DELIVERED"
+            and type(size) is int and size > 0
+            and type(delivery.get("requested_bytes_delivered")) is int
+            and size == delivery["requested_bytes_delivered"])
+
+
+def _settled_feedback_replay(runtime: object, receipt: Mapping[str, object],
+                            previous: Mapping[str, object], step: int) -> bool:
+    """An empty turn can inherit the previous turn's last_completed_receipt."""
+    owner = getattr(runtime, "_stallwire_owner", None)
+    turn = receipt.get("turn")
+    identity = receipt.get("receipt_id")
+    record_id = previous.get("step_record_id")
+    if (receipt is not getattr(runtime, "last_completed_receipt", None)
+            or type(turn) is not int or not 0 <= turn < step
+            or type(previous.get("step")) is not int or previous["step"] != turn
+            or not isinstance(identity, str) or not identity.strip()
+            or _host_failure(receipt) or receipt.get("host_failure") or receipt.get("failure_class")
+            or not isinstance(owner, StallWireOwner) or not isinstance(record_id, str)
+            or record_id not in owner.seen_receipts or identity in owner.seen_receipts):
+        return False
+    ids = previous.get("receipt_ids")
+    if (not isinstance(ids, list) or len(ids) != 1
+            or not isinstance(ids[0], str) or not ids[0].strip()):
+        return False
+    if ids[0] == identity:
+        return bool(receipt.get("result_class") and receipt["result_class"] == previous.get("result"))
+    # A delivered automatic test is recorded on the edit observation, not in
+    # the edit's primary receipt list. Its transient delivery link is gone.
+    observations = getattr(runtime, "observations", None)
+    tool = previous.get("tool")
+    return (isinstance(tool, str) and tool in _STALLWIRE_EDIT_TOOLS and previous.get("result") == "APPLIED"
+            and receipt.get("kind") == "test" and isinstance(observations, list)
+            and any(isinstance(item, Mapping) and type(item.get("step")) is int and item["step"] == turn
+                    and item.get("receipt_id") == identity and _row_tool({}, item.get("action")) in (tool, "edit")
+                    for item in observations))
+
+
+def _pending_native_feedback(runtime: object, action: object, receipt: Mapping[str, object]) -> bool:
+    """Leave a bound native action to close_step, which knows the final effect.
+
+    observe() can precede close_step, even for native batches. Its receipt ID
+    and the step record ID are different. For an edit, the latest receipt can
+    even be that of a separate automatic check. Never guess from tool text.
+    """
+    from kernel_step_ledger import StepLedger
+
+    ledger = getattr(runtime, "step_ledger", None)
+    pending = ledger.pending if isinstance(ledger, StepLedger) else None
+    if not isinstance(pending, Mapping) or "step_record_id" in receipt:
+        return False
+    call = pending.get("tool_call_id")
+    step = pending.get("step")
+    rows = pending.get("receipts")
+    current = getattr(getattr(runtime, "owner", None), "current_step", None)
+    if (type(step) is not int or step < 0 or type(current) is not int or current != step
+            or not isinstance(rows, list)):
+        return False
+    if not rows:
+        return bool(_row_tool({}, action) == pending.get("tool") and ledger.records
+                    and _settled_feedback_replay(runtime, receipt, ledger.records[-1], step))
+    if (len(rows) != 1 or not isinstance(call, str) or not call.strip()
+            or call != getattr(runtime, "current_tool_call_id", None)):
+        return False
+    primary = rows[0]
+    if not isinstance(primary, Mapping):
+        return False
+    for row in (primary, receipt):
+        if (type(row.get("turn")) is not int or row["turn"] != step
+                or _host_failure(row) or row.get("host_failure") or row.get("failure_class")
+                or not isinstance(row.get("receipt_id"), str) or not row["receipt_id"].strip()):
+            return False
+    tool, kind = pending.get("tool"), primary.get("kind")
+    if not isinstance(tool, str) or _row_tool({}, action) not in (tool, kind):
+        return False
+    if tool in _STALLWIRE_EDIT_TOOLS and kind == "edit" and receipt.get("kind") == "test":
+        auto = getattr(runtime, "_auto_verify_delivery", None)
+        return (primary.get("result_class") == "APPLIED" and isinstance(auto, Mapping)
+                and auto.get("tool_call_id") == call
+                and auto.get("edit_receipt_id") == primary["receipt_id"]
+                and auto.get("receipt_id") == receipt["receipt_id"] != primary["receipt_id"])
+    if (receipt["receipt_id"] != primary["receipt_id"] or receipt.get("kind") != kind
+            or not primary.get("result_class") or primary["result_class"] != receipt.get("result_class")):
+        return False
+    if tool == "read" and kind == "read":
+        return _ordinary_ledger_read(pending, receipt)
+    return ((tool in _STALLWIRE_EDIT_TOOLS and kind == "edit")
+            or (tool in _STALLWIRE_TEST_TOOLS and kind == "test")
+            or tool == kind == "shell"
+            or (tool == "read_check_receipt" and kind == "read"))
+
+
 def stallwire_no_progress_edit_capped(runtime: object) -> bool:
     state = stallwire_no_progress_edit_state(runtime)
     return bool(state and state.get("capped"))
@@ -1244,9 +1357,12 @@ def observe_closed_action(runtime: object, action: object, observation: object,
                 emit("host_failure_replayed", producer="kernel_tokenlab_stall_breaker",
                      route=route.as_dict(), dispatch=False)
             return None
-    owner = _stallwire_owner(runtime)
     from kernel_capability_floor import enabled as capability_floor_enabled
     count_no_progress = not capability_floor_enabled(runtime)
+    if (not count_no_progress and isinstance(receipt, Mapping)
+            and _pending_native_feedback(runtime, action, receipt)):
+        return None
+    owner = _stallwire_owner(runtime)
     signal = owner.observe(
         row, action=action, observation=observation,
         count_no_progress=count_no_progress,
