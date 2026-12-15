@@ -458,7 +458,13 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 `STATEFRAME_SHARED_CHECK_CACHE` (`on` or `off`, engine default `off`; set it in the shell you start StateFrame from, or in a custom profile) lets the check run after each edit and the check run at closure share one cache of proofs keyed by the check's exact instance (snapshot, check, selection, fixture and environment). With it on, a proof that one path ran is reused by the other when the key matches, and the run journal still records each check under its own event kind. The shipped profile sets it to `off`, so the default bytes and check runs are unchanged. With `on`, an identical check is reused rather than run again, so the check runs a session performs can differ from the default.
 
+### Finishing a batch of edits
+
+Suppose a change needs a parser, a formatter and a command that connects them. Tests for the parser and formatter can pass before the command exists. When StateFrame narrows the repair menu, it keeps the file creation tool available if the current task permits it. StateFrame still checks each call before it runs. Look at the result for each file to see which changes took effect.
+
 ### Reading test summaries
+
+A directory run can pass even when a separate check fails outside normal discovery. If StateFrame has both results for the same code, test files and environment, it limits the success message to the public check. Review the separate failure before relying on the change.
 
 If a test selection fails after an edit, check the file path and the exact test name. For example, after renaming a test, the previous name may no longer select anything. The agent receives the tool result before the retry guidance and can request the current name. A selection error alone does not tell you whether the code passed.
 

@@ -172,6 +172,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+An edit can turn the public checks green while a requested file is still missing. StateFrame keeps [permitted file creation available](docs/guide/running.md#finishing-a-batch-of-edits) so the agent can finish the change.
+
 If the agent mistypes the name of a test it just edited, it can [correct the selection](docs/guide/running.md#reading-test-summaries) and continue. StateFrame keeps the failed attempt visible.
 
 After an edit, StateFrame can use a passing automatic check to [update the evidence for that edit](docs/guide/running.md#reading-test-summaries). A check queued by a different edit can still pass while the current change needs verification.

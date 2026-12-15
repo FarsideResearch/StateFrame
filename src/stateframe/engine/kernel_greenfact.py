@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 # Two variants, chosen per request from what the host actually ran. FULL is the original, measured text and is
 # used only when a whole-suite run is known green on the current candidate; PUBLIC (the default) claims only
@@ -128,16 +128,23 @@ def full_suite_green(runtime: object | None) -> bool:
         declared = [str(item) for item in runtime.required_public_selectors()]  # type: ignore[attr-defined]
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return False
+    if not isinstance(current, Mapping) or not current:
+        return False
+    covered = False
     for row in receipts:
-        if not hasattr(row, "get"):
-            continue
-        if (type(row.get("exit_code")) is not int or row.get("exit_code") != 0
-                or row.get("binding_stable") is not True
+        if (not isinstance(row, Mapping) or row.get("producer") != "test_subprocess"
                 or row.get("binding") != current or row.get("after_binding") != current):
             continue
-        if any(_is_whole_suite_selector(item, root, declared) for item in _receipt_selectors(row)):
-            return True
-    return False
+        # A directory pass can omit an explicitly run test. Check every current
+        # receipt before saying all passed, regardless of execution order.
+        if (row.get("binding_stable") is not True or type(row.get("exit_code")) is not int
+                or row["exit_code"] != 0 or row.get("execution_complete", True) is not True
+                or row.get("execution_stop") is not None
+                or row.get("outcome") not in (None, "PASS", "UNKNOWN")):
+            return False
+        if not covered:
+            covered = any(_is_whole_suite_selector(item, root, declared) for item in _receipt_selectors(row))
+    return covered
 
 
 def select_greenfact_text(runtime: object | None) -> str:
