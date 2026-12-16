@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.34 (2026-12-16)
+
+- The hosted profile reviews each new acceptance witness before saving it. A reviewer must identify a contradiction with exact quotes from the specification and the check before the host can withhold it. The author gets one replacement attempt. Uncertain checks stay active.
+- Generated checks that cannot parse or fail before reaching their own assertion are recorded in the journal as host faults when the validator is on. As before, they never fail the product or delay completion.
+
 ## 0.12.33 (2026-12-16)
 
 - The hosted profile now includes selected repository documentation when extracting requirements and writing acceptance tests. Documents named in the task take priority over the top-level README. The journal records the selection.

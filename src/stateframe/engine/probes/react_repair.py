@@ -8607,6 +8607,7 @@ def _guarded_decide2_choice(measurement, body, api, key, *, side_call_contract=N
 def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=None):
     """Bind the auxiliary choice to its request identity and transport policy."""
     from kernel_blind_witness import active_author_attempt
+    from kernel_launch_identity_cost import CHECK_VALIDATOR_TOOL
     from kernel_measurement import RequestCapture, digest
     from kernel_pilot import charge
     from kernel_request_kind import bind_auxiliary
@@ -8638,6 +8639,18 @@ def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=N
         apply_body(body, capture.frame_route, default_endpoint=api)
     choice = capture.send(body, api, key, side_call_contract=side_call_contract,
                           transport_attempt_limit=1 if attempt is not None else None)
+
+    def with_route_limit(response):
+        effective = body.get("max_tokens")
+        if type(effective) is int and type(requested) is int and effective < requested:
+            from kernel_v46_mechanism_wiring import RoutedSideCallReply
+            return RoutedSideCallReply(response, effective)
+        return response
+
+    if getattr(side_call_contract, "tool_name", None) == CHECK_VALIDATOR_TOOL:
+        # Only after send validates the choice. Never reconstruct usage from
+        # choice-local fields or flatten multiple answers into a single verdict.
+        return with_route_limit(getattr(capture, "_check_validator_response", None))
     completion = getattr(capture, "v43g_logical_completion_tokens", None)
     extraction_guard = (getattr(side_call_contract, "tool_name", None) == "spec_obligations_answer"
                         and _spec_extraction_guards())
@@ -8649,12 +8662,7 @@ def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=N
             and (extraction_guard or "usage" not in choice)
             and type(completion) is int and completion > 0):
         choice = {**choice, "usage": {"completion_tokens": completion}}
-    effective = body.get("max_tokens")
-    if extraction_guard and type(effective) is int and type(requested) is int and effective < requested:
-        from kernel_v46_mechanism_wiring import RoutedSideCallReply
-
-        return RoutedSideCallReply(choice, effective)
-    return choice
+    return with_route_limit(choice) if extraction_guard else choice
 
 
 def _ledger_has_event(ledger: object, expected_kind: str) -> bool:
@@ -9360,7 +9368,8 @@ def _advance_blind_witness_authoring(
 
     outcome = author_witness_wave(
         schedule, spec_text=spec_text, repo_root=root, call=call, window=window,
-        cap=cap, journal=journal, max_groups=_authoring_parallel_limit())
+        cap=cap, journal=journal, max_groups=_authoring_parallel_limit(),
+        validator=_host_check_validator(choice, spec_text=spec_text, state=state, journal=journal))
     if outcome["status"] != "in_flight":
         state["last_author_step"] = step
     journal.emit("blind_witness_authoring_wave", solver_step=step,
@@ -9368,6 +9377,21 @@ def _advance_blind_witness_authoring(
                  missing_count=len(outcome["missing_ids"]),
                  pending_count=len(outcome["pending_ids"]), status=outcome["status"])
     return dict(outcome["authored_paths"])
+
+
+def _host_check_validator(choice: Callable[..., object], *, spec_text: str,
+                          state: dict[str, object], journal: object) -> object | None:
+    """The run's host check validator (None when off): one forced verdict call per new check.
+
+    It sees only the spec text the author received and the check's code, and it can
+    only withhold a host-written check (kernel_check_validator invariant).
+    """
+    from kernel_check_validator import build
+
+    def send(body: Mapping[str, object], contract: object) -> object:
+        return choice(body, side_call_contract=contract)
+
+    return build(spec_text, send=send, emit=journal.emit, state=state, model=MODEL)
 
 
 def _require_blind_witness_binding(

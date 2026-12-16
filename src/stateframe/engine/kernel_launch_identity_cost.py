@@ -27,6 +27,9 @@ SIDE_CALL_REASONING_EFFORT_ENV = "REACT_SIDE_CALL_REASONING_EFFORT"
 # Requirement extraction is the one side call that may reason; the operator names the effort.
 SPEC_EXTRACTION_REASONING_ENV = "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT"
 SPEC_EXTRACTION_TOOL = "spec_obligations_answer"
+# The host check validator's verdict call may also reason, at its own operator-named effort.
+CHECK_VALIDATOR_REASONING_ENV = "STATEFRAME_CHECK_VALIDATOR_REASONING_EFFORT"
+CHECK_VALIDATOR_TOOL = "check_consistency_verdict"
 REASONING_PROFILE_ENV = "STATEFRAME_REASONING_PROFILE"
 REASONING_MODE_ENV = "STATEFRAME_REASONING_MODE"
 UNKNOWN = "UNKNOWN"
@@ -195,16 +198,32 @@ def require_strict_side_call_reasoning_off(effort: object) -> None:
         )
 
 
-def spec_extraction_reasoning_effort(environ: Mapping[str, str] | None = None) -> str | None:
-    """The operator-confirmed reasoning effort for requirement extraction; None when off."""
+def _configured_effort(environ: Mapping[str, str] | None, name: str) -> str | None:
     source = os.environ if environ is None else environ
-    effort = source.get(SPEC_EXTRACTION_REASONING_ENV, "none").strip().lower()
+    effort = source.get(name, "none").strip().lower()
     if effort not in OPENAI_REASONING_EFFORTS:
         raise ProviderBoundaryContractError(
             "invalid_reasoning_effort",
-            f"{SPEC_EXTRACTION_REASONING_ENV} must be one of none|minimal|low|medium|high|xhigh|max",
+            f"{name} must be one of none|minimal|low|medium|high|xhigh|max",
         )
     return None if effort == "none" else effort
+
+
+def spec_extraction_reasoning_effort(environ: Mapping[str, str] | None = None) -> str | None:
+    """The operator-confirmed reasoning effort for requirement extraction; None when off."""
+    return _configured_effort(environ, SPEC_EXTRACTION_REASONING_ENV)
+
+
+def check_validator_reasoning_effort(environ: Mapping[str, str] | None = None) -> str | None:
+    """The operator-confirmed reasoning effort for the host check validator; None when off."""
+    return _configured_effort(environ, CHECK_VALIDATOR_REASONING_ENV)
+
+
+# Side-call answer tools that may reason, each at the effort its own profile value names.
+_REASONING_SIDE_CALL_TOOLS = {
+    SPEC_EXTRACTION_TOOL: spec_extraction_reasoning_effort,
+    CHECK_VALIDATOR_TOOL: check_validator_reasoning_effort,
+}
 
 
 def admitted_side_call_effort(
@@ -213,21 +232,28 @@ def admitted_side_call_effort(
 ) -> str | None:
     """The reasoning effort a side-call body may carry past the strict boundary, else None.
 
-    Only the dedicated requirement-extraction answer tool qualifies, and only at
-    exactly the effort the operator configured for it. Every other side call keeps
-    the explicit reasoning-off contract.
+    Only a dedicated answer tool listed in ``_REASONING_SIDE_CALL_TOOLS`` qualifies
+    (requirement extraction, host check validation), only as the single forced
+    tool, and only at exactly the effort the operator configured for that tool.
+    Every other side call keeps the explicit reasoning-off contract.
     """
-    effort = spec_extraction_reasoning_effort(environ)
-    if effort is None or not isinstance(body, Mapping) or body.get("reasoning_effort") != effort:
+    if not isinstance(body, Mapping):
         return None
     choice = body.get("tool_choice")
     function = choice.get("function") if isinstance(choice, Mapping) else None
     tools = body.get("tools")
-    if (not isinstance(function, Mapping) or function.get("name") != SPEC_EXTRACTION_TOOL
-            or not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], Mapping)):
+    if (not isinstance(function, Mapping) or not isinstance(tools, list) or len(tools) != 1
+            or not isinstance(tools[0], Mapping)):
+        return None
+    name = function.get("name")
+    configured = _REASONING_SIDE_CALL_TOOLS.get(name) if isinstance(name, str) else None
+    if configured is None:
         return None
     tool_function = tools[0].get("function")
-    if not isinstance(tool_function, Mapping) or tool_function.get("name") != SPEC_EXTRACTION_TOOL:
+    if not isinstance(tool_function, Mapping) or tool_function.get("name") != name:
+        return None
+    effort = configured(environ)
+    if effort is None or body.get("reasoning_effort") != effort:
         return None
     return effort
 
@@ -987,6 +1013,7 @@ __all__ = [
     "apply_global_reasoning_off",
     "assert_global_reasoning_off",
     "build_run_certificate",
+    "check_validator_reasoning_effort",
     "deployed_source_digest",
     "enforce_provider_body",
     "reasoning_profile",

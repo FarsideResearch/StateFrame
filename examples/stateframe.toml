@@ -162,7 +162,10 @@
 # Reference line hashes: 7392e3cbb0b0662d86090fa5 3e6195dbcc11363a1b23ed4c 15b549e6dc3bc77988f0a988 c11738c21783aacb05e93ac3 163edd9342ca30c0012c23c9 9855386df2330c858738f4dc 4f8308a948d62be9c70a001e 2fb31ea40bc5d3d748e267f7
 # Reference line hashes: 31631331d88e51fe68323cad ea22cf94209c92aa26d3d5f9 ffbe0c85fefede7b7cfc0049 9855386df2330c858738f4dc 0cab7318d68fc791216fa2ad 59262b3464f2312ee2954bb1 885cc806c43a94f57abe9829 3ea5c5fed9b115f9ee7edb87
 # Reference line hashes: cb4f75716371dae050d34840 9855386df2330c858738f4dc 1bc935840a8e38db03dd70db 2fb31ea40bc5d3d748e267f7 b70b74517b2ead66cd3eec74 6d42b1d83862ff9867c06470 eb28af3032ea83755dd4d9f5 9855386df2330c858738f4dc
-# Reference line hashes: fb109e4cd1d901a9f72f126c a900c62060bcf72ebca62903 e6daf08b2ae12524ff71fac3 2f43cf67edcf9e1590b8a11c 4ae5dfc15bd0fd206f98ea48 9855386df2330c858738f4dc 003f86fb062878f42f8c7f7a 2fb31ea40bc5d3d748e267f7
+# Reference line hashes: fb109e4cd1d901a9f72f126c a900c62060bcf72ebca62903 e6daf08b2ae12524ff71fac3 2f43cf67edcf9e1590b8a11c 4ae5dfc15bd0fd206f98ea48 9855386df2330c858738f4dc 034eefe9837883d08c87e51a 2fb31ea40bc5d3d748e267f7
+# Reference line hashes: b70b74517b2ead66cd3eec74 9f0de0e55ed757275096d6db 8ae2255c5340bab01d0c9394 9855386df2330c858738f4dc 4892e6eb3422e65fc50efa41 49d7010e7d5ae24876008616 5c672250212a696c861008b1 30c215fbee7e562977432896
+# Reference line hashes: 929776bef2c3975e82777409 9855386df2330c858738f4dc d050b6be39ea309acea1dfb3 067f9b08666295273bdf608f 59af972c85b7a1900dce6af2 debb99df6059cf090f219585 ce3d0766db18708929f40a8c 9855386df2330c858738f4dc
+# Reference line hashes: 2ff9811e79f11cce10350549 69d4eab0d4a2788cf9b642e7 f26e9d0188364c76b05b2fdc 90fc7ce5a7dd28cb7dca7c44 a2ed32d8c01609603f979f42 9855386df2330c858738f4dc 003f86fb062878f42f8c7f7a 2fb31ea40bc5d3d748e267f7
 # Reference line hashes: b70b74517b2ead66cd3eec74 f3aa026bd731f2e99a8338a8 4dfdce32e455acf921bbfd8b 9855386df2330c858738f4dc 80e07b216923de87e1219810 5351ab5683eb071d940aa438 cf948b791ca188966416252f 4ff3112807bf8b440d532ac1
 # Reference line hashes: d45ffa6b81c4770aad2d2ee9 9855386df2330c858738f4dc 896bd5f4ed8b8453ef08560d 5351ab5683eb071d940aa438 cf948b791ca188966416252f 4446fd595864163eb0503fc0 5b649b12f03c7a5e3ea3f5fd 9855386df2330c858738f4dc
 # Reference line hashes: 0ec62589f93f488ef868db72 24d7eef9068e9267b0a2c357 9ea43d3aa3936617152b3732 09845d7fb70460ff5a66ee0f 55f2a05d3a9d328da31fdaa3 9855386df2330c858738f4dc c91aff959aa2c6ee1e32224c 5351ab5683eb071d940aa438
@@ -1603,6 +1606,30 @@
 # | Default: 300.0
 # | When to change: Base seconds of inactivity before the host stops a check. The host may scale this wait under load. Available by default.
 # check_stall_seconds = 300.0 # Reference example
+# |
+# | Retire generated checks that contradict the task documents
+# | Choices: true, false
+# | Default: true
+# | When to change: Review each new acceptance witness against the task and its documents before saving it. Withhold a check only if the reviewer identifies a contradiction with exact quotes from both sources. The author gets one replacement attempt. Uncertain checks remain active. Review cannot pass checks or approve completion. Enabled in the hosted profile. A custom profile that omits this setting leaves it disabled. One review per witness and at most one follow-up for computed facts. Both count toward check_validator_max_calls. A replacement requires an extra author call and its own review.
+# check_validator = true # Reference example
+# |
+# | Most validator calls in one run
+# | Choices: min 0, max 10000
+# | Default: 40
+# | When to change: Validator side calls allowed per run, counting fact follow-ups. Checks reviewed after the budget is spent stay live. Bounds the cost and time of validation on tasks with many requirements.
+# check_validator_max_calls = 40 # Reference example
+# |
+# | Output budget of one validator call
+# | Choices: min 256, max 65536
+# | Default: 8000
+# | When to change: Completion tokens allowed for one validator answer, reasoning included. An answer that uses the whole budget counts as cut and keeps the check live. Leaves room for reasoning while bounding each call.
+# check_validator_max_tokens = 8000 # Reference example
+# |
+# | Reasoning effort for the check validator
+# | Choices: "none", "minimal", "low", "medium", "high", "xhigh", "max"
+# | Default: "low"
+# | When to change: Lets the validator side call reason at this effort. With none, or with reasoning switched off for the profile, the validator makes no call and every check stays live. Without reasoning the validator caught few contradicting checks. Reasoning tokens on each validator call.
+# check_validator_reasoning_effort = "low" # Reference example
 # |
 # | Check visible acceptance criteria before completion
 # | Choices: true, false

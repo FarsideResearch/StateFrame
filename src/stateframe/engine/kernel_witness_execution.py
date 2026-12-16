@@ -642,6 +642,13 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                     error_type = observation[len(CONSTRUCTION_PREFIX):].partition(":")[0]
                     _emit(getattr(journal, "emit", None), "witness_construction_error",
                           obligation_id=ident, node_id=selector, revision=revision, error_type=error_type)
+                    # A host check that never reached an assertion of its own is a host fault.
+                    if __package__:
+                        from .kernel_check_validator import record_structural_fault
+                    else:
+                        from kernel_check_validator import record_structural_fault
+                    record_structural_fault(getattr(journal, "emit", None), ident, "construction_error",
+                                            f"{error_type} in {selector} at revision {revision}")
                 return tuple(selected), outcome, observation[:_OBSERVATION_LIMIT]
     return (), "setup_error", "WorkspaceError: no valid host observation for selected node"
 

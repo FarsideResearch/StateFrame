@@ -1500,6 +1500,22 @@ DOCUMENTED_REJECT.update({
     "spec_sources_selected": (
         "The selected documents fix the spec text that extraction and witness authoring are frozen against."
     ),
+    "check_validator_verdict": (
+        "A validator answer decides whether a host witness is written; its cache and call count live in the "
+        "checkpointed witness state."
+    ),
+    "host_check_retired": (
+        "A retired host witness is never written, so the witness registry and later evidence differ."
+    ),
+    "host_check_replaced": (
+        "The replacement witness, not the first authored one, is bound to the obligation."
+    ),
+    "host_check_unavailable": (
+        "The obligation keeps no host witness after a retirement, which changes its witness status."
+    ),
+    "host_check_fault": (
+        "A structural host-check fault accompanies a missing or setup-dropped witness record."
+    ),
     "static_delivery_check": (
         "A static finding can consume a completion refusal and change whether the candidate is admitted."
     ),
