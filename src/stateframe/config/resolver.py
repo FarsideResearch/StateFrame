@@ -132,9 +132,17 @@ _CLI_ONLY_VALUES = {"--shell": "unrestricted", "--shell-network": "full",
 _HOST_ENV_PREFIXES = profiles.PRIVILEGED_PREFIXES
 # These switches control behavior inside an already authorized shell tool.
 _SHELL_BEHAVIOR_CARRIERS = {"STATEFRAME_SHELL_STATE", "STATEFRAME_SHELL_ENV_IDENTITY_EPOCH"}
-# The packaged profile enables these checks. Engines using a custom profile
-# without the corresponding setting keep the engine's off fallback.
-_PROFILE_ONLY_SPEC_CHECKS = {"STATEFRAME_SPEC_WITNESSES"}
+# Catalog defaults describe the hosted profile. If the selected profile omits a
+# setting, report the fallback its engine reader will actually use.
+_SPEC_ENGINE_FALLBACKS = {
+    "STATEFRAME_SPEC_WITNESSES": False,
+    "STATEFRAME_SPEC_SOURCES": False,
+    "STATEFRAME_SPEC_EXTRACTION_GUARDS": False,
+    "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT": "none",
+    "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS": 6000,
+    "STATEFRAME_WITNESS_MAX_RUNS": 0,
+    "STATEFRAME_WITNESS_REVISION_BUDGET_S": 0.0,
+}
 
 REASONING_BUDGET_KEY = "reasoning_budget_tokens"
 REASONING_BUDGET_FLAG = "--reasoning-budget-tokens"
@@ -775,8 +783,8 @@ def _resolve(cli: dict, env: Mapping, inputs: list, *, only_with_file: bool = Fa
     for key, entry in entries.items():
         if key in REASONING_BUDGET_SETTINGS:
             continue
-        if entry.env in _PROFILE_ONLY_SPEC_CHECKS and sources[key] == "default":
-            values[key] = False
+        if entry.env in _SPEC_ENGINE_FALLBACKS and sources[key] == "default":
+            values[key] = _SPEC_ENGINE_FALLBACKS[entry.env]
         env_names = (entry.env, *entry.old_env)
         negative_aliases = ("--no-" + flag[2:] for flag in (entry.cli, *entry.old_cli)
                             if entry.old_cli and flag and not flag.startswith("--no-"))

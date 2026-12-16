@@ -906,11 +906,39 @@ def execute_current(root: Path, state: dict, journal: object,
         admission["atom_clauses"] if admission and os.environ.get("STATEFRAME_TESTMAKER", "off").strip().lower()
         == "on" else {}
     )
-    for ident, source in sources.items():
+    plan = _revision_plan(root, revision, previous) if visible_recheck is None else None
+    earlier = _earlier_rows(previous, sources, available) if plan is not None else {}
+    stale: list[WitnessVerdict] = []
+    carried: set[str] = set()
+    for ident in (plan.order(list(sources)) if plan is not None else list(sources)):
+        source = sources[ident]
         if (ident in prior_rows and previous["sources"].get(ident) == source
                 and previous["frozen_available"].get(ident) == available[ident]):
             rows.extend(prior_rows[ident])
             continue
+        if plan is not None and ident not in bindings:
+            old = earlier.get(ident, [])
+            # Setup failures are not evidence about the product. In particular, a
+            # temporary workspace failure must still retry on the same revision.
+            if (old and not any(row.outcome == "setup_error" for row in old)
+                    and plan.unaffected(ident, source["path"])):
+                # Nothing the check can reach changed since it ran: its result still holds.
+                plan.note_carried(ident)
+                carried.add(ident)
+                kept = [replace(_verdict(ident, row.node_id, revision, row.outcome, row.observation,
+                                         source=row.source), failure_location=row.failure_location)
+                        for row in old]
+                if routing:
+                    unrouted.extend(kept)
+                rows.extend(kept)
+                continue
+            reason = plan.admit()
+            if reason is not None:
+                # Not run this revision: the last result keeps its own (older) revision.
+                plan.note_skipped(ident, reason)
+                stale.extend(old)
+                continue
+            plan.note_run(ident)
         sealed = frozen[ident] if frozen is not None else None
         expand_case = "witness_id" in source
         trace_options = {"retain_product_frame": True} if ident in generated else {}
@@ -941,6 +969,11 @@ def execute_current(root: Path, state: dict, journal: object,
         fields.pop("source")
         receipts.append(fields)
     emitter = getattr(journal, "emit", None)
+    executed_receipts = [fields for fields in receipts if fields["obligation_id"] not in carried]
+    for verdict in stale:
+        fields = _receipt_fields(verdict)
+        fields.pop("source")
+        receipts.append(fields)
     advisory = dict(previous.get("advisory", {}))
     passed = dict(previous.get("passed", {}))
     regressed = dict(previous.get("regressed", {}))
@@ -962,7 +995,8 @@ def execute_current(root: Path, state: dict, journal: object,
                       new_receipt=verdict.receipt_id)
     if routing:
         for verdict in unrouted:
-            _emit(emitter, "witness_executed", **asdict(verdict))
+            if verdict.obligation_id not in carried:
+                _emit(emitter, "witness_executed", **asdict(verdict))
         for verdict, route in events:
             fields = _receipt_fields(verdict)
             fields.pop("source")
@@ -972,8 +1006,10 @@ def execute_current(root: Path, state: dict, journal: object,
             _emit(emitter, "decomp_atom_routed", atom=verdict.obligation_id, node=verdict.node_id,
                   revision=verdict.revision, route=route, receipt=verdict.receipt_id)
     else:
-        for fields in receipts:
+        for fields in executed_receipts:
             _emit(emitter, "witness_executed", **fields)
+    if plan is not None:
+        _emit(emitter, plan_event(), **plan.journal_fields())
     execution = {
         "revision": revision, "sources": sources,
         "delivered": previous.get("delivered", {}), "receipts": receipts,
@@ -981,6 +1017,8 @@ def execute_current(root: Path, state: dict, journal: object,
     }
     if routing:
         execution["decomp_atoms"] = True
+    if plan is not None:
+        execution["bounded"] = plan.state(list(sources))
     if visible_on and ("visible_no_break" in state or "visible_baseline" in state
                        or "visible_passes" in previous):
         _retain_visible_results(state, previous, execution, rows)
@@ -995,6 +1033,47 @@ def execute_current(root: Path, state: dict, journal: object,
     state[_STATE_KEY] = execution
     _EXECUTED_ROOTS[id(state)] = root
     return tuple(rows)
+
+
+def plan_event() -> str:
+    from kernel_witness_bounds import EVENT
+
+    return EVENT
+
+
+def _revision_plan(root: Path, revision: str, previous: Mapping) -> object | None:
+    """The bounded-execution plan for this revision, or None when unbounded (the default)."""
+    from kernel_witness_bounds import RevisionPlan, bounds, tree_digests
+
+    limits = bounds()
+    if limits is None:
+        return None
+    from kernel_blind_witness import _WITNESS_COPY_IGNORED
+    from kernel_effects import EffectError
+
+    try:
+        digests = tree_digests(root, lambda path: path.rpartition("/")[2] in _WITNESS_COPY_IGNORED)
+    except (OSError, EffectError, ValueError) as error:
+        _LOGGER.warning("Bounded witness execution unavailable (%s); running every check",
+                        type(error).__name__)
+        return None
+    return RevisionPlan(root, revision, previous, digests, limits)
+
+
+def _earlier_rows(previous: Mapping, sources: Mapping, available: Mapping | None
+                  ) -> dict[str, list[WitnessVerdict]]:
+    """Each check's last recorded rows, kept only while its authored source is unchanged."""
+    earlier: dict[str, list[WitnessVerdict]] = {}
+    old_sources = previous.get("sources", {}) if isinstance(previous, Mapping) else {}
+    old_available = previous.get("frozen_available") or {}
+    for row in previous.get("receipts", ()) if isinstance(previous, Mapping) else ():
+        ident = row.get("obligation_id")
+        if (ident not in sources or row.get("source") == _VISIBLE_SOURCE
+                or old_sources.get(ident) != sources[ident]
+                or (available is not None and old_available.get(ident) != available.get(ident))):
+            continue
+        earlier.setdefault(ident, []).append(WitnessVerdict(**row))
+    return earlier
 
 
 # Live workspace root per rail state, kept off the checkpointed state so switch-off bytes stay unchanged.

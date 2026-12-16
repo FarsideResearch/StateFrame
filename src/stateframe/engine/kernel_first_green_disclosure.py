@@ -426,6 +426,17 @@ def _testmaker_admission(runtime: object, *, witnesses_on: bool) -> Mapping | No
     return None
 
 
+# With document-aware extraction a run can hold dozens of obligations; the per-obligation
+# summary lines after the full ones are capped so the reshow stays a bounded block.
+MAX_SUMMARY_LINES = 9
+
+
+def _summary_line_limit() -> int | None:
+    from kernel_spec_sources import enabled
+
+    return MAX_SUMMARY_LINES if enabled() else None
+
+
 def _grouped_reshow(producer: object, runtime: object) -> tuple[tuple[_WitnessRed, ...], list[str]]:
     verdicts = tuple(red for red in producer.scheduled_product_reds(runtime) if red.obligation_id)
     visible = _render_visible_reds(tuple(red for red in verdicts if red.source == "visible_regression"))
@@ -434,9 +445,17 @@ def _grouped_reshow(producer: object, runtime: object) -> tuple[tuple[_WitnessRe
     admission = _testmaker_admission(runtime, witnesses_on=producer.mode() == "on")
     released = admission.get("released", {}) if admission is not None else {}
     owners = admission["atom_clauses"] if released else {}
+    summary_limit = _summary_line_limit()
+    summarized = 0
     for index, (obligation, nodes) in enumerate(groups.items()):
         if index >= FULL_RED_CLAUSES_PER_REQUEST and owners.get(obligation) not in released:
-            blocks.append(f"[generated check, failing summary] obligation={obligation} open_nodes={len(nodes)}")
+            summarized += 1
+            if summary_limit is None or summarized <= summary_limit:
+                blocks.append(f"[generated check, failing summary] obligation={obligation} open_nodes={len(nodes)}")
+            elif summarized == summary_limit + 1:
+                remaining = sum(1 for key in list(groups)[index:]
+                                if owners.get(key) not in released)
+                blocks.append(f"[generated check, failing summary] {remaining} more obligations fail")
             continue
         entries = [(node, _render_witness_red(producer, runtime, node)) for node in nodes]
         reds.extend(entries)

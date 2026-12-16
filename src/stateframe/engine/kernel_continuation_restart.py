@@ -1260,6 +1260,9 @@ DOCUMENTED_REJECT.update({
     "witness_executed": (
         "An individual witness execution changes revision-bound evidence and the pending product reds."
     ),
+    "witness_execution_bounded": (
+        "Bounded execution carried or skipped checks, changing which results are current for the revision."
+    ),
     "witness_regressed": (
         "A passing witness turned red and is delivered to the next request as a regression."
     ),
@@ -1478,6 +1481,24 @@ DOCUMENTED_REJECT.update({
     ),
     "spec_obligations_salvaged": (
         "The recovered rows change which obligations initialize the spec ledger and which use fallback."
+    ),
+    "spec_obligations_empty_answer": (
+        "An empty extraction answer schedules a retry or ends the ask, changing the initial obligations."
+    ),
+    "spec_obligations_extraction_failed": (
+        "The extraction ended without model obligations and the initial set came from a fallback."
+    ),
+    "spec_obligations_section": (
+        "A per-section extraction ask contributed rows to the obligations that initialize the witnesses."
+    ),
+    "spec_obligations_reasoning_rejected": (
+        "The provider refused the extraction reasoning setting; later extraction asks are sent without it."
+    ),
+    "spec_sources_failed": (
+        "Document selection failed and the spec text fell back to the task message alone."
+    ),
+    "spec_sources_selected": (
+        "The selected documents fix the spec text that extraction and witness authoring are frozen against."
     ),
     "static_delivery_check": (
         "A static finding can consume a completion refusal and change whether the candidate is admitted."

@@ -471,16 +471,37 @@ def _decide2_tool_surface(
 
 
 @dataclass(frozen=True)
+class RoutedSideCallReply:
+    """Host-owned output limit paired with the reply, outside provider JSON."""
+
+    response: object
+    max_tokens: int
+
+
+@dataclass(frozen=True)
 class Decide2SideCallContract:
     """Contract for one proposal request, independent of the solver runtime."""
 
     decision_id: str
     permitted_effect: str = "PROPOSE_ONLY"
     tool_name: str = "decide2_answer"
+    # Set only by the requirement-extraction owner when the operator configured an effort;
+    # the strict boundary admits it for that one answer tool (kernel_launch_identity_cost).
+    reasoning_effort: str | None = None
+
+    @staticmethod
+    def response_and_limit(response: object, requested: int) -> tuple[object, int]:
+        if isinstance(response, RoutedSideCallReply):
+            return response.response, min(requested, response.max_tokens)
+        return response, requested
 
     def validate(self, body: Mapping[str, object]) -> None:
         kwargs = body.get("chat_template_kwargs")
-        if not isinstance(kwargs, Mapping) or kwargs.get("enable_thinking") is not False:
+        if self.reasoning_effort is not None:
+            if (not isinstance(kwargs, Mapping) or kwargs.get("enable_thinking") is not True
+                    or body.get("reasoning_effort") != self.reasoning_effort):
+                raise ValueError("side-call reasoning must match the configured extraction effort")
+        elif not isinstance(kwargs, Mapping) or kwargs.get("enable_thinking") is not False:
             raise ValueError("DECIDE2 side-call reasoning must be explicitly disabled")
         tools = body.get("tools")
         if not isinstance(tools, list) or len(tools) != 1:

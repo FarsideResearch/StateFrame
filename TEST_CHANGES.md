@@ -1,9 +1,15 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Hosted profile delta | Four hosted settings differed from the local reference. | Pin the eight extraction settings and two execution limits for the hosted profile. | The local profile and the historical launch environment omit these settings. |
+| Documented profile switches | The profile inventory omitted seven new extraction settings and two witness limits. | Require profile guidance for all nine additions. | Profile selection controls the defaults. |
+| Configuration inspection | Omitted extraction settings could appear to use the hosted defaults. | Check hosted, local and custom values and explicit overrides. | The reported 6,000-token fallback must match the engine. |
+| Routed extraction | Only the requested output limit was checked. | Exercise caps below and above the request, replies one token short of the limit and the disabled guard. | A lower route cap can cut an answer that looks complete. Check the retry count and recorded budget when the route prevents further growth. |
+| Extraction completion counts | A choice could hide the final response's completion count. | Cover empty and conflicting counts with the guard enabled and disabled. | Only the final response determines whether a guarded extraction filled its budget. |
 | Python definition edits | Identical source could occur before the target. | Exercise sibling methods, examples, UTF-8, physical line endings and decorators. | Preserve every byte outside the selected definition. |
 | Review diff | A new empty file could be omitted from a successful patch. | Apply a mixed diff with Git and inspect the received files. | Preserve empty markers and keep omission notices for unsupported cases. |
 | Repair menu | File creation could disappear while other file operations remained available. | Check the current schema, existing selection, restricted tool sets and failed admission. | Keep permitted creates available without granting new permissions. |
 | Test summary | A directory pass could hide a failing check. | Exercise both orders, changed inputs, stopped checks and incomplete results. | Limit the success message to what the current evidence supports. |
+| Adjacent release | The previous comparison used 0.12.31. | Compare all ten requests directly with signed 0.12.32. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.30. | Compare all ten requests directly with signed 0.12.31. | All ten bodies matched exactly. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.29. | Compare all ten requests directly with signed 0.12.30. | All ten bodies matched exactly. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.28 and removed a stale warning. | Compare all ten requests directly with 0.12.29. | The warning was already removed in that release. No request substitutions apply. |

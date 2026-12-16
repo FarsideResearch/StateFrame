@@ -41,6 +41,22 @@
   },
   "cells": [
     {
+      "scenario_id": "test_spec_sources_selection_test_selection_is_byte_identical_whatever_the_file_creation_order",
+      "nodeid": "tests/test_spec_sources_selection.py::test_selection_is_byte_identical_whatever_the_file_creation_order",
+      "item_nodeids": [
+        "tests/test_spec_sources_selection.py::test_selection_is_byte_identical_whatever_the_file_creation_order"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert first.text == second.text"
+    },
+    {
       "scenario_id": "test_answer_reserve_test_off_leaves_body_byte_identical",
       "nodeid": "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical",
       "item_nodeids": [

@@ -31,9 +31,29 @@ HOSTED_DELTA = {
     # Hosted replies arrive only after the whole generation: a silent request past this
     # is resent (measured Flash p99 152 s, max 875 s over 5331 sends).
     "STATEFRAME_REMOTE_SILENCE_CAP_S": "900",
+    # Requirement extraction reads the documents the task names, reasons at low effort
+    # and treats full-budget or empty answers as failures (hosted model only).
+    "STATEFRAME_SPEC_EXTRACTION_GUARDS": "on",
+    "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT": "low",
+    "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS": "16000",
+    "STATEFRAME_SPEC_SOURCES": "on",
+    "STATEFRAME_SPEC_SOURCES_FILE_BYTES": "12288",
+    "STATEFRAME_SPEC_SOURCES_MAX_SECTIONS": "4",
+    "STATEFRAME_SPEC_SOURCES_SECTION_BYTES": "2048",
+    "STATEFRAME_SPEC_SOURCES_TOTAL_BYTES": "16384",
+    # Ordinary witness files stop starting at 12 runs or 90 seconds, never-run files first.
+    "STATEFRAME_WITNESS_MAX_RUNS": "12",
+    "STATEFRAME_WITNESS_REVISION_BUDGET_S": "90",
 }
+SPEC_SOURCE_SWITCHES = (
+    "STATEFRAME_SPEC_EXTRACTION_GUARDS", "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT",
+    "STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS", "STATEFRAME_SPEC_SOURCES",
+    "STATEFRAME_SPEC_SOURCES_FILE_BYTES", "STATEFRAME_SPEC_SOURCES_MAX_SECTIONS",
+    "STATEFRAME_SPEC_SOURCES_SECTION_BYTES", "STATEFRAME_SPEC_SOURCES_TOTAL_BYTES",
+    "STATEFRAME_WITNESS_MAX_RUNS", "STATEFRAME_WITNESS_REVISION_BUDGET_S",
+)
 # Hosted-only switches added after the R1 gate run: in the delta, absent from its launch environment.
-HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S",)
+HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S", *SPEC_SOURCE_SWITCHES)
 
 
 def _document(name: str) -> dict:
