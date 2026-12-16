@@ -6067,11 +6067,14 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                          (multi_file and _qualified.get(id(n)) == name)))
         if target_match:
             target_kind = "class" if is_class else "function"
-            if os.environ.get("STATEFRAME_FRAME_EDIT_INTEGRITY", "off") == "on":
-                from kernel_frame_edit_integrity import definition_source
-                old = definition_source(txt, n)
-            else:
-                old = ast.get_source_segment(txt, n)
+            from kernel_jq_class_edit import _node_span
+            # AST columns count UTF-8 bytes. Keep the physical offsets of the
+            # selected definition, including decorators only when it owns them.
+            start, end = _node_span(
+                txt, n,
+                include_decorators=os.environ.get("STATEFRAME_FRAME_EDIT_INTEGRITY", "off") == "on",
+            )
+            old = txt[start:end]
             if not old:
                 if target_kind == "class":
                     return "edit failed: could not locate the class body"
@@ -6121,7 +6124,8 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                 return ("edit NO-OP: your replacement is IDENTICAL to the current source — "
                         "nothing changed. The bug is still present; the fix requires a "
                         "DIFFERENT expression somewhere in this function.")
-            candidate = txt.replace(old, replacement, 1)
+            # Identical text can occur earlier in a comment, string or another scope.
+            candidate = txt[:start] + replacement + txt[end:]
             normalized_candidate, normalization_refusal = _normalize_candidate_for_publication(
                 path, replacement.encode("utf-8"), mode="complete-definition", root=root,
                 target=name, target_ref=target_ref,
@@ -6135,8 +6139,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
             except UnicodeDecodeError:
                 return "edit REJECTED: normalized candidate is not valid UTF-8"
             # VALIDATE THE RESULT, NOT JUST THE PART (E290's cause): a function that parses
-            # alone can still break the FILE when spliced (indentation context, `old`
-            # matching inside a string). Never write a file that does not parse.
+            # alone can still break the file when spliced into its indentation context.
             try:
                 ast.parse(candidate)
             except SyntaxError as e:

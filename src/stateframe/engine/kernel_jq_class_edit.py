@@ -9,6 +9,7 @@ the source does not identify exactly one class.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import pathlib
@@ -219,7 +220,18 @@ def _decorator_start(source: str, offsets: Sequence[int], node: ast.AST) -> int:
         cursor -= 1
     if cursor >= 0 and source[cursor] == "@":
         return cursor
-    return pos
+
+    # Parentheses and comments can put the expression several lines after
+    # the decorator marker. Token columns count characters on physical lines.
+    marker = None
+    for token in tokenize.generate_tokens(io.StringIO(source, newline=None).readline):
+        row, col = token.start
+        index = offsets[row - 1] + col
+        if index >= pos:
+            break
+        if token.type == tokenize.OP and token.string == "@":
+            marker = index
+    return marker if marker is not None else pos
 
 
 def _node_span(source: str, node: ast.AST, *, include_decorators: bool = False) -> tuple[int, int]:
