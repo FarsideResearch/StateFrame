@@ -8323,8 +8323,12 @@ def _public_requirement_refusal(information, detail: str, *, witness: bool = Fal
 
 
 def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: int,
-                    *, decision_id: str) -> str:
-    """Use the captured DECIDE2 transport for one host-owned extraction call."""
+                    *, decision_id: str, journal: object = None,
+                    settings: dict[str, object] | None = None) -> str:
+    """Use the captured DECIDE2 transport for one host-owned extraction call.
+
+    ``settings`` is shared by one run's extraction calls: once the provider rejects the
+    reasoning setting, later calls in the run are sent without it."""
     from kernel_v46_mechanism_wiring import Decide2SideCallContract
 
     from stateframe.config.resolver import apply_optional_reasoning_budget
@@ -8375,6 +8379,7 @@ def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: in
             },
         },
     }
+    effort = None if settings is not None and settings.get("reasoning_rejected") else _spec_extraction_effort()
     body = {
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -8382,19 +8387,72 @@ def _spec_side_call(provider: Callable[..., object], prompt: str, max_tokens: in
         "temperature": 0,
         "tools": [answer_tool],
         "tool_choice": {"type": "function", "function": {"name": name}},
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": effort is not None},
     }
+    if effort is not None:
+        # The strict boundary admits this effort only for this answer tool (operator-confirmed).
+        body["reasoning_effort"] = effort
+        contract = Decide2SideCallContract(decision_id, tool_name=name, reasoning_effort=effort)
+    else:
+        contract = Decide2SideCallContract(decision_id, tool_name=name)
     apply_optional_reasoning_budget(body, key="spec_reasoning_budget_tokens")
-    response = provider(body, side_call_contract=Decide2SideCallContract(decision_id, tool_name=name))
+    try:
+        response = provider(body, side_call_contract=contract)
+    except Exception as error:
+        status = getattr(error, "http_status", None)
+        if effort is None or status not in _REASONING_REJECTION_STATUSES:
+            raise
+        # The provider refused the request with reasoning set: send it once without.
+        if settings is not None:
+            settings["reasoning_rejected"] = True
+        from kernel_spec_obligations import _journal_extract_diagnostic
+
+        _journal_extract_diagnostic(journal, "spec_obligations_reasoning_rejected",
+                                    http_status=status, effort=effort)
+        body.pop("reasoning_effort", None)
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+        response = provider(body, side_call_contract=Decide2SideCallContract(decision_id, tool_name=name))
+    response, limit = Decide2SideCallContract.response_and_limit(response, body["max_tokens"])
     if isinstance(response, str):
         return response
-    text = _spec_side_call_text(response)
-    if _side_call_finish_reason(response) == "length":
+    finish = _side_call_finish_reason(response)
+    tokens = (_side_call_completion_tokens(response) if isinstance(response, Mapping) else None)
+    # A provider can close a cut tool call itself and report "tool_calls": a completion
+    # that used the whole budget is cut whatever finish reason was reported.
+    cap_reached = (finish != "length" and tokens is not None and tokens >= limit
+                   and _spec_extraction_guards())
+    text = _spec_side_call_text(response, truncated=finish == "length" or cap_reached)
+    if finish == "length" or cap_reached:
         # A cut tool call is partial JSON; the extractor journals it and grows the budget.
         from kernel_spec_obligations import ExtractionReply
 
-        return ExtractionReply(text, "length", _side_call_completion_tokens(response))
+        if cap_reached:
+            return ExtractionReply(text, "length", tokens, reported_finish_reason=finish or "unknown")
+        return ExtractionReply(text, "length", tokens)
     return text
+
+
+# A provider that does not accept the reasoning field answers with a request error.
+_REASONING_REJECTION_STATUSES = frozenset({400, 422})
+
+
+def _spec_extraction_effort() -> str | None:
+    """Reasoning effort for requirement extraction, None when off or reasoning is globally off."""
+    from kernel_launch_identity_cost import (
+        reasoning_profile,
+        spec_extraction_reasoning_effort,
+    )
+
+    effort = spec_extraction_reasoning_effort()
+    if effort is None or reasoning_profile().off:
+        return None
+    return effort
+
+
+def _spec_extraction_guards() -> bool:
+    from kernel_spec_sources import guards_enabled
+
+    return guards_enabled()
 
 
 def _side_call_finish_reason(response: object) -> str | None:
@@ -8450,7 +8508,7 @@ def _spec_answer_array(calls: object, *, truncated: bool) -> str:
         return ""
 
 
-def _spec_side_call_text(response: object) -> str:
+def _spec_side_call_text(response: object, *, truncated: bool | None = None) -> str:
     if isinstance(response, Mapping):
         message = response.get("message")
         if not isinstance(message, Mapping):
@@ -8461,7 +8519,8 @@ def _spec_side_call_text(response: object) -> str:
         if isinstance(message, Mapping):
             calls = message.get("tool_calls")
             if calls is not None and calls != []:
-                return _spec_answer_array(calls, truncated=_side_call_finish_reason(response) == "length")
+                cut = (_side_call_finish_reason(response) == "length") if truncated is None else truncated
+                return _spec_answer_array(calls, truncated=cut)
             content = message.get("content") or message.get("reasoning_content")
             if isinstance(content, str):
                 return content
@@ -8568,6 +8627,7 @@ def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=N
     capture.witness_author_attempt = attempt
     bind_auxiliary(capture, "decide2")
     body = dict(body)
+    requested = body.get("max_tokens")
     if _frame_routes.ROUTES_ACTIVE:
         from kernel_frame_routes import apply_body, resolve
         capture.frame_route = resolve("decide2")
@@ -8579,10 +8639,21 @@ def _capture_decide2_choice(measurement, body, api, key, *, side_call_contract=N
     choice = capture.send(body, api, key, side_call_contract=side_call_contract,
                           transport_attempt_limit=1 if attempt is not None else None)
     completion = getattr(capture, "v43g_logical_completion_tokens", None)
+    extraction_guard = (getattr(side_call_contract, "tool_name", None) == "spec_obligations_answer"
+                        and _spec_extraction_guards())
+    if extraction_guard:
+        # Use the final response's own meter even if a choice embeds a competing count.
+        completion = getattr(capture, "v43g_last_completion_tokens", None)
     if (side_call_contract is not None and isinstance(choice, Mapping)
-            and choice.get("finish_reason") == "length" and "usage" not in choice
+            and (choice.get("finish_reason") == "length" or extraction_guard)
+            and (extraction_guard or "usage" not in choice)
             and type(completion) is int and completion > 0):
         choice = {**choice, "usage": {"completion_tokens": completion}}
+    effective = body.get("max_tokens")
+    if extraction_guard and type(effective) is int and type(requested) is int and effective < requested:
+        from kernel_v46_mechanism_wiring import RoutedSideCallReply
+
+        return RoutedSideCallReply(choice, effective)
     return choice
 
 
@@ -8828,20 +8899,29 @@ def _extract_spec_obligation_rows(
     task_digest = hashlib.sha256(task_text.encode("utf-8")).hexdigest()[:24]
 
     call_index = 0
+    settings: dict[str, object] = {}
 
     def call(prompt: str, max_tokens: int) -> str:
         nonlocal call_index
         call_index += 1
         return _spec_side_call(provider, prompt, max_tokens,
-                               decision_id=f"spec-obligations-{task_digest}-{call_index}")
+                               decision_id=f"spec-obligations-{task_digest}-{call_index}",
+                               journal=getattr(runtime, "journal", None), settings=settings)
 
     try:
         window = int(os.environ.get("STATEFRAME_CONTEXT_TOKENS", "65536"))
     except ValueError:
         window = 65_536
-    # STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS owns this call's budget (read by the extractor);
-    # the hero output budget does not apply, so growth is bounded by the window room alone.
+    # The extractor owns its first ask. Its retries can only grow within the
+    # available window and the same output limit the decision route applies.
     cap = window
+    if _frame_routes.ROUTES_ACTIVE and _spec_extraction_guards():
+        from kernel_spec_obligations import STATE_KEY
+        if STATE_KEY not in extraction_state:
+            route = _frame_routes.resolve("decide2")
+            limit = _frame_routes.applied_settings(route).get("max_tokens")
+            if type(limit) is int:
+                cap = min(cap, limit)
     extract_kwargs = {
         "call": call, "window": window, "cap": cap,
         "journal": getattr(runtime, "journal", None), "repo_root": root,
@@ -8857,11 +8937,45 @@ def _extract_spec_obligation_rows(
     return tuple(extracted)
 
 
+def _spec_source_text(task: Mapping[str, object], root: pathlib.Path, runtime: object) -> str:
+    """The spec string extraction and witnesses read: the task, plus its documents when on.
+
+    A run that already extracted (a resumed run) keeps the spec it was frozen against,
+    because the workspace documents may have been edited since the run started.
+    """
+    task_text = str(task.get("_bridge_ordinary_brief") or task.get("msg")
+                    or task.get("symptom") or "")
+    from kernel_spec_sources import enabled, journal_selection, select, split_spec
+
+    if not enabled():
+        return task_text
+    extraction_state = getattr(runtime, "_spec_obligation_extraction_state", None)
+    saved = (extraction_state.get("spec_obligations")
+             if isinstance(extraction_state, Mapping) else None)
+    saved_text = getattr(saved, "task_text", None)
+    if isinstance(saved_text, str) and split_spec(saved_text)[0] == task_text:
+        return saved_text
+    try:
+        sources = select(task_text, root)
+        journal_selection(getattr(runtime, "journal", None), sources)
+        sources.text.encode("utf-8")
+    except (OSError, UnicodeError, ValueError) as error:
+        # Selection is an addition: when it fails the task message alone is the spec.
+        from kernel_spec_obligations import _journal_extract_diagnostic
+
+        _journal_extract_diagnostic(getattr(runtime, "journal", None), "spec_sources_failed",
+                                    error_type=type(error).__name__)
+        return task_text
+    return sources.text
+
+
 def _initialize_spec_obligations(
     task: Mapping[str, object],
     root: pathlib.Path,
     runtime: object,
     provider: Callable[..., object],
+    *,
+    spec_text: str | None = None,
 ) -> object | None:
     """Extract once before the first model turn and attach resumable ledger state."""
     import inspect
@@ -8872,8 +8986,8 @@ def _initialize_spec_obligations(
     STATE_KEY = _spec_module.STATE_KEY
     SpecObligationState = getattr(_spec_module, "SpecObligationState", None)
     extract_spec_obligations = _spec_module.extract_spec_obligations
-    task_text = str(task.get("_bridge_ordinary_brief") or task.get("msg")
-                    or task.get("symptom") or "")
+    task_text = spec_text if spec_text is not None else str(
+        task.get("_bridge_ordinary_brief") or task.get("msg") or task.get("symptom") or "")
     extraction_state = getattr(runtime, "_spec_obligation_extraction_state", None)
     if not isinstance(extraction_state, dict):
         extraction_state = {}
@@ -13328,9 +13442,8 @@ def work(d, *, resume=None):
                     # Extraction uses append(kind, **fields), while the live measurement
                     # journal exposes emit(). Keep this adapter local to initialization.
                     _spec_runtime = _SpecRuntimeView(measurement)
-                _witness_spec = str(d.get("_bridge_ordinary_brief") or d.get("msg")
-                                    or d.get("symptom") or "")
                 _witness_resuming = _checkpoint_restored or resume is not None
+                _witness_spec = _spec_source_text(d, pathlib.Path(root), measurement)
                 _witness_obligations = None
                 if _witness_decoupled:
                     _witness_starter_revision = None
@@ -13348,7 +13461,8 @@ def work(d, *, resume=None):
                     _spec_ledger = _spec_obligation_state(measurement)
                     if _spec_ledger is None and not _checkpoint_restored:
                         _spec_ledger = _initialize_spec_obligations(
-                            d, pathlib.Path(root), _spec_runtime, _decide2_provider)
+                            d, pathlib.Path(root), _spec_runtime, _decide2_provider,
+                            spec_text=_witness_spec)
                     elif _spec_ledger is None:
                         _journal_obligation_gate_error(
                             measurement.journal,

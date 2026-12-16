@@ -28,6 +28,7 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/test_spec_sources_selection.py::test_selection_is_byte_identical_whatever_the_file_creation_order", "all"),
     ("tests/test_spec_obligations_hstack_e2e.py::test_discount_request_parity_rejects_wrong_claims_and_binding_warnings",
      "requires:host_sandbox"),
     ("tests/test_off_wire_pin.py::test_off_wire_fixture_header_matches_the_release_pin_and_cites_recaptures", "all"),
@@ -351,6 +352,8 @@ EXPECTED_ASSERTIONS = {
         "assert not path.exists()",
     "tests/test_answer_reserve.py::test_off_leaves_body_byte_identical":
         "assert json.dumps(body, sort_keys=True) == before",
+    "tests/test_spec_sources_selection.py::test_selection_is_byte_identical_whatever_the_file_creation_order":
+        "assert first.text == second.text",
     "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_is_byte_identical_to_defaults":
         "assert all(marker not in raw for marker, _ in EDGES.values() for raw in defaults)",
     "tests/test_mg_wire_delivery_e2e.py::test_micrograph_off_parity_detects_a_shared_wire_regression":

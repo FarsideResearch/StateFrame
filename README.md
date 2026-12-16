@@ -194,7 +194,11 @@ If a run starts with broken Python code and runs out of turns after a later regr
 
 When a pytest failure points to a function in the target file, StateFrame can show the [calling expression](docs/guide/tools.md#following-a-failed-call) from the traceback first. A multiline call can reveal a keyword argument that was missing from the first line of the failure report.
 
-For a coding task that has several requirements and uses pytest, StateFrame can ask the configured model to write additional acceptance tests, called witnesses, using the brief and public API signatures. For Python, the signatures show declared input types. For a property on a recognized standard dataclass, the test author sees an attribute such as `invoice.total`. Calling `invoice.total()` would try to call the value it returns. The shipped profile turns this on; to change it, set `spec_witnesses` in the `[checks]` section of your user configuration; the running guide explains how to limit these calls. [Running guide](docs/guide/running.md#common-flags)
+For coding tasks with multiple requirements and pytest, StateFrame can ask the configured model to write additional acceptance tests called witnesses. The author receives the brief and public API signatures, including declared Python input types. A recognized dataclass property appears as an attribute such as `invoice.total`. Calling `invoice.total()` would try to call its value.
+
+The default hosted profile also gives requirement extraction and witness authoring selected text from the documents the task names and the top-level README. For example, naming `docs/limits.md` puts it ahead of the README in the reading budget. The run journal records which files fit. Review can miss a rule even when the document was included.
+
+The hosted profile limits when ordinary witness files start on each revision. It can reuse results for unaffected files. Public test rechecks and individually selected test nodes run separately. To turn off witness authoring, set `spec_witnesses = false` under `[checks]` in your user configuration. See the [running guide](docs/guide/running.md#common-flags) for document, call and execution limits.
 
 When a reply includes both a structured list of requirements and an explanation, StateFrame uses the list to plan these checks.
 

@@ -189,13 +189,17 @@ def guard_physical_send(capture, runtime, body, wire, *, dialect="llama.cpp") ->
     admission_body = body
     if dialect == "openai-strict" and getattr(capture, "request_kind", None) == "decide2":
         from kernel_launch_identity_cost import (
-            assert_openai_chat_body, require_strict_side_call_reasoning_off,
+            admitted_side_call_effort, assert_openai_chat_body, require_strict_side_call_reasoning_off,
         )
         assert_openai_chat_body(body)
-        require_strict_side_call_reasoning_off(body.get("reasoning_effort"))
+        contract = getattr(capture, "_wire_truth_side_call_contract", None)
+        granted = admitted_side_call_effort(body)
+        thinking = granted is not None and getattr(contract, "reasoning_effort", None) == granted
+        if not thinking:
+            require_strict_side_call_reasoning_off(body.get("reasoning_effort"))
         # Validate the same registered contract against a canonical view only
         # after proving its strict-wire equivalent. Never send this view.
-        admission_body = {**body, "chat_template_kwargs": {"enable_thinking": False}}
+        admission_body = {**body, "chat_template_kwargs": {"enable_thinking": thinking}}
     if not classify(capture, runtime, admission_body,
                     side_call_contract=getattr(capture, "_wire_truth_side_call_contract", None)):
         return

@@ -3316,6 +3316,8 @@ class RequestCapture:
         self.v43g_degradation_retry_used = False
         self.v43g_logical_prompt_tokens = 0
         self.v43g_logical_completion_tokens = 0
+        # The completion tokens of the newest response alone (a cut check judges one reply).
+        self.v43g_last_completion_tokens: int | None = None
         self.accounting: dict[str, object] = {}
         self.advice_candidates: list[dict] = []
         self.transport_errors: list[dict] = []
@@ -3582,6 +3584,7 @@ class RequestCapture:
             self.v43g_logical_prompt_tokens += prompt
         if completion is not None:
             self.v43g_logical_completion_tokens += completion
+        self.v43g_last_completion_tokens = completion
         return counts
 
     def _v43g_retry_degenerate(self, response: dict[str, object], body: dict[str, object],

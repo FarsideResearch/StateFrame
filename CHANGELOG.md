@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.33 (2026-12-16)
+
+- The hosted profile now includes selected repository documentation when extracting requirements and writing acceptance tests. Documents named in the task take priority over the top-level README. The journal records the selection.
+- Requirement extraction starts with low reasoning effort and up to 16,000 output tokens in the hosted profile. It detects replies that fill their budget, including a lower limit on a routed request, retries when there is room and reports empty extractions.
+- Ordinary witness files can reuse results after unrelated edits. The hosted profile stops starting these files after 12 starts or 90 seconds in a revision. Deferred results retain their earlier revision.
+- Configuration inspection now reports the active profile's extraction and witness settings, including the 6,000-token starting budget for profiles that omit it.
+
 ## 0.12.32 (2026-12-16)
 
 - Fixed Python edits that changed an earlier example or unrelated method instead of the selected definition.

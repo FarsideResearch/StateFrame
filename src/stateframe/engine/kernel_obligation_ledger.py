@@ -187,17 +187,14 @@ def _normalized_clause_label(value: object) -> str:
 
 
 def _source_clause_at_offset(spec_text: str, offset: int) -> str:
-    """Resolve the numbered clause at a character offset with the extractor's parser."""
-    from kernel_spec_obligations import _NUMBERED_LINE
+    """Resolve the clause at a character offset with the extractor's parser.
 
-    clause = ""
-    char_offset = 0
-    for line in spec_text.splitlines(keepends=True):
-        match = _NUMBERED_LINE.match(line.rstrip("\r\n"))
-        if match is not None and char_offset <= offset:
-            clause = match.group("number")
-        char_offset += len(line)
-    return clause or "intro"
+    Task-message offsets resolve to a numbered clause or "intro"; offsets inside a
+    referenced document resolve to that document's section label.
+    """
+    from kernel_spec_obligations import clause_label_at_offset
+
+    return _normalized_clause_label(clause_label_at_offset(spec_text, offset))
 
 
 def _validate_source_record(record: Mapping[str, object], spec_text: str) -> None:

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from stateframe import cli, runner
+from stateframe import cli, profiles, runner
 from stateframe.config.resolver import ConfigError, resolve
 from stateframe.endpoint import Endpoint
 
@@ -67,6 +67,32 @@ def test_spec_witness_parallelism_requires_a_positive_integer(settings):
     settings.write_text("[checks]\nspec_witness_parallelism = 0\n")
     with pytest.raises(ConfigError, match="spec_witness_parallelism"):
         resolve({}, {}, settings.parent, settings.parent, settings, library=False)
+
+
+@pytest.mark.parametrize("profile", [profiles.DEFAULT, profiles.LOCAL, "custom"])
+def test_spec_profile_reports_the_effective_extraction_and_execution_settings(settings, profile):
+    if profile == "custom":
+        custom = settings.parent / "profile.json"
+        custom.write_text(json.dumps({"schema": "stateframe-product-profile/1", "switches": {}}))
+        profile = str(custom)
+    resolved = resolve({"--profile": profile}, {}, settings.parent, settings.parent, settings, library=False)
+    keys = ("spec_sources", "spec_extraction_guards", "spec_extraction_reasoning_effort",
+            "spec_obligations_max_tokens", "witness_max_runs", "witness_revision_budget_s")
+    expected = ((True, True, "low", 16000, 12, 90.0) if profile == profiles.DEFAULT
+                else (False, False, "none", 6000, 0, 0.0))
+    assert tuple(resolved.values[key] for key in keys) == expected
+    source = "profile" if profile == profiles.DEFAULT else "default"
+    assert all(resolved.sources[key] == source for key in keys)
+
+
+def test_profile_fallbacks_do_not_replace_explicit_spec_settings(settings):
+    settings.write_text("[checks]\nspec_sources = true\nspec_obligations_max_tokens = 4000\n"
+                        "witness_max_runs = 3\n")
+    resolved = resolve({"--profile": profiles.LOCAL}, {}, settings.parent, settings.parent,
+                       settings, library=False)
+    for key, value in (("spec_sources", True), ("spec_obligations_max_tokens", 4000), ("witness_max_runs", 3)):
+        assert resolved.values[key] == value
+        assert resolved.sources[key] == "config"
 
 
 @pytest.mark.parametrize("setting", ["spec_witnesses = false", "spec_witness_parallelism = 1"])

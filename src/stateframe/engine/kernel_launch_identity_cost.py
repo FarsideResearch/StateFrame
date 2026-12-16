@@ -24,6 +24,9 @@ OPENAI_REASONING_EFFORTS = frozenset({
     "none", "minimal", "low", "medium", "high", "xhigh", "max",
 })
 SIDE_CALL_REASONING_EFFORT_ENV = "REACT_SIDE_CALL_REASONING_EFFORT"
+# Requirement extraction is the one side call that may reason; the operator names the effort.
+SPEC_EXTRACTION_REASONING_ENV = "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT"
+SPEC_EXTRACTION_TOOL = "spec_obligations_answer"
 REASONING_PROFILE_ENV = "STATEFRAME_REASONING_PROFILE"
 REASONING_MODE_ENV = "STATEFRAME_REASONING_MODE"
 UNKNOWN = "UNKNOWN"
@@ -192,6 +195,43 @@ def require_strict_side_call_reasoning_off(effort: object) -> None:
         )
 
 
+def spec_extraction_reasoning_effort(environ: Mapping[str, str] | None = None) -> str | None:
+    """The operator-confirmed reasoning effort for requirement extraction; None when off."""
+    source = os.environ if environ is None else environ
+    effort = source.get(SPEC_EXTRACTION_REASONING_ENV, "none").strip().lower()
+    if effort not in OPENAI_REASONING_EFFORTS:
+        raise ProviderBoundaryContractError(
+            "invalid_reasoning_effort",
+            f"{SPEC_EXTRACTION_REASONING_ENV} must be one of none|minimal|low|medium|high|xhigh|max",
+        )
+    return None if effort == "none" else effort
+
+
+def admitted_side_call_effort(
+    body: Mapping[str, object],
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """The reasoning effort a side-call body may carry past the strict boundary, else None.
+
+    Only the dedicated requirement-extraction answer tool qualifies, and only at
+    exactly the effort the operator configured for it. Every other side call keeps
+    the explicit reasoning-off contract.
+    """
+    effort = spec_extraction_reasoning_effort(environ)
+    if effort is None or not isinstance(body, Mapping) or body.get("reasoning_effort") != effort:
+        return None
+    choice = body.get("tool_choice")
+    function = choice.get("function") if isinstance(choice, Mapping) else None
+    tools = body.get("tools")
+    if (not isinstance(function, Mapping) or function.get("name") != SPEC_EXTRACTION_TOOL
+            or not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], Mapping)):
+        return None
+    tool_function = tools[0].get("function")
+    if not isinstance(tool_function, Mapping) or tool_function.get("name") != SPEC_EXTRACTION_TOOL:
+        return None
+    return effort
+
+
 def _openai_body(
     body: Mapping[str, object],
     selected: "ReasoningProfile",
@@ -202,8 +242,12 @@ def _openai_body(
     main_effort = normalized_reasoning_effort(environ)
     explicit_effort = main_effort
     if side_call:
-        explicit_effort = side_call_reasoning_effort(environ)
-        require_strict_side_call_reasoning_off(explicit_effort)
+        granted = None if selected.off else admitted_side_call_effort(body, environ)
+        if granted is not None:
+            explicit_effort = granted
+        else:
+            explicit_effort = side_call_reasoning_effort(environ)
+            require_strict_side_call_reasoning_off(explicit_effort)
     if selected.off and main_effort != "none":
         raise ProviderBoundaryContractError(
             "reasoning_off_unproven",
@@ -939,11 +983,13 @@ __all__ = [
     "RunCertificate",
     "PhaseMeter",
     "UNKNOWN",
+    "admitted_side_call_effort",
     "apply_global_reasoning_off",
     "assert_global_reasoning_off",
     "build_run_certificate",
     "deployed_source_digest",
     "enforce_provider_body",
     "reasoning_profile",
+    "spec_extraction_reasoning_effort",
     "wire_digest",
 ]
