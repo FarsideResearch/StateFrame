@@ -12,6 +12,12 @@
 
 Use `stateframe contract --json` to print the canonical machine-readable CLI, run-artifact and event contract. Run `stateframe contract` for a short summary, or `stateframe contract --schema-version` to print only the schema version. `notes.settings: pending` means setting rows are not published yet, so an empty `settings` list does not mean there are no settings. An empty `promised_lines` list means no text line of that command is promised; read its JSON or exit code instead.
 
+## Reviewing Python edits and empty files
+
+A Python definition edit uses the location of the selected definition. For example, replacing `Customer.total` leaves an identical method in `Invoice` and matching text in a docstring alone.
+
+Review `final.diff` alongside the working copy. A new empty regular file with no execute bits and a simple path appears as a Git file header with no text hunk. This matters for files such as `__init__.py`. If the diff says it omitted content, inspect the working copy before transferring changes. A successful patch command alone cannot confirm that every file arrived.
+
 ## Common flags
 
 When a provider request needs a fresh allocation, the engine checks the rebuilt request against the active context and frame limits. If its latest guidance keeps changing, the run stops before sending that request and records `boundary_recovery_suffix_unstable`. Use `stateframe inspect <run-dir>` to review the last completed step.

@@ -1,5 +1,7 @@
 # Known limitations
 
+The review diff can represent a new empty regular file with ordinary non-executable permissions when the path uses ASCII letters, digits, slashes, dots, underscores or hyphens. Other empty additions, empty deletions and binary changes can still appear as omission notices. Inspect the work copy for these paths before applying a diff. In-place delivery uses the selected files directly.
+
 On macOS, a PATH entry that cannot be inspected grants no access to its target. A check that actually needs that command can still fail. Exit tracking uses the system wait interface on 64-bit macOS when Python omits it.
 
 Recovery from a broken starting project requires the default pytest command, all original tests protected, matching file selection and complete results for the same cases. It can take additional local test time. It cannot rank two partial repairs by their raw pass counts. Custom commands and incomplete or incomparable results retain the previous fallback.

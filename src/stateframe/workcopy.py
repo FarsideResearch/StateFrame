@@ -775,6 +775,11 @@ def unified_diff(work: WorkCopy, *, scan_bytes: Callable[[bytes], object] | None
             if line.startswith((" ", "+", "-")) and not line.endswith(("\n", "\r")):
                 file_diff[index] = line + "\n\\ No newline at end of file\n"
         if not file_diff:
+            if kind == "added" and not after_bytes and _plain_empty_addition(work.copy / rel, rel):
+                # An empty addition has no hunks. Separate its Git header from the
+                # next ordinary --- / +++ pair so it cannot consume that file.
+                chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n\n")
+                continue
             chunks.append(
                 f"binary/line-ending change: {rel} "
                 "(text diff omitted; byte-level change recorded).\n"
@@ -782,6 +787,18 @@ def unified_diff(work: WorkCopy, *, scan_bytes: Callable[[bytes], object] | None
             continue
         chunks.extend(file_diff)
     return "".join(chunks)
+
+
+def _plain_empty_addition(path: Path, rel: str) -> bool:
+    """Recognize only unquoted paths and ordinary non-executable Git files."""
+    if not rel.isascii() or not all(char.isalnum() or char in "._-/" for char in rel):
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_size == 0
+            and not (stat.S_IMODE(info.st_mode) & ~0o666))
 
 
 def _diff_text(data: bytes) -> str | None:

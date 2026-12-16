@@ -172,6 +172,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+StateFrame uses the [selected Python definition](docs/guide/running.md#reviewing-python-edits-and-empty-files) even if a code sample or another method contains identical text.
+
 An edit can turn the public checks green while a requested file is still missing. StateFrame keeps [permitted file creation available](docs/guide/running.md#finishing-a-batch-of-edits) so the agent can finish the change.
 
 If the agent mistypes the name of a test it just edited, it can [correct the selection](docs/guide/running.md#reading-test-summaries) and continue. StateFrame keeps the failed attempt visible.
@@ -323,6 +325,7 @@ reference comments while preserving your lines. See the
 - With an explicit `--protect-tests task` or `off` selection, a run can report a judging test as wrong with its path, name, assertion, explanation and observed behavior. Generic runners also offer this ending with explicit `all`. The run stops with `stopped: test reported wrong, see evidence` and makes no verification claim. Omitting the new flags retains the 0.2.6 request schema.
 - The engine runs with StateFrame's Python. For pytest, StateFrame first checks the repository's `.venv/`, `venv/` and `env/`. If it finds none, it looks for `python3` and then `python` on PATH, skipping its own virtual environment. Use `--test-python PATH` to select the interpreter with pytest and your project dependencies. Generic commands do not need pytest installed. `--python` sets the engine interpreter and the interpreter used for Python checks.
 - `--in-place` applies a passing result to your repository. Without it, nothing in your repository changes; the result stays in the run directory. Successful `--in-place` runs durably record applied files in `apply-receipt.json` in the run directory, so a crash after applying still shows what changed.
+- A new empty file such as `py.typed` can affect how a package works. The review diff includes a Git file header for [supported empty files](docs/guide/running.md#reviewing-python-edits-and-empty-files).
 - Review `final.diff` in the run directory before applying changes. StateFrame keeps verification-only witness files out of the selected candidate when their recorded origin and contents match. Project test edits follow the existing delivery rules. A fallback checkpoint that verifies a return to the starting files after an edit produces an empty patch. Witness failure records preserve the reached source through verified frozen Python library frames.
 - `--hooks FILE` adds a trusted hook definition file to `run` or `chat`; it can be repeated. A project file at `.stateframe/hooks.json` runs only after you trust its exact contents with `stateframe hooks trust --repo PATH`. Use `--no-project-hooks` to skip that file for one run. See [Hooks](docs/guide/hooks.md).
 - There is no time limit by default. Stop any run with Ctrl-C, or pass `--timeout <seconds>`.
