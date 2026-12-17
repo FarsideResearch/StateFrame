@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Local profile bytes | The pinned `r2hc3.json` hash covered the profile without the batch switch. | Re-pin after adding `STATEFRAME_BATCH_INDEPENDENT_EDITS: on` to both shipped profiles. | The local and hosted profiles must carry the same new switch. |
+| Hosted profile switches | Hosted switches equalled the reference run plus four switches added after it. | The added list also names `STATEFRAME_BATCH_INDEPENDENT_EDITS`. | The hosted profile adds one switch at the local profile's value. |
+| Batch edits after a rejection | Every later call in a batch was dropped after one rejected edit, with receipts that gave no file. | Cover an independent later edit, same-file, check and finish holds, a stale workspace, receipt text, replay of the queued prefix and the switch off. | Keep good edits of other files and tell the agent exactly which call to send again. |
 | Hosted profile delta (focused failing check) | The hosted profile delta ended with the bounded host check settings. | Pin `STATEFRAME_FOCUSED_RED=on` as one more hosted-only setting. | The local profile and its pinned bytes stay unchanged; the setting is absent from the reference gate run's launch environment. |
 | Documented profile switches (focused failing check) | The profile-only list did not name the focused failing check setting. | List `STATEFRAME_FOCUSED_RED`, which the running guide documents as a profile setting. | It is read by the engine from the profile, not forwarded from the shell. |
 | Shell setting forwarding on Linux and macOS | Thirteen records looked for a comparison against the raw shell value. | Match the assertion against the expected value after path normalization. | The manifest and its independent check now name the assertion the test executes. All thirteen cases remain required on both platforms. |
@@ -14,6 +17,7 @@
 | Review diff | A new empty file could be omitted from a successful patch. | Apply a mixed diff with Git and inspect the received files. | Preserve empty markers and keep omission notices for unsupported cases. |
 | Repair menu | File creation could disappear while other file operations remained available. | Check the current schema, existing selection, restricted tool sets and failed admission. | Keep permitted creates available without granting new permissions. |
 | Test summary | A directory pass could hide a failing check. | Exercise both orders, changed inputs, stopped checks and incomplete results. | Limit the success message to what the current evidence supports. |
+| Adjacent release | The previous comparison used 0.12.34. | Compare all ten requests directly with signed 0.12.35. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.33. | Compare all ten requests directly with signed 0.12.34. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.32. | Compare all ten requests directly with signed 0.12.33. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.31. | Compare all ten requests directly with signed 0.12.32. | Require exact request bytes. No request substitutions apply. |

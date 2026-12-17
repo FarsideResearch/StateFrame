@@ -381,12 +381,26 @@ class GeneratedArtifactIndex:
 
     def _lifecycle(self, event: dict) -> None:
         kind, origin = event.get("kind"), event.get("origin_request_id")
-        if kind == "native_batch_unexecuted":
-            start = event.get("next_index")
+        if kind in {"native_batch_unexecuted", "native_batch_calls_held"}:
             calls = event.get("calls")
-            if type(start) is not int or start < 0 or not isinstance(calls, list):
+            if not isinstance(origin, str) or not isinstance(calls, list) or not calls:
                 raise ValueError("malformed unexecuted receipt")
-            indexes = list(range(start, start + len(calls)))
+            prefix = f"native_{origin}_"
+            indexes = []
+            for call in calls:
+                call_id = call.get("id") if isinstance(call, dict) else None
+                if not isinstance(call_id, str) or not call_id.startswith(prefix):
+                    raise ValueError("native call identity mismatch")
+                index = call_id[len(prefix):]
+                if not index.isdecimal():
+                    raise ValueError("native call identity mismatch")
+                indexes.append(int(index))
+            if indexes != sorted(set(indexes)):
+                raise ValueError("unexecuted receipts are not in proposal order")
+            if kind == "native_batch_unexecuted":
+                start = event.get("next_index")
+                if type(start) is not int or start != indexes[0]:
+                    raise ValueError("malformed unexecuted receipt")
             state = "NOT_EXECUTED"
         elif kind in {"native_batch_action_selected", "native_batch_action_closed", "native_batch_action_unresolved"}:
             index = event.get("batch_index")

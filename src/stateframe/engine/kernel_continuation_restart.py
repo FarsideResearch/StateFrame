@@ -783,7 +783,7 @@ DOCUMENTED_REJECT: dict[str, str] = {
         named_layer_coverage_evidence named_layer_coverage_rendered named_layer_coverage_started
         named_layer_repair_applied native_batch_action_closed native_batch_action_force_closed
         native_batch_action_selected native_batch_action_unresolved native_batch_call_receipt
-        native_batch_discarded native_batch_menu_frozen native_batch_receipts_delivered native_batch_received
+        native_batch_calls_held native_batch_discarded native_batch_menu_frozen native_batch_receipts_delivered native_batch_received
         native_batch_rejected native_batch_unexecuted native_response_rejected nitpicker_bound_green
         no_done_only_collapse_applied no_done_only_collapse_fired noread_applied noread_fired
         obligation_snapshot obligation_transaction obligation_transition observation_committed

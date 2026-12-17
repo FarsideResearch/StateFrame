@@ -281,7 +281,8 @@ def test_default_profile_with_no_environment_equals_the_reference_settings(launc
 
 # 0.12.8 switch changes after the 0.12.7 gate run (the local profile changed too; hosted follows it).
 SWITCHES_ADDED_AFTER_GATE_RUN = ("STATEFRAME_SCOPED_REQUIRED", "STATEFRAME_PLATEAU_STOP",
-                                 "STATEFRAME_PLATEAU_STOP_WINDOW", "STATEFRAME_TASK_ACCEPTANCE")
+                                 "STATEFRAME_PLATEAU_STOP_WINDOW", "STATEFRAME_TASK_ACCEPTANCE",
+                                 "STATEFRAME_BATCH_INDEPENDENT_EDITS")
 SWITCHES_REMOVED_AFTER_GATE_RUN = ("STATEFRAME_GAPS_FAILURE_CARDS", "STATEFRAME_GAPS_GUIDANCE_MODELS",
                                    "STATEFRAME_GAPS_HYPOTHESIS_GUIDANCE", "STATEFRAME_GAPS_NAVIGATION",
                                    "STATEFRAME_GAPS_SURFACE_COVERAGE")
@@ -313,8 +314,9 @@ def test_hosted_switches_equal_the_reference_run_profile_but_the_seed():
 
 # The local profile is the "unchanged" profile local users rely on. Any edit to r2hc3.json must be
 # deliberate: update this pin in the same change and say why. Pinned at 0.12.8; re-pinned when the retired
-# obligations switch left the profile and when no-check task acceptance (STATEFRAME_TASK_ACCEPTANCE: on) was added.
-LOCAL_PROFILE_SHA256 = "de8669bbfc3a4868d6620e7fc3b7dcf2e898f69e6af2da66afaf50dae21b93b3"
+# obligations switch left the profile, when no-check task acceptance (STATEFRAME_TASK_ACCEPTANCE: on) was added, and when
+# STATEFRAME_BATCH_INDEPENDENT_EDITS: on was added.
+LOCAL_PROFILE_SHA256 = "4409555acd2f4ba6d13ee3b05853443db319bf41eb99eebe13ec63961ff0c804"
 
 
 def test_local_profile_bytes_are_pinned():

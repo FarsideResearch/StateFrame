@@ -9,8 +9,9 @@ import copy
 import json
 from types import SimpleNamespace
 
+from kernel_continuation_menu_authority import EDIT_TOOLS
 from kernel_continuation_restart import WorkerResumeError
-from kernel_native_tools import MAX_BATCH_CALLS
+from kernel_native_tools import MAX_BATCH_CALLS, closed_receipt_status
 from kernel_tool_reply import Outcome, tool_reply
 
 FIELDS = ("pending", "origin", "origin_snapshot", "index", "size",
@@ -29,7 +30,8 @@ def snapshot(batch) -> dict | None:
         raise WorkerResumeError("native checkpoint requires a closed, active boundary")
     if (getattr(batch, "_pending_tool_result_messages", None)
             or getattr(batch, "_frame_integrity_receipts", None)
-            or (batch.pending and getattr(batch, "frozen_tools", None) is not None)):
+            or (batch.pending and getattr(batch, "frozen_tools", None) is not None)
+            or (batch.pending and getattr(batch, "_rejected_edits", None))):
         raise WorkerResumeError("native menu/result checkpoint requires reconciliation")
     return {key: copy.deepcopy(getattr(batch, key)) for key in FIELDS}
 
@@ -108,8 +110,17 @@ def replay(records: list[dict]) -> dict:
                          or (record.get("tool") == "invalid_proposal"
                              and record.get("result") == "NO_EXECUTION_RECEIPT")), "missing action closure")
             require(isinstance(record.get("after_binding"), dict), "closure lacks resulting binding")
+            from kernel_batch_independent_edits import enabled as independent_enabled
+            from kernel_native_prefix import enabled as prefix_enabled
+            tool = call["function"]["name"]
+            if (independent_enabled() and prefix_enabled() and state["pending"] and tool in EDIT_TOOLS
+                    and closed_receipt_status(tool, record.get("result")) != "APPLIED"):
+                # The rejected-edit list that guards the queued siblings is not checkpointed.
+                raise WorkerResumeError("native rejected edit with queued calls requires reconciliation")
             state["expected_binding"] = copy.deepcopy(record["after_binding"])
             state["inflight"] = None
+        elif kind == "native_batch_calls_held":
+            raise WorkerResumeError("native held calls require reconciliation")
         elif kind == "native_batch_discarded":
             require(event.get("origin_request_id") == state["origin"]
                     and event.get("calls") == state["pending"] and bool(state["pending"]),

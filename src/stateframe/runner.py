@@ -1294,6 +1294,7 @@ OPT_IN_SWITCHES = {
     "STATEFRAME_MENU_AVAILABILITY_TAIL": ("on", "off"),
     "STATEFRAME_OBLIGATIONS_GUIDANCE_GATE": ("on", "off"),
     "STATEFRAME_COMPACT_BATCH_CHECK_RECEIPTS": ("off", "on"),
+    "STATEFRAME_BATCH_INDEPENDENT_EDITS": ("off", "on"),  # later independent edits in a batch still run after a rejected edit
     "STATEFRAME_SHELL_STATE": ("on", "off"),  # shell cwd and exported variables persist between calls
     "STATEFRAME_SHELL_ENV_IDENTITY_EPOCH": ("on", "off"),  # reuse unchanged shell environment identities
     "STATEFRAME_SCAN_STAT_MEMO": ("off", "on"),  # memoize scan stat results within one snapshot epoch; default off

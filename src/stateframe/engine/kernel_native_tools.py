@@ -192,6 +192,8 @@ class NativeToolBatch:
         self._selected_menu_change: tuple[str, str] | None = None
         self._frame_integrity_receipts: list[dict] = []
         self._pending_tool_result_messages: list[dict] = []
+        # Rejected edits of the current batch (STATEFRAME_BATCH_INDEPENDENT_EDITS only).
+        self._rejected_edits: list[dict] = []
 
     def _lineage(self) -> dict:
         return ({"origin_response_event_id": self.origin_response_event_id}
@@ -327,6 +329,7 @@ class NativeToolBatch:
                 self._consume_model_receipts()
             self.origin_response_event_id = response_ref
             self.pending = copy.deepcopy(calls)
+            self._rejected_edits = []
             self.origin, self.index, self.size = capture.request_id, 0, len(calls)
             self.origin_snapshot = capture.snapshot_id
             self.expected_binding = copy.deepcopy(getattr(runtime, "prepared_binding", None))
@@ -376,6 +379,9 @@ class NativeToolBatch:
                     return " ".join(refusal), []
         call = self.pending.pop(0)
         self.inflight = call
+        if self._rejected_edits:
+            # Held siblings leave gaps in the queue; keep the proposal position as the batch index.
+            self.index = self._call_index(call, self.index)
         selected = self.journal.emit('native_batch_action_selected', request_id=capture.request_id,
                           origin_request_id=self.origin, batch_index=self.index,
                           origin_snapshot_id=self.origin_snapshot,
@@ -462,11 +468,18 @@ class NativeToolBatch:
         from kernel_native_prefix import enabled as prefix_enabled
         from kernel_continuation_menu_authority import EDIT_TOOLS
         if prefix_enabled() and self.inflight["function"]["name"] in EDIT_TOOLS and result != "APPLIED":
-            self.discard_pending(
-                "mutation failed; request a fresh model decision",
-                refused_call_index=self.index,
-                refusal_reason=self._failure_reason(record, result),
-            )
+            from kernel_batch_independent_edits import enabled as independent_enabled
+            if independent_enabled():
+                # An edit that settles as a success without the exact APPLIED code (NO_OP)
+                # changed nothing and failed nothing: the receipt says APPLIED, so the batch goes on.
+                if closed_receipt_status(tool, result) != "APPLIED":
+                    self._hold_after_rejection(record, result)
+            else:
+                self.discard_pending(
+                    "mutation failed; request a fresh model decision",
+                    refused_call_index=self.index,
+                    refusal_reason=self._failure_reason(record, result),
+                )
         self.inflight = None
         if (self.expected_binding is not None
                 and result in {"NO_EXECUTION_RECEIPT", "REJECTED_CONTRACT",
@@ -481,6 +494,74 @@ class NativeToolBatch:
 
         if isinstance(record.get("after_binding"), dict):
             self.expected_binding = copy.deepcopy(record["after_binding"])
+
+    def _hold_after_rejection(self, record: dict, result: object) -> None:
+        """Keep provably independent siblings queued; hold and receipt the rest.
+
+        Runs after a rejected edit closes. Kept calls still pass the normal dispatch
+        and native-prefix checks against the current workspace; held calls never run.
+        """
+        from kernel_batch_independent_edits import (
+            classify,
+            failed_edit_row,
+            held_message,
+            held_reason,
+            workspace_root,
+        )
+        from kernel_continuation_evidence import READ_ONLY
+        from kernel_pilot import ACTIVE_RUNTIME
+
+        root = workspace_root(ACTIVE_RUNTIME.get())
+        # Numbered like the receipt block: the zero-based position in the proposed batch.
+        row = failed_edit_row(
+            self.inflight, self._failure_reason(record, result), self._call_index(self.inflight, self.index - 1),
+            root)
+        before, after = record.get("before_binding"), record.get("after_binding")
+        if isinstance(before, dict) and isinstance(after, dict) and before != after:
+            # Not applied, yet the workspace moved: no later edit can be proven independent.
+            row["path"], row["unproven"] = None, "that edit changed the workspace anyway"
+        elif closed_receipt_status(self.inflight["function"]["name"], result) == "UNKNOWN":
+            # No settled outcome: the edit may or may not have landed.
+            row["path"], row["unproven"] = None, "the outcome of that edit is unknown"
+        self._rejected_edits.append(row)
+        if not self.pending:
+            return
+        kept: list[dict] = []
+        held: list[tuple[dict, str, str]] = []
+        for call in self.pending:
+            run_now, why, blocker = classify(call, self._rejected_edits, read_only=READ_ONLY, root=root)
+            if run_now:
+                kept.append(call)
+            else:
+                # The receipt block shows the rejected call's cause right above; the
+                # tool result stands alone, so only it repeats the cause.
+                held.append((call, held_reason(why, blocker, cause=False),
+                             held_message(call, held_reason(why, blocker))))
+        if held:
+            self._hold_calls(held)
+        self.pending = kept
+        if not kept:
+            self.frozen_tools = None
+            self._live_authority_tools = None
+
+    def _hold_calls(self, held: list[tuple[dict, str, str]]) -> None:
+        """Journal, receipt and answer queued calls that will not run in this batch."""
+        from kernel_batch_independent_edits import HELD_EVENT, NO_TARGET, target_label
+        if self.journal is None:
+            raise RuntimeError("queued native calls lack their journal")
+        calls = [copy.deepcopy(call) for call, _reason, _message in held]
+        reasons = {call["id"]: reason for call, reason, _message in held if isinstance(call.get("id"), str)}
+        details = {call["id"]: message for call, _reason, message in held if isinstance(call.get("id"), str)}
+        self._audit_unexecuted_reads(calls)
+        self.journal.emit(HELD_EVENT, origin_request_id=self.origin, calls=calls,
+                          reason="held after rejected edit", dispatch=False, **self._lineage())
+        if self._integrity_enabled():
+            for call in calls:
+                self._record_receipt(
+                    call, "NOT_RUN", f"NOT EXECUTED: HELD_AFTER_REJECTION: {reasons.get(call.get('id'), '')}",
+                    target="" if target_label(call) == NO_TARGET else target_label(call))
+        self._pending_tool_result_messages.extend(self._unexecuted_tool_results(
+            calls, reason="held after rejected edit", details=details))
 
     def _note_same_file_edit(self, record: dict, result: object, closed: object) -> None:
         """Report repeated-path execution only from changed, bound APPLIED closures."""
@@ -666,6 +747,7 @@ class NativeToolBatch:
             refusal_reason: str | None = None,
             unclosed_call_index: int | None = None,
             menu_refusal: tuple[str, str] | None = None,
+            details: Mapping[str, str] | None = None,
     ) -> list[dict]:
         if not calls:
             return []
@@ -693,7 +775,9 @@ class NativeToolBatch:
                 "type": "function",
                 "function": {"name": name, "arguments": arguments},
             })
-            if menu_refusal is not None:
+            if details is not None and call_id in details:
+                content = f"NOT EXECUTED: {details[call_id]}"
+            elif menu_refusal is not None:
                 detail = _MENU_REPLAN_SIBLING if tool_results else " ".join(menu_refusal)
                 content = f"NOT EXECUTED: {detail}"
             elif refused_call_index is not None and safe_refusal:
@@ -875,9 +959,10 @@ class NativeToolBatch:
         self.inflight = None
         if self.pending and self.journal is not None:
             calls = copy.deepcopy(self.pending)
+            next_index = self._call_index(calls[0], self.index) if self._rejected_edits else self.index
             self.journal.emit('native_batch_unexecuted', origin_request_id=self.origin,
                               origin_snapshot_id=self.origin_snapshot,
-                              next_index=self.index, calls=calls,
+                              next_index=next_index, calls=calls,
                               reason='worker ended before pending batch exhausted', **self._lineage())
             if self._integrity_enabled():
                 for call in calls:
@@ -923,13 +1008,26 @@ class NativeToolBatch:
                 detail = next((line for line in observation.splitlines()
                                if line.startswith("subframe_request_cap=") and
                                line.removeprefix("subframe_request_cap=").isdecimal()), "")
+        target = ""
+        if status != "APPLIED":
+            from kernel_batch_independent_edits import (
+                FILE_EDIT_TOOLS,
+                target_label,
+            )
+            from kernel_batch_independent_edits import (
+                enabled as independent_enabled,
+            )
+
+            if independent_enabled() and tool in FILE_EDIT_TOOLS:
+                target = target_label(self.inflight)
         self._record_receipt(
             self.inflight, status,
             "" if status == "APPLIED" else self._failure_reason(record, result),
-            detail=detail,
+            detail=detail, target=target,
         )
 
-    def _record_receipt(self, call: dict, status: str, reason: str, *, detail: str = "") -> None:
+    def _record_receipt(self, call: dict, status: str, reason: str, *, detail: str = "",
+                        target: str = "") -> None:
         if not self._integrity_enabled():
             return
         call = call if isinstance(call, dict) else {}
@@ -943,6 +1041,8 @@ class NativeToolBatch:
         }
         if detail:
             receipt["detail"] = detail
+        if target:
+            receipt["target"] = target
         self._frame_integrity_receipts.append(receipt)
         if self.journal is not None:
             self.journal.emit(
@@ -953,6 +1053,7 @@ class NativeToolBatch:
                 tool=receipt["tool"],
                 receipt_status=receipt["status"],
                 receipt_reason=receipt["reason"],
+                **({"receipt_target": target} if target else {}),
                 **self._lineage(),
             )
 
@@ -997,8 +1098,9 @@ class NativeToolBatch:
             detail = receipt.get("detail", "")
             if detail:
                 suffix += f"; {detail}"
+            target = f" {receipt['target']}" if receipt.get("target") else ""
             lines.append(
-                f"call {receipt.get('batch_index', '?')} {receipt.get('tool', 'unknown')}: "
+                f"call {receipt.get('batch_index', '?')} {receipt.get('tool', 'unknown')}{target}: "
                 f"{status}{suffix}"
             )
         return "\n".join(lines)
