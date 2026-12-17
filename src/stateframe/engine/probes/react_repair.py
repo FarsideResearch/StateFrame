@@ -17909,8 +17909,8 @@ def work(d, *, resume=None):
 
                     deferred = kernel_done_deferral.decide(measurement, measurement.journal)
                     if deferred is not None:
-                        observation = (kernel_done_deferral.RED_NOTICE if deferred["reds"]
-                                       else kernel_done_deferral.CLAUSE_NOTICE)
+                        observation = (kernel_done_deferral.red_notice(measurement, measurement.journal)
+                                       if deferred["reds"] else kernel_done_deferral.CLAUSE_NOTICE)
                         if deferred.get("exports"):
                             observation = "\n".join(
                                 [kernel_done_deferral.EXPORT_NOTICE, *deferred["exports"]])

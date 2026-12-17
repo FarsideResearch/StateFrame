@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Hosted profile delta (focused failing check) | The hosted profile delta ended with the bounded host check settings. | Pin `STATEFRAME_FOCUSED_RED=on` as one more hosted-only setting. | The local profile and its pinned bytes stay unchanged; the setting is absent from the reference gate run's launch environment. |
+| Documented profile switches (focused failing check) | The profile-only list did not name the focused failing check setting. | List `STATEFRAME_FOCUSED_RED`, which the running guide documents as a profile setting. | It is read by the engine from the profile, not forwarded from the shell. |
 | Shell setting forwarding on Linux and macOS | Thirteen records looked for a comparison against the raw shell value. | Match the assertion against the expected value after path normalization. | The manifest and its independent check now name the assertion the test executes. All thirteen cases remain required on both platforms. |
 | Hosted profile delta (check validator) | The hosted profile delta ended with the document-aware extraction settings. | Pin four more hosted-only settings that turn on the check validator and set its reasoning effort, output budget and run budget. | The local profile and its pinned bytes stay unchanged. The new settings are absent from the reference gate run's launch environment. |
 | Documented profile switches (check validator) | The profile-only list did not name the check validator settings. | List the four validator settings, which the running guide documents as profile settings. | Each is read by the engine from the profile, not forwarded from the shell. |
@@ -12,6 +14,7 @@
 | Review diff | A new empty file could be omitted from a successful patch. | Apply a mixed diff with Git and inspect the received files. | Preserve empty markers and keep omission notices for unsupported cases. |
 | Repair menu | File creation could disappear while other file operations remained available. | Check the current schema, existing selection, restricted tool sets and failed admission. | Keep permitted creates available without granting new permissions. |
 | Test summary | A directory pass could hide a failing check. | Exercise both orders, changed inputs, stopped checks and incomplete results. | Limit the success message to what the current evidence supports. |
+| Adjacent release | The previous comparison used 0.12.33. | Compare all ten requests directly with signed 0.12.34. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.32. | Compare all ten requests directly with signed 0.12.33. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.31. | Compare all ten requests directly with signed 0.12.32. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.30. | Compare all ten requests directly with signed 0.12.31. | All ten bodies matched exactly. No request substitutions apply. |

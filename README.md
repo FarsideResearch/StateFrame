@@ -201,6 +201,8 @@ The default hosted profile also gives requirement extraction and witness authori
 
 The hosted profile limits when ordinary witness files start on each revision. It can reuse results for unaffected files. Public test rechecks and individually selected test nodes run separately. To turn off witness authoring, set `spec_witnesses = false` under `[checks]` in your user configuration. See the [running guide](docs/guide/running.md#common-flags) for document, call and execution limits.
 
+When a generated check fails, the hosted profile can show the failing line, the check source and the result together. It selects one check the reviewer found consistent and keeps it in view across requests while it still fails. The reviewer can miss mistakes, so compare a failure with the original requirement before changing the implementation.
+
 When a reply includes both a structured list of requirements and an explanation, StateFrame uses the list to plan these checks.
 
 The host also tracks the evidence behind its requirement assessments. If a source edit makes cited evidence stale, the host reopens the affected requirement and can record the next check.

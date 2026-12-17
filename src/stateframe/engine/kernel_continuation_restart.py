@@ -1504,6 +1504,27 @@ DOCUMENTED_REJECT.update({
         "A validator answer decides whether a host witness is written; its cache and call count live in the "
         "checkpointed witness state."
     ),
+    "focused_check_selected": (
+        "A validated failing host check took focus; the focus state is checkpointed with the witness rail."
+    ),
+    "focused_check_shown": (
+        "The focused failing check reached the wire; its shown count lives in the checkpointed focus state."
+    ),
+    "focused_check_passed": (
+        "The focused check passed at a later revision, so focus moves to the next eligible failing check."
+    ),
+    "focused_check_released": (
+        "The focused check stopped being eligible, so focus moves to the next eligible failing check."
+    ),
+    "focused_check_stale": (
+        "The focused check has no result at the current revision; its focus state records the revision."
+    ),
+    "focused_check_unfit": (
+        "A check could not be rendered in focus; the checkpointed memo keeps it from being retried."
+    ),
+    "focused_check_deferral": (
+        "A done deferral named the focused check; the deferral itself is recorded by done_deferred."
+    ),
     "host_check_retired": (
         "A retired host witness is never written, so the witness registry and later evidence differ."
     ),

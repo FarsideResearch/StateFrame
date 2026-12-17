@@ -515,6 +515,21 @@ def carry_witness_reds(runtime: object, messages: object, *,
         reds, blocks = _proactive_red_blocks(
             producer, runtime, witnesses_on=witnesses_on, admission=admission,
         )
+    focus = _focused_red(runtime)
+    # A check can keep its place without having a current assertion to show.
+    # In that case keep ordinary failure disclosure and any pending re-show.
+    if focus is not None and focus.block:
+        # Only replace generated witnesses. Public and registered exact-node
+        # failures, waiting regressions and held notes have separate owners.
+        atoms = producer.atom_checks(runtime)
+        regressions = producer.regressed_receipts(runtime)
+        mandatory = tuple(
+            (red, text) for red, text in reds
+            if red.source == "visible_regression" or red.obligation_id in atoms
+            or (red.receipt_id in regressions and red.obligation_id != focus.verdict.obligation_id)
+        )
+        reds = (*mandatory, (focus.verdict, focus.block))
+        blocks = list(dict.fromkeys(text for _, text in reds))
     # Waiting returns can block completion. Name them even when active blocks
     # consume the soft note budget, without marking them delivered or using a slot.
     waiting_note = _held_note(waiting, []) if waiting else ""
@@ -545,6 +560,13 @@ def carry_witness_reds(runtime: object, messages: object, *,
         if blocks:
             tail["content"] = _volatile_tail_content(payload, blocks, greenfact)
     return reds
+
+
+def _focused_red(runtime: object):
+    """The focused failing check for this request, or None (switch off or nothing eligible)."""
+    from kernel_focused_red import enabled, refresh
+
+    return refresh(runtime) if enabled() else None
 
 
 def _red_blocks_with_note(blocks: list[str], note: str) -> str:
@@ -595,10 +617,25 @@ def settle_witness_reds(runtime: object, journal: object, reds: tuple[_WitnessRe
         producer.mark_delivered(runtime, tuple(verdict for verdict, _, _ in delivered), wire_request_id)
         for _, kind, fields in delivered:
             _emit_to(journal, kind, **fields)
+    focused = [(verdict, block) for verdict, block in reds if checked[block][1] and _is_focus_block(block)]
+    if focused:
+        from kernel_focused_red import note_shown
+
+        note_shown(runtime, journal, focused[0][1], request_id=wire_request_id, revision=focused[0][0].revision)
+        if len(delivered) == len(reds) and reshow:
+            # The focused block is the reshow a done deferral queued while a validated check fails.
+            producer.settle_red_reshow(runtime)
+            return
     if len(delivered) == len(reds) and reshow:
         _, blocks = _grouped_reshow(producer, runtime)
         if blocks and all(any(block in text for text in user_text) for block in blocks):
             producer.settle_red_reshow(runtime)
+
+
+def _is_focus_block(block: str) -> bool:
+    from kernel_focused_red import enabled, is_block
+
+    return enabled() and is_block(block)
 
 
 def identical_rerun_refused_next(runtime: object) -> bool:

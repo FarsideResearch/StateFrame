@@ -412,10 +412,15 @@ def obligation_outcome(verdicts: Sequence[WitnessVerdict]) -> str:
     return "pass" if outcomes == {"pass"} else "setup_error"
 
 
-def _pytest_child(selector, root, result_prefix, construction_prefix, retain_product_frame=""):
-    """Run inside the check sandbox with only pytest and the project's imports."""
+def _pytest_child(selector, root, result_prefix, construction_prefix, retain_product_frame="", verbose=""):
+    """Run inside the check sandbox with only pytest and the project's imports.
+
+    ``verbose`` (focused failing check) runs pytest with -vv so assertion text is not
+    abbreviated, drops the "Full diff" section and reports the failing witness line.
+    """
     import _imp
     import json
+    import re
     import sys
     import traceback
     from functools import cache
@@ -430,6 +435,7 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
     selected = []
     phases = {}
     failures = {}
+    witness_lines = {}
     get_frozen_object = getattr(_imp, "get_frozen_object", None)
 
     @cache
@@ -482,6 +488,7 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
             product_frame = ""
             deepest = ""
             origin = None
+            witness_line = 0
             for frame, line in traceback.walk_tb(error.__traceback__):
                 if (phase == "call" and frame.f_globals.get("__name__") in {"unittest.case", "unittest.async_case"}
                         and frame.f_code.co_name in {"_callSetUp", "_callTearDown", "_callCleanup"}):
@@ -496,6 +503,8 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
                 if not path.is_relative_to(root):
                     continue
                 relative = path.relative_to(root)
+                if path == witness:
+                    witness_line = line
                 harness = (
                     path == witness
                     or any(part in {"test", "tests"} for part in relative.parts[:-1])
@@ -512,35 +521,45 @@ def _pytest_child(selector, root, result_prefix, construction_prefix, retain_pro
             if phase == "call" and (product_frame or isinstance(error, AssertionError)):
                 outcome = "product_red"
             construction = outcome == "setup_error" and (phase in {"collect", "setup"} or origin == witness)
-            failure = " ".join(f"{type(error).__name__}: {error}".split())
+            message = str(error)
+            if verbose:
+                message = re.split(r"\n\s*Full diff:", message, maxsplit=1)[0]
+            failure = " ".join(f"{type(error).__name__}: {message}".split())
             if construction:
                 failure = construction_prefix + failure
             frame_location = deepest or product_frame
             frame_suffix = f" [{frame_location}]"[:300] if frame_location and not construction else ""
             failures[phase] = [outcome, failure[:600 - len(frame_suffix)] + frame_suffix]
+            witness_lines[phase] = witness_line
 
     status = pytest.main(
-        ["-q", "--tb=no", "-p", "no:cacheprovider", "--rootdir", str(root), "--", selector],
+        ["-vv" if verbose else "-q", "--tb=no", "-p", "no:cacheprovider", "--rootdir", str(root), "--", selector],
         plugins=[Observation()],
     )
     outcome, observation = "setup_error", f"LookupError: pytest node not found ({selector})"
+    reported = None
     call_failure = failures.get("call")
     # A later teardown error must not mask a classified failure in the body.
     if call_failure is not None and (
         call_failure[0] == "product_red" or call_failure[1].startswith(construction_prefix)
     ):
         outcome, observation = call_failure
+        reported = "call"
     elif failures:
         for phase in ("collect", "setup", "teardown", "call"):
             if phase in failures:
                 outcome, observation = failures[phase]
+                reported = phase
                 break
     elif selected == [selector]:
         if status == 0 and phases == {"setup": "passed", "call": "passed", "teardown": "passed"}:
             outcome, observation = "pass", "passed"
         else:
             observation = "PytestError: selected node did not complete with an ordinary pass or failure"
-    print(result_prefix + json.dumps([selected, outcome, observation[:600]], ensure_ascii=True))
+    result = [selected, outcome, observation[:600]]
+    if verbose:
+        result.append(witness_lines.get(reported, 0))
+    print(result_prefix + json.dumps(result, ensure_ascii=True))
     return int(status)
 
 
@@ -585,7 +604,10 @@ def _overlay_frozen(workspace: Path, path: str, source: bytes) -> None:
 def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                       journal: object, timeout: float, *, frozen: bytes | None = None,
                       retain_product_frame: bool = False,
+                      lines: dict[str, int] | None = None,
                       ) -> tuple[tuple[str, ...], str, str]:
+    """Run one node in the sandbox. ``lines`` (focused failing check) asks for a verbose run
+    and receives the failing witness line per selector."""
     from kernel_blind_witness import (
         _copy_witness_workspace,
         _run_witness_sandboxed,
@@ -614,7 +636,9 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
             )
             execution = _run_witness_sandboxed(
                 [_witness_test_python(), "-I", "-B", "-c", script, selector, str(workspace),
-                 _RESULT_PREFIX, CONSTRUCTION_PREFIX, *(["1"] if retain_product_frame else [])],
+                 _RESULT_PREFIX, CONSTRUCTION_PREFIX,
+                 *(["1" if retain_product_frame else "", "1"] if lines is not None
+                   else ["1"] if retain_product_frame else [])],
                 workspace, environment=environment, timeout=timeout,
             )
     except (OSError, RuntimeError, ValueError) as error:
@@ -628,7 +652,10 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
     line = stdout.rstrip().rpartition("\n")[2] if isinstance(stdout, str) else ""
     if line.startswith(_RESULT_PREFIX):
         try:
-            selected, outcome, observation = json.loads(line[len(_RESULT_PREFIX):])
+            payload = json.loads(line[len(_RESULT_PREFIX):])
+            witness_line = payload.pop() if lines is not None and isinstance(payload, list) and len(
+                payload) == 4 else 0
+            selected, outcome, observation = payload
         except (ValueError, TypeError):
             pass
         else:
@@ -649,6 +676,8 @@ def _execute_selector(root: Path, selector: str, ident: str, revision: str,
                         from kernel_check_validator import record_structural_fault
                     record_structural_fault(getattr(journal, "emit", None), ident, "construction_error",
                                             f"{error_type} in {selector} at revision {revision}")
+                if lines is not None and type(witness_line) is int and witness_line > 0:
+                    lines[selector] = witness_line
                 return tuple(selected), outcome, observation[:_OBSERVATION_LIMIT]
     return (), "setup_error", "WorkspaceError: no valid host observation for selected node"
 
@@ -747,7 +776,7 @@ def _freeze_witness(root: Path, state: MutableMapping, journal: object, ident: s
 
 def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
                   journal: object, timeout: float, *, use_frozen: bool = False,
-                  frozen: bytes | None = None) -> list[WitnessVerdict]:
+                  frozen: bytes | None = None, lines: dict[str, int] | None = None) -> list[WitnessVerdict]:
     source = frozen if use_frozen else _authored_source(root, path, digest)
     if source is None:
         observation = ("frozen witness unavailable" if use_frozen else
@@ -760,9 +789,10 @@ def _execute_file(root: Path, ident: str, path: str, digest: str, revision: str,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return (), "setup_error", "TimeoutError: witness exhausted its time limit"
+        verbose = {"lines": lines} if lines is not None else {}
         if use_frozen:
-            return _execute_selector(root, selector, ident, revision, journal, remaining, frozen=source)
-        return _execute_selector(root, selector, ident, revision, journal, remaining)
+            return _execute_selector(root, selector, ident, revision, journal, remaining, frozen=source, **verbose)
+        return _execute_selector(root, selector, ident, revision, journal, remaining, **verbose)
 
     verdicts = []
     for selector in _selectors(source, path, ident):
@@ -917,7 +947,12 @@ def execute_current(root: Path, state: dict, journal: object,
     earlier = _earlier_rows(previous, sources, available) if plan is not None else {}
     stale: list[WitnessVerdict] = []
     carried: set[str] = set()
-    for ident in (plan.order(list(sources)) if plan is not None else list(sources)):
+    # Focused failing check: verbose runs record the failing witness line per receipt.
+    focus_lines = _focus_capture_lines(previous) if use_frozen else None
+    focused = _focused_ident(state) if focus_lines is not None else None
+    order = (plan.order(list(sources), first=focused) if plan is not None and focused
+             else plan.order(list(sources)) if plan is not None else list(sources))
+    for ident in order:
         source = sources[ident]
         if (ident in prior_rows and previous["sources"].get(ident) == source
                 and previous["frozen_available"].get(ident) == available[ident]):
@@ -935,6 +970,8 @@ def execute_current(root: Path, state: dict, journal: object,
                 kept = [replace(_verdict(ident, row.node_id, revision, row.outcome, row.observation,
                                          source=row.source), failure_location=row.failure_location)
                         for row in old]
+                if focus_lines is not None:
+                    focus_lines.carry(old, kept)
                 if routing:
                     unrouted.extend(kept)
                 rows.extend(kept)
@@ -953,8 +990,14 @@ def execute_current(root: Path, state: dict, journal: object,
             observed = [_execute_atom_node(root, ident, source["node"], revision, journal, limit, sealed,
                                            expand_case=expand_case, **trace_options)]
         else:
+            # Only checks that may take focus run verbose; every other check keeps today's output.
+            node_lines: dict[str, int] | None = (
+                {} if focus_lines is not None and _may_take_focus(state, ident, source) else None)
             observed = _execute_file(root, ident, source["path"], source["sha256"], revision, journal,
-                                     limit, use_frozen=use_frozen, frozen=sealed)
+                                     limit, use_frozen=use_frozen, frozen=sealed,
+                                     **({"lines": node_lines} if node_lines is not None else {}))
+            if node_lines is not None:
+                focus_lines.record(observed, node_lines)
         if routing and ident not in bindings:
             # Routing may add, never swallow: a witness without an atom binding keeps the
             # decoupled delivery path unchanged (its product red stays pending).
@@ -1026,6 +1069,8 @@ def execute_current(root: Path, state: dict, journal: object,
         execution["decomp_atoms"] = True
     if plan is not None:
         execution["bounded"] = plan.state(list(sources))
+    if focus_lines is not None:
+        execution[focus_lines.KEY] = focus_lines.publish(receipts)
     if visible_on and ("visible_no_break" in state or "visible_baseline" in state
                        or "visible_passes" in previous):
         _retain_visible_results(state, previous, execution, rows)
@@ -1040,6 +1085,55 @@ def execute_current(root: Path, state: dict, journal: object,
     state[_STATE_KEY] = execution
     _EXECUTED_ROOTS[id(state)] = root
     return tuple(rows)
+
+
+class _FocusLines:
+    """Failing witness line per receipt, kept only while the focused failing check is on."""
+
+    KEY = "witness_lines"
+
+    def __init__(self, previous: Mapping) -> None:
+        saved = previous.get(self.KEY) if isinstance(previous, Mapping) else None
+        self.previous = dict(saved) if isinstance(saved, Mapping) else {}
+        self.lines: dict[str, int] = {}
+
+    def record(self, verdicts: Sequence[WitnessVerdict], node_lines: Mapping[str, int]) -> None:
+        for verdict in verdicts:
+            line = node_lines.get(verdict.node_id)
+            if line:
+                self.lines[verdict.receipt_id] = line
+
+    def carry(self, old: Sequence[WitnessVerdict], kept: Sequence[WitnessVerdict]) -> None:
+        for before, after in zip(old, kept, strict=True):
+            if before.receipt_id in self.previous:
+                self.lines[after.receipt_id] = self.previous[before.receipt_id]
+
+    def publish(self, receipts: Sequence[Mapping]) -> dict[str, int]:
+        # Rows reused unchanged (skipped by the bounds, or reused at the same revision) keep their line.
+        for row in receipts:
+            receipt = row.get("receipt_id")
+            if receipt not in self.lines and receipt in self.previous:
+                self.lines[receipt] = self.previous[receipt]
+        live = {row.get("receipt_id") for row in receipts}
+        return {receipt: line for receipt, line in sorted(self.lines.items()) if receipt in live}
+
+
+def _focus_capture_lines(previous: Mapping) -> _FocusLines | None:
+    from kernel_focused_red import enabled
+
+    return _FocusLines(previous) if enabled() else None
+
+
+def _may_take_focus(state: Mapping, ident: str, source: Mapping) -> bool:
+    from kernel_focused_red import validator_outcome
+
+    return validator_outcome(state, ident, str(source.get("sha256"))) == "consistent"
+
+
+def _focused_ident(state: Mapping) -> str | None:
+    from kernel_focused_red import focused_id
+
+    return focused_id(state)
 
 
 def plan_event() -> str:

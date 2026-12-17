@@ -5222,6 +5222,31 @@
     "cost_note": ""
   },
   {
+    "key": "focused_red",
+    "env": "STATEFRAME_FOCUSED_RED",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "bool",
+    "choices": [
+      true,
+      false
+    ],
+    "default": true,
+    "meaning": "Show one validated failing generated check in full on every request",
+    "help": "While a generated witness check that the check validator rated consistent fails on the current tree, each request shows that one check in full: its source with the failing line marked and the observed and expected values from a verbose run. Other failing generated checks are only counted. The same check stays shown until it passes or is withdrawn. Checks the validator did not rate consistent are shown as before. Needs decoupled witnesses.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Enabled in the shipped profile. A custom profile that omits this setting leaves it disabled.",
+    "flip_release": null,
+    "since": "0.12.35",
+    "needs": [],
+    "section": 7,
+    "project_safe": false,
+    "cost_note": "Up to 4 KiB of request text while a validated generated check fails; no extra model calls."
+  },
+  {
     "key": "fork_a",
     "env": "STATEFRAME_FORK_A",
     "cli": null,
