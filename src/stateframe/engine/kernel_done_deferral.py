@@ -49,6 +49,20 @@ def _open_reds(runtime: object) -> Sequence[str]:
     return [verdict.receipt_id for verdict in reds]
 
 
+def red_notice(runtime: object, journal: object | None = None) -> str:
+    """Tool result for a deferral on open reds: names the focused failing check when one is live.
+
+    The decision itself is made by ``decide``; only the text differs, and only while the
+    focused failing check switch is on and a validated check is in focus.
+    """
+    if __package__:
+        from .kernel_focused_red import deferral_notice
+    else:
+        from kernel_focused_red import deferral_notice
+
+    return deferral_notice(runtime, journal) or RED_NOTICE
+
+
 def _missing_exports(runtime: object) -> Sequence[str]:
     """Task-named exports that witness construction defects could not import."""
     task_text = getattr(runtime, "_issue_task_text", None)

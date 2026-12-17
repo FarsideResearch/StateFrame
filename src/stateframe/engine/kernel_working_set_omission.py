@@ -125,7 +125,7 @@ def _split_menu_notes(content):
     return notes, "\n".join(other_lines).strip("\n") if notes else content
 
 
-def _compact_owned_tail(row):
+def _compact_owned_tail(row, *, include_focus=True):
     from kernel_stable_tool_head import menu_availability_tail_enabled
     from kernel_stateframe_framefit5 import (
         _is_micrograph_projection, _regenerated_wire_fact, _split_host_greenfact,
@@ -139,11 +139,27 @@ def _compact_owned_tail(row):
     facts = []
     if menu_availability_tail_enabled():
         facts, payload = _split_menu_notes(payload or "")
+    keep_focus = include_focus and _focused_red_enabled()
     for chunk in (payload or "").split("\n\n"):
         if (_regenerated_wire_fact({"role": "user", "content": chunk}) is not None
-                or _is_micrograph_projection(chunk)):
+                or _is_micrograph_projection(chunk)
+                # The focused failing check is kept with the typed facts: dropping it here
+                # left requests at a third of the ceiling without the one failing check.
+                or (keep_focus and _is_focus_block(chunk))):
             facts.append(chunk)
     return {**row, "content": _volatile_tail_content(None, facts, green)}
+
+
+def _focused_red_enabled():
+    from kernel_focused_red import enabled
+
+    return enabled()
+
+
+def _is_focus_block(chunk):
+    from kernel_focused_red import is_block
+
+    return is_block(chunk)
 
 
 def _minimal_owned_tail(row, done_dispatch_outcome):
@@ -656,6 +672,16 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                     candidate = add_source(slot, allow_prefix=False)
                     if candidate is None:
                         fixed["tools"] = tools
+                if candidate is None and _focused_red_enabled():
+                    # Prefer both. If focus alone crowds out a requested page, try the
+                    # whole page once more with all other compacted facts intact.
+                    without_focus = {
+                        index: _compact_owned_tail(before[index], include_focus=False)
+                        for index in tail - {frame_index}
+                    }
+                    if any(rows[index] != row for index, row in without_focus.items()):
+                        rows.update(without_focus)
+                        candidate = add_source(slot, allow_prefix=False)
                 if candidate is None:
                     rows = before
             prepared = candidate or prepared

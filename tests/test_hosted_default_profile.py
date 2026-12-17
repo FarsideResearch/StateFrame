@@ -50,6 +50,8 @@ HOSTED_DELTA = {
     # Ordinary witness files stop starting at 12 runs or 90 seconds, never-run files first.
     "STATEFRAME_WITNESS_MAX_RUNS": "12",
     "STATEFRAME_WITNESS_REVISION_BUDGET_S": "90",
+    # One validated failing generated check is shown in full on every request while it fails.
+    "STATEFRAME_FOCUSED_RED": "on",
 }
 SPEC_SOURCE_SWITCHES = (
     "STATEFRAME_SPEC_EXTRACTION_GUARDS", "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT",
@@ -63,8 +65,9 @@ CHECK_VALIDATOR_SWITCHES = (
     "STATEFRAME_CHECK_VALIDATOR_REASONING_EFFORT",
 )
 # Hosted-only switches added after the R1 gate run: in the delta, absent from its launch environment.
+FOCUSED_RED_SWITCHES = ("STATEFRAME_FOCUSED_RED",)
 HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S", *SPEC_SOURCE_SWITCHES,
-                                     *CHECK_VALIDATOR_SWITCHES)
+                                     *CHECK_VALIDATOR_SWITCHES, *FOCUSED_RED_SWITCHES)
 
 
 def _document(name: str) -> dict:

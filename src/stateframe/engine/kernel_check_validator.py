@@ -397,6 +397,10 @@ class CheckValidator:
         book.setdefault("retired", [])
         self._book = book
         self._spec_sha = _sha256(self.spec_text)
+        # A checkpoint may contain reviews of the same code against different
+        # documents. Disclosure needs the exact digest used in the cache key.
+        if _flag("STATEFRAME_FOCUSED_RED"):
+            book["spec_sha256"] = self._spec_sha
 
     # -- bookkeeping ------------------------------------------------------------------------
 

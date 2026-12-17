@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.35 (2026-12-17)
+
+- The hosted profile can show one failing generated check with its source, failing line and observed result. Only checks the reviewer found consistent qualify. Other generated failures are counted.
+- Requests keep the selected check when trimming earlier context, as long as it fits within the remaining space.
+
 ## 0.12.34 (2026-12-16)
 
 - The hosted profile reviews each new acceptance witness before saving it. A reviewer must identify a contradiction with exact quotes from the specification and the check before the host can withhold it. The author gets one replacement attempt. Uncertain checks stay active.

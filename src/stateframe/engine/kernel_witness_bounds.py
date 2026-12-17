@@ -113,11 +113,19 @@ class RevisionPlan:
         return not approximate and path not in impacted
 
     # -- ordering and limits ----------------------------------------------------
-    def order(self, idents: Sequence[str]) -> list[str]:
-        """Never observed first, then the longest unobserved; ties keep their given order."""
+    def order(self, idents: Sequence[str], *, first: str | None = None) -> list[str]:
+        """Never observed first, then the longest unobserved; ties keep their given order.
+
+        ``first`` (the focused failing check) is admitted before every other check, so the
+        check the solver is shown is never the one the run cap or time budget skips.
+        """
         position = {ident: index for index, ident in enumerate(idents)}
-        return sorted(idents, key=lambda ident: (
+        ordered = sorted(idents, key=lambda ident: (
             ident in self.observed, self.observed.get(ident, [None, 0])[1], position[ident]))
+        if first is not None and first in position:
+            ordered.remove(first)
+            ordered.insert(0, first)
+        return ordered
 
     def admit(self) -> str | None:
         """None when one more check file may run now, else the reason it may not."""
