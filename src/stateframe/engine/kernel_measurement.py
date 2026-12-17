@@ -53,6 +53,7 @@ from kernel_frame_request_allocation import FrameRequestAllocation
 from kernel_prompt_accounting import ProviderUsageObservation
 from kernel_reason_log import emit_refusal
 from kernel_launch_identity_cost import (
+    CHECK_VALIDATOR_TOOL,
     ENVIRONMENT,
     PhaseMeter,
     ProviderBoundaryContractError,
@@ -3596,6 +3597,11 @@ class RequestCapture:
             detect_response, degeneration_mode, response_journal_fields,
         )
         counts = self._v43g_note_usage(response)
+        if getattr(side_call_contract, "tool_name", None) == CHECK_VALIDATOR_TOOL:
+            # One review pays for one verdict. A cut is inconclusive, never a
+            # second answer. Keep the envelope for the owner's ambiguity checks.
+            self._check_validator_response = response
+            return None
         if (self.witness_author_attempt is not None or degeneration_mode() != "on"
                 or self.v43g_degradation_retry_used):
             return None

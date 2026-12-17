@@ -50,6 +50,11 @@ except ImportError:  # package imports outside the engine's normal sys.path wiri
     from .kernel_reason_log import emit_refusal
 
 try:
+    import kernel_check_validator as _check_validator
+except ImportError:  # package imports outside the engine's normal sys.path wiring
+    from . import kernel_check_validator as _check_validator
+
+try:
     from kernel_optional_work import is_budget_refusal as _is_budget_refusal
 except ImportError:  # package imports outside the engine's normal sys.path wiring
     from .kernel_optional_work import is_budget_refusal as _is_budget_refusal
@@ -1785,11 +1790,14 @@ def author_witnesses(
     cap: int,
     journal: object,
     api_signatures: str | None = None,
+    validator: object | None = None,
 ) -> dict[str, str]:
     """Batch ready witnesses by clause and persist one immutable file per obligation.
 
     ``api_signatures`` is an enrollment-time snapshot used by scheduled waves; the
     default preserves the exhaustive caller's current-source behavior.
+    ``validator`` (kernel_check_validator.CheckValidator, optional) reviews each parsed
+    witness against the spec text before it is written; it can only withhold a witness.
     """
     authored: dict[str, str] = {}
     if not enabled():
@@ -1977,11 +1985,20 @@ def author_witnesses(
                 if sources:
                     _event(journal, "blind_witness_author_salvaged", kept_count=len(sources),
                            dropped_count=len(obligation_ids) - len(sources), trigger=missing_reason)
-        for obligation_id, _record, target_rel, target in jobs:
+        for obligation_id, record, target_rel, target in jobs:
             source = sources.get(obligation_id)
             if source is None:
                 _missing(journal, obligation_id, missing_reason)
+                _check_validator.record_structural_fault(
+                    getattr(journal, "emit", None), obligation_id, missing_reason)
                 continue
+            original_source = source
+            if validator is not None:
+                source = _validated_witness_source(
+                    validator, obligation_id, record, source, spec_text=spec_text, root=root,
+                    api=api, call=call, window=window, cap=cap, journal=journal)
+                if source is None:
+                    continue
             if target.exists() or target.is_symlink():
                 _missing(journal, obligation_id, "witness_path_already_exists")
                 continue
@@ -1990,13 +2007,100 @@ def author_witnesses(
                 continue
             source_bytes = source.encode("utf-8")
             digest = hashlib.sha256(source_bytes).hexdigest()
+            frozen = None
             if freeze_state is not None:
-                _freeze_witness(root, freeze_state, journal, obligation_id, target_rel, digest,
-                                authored=source_bytes)
+                frozen = _freeze_witness(root, freeze_state, journal, obligation_id, target_rel, digest,
+                                         authored=source_bytes)
             _store_record(journal, obligation_id, {"path": target_rel, "sha256": digest, "status": "authored"})
             _event(journal, "blind_witness_authored", id=obligation_id, path=target_rel, sha256=digest)
             authored[obligation_id] = target_rel
+            if (validator is not None and source != original_source
+                    and (freeze_state is None or frozen == source_bytes)):
+                _record_replacement(validator, obligation_id, source=source)
     return authored
+
+
+RETIRED_HOST_FAULT = "contradicts_documents"
+
+
+def _safe_review(validator: object, obligation_id: str, source: str, attempt: str) -> object | None:
+    """A validator failure keeps the witness live: it can never cost a check by crashing."""
+    try:
+        return validator.review(obligation_id, source, attempt=attempt)
+    except Exception as error:  # noqa: BLE001 - fail open to today's behaviour
+        _LOGGER.warning("host check validator failed; witness kept", extra={"error_type": type(error).__name__})
+        return None
+
+
+def _record_replacement(
+    validator: object, obligation_id: str, *, source: str | None = None, reason: str = "",
+) -> None:
+    """An optional audit callback must not interrupt the rest of an authoring wave."""
+    try:
+        if source is None:
+            validator.unavailable(obligation_id, reason)
+        else:
+            validator.replaced(obligation_id, source)
+    except Exception as error:  # noqa: BLE001 - diagnostics cannot change the recorded outcome
+        _LOGGER.warning("witness replacement audit failed", extra={"error_type": type(error).__name__})
+
+
+def _validated_witness_source(
+    validator: object,
+    obligation_id: str,
+    record: Mapping[str, object],
+    source: str,
+    *,
+    spec_text: str,
+    root: Path,
+    api: str,
+    call: Callable[[str, int], object],
+    window: int,
+    cap: int,
+    journal: object,
+) -> str | None:
+    """Keep, replace once, or withhold one host-written witness before it is written.
+
+    A witness the validator retires is never written, frozen, executed, shown or
+    counted. The author is asked once for a replacement with the two anchored
+    quotes as its only feedback; the replacement is validated the same way. When
+    no valid replacement results, the obligation keeps no host check and is
+    recorded like any author failure, which never blocks or defers finishing.
+    """
+    review = _safe_review(validator, obligation_id, source, "original")
+    if review is None or not review.retire:
+        return source
+    reason = "replacement_input_failed"
+    try:
+        prompt = author_input(spec_text, record, root, api_signatures=api) + validator.replacement_note(review)
+        input_tokens = _input_tokens(prompt)
+        max_tokens = min(cap, MAX_AUTHOR_OUTPUT_TOKENS, window - input_tokens - OUTPUT_RESERVE_TOKENS)
+        if input_tokens > MAX_INPUT_TOKENS or max_tokens <= 0:
+            reason = "replacement_over_budget"
+        else:
+            reason = "replacement_call_failed"
+            response = call(prompt, max_tokens)
+            reason = "replacement_not_parseable"
+            _text, finish_reason = _response_source_and_finish(response)
+            if finish_reason == "length":
+                reason = "replacement_truncated"
+            else:
+                replacement = _parse_python_responses(response, [obligation_id]).get(obligation_id)
+                if replacement is not None:
+                    second = _safe_review(validator, obligation_id, replacement, "replacement")
+                    # A cache miss or review error cannot undo an exact rejection from this invocation.
+                    if replacement != source and (second is None or not second.retire):
+                        return replacement
+                    reason = "replacement_contradicts_documents"
+    except Exception as error:  # noqa: BLE001 - only this obligation has lost its replacement
+        _LOGGER.warning("witness replacement failed", extra={"error_type": type(error).__name__})
+    _record_replacement(validator, obligation_id, reason=reason)
+    _missing(journal, obligation_id, "host_check_retired")
+    state = _mutable_run_state(journal)
+    registry = state.get(WITNESS_STATE_KEY) if state is not None else None
+    if isinstance(registry, MutableMapping) and isinstance(registry.get(obligation_id), MutableMapping):
+        registry[obligation_id]["host_fault"] = RETIRED_HOST_FAULT
+    return None
 
 
 def _seal_schedule_progress(schedule: MutableMapping[str, object]) -> None:
@@ -2029,6 +2133,7 @@ def author_witness_wave(
     cap: int,
     journal: object,
     max_groups: int = 1,
+    validator: object | None = None,
 ) -> dict[str, object]:
     """Author one bounded deterministic wave from frozen enrollment inputs.
 
@@ -2151,7 +2256,7 @@ def author_witness_wave(
                 authored = author_witnesses(
                     selected_obligations, spec_text=spec_text, repo_root=root, call=call,
                     window=window, cap=cap, journal=journal,
-                    api_signatures=str(schedule["api_signatures"]),
+                    api_signatures=str(schedule["api_signatures"]), validator=validator,
                 )
             except Exception as error:
                 error_type = type(error).__name__

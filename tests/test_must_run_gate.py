@@ -407,31 +407,31 @@ EXPECTED_ASSERTIONS = {
     "tests/test_check_sandbox_probe.py::test_isolated_command_default_keeps_selected_interpreter_and_environment":
         'assert default_env["HOME"] == str(tmp_path / ".test-tmp")',
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_CACHE_LAYOUT]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_EDIT_SCOPE_WIDEN]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_ENV_SEED_MAX_GB]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_EVICTFIX]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_FINAL_CACHE_LAYOUT]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_FL_CHECKPOINT_CAPTURE]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_GIT_COMMIT]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_MICROGRAPH]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_QUEUE_WAIT_MAX_S]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_REQUIREMENT_RECHECK]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_SEND_STALL_S]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_SHELL_STATE]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_documented_switches.py::test_shell_setting_reaches_the_engine_spec[STATEFRAME_STABLE_TOOL_HEAD]":
-        "assert runner.resolve_opt_in_switches()[name] == value",
+        "assert runner.resolve_opt_in_switches()[name] == expected",
     "tests/test_exec_capability.py::test_sandbox_binary_resolves_without_path":
         "assert resolved == expected or os.path.realpath(resolved) == os.path.realpath(expected)",
     "tests/test_exec_launch.py::test_macos_launcher_requires_memory_supervision":

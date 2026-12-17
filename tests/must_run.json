@@ -468,7 +468,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_edit_scope_widen",
@@ -484,7 +484,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_env_seed_max_gb",
@@ -500,7 +500,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_evictfix",
@@ -516,7 +516,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_final_cache_layout",
@@ -532,7 +532,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_fl_checkpoint_capture",
@@ -548,7 +548,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_git_commit",
@@ -564,7 +564,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_micrograph",
@@ -580,7 +580,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_queue_wait_max_s",
@@ -596,7 +596,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_requirement_recheck",
@@ -612,7 +612,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_send_stall_s",
@@ -628,7 +628,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_shell_state",
@@ -644,7 +644,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_documented_switches_test_shell_setting_reaches_the_engine_spec_stateframe_stable_tool_head",
@@ -660,7 +660,7 @@
       "optional_prerequisites": [],
       "baseline": null,
       "witness_schema": "assertion_match",
-      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == value"
+      "witness_assertion": "assert runner.resolve_opt_in_switches()[name] == expected"
     },
     {
       "scenario_id": "test_exec_capability_test_sandbox_binary_resolves_without_path",

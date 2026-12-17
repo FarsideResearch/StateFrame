@@ -83,6 +83,23 @@ def test_spec_profile_reports_the_effective_extraction_and_execution_settings(se
     assert tuple(resolved.values[key] for key in keys) == expected
     source = "profile" if profile == profiles.DEFAULT else "default"
     assert all(resolved.sources[key] == source for key in keys)
+    validator = ("check_validator", "check_validator_reasoning_effort",
+                 "check_validator_max_tokens", "check_validator_max_calls")
+    expected_validator = ((True, "low", 8000, 40) if profile == profiles.DEFAULT
+                          else (False, "none", 8000, 40))
+    assert tuple(resolved.values[key] for key in validator) == expected_validator
+    assert all(resolved.sources[key] == source for key in validator)
+
+
+def test_validator_token_limit_does_not_allow_credential_settings(settings):
+    custom = settings.parent / "profile.json"
+    custom.write_text(json.dumps({
+        "schema": "stateframe-product-profile/1",
+        "switches": {"STATEFRAME_CHECK_VALIDATOR_MAX_TOKENS": "8000",
+                     "STATEFRAME_CHECK_VALIDATOR_API_TOKEN": "unsupported"},
+    }))
+    with pytest.raises(ConfigError, match="profile credentials"):
+        resolve({"--profile": str(custom)}, {}, settings.parent, settings.parent, settings, library=False)
 
 
 def test_profile_fallbacks_do_not_replace_explicit_spec_settings(settings):

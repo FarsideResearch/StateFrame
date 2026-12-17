@@ -485,8 +485,9 @@ class Decide2SideCallContract:
     decision_id: str
     permitted_effect: str = "PROPOSE_ONLY"
     tool_name: str = "decide2_answer"
-    # Set only by the requirement-extraction owner when the operator configured an effort;
-    # the strict boundary admits it for that one answer tool (kernel_launch_identity_cost).
+    # Set only by a reasoning side-call owner (requirement extraction, host check validation)
+    # when the operator configured an effort; the strict boundary admits it for that owner's
+    # one answer tool (kernel_launch_identity_cost.admitted_side_call_effort).
     reasoning_effort: str | None = None
 
     @staticmethod
@@ -500,7 +501,7 @@ class Decide2SideCallContract:
         if self.reasoning_effort is not None:
             if (not isinstance(kwargs, Mapping) or kwargs.get("enable_thinking") is not True
                     or body.get("reasoning_effort") != self.reasoning_effort):
-                raise ValueError("side-call reasoning must match the configured extraction effort")
+                raise ValueError("side-call reasoning must match the effort configured for its answer tool")
         elif not isinstance(kwargs, Mapping) or kwargs.get("enable_thinking") is not False:
             raise ValueError("DECIDE2 side-call reasoning must be explicitly disabled")
         tools = body.get("tools")
