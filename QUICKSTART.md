@@ -48,8 +48,14 @@ In a repository with more than 200 source files, name the files the change may t
 
 ## Review or apply a result
 
-Open `final.diff` in the run directory to review the result. Add `--apply-changes`
-to apply a passing submission to your repository. The run records the results
+Open `final.diff` in the run directory to review the result. By default, your
+repository stays unchanged. Use `--apply-changes` (also `--in-place`) to
+apply verified work, including a checked partial result on an eligible early stop.
+For completed submissions only, add `--on-incomplete review`.
+With write permission, an incomplete run can change files and still exit with status 1.
+Check `apply-receipt.json` for the paths and [review the limits](KNOWN_LIMITATIONS.md#in-place-delivery-while-the-repository-is-being-edited).
+
+The run records the results
 of any witness checks it generated during verification. A witness failure
 can include the file and line reached by the check.
 

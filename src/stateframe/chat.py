@@ -173,12 +173,15 @@ class Session:
                 same_hook_policy = (base.no_project_hooks == self.base.no_project_hooks
                                     and base.tool_settings.shell_network == self.base.tool_settings.shell_network)
                 options = replace(base, repo=self.copy, task=text,
-                                  run_dir=run_dir, in_place=False, shell_confirm=confirm_shell,
+                                  run_dir=run_dir, in_place=False, on_incomplete="review",
+                                  shell_confirm=confirm_shell,
                                   hooks_repo=self.repo.resolve(), project_hooks=self._project_hooks,
                                   project_hooks_digest=self._project_hooks_digest,
                                   project_hooks_resolved=same_hook_policy)
                 options._session_context = self._session_context()
-                options._supplied_fields = base._supplied_fields
+                # Chat owns its working copy. A task must not regain either write
+                # permission when the SDK resolves the user's configuration.
+                options._supplied_fields = base._supplied_fields.union(("in_place", "on_incomplete"))
                 options._configuration_checked = base._configuration_checked
                 options._configuration = base._configuration
                 summary = run(options, printer=printer)

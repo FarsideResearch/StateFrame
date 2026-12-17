@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import tokenize
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Collection, Iterator, Mapping
@@ -971,6 +971,31 @@ def _read_at(parent: int, name: str) -> tuple[bytes | None, int | None]:
         return source.read(), stat.S_IMODE(opened.st_mode)
 
 
+def _checked_destination(parent: int, name: str) -> _Stamp | None:
+    """A directory's rename permission alone cannot authorize a checked application."""
+    info = _stat_destination(parent, name)
+    if info is not None:
+        # Replacing a group-writable file owned by someone else would transfer ownership.
+        if info.st_uid != os.geteuid():
+            raise WorkCopyError(f"destination belongs to another user: {name}")
+        if not info.st_mode & stat.S_IWUSR:
+            raise WorkCopyError(f"destination is read-only: {name}")
+    try:
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=parent, effective_ids=True):
+            raise WorkCopyError(f"destination directory is not writable: {name}")
+        if info is not None and not os.access(name, os.W_OK, dir_fd=parent, effective_ids=True,
+                                             follow_symlinks=False):
+            raise WorkCopyError(f"destination is read-only: {name}")
+    except NotImplementedError as error:
+        raise WorkCopyError(f"cannot verify destination permissions: {name}") from error
+    return _stamp(info) if info is not None else None
+
+
+def _recheck_destination(parent: int, name: str, expected: _Stamp | None) -> None:
+    if _checked_destination(parent, name) != expected:
+        raise WorkCopyError(f"destination changed during checked application: {name}")
+
+
 def _check_bytes(current: bytes | None, baseline_sha: str | None) -> str | None:
     if baseline_sha is None:
         return "was created in the original meanwhile" if current is not None else None
@@ -1013,6 +1038,29 @@ def _verify_staged_identity(parent: int, name: str, expected: tuple[int, int]) -
     named = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISREG(named.st_mode) or _identity(named) != expected:
         raise WorkCopyError("staged temporary changed while applying")
+
+
+def _verify_staged_bytes(parent: int, name: str, expected: tuple[int, int], data: bytes) -> _Stamp:
+    descriptor = os.open(name, _READ_FLAGS, dir_fd=parent)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or _identity(before) != expected or before.st_size != len(data):
+            raise WorkCopyError("staged bytes changed after verification")
+        checked = memoryview(data)
+        for offset in range(0, len(checked), 1 << 20):
+            block = checked[offset:offset + (1 << 20)]
+            if stream.read(len(block)) != block:
+                raise WorkCopyError("staged bytes changed after verification")
+        after = os.fstat(stream.fileno())
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if _stamp(before) != _stamp(after) or _stamp(after) != _stamp(named):
+            raise WorkCopyError("staged bytes changed after verification")
+        return _stamp(after)
+
+
+def _verify_staged_stamp(parent: int, name: str, expected: _Stamp) -> None:
+    if _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
+        raise WorkCopyError("staged bytes changed after verification")
 
 
 def _unlink_staged(parent: int, name: str, expected: tuple[int, int]) -> None:
@@ -1167,6 +1215,78 @@ def _remove_staged_temps(
             continue
 
 
+def _context_files(
+    original: Path, staged_names: Mapping[str, tuple[int, int]],
+) -> Iterator[tuple[str, str, int, os.stat_result]]:
+    def scan_error(path: Path, error: OSError) -> None:
+        raise _repository_scan_error(path, error) from error
+
+    with closing(_walk_source(original, onerror=scan_error)) as tree:
+        for directory, names, parent in tree:
+            for name in names:
+                if _ignored(name, False):
+                    continue
+                rel = (directory.relative_to(original) / name).as_posix()
+                try:
+                    listed = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except OSError as error:
+                    raise WorkCopyError(f"cannot verify original context: {rel}") from error
+                if stat.S_ISREG(listed.st_mode) and staged_names.get(rel) != _identity(listed):
+                    yield rel, name, parent, listed
+
+
+def _require_start_context(
+    original: Path,
+    baseline: Mapping[str, str],
+    staged: Mapping[str, tuple[tuple[int, int], str, tuple[int, int]]] | None = None,
+) -> None:
+    """Confirm the original still matches the expected regular-file context."""
+    staged_names = {
+        (Path(rel).parent / temporary).as_posix(): identity
+        for rel, (_, temporary, identity) in (staged or {}).items()
+    }
+    remaining = set(baseline)
+    verified: dict[str, _Stamp] = {}
+    with closing(_context_files(original, staged_names)) as files:
+        for rel, name, parent, listed in files:
+            if rel not in remaining:
+                raise WorkCopyError(f"original context gained a file since the start: {rel}")
+            try:
+                descriptor = os.open(name, _READ_FLAGS, dir_fd=parent)
+                with os.fdopen(descriptor, "rb") as stream:
+                    before = os.fstat(stream.fileno())
+                    stamp = _stamp(before)
+                    if stamp != _stamp(listed):
+                        raise WorkCopyError(f"original context changed while checking: {rel}")
+                    digest = hashlib.sha256()
+                    unread = before.st_size
+                    while unread:
+                        block = stream.read(min(unread, 1 << 20))
+                        if not block:
+                            raise WorkCopyError(f"original context changed while checking: {rel}")
+                        digest.update(block)
+                        unread -= len(block)
+                    after = os.fstat(stream.fileno())
+                    named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if (stamp != _stamp(after) or stamp != _stamp(named)
+                            or digest.hexdigest() != baseline[rel]):
+                        raise WorkCopyError(f"original context changed since the start: {rel}")
+            except OSError as error:
+                raise WorkCopyError(f"cannot verify original context: {rel}") from error
+            remaining.remove(rel)
+            verified[rel] = stamp
+    if remaining:
+        raise WorkCopyError(f"original context is missing a file from the start: {min(remaining)}")
+
+    # A file can change after its bytes were checked while a later file is still being read.
+    with closing(_context_files(original, staged_names)) as files:
+        for rel, _, _, listed in files:
+            if verified.pop(rel, None) != _stamp(listed):
+                raise WorkCopyError(f"original context changed while checking: {rel}")
+    if verified:
+        raise WorkCopyError(f"original context changed while checking: {min(verified)}")
+
+
 def guarded_apply(
     original: Path,
     changes: dict[str, bytes | None],
@@ -1174,6 +1294,7 @@ def guarded_apply(
     *,
     what: str,
     alternatives: dict[str, list[dict[str, str | int] | None]] | None = None,
+    require_unchanged_context: bool = False,
 ) -> list[str]:
     """Write ``changes`` (rel -> new bytes, or None = delete) into ``original``.
 
@@ -1182,15 +1303,20 @@ def guarded_apply(
     atomic per file (temp + rename), with temporary contents staged beside destinations. Parent names
     are reopened without following links before mutation; writes stay anchored to the
     directory descriptors reopened one file at a time after their identities are checked.
-    The whole set is not atomic: on an I/O error the files already written stay written and the error
-    names them; nothing is rolled back destructively.
+    Strict mode verifies the complete original after staging and the complete result after writing.
+    On a failure after a replacement, the error names the files already written.
     """
+    if require_unchanged_context:
+        _require_start_context(original, baseline)
     # Preflight may defer a retry match; only the write pass can authorize it.
     conflicts = []
     destination_modes: dict[str, int | None] = {}
+    destinations: dict[str, _Stamp | None] = {}
     for rel in sorted(changes):
         try:
             with _parent_fd(original, rel) as parent:
+                if require_unchanged_context:
+                    destinations[rel] = _checked_destination(parent, Path(rel).name)
                 current, mode = _read_at(parent, Path(rel).name)
         except FileNotFoundError:
             current, mode = None, None
@@ -1206,10 +1332,12 @@ def guarded_apply(
     # Keep identities and names only.  Holding a parent and temp descriptor for every
     # changed file makes large promotions exhaust the process descriptor limit.
     staged: dict[str, tuple[tuple[int, int], str, tuple[int, int]]] = {}
+    staged_stamps: dict[str, _Stamp] = {}
     checked: dict[str, tuple[int, int]] = {}
     created_dirs: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
     applied: list[str] = []
     succeeded = False
+    expected_result = None
     try:
         for rel, data in sorted(changes.items()):
             if data is None:
@@ -1279,6 +1407,36 @@ def guarded_apply(
         if conflicts:
             raise WorkCopyError(f"refusing {what}: " + "; ".join(conflicts[:10]))
 
+        if require_unchanged_context:
+            expected_result = dict(baseline)
+            for rel, data in changes.items():
+                if data is None:
+                    expected_result.pop(rel, None)
+                else:
+                    expected_result[rel] = _sha(data)
+            for rel, (parent_identity, temporary, temporary_identity) in staged.items():
+                try:
+                    with _apply_parent_fd(original, rel, staged) as parent:
+                        _verify_parent_identity(original, rel, parent, parent_identity)
+                        data = changes[rel]
+                        assert data is not None  # Only writes have staged files.
+                        staged_stamps[rel] = _verify_staged_bytes(parent, temporary, temporary_identity, data)
+                except (OSError, WorkCopyError) as error:
+                    raise WorkCopyError(f"refusing {what} at {rel}: {error}; nothing was written") from error
+            # The stage reads above can be long. Check the original after them and
+            # confirm the entire staged set stayed intact during that scan.
+            _require_start_context(original, baseline, staged)
+            # Recheck the full destination set, including deletions, before writing a sibling.
+            for rel in sorted(changes):
+                try:
+                    expected_parent = staged[rel][0] if rel in staged else checked.get(rel)
+                    with _apply_parent_fd(original, rel, staged) as parent:
+                        _verify_parent_identity(original, rel, parent, expected_parent)
+                        _recheck_destination(parent, Path(rel).name, destinations.get(rel))
+                        if rel in staged:
+                            _verify_staged_stamp(parent, staged[rel][1], staged_stamps[rel])
+                except (OSError, WorkCopyError) as error:
+                    raise WorkCopyError(f"refusing {what} at {rel}: {error}; nothing was written") from error
         for rel in sorted(changes, key=lambda path: (changes[path] is None, path)):
             data, name = changes[rel], Path(rel).name
             try:
@@ -1292,10 +1450,13 @@ def guarded_apply(
                         continue
                     _verify_parent_identity(original, rel, parent, expected_parent)
                     if data is None:
+                        if require_unchanged_context:
+                            _recheck_destination(parent, name, destinations.get(rel))
                         os.unlink(name, dir_fd=parent)
                     else:
                         _, temp, temp_identity = staged[rel]
-                        _verify_staged_identity(parent, temp, temp_identity)
+                        if not require_unchanged_context:
+                            _verify_staged_identity(parent, temp, temp_identity)
                         # Keep the final leaf read and parent check next to the rename.
                         current, mode = _read_at(parent, name)
                         why = _apply_conflict(current, mode, baseline.get(rel), (alternatives or {}).get(rel))
@@ -1305,18 +1466,29 @@ def guarded_apply(
                             continue
                         if mode != destination_modes[rel]:
                             raise WorkCopyError("destination mode changed while applying")
+                        if require_unchanged_context:
+                            _verify_staged_stamp(parent, temp, staged_stamps[rel])
                         _verify_parent_identity(original, rel, parent, expected_parent)
+                        if require_unchanged_context:
+                            _recheck_destination(parent, name, destinations.get(rel))
                         os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
             except (OSError, WorkCopyError) as error:
                 raise WorkCopyError(f"{what} stopped at {rel}: {error}; already applied: {applied or 'nothing'}") \
                     from error
             applied.append(rel)
         succeeded = True
-        return applied
     finally:
         _remove_staged_temps(original, staged)
         if not succeeded:
             _cleanup_created_dirs(original, created_dirs)
+    if expected_result is not None:
+        try:
+            _require_start_context(original, expected_result)
+        except WorkCopyError as error:
+            raise WorkCopyError(
+                f"{what} post-apply context verification failed: {error}; already applied: {applied or 'nothing'}"
+            ) from error
+    return applied
 
 
 @contextmanager
@@ -1455,12 +1627,14 @@ def _merge_outside_edits(work: WorkCopy, changes: dict[str, bytes | None],
 def apply_in_place(work: WorkCopy, *, merged: list[str] | None = None,
                    changed: dict[str, str] | None = None,
                    candidate_file_digests: Mapping[str, str] | None = None,
-                   allow_drift_merge: bool = True) -> list[str]:
+                   allow_drift_merge: bool = True,
+                   require_unchanged_context: bool = False) -> list[str]:
     """Copy changed files back to the original repository, guarded against concurrent edits.
 
     With COLLAB-DRIFT on and ``allow_drift_merge`` set, concurrent edits can be three-way merged using the
     start snapshot as the base. Merged paths are appended to ``merged`` after the whole apply succeeds.
-    If supplied, ``changed`` is the host-approved change list for this promotion.
+    If supplied, ``changed`` is the host-approved change list for this promotion. Strict context
+    keeps the complete original snapshot bound to the checks and precludes a drift merge.
     """
     if changed is None:
         changed = changed_files(work)
@@ -1496,10 +1670,11 @@ def apply_in_place(work: WorkCopy, *, merged: list[str] | None = None,
         changes[rel] = data
     baseline: dict[str, str] = work.baseline
     merged_paths: list[str] = []
-    if allow_drift_merge and _drift_merge_enabled():
+    if allow_drift_merge and not require_unchanged_context and _drift_merge_enabled():
         changes, baseline, merged_paths = _merge_outside_edits(work, changes, baseline)
     _check_apply_space(work.original, changes)
-    applied = guarded_apply(work.original, changes, baseline, what="--in-place")
+    applied = guarded_apply(work.original, changes, baseline, what="--in-place",
+                            require_unchanged_context=require_unchanged_context)
     if merged is not None:
         merged.extend(sorted(merged_paths))
     return applied

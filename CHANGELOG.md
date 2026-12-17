@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.37 (2026-12-17)
+
+- **Write behavior changed.** On new runs, `--apply-changes`, `--in-place`, saved `apply_changes = true` and SDK `in_place=True` now include a retained result at an eligible early stop. StateFrame rechecks the exact files and verifies the original tree before writing. The run remains incomplete and exits with status 1. Use `--on-incomplete review` or `on_incomplete = "review"` for the previous behavior. Runs without write permission remain review-only. Resume keeps the original permission.
+
 ## 0.12.36 (2026-12-17)
 
 - If a batch edit fails, independent edits to other files and read-only lookups can still run. Calls that depend on the failed edit stay on hold.

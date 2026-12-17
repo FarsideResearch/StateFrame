@@ -342,7 +342,8 @@ An unset default means the setting has no built-in value.
 
 | Key | Meaning | Choices | Default | Class | Status | Project file | When to change |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `apply_changes` | Apply changes | `true, false` | `false` | user | opt-in | No | Apply the verified result to the source working tree. Use this setting when the default does not suit the run. |
+| `apply_changes` | Apply changes | `true, false` | `false` | user | opt-in | No | Apply verified work to the source tree. A checked partial result can change files on exit 1. Set on_incomplete to review for submissions only. Use this setting when the default does not suit the run. |
+| `on_incomplete` | Incomplete runs | `"auto", "review", "apply-checked"` | `"auto"` | user | on | No | Auto applies checked partial results only when apply_changes is true. Choose review to apply submissions only. Explicit apply-checked requires write permission. An incomplete run can change files and still exit with status 1. |
 | `edit_scope_widen` | Widen an existing-file edit scope | `"scoped", "widen"` | `"scoped"` | user | opt-in | No | Allow qualifying existing product files to enter a scoped edit set. New-file roots remain fixed. Takes effect when explicitly configured. |
 | `mutations` | Run extensions | `"off", "prebuilt", "authored"` | `"off"` | user | opt-in | No | Choose whether the run may use installed extensions or author new extensions. Enables authored extensions or mutation authority, which requires operator approval. |
 | `concurrent_edit_merge` | Reconcile concurrent source changes | `"off", "on"` | `"off"` | advanced | opt-in | No | Allow an edit to be relocated or merged when the underlying file has changed. Takes effect when explicitly configured. |

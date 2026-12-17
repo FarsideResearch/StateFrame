@@ -196,7 +196,10 @@ def _add_task_arguments(command: argparse.ArgumentParser, *, for_run: bool = Fal
                              help="authorize a StateFrame editable source tree used by --test-python")
     if for_run:
         command.add_argument("--in-place", action="store_true",
-                             help="apply the saved candidate after a completed submission and passing checks")
+                             help="apply verified work, including checked partial results on eligible stops (exit 1)")
+        command.add_argument("--on-incomplete", choices=("auto", "review", "apply-checked"), default="auto",
+                             help="auto (default) applies checked partial work only with --apply-changes. "
+                                  "Use review for submissions only. Explicit apply-checked requires write permission.")
     command.add_argument("--profile", default=profiles.DEFAULT,
                          help=f"switch profile (default {profiles.DEFAULT}; or a profile file)")
     command.add_argument("--test-python", metavar="PATH",
@@ -560,6 +563,7 @@ def _run_options(args: argparse.Namespace, endpoint: Endpoint | None, *, warn: b
                       test_env=dict(args.test_env), pytest_plugins=args.pytest_plugins,
                       run_dir=getattr(args, "run_dir", None),
                       in_place=getattr(args, "in_place", False),
+                      on_incomplete=getattr(args, "on_incomplete", "auto"),
                       profile=args.profile, python=args.python or sys.executable,
                       reasoning_budget_tokens=args.reasoning_budget_tokens,
                       _reasoning_budget_flags=side_budget_flags,
@@ -914,13 +918,20 @@ def _print_summary(summary: dict) -> None:
     print()
     if summary.get("runtime_outcome") == "hook_containment" and summary.get("applied_in_place"):
         title = "=== final diff (applied before HOOK_CONTAINMENT) ==="
+    elif summary.get("apply_error"):
+        title = "=== partial diff (application unconfirmed) ==="
+    elif summary.get("applied_incomplete"):
+        title = "=== partial diff (applied to repository, run incomplete) ==="
+    elif summary.get("already_applied_in_place") and not summary.get("succeeded"):
+        title = "=== partial diff (checked bytes already applied) ==="
     else:
         title = "=== final diff ===" if summary.get("succeeded") else "=== partial diff (not promoted) ==="
     print(title)
     if diff_error:
         print(f"final.diff export refused: {diff_error}")
     else:
-        print(diff if diff else "(no changes)")
+        print(diff or ("(no diff from the run's starting snapshot)" if summary.get("applied_in_place")
+                       else "(no changes)"))
     before, after = summary["tests_before"], summary["tests_after"]
     print("=== tests ===" if summary.get("check_source") == "tests" else "=== checks ===")
     from .outcomes import check_label
@@ -1015,7 +1026,8 @@ def _print_summary(summary: dict) -> None:
             counts = f"replayed {resumed.get('replayed')}/{total} recorded"
         rows.append(("resume", f"attempt {resumed.get('attempt')}: {counts} exchanges ({how})"))
     if "applied_in_place" in summary:
-        rows.append(("applied to repo", ", ".join(summary["applied_in_place"]) or
+        label = "applied to repo (incomplete)" if summary.get("applied_incomplete") else "applied to repo"
+        rows.append((label, ", ".join(summary["applied_in_place"]) or
                      summary.get("in_place_skipped", "nothing")))
     for merged_file in summary.get("merged_in_place") or []:
         rows.append(("merged with your edits", merged_file))
