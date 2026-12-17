@@ -134,6 +134,10 @@ Long runs can stop during request preparation, recovery or submission in the fol
 
 ## In-place delivery while the repository is being edited
 
+New runs with `--apply-changes`, `--in-place` or a saved `apply_changes = true` can write files and exit with status 1. If your automation assumes an incomplete exit leaves the repository untouched, add `--on-incomplete review` or save `on_incomplete = "review"` in the `[editing]` section of your user configuration. Inspect `summary.json` for `applied_incomplete` and the paths in `applied_in_place`. A passing check can miss a requirement. Review the changes before relying on them.
+
+For an incomplete run, StateFrame requires a retained passing snapshot from this run and a final passing check on the same files. It checks the original tree against the starting snapshot or the last verified application on resume. It skips the write if the tree has drifted. StateFrame rechecks the staged bytes and original tree before replacement and verifies the resulting tree before publishing the receipt. A race during replacement can leave some files written. Check `apply_error` for their paths. This path does not merge concurrent changes. It refuses to replace or delete read-only files or files owned by another user. Read-only files outside the change set can still provide context. A hard interruption can leave too little time for the final check or the write. Check the run directory for available artifacts before resuming.
+
 `--in-place` stages the new contents of every file it will create or replace beside
 its destination, then checks every destination and parent again before the first
 replacement. A conflict during staging leaves the destination files unchanged and
@@ -590,8 +594,8 @@ The per-line CPU guard covers repository and unit-policy regex matching on the m
 StateFrame is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only), or under a separate commercial license from Farside Research LLC (see COMMERCIAL-LICENSE.md). Third-party dependencies keep their own licenses; see THIRD_PARTY_LICENSES.md.
 - Best-checkpoint delivery scores captures by parse and import only; it does not rerun the test suite per capture, and parallel runs still deliver their sealed submission.
 - The shipped thinking budget (4096) and output ceilings (24000/16000) are tuned for Qwen3.6-35B-A3B and are profile defaults, not per-model sections; set them in config.toml when running a different model.
-- A run that ends without calling done (turn or time limit) never changes your repository, even with --in-place. Best-checkpoint delivery picks the best capture for that run's final.diff and work copy, but nothing unsubmitted is applied in place; apply final.diff yourself if you want that state.
-- Best-checkpoint delivery applies when a run stops at its turn limit. A run that hits its time budget (--timeout / run deadline) stops before delivery, so no final.diff is written; its edits remain in the run directory's captures.
+- After a turn or time limit, write-enabled runs can [apply a checked partial result](#in-place-delivery-while-the-repository-is-being-edited) and exit with status 1. Select `--on-incomplete review` to keep partial edits in the run directory. Resuming an earlier run preserves its original permissions.
+- A hard timeout can interrupt snapshot selection or diff export. Inspect `summary.json`, `apply-receipt.json` and `final.diff` when available.
 - Final-delivery import checkpoints hold Python sources, visible tests, pytest config and files the model edited. Other bound files (data, binaries) are not copied into checkpoints, so restoring the last importable tree leaves them at their latest bytes.
 
 ## Opt-in context switches (0.12.0)

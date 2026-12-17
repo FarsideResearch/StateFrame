@@ -229,7 +229,7 @@
     "choices": [],
     "default": false,
     "meaning": "Apply changes",
-    "help": "Apply the verified result to the source working tree.",
+    "help": "Apply verified work to the source tree. A checked partial result can change files on exit 1. Set on_incomplete to review for submissions only.",
     "class": "user",
     "status": "opt-in",
     "reason": "Use this setting when the default does not suit the run.",
@@ -10317,6 +10317,34 @@
     "since": "0.9.9",
     "needs": [],
     "section": 14,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
+    "key": "on_incomplete",
+    "env": null,
+    "cli": "--on-incomplete",
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "auto",
+      "review",
+      "apply-checked"
+    ],
+    "default": "auto",
+    "meaning": "Incomplete runs",
+    "help": "Auto applies checked partial results only when apply_changes is true. Choose review to apply submissions only. Explicit apply-checked requires write permission.",
+    "class": "user",
+    "status": "on",
+    "reason": "An incomplete run can change files and still exit with status 1.",
+    "flip_release": null,
+    "since": "0.12.37",
+    "needs": [
+      "apply_changes"
+    ],
+    "section": 6,
     "project_safe": false,
     "cost_note": ""
   },

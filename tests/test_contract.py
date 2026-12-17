@@ -152,6 +152,17 @@ def test_catalog_reads_only_numbered_preflight_records(tmp_path):
     assert sorted(row["id"] for row in _artifact_records(tmp_path, artifact)) == ["0001", "10000"]
 
 
+def test_catalog_covers_optional_environment_seed(tmp_path):
+    artifact = next(row for row in outputs() if row["file"] == "env-seed.json")
+    assert artifact["format"] == "json"
+    assert artifact["optional"] is True
+    assert artifact["stability"] == "internal"
+    assert _artifact_records(tmp_path, artifact) == []
+    record = {"path": "seeds/example", "events": [], "clone": {}}
+    (tmp_path / "env-seed.json").write_text(json.dumps(record), encoding="utf-8")
+    assert _artifact_records(tmp_path, artifact) == [record]
+
+
 def _parser_action(parser, command, option):
     command_parser = dict(_parser_nodes(parser))[command]
     return next(action for action in command_parser._actions if option in action.option_strings)
@@ -578,7 +589,8 @@ def _chat_case(tmp_path, monkeypatch):
     try:
         options = runner.RunOptions(
             repo=repo, task="", endpoint=Endpoint.from_args(endpoint, "scripted", None),
-            max_turns=2, check_cmd="true", runner_kind="generic", test_python=sys.executable,
+            # Match the 65,536-token scripted endpoint used by the other contract cases.
+            profile="r2hc3", max_turns=2, check_cmd="true", runner_kind="generic", test_python=sys.executable,
             no_project_hooks=True, instructions="off", keep_checkpoints=True)
         session = chat.Session(repo=repo, home=root / "session", base=options)
         session.start(printer=lambda *_: None)

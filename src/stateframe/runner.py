@@ -60,6 +60,16 @@ from . import best_checkpoint
 # The candidate/checkpoint codecs are also loaded by the standalone engine.
 from .best_checkpoint import workspace_engine_imports as _workspace_engine_imports
 from ._own_tree import own_tree_command
+from .delivery_verification import ExitDelivery as _ExitDelivery
+from .delivery_verification import apply_checked_context as _apply_checked_context
+from .delivery_verification import begin_incomplete_apply as _begin_incomplete_apply
+from .delivery_verification import candidate_digest
+from .delivery_verification import finish_incomplete_apply as _finish_incomplete_apply
+from .delivery_verification import pytest_inventory_preserved as _pytest_inventory_preserved
+from .delivery_verification import incomplete_apply_refusal as _incomplete_apply_refusal
+from .delivery_verification import matches_retained_delivery as _matches_retained_delivery
+from .delivery_verification import prior_incomplete_context as _prior_incomplete_context
+from .delivery_verification import retained_delivery_files as _retained_delivery_files
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -676,6 +686,7 @@ class RunOptions:
     _stateframe_home_identity: dict[str, int | str] | None = field(default=None, init=False,
                                                                      repr=False)
     in_place: bool = False
+    on_incomplete: str = field(default="auto", kw_only=True)
     profile: str = profiles.DEFAULT
     parallel_mode: str = "off"
     parallel_slots: str | None = None
@@ -2356,7 +2367,15 @@ def _configure_workspace_objects(run: Path, environment: dict, extra_env: Mappin
     environment[name] = value
 
 
+def _validate_incomplete_policy(options: RunOptions) -> None:
+    if not isinstance(options.on_incomplete, str) or options.on_incomplete not in ("auto", "review", "apply-checked"):
+        raise RunError("--on-incomplete must be auto, review or apply-checked")
+    if options.on_incomplete == "apply-checked" and options.in_place is not True:
+        raise RunError("--on-incomplete apply-checked requires --apply-changes or apply_changes = true")
+
+
 def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy, dict]:
+    _validate_incomplete_policy(options)
     _validate_container_launch_options(options)
     prepare_started = time.monotonic_ns()
     if options._send1_wave4 is None:
@@ -2833,6 +2852,9 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     from .redaction import redact_url_userinfo
 
     provider_records = _provider_preflight_records(options)
+    # Resolve auto only for a new run. Resume inherits the recorded decision, including
+    # the absence of permission on older runs, regardless of today's user settings.
+    apply_checked = options.in_place is True and options.on_incomplete in ("auto", "apply-checked")
     spec = {
         "schema": "stateframe-run/1",
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2892,6 +2914,10 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
         "run_identity_seed": secrets.token_hex(16),
         "repo": str(options.repo.resolve()),
         "in_place": options.in_place,
+        **({"incomplete_write_policy": "apply-checked"} if apply_checked else {}),
+        **({"incomplete_pytest_files": [repo_relative(path) for path in options.checks]}
+           if apply_checked and options.runner_kind == "pytest"
+           and options.checks and not options._checks_discovered else {}),
         **({"mutations": mutation_options} if mutation_options is not None else {}),
     }
     if options._send1_wave4:
@@ -5351,35 +5377,6 @@ def succeeded(summary: dict[str, object]) -> bool:
     return outcomes.exit_code(summary) == 0
 
 
-def candidate_digest(root: Path, *, file_digests: dict[str, str] | None = None) -> str:
-    """Bind host checks to the materialized candidate, including unchanged context files."""
-    # Tool litter the checks themselves write (.pytest_cache, __pycache__) is not candidate content.
-    manifest = {}
-    def scan_error(error: OSError) -> None:
-        path = error.filename or root
-        detail = error.strerror or str(error)
-        raise workcopy.WorkCopyScanError(f"cannot scan candidate directory {path}: {detail}") from error
-
-    for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=scan_error):
-        here = Path(directory)
-        dirnames[:] = sorted(name for name in dirnames
-                             if not workcopy._ignored(name, True, here.name) and not (here / name).is_symlink())
-        for name in sorted(filenames):
-            path = here / name
-            if path.is_symlink() or workcopy._ignored(name, False):
-                continue
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root)
-            try:
-                manifest[rel.as_posix()] = workcopy._hash_file(path)
-            except OSError as error:
-                raise workcopy.WorkCopyScanError(f"cannot read candidate file {path}: {error}") from error
-    if file_digests is not None:
-        file_digests.update(manifest)
-    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
 def _promotion_changes_for_summary(
         baseline: Mapping[str, str],
         candidate_file_digests: Mapping[str, str],
@@ -5518,6 +5515,7 @@ _CONFIG_OPTION_ATTRIBUTES = {
     "--test-cmd": "test_cmd", "--check-cmd": "check_cmd",
     "--keep-checkpoints": "keep_checkpoints", "--keep-run-env": "keep_run_env",
     "--check": "checks", "--edit": "edit_paths", "--in-place": "in_place",
+    "--on-incomplete": "on_incomplete",
     "--instructions": "instructions", "--runner-kind": "runner_kind",
     "--protected-test-glob": "protected_test_globs", "--target": "target",
     "--test-python": "test_python", "--pytest-plugins": "pytest_plugins",
@@ -5694,6 +5692,7 @@ def _run_with_configuration(options: RunOptions, printer) -> dict[str, object]:
 
 
 def _start_run(options: RunOptions, printer=print) -> dict[str, object]:
+    _validate_incomplete_policy(options)
     _validate_container_launch_options(options)
     if options._execution_boundary is not None:
         from .engine import kernel_execution_boundary
@@ -6813,7 +6812,7 @@ def _select_run_exit_candidate(run: Path, work: workcopy.WorkCopy, spec: dict, t
     return None, revision, reason, None
 
 
-def _append_delivery_receipt(run: Path, **fields: object) -> None:
+def _append_delivery_receipt(run: Path, delivery: _ExitDelivery, *, exit_reason: str, **fields: object) -> None:
     """Append host evidence outside the engine journal, which has already been closed."""
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(run / "delivery-events.jsonl", flags, 0o600)
@@ -6821,7 +6820,11 @@ def _append_delivery_receipt(run: Path, **fields: object) -> None:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise RunError("delivery journal is not a private regular file")
-        line = json.dumps({"kind": "delivery_receipt", **fields}, separators=(",", ":"))
+        line = json.dumps({
+            "kind": "delivery_receipt", "exit_reason": exit_reason, "revision": delivery.revision,
+            "selection_reason": delivery.selection_reason, "receipt_id": delivery.receipt_id,
+            "check_receipt_id": delivery.check_receipt_id, **fields,
+        }, separators=(",", ":"))
         stream.write((line + "\n").encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
@@ -6831,12 +6834,13 @@ def _append_delivery_receipt(run: Path, **fields: object) -> None:
 def _deliver_run_exit(run: Path, work: workcopy.WorkCopy, spec: dict, options: RunOptions, printer, *,
                       child_exit: int | None, error: BaseException | None,
                       test_runner: best_checkpoint.TestRunner | None,
-                      settle: Callable[[dict, dict[str, bytes | None] | None, str | None], None]) -> str | None:
+                      settle: Callable[[dict, dict[str, bytes | None] | None, str | None], None]) -> _ExitDelivery:
     """Settle the selected capture and publish one host receipt for the resulting diff."""
     terminal = outcomes.terminal_receipt(run)
     exit_reason = _delivery_exit_reason(terminal, child_exit, error, spec.get("max_turns"))
     revision, selection_reason, check_receipt = None, None, None
     candidate, candidate_error = None, None
+    selected_files = None
     try:
         try:
             try:
@@ -6851,6 +6855,8 @@ def _deliver_run_exit(run: Path, work: workcopy.WorkCopy, spec: dict, options: R
             if isinstance(selection_error, RunDeadlineExceeded):
                 raise
             candidate_error = str(selection_error)
+        if options.in_place and selection_reason == "last_green" and check_receipt:
+            selected_files = _retained_delivery_files(run, revision, check_receipt)
         settle(terminal, candidate, candidate_error)
     except RunDeadlineExceeded:
         exit_reason = "deadline"
@@ -6869,16 +6875,18 @@ def _deliver_run_exit(run: Path, work: workcopy.WorkCopy, spec: dict, options: R
             diff_error = type(export_error).__name__
             raise
         finally:
+            delivery = _ExitDelivery(
+                revision=revision, selection_reason=selection_reason, receipt_id=secrets.token_hex(16),
+                check_receipt_id=check_receipt, selected_files=selected_files, diff_error=diff_error,
+            )
             _append_delivery_receipt(
-                run, exit_reason=exit_reason, revision=revision,
-                selection_reason=selection_reason, receipt_id=secrets.token_hex(16),
-                check_receipt_id=check_receipt, diff_bytes=diff_bytes,
+                run, delivery, exit_reason=exit_reason, diff_bytes=diff_bytes,
                 attempt=(spec.get("resume") or {}).get("attempt", 1),
                 fact_owner="HOST", producer="runner",
                 level=("ERROR" if diff_error or candidate_error or selection_reason == "latest_unscorable_error"
                        else "INFO"),
                 **({"export_error": diff_error} if diff_error else {}))
-    return diff_error
+    return delivery
 
 
 def _settle_task_acceptance(run_dir: Path, spec: dict, work: workcopy.WorkCopy, options: RunOptions,
@@ -7081,6 +7089,9 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     acceptance_active = (spec["environment"].get(task_acceptance_host.acceptance.SWITCH) == "on"
                          and task_acceptance_host.applies(options.check_source, options.runner_kind))
     acceptance_state: dict[str, object] = {}
+    environment = spec.get("environment")
+    schedule_witness_enabled = spec.get("schedule_witness") == "on" or (
+        isinstance(environment, Mapping) and environment.get(SCHEDULE_WITNESS_ENV) == "on")
 
     def settle(engine_terminal: dict, selected: dict[str, bytes | None] | None,
                selection_error: str | None) -> None:
@@ -7142,9 +7153,6 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             raise
         except (RunError, workcopy.WorkCopyError, OSError, ValueError) as error:
             candidate_error = str(error)
-        environment = spec.get("environment")
-        schedule_witness_enabled = spec.get("schedule_witness") == "on" or (
-            isinstance(environment, Mapping) and environment.get(SCHEDULE_WITNESS_ENV) == "on")
         candidate_file_digests = {} if options.in_place or task_scope else None
         digest = (candidate_digest(work.copy, file_digests=candidate_file_digests)
                   if candidate is not None and not candidate_error else None)
@@ -7193,6 +7201,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                 run_dir, spec, work, options, digest, check_settings, execution_boundary)
 
     refused = None
+    delivery = None
     diff_export_error = None
     try:
         _remaining(options)
@@ -7212,10 +7221,11 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         if refused is None:
             active_error = sys.exc_info()[1]
             try:
-                diff_export_error = _deliver_run_exit(
+                delivery = _deliver_run_exit(
                     run_dir, work, spec, options, printer, child_exit=child_exit, error=active_error,
                     test_runner=(_checkpoint_test_runner(options, spec, check_settings, execution_boundary)
                                  if test_cmd else None), settle=settle)
+                diff_export_error = delivery.diff_error
             except Exception as delivery_error:
                 if active_error is not None:
                     printer(f"warning: run delivery failed during unwind ({type(delivery_error).__name__})")
@@ -7343,7 +7353,27 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     if summary.get("engine_result") == DELIVERY_REFUSED:
         printer(f"delivery refused: {summary['delivery_refusal']['reason_code']}: "
                 f"{summary['delivery_refusal']['detail']}")
-    if options.in_place and (changed_files or promotion_changes):
+    prior_context = None
+    prior_context_error = None
+    apply_changes = promotion_changes or {}
+    if options.in_place and candidate_file_digests is not None:
+        try:
+            prior_context = _prior_incomplete_context(run_dir, work, spec)
+        except workcopy.WorkCopyError as error:
+            prior_context_error = str(error)
+        if prior_context is not None:
+            apply_changes = _promotion_changes_for_summary(
+                prior_context.baseline, candidate_file_digests, schedule_witness_enabled=schedule_witness_enabled
+            )
+            if task_scope and apply_changes.keys() - task_scope:
+                prior_context_error = "resumed application would change files outside the task scope"
+    if options.in_place and prior_context_error is not None:
+        summary["applied_in_place"] = []
+        summary["apply_error"] = prior_context_error
+        summary["in_place_skipped"] = "resumed candidate saved for review"
+        summary["exit_code"] = outcomes.exit_code(summary)
+        summary["succeeded"] = False
+    elif options.in_place and (changed_files or promotion_changes or apply_changes):
         contested_headers = []
         contested_refusal = None
         if (options.protect_tests == "off" and after.get("contested_originals")
@@ -7380,10 +7410,15 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         if summary["succeeded"] or contested_headers:
             try:
                 merged_in_place: list[str] = []
-                summary["applied_in_place"] = workcopy.apply_in_place(
-                    work, merged=merged_in_place, changed=promotion_changes,
-                    candidate_file_digests=candidate_file_digests,
-                    **({"allow_drift_merge": False} if contested_headers else {}))
+                if prior_context is not None:
+                    summary["applied_in_place"] = _apply_checked_context(
+                        prior_context, apply_changes, candidate_file_digests
+                    )
+                else:
+                    summary["applied_in_place"] = workcopy.apply_in_place(
+                        work, merged=merged_in_place, changed=promotion_changes,
+                        candidate_file_digests=candidate_file_digests,
+                        **({"allow_drift_merge": False} if contested_headers else {}))
                 if merged_in_place:
                     summary["merged_in_place"] = merged_in_place
             except RunDeadlineExceeded as error:
@@ -7395,9 +7430,13 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                 summary["succeeded"] = False
             else:
                 try:
-                    _write_json_atomic(run_dir / "apply-receipt.json", {
-                        "applied_files": summary["applied_in_place"],
-                    })
+                    if prior_context is None or summary["applied_in_place"]:
+                        _write_json_atomic(run_dir / "apply-receipt.json", {
+                            "applied_files": summary["applied_in_place"],
+                        })
+                    else:
+                        summary["already_applied_in_place"] = True
+                        summary["in_place_skipped"] = "checked bytes already applied by an earlier attempt"
                     if contested_headers and summary["applied_in_place"]:
                         summary = {"applied_with_contested_originals": contested_headers, **summary}
                         summary["verification"] = "edited checks verified for contested-original apply"
@@ -7472,6 +7511,73 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         summary["hooks"] = hook_summary
         printer(f"hooks: {hook_summary['runs']} runs, {hook_summary['denied']} denied, "
                 f"{hook_summary['vetoes']} vetoes, {hook_summary['errors']} errors")
+    if (options.in_place is True and spec.get("in_place") is True
+            and spec.get("incomplete_write_policy") == "apply-checked"
+            and delivery is not None and candidate_file_digests is not None
+            and (apply_changes or prior_context is not None) and prior_context_error is None
+            and not summary["succeeded"]
+            and not summary.get("applied_in_place")
+            and summary.get("runtime_outcome") in {"budget_stop", "incomplete"}):
+        pytest_inventory = options.runner_kind == "pytest" and _pytest_inventory_preserved(
+            before, after, spec.get("incomplete_pytest_files", ())
+        )
+        refusal = _incomplete_apply_refusal(
+            summary, selection_reason=delivery.selection_reason, check_receipt_id=delivery.check_receipt_id,
+            selection_bound=_matches_retained_delivery(delivery, apply_changes, candidate_file_digests),
+            declared_check=bool(options.check_cmd), pytest_inventory=pytest_inventory,
+        )
+        if not refusal and options.runner_kind == "pytest" and not pytest_inventory:
+            refusal = "the final check did not preserve the original pytest selection"
+        if refusal:
+            summary["in_place_skipped"] = f"incomplete candidate saved for review: {refusal}"
+        else:
+            try:
+                current_files: dict[str, str] = {}
+                current_digest = candidate_digest(work.copy, file_digests=current_files)
+                if current_digest != digest or current_files != candidate_file_digests:
+                    raise workcopy.WorkCopyError(CANDIDATE_CHECKS_STALE_ERROR)
+                _remaining(options)
+                if apply_changes:
+                    _begin_incomplete_apply(run_dir, digest)
+                applied = _apply_checked_context(prior_context or work, apply_changes, candidate_file_digests)
+            except RunDeadlineExceeded as error:
+                raise RunDeadlineExceeded(
+                    f"{error}; inspect the original and final.diff for incomplete application"
+                ) from error
+            except workcopy.WorkCopyError as error:
+                summary["apply_error"] = str(error)
+                summary["in_place_skipped"] = "application unconfirmed; inspect the original and final.diff"
+                summary["exit_code"] = outcomes.exit_code(summary)
+            else:
+                summary["applied_in_place"] = applied
+                if not applied:
+                    summary["already_applied_in_place"] = True
+                    summary["in_place_skipped"] = "checked bytes already applied by an earlier attempt"
+                else:
+                    summary["applied_incomplete"] = True
+                    summary.pop("in_place_skipped", None)
+                    receipt = {
+                        "applied_files": applied,
+                        "disposition": "incomplete",
+                        "runtime_outcome": summary["runtime_outcome"],
+                        "candidate_sha256": digest,
+                        "revision": delivery.revision,
+                        "delivery_receipt_id": delivery.receipt_id,
+                        "check_receipt_id": delivery.check_receipt_id,
+                        "run_identity_seed": spec["run_identity_seed"],
+                        "attempt": (spec.get("resume") or {}).get("attempt", 1),
+                    }
+                    try:
+                        _write_json_atomic(run_dir / "apply-receipt.json", receipt, mode=0o600)
+                        _finish_incomplete_apply(run_dir)
+                    except RunDeadlineExceeded as error:
+                        raise RunDeadlineExceeded(
+                            f"{error}; incomplete bytes were applied; inspect the original and final.diff for details"
+                        ) from error
+                    except OSError as error:
+                        raise RunError(
+                            "incomplete changes were applied, but the application record could not be finalized"
+                        ) from error
     _write_json_atomic(run_dir / "summary.json", summary, sort_keys="applied_with_contested_originals" not in summary)
     removed = finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
                                  keep_run_env=options.keep_run_env, printer=printer,

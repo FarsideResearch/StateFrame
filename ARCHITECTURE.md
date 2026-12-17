@@ -61,7 +61,7 @@ flowchart LR
     P[Test edit policy] -. applies to selected test files .-> W
 ```
 
-The model can say it is done; the engine decides. A candidate is stored only after the engine's checks pass, and StateFrame runs your checks again on the stored result before it reports an outcome. The run's `--protect-tests` setting controls which test files the agent may edit: `all` protects every test, `task` protects the checks selected for the run, and `off` disables test-specific protection. The shipped profile uses `off`. Your repository changes only with `--in-place`, and then only when those checks pass. Your tests run with your project's Python (`--test-python`, the repository's virtual environment, or `python3` on PATH).
+The model can say it is done; the engine decides. A candidate is stored only after the engine's checks pass, and StateFrame runs your checks again on the stored result before it reports an outcome. The run's `--protect-tests` setting controls which test files the agent may edit: `all` protects every test, `task` protects the checks selected for the run, and `off` disables test-specific protection. The shipped profile uses `off`. StateFrame writes to your repository only after checks pass and you authorize writes with `--apply-changes`, `--in-place` or `apply_changes = true` under `[editing]` in your user configuration. This permission includes checked work at an eligible incomplete stop unless you select `--on-incomplete review`. The run records this decision at startup and preserves it on resume. Your tests run with your project's Python (`--test-python`, the repository's virtual environment, or `python3` on PATH).
 
 ## Checkpoints and resume
 
@@ -166,7 +166,7 @@ Hook configuration and project digest trust are resolved by the runner. Start an
 
 ## Safety
 
-- **Your repository is not touched** unless you ask. Without `--in-place`, the result stays in the run directory. With `--in-place`, a result is applied only when its checks pass.
+- **Your repository is not touched** unless you ask. In preview mode the result stays in the run directory. When you authorize writes, StateFrame applies a result only when its checks pass. New write-enabled runs include checked partial work unless you select `--on-incomplete review`. The original run records that choice so a configuration change cannot grant it on resume. The host records the write separately from task completion.
 - **Test-file protection follows `--protect-tests`.** `all` protects every test file, `task` protects the checks selected for the run, and `off` disables test-specific protection. The shipped profile uses `off`.
 - **Commands run under a declared policy** (`sandbox-exec` on macOS, bubblewrap on Linux). Shell networking defaults to loopback; full network and host execution require explicit flags. Reconciliation has no limit on file size, entry count or total bytes; large files are read in blocks. Executable-bit changes are refused and restored. Host PATH discovery admits executables and their symlink and shebang chains without admitting whole parent directories. The [tool guide](docs/guide/tools.md) states the platform limits.
 - **Repository-code diagnostics stay inside the execution sandbox.** Imports before the first request, post-edit imports, obligation checks and optional Git indexing use sandboxed execution. Git history `show` is rooted at a commit, so raw blob and tree IDs are refused.

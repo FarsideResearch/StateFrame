@@ -335,7 +335,7 @@
     },
     {
       "name": "run",
-      "flags": "--allow-source-tree --api-key-env= --apply-changes --bind-quantity-reasoning-budget-tokens= --check= --check-cmd= --check-command= --config= --container-is-sandbox --decision-micro-reasoning-budget-tokens= --decision-work-reasoning-budget-tokens= --design-reasoning-budget-tokens= --edit= --edit-scope= --endpoint= --endpoint-key-environment-variable= --git-tool --help --hooks= --in-place --instructions= --json --keep-checkpoints --keep-run-env --keep-run-environment --log-level= --long-horizon-reasoning-budget-tokens= --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-run-environment --no-shell-ask --no-version-control-tool --no-web --parallel= --parallel-check-concurrency= --parallel-check-permits= --parallel-max= --parallel-max-concurrency= --parallel-max-concurrent-subframes= --parallel-max-owned-bytes= --parallel-max-owned-source-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-parent-reserve-requests= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-request-tokens= --parallel-subframe-tokens= --plain-reasoning-budget-tokens= --powerup= --powerup-set= --powerups --profile= --project-hooks --protect-tests= --protected-test-glob= --public-identifier-slot-reasoning-budget-tokens= --public-review-reasoning-budget-tokens= --pytest-plugins= --python= --quiet --reasoning-budget-tokens= --repo= --route= --routes= --run-dir= --run-env --run-environment --run-timeout-seconds= --runner-kind= --self-plan-reasoning-budget-tokens= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --spec-reasoning-budget-tokens= --summary-reasoning-budget-tokens= --target= --task= --test-cmd= --test-command= --test-env= --test-plugins= --test-python= --timeout= --tool-servers= --tools= --trust-skill-tools --turtle-reasoning-budget-tokens= --version-control-tool --web --web-allow= --witness-reasoning-budget-tokens= --yolo -h",
+      "flags": "--allow-source-tree --api-key-env= --apply-changes --bind-quantity-reasoning-budget-tokens= --check= --check-cmd= --check-command= --config= --container-is-sandbox --decision-micro-reasoning-budget-tokens= --decision-work-reasoning-budget-tokens= --design-reasoning-budget-tokens= --edit= --edit-scope= --endpoint= --endpoint-key-environment-variable= --git-tool --help --hooks= --in-place --instructions= --json --keep-checkpoints --keep-run-env --keep-run-environment --log-level= --long-horizon-reasoning-budget-tokens= --max-turns= --mcp= --model= --mutation-audit= --mutation-domain= --mutation-hook= --mutation-network= --mutation-read= --mutation-retain= --mutation-write= --mutations= --no-git-tool --no-instructions --no-powerups --no-project-hooks --no-run-env --no-run-environment --no-shell-ask --no-version-control-tool --no-web --on-incomplete= --parallel= --parallel-check-concurrency= --parallel-check-permits= --parallel-max= --parallel-max-concurrency= --parallel-max-concurrent-subframes= --parallel-max-owned-bytes= --parallel-max-owned-source-bytes= --parallel-max-paths-per-subframe= --parallel-max-paths-total= --parallel-max-subframes= --parallel-min-subframes= --parallel-parent-reserve= --parallel-parent-reserve-requests= --parallel-slots= --parallel-subframe-max-requests= --parallel-subframe-request-tokens= --parallel-subframe-tokens= --plain-reasoning-budget-tokens= --powerup= --powerup-set= --powerups --profile= --project-hooks --protect-tests= --protected-test-glob= --public-identifier-slot-reasoning-budget-tokens= --public-review-reasoning-budget-tokens= --pytest-plugins= --python= --quiet --reasoning-budget-tokens= --repo= --route= --routes= --run-dir= --run-env --run-environment --run-timeout-seconds= --runner-kind= --self-plan-reasoning-budget-tokens= --shell= --shell-allow= --shell-ask --shell-deny= --shell-network= --shell-read= --shell-sandbox= --skill= --slot= --spec-reasoning-budget-tokens= --summary-reasoning-budget-tokens= --target= --task= --test-cmd= --test-command= --test-env= --test-plugins= --test-python= --timeout= --tool-servers= --tools= --trust-skill-tools --turtle-reasoning-budget-tokens= --version-control-tool --web --web-allow= --witness-reasoning-budget-tokens= --yolo -h",
       "exit_codes": [
         0,
         1,
@@ -1624,6 +1624,15 @@
       "stability": "internal"
     },
     {
+      "file": "env-seed.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when a run creates or restores a Python environment from a seed.",
+      "stability": "internal"
+    },
+    {
       "file": "env-sites.json",
       "format": "json",
       "optional": true,
@@ -1907,6 +1916,78 @@
       "since": "unknown",
       "fields": [],
       "condition": "Written when a run saves resolved tool settings.",
+      "stability": "internal"
+    },
+    {
+      "file": ".engine.identity.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the host records which engine process owns the run.",
+      "stability": "internal"
+    },
+    {
+      "file": "apply-pending.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Present while a partial write awaits durable confirmation.",
+      "stability": "internal"
+    },
+    {
+      "file": "apply-receipt.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the host confirms a change to the original working tree.",
+      "stability": "internal"
+    },
+    {
+      "file": "delivery-events.jsonl",
+      "format": "jsonl",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the host records a delivery decision.",
+      "stability": "internal"
+    },
+    {
+      "file": "vital-events.jsonl",
+      "format": "jsonl",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the run records vital events.",
+      "stability": "internal"
+    },
+    {
+      "file": "worker/candidates/.retained-green-NNNN.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when a captured revision passes the full public checks.",
+      "stability": "internal"
+    },
+    {
+      "file": "worker/scratch/stateframe-impacted-suite/<id>/impacted-suite-state.json",
+      "format": "json",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the worker tracks affected tests.",
+      "stability": "internal"
+    },
+    {
+      "file": "worker/scratch/stateframe-impacted-suite/<id>/impacted-results/<sha256>.txt",
+      "format": "text",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the worker caches an affected test result.",
       "stability": "internal"
     },
     {
