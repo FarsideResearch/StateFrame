@@ -10,6 +10,7 @@ from kernel_measurement import digest
 
 KINDS = frozenset({"native_batch_received", "native_batch_action_selected",
                   "native_batch_action_closed", "native_batch_discarded",
+                  "native_batch_calls_held",
                   "native_batch_unexecuted", "native_batch_action_unresolved",
                   "request_source_closure", "working_set_response"})
 VALIDATION_KINDS = KINDS | frozenset({
@@ -172,23 +173,33 @@ def validate(evidence, state, data):
     require(not done or done == [len(calls)-1], "done must be unique and final")
     # Future siblings cannot poison an earlier valid effect. The queue owns
     # whole-list syntax and done ordering; this proof owns only the selected prefix.
-    args = [arguments(c) for c in calls[:index+1]]
+    # Calls the host held after a rejected edit never ran and are not part of the replayed prefix.
+    # Only under STATEFRAME_BATCH_INDEPENDENT_EDITS; off keeps the v0.12.32 proof untouched.
+    from kernel_batch_independent_edits import enabled as independent_enabled
+    switch = independent_enabled()
+    held = _held_positions(events, origin, batch, selected) if switch else set()
+    require(index not in held, "selected call was held")
+    args = [None if i in held else arguments(c) for i, c in enumerate(calls[:index+1])]
     names = [c["function"]["name"] for c in calls[:index+1]]
     from kernel_continuation_evidence import READ_ONLY, result_class_disposition
     from kernel_continuation_menu_authority import EDIT_TOOLS
-    require(all(name in EDIT_TOOLS | READ_ONLY | {"run_tests"} for name in names),
+    ran = [name for number, name in enumerate(names) if number not in held]
+    require(all(name in EDIT_TOOLS | READ_ONLY | {"run_tests"} for name in ran),
             "prefix action has no replay contract")
     menu = payload.get("tools")
     require(isinstance(menu, list) and all(name in {
         item.get("function", {}).get("name") for item in menu if isinstance(item, dict)
-    } for name in names), "prefix tool was not offered")
+    } for name in ran), "prefix tool was not offered")
     expected = batch.get("origin_binding")
     require(isinstance(expected, dict), "missing origin binding")
     from kernel_native_effect_chain import OrderedSources, revision
     sources = OrderedSources(events, prepared, payload, expected, final_delivery=final_delivery,
                              source_evidence=evidence, edit_mode=batch.get("edit_authority_mode"))
     prior_sequence = batch["sequence"]
+    rejected: list[dict] = []
     for number in range(index + 1):
+        if number in held:
+            continue
         selection = one([e for e in events if e["kind"] == "native_batch_action_selected"
                          and e.get("origin_request_id") == origin and e.get("batch_index") == number],
                         "missing or duplicate selection")
@@ -200,8 +211,10 @@ def validate(evidence, state, data):
                 and selection["tool_call"].get("provider_call_id") == calls[number].get("id")
                 and selection["tool_call"].get("function") == calls[number]["function"],
                 "selection does not match original proposal")
-        path = sources.apply(names[number], args[number], number, pending=number == index)
         if number == index:
+            if switch:
+                _require_independent_of_rejected(names[number], args[number], rejected)
+            sources.apply(names[number], args[number], number, pending=True)
             require(selection["event_id"] == selected["event_id"], "wrong selected index")
             break
         closed = one([e for e in events if e["kind"] == "native_batch_action_closed"
@@ -211,6 +224,20 @@ def validate(evidence, state, data):
                        and e.get("record", {}).get("step_record_id") == closed.get("step_record_id")],
                       "missing prefix step")
         _, record = evidence._closed(outcome["event_id"])
+        if switch and names[number] in EDIT_TOOLS and record.get("result") != "APPLIED":
+            # A refused or no-change edit left the workspace as it was and has no applied effect.
+            _require_rejected_edit_inert(state, selection, outcome, closed, record, call_id, names[number],
+                                         args[number], expected, data)
+            from kernel_native_tools import closed_receipt_status
+            status = closed_receipt_status(names[number], record.get("result"))
+            if status != "APPLIED":
+                # Rejected: later siblings may continue only when independent of it. A NO_OP
+                # edit settled as a success that changed nothing, so it constrains nobody.
+                _require_independent_of_rejected(names[number], args[number], rejected, rejected_edit=True)
+                rejected.append(_rejected_row(names[number], args[number], outcome_known=status != "UNKNOWN"))
+            expected, prior_sequence = record["after_binding"], closed["sequence"]
+            continue
+        path = sources.apply(names[number], args[number], number, pending=False)
         effect = state.effects.get(record.get("continuation_effect_id"))
         require(selection["sequence"] < outcome["sequence"] < closed["sequence"]
                 and closed.get("tool_call_id") == call_id
@@ -254,3 +281,63 @@ def validate(evidence, state, data):
     require(not any(effect.dispatch_ref == fence["event_id"]
                     or effect.request_id == selected["request_id"]
                     for effect in state.effects.values()), "selection already consumed")
+
+
+def _held_positions(events, origin, batch, selected) -> set[int]:
+    """Batch positions the host held after a rejected edit (journaled, never selected)."""
+    positions: set[int] = set()
+    prefix = f"native_{origin}_"
+    for event in events:
+        if event["kind"] != "native_batch_calls_held" or event.get("origin_request_id") != origin:
+            continue
+        require(batch["sequence"] < event["sequence"], "held calls out of order")
+        if event["sequence"] > selected["sequence"]:
+            continue  # held after this selection; it cannot be part of this prefix
+        for call in event.get("calls", ()):
+            call_id = call.get("id") if isinstance(call, dict) else None
+            require(isinstance(call_id, str) and call_id.startswith(prefix)
+                    and call_id[len(prefix):].isdecimal(), "malformed held call")
+            positions.add(int(call_id[len(prefix):]))
+    return positions
+
+
+def _edit_path(tool, args):
+    from kernel_batch_independent_edits import edit_path, normalize_path
+    return normalize_path(edit_path(tool, args))
+
+
+def _rejected_row(tool, args, *, outcome_known: bool) -> dict:
+    """Lexical identity of a rejected prefix edit (the live queue also resolves the real path)."""
+    from kernel_batch_independent_edits import path_key, reference_tokens
+    path = _edit_path(tool, args) if outcome_known else None
+    return {"path": path, "key": path_key(path), "tokens": reference_tokens(path) if path else ()}
+
+
+def _require_independent_of_rejected(tool, args, rejected, *, rejected_edit=False) -> None:
+    """After a rejected edit only reads and edits of other, unmentioning files may be selected."""
+    if not rejected:
+        return
+    from kernel_batch_independent_edits import FILE_EDIT_TOOLS, mentions, path_key
+    from kernel_continuation_evidence import READ_ONLY
+    if tool in READ_ONLY and not rejected_edit:
+        return
+    target = _edit_path(tool, args)
+    key = path_key(target)
+    require(tool in FILE_EDIT_TOOLS and key is not None
+            and all(row["key"] is not None and row["key"] != key and not mentions(args, row["tokens"])
+                    for row in rejected),
+            "queued action follows a rejected edit it may depend on")
+
+
+def _require_rejected_edit_inert(state, selection, outcome, closed, record, call_id, tool, args,
+                                 expected, data) -> None:
+    """A rejected prefix edit must be a recorded non-effect that left the workspace unchanged."""
+    effect = state.effects.get(record.get("continuation_effect_id"))
+    require(selection["sequence"] < outcome["sequence"] < closed["sequence"]
+            and closed.get("tool_call_id") == call_id and closed.get("result") == record.get("result")
+            and closed.get("origin_response_event_id") == selection.get("origin_response_event_id")
+            and record.get("tool") == tool and record.get("arguments_hash") == argument_hash(args)
+            and record.get("continuation_id") == data.get("intention_id")
+            and (effect is None or effect.status != "applied")
+            and record.get("before_binding") == expected and record.get("after_binding") == expected,
+            "rejected prefix edit is not an inert recorded refusal")

@@ -368,6 +368,31 @@
     "cost_note": ""
   },
   {
+    "key": "batch_independent_edits",
+    "env": "STATEFRAME_BATCH_INDEPENDENT_EDITS",
+    "cli": null,
+    "old_env": [],
+    "old_cli": [],
+    "replaced_by": null,
+    "type": "enum",
+    "choices": [
+      "off",
+      "on"
+    ],
+    "default": "on",
+    "meaning": "Keep independent edits running after a rejected edit in one tool-call batch",
+    "help": "When one edit in a model's multi-call send is not applied, later edits or creates of other files and read-only lookups still run, and every call that does not run gets a receipt naming the action, its target and the earlier call that failed. A later edit of the same file, a check run, done, shell and anything whose target cannot be determined stay held. Set off to drop every later call in the batch, as before.",
+    "class": "advanced",
+    "status": "on",
+    "reason": "Available by default.",
+    "flip_release": null,
+    "since": "0.12.36",
+    "needs": [],
+    "section": 5,
+    "project_safe": false,
+    "cost_note": ""
+  },
+  {
     "key": "behavior_witness",
     "env": "STATEFRAME_BEHAVIOR_WITNESS",
     "cli": null,

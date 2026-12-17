@@ -323,7 +323,7 @@ def _journal_unexecuted_rows(runtime: object) -> list[dict[str, object]]:
             kind = event.get("kind")
         else:
             continue
-        if kind not in {"native_batch_discarded", "native_batch_unexecuted"}:
+        if kind not in {"native_batch_discarded", "native_batch_unexecuted", "native_batch_calls_held"}:
             continue
         calls = event.get("calls")
         if not isinstance(calls, Sequence) or isinstance(calls, (str, bytes, bytearray)):

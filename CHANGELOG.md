@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.36 (2026-12-17)
+
+- If a batch edit fails, independent edits to other files and read-only lookups can still run. Calls that depend on the failed edit stay on hold.
+- Held calls keep their original positions and reasons in the journal. Ambiguous paths and unknown edit outcomes keep later edits on hold.
+- Each held call gets a receipt identifying the action, target and failed prerequisite. Both shipped profiles enable `STATEFRAME_BATCH_INDEPENDENT_EDITS`. Set it to `off` to stop the batch at the first rejected edit.
+
 ## 0.12.35 (2026-12-17)
 
 - The hosted profile can show one failing generated check with its source, failing line and observed result. Only checks the reviewer found consistent qualify. Other generated failures are counted.

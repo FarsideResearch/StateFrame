@@ -475,6 +475,8 @@ llama-server -m <model>.gguf -np 4 -c 262144 --ctx-checkpoints 32 -cms 256 -cram
 
 ### Finishing a batch of edits
 
+If one edit in a batch is not applied, later edits and creates of other files and read-only lookups still run when they provably target a different file and their own text never names the rejected file. This is a conservative approximation, not a proof: a kept edit can still lean on something the rejected edit would have added in a way StateFrame cannot see, so check results after a partly applied batch. Paths are compared by real location (links followed, letter case and Unicode form ignored). A later edit of the same file, an edit that mentions the rejected file, a check run, `done`, shell, a move or delete, and any call whose target StateFrame cannot read are held. An edit that changes nothing (`NO_OP`) is a success and does not hold anything. Each held call gets a receipt that names the action, its file and the earlier call that failed, for example `call 1 str_replace a.py: NOT_RUN(reason=NOT EXECUTED: HELD_AFTER_REJECTION: call 0 (edit a.py) was not applied; this call edits the same file)`. `STATEFRAME_BATCH_INDEPENDENT_EDITS` controls this. It is `off` in the engine and `on` in the shipped profiles; set it to `off` in the shell or a profile to drop every later call after a rejected edit, as earlier releases did.
+
 Suppose a change needs a parser, a formatter and a command that connects them. Tests for the parser and formatter can pass before the command exists. When StateFrame narrows the repair menu, it keeps the file creation tool available if the current task permits it. StateFrame still checks each call before it runs. Look at the result for each file to see which changes took effect.
 
 ### Reading test summaries
