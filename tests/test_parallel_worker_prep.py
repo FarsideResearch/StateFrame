@@ -49,10 +49,10 @@ _DEFAULT_ENGINE_TIMEOUT = 300
 #   the list is cleared whenever the pin moves. _INTENDED_SPEC_CHANGES does the same for the
 #   released run spec in the live comparison.
 # test_off_release_pin_is_at_most_one_release_behind fails when the pin falls further behind.
-_OFF_RELEASE_VERSION = "0.12.37"
-_OFF_RELEASE_COMMIT = "0d8e889cf9795d4d1546c98343d5bf0a3feb2d95"  # StateFrame 0.12.37
+_OFF_RELEASE_VERSION = "0.12.38"
+_OFF_RELEASE_COMMIT = "33ab346825651a3dbaec982377b57f47bb260a87"  # StateFrame 0.12.38
 _OFF_WIRE_PROFILE_RELEASE = _OFF_RELEASE_COMMIT
-_OFF_WIRE_FIXTURE = "off_wire_main_0d8e889c"
+_OFF_WIRE_FIXTURE = "off_wire_main_33ab3468"
 
 # Intended wire changes since the pinned release, applied to the released side only when it is
 # compared with the candidate. Each row names its commit and must match at least once; clear the

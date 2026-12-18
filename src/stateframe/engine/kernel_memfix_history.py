@@ -1,13 +1,13 @@
 """Bounded decoded views over MEMGROW2's authenticated history spool."""
 from __future__ import annotations
 
-import copy
 import os
 import pickle
 import sys
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 
+from kernel_measurement import exact_deepcopy
 from kernel_history_spool import HistorySpool
 
 
@@ -58,7 +58,7 @@ class _DecodedCache:
         entry = self._cache.get(key)
         if entry is not None:
             self._cache.move_to_end(key)
-            return copy.deepcopy(entry[0])
+            return exact_deepcopy(entry[0])
         return None
 
     def _remember(self, key: object, value: object) -> None:
@@ -68,7 +68,7 @@ class _DecodedCache:
         size = _resident_bytes(value)
         if size > self._budget:
             return
-        value = copy.deepcopy(value)
+        value = exact_deepcopy(value)
         while self.cache_bytes + size > self._budget:
             _, (_, removed_size) = self._cache.popitem(last=False)
             self.cache_bytes -= removed_size

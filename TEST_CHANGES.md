@@ -19,6 +19,7 @@
 | Review diff | A new empty file could be omitted from a successful patch. | Apply a mixed diff with Git and inspect the received files. | Preserve empty markers and keep omission notices for unsupported cases. |
 | Repair menu | File creation could disappear while other file operations remained available. | Check the current schema, existing selection, restricted tool sets and failed admission. | Keep permitted creates available without granting new permissions. |
 | Test summary | A directory pass could hide a failing check. | Exercise both orders, changed inputs, stopped checks and incomplete results. | Limit the success message to what the current evidence supports. |
+| Adjacent release | The previous comparison used 0.12.37. | Compare all ten requests directly with signed 0.12.38. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.36. | Compare all ten requests directly with signed 0.12.37. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.35. | Compare all ten requests directly with signed 0.12.36. | Require exact request bytes. No request substitutions apply. |
 | Adjacent release | The previous comparison used 0.12.34. | Compare all ten requests directly with signed 0.12.35. | Require exact request bytes. No request substitutions apply. |

@@ -32,8 +32,15 @@ def _short_reference(value: str) -> str:
     return value if len(value) <= 48 else "…" + value[-47:]
 
 
-def _journal_events(source: object) -> list[Mapping[str, object]]:
-    """Read a journal path/object or accept already-decoded event records."""
+def _journal_events(source: object, project=None) -> list[Mapping[str, object]]:
+    """Read a journal path/object or accept already-decoded event records.
+
+    ``project`` maps each event to the part a caller reads, as soon as it is read, so a
+    whole-run journal (every blob resolved) is never held in memory at once. Every line is
+    still read, resolved and checked before the caller sees any row, so errors surface first
+    and unchanged.
+    """
+    keep = project if project is not None else (lambda event: event)
     path: Path | None = None
     if isinstance(source, (str, os.PathLike)):
         path = Path(source)
@@ -64,12 +71,12 @@ def _journal_events(source: object) -> list[Mapping[str, object]]:
                     raise ValueError(
                         f"journal event at line {line_number} did not resolve to an object"
                     )
-                events.append(resolved)
+                events.append(keep(resolved))
         return events
     if isinstance(source, Mapping):
-        return [source]
+        return [keep(source)]
     if isinstance(source, Iterable) and not isinstance(source, (str, bytes, bytearray)):
-        return [event for event in source if isinstance(event, Mapping)]
+        return [keep(event) for event in source if isinstance(event, Mapping)]
     raise TypeError("delivery metric requires a journal path, journal, or event iterable")
 
 
@@ -96,6 +103,27 @@ def _passive_block_text(event: Mapping[str, object], header: str) -> str:
         if header in content:
             blocks.append(content[content.index(header):])
     return "\n".join(blocks)
+
+
+def _delivery_view(event: Mapping[str, object]) -> dict[str, object]:
+    """Only the fields delivery_metric reads from one event, by the same lookups.
+
+    Every event keeps kind and sequence; retention events keep state and delta;
+    request_submitted keeps its payload/messages (matched later) and ids. Only pure ``get``
+    calls here: the matching itself still runs in delivery_metric's loop, after the whole
+    journal has been read and checked.
+    """
+    kind = event.get("kind")
+    view: dict[str, object] = {"kind": kind, "sequence": event.get("sequence")}
+    if kind == "passive_retention_state":
+        view["state"] = event.get("state")
+        view["state_delta"] = event.get("state_delta")
+    if kind == "request_submitted":
+        view["payload"] = event.get("payload")
+        view["messages"] = event.get("messages")
+        view["request_id"] = event.get("request_id")
+        view["event_id"] = event.get("event_id", "")
+    return view
 
 
 def _records_from_state(state: object) -> list[Mapping[str, object]]:
@@ -128,7 +156,8 @@ def delivery_metric(source: object) -> dict[str, object]:
     """
     from kernel_passive_retention import PASSIVE_HEADER
 
-    events = _journal_events(source)
+    # Holding every resolved event of a long run's journal at once dominated peak RSS.
+    events = _journal_events(source, _delivery_view)
     stored: dict[str, dict[str, object]] = {}
     retention_state: Mapping[str, object] | None = None
     submitted: list[tuple[int, str, str]] = []

@@ -14,6 +14,7 @@ import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
+from kernel_measurement import exact_deepcopy
 from kernel_obligation_assess import UnavailableEvidence, _unavailable_evidence
 
 from kernel_counterexample_visibility import (
@@ -110,7 +111,7 @@ def _counterexample_visibility_enabled(runtime: object | None) -> bool:
 
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
-        return copy.deepcopy(dict(value))
+        return exact_deepcopy(dict(value))
     converter = getattr(value, "to_dict", None)
     if callable(converter):
         try:
@@ -118,14 +119,14 @@ def _mapping(value: object) -> dict[str, object]:
         except (AttributeError, TypeError, ValueError):
             result = None
         if isinstance(result, Mapping):
-            return copy.deepcopy(dict(result))
+            return exact_deepcopy(dict(result))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             result = dataclasses.asdict(value)
         except (TypeError, ValueError):
             result = None
         if isinstance(result, Mapping):
-            return copy.deepcopy(dict(result))
+            return exact_deepcopy(dict(result))
     return {}
 
 
@@ -922,7 +923,7 @@ def collapse_test_rows(frame: Mapping[str, object], *, current_revision: object 
     Older rows remain available as bounded stale evidence when no current row
     exists, but they are never allowed to masquerade as the current check.
     """
-    return _collapse_owned_test_rows(copy.deepcopy(dict(frame)), current_revision)
+    return _collapse_owned_test_rows(exact_deepcopy(dict(frame)), current_revision)
 
 
 def _collapse_owned_test_rows(public: dict[str, object], current_revision: object) -> dict[str, object]:
@@ -1055,14 +1056,14 @@ def project_frame(frame: Mapping[str, object], *, runtime: object | None = None,
     from kernel_wire_truth_gate import assembly_reuse_enabled
 
     reuse = assembly_reuse_enabled()
-    source = copy.deepcopy(dict(frame))
+    source = exact_deepcopy(dict(frame))
     runtime_rows = []
     if runtime is not None:
         runtime_rows = [row for row in _rows(getattr(runtime, "test_receipts", ()))
                         if isinstance(row, Mapping)]
         if runtime_rows:
             source_rows = _rows(source.get("test_receipts"))
-            source["test_receipts"] = [*source_rows, *copy.deepcopy(runtime_rows)]
+            source["test_receipts"] = [*source_rows, *exact_deepcopy(runtime_rows)]
     binding = _binding(runtime, source)
     revision = _revision(binding)
     receipts = _receipt_rows(runtime, source)
