@@ -13,11 +13,12 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeVar, cast
 from weakref import WeakKeyDictionary
@@ -28,6 +29,7 @@ from kernel_frame_request_allocation import (
 )
 from kernel_paged_source import locate_symbol, source_revision, symbol_outline
 from kernel_request_evidence_closure import (
+    _DENIED_PARTS as _LOOKUP_DENIED_PARTS,
     SourceClosureWatch,
     TicketIdentity,
     build_source_closure,
@@ -1213,6 +1215,138 @@ class SourceFit:
                 source, runtime, ticket, path=path, is_target=is_target, source_fit=self,
             )
         return self.anchors[key]
+
+
+class _LookupWitness:
+    """``SourceClosureWatch`` semantics over plain strings, for hot lookups.
+
+    Every path below ``root`` that the resolver consults is stamped together
+    with each parent directory. A path below a missing or non-directory
+    parent is not stamped: the parent's stamp already decides it. Anything
+    that is neither a directory nor a regular file (a symlink, a socket) or
+    any unexpected stat error makes the witness permanently non-reusable.
+    """
+
+    __slots__ = ("root", "_entries", "_reusable")
+
+    def __init__(self, root: str):
+        self.root = root
+        self._entries: dict[str, tuple[int, ...] | None] = {}
+        self._reusable = True
+
+    @staticmethod
+    def _stamp(path: str) -> tuple[int, ...] | None:
+        try:
+            row = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        identity = (row.st_mode, row.st_dev, row.st_ino)
+        if stat.S_ISDIR(row.st_mode):
+            return identity
+        return (*identity, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+
+    def _watch(self, path: str) -> tuple[int, ...] | None:
+        if path in self._entries:
+            return self._entries[path]
+        stamp = self._stamp(path)
+        self._entries[path] = stamp
+        if stamp is not None and not (stat.S_ISDIR(stamp[0]) or stat.S_ISREG(stamp[0])):
+            self._reusable = False
+        return stamp
+
+    def observe(self, relative: str) -> None:
+        parts = PurePosixPath(relative.replace("\\", "/")).parts
+        if (not parts or parts[0] == "/" or ".." in parts or relative.startswith("~")
+                or any(part.casefold() in _LOOKUP_DENIED_PARTS for part in parts)):
+            return  # The resolver rejects it before consulting the workspace.
+        try:
+            current = self.root
+            if self._watch(current) is None:
+                return
+            for part in parts:
+                parent = self._entries[current]
+                if parent is None or not stat.S_ISDIR(parent[0]):
+                    return
+                current = os.path.join(current, part)
+                self._watch(current)
+        except (OSError, ValueError):
+            self._reusable = False
+
+    def current(self) -> bool:
+        if not self._reusable:
+            return False
+        try:
+            return all(self._stamp(path) == stamp for path, stamp in self._entries.items())
+        except (OSError, ValueError):
+            return False
+
+
+class SourcePassMemo:
+    """Import-resolution results shared by the budget passes of one request.
+
+    ``bound_runtime_sources`` revalidates the cached closure on every budget
+    pass, and resolving each import candidate (``_dependency_candidates``) is
+    the dominant cost of that check. One instance lives for exactly one
+    ``_apply_budget_with_diet`` call and is never stored on the runtime.
+
+    A result is reused only when all of its inputs are unchanged: the exact
+    source text (part of the key, so content is compared, not timestamps),
+    the resolved workspace root, the resolver configuration, and every path
+    the resolver consulted, including missing candidates and each parent
+    directory. Those are witnessed by ``_LookupWitness`` through lstat
+    identity (mode, device, inode; plus size and times for regular files),
+    so a created, deleted, retyped or replaced candidate misses without
+    relying on timestamps, and any symlink on the way disables reuse. The
+    caller still reads and digests every revision and dependency file in
+    each pass; only the lookup of which files exist is shared.
+    """
+
+    MAX_ENTRIES = 4096
+
+    def __init__(self) -> None:
+        self._candidates: dict[tuple[object, ...], tuple[_LookupWitness, tuple[str, ...]]] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def dependency_candidates(
+            self, root: Path, path: str, source: str, adapter: object, *,
+            root_resolved: Path | None = None,
+            observe_path: Callable[[str], None] | None = None,
+    ) -> tuple[str, ...]:
+        # Looked up per call so instrumentation of the closure module applies.
+        import kernel_request_evidence_closure as evidence_closure
+
+        resolve = evidence_closure._dependency_candidates
+        options: dict[str, object] = {}
+        if root_resolved is not None:
+            options["root_resolved"] = root_resolved
+        if observe_path is not None:
+            # An outer witness must see every lookup; never answer from memory.
+            return resolve(root, path, source, adapter, observe_path=observe_path, **options)
+        try:
+            resolved = Path(root).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return resolve(root, path, source, adapter, **options)
+        key = (str(root), str(resolved), None if root_resolved is None else str(root_resolved),
+               path, source, adapter, evidence_closure.source_resolver_key())
+        try:
+            cached = self._candidates.get(key)
+        except TypeError:  # An unhashable adapter or resolver input: never memoize it.
+            return resolve(root, path, source, adapter, **options)
+        if cached is not None and cached[0].current():
+            self.hits += 1
+            return cached[1]
+        self.misses += 1
+        watch = _LookupWitness(str(resolved))
+        result = tuple(resolve(root, path, source, adapter, observe_path=watch.observe, **options))
+        if not watch.current():
+            # The tree moved while the resolver was reading it (a concurrent
+            # writer): the stamps no longer describe what the result saw.
+            self._candidates.pop(key, None)
+            return result
+        if cached is not None or len(self._candidates) < self.MAX_ENTRIES:
+            self._candidates[key] = (watch, result)
+        return result
 
 
 def _lexical_source_anchors(
@@ -2766,11 +2900,14 @@ def bound_source_message(
 
 def _cached_closure_is_fresh(root: Path, closure: Mapping[str, object], *,
                              journal: object = None,
-                             watch: SourceClosureWatch | None = None) -> bool | UnavailableEvidence:
+                             watch: SourceClosureWatch | None = None,
+                             pass_memo: SourcePassMemo | None = None) -> bool | UnavailableEvidence:
     """Bind cached dependency revisions to their ordered path lists as well."""
     from kernel_request_evidence_closure import (
         _dependency_candidates, dependency_revision, language_adapter_for,
     )
+    resolve_dependencies = (pass_memo.dependency_candidates if pass_memo is not None
+                            else _dependency_candidates)
     revisions = closure.get("revisions")
     dependency_revisions = closure.get("dependency_revisions")
     dependency_paths = closure.get("dependency_paths")
@@ -2801,7 +2938,7 @@ def _cached_closure_is_fresh(root: Path, closure: Mapping[str, object], *,
                 dependency_options["root_resolved"] = resolved
             if watch is not None:
                 dependency_options["observe_path"] = watch.observe
-            connected = _dependency_candidates(
+            connected = resolve_dependencies(
                 root, path, current, language_adapter_for(path), **dependency_options)
             paths = tuple(sorted(set((path, *connected))))
             if watch is not None:
@@ -2878,6 +3015,7 @@ def bound_runtime_sources(
         messages: list[dict[str, object]], runtime: object,
         *, max_request_bytes: int, tools: Sequence[object] = (),
         source_fit: SourceFit | None = None,
+        pass_memo: SourcePassMemo | None = None,
 ) -> dict[str, object]:
     """Window exact target source blocks until the protected set is bounded."""
     from kernel_public_localization import public_path
@@ -3174,7 +3312,8 @@ def bound_runtime_sources(
                 setattr(runtime, "_request_source_closure_cache", closure_cache)
             cached_closure = closure_cache.get(closure_key)
             freshness = (False if not isinstance(cached_closure, Mapping) else
-                         _cached_closure_is_fresh(base, cached_closure, journal=journal, watch=watch))
+                         _cached_closure_is_fresh(base, cached_closure, journal=journal, watch=watch,
+                                                  pass_memo=pass_memo if watch is None else None))
             if isinstance(freshness, UnavailableEvidence):
                 return freshness
             if not freshness:
@@ -3705,6 +3844,12 @@ def verify_final_source_delivery(
             return None
         return f"{message_location_prefix}[{message_index}].content"
 
+    # The source map and declared revisions do not change during the header
+    # scan below, so each path's revision check and header pattern are computed
+    # once (same order, same result) instead of once per message. The build is
+    # deferred to the first message with text content because hashing a source
+    # can raise, and the original only did so inside the message loop.
+    header_candidates: list[tuple[str, str, str, re.Pattern[str]]] | None = None
     # LEAN can keep the request ending on the latest tool result by placing a
     # newly refreshed source block inside that result. Parse the block from its
     # own header while binding every proof to the containing serialized message.
@@ -3714,15 +3859,20 @@ def verify_final_source_delivery(
             continue
         from kernel_source_presentation import strip_callsite_census
         source_content = strip_callsite_census(content)
-        for raw_path, expected_revision in declared_revisions.items():
-            path = str(raw_path).replace("\\", "/")
-            source = source_map.get(path)
-            if (not isinstance(source, str)
-                    or source_revision(source) != str(expected_revision)):
-                continue
-            header = re.compile(
-                rf"(?m)^\[(?:Current|Working) source: {re.escape(path)}\]$",
-            )
+        if header_candidates is None:
+            header_candidates = []
+            for raw_path, expected_revision in declared_revisions.items():
+                path = str(raw_path).replace("\\", "/")
+                source = source_map.get(path)
+                if (not isinstance(source, str)
+                        or source_revision(source) != str(expected_revision)):
+                    continue
+                header_candidates.append((path, source, f"source: {path}]", re.compile(
+                    rf"(?m)^\[(?:Current|Working) source: {re.escape(path)}\]$",
+                )))
+        for path, source, header_text, header in header_candidates:
+            if header_text not in source_content:
+                continue  # Every header match contains this literal text.
             matches = tuple(header.finditer(source_content))
             match = next((item for item in reversed(matches) if item.start() > 0), None)
             if match is None:

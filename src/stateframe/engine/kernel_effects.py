@@ -13,7 +13,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import BinaryIO, Callable, Iterable, Iterator, Literal, Mapping, Protocol, TextIO
@@ -42,6 +42,14 @@ def _verify_fd(fd: int, digest: str) -> os.stat_result:
         raise EffectError(f"CAS object {digest} is corrupt")
     os.lseek(fd, 0, os.SEEK_SET)
     return before
+
+
+def _verify_object(path: Path, digest: str) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        _verify_fd(fd, digest)
+    finally:
+        os.close(fd)
 
 
 class EffectError(RuntimeError):
@@ -111,11 +119,7 @@ class ContentStore:
 
     def verify(self, digest: str) -> None:
         """Verify an existing CAS object with bounded memory and no link following."""
-        fd = os.open(self._path(digest), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            _verify_fd(fd, digest)
-        finally:
-            os.close(fd)
+        _verify_object(self._path(digest), digest)
 
     def copy_to(self, digest: str, output: BinaryIO) -> None:
         fd = os.open(self._path(digest), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -148,15 +152,35 @@ class ContentStore:
             raise EffectError(f"workspace changed while capturing {relative}")
         self.put(data)
 
-    def capture(self, workspace: Path, manifest: Manifest) -> None:
-        """Seed pre-call bytes; reject a workspace changed since its manifest was scanned."""
+    def capture(
+        self, workspace: Path, manifest: Manifest, *, stamp: ScanStamp | None = None
+    ) -> None:
+        """Seed pre-call bytes; reject a workspace changed since its manifest was scanned.
+
+        ``stamp`` comes from the ``scan`` that produced ``manifest``. A file whose bytes are
+        already stored and whose metadata the stamp still vouches for (see ``ScanStamp``) has
+        exactly the bytes that scan hashed, so it skips the live re-read; the stored object is
+        still verified on its own, once per digest per capture. Every other file (new bytes,
+        metadata changed, or changed too recently to vouch for) takes the copying path, which
+        re-reads the live source and fails exactly as it always did when the source drifted.
+        """
         _validate_manifest_limits(manifest)
+        verified: set[str] = set()
         for relative, entry in manifest.items():
             if entry.kind == "symlink":
                 self._capture_link(workspace, relative, entry)
                 continue
             if entry.kind != "file":
                 continue
+            if stamp is not None and stamp.vouches_file(workspace, relative, entry):
+                if entry.digest in verified:
+                    continue
+                target = self._path(entry.digest)
+                if target.exists():
+                    # Its directory exists, so the copying path's mkdir would be a no-op.
+                    _verify_object(target, entry.digest)
+                    verified.add(entry.digest)
+                    continue
             with _capture_source(workspace, relative, entry) as fd:
                 target = self._path(entry.digest)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -512,14 +536,64 @@ def _scan_file_digest(
         os.close(fd)
 
 
+_StatIdentity = tuple[int, int, int, int, int, int, int]
+
+
+def _stat_identity(info: os.stat_result) -> _StatIdentity:
+    return (info.st_mode, info.st_dev, info.st_ino, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(slots=True)
+class ScanStamp:
+    """The metadata one ``scan`` saw for each entry, so a later check can skip a re-read.
+
+    An entry is vouched for while its current ``lstat`` equals what the scan saw and its change
+    time is older than the racy window before the scan started. A write, chmod, link or rename
+    sets the change time from the clock and nothing can set it back, so such an entry still has
+    what the scan observed. An entry changed within the window may share a coarse clock tick
+    with a later write and is never vouched for. Not covered: a writable shared mapping that
+    already holds a dirty page can change bytes without touching metadata (only a process still
+    alive after the scan can do that, which the sandboxed shell rules out before it scans), and
+    metadata served stale from a cache, as a network file system may for another client's write.
+    """
+    started_ns: int = 0
+    seen: dict[str, _StatIdentity] = field(default_factory=dict)
+
+    def vouches(self, info: os.stat_result, relative: str) -> bool:
+        seen = self.seen.get(relative)
+        return (seen is not None and self.settled(seen)
+                and _stat_identity(info) == seen)
+
+    def settled(self, seen: _StatIdentity) -> bool:
+        """Whether a later change must move this entry's change time."""
+        return seen[6] < self.started_ns - _SCAN_RACY_WINDOW_NS
+
+    def vouches_file(self, workspace: Path, relative: str, entry: Entry) -> bool:
+        try:
+            info = os.lstat(os.path.join(workspace, relative))
+        except OSError:
+            return False
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_size == entry.size and self.vouches(info, relative))
+
+
 def scan(
     workspace: Path, *, exclude: Callable[[str], bool], memo_mode: str | None = None,
+    stamp: ScanStamp | None = None,
 ) -> Manifest:
-    """Scan file and link digests, classifying hardlinks as unsupported special entries."""
+    """Scan file and link digests, classifying hardlinks as unsupported special entries.
+
+    ``stamp``, when given, is filled with the metadata each recorded entry had when scanned.
+    """
     if memo_mode is None:
         memo_mode = os.environ.get(SCAN_STAT_MEMO_ENV, "off")
     if memo_mode not in ("on", "off"):
         raise ValueError(f"{SCAN_STAT_MEMO_ENV} must be on or off")
+    if stamp is not None:
+        # Taken before any entry is observed, so the racy window covers the whole scan.
+        stamp.started_ns = time.time_ns()
+        stamp.seen.clear()
     root = Path(workspace)
     root_info = os.lstat(root)
     if not stat.S_ISDIR(root_info.st_mode):
@@ -539,6 +613,8 @@ def scan(
                 if exclude(relative):
                     continue
                 info = child.stat(follow_symlinks=False)
+                if stamp is not None:
+                    stamp.seen[relative] = _stat_identity(info)
                 mode = stat.S_IMODE(info.st_mode)
                 if stat.S_ISDIR(info.st_mode):
                     result[relative] = Entry("dir", mode, None, 0)
@@ -950,7 +1026,17 @@ def reconcile(
     policy: EffectPolicy,
     store: ContentStore,
     baseline_store: ContentStore | BaselineStore | None,
+    *,
+    after_stamp: ScanStamp | None = None,
 ) -> Reconciliation:
+    """Reconcile one command's effects and capture the final manifest.
+
+    ``after_stamp`` comes from the scan that produced ``after``. When nothing is restored and
+    the stamp shows that a rescan would return ``after`` exactly, the final observation is
+    ``after`` itself and its capture skips the bytes the stamp still vouches for. Otherwise
+    (any restoration, or anything changed since ``after`` was scanned) the final scan and the
+    capture run in full, as without a stamp.
+    """
     _validate_manifest_limits(before)
     _validate_manifest_limits(after)
 
@@ -967,12 +1053,96 @@ def reconcile(
             exclude=lambda path: path not in included and path not in prefixes,
         )
 
+    reused: list[Manifest] = []
+
+    def unrestored_final() -> Manifest | None:
+        # Runs exactly where observe_final() would, and only when nothing was restored.
+        if after_stamp is None or not _rescan_matches(Path(workspace), before, after, after_stamp):
+            return None
+        reused.append(_unshared_copy(Path(workspace), after))
+        return reused[0]
+
     result = reconcile_effects(
         workspace, before, after, policy, store, baseline_store,
         changes=diff(before, after), observe_final=observe_final,
+        unrestored_final=unrestored_final if after_stamp is not None else None,
     )
-    store.capture(Path(workspace), result.manifest)
+    if reused and result.manifest is reused[0]:
+        store.capture(Path(workspace), result.manifest, stamp=after_stamp)
+    else:
+        store.capture(Path(workspace), result.manifest)
     return result
+
+
+def _observe_entry(path: str, relative: str, info: os.stat_result) -> Entry | None:
+    """The entry ``scan`` records for a path with this ``lstat``; None if it cannot be read."""
+    mode = stat.S_IMODE(info.st_mode)
+    try:
+        if stat.S_ISDIR(info.st_mode):
+            return Entry("dir", mode, None, 0)
+        if stat.S_ISLNK(info.st_mode):
+            link = os.readlink(path).encode("utf-8", errors="surrogateescape")
+            return Entry("symlink", mode, hashlib.sha256(link).hexdigest(), len(link))
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            return Entry("file", mode, _scan_file_digest(path, relative, info, None, 0),
+                         info.st_size)
+    except (OSError, EffectError):
+        return None
+    return Entry("other", mode, None, info.st_size)
+
+
+def _rescan_matches(root: Path, before: Manifest, after: Manifest, stamp: ScanStamp) -> bool:
+    """Whether the final scan of ``reconcile`` would now return exactly ``after``.
+
+    That scan visits only the paths of ``before`` and ``after`` (and their parents). An entry
+    the stamp vouches for is unchanged; one changed within the racy window is observed again
+    the way ``scan`` observes it (a link is read, a file is hashed). An entry the stamp vouched
+    for at scan time that differs now, an unreadable entry, or a path of ``before`` that exists
+    again means the real scan has to run.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return False
+    except OSError:
+        return False
+    for relative, entry in after.items():
+        path = os.path.join(root, relative)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return False
+        if stamp.vouches(info, relative):
+            continue
+        seen = stamp.seen.get(relative)
+        if seen is None or stamp.settled(seen) or _observe_entry(path, relative, info) != entry:
+            return False
+    for relative in before.keys() - after.keys():
+        try:
+            os.lstat(os.path.join(root, relative))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _unshared_copy(root: Path, manifest: Manifest) -> dict[str, Entry]:
+    """An equal manifest whose objects are shared exactly as a fresh ``scan`` would share them.
+
+    It stands in for a rescan. Checkpoints pickle the shell's kept manifest next to effect
+    records that still hold objects of ``after``, and pickle writes a shared object once, so
+    the copy builds new entries and digest strings like a scan does. A top-level name comes
+    from the same path expression ``scan`` uses (pathlib may intern it); a nested one is a
+    freshly joined string there and a fresh copy here.
+    """
+    def fresh(text: str) -> str:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "surrogateescape")
+
+    return {(fresh(path) if "/" in path else (root / path).relative_to(root).as_posix()):
+            Entry(entry.kind, entry.mode, None if entry.digest is None else fresh(entry.digest),
+                  entry.size)
+            for path, entry in manifest.items()}
 
 
 def reconcile_effects(
@@ -986,8 +1156,14 @@ def reconcile_effects(
     changes: Iterable[Effect],
     observe_final: Callable[[], Manifest],
     restore_scope: Callable[[list[str]], AbstractContextManager[None]] = lambda _: nullcontext(),
+    unrestored_final: Callable[[], Manifest | None] | None = None,
 ) -> Reconciliation:
-    """Apply legacy effect policy and verify compensation before publication."""
+    """Apply legacy effect policy and verify compensation before publication.
+
+    ``unrestored_final``, when given, is asked first when nothing is restored, at the point
+    where ``observe_final()`` would run; a manifest it returns must equal what that observation
+    would return, and None falls back to ``observe_final()``.
+    """
     decisions = []
     for effect in changes:
         decision = policy.authorize(effect)
@@ -1074,7 +1250,9 @@ def reconcile_effects(
                     failure_details.append(f"{path}: {error}")
     if failures:
         raise EffectRestoreError(failures, failure_details)
-    final = observe_final()
+    final = unrestored_final() if not roots and unrestored_final is not None else None
+    if final is None:
+        final = observe_final()
     for effect, _ in denied:
         expected = before.get(effect.path)
         if (

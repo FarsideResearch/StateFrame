@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import kernel_parse_cache as _parse_cache
 from kernel_stub_gate import duplicate_definitions, unimplemented_functions
 from kernel_test_python import selected_test_python
 
@@ -71,8 +72,26 @@ class ImportStatus:
 
 
 def _source_tree(source: str) -> ast.Module | None:
+    # Fresh tree on every call. Other modules import this helper and may keep
+    # tree-owned objects (string constants) in their results, so it must not
+    # hand out shared trees. Post-edit analysis itself uses ``_shared_tree``.
     try:
         return ast.parse(source)
+    except (SyntaxError, TypeError, ValueError):
+        return None
+
+
+def _shared_tree(source: str) -> ast.Module | None:
+    """The shared, read-only parse of ``source`` (one parse per distinct content).
+
+    Only the parse is shared; every finding is still built from the tree by
+    the same code on every call, so pickled tracker bytes do not change.
+    Findings take only identifiers from the tree (the parser interns those, so
+    a fresh parse yields the very same objects) and format everything else per
+    call. Nothing here mutates nodes. A SyntaxError is never cached.
+    """
+    try:
+        return _parse_cache.parse(source)
     except (SyntaxError, TypeError, ValueError):
         return None
 
@@ -290,7 +309,7 @@ def _relative_file(path: Path, checkout: Path) -> str:
 
 
 def _definition_lines(source: str, names: Iterable[str]) -> dict[str, int]:
-    tree = _source_tree(source)
+    tree = _shared_tree(source)
     if tree is None:
         return {}
     wanted = set(names)
@@ -334,7 +353,7 @@ def _resolve_import(module: str, path: Path, level: int, checkout: Path) -> str:
 
 
 def _top_level_symbols(source: str) -> set[str]:
-    tree = _source_tree(source)
+    tree = _shared_tree(source)
     if tree is None:
         return set()
     names = set(_PREDEFINED_MODULE_NAMES)
@@ -346,7 +365,7 @@ def _top_level_symbols(source: str) -> set[str]:
 
 def _import_findings(source: str, path: Path, checkout: Path,
                      overrides: Mapping[str, str | None]) -> set[Finding]:
-    tree = _source_tree(source)
+    tree = _shared_tree(source)
     if tree is None:
         return set()
     findings: set[Finding] = set()
@@ -407,7 +426,7 @@ def _import_findings(source: str, path: Path, checkout: Path,
 def _static_findings(source: str, path: Path, checkout: Path,
                      overrides: Mapping[str, str | None]) -> set[Finding]:
     relative = _relative_file(path, checkout)
-    tree = _source_tree(source)
+    tree = _shared_tree(source)
     findings: set[Finding] = set()
     if tree is not None:
         for finding in _UndefinedNamePass(tree).run():

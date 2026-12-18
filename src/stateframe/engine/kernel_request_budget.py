@@ -2218,10 +2218,10 @@ def _apply_budget_with_diet(
         tokenizer_endpoint: str | None = None,
 ) -> dict[str, object]:
     """Trim tools first, diet messages second, then validate the stage ceiling."""
-    fit_options = {}
+    from kernel_request_source_window import SourceFit, SourcePassMemo
+    fit_options: dict[str, object] = {"pass_memo": SourcePassMemo()}  # this request's passes only
     if (runtime is not None and os.environ.get("STATEFRAME_WORKSPACE_OBJECTS") == "on"
             and os.environ.get("STATEFRAME_TURN_INDEXED_READS") == "on"):
-        from kernel_request_source_window import SourceFit
         fit_options["source_fit"] = SourceFit()
 
     def bind_sources(max_request_bytes: int):

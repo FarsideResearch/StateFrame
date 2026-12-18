@@ -11,6 +11,8 @@ import ast
 import hashlib
 import os
 
+import kernel_parse_cache as _parse_cache
+
 MODE_ENV = "STATEFRAME_STUB_GATE"
 MAX_LISTED = 8
 
@@ -67,7 +69,7 @@ def unimplemented_functions(source: str) -> list[str]:
     (the gate never blocks on a file it cannot read).
     """
     try:
-        tree = ast.parse(source)
+        tree = _parse_cache.parse(source)  # shared read-only tree
     except SyntaxError:
         return []
     found: list[str] = []
@@ -91,7 +93,7 @@ def unimplemented_functions(source: str) -> list[str]:
 def duplicate_definitions(source: str) -> list[str]:
     """Qualified module/class names bound more than once by def/class statements."""
     try:
-        tree = ast.parse(source)
+        tree = _parse_cache.parse(source)  # shared read-only tree
     except SyntaxError:
         return []
     duplicates: list[str] = []

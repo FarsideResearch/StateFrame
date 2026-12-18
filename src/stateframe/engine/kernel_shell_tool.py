@@ -14,8 +14,8 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from kernel_effects import (
-    BaselineStore, ContentStore, EffectError, Manifest, effect_policy_for_run, manifest_digest,
-    reconcile, scan,
+    BaselineStore, ContentStore, EffectError, Manifest, ScanStamp, effect_policy_for_run,
+    manifest_digest, reconcile, scan,
 )
 from kernel_exec_capability import current_path_authority_fingerprint, shell_capability
 from kernel_exec_session import ExecSession, ExecSessionError
@@ -216,6 +216,16 @@ def request_confirmation(run_dir: Path, call_id: str, command: str, *, timeout: 
 
 
 class ShellTool:
+    # Private seam for parity tests: False takes the original multi-read reconcile path. It is
+    # a class attribute so checkpoint pickles of an instance keep their exact contents.
+    _single_read_reconcile = True
+    # The last (manifest, workspace_identity) pair. The settled manifest a call keeps is the
+    # next call's pre-state, so its identity was already computed at the previous completion.
+    # Matched by object identity while the pair holds the object; kept manifests are never
+    # mutated, and the identity is a pure function of the manifest. A class attribute stays
+    # out of checkpoint pickles of an instance.
+    _identity_memo: tuple[Manifest, str] | None = None
+
     def __init__(self, run_dir: Path, settings: ToolSettings, spec: dict, session: ExecSession):
         self.run_dir, self.settings, self.spec, self.session = run_dir, settings, spec, session
         value = spec.get("run_env")
@@ -238,6 +248,14 @@ class ShellTool:
         # STATEFRAME_SHELL_STATE: cwd and exported variables carried between foreground calls.
         import kernel_shell_state
         self.shell_state = kernel_shell_state.ShellState() if kernel_shell_state.enabled() else None
+
+    def _workspace_identity(self, manifest: Manifest) -> str:
+        memo = ShellTool._identity_memo
+        if memo is not None and memo[0] is manifest:
+            return memo[1]
+        value = workspace_identity(manifest)
+        ShellTool._identity_memo = (manifest, value)
+        return value
 
     def _clear_post_manifest(self) -> None:
         self._post_manifest = None
@@ -397,11 +415,12 @@ class ShellTool:
                                              baseline_manifest=self.baseline))
         self._load_effect_policy = None
 
-    def _scan(self):
+    def _scan(self, stamp: ScanStamp | None = None):
         if self.workspace_effects is not None:
             return self.workspace_effects.scan()
+        options = {} if stamp is None else {"stamp": stamp}
         return scan(self.root, exclude=lambda p: bool(self.environment and
-                    (self.root / p).is_relative_to(self.environment.root)))
+                    (self.root / p).is_relative_to(self.environment.root)), **options)
 
     def identity(self) -> str:
         if self.environment:
@@ -526,14 +545,29 @@ class ShellTool:
             requires_confirmation = False
             replay_class = custom.replay
         workspace_effects = self.workspace_effects
+        stamped = False
         if workspace_effects is None:
             if self._pending_baseline_root is not None:
                 self.baseline_store.publish(self._pending_baseline_root)
                 self._pending_baseline_root = None
             before = self._cached_post_manifest(cap)
+            # Scan stamps let capture and reconcile skip re-reading bytes whose metadata shows
+            # them unchanged since they were hashed; any change takes the full multi-read path.
+            # Kept to sandboxed shells, whose supervisor stops the command's whole process
+            # family before the post scan (REFUSED CLEANUP_FAILED otherwise), so no writer
+            # outlives it, and background jobs cannot write the workspace. The shell's own
+            # capability decides whether jobs are sandboxed (an MCP tool is sandboxed even when
+            # the shell is not); read it without the PATH re-check.
+            stamped = (self._single_read_reconcile and cap.sandboxed
+                       and self._capability.sandboxed)
             if before is None:
-                before = self._scan()
-                self.store.capture(self.root, before)
+                if stamped:
+                    pre_stamp = ScanStamp()
+                    before = self._scan(pre_stamp)
+                    self.store.capture(self.root, before, stamp=pre_stamp)
+                else:
+                    before = self._scan()
+                    self.store.capture(self.root, before)
             before_tree = None
         else:
             before_tree, before = workspace_effects.before(call_id)
@@ -547,7 +581,7 @@ class ShellTool:
         intent = dict(tool=name, args=state_args if stateful else args, replay_class=replay_class,
                       capability_digest=hashlib.sha256(encoded.encode()).hexdigest(),
                       definition_digest=custom.definition_digest if custom else None, env_identity=identity,
-                      pre_manifest_digest=workspace_identity(before))
+                      pre_manifest_digest=self._workspace_identity(before))
         tape = tape_for_run()
         record = tape.lookup(call_id) if replay_mode_active() else None
         if replay_mode_active():
@@ -582,7 +616,7 @@ class ShellTool:
         if record is None and requires_confirmation and not self.confirm(call_id, command, intent, replay=False):
             observation = "REFUSED ASK_DECLINED: user declined shell command"
             tape.complete(call_id=call_id, exit_code=None, observation=observation,
-                          post_manifest_digest=workspace_identity(before), env_identity=identity)
+                          post_manifest_digest=self._workspace_identity(before), env_identity=identity)
             return ShellReply(observation)
         try:
             if custom is not None:
@@ -593,7 +627,7 @@ class ShellTool:
                     if record is not None:
                         raise ToolReplayRefused(observation) from error
                     tape.complete(call_id=call_id, exit_code=None, observation=observation,
-                                  post_manifest_digest=workspace_identity(before), env_identity=identity)
+                                  post_manifest_digest=self._workspace_identity(before), env_identity=identity)
                     return ShellReply(observation)
             if self._load_effect_policy is not None:
                 self._load_effect_policy()
@@ -608,7 +642,7 @@ class ShellTool:
         except (ExecSessionError, OSError) as error:
             if "requires " in str(error) and "no unsandboxed fallback" in str(error):
                 observation = f"REFUSED SANDBOX_UNAVAILABLE: {error}"
-                completion = dict(exit_code=None, post_manifest_digest=workspace_identity(before),
+                completion = dict(exit_code=None, post_manifest_digest=self._workspace_identity(before),
                                   env_identity=identity)
                 if record is not None:
                     reason = verify_reexecution(record, **completion)
@@ -633,17 +667,21 @@ class ShellTool:
             self._clear_post_manifest()
             return ShellReply(f"REFUSED CLEANUP_FAILED: {result.cleanup.detail}", fatal=True)
         container_backend = active().backend == BACKEND_CONTAINER
+        post_stamp = ScanStamp() if stamped else None
         if container_backend:
-            post_manifest = self._scan()
+            post_manifest = self._scan() if post_stamp is None else self._scan(post_stamp)
             tampered = _container_tampered_protected_tests(
                 self.baseline, post_manifest, self.protected_test_paths)
         else:
             post_manifest = None
             tampered = ()
         if workspace_effects is None:
-            manifest = post_manifest if container_backend else self._scan()
+            if container_backend:
+                manifest = post_manifest
+            else:
+                manifest = self._scan() if post_stamp is None else self._scan(post_stamp)
             effects = reconcile(self.root, before, manifest, self.policy,
-                                self.store, self.baseline_store)
+                                self.store, self.baseline_store, after_stamp=post_stamp)
         else:
             effects = workspace_effects.settle(before_tree, before, self.policy, call_id)
         if (self.environment and _command_may_change_environment(
@@ -734,7 +772,7 @@ class ShellTool:
         from kernel_execution_reply_budget import record_delivery
         observation = record_delivery(self.run_dir, head, output, observation,
                                       omitted_bytes=omitted_bytes, call_id=call_id)
-        completion = dict(exit_code=result.exit_code, post_manifest_digest=workspace_identity(effects.manifest),
+        completion = dict(exit_code=result.exit_code, post_manifest_digest=self._workspace_identity(effects.manifest),
                           env_identity=after_identity)
         if record is not None:
             reason = verify_reexecution(record, **completion)
