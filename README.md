@@ -110,6 +110,8 @@ The installer links the command into `~/.local/bin`. If `stateframe` is not foun
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+If you install with uv instead, add `--compile-bytecode` (for example `uv tool install --compile-bytecode .`). Without compiled files each run starts a few seconds later. StateFrame compiles its own package before the first run when it can; see [Start-up time and compiled Python files](KNOWN_LIMITATIONS.md#start-up-time-and-compiled-python-files).
+
 ```bash
 export STATEFRAME_ENDPOINT=http://127.0.0.1:8080/v1
 export STATEFRAME_MODEL=my-local-model

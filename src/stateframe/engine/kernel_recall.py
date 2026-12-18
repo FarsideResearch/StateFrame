@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field
+from kernel_measurement import exact_deepcopy
 
 from frame_selector import OMISSION_SCHEMA
 
@@ -309,7 +310,7 @@ class RecallStore:
         return len(self._items)
 
     def _stateful(self, item: Mapping[str, object]) -> dict[str, object]:
-        result = copy.deepcopy(dict(item))
+        result = exact_deepcopy(dict(item))
         result.update(self._states.get(str(item.get("id")), {}))
         result["pinned"] = bool(result.get("pinned")) and not bool(result.get("resolved"))
         return result
@@ -514,7 +515,7 @@ class RecallStore:
             historical_ids=historical_ids,
             kinds=kinds,
         )
-        omissions = tuple(copy.deepcopy(item) for item in result.omissions)
+        omissions = tuple(exact_deepcopy(item) for item in result.omissions)
         for omission in omissions:
             self.selector_events.append({
                 "event": "selector_omission",

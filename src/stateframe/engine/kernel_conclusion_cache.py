@@ -25,6 +25,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
+from kernel_measurement import exact_deepcopy
 
 MODE_ENV = "STATEFRAME_CONCLUSION_CACHE"
 SCHEMA = "stateframe-conclusion-cache/1"
@@ -456,7 +457,7 @@ def runtime_receipt_view(runtime: object) -> dict[str, object]:
             object(),
         )
     else:
-        frozen_rows = tuple(MappingProxyType(copy.deepcopy(dict(row)))
+        frozen_rows = tuple(MappingProxyType(exact_deepcopy(dict(row)))
                             for row in ordered if isinstance(row, Mapping))
     rows_view = frozen_rows if isinstance(frozen_rows, _ReceiptRows) else tuple(frozen_rows)
     view = ReceiptView(rows_view, MappingProxyType(copy.deepcopy(current_revision)),

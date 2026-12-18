@@ -18,6 +18,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from kernel_measurement import exact_deepcopy
 
 
 SCHEMA = "stateframe-test-artifact-policy/1"
@@ -519,7 +520,7 @@ def _filtered_group_cache_get(
         _FILTERED_BINDING_CACHE.move_to_end(key)
     filtered, revision, _size = entry
     try:
-        detached = copy.deepcopy(filtered)
+        detached = exact_deepcopy(filtered)
     except Exception:
         with _FILTERED_BINDING_CACHE_LOCK:
             if _FILTERED_BINDING_CACHE.get(key) is entry:
@@ -573,7 +574,7 @@ def _filtered_group(
     try:
         # Hash and filter one detached snapshot so an in-place edit cannot make
         # a cached result disagree with its content-address key.
-        source: Mapping[str, object] = copy.deepcopy(dict(files))
+        source: Mapping[str, object] = exact_deepcopy(dict(files))
         content_verified = True
     except Exception:
         source = files

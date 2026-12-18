@@ -4074,9 +4074,20 @@ def _print_problems(problems: dict[str, object], printer, log_level: str) -> Non
                 f"{entry.get('what')} ({entry.get('why')}){count}")
 
 
+def _ensure_engine_bytecode(options: RunOptions, remaining: float) -> None:
+    """Write the installed engine's missing bytecode once; the engine child itself runs with -B."""
+    from . import engine_bytecode
+
+    # At most a quarter of the run's remaining time: compiling is only an optimisation.
+    outcome = engine_bytecode.ensure(options.python, timeout_s=remaining / 4)
+    if outcome.notice is not None:
+        print(outcome.notice, file=sys.stderr, flush=True)
+
+
 def drive(run: Path, options: RunOptions, printer=print) -> int:
     """Start the engine child and stream its progress lines."""
     _validate_timeout(options.timeout_s)
+    _ensure_engine_bytecode(options, _remaining(options))
     remaining = _remaining(options)
     now = time.monotonic()
     engine_deadline, kill_at = _engine_wall(now, remaining, options._deadline)

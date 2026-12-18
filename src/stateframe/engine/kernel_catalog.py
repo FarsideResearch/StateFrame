@@ -25,6 +25,7 @@ from dataclasses import replace
 from enum import Enum
 from itertools import pairwise
 from typing import Protocol
+from kernel_measurement import exact_deepcopy
 
 try:
     from typing import TypeAlias
@@ -744,13 +745,13 @@ project_receipts = replay
 
 def _receipt_mapping(receipt: object) -> dict[str, object]:
     if isinstance(receipt, Mapping):
-        return copy.deepcopy(dict(receipt))
+        return exact_deepcopy(dict(receipt))
     for name in ("as_dict", "to_dict"):
         method = getattr(receipt, name, None)
         if callable(method):
             value = method()
             if isinstance(value, Mapping):
-                return copy.deepcopy(dict(value))
+                return exact_deepcopy(dict(value))
     raise CatalogError("receipt must be a mapping or expose as_dict()/to_dict()")
 
 
@@ -762,7 +763,7 @@ def normalize_receipt(receipt: Mapping[str, object]) -> dict[str, object]:
     canonical envelope; it never reads the current workspace to fill a missing
     historical binding.
     """
-    return _normalize_receipt_record(copy.deepcopy(dict(receipt)))
+    return _normalize_receipt_record(exact_deepcopy(dict(receipt)))
 
 
 def _normalize_receipt_record(record: dict[str, object]) -> dict[str, object]:
@@ -875,7 +876,7 @@ def coalesce_execution_receipts(receipts: Sequence[Mapping[str, object]]) -> tup
     for raw in receipts:
         if not isinstance(raw, Mapping):
             continue
-        record = copy.deepcopy(dict(raw))
+        record = exact_deepcopy(dict(raw))
         execution_id = _host_execution_id(record)
         if not execution_id or execution_id not in by_execution:
             if execution_id:

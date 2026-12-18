@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.39 (2026-12-18)
+
+- Runs start about 2 seconds sooner when StateFrame was installed without compiled Python files, which is what uv does by default. Before the engine starts, StateFrame writes the missing compiled files for its own package once, if you own the package directory, bytecode writing is on and at least two CPUs are available. In a review measurement the first model request of a later launch went out at 8.46 s instead of 10.56 s. If the install belongs to another user or is not writable, the run prints a one-line notice with the command to compile it yourself.
+- The engine uses less CPU and memory on long runs. Hot bookkeeping paths copy records with a faster exact copy that produces the same result as before, and the delivery summary at the end of a run no longer holds the whole resolved journal in memory. In a 100-turn scripted review run, engine CPU time was about 6.5% lower on average on a loaded host and peak memory fell from about 2575 MB to about 1925 MB. Model requests and results are unchanged.
+
 ## 0.12.38 (2026-12-18)
 
 - Shell calls on large workspaces take less engine time. A call reads each workspace file once per pass instead of up to four times, and skips the final re-read of a file whose metadata is unchanged and that last changed more than 2 seconds earlier. In a review measurement with 20,000 files, a shell call that changed nothing took 0.90 s instead of 1.52 s.

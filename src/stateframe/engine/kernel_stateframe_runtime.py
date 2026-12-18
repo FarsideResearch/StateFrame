@@ -38,7 +38,7 @@ from kernel_effect_boundary import AXES, Mode
 from kernel_frame_request_allocation import FrameRequestAllocation
 from kernel_measurement import (
     ACTIVE_REQUEST, AuditJournal, MISSING, RequestCapture, canonical_bytes, digest,
-    profiled_function_span, run_manifest, skip_capped_length_retry_enabled,
+    exact_deepcopy, profiled_function_span, run_manifest, skip_capped_length_retry_enabled,
     turn_timing_step,
 )
 from kernel_tool_reply import Outcome, tool_reply
@@ -18232,7 +18232,7 @@ class StateFrameRuntime:
                      "host_repair_check_receipts"):
             for item in getattr(self, name, ()) or ():
                 if isinstance(item, Mapping):
-                    values.append(copy.deepcopy(dict(item)))
+                    values.append(exact_deepcopy(dict(item)))
                 else:
                     to_dict = getattr(item, "to_dict", None)
                     if callable(to_dict):
@@ -18241,7 +18241,7 @@ class StateFrameRuntime:
                         except (TypeError, ValueError):
                             converted = None
                         if isinstance(converted, Mapping):
-                            values.append(copy.deepcopy(dict(converted)))
+                            values.append(exact_deepcopy(dict(converted)))
         return tuple(values)
 
     def layer_coverage_report(self) -> dict[str, object] | None:

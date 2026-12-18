@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+from kernel_measurement import exact_deepcopy
 from kernel_reason_log import emit_reason
 
 
@@ -216,14 +217,14 @@ def current_config_provenance(root: Path) -> dict[str, object] | None:
 
 def _copy(value: object) -> object:
     try:
-        return copy.deepcopy(value)
+        return exact_deepcopy(value)
     except (TypeError, ValueError):
         return str(value)
 
 
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
-        return copy.deepcopy(dict(value))
+        return exact_deepcopy(dict(value))
     converter = getattr(value, "to_dict", None)
     if callable(converter):
         try:
@@ -231,14 +232,14 @@ def _mapping(value: object) -> dict[str, object]:
         except (TypeError, ValueError, AttributeError):
             converted = None
         if isinstance(converted, Mapping):
-            return copy.deepcopy(dict(converted))
+            return exact_deepcopy(dict(converted))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             converted = dataclasses.asdict(value)
         except (TypeError, ValueError):
             converted = None
         if isinstance(converted, Mapping):
-            return copy.deepcopy(dict(converted))
+            return exact_deepcopy(dict(converted))
     return {}
 
 

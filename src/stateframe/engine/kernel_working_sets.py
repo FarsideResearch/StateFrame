@@ -20,6 +20,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from kernel_measurement import exact_deepcopy
 
 
 MODE_ENV = "STATEFRAME_WORKING_SETS"
@@ -531,7 +532,7 @@ def snapshot_id(context: Mapping[str, object] | None = None) -> str:
     mapping = context.get("rename_map", context.get("mappings", {}))
     runs = []
     for row in _rows(context.get("check_runs"), "check_runs") + _rows(context.get("test_receipts"), "test_receipts"):
-        runs.append(copy.deepcopy(dict(row)))
+        runs.append(exact_deepcopy(dict(row)))
     ledger_facts = {}
     if isinstance(ledger, Mapping):
         for key in ("requirements", "checks"):
@@ -544,7 +545,7 @@ def snapshot_id(context: Mapping[str, object] | None = None) -> str:
             ("receipts", ("receipts",))):
         facts = []
         for row in _rows(context.get(name), *keys):
-            facts.append(copy.deepcopy(dict(row)))
+            facts.append(exact_deepcopy(dict(row)))
         if facts:
             live_facts[name] = facts
     return _fact_digest({"revisions": revisions, "ledger_revision": ledger_revision,

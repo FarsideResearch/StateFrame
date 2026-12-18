@@ -504,6 +504,342 @@ def digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+# Exact deep copies of host-owned JSON-like trees.
+#
+# ``exact_deepcopy`` is a drop-in for ``copy.deepcopy`` (same signature) whose results,
+# exceptions and side effects cannot be told apart from it. It works in two steps:
+#
+# 1. Fast pass (only when no memo is passed and the root is an exact dict, list or tuple; any
+#    other root, scalars and receipt views included, goes straight to step 2). A
+#    side-effect-free walk that copies exactly these node types, matched by exact type
+#    (``type(x) is ...``, never isinstance):
+#      - ``NoneType, bool, int, float, str, bytes``: shared with the source (stdlib atomic);
+#      - ``dict``, ``list``: new node, same order, memoized before recursing, dict values
+#        copied before keys (the stdlib order);
+#      - ``tuple``: items copied, then returned as-is if every item copied to itself;
+#      - a history ``ReceiptDict``/``ReceiptList`` whose ``__deepcopy__`` is the stock
+#        "copy my node" method (no subclass, no instance override): copied through its node.
+#    Aliasing goes through one id-keyed memo, and every memoized original is kept alive for the
+#    whole pass (the stdlib's keep-alive rule), so an id cannot be reused mid-copy. It also
+#    allocates the same garbage-collected objects as the stdlib for each node, so collections
+#    (and the weak receipt caches they clear) run on the same schedule; only a refused tree or
+#    a cycle through a tuple moves the collector's counter one further than the stdlib.
+#    The pass refuses the whole copy as soon as it meets ANY other object (every subclass,
+#    bytearray, complex, sets, dataclasses, objects with hooks, ...), nesting deeper than
+#    ``_exact_max_depth()`` levels, a call stack too deep for copy.deepcopy to be sure to finish
+#    the same tree, or a RecursionError. It runs no user code, so a refusal has no effects.
+# 2. Otherwise the stdlib algorithm runs from the top, in this same frame: the body below is
+#    the running Python's ``copy.deepcopy`` top level, statement for statement, calling the
+#    stdlib's own copiers. Every refused tree therefore sees exactly copy.deepcopy: the same
+#    memo, hooks, keep-alive list, frame depth, RecursionError point and exception.
+#
+# A tree the fast pass accepts would also have been finished by copy.deepcopy (it is shallow
+# and the stack has room for the stdlib's frames), and gives the same graph. The win is call
+# overhead: copy.deepcopy makes two Python calls per scalar leaf and three per container; the
+# fast pass makes none per leaf and one per container.
+# The stdlib body is mirrored only for Python builds whose ``copy.deepcopy`` code matches a
+# pinned hash; on any other build, or if the stdlib dispatch was replaced, ``exact_deepcopy``
+# is ``copy.deepcopy`` itself.
+#
+# The checkpoint pickles every engine module's non-static globals, so this block keeps its
+# caches and constants in function defaults and defines only functions and one exception class.
+
+def _exact_max_depth() -> int:
+    """Deepest container nesting the fast pass copies (journal rows nest about 13 levels)."""
+    return 64
+
+
+class _ExactCopyRefused(Exception):
+    """Internal: the fast pass does not copy this tree; the stdlib algorithm will."""
+
+
+def _exact_stdlib_variant() -> str | None:
+    """Which mirrored copy.deepcopy body matches the running stdlib ("classic", "atomic_first")."""
+    code = getattr(copy.deepcopy, "__code__", None)
+    if code is None:
+        return None
+    consts = [value for value in code.co_consts
+              if not (isinstance(value, str) and value.startswith("Deep copy operation"))]
+    pin = hashlib.sha256(
+        code.co_code + repr(code.co_names).encode() + repr(consts).encode()
+        + repr(code.co_varnames).encode()).hexdigest()[:24]
+    return {
+        "409c9a96df8eae9b78f14f89": "classic",       # CPython 3.12
+        "2390c07c19a0ae8e22d22e24": "classic",       # CPython 3.13
+        "085c13646bd27e8e92135264": "atomic_first",  # CPython 3.14
+    }.get(pin)
+
+
+def _exact_dispatch_is_stock() -> bool:
+    """The fast pass mirrors the stdlib's own rules; refuse it if they were replaced."""
+    dispatch = getattr(copy, "_deepcopy_dispatch", None)
+    if not isinstance(dispatch, dict):
+        return False
+    variant = _exact_stdlib_variant()
+    scalars = (type(None), bool, int, float, str, bytes)
+    if variant == "classic":
+        atomic = getattr(copy, "_deepcopy_atomic", None)
+        scalars_ok = atomic is not None and all(dispatch.get(kind) is atomic for kind in scalars)
+    elif variant == "atomic_first":
+        atomic_types = getattr(copy, "_atomic_types", None)
+        scalars_ok = (isinstance(atomic_types, (set, frozenset))
+                      and all(kind in atomic_types for kind in scalars))
+    else:
+        return False
+    return (scalars_ok
+            and all(getattr(copy, name, None) is not None
+                    for name in ("_keep_alive", "_reconstruct", "Error"))
+            and dispatch.get(dict) is getattr(copy, "_deepcopy_dict", object())
+            and dispatch.get(list) is getattr(copy, "_deepcopy_list", object())
+            and dispatch.get(tuple) is getattr(copy, "_deepcopy_tuple", object()))
+
+
+def _exact_view_types(_found: list = []) -> tuple:  # noqa: B006 - process-local lookup cache
+    """Receipt view types and their stock __deepcopy__, once their module is loaded.
+
+    Looked up in sys.modules and never imported here: a view can only exist after its module
+    loaded, and an early import would change the engine's module load order.
+    """
+    if _found:
+        return _found[0]
+    import sys
+
+    module = sys.modules.get("kernel_history_receipts")
+    if module is None:
+        return ((), None)
+    try:
+        views = ((module.ReceiptDict, module.ReceiptList),
+                 module._ReceiptView.__dict__.get("__deepcopy__"))
+    except AttributeError:
+        views = ((), None)
+    _found.append(views)
+    return views
+
+
+def _exact_copy(value: object, memo: dict, depth: int,
+                _atomic: frozenset = frozenset({type(None), bool, int, float, str, bytes}),
+                _limit: int = _exact_max_depth()) -> object:
+    """Fast pass for one node (see the block notes); raises _ExactCopyRefused to refuse.
+
+    Besides the stdlib's results, this also matches its garbage-collector traffic: the same
+    tracked objects are allocated per node (the keep-alive list is created on first use under
+    ``memo[id(memo)]``, the tuple memo re-check and a view's hook lookup are spelled as in
+    the stdlib), so collections, and with them weak caches, run on the same schedule.
+    """
+    cls = type(value)
+    if cls in _atomic:
+        return value
+    key = id(value)
+    found = memo.get(key, memo)
+    if found is not memo:
+        return found
+    if depth >= _limit:
+        raise _ExactCopyRefused
+    depth += 1
+    if cls is dict:
+        result: object = {}
+        memo[key] = result
+        for item_key, item in value.items():  # type: ignore[attr-defined]
+            # copy.deepcopy copies the value before the key; keep that order.
+            if type(item) not in _atomic:
+                item = _exact_copy(item, memo, depth)
+            if type(item_key) not in _atomic:
+                item_key = _exact_copy(item_key, memo, depth)
+            result[item_key] = item  # type: ignore[index]
+    elif cls is list:
+        result = []
+        memo[key] = result
+        append = result.append
+        for item in value:  # type: ignore[attr-defined]
+            append(item if type(item) in _atomic else _exact_copy(item, memo, depth))
+    elif cls is tuple:
+        items = [item if type(item) in _atomic else _exact_copy(item, memo, depth)
+                 for item in value]  # type: ignore[attr-defined]
+        # A cycle through this tuple may have copied it already.
+        try:
+            return memo[key]
+        except KeyError:
+            pass
+        for original, copied in zip(value, items):  # type: ignore[call-overload]
+            if original is not copied:
+                result = tuple(items)
+                break
+        else:
+            return value
+    else:
+        views, stock = _exact_view_types()
+        if cls not in views or stock is None or cls in copy._deepcopy_dispatch:
+            raise _ExactCopyRefused
+        hook = getattr(value, "__deepcopy__", None)
+        if getattr(hook, "__func__", None) is not stock or hook.__self__ is not value:
+            raise _ExactCopyRefused
+        # _ReceiptView.__deepcopy__ is ``copy.deepcopy(self._node, memo)``. The stdlib spends
+        # two extra frames on the view, so it counts as one more level here.
+        result = _exact_copy(value._node, memo, depth + 1)  # type: ignore[attr-defined]
+        if result is value:
+            return result
+    memo[key] = result
+    # The stdlib's keep-alive rule: an original cannot be freed (and its id reused) mid-copy.
+    try:
+        memo[id(memo)].append(value)
+    except KeyError:
+        memo[id(memo)] = [value]
+    return result
+
+
+def _exact_fast_pass(value: object) -> object:
+    """Copy ``value`` with the fast pass, or return ``_ExactCopyRefused`` (the class) to refuse.
+
+    The class can be the marker because the fast pass only ever returns graphs of the node
+    types listed in the block notes, never a class object.
+    """
+    import sys
+
+    # copy.deepcopy spends at most ~4 frames per level (deepcopy, copier, a view's hook or a
+    # 3.11 comprehension) plus a few at the leaves. Only take the fast pass when the stack has
+    # room for that on every tree the pass accepts, so it never finishes a copy that the
+    # stdlib would have stopped with RecursionError.
+    headroom = sys.getrecursionlimit() - 4 * _exact_max_depth() - 64
+    if headroom <= 0:
+        return _ExactCopyRefused
+    try:
+        sys._getframe(headroom)
+    except ValueError:
+        pass  # the stack is shallower than ``headroom`` frames
+    else:
+        return _ExactCopyRefused
+    try:
+        return _exact_copy(value, {}, 0)
+    except (_ExactCopyRefused, RecursionError):
+        return _ExactCopyRefused
+
+
+# The two bodies below are the stdlib's ``copy.deepcopy`` top level, statement for statement
+# (only module-global names are spelled ``copy.<name>``), with
+# the fast pass tried first. They must stay inline: an extra call here would shift the
+# RecursionError point by one frame.
+
+def _exact_deepcopy_classic(x, memo=None, _nil=[],  # noqa: B006 - mirrors copy.deepcopy
+                            _roots=frozenset({dict, list, tuple})):
+    """Drop-in for ``copy.deepcopy`` (CPython 3.12/3.13 stdlib body)."""
+    if memo is None and type(x) in _roots:
+        y = _exact_fast_pass(x)
+        if y is not _ExactCopyRefused:
+            return y
+    d = id(x)
+    if memo is None:
+        memo = {}
+    else:
+        y = memo.get(d, _nil)
+        if y is not _nil:
+            return y
+
+    cls = type(x)
+
+    copier = copy._deepcopy_dispatch.get(cls)
+    if copier is not None:
+        y = copier(x, memo)
+    else:
+        if issubclass(cls, type):
+            y = copy._deepcopy_atomic(x, memo)
+        else:
+            copier = getattr(x, "__deepcopy__", None)
+            if copier is not None:
+                y = copier(memo)
+            else:
+                reductor = copy.dispatch_table.get(cls)
+                if reductor:
+                    rv = reductor(x)
+                else:
+                    reductor = getattr(x, "__reduce_ex__", None)
+                    if reductor is not None:
+                        rv = reductor(4)
+                    else:
+                        reductor = getattr(x, "__reduce__", None)
+                        if reductor:
+                            rv = reductor()
+                        else:
+                            raise copy.Error(
+                                "un(deep)copyable object of type %s" % cls)
+                if isinstance(rv, str):
+                    y = x
+                else:
+                    y = copy._reconstruct(x, memo, *rv)
+
+    # If is its own copy, don't memoize.
+    if y is not x:
+        memo[d] = y
+        copy._keep_alive(x, memo)  # Make sure x lives at least as long as d
+    return y
+
+
+def _exact_deepcopy_atomic_first(x, memo=None, _nil=[],  # noqa: B006 - mirrors copy.deepcopy
+                                 _roots=frozenset({dict, list, tuple})):
+    """Drop-in for ``copy.deepcopy`` (CPython 3.14 stdlib body)."""
+    cls = type(x)
+
+    if cls in copy._atomic_types:
+        return x
+
+    if memo is None and cls in _roots:
+        y = _exact_fast_pass(x)
+        if y is not _ExactCopyRefused:
+            return y
+    d = id(x)
+    if memo is None:
+        memo = {}
+    else:
+        y = memo.get(d, _nil)
+        if y is not _nil:
+            return y
+
+    copier = copy._deepcopy_dispatch.get(cls)
+    if copier is not None:
+        y = copier(x, memo)
+    else:
+        if issubclass(cls, type):
+            y = x  # atomic copy
+        else:
+            copier = getattr(x, "__deepcopy__", None)
+            if copier is not None:
+                y = copier(memo)
+            else:
+                reductor = copy.dispatch_table.get(cls)
+                if reductor:
+                    rv = reductor(x)
+                else:
+                    reductor = getattr(x, "__reduce_ex__", None)
+                    if reductor is not None:
+                        rv = reductor(4)
+                    else:
+                        reductor = getattr(x, "__reduce__", None)
+                        if reductor:
+                            rv = reductor()
+                        else:
+                            raise copy.Error(
+                                "un(deep)copyable object of type %s" % cls)
+                if isinstance(rv, str):
+                    y = x
+                else:
+                    y = copy._reconstruct(x, memo, *rv)
+
+    # If is its own copy, don't memoize.
+    if y is not x:
+        memo[d] = y
+        copy._keep_alive(x, memo)  # Make sure x lives at least as long as d
+    return y
+
+
+def _exact_select() -> Callable[..., object]:
+    if not _exact_dispatch_is_stock():
+        return copy.deepcopy
+    return {"classic": _exact_deepcopy_classic,
+            "atomic_first": _exact_deepcopy_atomic_first}[_exact_stdlib_variant()]
+
+
+exact_deepcopy = _exact_select()
+
+
 MAX_FRAMEFIT_RECEIPT_EVENTS = 4096
 
 
@@ -808,7 +1144,7 @@ def _resolve_journal_blob_value(value: object, journal_path: str | os.PathLike[s
             if (not isinstance(cached, tuple) or len(cached) != 2
                     or cached[0] != expected_size):
                 raise ValueError("journal blob reference size conflicts with verified content")
-            return copy.deepcopy(cached[1])
+            return exact_deepcopy(cached[1])
         if blob_hash in active:
             raise ValueError("journal blob references contain a cycle")
         active.add(blob_hash)
@@ -826,7 +1162,7 @@ def _resolve_journal_blob_value(value: object, journal_path: str | os.PathLike[s
             cache[blob_hash] = (expected_size, resolved)
         finally:
             active.remove(blob_hash)
-        return copy.deepcopy(resolved)
+        return exact_deepcopy(resolved)
     if isinstance(value, Mapping):
         return {
             key: _resolve_journal_blob_value(item, journal_path, cache, active)

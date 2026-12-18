@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from kernel_measurement import exact_deepcopy
 
 
 COUNTEREXAMPLE_TYPE = "ADVISORY/COUNTEREXAMPLE"
@@ -46,7 +47,7 @@ _INVALID_REASONS = frozenset({
 
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
-        return copy.deepcopy(dict(value))
+        return exact_deepcopy(dict(value))
     converter = getattr(value, "to_dict", None)
     if callable(converter):
         try:
@@ -54,14 +55,14 @@ def _mapping(value: object) -> dict[str, object]:
         except (AttributeError, TypeError, ValueError):
             result = None
         if isinstance(result, Mapping):
-            return copy.deepcopy(dict(result))
+            return exact_deepcopy(dict(result))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
             result = dataclasses.asdict(value)
         except (TypeError, ValueError):
             result = None
         if isinstance(result, Mapping):
-            return copy.deepcopy(dict(result))
+            return exact_deepcopy(dict(result))
     return {}
 
 
@@ -71,14 +72,14 @@ def _value(value: object, *names: str, default: object = None) -> object:
         if name in row:
             return row[name]
         if hasattr(value, name):
-            return copy.deepcopy(getattr(value, name))
+            return exact_deepcopy(getattr(value, name))
     return default
 
 
 def _rows(value: object) -> list[dict[str, object]]:
     if isinstance(value, Mapping):
         if _RECEIPT_MARKERS.intersection(value):
-            return [copy.deepcopy(dict(value))]
+            return [exact_deepcopy(dict(value))]
         result: list[dict[str, object]] = []
         for key, child in value.items():
             row = _mapping(child)

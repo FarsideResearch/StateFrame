@@ -35,6 +35,7 @@ from kernel_continuation_menu_authority import EDIT_TOOLS
 import kernel_measurement
 from kernel_measurement import (
     AuditJournal, HostSpanRecorder, JOURNAL_BLOB_THRESHOLD_BYTES, canonical_bytes, digest,
+    exact_deepcopy,
     externalize_journal_fields, startup_pilot_enabled, profile_host_span, profiled_journal_span,
     resolve_journal_blob_refs, host_span_profiles_enabled,
     _runtime_stateframe_mode_snapshot,
@@ -2954,7 +2955,7 @@ class ContinuationJournal(AuditJournal):
                 # record_hash is added after the initial canonical encoding.
                 record_bytes = encoded_size + len(canonical_bytes({
                     "record_hash": record["record_hash"]})) - 1
-                cached_record = copy.deepcopy(record)
+                cached_record = exact_deepcopy(record)
                 self._record_cache.append(cached_record)
                 self._record_cache_sizes.append(record_bytes)
                 self._record_cache_bytes += record_bytes
@@ -3023,6 +3024,8 @@ class ContinuationJournal(AuditJournal):
         failure is journaled as journal_observer_failed right after the append instead.
         """
         try:
+            # Stays on the stdlib copy: tests/test_journal_replay_copy_budget_guard.py and
+            # tests/test_journal_replay_retry_prefix_guard.py count copy.deepcopy calls here.
             observer(copy.deepcopy(record))
         except Exception as error:  # noqa: BLE001 - isolated, then journaled
             error_type, message = type(error).__name__, _observer_failure_message(error)
