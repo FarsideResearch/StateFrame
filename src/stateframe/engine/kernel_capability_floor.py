@@ -63,11 +63,14 @@ def admissible_floor_names(
     import sys
     unit_module = sys.modules.get("kernel_unit_policy")
     unit_policy = unit_module.active() if unit_module is not None else None
-    allowed = {
-        name for name in CAPABILITY_NAMES
-        if name in available and (unit_policy is None or name in unit_policy.allowed_tools)
-        and (admissible is None or _safe_admission(admissible, name))
-    }
+    # One admission pass: the green-lock reconciliation runs once, not per tool.
+    from kernel_greenlock_menu_authority import decision_batch
+    with decision_batch():
+        allowed = {
+            name for name in CAPABILITY_NAMES
+            if name in available and (unit_policy is None or name in unit_policy.allowed_tools)
+            and (admissible is None or _safe_admission(admissible, name))
+        }
     return tuple(name for group in CAPABILITY_GROUPS for name in group if name in allowed)
 
 

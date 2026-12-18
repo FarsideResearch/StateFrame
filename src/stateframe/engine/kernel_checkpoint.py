@@ -25,6 +25,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import contextvars
+import copy
 import fcntl
 import hashlib
 import io
@@ -579,6 +580,76 @@ def _check_registered_secrets(
     if scanner.feed(data) or (final and scanner.finish()):
         raise failure_type(_SECRET_CHECKPOINT_ERROR)
     return scanner
+
+
+def _secret_scan_identity() -> tuple:
+    """Every input of a registered-secret verdict other than the scanned bytes.
+
+    The secret list is compared by content rather than by ``_SECRET_GENERATION``, so a list that is
+    replaced or edited in place without a generation bump still invalidates remembered verdicts.
+    """
+    return (tuple(_SECRETS), _SECRET_JSON_MAX_DEPTH, _check_registered_secrets, SecretScanner)
+
+
+# Clean path-text verdicts under one scan identity. Each save scans the text of every live path
+# (and symlink target) once or twice; those strings rarely change and the verdict is a pure
+# function of the bytes and the scan identity. Only clean verdicts are kept, so a refusal is always
+# recomputed and raised by the shared guard. The (identity, set) pair is replaced, never relabelled,
+# so a thread still holding the old pair cannot file a verdict under a newer identity. A forked
+# writer inherits a copy, which the same identity check keeps exact.
+_PATH_SCAN_LIMIT = 1 << 19  # entries
+_PATH_SCAN_BYTES = 32 << 20  # sum of remembered key bytes; bounds very long paths
+_PATH_SCAN_EVICT_FRACTION = 8  # on overflow drop the oldest 1/8 in one batch (amortized)
+
+
+class _CleanPathMemo(dict):
+    """Insertion-ordered set of clean path bytes (values unused) that tracks its key bytes."""
+
+    __slots__ = ("nbytes",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nbytes = 0
+
+    def remember(self, data: bytes) -> None:
+        """Add one clean verdict, evicting the oldest entries to stay inside both budgets."""
+        size = len(data)
+        if size > _PATH_SCAN_BYTES or data in self:
+            return
+        try:
+            if len(self) >= _PATH_SCAN_LIMIT or self.nbytes + size > _PATH_SCAN_BYTES:
+                drop = max(1, len(self) // _PATH_SCAN_EVICT_FRACTION)
+                while self and (drop > 0 or len(self) >= _PATH_SCAN_LIMIT
+                                or self.nbytes + size > _PATH_SCAN_BYTES):
+                    oldest = next(iter(self))
+                    del self[oldest]
+                    self.nbytes -= len(oldest)
+                    drop -= 1
+            self[data] = None
+            self.nbytes += size
+        except (KeyError, RuntimeError):
+            # A concurrent caller mutated the memo mid-eviction. It is only a cache: start over.
+            self.clear()
+            self.nbytes = 0
+
+
+_PATH_SCAN_CLEAN: tuple[tuple, _CleanPathMemo] = ((), _CleanPathMemo())
+
+
+def _check_path_secrets(path: str | bytes | os.PathLike) -> None:
+    """The shared guard over ``os.fsencode(path)`` (path-text refusal type), remembered."""
+    global _PATH_SCAN_CLEAN
+    data = os.fsencode(path)
+    identity = _secret_scan_identity()
+    memo = _PATH_SCAN_CLEAN
+    if memo[0] != identity:
+        memo = (identity, _CleanPathMemo())
+        _PATH_SCAN_CLEAN = memo
+    elif data in memo[1]:
+        return
+    _check_registered_secrets(data, failure_type=_StateFileSecretError)
+    if _secret_scan_identity() == identity:  # inputs unchanged while scanning
+        memo[1].remember(data)
 
 
 def _valid_home_identity(value: object) -> bool:
@@ -2551,7 +2622,7 @@ def _capture_snapshot_file(
         new_pool_files: list[Path] | None = None, prefer_clone: bool = False,
 ) -> tuple[tuple[int, str], bool]:
     """Capture and scan a private file before atomically publishing it to a snapshot."""
-    _check_registered_secrets(os.fsencode(source), failure_type=_StateFileSecretError)
+    _check_path_secrets(source)
     try:
         source_info = os.lstat(source)
     except OSError as error:
@@ -2803,10 +2874,10 @@ def _snapshot_home_exclusions(run_dir: Path) -> tuple[Path | None, Path | None, 
 def _snapshot_path_excluded(path: Path, home: Path | None, home_subtree: Path | None,
                             excluded: set[Path], is_symlink: bool | None = None) -> bool:
     """True when ``path`` is inside the home boundary; ``is_symlink`` lets a scandir caller skip the lstat."""
-    _check_registered_secrets(os.fsencode(path), failure_type=_StateFileSecretError)
+    _check_path_secrets(path)
     linked = path.is_symlink() if is_symlink is None else is_symlink
     if linked:
-        _check_registered_secrets(os.fsencode(os.readlink(path)), failure_type=_StateFileSecretError)
+        _check_path_secrets(os.readlink(path))
     absolute = Path(os.path.abspath(path))
     if absolute in excluded:
         return True
@@ -2818,8 +2889,8 @@ def _snapshot_path_excluded(path: Path, home: Path | None, home_subtree: Path | 
 def _capture_snapshot_symlink(source: Path, target: Path, home: Path | None) -> None:
     """Validate the captured link text, then publish those same bytes without rereading the source."""
     link = os.readlink(source)
-    _check_registered_secrets(os.fsencode(source), failure_type=_StateFileSecretError)
-    _check_registered_secrets(os.fsencode(link), failure_type=_StateFileSecretError)
+    _check_path_secrets(source)
+    _check_path_secrets(link)
     if home is not None and _path_within(_real_path(source.parent / link), home):
         raise CheckpointError("STATEFRAME_HOME_IDENTITY_CHANGED")
     os.symlink(link, target)
@@ -2848,6 +2919,63 @@ def _is_blob_store(relative: str) -> bool:
 
 def _is_pooled(relative: str) -> bool:
     return relative in POOLED_DIRS or _is_blob_store(relative)
+
+
+# Audit-journal scanner state carried from one checkpoint to the next, keyed by the journal's
+# absolute path: (scan identity, st_dev, st_ino, scanned length, sha256 of the scanned bytes,
+# scanner before its EOF flush). It is resumed only when the open journal is the same inode, the
+# committed prefix ends exactly at the scanned length, the scan identity is unchanged and the live
+# prefix re-hashes to the recorded digest. The scanner then holds the state a full rescan of that
+# prefix would rebuild, because its verdicts do not depend on where reads split the stream. Any
+# other case rescans the whole prefix as before. Hashing is several times cheaper than scanning.
+_JOURNAL_SCAN_LIMIT = 64
+_JOURNAL_SCAN_STATE: dict[str, tuple] = {}
+
+
+def _read_journal_prefix(stream, relative: str, length: int, consume: Callable[[bytes], object]) -> None:
+    remaining = length
+    while remaining:
+        block = stream.read(min(1 << 20, remaining))
+        if not block:
+            raise CheckpointError(f"audit journal {relative} shrank during snapshot")
+        remaining -= len(block)
+        consume(block)
+
+
+def _journal_prefix_scanner(stream, relative: str, covered: int, key: str, identity: tuple):
+    """Scanner state after ``[0, covered)`` and the sha256 of those bytes; leaves ``stream`` at ``covered``."""
+    scanned = hashlib.sha256()
+    saved = _JOURNAL_SCAN_STATE.get(key)
+    if saved is not None and covered:
+        saved_identity, device, inode, length, digest, scanner = saved
+        info = os.fstat(stream.fileno())
+        if (length == covered and (info.st_dev, info.st_ino) == (device, inode)
+                and saved_identity == identity):
+            _read_journal_prefix(stream, relative, covered, scanned.update)
+            if scanned.digest() == digest:
+                return copy.deepcopy(scanner), scanned
+            stream.seek(0)
+            scanned = hashlib.sha256()
+    tail = None
+
+    def feed(block: bytes) -> None:
+        nonlocal tail
+        tail = _check_registered_secrets(block, tail, final=False)
+        scanned.update(block)
+
+    # Rebuild decoder state from the complete committed prefix.
+    # No finite raw overlap covers arbitrarily expanded escapes.
+    _read_journal_prefix(stream, relative, covered, feed)
+    return tail, scanned
+
+
+def _remember_journal_scan(key: str, entry: tuple) -> None:
+    _JOURNAL_SCAN_STATE.pop(key, None)
+    excess = len(_JOURNAL_SCAN_STATE) - _JOURNAL_SCAN_LIMIT + 1
+    if excess > 0:
+        for stale in list(_JOURNAL_SCAN_STATE)[:excess]:
+            _JOURNAL_SCAN_STATE.pop(stale, None)
+    _JOURNAL_SCAN_STATE[key] = entry
 
 
 def _snapshot_appended_file(source: Path, target: Path, relative: str, root: Path,
@@ -2880,21 +3008,17 @@ def _snapshot_appended_file(source: Path, target: Path, relative: str, root: Pat
         raw_digest, stored_digest = hashlib.sha256(), hashlib.sha256()
         compressor = zlib.compressobj(1)
         secret_tail = None
+        scan_key = os.path.abspath(source)
+        scanned = resume = None
         temporary_created = False
         try:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             temporary_created = True
             with os.fdopen(descriptor, "wb") as output, source.open("rb") as source_stream:
                 if _SECRETS:
-                    # Rebuild decoder state from the complete committed prefix.
-                    # No finite raw overlap covers arbitrarily expanded escapes.
-                    prefix_remaining = covered
-                    while prefix_remaining:
-                        prefix = source_stream.read(min(1 << 20, prefix_remaining))
-                        if not prefix:
-                            raise CheckpointError(f"audit journal {relative} shrank during snapshot")
-                        prefix_remaining -= len(prefix)
-                        secret_tail = _check_registered_secrets(prefix, secret_tail, final=False)
+                    identity = _secret_scan_identity()
+                    secret_tail, scanned = _journal_prefix_scanner(
+                        source_stream, relative, covered, scan_key, identity)
                 else:
                     source_stream.seek(covered)
                 remaining = size - covered
@@ -2905,10 +3029,19 @@ def _snapshot_appended_file(source: Path, target: Path, relative: str, root: Pat
                     remaining -= len(block)
                     secret_tail = _check_registered_secrets(
                         block, secret_tail, final=False)
+                    if scanned is not None:
+                        scanned.update(block)
                     raw_digest.update(block)
                     encoded = compressor.compress(block)
                     output.write(encoded)
                     stored_digest.update(encoded)
+                if (scanned is not None and isinstance(secret_tail, SecretScanner)
+                        and secret_tail.secrets == identity[0]
+                        and _secret_scan_identity() == identity):
+                    # Kept before the EOF flush below, which a later append must not see.
+                    info = os.fstat(source_stream.fileno())
+                    resume = (identity, info.st_dev, info.st_ino, size, scanned.digest(),
+                              copy.deepcopy(secret_tail))
                 _check_registered_secrets(b"", secret_tail)
                 encoded = compressor.flush()
                 output.write(encoded)
@@ -2924,6 +3057,8 @@ def _snapshot_appended_file(source: Path, target: Path, relative: str, root: Pat
                 except OSError:
                     pass
             raise
+        if resume is not None:
+            _remember_journal_scan(scan_key, resume)
         rows.append([name, covered, size, raw_digest.hexdigest(), stored_digest.hexdigest()])
     target.touch()
     shutil.copystat(source, target)
@@ -3055,7 +3190,7 @@ def _live_digest(path: Path, info: os.stat_result) -> tuple[int, str]:
     A digest is reused only for the exact stat tuple it was computed from, under the current secret
     generation, so an unchanged file costs no read and no lstat.
     """
-    _check_registered_secrets(os.fsencode(path), failure_type=_StateFileSecretError)
+    _check_path_secrets(path)
     generation = _SECRET_GENERATION
     key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, generation)
     cached = _DIGEST_MEMO.get(key)
@@ -3259,7 +3394,7 @@ def _copy_tree(source: Path, target: Path, previous: Path | None,
         if _snapshot_path_excluded(source, home, home_subtree, excluded):
             return counts
     else:
-        _check_registered_secrets(os.fsencode(source), failure_type=_StateFileSecretError)
+        _check_path_secrets(source)
     while pending:
         rel = pending.pop()
         directory = os.path.join(src_root, rel) if rel else src_root
@@ -4672,6 +4807,33 @@ def _checkpoints(root: Path) -> list[Path]:
     return [row[-1] for row in sorted(found)]
 
 
+# Integer ``seq`` of each recently read meta, kept beside that meta's exact text. Metas carry
+# per-file maps (megabytes for a large environment) and are re-read on every save only to find the
+# highest sequence number; comparing the text costs a small fraction of parsing it again. Saves
+# retain KEEP (default 2) checkpoints plus the new one, so a few entries cover the live set.
+_META_SEQ_LIMIT = 4
+_META_SEQ_MAX_TEXT = 64 << 20
+_META_SEQ_MEMO: dict[str, tuple[str, int]] = {}
+
+
+def _meta_seq(path: Path) -> object:
+    """``json.loads(path.read_text()).get("seq")``, reusing the parse while the text is identical."""
+    text = path.read_text()
+    key = os.fspath(path)
+    cached = _META_SEQ_MEMO.get(key)
+    if cached is not None and cached[0] == text:
+        return cached[1]
+    seq = json.loads(text).get("seq")
+    _META_SEQ_MEMO.pop(key, None)
+    if type(seq) is int and len(text) <= _META_SEQ_MAX_TEXT:
+        excess = len(_META_SEQ_MEMO) - _META_SEQ_LIMIT + 1
+        if excess > 0:
+            for stale in list(_META_SEQ_MEMO)[:excess]:
+                _META_SEQ_MEMO.pop(stale, None)
+        _META_SEQ_MEMO[key] = (text, seq)
+    return seq
+
+
 def _next_seq(root: Path) -> int:
     """One more than the highest save sequence number among this run's checkpoints."""
     if _atomic_checkpoints() and root.is_dir():
@@ -4691,7 +4853,7 @@ def _next_seq(root: Path) -> int:
     for path in root.iterdir() if root.is_dir() else ():
         if path.is_dir() and not path.name.startswith(".") and (path / META_FILE).is_file():
             try:
-                seq = json.loads((path / META_FILE).read_text()).get("seq")
+                seq = _meta_seq(path / META_FILE)
             except (OSError, ValueError):
                 continue
             if type(seq) is int:

@@ -94,6 +94,87 @@ FALLBACK_SAFETY_MARGIN = 0.10
 FALLBACK_MAX_TOKENS_PER_WIRE_BYTE = 2
 
 
+# Character classes for the density scan. Patterns compile once; the scan runs in C
+# (bytes.translate and re over an ASCII projection) instead of a per-character Python loop.
+_DENSITY_LONG_RUN = re.compile(rb"[A-Za-z0-9+/=]{32,}")
+_DENSITY_ALPHA = re.compile(rb"[A-Za-z]")
+_DENSITY_DIGIT = re.compile(rb"[0-9]")
+_DENSITY_LONG_LETTER_RUN = re.compile(rb"[A-Za-z]{3,}")
+_DENSITY_NON_ASCII_RUN = re.compile("[^\x00-\x7f]+")
+_DENSITY_SPACE = re.compile(r"\s+")
+_DENSITY_LETTERS = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_DENSITY_DIGITS = b"0123456789"
+# ASCII characters for which str.isspace() is true.
+_DENSITY_ASCII_SPACE = b" \t\n\x0b\x0c\r\x1c\x1d\x1e\x1f"
+_DENSITY_MEMO_SLOTS = 8
+_DENSITY_MEMO: dict[str, int] = {}
+_DENSITY_MEMO_LOCK = threading.Lock()
+
+
+def _density_weighted(content: str) -> int:
+    """Weighted character total (before the /100 ceiling), memoized on the text itself.
+
+    The same projected request text is scanned several times per turn. The memo is keyed on
+    the full text, so it cannot go stale; it holds a few entries and stores only an int.
+    """
+    with _DENSITY_MEMO_LOCK:
+        cached = _DENSITY_MEMO.get(content)
+    if cached is not None:
+        return cached
+    weighted = _density_weighted_uncached(content)
+    with _DENSITY_MEMO_LOCK:
+        if len(_DENSITY_MEMO) >= _DENSITY_MEMO_SLOTS:
+            _DENSITY_MEMO.pop(next(iter(_DENSITY_MEMO)))
+        _DENSITY_MEMO[content] = weighted
+    return weighted
+
+
+def _density_weighted_uncached(content: str) -> int:
+    """Same integer as the original per-character state machine, computed by class counts.
+
+    Maximal runs of ASCII [A-Za-z0-9+/=] that are 32+ long and hold both a letter and a digit
+    weigh 95 per character. Every other character weighs on its own: ASCII letters 100 (maximal
+    letter runs of 1-2) or 15 (3+), ASCII digits 115, "+/=" and other ASCII 70, whitespace
+    (any Unicode, str.isspace) 5, remaining non-ASCII 100.
+    """
+    weighted = 0
+    non_ascii_total = 0
+    if content.isascii():
+        text = content.encode("ascii")
+    else:
+        chunks = _DENSITY_NON_ASCII_RUN.findall(content)
+        non_ascii_total = sum(map(len, chunks))
+        non_ascii_space = sum(len(chunk) - len(_DENSITY_SPACE.sub("", chunk)) for chunk in chunks)
+        weighted += 5 * non_ascii_space + 100 * (non_ascii_total - non_ascii_space)
+        # Every non-ASCII character becomes "?": a non-run character that splits runs as the
+        # original does, and is subtracted from the "other ASCII" count below.
+        text = content.encode("ascii", "replace")
+    if len(text) >= 32:
+        long_total = 0
+        pieces = []
+        last = 0
+        for match in _DENSITY_LONG_RUN.finditer(text):
+            run = match.group()
+            if _DENSITY_DIGIT.search(run) and _DENSITY_ALPHA.search(run):
+                long_total += len(run)
+                pieces.append(text[last:match.start()])
+                last = match.end()
+        if long_total:
+            # Matched runs are maximal, so removing them cannot merge neighbouring runs.
+            pieces.append(text[last:])
+            text = b"".join(pieces)
+            weighted += 95 * long_total
+    size = len(text)
+    letters = size - len(text.translate(None, _DENSITY_LETTERS))
+    digits = size - len(text.translate(None, _DENSITY_DIGITS))
+    spaces = size - len(text.translate(None, _DENSITY_ASCII_SPACE))
+    long_letters = size - len(_DENSITY_LONG_LETTER_RUN.sub(b"", text))
+    weighted += 15 * long_letters + 100 * (letters - long_letters) + 115 * digits + 5 * spaces
+    # "+/=" and other ASCII symbols both weigh 70 as single characters.
+    ascii_other = size - letters - digits - spaces - non_ascii_total
+    return weighted + 70 * ascii_other
+
+
 def _density_floor_tokens(body: Mapping[str, object], template_reserve: int) -> int:
     """Estimate dense decoded prompt content with conservative class weights.
 
@@ -109,44 +190,7 @@ def _density_floor_tokens(body: Mapping[str, object], template_reserve: int) -> 
     This is a conservative estimate on those vocabularies, not a tokenizer
     theorem for arbitrary future vocabularies.
     """
-    content = _tokenization_content(body)
-    weighted = 0
-    index = 0
-    length = len(content)
-    while index < length:
-        char = content[index]
-        if char.isascii() and (char.isalnum() or char in "+/="):
-            end = index + 1
-            while end < length and content[end].isascii() and (
-                    content[end].isalnum() or content[end] in "+/="):
-                end += 1
-            run = content[index:end]
-            if (len(run) >= 32 and any(c.isdigit() for c in run)
-                    and any(c.isalpha() for c in run)):
-                weighted += 95 * len(run)
-            else:
-                cursor = index
-                while cursor < end:
-                    first = content[cursor]
-                    if first.isalpha():
-                        stop = cursor + 1
-                        while stop < end and content[stop].isascii() and content[stop].isalpha():
-                            stop += 1
-                        weighted += (100 if stop - cursor <= 2 else 15) * (stop - cursor)
-                    elif first.isdigit():
-                        stop = cursor + 1
-                        while stop < end and content[stop].isascii() and content[stop].isdigit():
-                            stop += 1
-                        weighted += 115 * (stop - cursor)
-                    else:
-                        stop = cursor + 1
-                        weighted += 70
-                    cursor = stop
-            index = end
-        else:
-            weighted += 5 if char.isspace() else (70 if char.isascii() else 100)
-            index += 1
-    return (weighted + 99) // 100 + template_reserve
+    return (_density_weighted(_tokenization_content(body)) + 99) // 100 + template_reserve
 
 
 _TOKENIZER_URL_ENV = (

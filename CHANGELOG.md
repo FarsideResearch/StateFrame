@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.38 (2026-12-18)
+
+- Shell calls on large workspaces take less engine time. A call reads each workspace file once per pass instead of up to four times, and skips the final re-read of a file whose metadata is unchanged and that last changed more than 2 seconds earlier. In a review measurement with 20,000 files, a shell call that changed nothing took 0.90 s instead of 1.52 s.
+- The first run with a large test environment starts sooner. The environment seed is synced to disk from a small pool of threads instead of one file at a time, and goes back to one at a time when threads or file descriptors run short. With a 7,490-file test environment, building and cloning the seed took 2.1 s instead of 6.8 s, and the first model request went out at 12.0 s instead of 18.6 s.
+- Request building, checkpoints, tool admission and post-edit analysis repeat less work within a turn. Request bytes, journals, checkpoints and switches are unchanged. In a 40-turn scripted comparison every request body matched 0.12.36 byte for byte.
+
 ## 0.12.37 (2026-12-17)
 
 - **Write behavior changed.** On new runs, `--apply-changes`, `--in-place`, saved `apply_changes = true` and SDK `in_place=True` now include a retained result at an eligible early stop. StateFrame rechecks the exact files and verifies the original tree before writing. The run remains incomplete and exits with status 1. Use `--on-incomplete review` or `on_incomplete = "review"` for the previous behavior. Runs without write permission remain review-only. Resume keeps the original permission.

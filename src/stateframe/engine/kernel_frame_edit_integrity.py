@@ -14,6 +14,8 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 
+import kernel_parse_cache as _parse_cache
+
 
 MODE_ENV = "STATEFRAME_FRAME_EDIT_INTEGRITY"
 _VALID_MODES = {"off", "on"}
@@ -92,7 +94,7 @@ def _decorator_name(decorator: ast.AST) -> str:
 def duplicate_decorator_findings(source: str, *, file: str = "") -> list[dict[str, object]]:
     """Return deterministic structural findings for repeated decorators."""
     try:
-        tree = ast.parse(source)
+        tree = _parse_cache.parse(source)  # shared read-only tree
     except (SyntaxError, TypeError, ValueError):
         return []
     findings: list[dict[str, object]] = []

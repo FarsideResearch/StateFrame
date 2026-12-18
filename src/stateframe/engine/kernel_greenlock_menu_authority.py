@@ -29,11 +29,13 @@ switch off nothing here runs and the legacy paths are byte-identical.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import json
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from kernel_bounded_locate_code import OBSERVATION_TOOLS
@@ -66,6 +68,126 @@ def mode() -> str:
     if value not in {"off", "on"}:
         raise ValueError(f"{MODE_ENV} must be off or on")
     return value
+
+
+# --------------------------------------------------------------------------
+# Decision batch: one lock reconciliation per read-only admission pass
+# --------------------------------------------------------------------------
+
+# A menu or capability-floor pass asks the same live state about many tools in
+# a row.  The capability floor's admission check runs ``refresh`` (coherence
+# evidence fingerprint + ``lock.sync``) once PER TOOL, and every ``decide``
+# re-reads the continuation's per-step allow set, although nothing between
+# those calls changes either input.  Inside a batch the first result is reused
+# for the rest of the pass.  A batch only spans loops whose bodies are
+# menu/admission reads (``refresh`` + ``decide(for_menu=True)``) and never
+# outlives its pass, so the next pass reconciles the live state again.  The
+# context variable keeps batches private to one thread / context.
+#
+# Sharing rule: only a read that was observably PURE is shared.  A read that
+# raised, appended a journal row (e.g. ``host_obligation_evidence_failure``
+# when the binding or a receipt is unreadable, ``green_lock_engaged``), changed
+# a lock field (counters, refusal state, deferred/fallback revision), or rebound
+# or resized a runtime field is never stored, so the next caller in the pass
+# runs it again and produces exactly the rows and state changes the unbatched
+# code produces.  A read whose before/after state cannot be observed (journal
+# without an append sequence, objects without ``__dict__``) is never shared.
+# Host profiling spans are the one record that still drops: they count work,
+# and skipping repeated work is the point.
+_DECISION_BATCH: contextvars.ContextVar[dict[object, tuple] | None] = contextvars.ContextVar(
+    "greenlock_decision_batch", default=None)
+
+
+@contextmanager
+def decision_batch() -> Iterator[None]:
+    """Share ``refresh`` and the continuation allow set across one read-only pass.
+
+    A nested batch starts empty, and the enclosing batch is emptied when the
+    inner one closes, so nothing computed before nested work is reused after it.
+    """
+    outer = _DECISION_BATCH.get()
+    own: dict[object, tuple] = {}
+    token = _DECISION_BATCH.set(own)
+    try:
+        yield
+    finally:
+        _DECISION_BATCH.reset(token)
+        own.clear()
+        if outer is not None:
+            outer.clear()
+
+
+_BUILTIN_CONTAINERS = (dict, list, set, bytearray)
+
+
+def _attribute_bindings(obj: object) -> tuple | None:
+    """Each attribute's bound object (by identity) and builtin-container size."""
+    try:
+        return tuple((name, value, len(value) if type(value) in _BUILTIN_CONTAINERS else -1)
+                     for name, value in tuple(vars(obj).items()))
+    except (TypeError, RuntimeError):
+        return None
+
+
+def _attribute_values(obj: object) -> tuple | None:
+    """Each attribute's value, with builtin containers copied one level."""
+    try:
+        return tuple((name, value, value.copy() if type(value) in _BUILTIN_CONTAINERS else None)
+                     for name, value in tuple(vars(obj).items()) if name != "runtime")
+    except (TypeError, RuntimeError):
+        return None
+
+
+def _same(left: object, right: object) -> bool:
+    if left is right:
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def _effect_mark(runtime: object, lock: object | None = None) -> tuple | None:
+    """What a batched read could observably change; ``None`` when it cannot be observed.
+
+    The journal's append sequence (``AuditJournal`` / ``ContinuationJournal``
+    keep an integer ``_sequence``), the runtime's attribute bindings and the
+    lock's attribute values.  Compared with :func:`_unchanged`.
+    """
+    journal = getattr(runtime, "journal", None)
+    sequence = None
+    if journal is not None:
+        sequence = getattr(journal, "_sequence", None)
+        if type(sequence) is not int:
+            return None
+    runtime_fields = _attribute_bindings(runtime)
+    if runtime_fields is None:
+        return None
+    lock_fields = None
+    if lock is not None:
+        lock_fields = _attribute_values(lock)
+        if lock_fields is None:
+            return None
+    return (journal, sequence, runtime_fields, lock_fields)
+
+
+def _unchanged(before: tuple | None, after: tuple | None) -> bool:
+    """True only when both marks are known and nothing observable changed."""
+    if before is None or after is None:
+        return False
+    if before[0] is not after[0] or before[1] != after[1]:
+        return False
+    if len(before[2]) != len(after[2]) or any(
+            a[0] != b[0] or a[1] is not b[1] or a[2] != b[2]
+            for a, b in zip(before[2], after[2])):
+        return False
+    if (before[3] is None) != (after[3] is None):
+        return False
+    if before[3] is not None and (len(before[3]) != len(after[3]) or any(
+            a[0] != b[0] or not _same(a[1], b[1]) or not _same(a[2], b[2])
+            for a, b in zip(before[3], after[3]))):
+        return False
+    return True
 
 
 def enabled(runtime: object | None = None) -> bool:
@@ -280,10 +402,9 @@ def _intersect_continuation(lock: object, decision: Decision, *, requested_actio
     if continuation is None:
         return decision
     from kernel_continuation_menu_authority import enabled as continuation_mode_enabled
-    from kernel_continuation_menu_authority import per_step_allow_set
     if not continuation_mode_enabled(runtime):
         return decision
-    allowed = per_step_allow_set(runtime)
+    allowed = _per_step_allow_set(runtime, continuation)
     _continuation_projection_event(runtime, allowed)
     if _norm(decision.action) in OBSERVATION_TOOLS:
         return decision
@@ -298,6 +419,23 @@ def _intersect_continuation(lock: object, decision: Decision, *, requested_actio
     _continuation_acted_event(runtime, requested, allowed)
     return Decision(decision.action, False, "continuation_gate",
                     decision.witness, decision.evidence)
+
+
+def _per_step_allow_set(runtime: object, continuation: object) -> frozenset[str] | None:
+    """The continuation allow set, read once per :func:`decision_batch` (immutable value)."""
+    from kernel_continuation_menu_authority import per_step_allow_set
+    batch = _DECISION_BATCH.get()
+    if batch is None:
+        return per_step_allow_set(runtime)
+    key = ("per_step_allow_set", id(runtime))
+    hit = batch.get(key)
+    if hit is not None and hit[0] is runtime and hit[1] is continuation:
+        return hit[2]
+    before = _effect_mark(runtime)
+    allowed = per_step_allow_set(runtime)
+    if _unchanged(before, _effect_mark(runtime)):
+        batch[key] = (runtime, continuation, allowed)
+    return allowed
 
 
 def _continuation_acted_event(runtime: object, requested: str, allowed: object) -> None:
@@ -550,8 +688,31 @@ def refresh(lock: object) -> bool:
 
     This is the same reconciliation the legacy gate performed at dispatch
     (coherence evidence reset, then ``sync``).  Menu and dispatch call it the
-    same way, so both decide over identical state.
+    same way, so both decide over identical state.  Inside a
+    :func:`decision_batch` a reconciliation is reused for the rest of the pass
+    only when it was pure: it returned normally, appended no journal row,
+    changed no lock field and rebound/resized no runtime field.  Anything else
+    (an error, a failure row such as ``host_obligation_evidence_failure``, an
+    engage/defer row, a counter or refusal-state change, or state that cannot
+    be observed) is not stored, so the next caller reconciles again and every
+    row and state change happens exactly as often as without a batch.
     """
+    batch = _DECISION_BATCH.get()
+    if batch is None:
+        return _refresh_now(lock)
+    key = ("refresh", id(lock))
+    hit = batch.get(key)
+    if hit is not None and hit[0] is lock:
+        return hit[1]
+    runtime = getattr(lock, "runtime", None)
+    before = _effect_mark(runtime, lock)
+    engaged = _refresh_now(lock)
+    if _unchanged(before, _effect_mark(runtime, lock)):
+        batch[key] = (lock, engaged)
+    return engaged
+
+
+def _refresh_now(lock: object) -> bool:
     if _coherence(lock):
         from kernel_green_menu_open_obligation import reset_override_state_if_evidence_changed
         reset_override_state_if_evidence_changed(lock, runtime=lock.runtime)
@@ -870,11 +1031,18 @@ def constrain_repair_paths(offered: Sequence[dict], decisions: Mapping[str, Deci
 def _decisions_for_names(lock: object, names: Iterable[str]) -> dict[str, Decision]:
     result: dict[str, Decision] = {}
     from kernel_v30_token_contracts import verification_menu_arguments
-    for name in names:
-        if name and name not in result:
-            arguments = verification_menu_arguments(lock.runtime) if canonical_action(name) in VERIFY_ACTIONS else {}
-            result[name] = decide(lock, name, arguments, for_menu=True)
+    with decision_batch():
+        for name in names:
+            if name and name not in result:
+                arguments = verification_menu_arguments(lock.runtime) if canonical_action(name) in VERIFY_ACTIONS else {}
+                result[name] = decide(lock, name, arguments, for_menu=True)
     return result
+
+
+def _permitted_any(lock: object, surface: Sequence[Mapping[str, object]]) -> bool:
+    """``any`` tool of ``surface`` passes :func:`_permitted_on_surface` (one batch)."""
+    with decision_batch():
+        return any(_permitted_on_surface(lock, _name(tool)) for tool in surface)
 
 
 def menu_decisions(lock: object, surface: Sequence[Mapping[str, object]]) -> dict[str, Decision]:
@@ -916,7 +1084,9 @@ def project_request_menu(runtime: object, selected: Sequence[dict],
     upstream = None
     if not engaged:
         upstream_names = {canonical_action(_name(tool)) for tool in selected if _name(tool)}
-        lock_allowed = {name for name in upstream_names if name and _permitted_on_surface(lock, name)}
+        with decision_batch():
+            lock_allowed = {name for name in upstream_names
+                            if name and _permitted_on_surface(lock, name)}
         # An upstream shape with nothing the lock permits would strand the
         # model; then the lock's own allow-set is the menu (recovery).
         upstream = frozenset(upstream_names) if lock_allowed else None
@@ -963,7 +1133,7 @@ def project_request_menu(runtime: object, selected: Sequence[dict],
         decisions = menu_decisions(lock, surface)
         offered = [tool for tool in surface if decisions[_name(tool)].allowed]
         names = [_name(tool) for tool in offered]
-    if not offered and not any(_permitted_on_surface(lock, _name(tool)) for tool in surface):
+    if not offered and not _permitted_any(lock, surface):
         # Q23 NO_RED_TERMINAL: a non-green empty menu is recoverable; offer the
         # lock-level allow-set instead of creating a terminal outcome.
         from kernel_greenlock_terminal_fixes import reopen_empty_menu
@@ -979,7 +1149,7 @@ def project_request_menu(runtime: object, selected: Sequence[dict],
         if reopened:
             offered = reopened
             names = [_name(tool) for tool in offered]
-    if not offered and not any(_permitted_on_surface(lock, _name(tool)) for tool in surface):
+    if not offered and not _permitted_any(lock, surface):
         # Terminal only when decide() over the FULL surface permits nothing.
         setattr(runtime, "_greenlock_menu_authority_empty", {
             "engaged": engaged,
@@ -1506,7 +1676,8 @@ def dispatch_mutation(lock: object, path: object, *, action_kind: str = "edit") 
 
 __all__ = [
     "Decision", "EDIT_ACTIONS", "EMPTY_EVENT", "EMPTY_OUTCOME", "EMPTY_OVERFLOW_KIND",
-    "MENU_EVENT", "MODE_ENV", "applies", "decide", "dispatch_action", "dispatch_mutation",
+    "MENU_EVENT", "MODE_ENV", "applies", "decide", "decision_batch", "dispatch_action",
+    "dispatch_mutation",
     "empty_menu_outcome", "enabled", "menu_decisions", "mode", "project_request_menu", "refresh",
     "finalize_wire_menu_authority",
 ]

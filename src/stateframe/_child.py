@@ -14,6 +14,7 @@ The API key is read from the environment variable named in the spec and is never
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -1312,6 +1313,61 @@ def install_repo_context(rr, parent: Path, *, shared_snapshot: Path | None = Non
     rr._materialize_public_tests = materialize
 
 
+# pathlib's is_symlink/is_file treat these errors as "no such entry"; any other error is decided by
+# pathlib itself so the capture raises or skips exactly as the Path-based walk did on this Python.
+_CAPTURE_MISSING_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+
+
+def _capture_prefix(root: Path) -> str:
+    """String prefix that joins a clean relative name exactly like ``str(root / name)``."""
+    text = str(root)
+    if text == ".":
+        return ""
+    return text if text.endswith("/") else text + "/"
+
+
+def _capture_entries(root: Path) -> list[str]:
+    """Relative names of ``sorted(root.rglob("*"))`` outside CAPTURE_SKIP_PARTS, in the same order.
+
+    One scandir walk with plain strings: pathlib's glob does the same traversal (directories it cannot
+    list are skipped, symlinked directories are not entered) but builds a Path object per entry.
+    """
+    names: list[str] = []
+    pending = [("", str(root))]
+    while pending:
+        relative_dir, directory = pending.pop()
+        try:
+            with os.scandir(directory) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name in CAPTURE_SKIP_PARTS:
+                continue
+            relative = relative_dir + entry.name
+            names.append(relative)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((relative + "/", entry.path))
+            except OSError:
+                pass
+    # PurePosixPath orders by its "/"-separated parts.
+    names.sort(key=lambda name: name.split("/"))
+    return names
+
+
+def _capture_regular_file(full: str, root: Path, name: str) -> bool:
+    """``not path.is_symlink() and path.is_file()`` for a name found by the walk, with one lstat."""
+    try:
+        info = os.lstat(full)
+    except OSError as error:
+        if error.errno in _CAPTURE_MISSING_ERRNOS:
+            return False
+        path = root / name
+        return not path.is_symlink() and path.is_file()
+    return stat.S_ISREG(info.st_mode)
+
+
 def install_compact_capture(parent: Path) -> None:
     """Capture only declared or changed files at each proposal boundary.
 
@@ -1329,9 +1385,27 @@ def install_compact_capture(parent: Path) -> None:
         evidence.capture_candidate = ProposalCapture(parent.parent, parent, compact=True)
         return
 
+    parent_prefix = _capture_prefix(parent)
+
     def parent_bytes(rel: str) -> bytes | None:
         path = parent / rel
         return path.read_bytes() if path.is_file() and not path.is_symlink() else None
+
+    def walked_parent_bytes(rel: str) -> bytes | None:
+        """parent_bytes for a clean relative name from the walk: one lstat for the common cases."""
+        full = parent_prefix + rel
+        try:
+            info = os.lstat(full)
+        except OSError as error:
+            if error.errno in _CAPTURE_MISSING_ERRNOS:
+                return None
+            return parent_bytes(rel)
+        if stat.S_ISLNK(info.st_mode):
+            return parent_bytes(rel)  # is_file follows the link; keep its exact answer
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with open(full, "rb") as handle:
+            return handle.read()
 
     def capture_candidate(destination, root, row, proposals, *, private_witnesses=None):
         if not destination:
@@ -1343,16 +1417,17 @@ def install_compact_capture(parent: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         declared = set((row.get("files") or {}).keys())
         files: dict[str, bytes] = {}
-        for path in sorted(root.rglob("*")):
-            rel = path.relative_to(root)
-            if CAPTURE_SKIP_PARTS & set(rel.parts) or path.is_symlink() or not path.is_file():
+        prefix = _capture_prefix(root)
+        for name in _capture_entries(root):
+            full = prefix + name
+            if not _capture_regular_file(full, root, name):
                 continue
-            name = rel.as_posix()
-            data = path.read_bytes()
+            with open(full, "rb") as handle:
+                data = handle.read()
             expected = private_witnesses.get(name) if private_witnesses else None
             if expected is not None and hashlib.sha256(data).hexdigest() == expected:
                 continue
-            if name in declared or parent_bytes(name) != data:
+            if name in declared or walked_parent_bytes(name) != data:
                 files[name] = data
         tracked = declared | set(row.get("original_test_hashes", ()))
         if private_witnesses:

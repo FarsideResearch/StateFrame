@@ -15,6 +15,7 @@ import re
 import textwrap
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+import kernel_parse_cache as _parse_cache
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
 
 
@@ -160,7 +161,7 @@ _STRUCTURE_DECORATORS = frozenset({"classmethod", "staticmethod", "property"})
 
 def _structure_tree(source: str) -> ast.Module | None:
     try:
-        return ast.parse(source)
+        return _parse_cache.parse(source)  # shared read-only tree
     except (SyntaxError, TypeError, ValueError):
         return None
 
@@ -261,7 +262,7 @@ def _structure_parameter_text(node: ast.FunctionDef | ast.AsyncFunctionDef) -> s
 
 def _structure_syntax_fact(source: str, *, path: str) -> dict[str, object] | None:
     try:
-        ast.parse(source)
+        _parse_cache.parse(source)
     except SyntaxError as error:
         return _structure_fact(
             "SYNTAX_ERROR", path=path, line=int(error.lineno or 1),
