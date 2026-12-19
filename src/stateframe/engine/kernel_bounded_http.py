@@ -1348,6 +1348,33 @@ def encode_request(wire: bytes, *, gzip_enabled: bool) -> tuple[bytes, dict[str,
     return wire, headers
 
 
+# TCP keepalive on every provider connection: while a reply is silent (a non-streamed generation, a
+# queue wait) the peer's TCP stack still answers these probes, so a live request is never cut. A
+# path that stopped answering (peer gone, middlebox state dropped) fails after about
+# IDLE + INTERVAL * COUNT seconds as a connection timeout, which the existing transport retry handles,
+# instead of leaving the request silent until the run deadline. The probes also keep idle state in
+# NAT and load-balancer tables fresh, so a long silent reply is not dropped in the first place.
+TCP_KEEPALIVE_IDLE_S = 30
+TCP_KEEPALIVE_INTERVAL_S = 10
+TCP_KEEPALIVE_COUNT = 6
+
+
+def enable_tcp_keepalive(sock: socket.socket) -> bool:
+    """Turn on keepalive probes; False when the platform refuses (the request still proceeds)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        if idle is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, idle, TCP_KEEPALIVE_IDLE_S)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, TCP_KEEPALIVE_INTERVAL_S)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, TCP_KEEPALIVE_COUNT)
+    except OSError:
+        return False
+    return True
+
+
 class _AbortiveConnectionTracker:
     """Keep child HTTP sockets reset-capable until the parent accepts a full response."""
 
@@ -1437,6 +1464,7 @@ class _AbortiveConnectionMixin:
             except OSError:
                 super().close()
                 raise
+            enable_tcp_keepalive(active_socket)
             self._active_socket = active_socket
         if self._tracker.aborted:
             self.abort()

@@ -504,10 +504,16 @@ def sandboxed_check_runner(lock_path: Path, audit_path: Path, *,
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", "replace")
         note = "\n[output truncated by the host]" if result.output_truncated else ""
+        head = ""
         if execution_stop is not None:
-            note += "\ncheck stopped: " + str(execution_stop["cause"])
+            from kernel_check_watchdog import incomplete_label
+            if execution_stop.get("cause") == "check_bound":
+                # The engine's stop statement leads; the partial output follows it.
+                head = incomplete_label(execution_stop) + "\n"
+            else:
+                note += "\ncheck stopped: " + str(execution_stop["cause"])
         return CheckOutcome(exit_code=None if result.timed_out or execution_stop is not None else result.completed.returncode,
-                            output=stdout + stderr + note, timed_out=bool(result.timed_out),
+                            output=head + stdout + stderr + note, timed_out=bool(result.timed_out),
                             cgroup_leaf_pattern=getattr(result, "cgroup_leaf_pattern", None),
                             execution_stop=execution_stop)
 

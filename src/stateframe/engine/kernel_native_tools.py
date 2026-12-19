@@ -132,6 +132,14 @@ def closed_receipt_status(tool: str, result: object) -> str:
     return "REJECTED"
 
 
+def check_stop_receipt_status(tool: str, record: Mapping[str, object], status: str) -> str:
+    """UNKNOWN for a check the engine stopped before it completed: no verdict, not a refusal."""
+    from kernel_check_bound import stop_line
+    if str(tool).strip().lower() in _CHECK_TOOLS and stop_line(str(record.get("observation") or "")) is not None:
+        return "UNKNOWN"
+    return status
+
+
 def _authority_schemas(tools: object) -> dict[str, dict]:
     """Index the callable argument schemas independently of menu order and tool prose."""
     schemas = {}
@@ -994,13 +1002,16 @@ class NativeToolBatch:
         detail = str(record.get("observation") or record.get("detail") or result or "unknown")
         if "complete target source was not delivered" in detail:
             return "TARGET_SOURCE_NOT_DELIVERED: " + detail
+        from kernel_check_bound import stop_line
+        if (stopped := stop_line(detail)) is not None:
+            return "CHECK_STOPPED_BY_ENGINE: " + stopped
         normalized = "_".join(str(result).upper().split()) or "UNKNOWN_RESULT"
         return f"RESULT_{normalized}: {detail}"
 
     def _record_closed_receipt(self, record: dict, result: object) -> None:
         tool = str(self.inflight.get("function", {}).get("name", "")) if isinstance(
             self.inflight, dict) else ""
-        status = closed_receipt_status(tool, result)
+        status = check_stop_receipt_status(tool, record, closed_receipt_status(tool, result))
         detail = ""
         if tool == "parallel" and status == "APPLIED":
             observation = record.get("observation")

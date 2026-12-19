@@ -2074,11 +2074,13 @@ def _check(spec, candidate: Path, evidence_dir: Path, *, test_python: str):
     if __package__:
         from .kernel_unit_policy import (UnitPolicy, _reap_check_token, _terminate_check_token, new_check_token, reap_check_group,
                                          run_check_command, run_frozen_check)
-        from .kernel_execution_policy import ExecutionPolicyError, check_cpu_backstop_seconds, run_sandboxed
+        from .kernel_execution_policy import (ExecutionPolicyError, check_cpu_backstop_seconds,
+                                              policy_not_executed, run_sandboxed)
     else:
         from kernel_unit_policy import (UnitPolicy, _reap_check_token, _terminate_check_token, new_check_token, reap_check_group,
                                         run_check_command, run_frozen_check)
-        from kernel_execution_policy import ExecutionPolicyError, check_cpu_backstop_seconds, run_sandboxed
+        from kernel_execution_policy import (ExecutionPolicyError, check_cpu_backstop_seconds,
+                                             policy_not_executed, run_sandboxed)
 
     from kernel_check_watchdog import check_watchdog_config
 
@@ -2098,11 +2100,12 @@ def _check(spec, candidate: Path, evidence_dir: Path, *, test_python: str):
         if getattr(completed, "cleanup_finding", None) is not None:
             from kernel_unit_policy import UnitCheckCleanupError
             raise UnitCheckCleanupError(completed.cleanup_finding)
-        reap_check_group(completed.pid, token=token)
+        if not policy_not_executed(completed):
+            reap_check_group(completed.pid, token=token)
         execution_stop = getattr(completed, "execution_stop", None)
         if execution_stop is not None:
-            from kernel_check_watchdog import IncompleteCheck
-            return IncompleteCheck("check incomplete: " + str(execution_stop["cause"])
+            from kernel_check_watchdog import IncompleteCheck, incomplete_label
+            return IncompleteCheck(incomplete_label(execution_stop)
                                    + "\n" + completed.completed.stdout + completed.completed.stderr,
                                    execution_stop, exit_code=completed.completed.returncode)
         return (f"pytest exit {completed.completed.returncode}\n"

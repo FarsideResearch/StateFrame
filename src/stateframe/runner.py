@@ -592,7 +592,14 @@ def _remaining(options: RunOptions) -> float:
 # instant and the engine never got to finalize (no engine_end, no engine-result.json). The engine
 # wall is now the run deadline minus a finalize reserve, and the hard kill stays at the run
 # deadline: the reserve is the window in which the engine seals and exports.
+#
+# An engine that is stalled at its own wall (engine_watchdog: no work at all for a full stall
+# window) is stopped there instead, so the host has the reserve to deliver: select the last green
+# capture, check it, apply it and write the records. A working engine is never stopped early.
 ENGINE_FINALIZE_GRACE_S = 120.0
+# Delivery after an early stop ends this long before the run deadline: a host check is cut here,
+# leaving time for its cleanup grace (outer_checks.HELPER_CLEANUP_GRACE) and the run records.
+DELIVERY_RECORD_MARGIN_S = 10.0
 
 
 def _finalize_reserve(budget_s: float) -> float:
@@ -644,6 +651,60 @@ def _wall_deadline(options: RunOptions):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def _stopped_stalled(options: RunOptions) -> bool:
+    """True when the watchdog stopped this attempt's engine early (no observable work)."""
+    return (options._engine_stop or {}).get("cause") == "no_work"
+
+
+def _delivery_deadline(options: RunOptions) -> float | None:
+    """End of the host's delivery after an early stop: the run deadline minus the record margin.
+
+    The run alarm stays armed for the run deadline itself, so the process always exits by then.
+    """
+    return None if options._deadline is None else options._deadline - DELIVERY_RECORD_MARGIN_S
+
+
+def _check_not_started(command: object, left_s: float) -> dict[str, object]:
+    return {"command": command, "exit_code": None, "passed": None, "not_started": True,
+            "tail": (f"check not started: {max(0.0, left_s):.1f} s were left before the run deadline, "
+                     f"within the {DELIVERY_RECORD_MARGIN_S:.0f} s kept for the run records")}
+
+
+def _check_cut(after: dict[str, object] | None, command: object, seconds: float,
+               digest: str) -> dict[str, object]:
+    """Record a check stopped at the run deadline: it ran, its result is unknown."""
+    head = (f"check cut at the delivery deadline ({DELIVERY_RECORD_MARGIN_S:.0f} s before the run "
+            f"deadline) after {seconds:.1f} s; its result is unknown and nothing is applied on its "
+            "strength")
+    record = dict(after) if after is not None else {"command": command}
+    tail = str(record.get("tail") or "")
+    record.update(exit_code=None, passed=False, candidate_sha256=digest, execution_complete=False,
+                  termination_reason="user_deadline", cut_at_deadline_after_s=round(seconds, 1),
+                  tail=head + ("\n" + tail if tail else ""))
+    return record
+
+
+def _session_end_skip(options: RunOptions, hooks_spec: object) -> dict[str, object] | None:
+    """After an early stop, skip session_end hooks that could outlast the delivery deadline."""
+    deadline = _delivery_deadline(options)
+    if not _stopped_stalled(options) or deadline is None:
+        return None
+    from .engine.kernel_hooks import HookConfigError
+    from .hook_host import hooks_from_spec
+
+    try:
+        hooks, _ = hooks_from_spec(hooks_spec)
+    except HookConfigError:
+        return None  # the hook runner reports an invalid spec itself
+    # Each hook may run its own timeout plus the execution wrapper's 10 s.
+    needed = sum(hook.timeout + 10 for hook in hooks.for_event("session_end"))
+    left = deadline - time.monotonic()
+    if not needed or needed <= left:
+        return None
+    return {"reason": "engine stopped early; the session_end hooks could outlast the run deadline",
+            "left_s": round(max(0.0, left), 1), "needed_s": needed}
 
 
 def _track_supplied_fields(cls):
@@ -753,6 +814,8 @@ class RunOptions:
     project_hooks_resolved: bool = field(default=False, repr=False)
     shell_confirm: Callable[[str], bool] | None = field(default=None, repr=False)
     _deadline: float | None = field(default=None, init=False, repr=False)
+    # How and when the watchdog stopped this attempt's engine; None when it ended on its own.
+    _engine_stop: dict[str, object] | None = field(default=None, init=False, repr=False)
     route_cli: list[str] = field(default_factory=list)
     routes_file: Path | None = None
     _routes: routes.RouteTable | None = field(default=None, init=False, repr=False)
@@ -4086,6 +4149,7 @@ def _ensure_engine_bytecode(options: RunOptions, remaining: float) -> None:
 
 def drive(run: Path, options: RunOptions, printer=print) -> int:
     """Start the engine child and stream its progress lines."""
+    options._engine_stop = None
     _validate_timeout(options.timeout_s)
     _ensure_engine_bytecode(options, _remaining(options))
     remaining = _remaining(options)
@@ -4191,25 +4255,54 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
         assert process.stdout is not None
         timed_out = threading.Event()
         engine_status = None
+        engine_started = time.monotonic()
+        from .engine_watchdog import EngineWatchdog, StallMonitor
+        pid = getattr(process, "pid", None)
+        # Without an observable engine process only the deadline kill exists.
+        monitor = StallMonitor(pid, run) if isinstance(pid, int) else None
 
-        def on_timeout() -> None:
+        def on_timeout(cause: str, idle_s: float, in_flight: dict[str, object] | None) -> None:
             if engine_status is not None:
                 return
+            fired = time.monotonic()
+            left = options._deadline - fired if options._deadline is not None else None
+            stop: dict[str, object] = {"cause": cause, "fired_after_s": round(fired - engine_started, 1),
+                                       "before_run_deadline_s": None if left is None else round(left, 1)}
+            if cause == "no_work":
+                pending = int((in_flight or {}).get("main") or 0)
+                why = (f"no observable engine work for {idle_s:.0f} s at its wall"
+                       + (f"; {pending} provider request(s) still in flight, a reply after the wall"
+                          " is discarded and their cost is unknown" if pending else "")
+                       + f"; engine stopped {max(0.0, left or 0.0):.0f} s before the run deadline")
+                limit, cause_key = watchdog.window, "engine_no_work"
+                stop.update(idle_s=round(idle_s, 1), stall_window_s=watchdog.window,
+                            provider_requests_in_flight=pending,
+                            in_flight_call_kinds=list((in_flight or {}).get("call_kinds") or []))
+            else:
+                why, limit, cause_key = "run wall deadline reached; engine stopped", remaining, "run_wall_deadline"
+                stop["run_budget_s"] = round(remaining, 1)
+                if in_flight:
+                    stop["early_stop_withheld"] = {
+                        "reason": "no observable work at the wall, but an auxiliary provider request was "
+                                  "in flight and its reply could still be used",
+                        "call_kinds": list(in_flight.get("call_kinds") or [])}
+            options._engine_stop = stop
             timed_out.set()
             _reason_log.emit_kill(
-                "runner", target="engine process group", pid=process.pid,
-                why="run wall deadline reached; engine stopped", limit=remaining,
-                signal_name="SIGKILL", level="WARN", cause_key="run_wall_deadline")
+                "runner", target="engine process group", pid=process.pid, why=why, limit=limit,
+                elapsed_s=fired - engine_started, signal_name="SIGKILL", level="WARN",
+                cause_key=cause_key)
             _stop_group(process)
 
-        # A silent, hung engine must still be stopped, so the limit is a timer, not a line check.
-        watchdog = (threading.Timer(max(0, kill_at - time.monotonic()), on_timeout)
+        # A silent, hung engine must still be stopped, so the limit is a timer thread, not a line
+        # check. It stops a stalled engine at its own wall and any engine at the run deadline.
+        watchdog = (EngineWatchdog(monitor, stall_point=engine_deadline, deadline=kill_at,
+                                   on_kill=on_timeout)
                     if math.isfinite(kill_at) else None)  # no limit set: no watchdog kill
         parallel_supervisor = None
         output = None
         try:
             if watchdog is not None:
-                watchdog.daemon = True
                 watchdog.start()
             output = _EngineOutput(process.stdout.fileno(), process.stdout.encoding)
             drain_until = None
@@ -4248,6 +4341,8 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                 if lines:
                     log.writelines(lines)
                     log.flush()
+                    if monitor is not None:
+                        monitor.note_activity()
                 for line in lines:
                     if line.startswith(_PROBLEM_LINE_PREFIXES):
                         printer(line.rstrip())  # reason-log line from the child (deduped there)
@@ -5259,6 +5354,19 @@ def summarize(run: Path, started: float,
         for item in all_metrics:
             cost.add(item.get("provider_cost"))
         summary.update(cost.fields(len(all_sends)))
+    unrecorded = cache_metrics.unrecorded_requests(run)
+    if unrecorded:
+        # Physical requests with no usage receipt (stopped in flight, or failed before a receipt):
+        # counted in the cost coverage with unknown cost, so a total is never read as complete.
+        summary["unrecorded_requests"] = {
+            "in_flight": sum(row["state"] == "in_flight" for row in unrecorded),
+            "failed_unrecorded": sum(row["state"] == "failed_unrecorded" for row in unrecorded),
+            "unreceipted_response": sum(row["state"] == "unreceipted_response" for row in unrecorded),
+            "requests": unrecorded,
+        }
+        coverage = summary.get("provider_cost_coverage")
+        if isinstance(coverage, dict):
+            coverage["n_sends"] = int(coverage.get("n_sends") or 0) + len(unrecorded)
     if spec.get("yolo") is True:
         summary["yolo"] = True
     if execution_boundary is not None:
@@ -6942,6 +7050,9 @@ def _check_summary(check: dict[str, object]) -> dict[str, object]:
     if check.get("execution_stop") is not None:
         result.update({key: check[key] for key in
                        ("execution_stop", "execution_complete", "termination_reason", "outcome") if key in check})
+    elif check.get("execution_complete") is False:
+        result.update({key: check[key] for key in ("execution_complete", "termination_reason") if key in check})
+    result.update({key: check[key] for key in ("not_started", "cut_at_deadline_after_s") if key in check})
     return result
 
 
@@ -7171,12 +7282,22 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             promotion_changes = _promotion_changes_for_summary(
                 work.baseline, candidate_file_digests,
                 schedule_witness_enabled=schedule_witness_enabled)
-        if (digest and not cancelled and child_exit not in {None, 124} and test_cmd is not None
-                and terminal.get("result") != "TEST_REPORTED_WRONG"):
+        # A watchdog stop (124) is checked only after an early stop of a stalled engine. The check
+        # then ends by the delivery deadline: one that cannot start, or is cut there, is recorded
+        # as such and never counts as a pass.
+        stopped_early = child_exit == 124 and _stopped_stalled(options)
+        check_deadline = _delivery_deadline(options) if stopped_early else options._deadline
+        check_started = time.monotonic()
+        check_due = (digest and not cancelled and child_exit is not None and test_cmd is not None
+                     and (child_exit != 124 or stopped_early)
+                     and terminal.get("result") != "TEST_REPORTED_WRONG")
+        if check_due and stopped_early and check_deadline is not None and check_deadline <= check_started:
+            after = _check_not_started(test_cmd, check_deadline + DELIVERY_RECORD_MARGIN_S - check_started)
+        elif check_due:
             try:
                 after = run_test_cmd(bound_command, work.copy,
                                      test_env=options.test_env, python=_tests_python(options),
-                                     pytest_plugins=options.pytest_plugins, deadline=options._deadline,
+                                     pytest_plugins=options.pytest_plugins, deadline=check_deadline,
                                      check_settings=check_settings, test_python=_outer_test_python(options),
                                      runner_kind=options.runner_kind, capture_output=True,
                                      required_test_ledger=(review_contested or (
@@ -7186,6 +7307,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                                      original_test_parent=(work.snapshot if options.protect_tests != "all" else None),
                                      execution_boundary=execution_boundary,
                                      **_check_tool_option(spec))
+                if stopped_early and after.get("termination_reason") == "user_deadline":
+                    after = _check_cut(after, test_cmd, time.monotonic() - check_started, digest)
                 observe_required_run("current", after)
                 post_check_digests = {} if candidate_file_digests is not None else None
                 post_check_digest = candidate_digest(work.copy, file_digests=post_check_digests)
@@ -7206,6 +7329,14 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                     candidate_error = CANDIDATE_CHECKS_STALE_ERROR
             except KeyboardInterrupt:
                 cancelled = True
+            except RunDeadlineExceeded:
+                raise
+            except RunError:
+                if not stopped_early or check_deadline is None or time.monotonic() < check_deadline:
+                    raise
+                # Stopped at the delivery deadline without a result (for example its helper was
+                # killed after the cleanup grace): the check ran and was cut.
+                after = _check_cut(None, test_cmd, time.monotonic() - check_started, digest)
         if (digest and not cancelled and child_exit not in {None, 124} and test_cmd is None
                 and acceptance_active and not candidate_error):
             after, acceptance_state["summary"] = _settle_task_acceptance(
@@ -7309,6 +7440,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         "start_files_skipped_total": len(work.skipped),
         "tests_before": _check_summary(before),
         "tests_after": _check_summary(after),
+        **({"engine_stop": dict(options._engine_stop)} if options._engine_stop else {}),
         "runner_kind": spec.get("runner_kind", "pytest"),
         "check_source": task_acceptance_host.SOURCE if acceptance_active else options.check_source,
         **({"acceptance": acceptance_state.get("summary") or {"host_total": 0, "host_passed": 0,
@@ -7480,18 +7612,24 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                 "changed_paths": list(summary.get("files_changed") or []),
                 "run_dir": str(run_dir),
             }
+            session_end_skip = _session_end_skip(options, spec["hooks"])
+            if session_end_skip is not None:
+                summary["session_end_skipped"] = session_end_skip
+                printer(f"hooks: session_end skipped: {session_end_skip['left_s']} s left before the "
+                        f"delivery deadline, the hooks may take {session_end_skip['needed_s']} s")
             try:
-                hook_host.run_session_end(
-                    run_dir,
-                    spec["hooks"],
-                    work.copy,
-                    data=end_data,
-                    shell_network=options.tool_settings.shell_network,
-                    run_seed=str(spec["run_identity_seed"]),
-                    run_id=str(spec["run_identity_seed"]),
-                    version=__version__,
-                    printer=printer,
-                )
+                if session_end_skip is None:
+                    hook_host.run_session_end(
+                        run_dir,
+                        spec["hooks"],
+                        work.copy,
+                        data=end_data,
+                        shell_network=options.tool_settings.shell_network,
+                        run_seed=str(spec["run_identity_seed"]),
+                        run_id=str(spec["run_identity_seed"]),
+                        version=__version__,
+                        printer=printer,
+                    )
             except (hook_host.HookContainmentError, hook_host.HookConfigError, OSError, ValueError) as error:
                 containment_error = str(error)
                 printer(f"hooks: containment: {json.dumps(containment_error, ensure_ascii=False)}")

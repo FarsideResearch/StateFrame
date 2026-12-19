@@ -1,6 +1,6 @@
 {
- "release_commit": "33ab346825651a3dbaec982377b57f47bb260a87",
- "release_version": "0.12.38",
+ "release_commit": "71d7f03bb7b2de1fd756e65ee3ebf74a5f62f015",
+ "release_version": "0.12.39",
  "about": "Raw requests from the pinned release for R052 checkpoint recovery with the viability switch absent and explicitly false. The false case includes one capacity retry. See tests/_off_wire_pin.py.",
  "recaptures": []
 }

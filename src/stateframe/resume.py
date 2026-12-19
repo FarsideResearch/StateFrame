@@ -37,7 +37,10 @@ RUN_LOCK = ".run.lock"
 # Per-attempt files: moved to attempts/<n>/ on resume, so the resumed attempt writes its own.
 # The pending-verified marker moves first: an archive killed partway must never leave it at the run
 # root without the wire/ it proves (the next attempt would then retire a check it never ran).
+# send-starts.jsonl is archived with sends.jsonl, so each attempt's summary counts only its own
+# requests (in flight, failed or unreceipted).
 ATTEMPT_FILES = ("resume-pending-verified.json", "worker", "wire", "requests", "sends.jsonl",
+                 "send-starts.jsonl",
                  "engine.log", "engine-result.json",
                  "child-traceback.txt", "summary.json", "final.diff", "tests-after.txt",
                  "resume-divergence.json", "workspace", "checks",

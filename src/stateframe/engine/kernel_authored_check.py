@@ -623,7 +623,10 @@ def _normalize_execution(raw: object, *, check: AuthoredCheck, revision: str,
         status = BEHAVIOR_FAIL
         phase_map["assertion"] = BEHAVIOR_FAIL
     if stop is not None:
-        status, reached, integrity = UNRUNNABLE, False, False
+        # A check stopped by its CPU or deadline bound did not complete: no verdict, and not
+        # a check that cannot run. Other host stops keep their historical status.
+        status = UNKNOWN if stop["cause"] == "check_bound" else UNRUNNABLE
+        reached, integrity = False, False
         phase_map = _phase_map(status)
     return {
         "side": side,
@@ -711,7 +714,8 @@ class PythonUnittestAdapter:
                     runner = run_sandboxed
                 if not callable(runner):
                     raise TypeError("Python authored-check runner is not callable")
-                from kernel_check_watchdog import check_watchdog_config, validate_execution_stop
+                from kernel_check_watchdog import (check_watchdog_config, incomplete_label,
+                                                   validate_execution_stop)
                 from kernel_execution_policy import check_cpu_backstop_seconds
                 result = runner(
                     command, root, env=environment, timeout=None,
@@ -722,7 +726,10 @@ class PythonUnittestAdapter:
                 output = f"{completed.stdout or ''}\n{completed.stderr or ''}"
                 stop = validate_execution_stop(getattr(result, "execution_stop", None))
                 if stop is not None:
-                    return {"status": UNRUNNABLE, "reason": stop["cause"], "execution_stop": stop,
+                    bound_stop = stop["cause"] == "check_bound"
+                    return {"status": UNKNOWN if bound_stop else UNRUNNABLE,
+                            "reason": incomplete_label(stop) if bound_stop else stop["cause"],
+                            "execution_stop": stop,
                             "execution_complete": False, "reached_observation": False,
                             "integrity": False, "exit_code": completed.returncode,
                             "observation": output[-4000:]}

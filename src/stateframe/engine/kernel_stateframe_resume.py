@@ -454,8 +454,20 @@ def restore_owner_state(runtime: object, manifest: Mapping[str, object]) -> None
             extracted = expected.get(STATE_KEY)
             restored = (SpecObligationState.from_state(extracted)
                         if extracted is not None else None)
-            setattr(runtime, source, ({STATE_KEY: restored} if restored is not None else {}))
-            if _owner_snapshot(name, getattr(runtime, source)) != expected:
+            holder = {STATE_KEY: restored} if restored is not None else {}
+            from kernel_requirement_accounting import CARRY_KEY
+            from kernel_requirement_accounting import enabled as requirement_accounting_enabled
+
+            # The newest no-action turn's carried accounting rides with the extraction
+            # (only while STATEFRAME_REQUIREMENT_ACCOUNTING is on).
+            carry = expected.get(CARRY_KEY)
+            if restored is not None and isinstance(carry, Mapping) and requirement_accounting_enabled():
+                holder[CARRY_KEY] = copy.deepcopy(dict(carry))
+            setattr(runtime, source, holder)
+            # A carry checkpointed while the switch was on is dropped, not compared, while it is off.
+            compared = (expected if requirement_accounting_enabled() or CARRY_KEY not in expected
+                        else {key: value for key, value in expected.items() if key != CARRY_KEY})
+            if _owner_snapshot(name, getattr(runtime, source)) != compared:
                 raise ResumeError("spec-obligation extraction restoration postcondition mismatch")
             continue
         if name == "green_lock":

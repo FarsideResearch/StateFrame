@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.40 (2026-12-19)
+
+- A check that keeps using CPU without finishing, for example one caught in an endless loop in the code under test, is now stopped. The limit comes from the same check's earlier runs in this run (20 times the CPU of its busiest process, at least 60 seconds) or is 300 CPU seconds on a check's first run, and the model is told that the check did not complete, so the run continues instead of going silent. `STATEFRAME_PUBLIC_CHECK_CPU_SECONDS=0`, the default, no longer means unbounded; a positive value still sets a fixed limit per process.
+- Runs with a time limit now end with a delivered result when the engine stalls near the end. Every provider request gets a start and an end record (`send-starts.jsonl`), and an engine that has shown no work for 10 minutes at its own wall is stopped there, so its last checked revision is delivered and applied as it would be at the deadline. A run that is still working, or is waiting on a side request, still ends at the run deadline.
+- With the hosted profile, before its first edit the model now sees the task sentences that requirement extraction selected and is asked to account for each one in its plan. The list leaves the requests once an edit is applied. When a turn is cut by the output limit without a tool call, the next request keeps the start of that turn's reasoning and its reply text. This is the one new switch in this release: the hosted profile sets `STATEFRAME_REQUIREMENT_ACCOUNTING` to `on`, while the engine default, the local `r2hc3` profile and a custom profile that omits it keep it off, and with it off requests and checkpoints are as in 0.12.39.
+
 ## 0.12.39 (2026-12-18)
 
 - Runs start about 2 seconds sooner when StateFrame was installed without compiled Python files, which is what uv does by default. Before the engine starts, StateFrame writes the missing compiled files for its own package once, if you own the package directory, bytecode writing is on and at least two CPUs are available. In a review measurement the first model request of a later launch went out at 8.46 s instead of 10.56 s. If the install belongs to another user or is not writable, the run prints a one-line notice with the command to compile it yourself.

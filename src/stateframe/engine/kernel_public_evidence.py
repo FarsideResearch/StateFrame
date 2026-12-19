@@ -315,15 +315,21 @@ def _clip(text: str, limit: int = 60) -> str:
 
 def render_scoped_check_truth(declared: Sequence[str], ran: Sequence[str],
                               outcomes: Mapping[str, int | None] | None = None,
-                              exit_code: int | None = None, max_listed: int = 5) -> str | None:
+                              exit_code: int | None = None, max_listed: int = 5,
+                              stopped: Sequence[str] = ()) -> str | None:
     """One line saying how much of the required check set this run covered.
 
     Returns None when the run covered every declared selector (callers then keep the
     original text).  ``outcomes`` maps ran selector -> its exit code when known.
+    ``stopped`` names selectors that ran and were stopped by the engine before completing:
+    they are reported as stopped, never as not run.
     """
     missing = uncovered_public_selectors(declared, ran)
     if not missing:
         return None
+    stopped_list = [str(item).strip() for item in stopped if str(item).strip()]
+    if stopped_list and any(not uncovered_public_selectors([item], stopped_list) for item in missing):
+        return _render_stopped_truth(declared, ran, missing, stopped_list, outcomes, max_listed)
     total = len({str(item).strip() for item in declared if str(item).strip()})
     ran_list = [str(item) for item in ran if str(item).strip()]
     covered = total - len(missing)
@@ -351,6 +357,36 @@ def render_scoped_check_truth(declared: Sequence[str], ran: Sequence[str],
             "This is a partial check, not a full pass.")
 
 
+def _render_stopped_truth(declared: Sequence[str], ran: Sequence[str], missing: Sequence[str],
+                          stopped: Sequence[str], outcomes: Mapping[str, int | None] | None,
+                          max_listed: int) -> str:
+    """Coverage line when the engine stopped some required selectors before they completed."""
+    total = len({str(item).strip() for item in declared if str(item).strip()})
+    halted = [item for item in missing if not uncovered_public_selectors([item], stopped)]
+    unrun = [item for item in missing if item not in halted]
+    codes = dict(outcomes or {})
+    ran_list = [str(item) for item in ran if str(item).strip()]
+    failed = [s for s in ran_list if codes.get(s) not in (0, None)]
+    passed = [s for s in ran_list if codes.get(s) == 0]
+
+    def listed(items: Sequence[str]) -> str:
+        text = ", ".join(_clip(item) for item in items[:max_listed])
+        return text + (f", +{len(items) - max_listed} more" if len(items) > max_listed else "")
+
+    parts = [f"[kernel] {total - len(missing)} of {total} required selectors completed"]
+    if failed:
+        parts.append(f"FAIL {listed(failed)}")
+    if passed:
+        parts.append(f"PASS {listed(passed)}")
+    parts.append(f"{len(halted)} stopped by the engine before completing: {listed(halted)}")
+    if unrun:
+        parts.append(f"{len(unrun)} not run: {listed(unrun)}")
+    tail = " The stopped selectors have no pass or fail result."
+    if passed:
+        tail += " This is not a full pass."
+    return "; ".join(parts) + "." + tail
+
+
 def scoped_pass_ratio(declared: Sequence[str], ran: Sequence[str]) -> tuple[int, int] | None:
     """(covered, total) required selectors when ``ran`` is a partial cover, else None."""
     total = len({str(item).strip() for item in declared if str(item).strip()})
@@ -360,7 +396,7 @@ def scoped_pass_ratio(declared: Sequence[str], ran: Sequence[str]) -> tuple[int,
 
 def project_scoped_run(declared: Sequence[str], selectors: Sequence[object],
                        codes: Sequence[object], row: Mapping[str, object] | None = None,
-                       ) -> tuple[str | None, bool]:
+                       *, stopped: Sequence[str] = ()) -> tuple[str | None, bool]:
     """(truth line, scope_complete) for one run from its structured per-selector exit codes.
 
     Complete (None, True) when nothing is declared or every declared selector executed.
@@ -374,9 +410,14 @@ def project_scoped_run(declared: Sequence[str], selectors: Sequence[object],
         return None, True
     outcomes = {s: c for s, c in zip((str(x).strip() for x in selectors), codes)
                 if type(c) is int and c >= 0}
-    if isinstance(row, Mapping) and row.get("runner_kind") == "generic" and ran:
-        outcomes = {ran[0]: next(c for c in codes if type(c) is int and c >= 0)}
-    return render_scoped_check_truth(declared_list, ran, outcomes), False
+    if isinstance(row, Mapping) and row.get("runner_kind") == "generic":
+        if ran:
+            outcomes = {ran[0]: next(c for c in codes if type(c) is int and c >= 0)}
+        if stopped:
+            # A generic runner's identity is its declared check, whatever target was requested.
+            from kernel_generic_check import CHECK_ID
+            stopped = [CHECK_ID]
+    return render_scoped_check_truth(declared_list, ran, outcomes, stopped=stopped), False
 
 
 def render_scoped_delivery(observation: str, truth_line: str) -> str:

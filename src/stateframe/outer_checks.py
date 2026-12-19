@@ -562,6 +562,23 @@ def _read_required_test_report(path: Path, exit_code: int | None, *,
     return {"complete": False, "outcomes": {}}, PYTEST_REPORT_NOT_PRODUCED
 
 
+def _select_check_limits(spec: dict) -> None:
+    """Give the helper's check bound the run's CPU setting, deadline and the outer default.
+
+    The helper's environment carries neither the selected CPU setting nor the run deadline;
+    the check bound reads both from it (kernel_check_bound), as in the engine. An outer
+    check is the user's own suite, run once: without a selected value its per-process
+    limit is the outer default, never one derived for engine checks.
+    """
+    from kernel_check_bound import DEADLINE_ENV, use_outer_limits
+    from kernel_check_watchdog import CPU_ENV
+    use_outer_limits()
+    if spec.get("cpu_seconds"):
+        os.environ[CPU_ENV] = str(spec["cpu_seconds"])
+    if spec.get("deadline") is not None:
+        os.environ[DEADLINE_ENV] = str(spec["deadline"])
+
+
 def _helper() -> int:
     """Only this fresh process imports engine policy and runs repository code."""
     spec = json.load(sys.stdin)
@@ -610,6 +627,7 @@ def _helper() -> int:
     watchdog_config = CheckWatchdogConfig(
         spec.get("stall_seconds", CHECK_TIMEOUT),
         on_progress=lambda sequence, kind: progress.advance("check"))
+    _select_check_limits(spec)
     original_spawn = policy.sandboxed_popen
     original_kill_group = policy._kill_group
     required_report_path = None

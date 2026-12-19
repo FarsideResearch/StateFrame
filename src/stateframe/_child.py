@@ -30,11 +30,13 @@ import urllib.request
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
+from itertools import count
 from pathlib import Path
+from time import time as _wall_clock
 from typing import TYPE_CHECKING, TextIO
 
 if __package__:
-    from .cache_metrics import SIDE_SENDS, send_usage
+    from .cache_metrics import SIDE_SENDS, append_send_event, send_usage
     from . import orphan_reaper as _orphan_reaper
     from .engine import kernel_reason_log as _reason_log
     from .engine.kernel_prompt_accounting import usage_call_kind
@@ -46,7 +48,7 @@ else:  # Executed by path under the selected project interpreter.
     # The interpreter may also have another StateFrame installation. Package
     # imports used by subframes must belong to this child and its adjacent engine.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from cache_metrics import SIDE_SENDS, send_usage
+    from cache_metrics import SIDE_SENDS, append_send_event, send_usage
     import orphan_reaper as _orphan_reaper
     from engine import kernel_reason_log as _reason_log
     from engine.kernel_prompt_accounting import usage_call_kind
@@ -64,6 +66,12 @@ if TYPE_CHECKING:
 HOST_STATE: dict[str, dict] = {}
 # A resumed run's time left at its last completed step ({"seconds": float, "started": bool}).
 _RESUMED_TIME: dict[str, object] = {}
+# Ids of send start/end rows: "<pid>-<module load time in ms>:<sequence>". Unique across processes
+# (a reused pid has another load time) and across wrapper re-installs or restored send counters
+# within one process. No randomness: request-path randomness is reviewed separately. The wall
+# clock is bound at import (_wall_clock) because tests and replays may swap the time module.
+_SEND_EVENT_EPOCH_MS = int(_wall_clock() * 1000)
+_SEND_EVENT_SEQUENCE = count(1)
 
 
 def _replay_tape_module():
@@ -428,17 +436,24 @@ def _testmaker_wire(run: Path, original, wire: bytes, endpoint: str, key: str,
         except FileNotFoundError:
             pass  # An interrupted send may have published only its request.
     atomic_bytes(request, wire)
-    raw = original(wire, endpoint, key, **kwargs)
     if __package__:
         from .engine.kernel_wire_string_hygiene import sanitize_provider_response
     else:
         from engine.kernel_wire_string_hygiene import sanitize_provider_response
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, RecursionError):
-        parsed = None
-    parsed, raw = sanitize_provider_response(parsed, raw)
-    record_usage(parsed)
+    received: list[bytes] = []
+
+    def receipt(raw: bytes) -> None:
+        # Runs inside the transport wrapper, so the usage receipt exists before the send's end row.
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError):
+            parsed = None
+        parsed, clean = sanitize_provider_response(parsed, raw)
+        record_usage(parsed)
+        received.append(clean)
+
+    original(wire, endpoint, key, on_response=receipt, **kwargs)
+    raw = received[0]
     atomic_bytes(response, raw)
     return raw
 
@@ -544,8 +559,75 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             stream.flush()
             os.fsync(stream.fileno())
 
+    def send_started(capture: object, wire: bytes, *, send: int | None = None) -> str:
+        """Durably record a physical request before it leaves, so an in-flight call is visible.
+
+        Fails closed like the request file itself: a request whose start cannot be recorded is
+        not sent.
+        """
+        with wire_lock:
+            request_id = f"{os.getpid()}-{_SEND_EVENT_EPOCH_MS}:{next(_SEND_EVENT_SEQUENCE)}"
+        try:
+            body = json.loads(wire)
+        except (ValueError, RecursionError):
+            body = None
+        body = body if isinstance(body, dict) else {}
+        output_limit = next((body[name] for name in ("max_completion_tokens", "max_tokens", "n_predict")
+                             if type(body.get(name)) is int), None)
+        auxiliary = None
+        if capture is not None:
+            from kernel_request_kind import is_auxiliary
+            auxiliary = bool(is_auxiliary(capture)
+                             or getattr(capture, "_wire_truth_side_call_contract", None) is not None)
+        row = {"event": "start", "id": request_id, "send": send, "pid": os.getpid(),
+               "call_kind": usage_call_kind(capture) if capture is not None else None,
+               "auxiliary": auxiliary, "attempt": 1, "request_bytes": len(wire),
+               "request_sha256": hashlib.sha256(wire).hexdigest(),
+               "max_output_tokens": output_limit, "started_unix": round(_wall_clock(), 3)}
+        with wire_lock:
+            append_send_event(run, row)
+            open_starts[request_id] = row
+        emit("send_start", **{name: value for name, value in row.items() if name != "event"})
+        return request_id
+
+    def send_ended(request_id: str, *, error: BaseException | None = None, recorded: bool = True,
+                   attempts: list[dict[str, object]] | None = None) -> None:
+        """Close a start row; ``recorded`` says whether a usage receipt row exists for the request.
+
+        Written only after that receipt row (sends.jsonl or the side-send record) is durable, so an
+        end row never claims a receipt that a kill or a failed write lost.
+
+        The start row stands for the first physical attempt. A transport call that made more
+        attempts (a compressed body refused, then resent plain) reports them when it returns;
+        each further attempt gets its own start and end row then, sharing this request's outcome.
+
+        Best effort: a failed write must not lose a received response or replace the send's own
+        error. The start row then stays open and the request is counted with unknown cost.
+        """
+        outcome = {"outcome": "response" if error is None else "error", "recorded": recorded,
+                   **({"error": type(error).__name__} if error is not None else {})}
+        rows = [{"event": "end", "id": request_id, **outcome}]
+        with wire_lock:
+            start = open_starts.pop(request_id, None)
+        for number, attempt in enumerate((attempts or [])[1:], start=2):
+            if start is None or not isinstance(attempt, dict):
+                break
+            attempt_id = f"{request_id}/{number}"
+            body_bytes, body_sha = attempt.get("body_bytes"), attempt.get("body_sha256")
+            rows += [{**start, "id": attempt_id, "attempt": number, "parent": request_id,
+                      "request_bytes": body_bytes if type(body_bytes) is int else start["request_bytes"],
+                      "request_sha256": body_sha if isinstance(body_sha, str) else start["request_sha256"],
+                      "started_unix": None, "reported_after": True},
+                     {"event": "end", "id": attempt_id, **outcome}]
+        with suppress(OSError), wire_lock:
+            for row in rows:
+                append_send_event(run, row)
+
+    open_starts: dict[str, dict[str, object]] = {}
+
     def side_transport(transport: Callable[..., bytes], capture: object,
-                       wire: bytes, endpoint: str, key: str, **kwargs) -> bytes:
+                       wire: bytes, endpoint: str, key: str, *,
+                       on_response: Callable[[bytes], None] | None = None, **kwargs) -> bytes:
         attempts: list[dict[str, object]] = []
         callback = kwargs.pop("record_attempts", None)
 
@@ -554,13 +636,48 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             if callback is not None:
                 callback(rows)
 
+        start_id = send_started(capture, wire)
         try:
-            return transport(wire, endpoint, key, record_attempts=note_attempts, **kwargs)
-        except Exception:
+            raw = transport(wire, endpoint, key, record_attempts=note_attempts, **kwargs)
+        except Exception as error:
+            written = False
             if attempts:
                 with suppress(OSError):
                     record_side_send(None, capture, len(wire))
+                    written = True
+            send_ended(start_id, error=error, recorded=written, attempts=attempts)
             raise
+        if on_response is None:
+            send_ended(start_id, attempts=attempts)
+            return raw
+        try:
+            on_response(raw)  # writes the side-send receipt row
+        except BaseException:
+            send_ended(start_id, recorded=False, attempts=attempts)
+            raise
+        send_ended(start_id, attempts=attempts)
+        return raw
+
+    def side_receipt(capture: object, wire: bytes) -> Callable[[bytes], None]:
+        def write(raw: bytes) -> None:
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError):
+                parsed = None
+            record_side_send(parsed, capture, len(wire))
+        return write
+
+    def unreceipted_transport(transport: Callable[..., bytes], wire: bytes, endpoint: str, key: str,
+                              **kwargs) -> bytes:
+        """A request with no engine capture: visible while in flight, no usage receipt exists."""
+        start_id = send_started(None, wire)
+        try:
+            raw = transport(wire, endpoint, key, **kwargs)
+        except Exception as error:
+            send_ended(start_id, error=error, recorded=False)
+            raise
+        send_ended(start_id, recorded=False)
+        return raw
 
     def route_identity(wire: bytes, endpoint: str) -> dict[str, str]:
         try:
@@ -611,14 +728,9 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
         route = kwargs.pop("route_meta", None)
         if send_ledger is None and routed_endpoints is None and endpoint != chat_url:
             if capture is None:
-                return transport(wire, endpoint, key, **kwargs)
-            raw = side_transport(transport, capture, wire, endpoint, key, **kwargs)
-            try:
-                parsed = json.loads(raw)
-            except (ValueError, RecursionError):
-                parsed = None
-            record_side_send(parsed, capture, len(wire))
-            return raw
+                return unreceipted_transport(transport, wire, endpoint, key, **kwargs)
+            return side_transport(transport, capture, wire, endpoint, key,
+                                  on_response=side_receipt(capture, wire), **kwargs)
         if routed_endpoints is not None:
             if endpoint not in routed_endpoints or not isinstance(route, dict):
                 raise ValueError("routed send has no authorized destination record")
@@ -830,6 +942,9 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
         transport_attempts: list[dict[str, object]] = []
         launch_handoff_ns = (time.monotonic_ns() - launch_started_ns
                              if launch_started_ns is not None and index == 1 and replayed is None else None)
+        # A replayed send makes no physical request, so only live sends get start/end rows.
+        start_id = (send_started(capture, wire, send=index)
+                    if replayed is None and replayed_failure is None else None)
         try:
             if replayed_failure is not None:
                 def fail_author_send():
@@ -852,30 +967,41 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             detail = detail if isinstance(detail, str) and detail else None
             error_path = stem.with_suffix(".error.txt")
             error_text = type(error).__name__ + (f": {detail}" if detail else "") + "\n"
-            if transport_attempts or author_attempt is not None:
-                with wire_lock, (run / "sends.jsonl").open("a") as stream:
-                    if author_attempt is not None:
-                        failure = (replayed_failure.details if replayed_failure is not None
-                                   else _witness_transport_failure(error, key))
-                        atomic_bytes(stem.with_suffix(".witness-author-error.json"), json.dumps(
-                            failure, sort_keys=True, separators=(",", ":")).encode())
-                    atomic_bytes(error_path, error_text.encode("utf-8"))
-                    record = _failed_send_record(
-                        index, wire, final_layout_record(wire), stable_record,
-                        transport_attempts, error, identity)
-                    if replayed_failure is not None:
-                        record.update(replayed=True, replay_position=replay_position, replay_total=replay_total)
-                    stream.write(json.dumps(record) + "\n")
-            else:
-                with wire_lock:
-                    atomic_bytes(error_path, error_text.encode("utf-8"))
+            failure_row_written = False
+            try:
+                if transport_attempts or author_attempt is not None:
+                    with wire_lock, (run / "sends.jsonl").open("a") as stream:
+                        if author_attempt is not None:
+                            failure = (replayed_failure.details if replayed_failure is not None
+                                       else _witness_transport_failure(error, key))
+                            atomic_bytes(stem.with_suffix(".witness-author-error.json"), json.dumps(
+                                failure, sort_keys=True, separators=(",", ":")).encode())
+                        atomic_bytes(error_path, error_text.encode("utf-8"))
+                        record = _failed_send_record(
+                            index, wire, final_layout_record(wire), stable_record,
+                            transport_attempts, error, identity)
+                        if replayed_failure is not None:
+                            record.update(replayed=True, replay_position=replay_position,
+                                          replay_total=replay_total)
+                        stream.write(json.dumps(record) + "\n")
+                    failure_row_written = True
+                else:
+                    with wire_lock:
+                        atomic_bytes(error_path, error_text.encode("utf-8"))
+            finally:
+                # Closed even when the failure row could not be written: the request has ended.
+                if start_id is not None:
+                    send_ended(start_id, error=error, recorded=failure_row_written,
+                               attempts=transport_attempts)
             emit("send_error", send=index, error=type(error).__name__,
                  **({"detail": detail} if detail else {}))
             raise
-        except SubframeBudgetExhausted:
+        except SubframeBudgetExhausted as error:
             settle_after_error(index, transport_attempts)
             with wire_lock:
                 atomic_bytes(stem.with_suffix(".error.txt"), b"SubframeBudgetExhausted\n")
+            if start_id is not None:
+                send_ended(start_id, error=error, recorded=False, attempts=transport_attempts)
             raise
         if hook_wiring is not None:
             from kernel_measurement import ACTIVE_REQUEST
@@ -916,8 +1042,15 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             record.update(replayed=True, replay_position=replay_position, replay_total=replay_total)
         if transport_attempts:
             record["transport_attempts"] = transport_attempts
-        with wire_lock, (run / "sends.jsonl").open("a") as stream:
-            stream.write(json.dumps(record) + "\n")
+        try:
+            with wire_lock, (run / "sends.jsonl").open("a") as stream:
+                stream.write(json.dumps(record) + "\n")
+        except BaseException:
+            if start_id is not None:
+                send_ended(start_id, recorded=False, attempts=transport_attempts)
+            raise
+        if start_id is not None:
+            send_ended(start_id, attempts=transport_attempts)
         emit("send", **record)
         return response
 
@@ -1516,6 +1649,22 @@ def install_run_identity(seed: object) -> None:
     uuid.uuid4 = uuid4
 
 
+def same_execution_stop(stop: dict | None, prior_stop: dict | None) -> bool:
+    """True when a re-executed check ended the way the recorded one did (resume comparison).
+
+    Progress counters are audit fields. For a check-bound stop the limit, the measured CPU
+    and the trigger details are audit fields too: they differ between executions, while a
+    bound stop on both sides is the same termination.
+    """
+    if stop is None or prior_stop is None:
+        return False
+    audit_fields = {"inactivity_seconds", "progress_sequence", "last_progress_kind"}
+    if stop.get("cause") == "check_bound":
+        audit_fields |= {"requested", "effective", "observed", "resource", "mechanism", "bound"}
+    return (stop.keys() == prior_stop.keys()
+            and all(stop[key] == prior_stop[key] for key in stop.keys() - audit_fields))
+
+
 def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: Path | None) -> None:
     """Record every sandboxed check's output; on resume, give a replayed check its recorded output.
 
@@ -1538,6 +1687,9 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
         folder = run / "checks"
         folder.mkdir(exist_ok=True)
         original = policy.run_sandboxed
+        import kernel_check_bound
+        # Check start and bound-stop records reach the engine log as well as the journal.
+        kernel_check_bound.install_run_log(emit)
     except Exception as error:  # noqa: BLE001 - recorder off, run unaffected
         emit("check_recorder_off", reason=f"{type(error).__name__}: {error}"[:200])
         return
@@ -1686,10 +1838,8 @@ def install_check_recorder(run: Path, replayer: Replayer | None, recorded_dir: P
                               and masked(previous.get("stdout")) == masked(record["stdout"])
                               and masked(previous.get("stderr")) == masked(record["stderr"]))
             if stop is not None or prior_stop is not None:
-                audit_fields = {"inactivity_seconds", "progress_sequence", "last_progress_kind"}
-                same_stop = (stop is not None and prior_stop is not None
-                             and previous.get("check_binding") == record.get("check_binding")
-                             and all(stop[key] == prior_stop[key] for key in stop.keys() - audit_fields))
+                same_stop = (previous.get("check_binding") == record.get("check_binding")
+                             and same_execution_stop(stop, prior_stop))
                 if output_matches and same_stop:
                     result = dataclasses.replace(result, execution_stop=prior_stop)
                     record["execution_stop"] = prior_stop

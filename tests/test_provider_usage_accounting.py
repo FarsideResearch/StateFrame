@@ -327,9 +327,14 @@ kernel_bounded_http.request_bytes(b'{"messages":[]}', "http://provider.invalid/c
 accounting = backend_accounting(response)
 vitals = RunVitalsAccumulator()
 vitals.observe({"kind": "response_received", "accounting": accounting, "response": response})
+# send-starts.jsonl (start/end rows of each physical request) is newer than the archived
+# commit; every artifact the archive wrote must still match it byte for byte.
+starts = [json.loads(line) for line in (run / "send-starts.jsonl").read_text().splitlines()]
+assert [(row["event"], row["id"].rsplit(":", 1)[1]) for row in starts] == [("start", "1"), ("end", "1")]
+assert starts[1]["recorded"] is True and starts[0]["send"] == 1
 print(json.dumps({
     "artifacts": {str(p.relative_to(run)): p.read_bytes().hex()
-                  for p in sorted(run.rglob("*")) if p.is_file()},
+                  for p in sorted(run.rglob("*")) if p.is_file() and p.name != "send-starts.jsonl"},
     "summary": runner.summarize(run, 1.0),
     "accounting": accounting, "vitals": vitals.snapshot(),
     "economics": cache_prefill_economics.response_row(None, accounting, response=response),

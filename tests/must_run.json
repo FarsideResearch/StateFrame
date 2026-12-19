@@ -2691,6 +2691,24 @@
       "witness_assertion": "assert message == current_message and aligned == after"
     },
     {
+      "scenario_id": "test_hook_wiring_parity_test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none",
+      "nodeid": "tests/test_hook_wiring_parity.py::test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none",
+      "item_nodeids": [
+        "tests/test_hook_wiring_parity.py::test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [
+        "host_sandbox"
+      ],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert trimmed == baseline_kinds"
+    },
+    {
       "scenario_id": "test_hook_wiring_parity_test_journal_kind_parity_rejects_unexpected_extra_kind",
       "nodeid": "tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind",
       "item_nodeids": [

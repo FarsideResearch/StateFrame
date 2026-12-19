@@ -17,7 +17,7 @@ from kernel_execution_policy import (
     run_sandboxed,
 )
 from kernel_check_watchdog import (IncompleteCheck, check_watchdog_config, execution_stop_outcome,
-                                   validate_execution_stop)
+                                   incomplete_label, validate_execution_stop)
 from kernel_pilot import ACTIVE_RUNTIME
 
 
@@ -231,7 +231,7 @@ def _check_result(root: Path, row: Mapping[str, object], *,
     if execution_stop is not None:
         code = result.completed.returncode
         outcome = execution_stop_outcome(execution_stop)
-        label = "check incomplete: " + str(execution_stop["cause"]).replace("_", " ")
+        label = incomplete_label(execution_stop)
     elif memory_limit_killed:
         code, outcome, label = result.completed.returncode, "RESOURCE_LIMIT", "check stopped: memory limit"
     elif result.timed_out:

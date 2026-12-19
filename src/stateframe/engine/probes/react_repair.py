@@ -7082,8 +7082,10 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                         _reap_check_token(_check_token)
                     raise
                 if _unit is not None:
+                    from kernel_execution_policy import policy_not_executed
                     from kernel_unit_policy import reap_check_group
-                    reap_check_group(result.pid, token=_check_token)
+                    if not policy_not_executed(result):
+                        reap_check_group(result.pid, token=_check_token)
             except ParentBudgetExhausted:
                 raise
             except RuntimeError as refusal:  # ExecutionPolicyError, stage6 canary, ...
@@ -7219,8 +7221,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             return "pytest exit 124"
         completed = stopped.completed
         stop = stopped.execution_stop
-        text = "check incomplete: " + str(stop["cause"]).replace("_", " ")
-        from kernel_check_watchdog import IncompleteCheck, execution_stop_outcome
+        from kernel_check_watchdog import IncompleteCheck, execution_stop_outcome, incomplete_label
+        text = incomplete_label(stop, selector=explicit or ", ".join(str(target) for target in targets))
         if _runtime is not None:
             if _unit is not None:
                 _runtime._unit_check_execution_stop = dict(stop)
@@ -8148,6 +8150,12 @@ def _record_prepared_provider_not_dispatched(
         runtime, request_id=request_id, reason_code=reason_code)
 
 
+def _stopped_by_engine(observation: object) -> bool:
+    """True when a check observation is headed by the engine's bound-stop statement."""
+    from kernel_check_bound import stop_line
+    return stop_line(str(observation)) is not None
+
+
 def _scoped_check_truth_for_run(measurement: object, bolt: object, obs: str,
                                 ran: Sequence[str], codes: Sequence[object] | None = None,
                                 row: Mapping[str, object] | None = None) -> tuple[str | None, bool]:
@@ -8170,13 +8178,28 @@ def _scoped_check_truth_for_run(measurement: object, bolt: object, obs: str,
             row if isinstance(row, Mapping) else None,
             tuple(getattr(bolt, "f2p_ids", ()) or ()), fallback)
         ran_list = tuple(str(item) for item in ran)
+        from kernel_check_bound import stop_line
+        stopped: tuple[str, ...] = ()
         if codes is None:
             refused = (obs.startswith(HOST_REFUSED_PREFIX)
                        or obs.startswith("[selector] REFUSED_PREDISPATCH"))
             code = None if refused else _selector_exit_code(obs)
             codes = tuple(code for _ in ran_list)
+            if code is None and not refused and stop_line(str(obs)) is not None:
+                stopped = ran_list
+        else:
+            # Multi-selector text: "[selector]\n<observation>" blocks; a block headed by the
+            # engine's stop line is a selector that ran and was stopped, not one never run.
+            text = str(obs)
+            for match in re.finditer(r"(?:^|\n)\[([^\]\n]+)\]\n", text):
+                name = match.group(1).strip()
+                if name in ran_list and stop_line(text[match.end():]) is not None:
+                    stopped += (name,)
+            if not stopped and stop_line(text) is not None:
+                stopped = tuple(name for name, code in zip(ran_list, codes)
+                                if not (type(code) is int and code >= 0))
         return project_scoped_run(declared, ran_list, tuple(codes),
-                                  row if isinstance(row, Mapping) else None)
+                                  row if isinstance(row, Mapping) else None, stopped=stopped)
     except Exception:                                                # noqa: BLE001
         return None, True
 
@@ -8226,6 +8249,12 @@ def run_tests_for_selectors(root: pathlib.Path, fn: str, selectors: Sequence[str
         # mistake an unrun selector for an unstructured test result.
         combined = (predispatch_refused[0].split("\n", 1)[-1].splitlines()[0] + "\n" +
                     "\n\n".join(observations))
+        return coalesce_combined_observation(combined, gate_observations), tuple(codes)
+    from kernel_check_bound import stop_line
+    stopped = [line for obs in gate_observations if (line := stop_line(obs)) is not None]
+    if stopped and not any(code == 1 for code in codes):
+        # A selector the engine stopped has no exit code: no aggregate exit, the stop leads.
+        combined = (stopped[0] + "\n" + "\n\n".join(observations))
         return coalesce_combined_observation(combined, gate_observations), tuple(codes)
     if all(code == 0 for code in codes):
         aggregate = 0
@@ -10722,7 +10751,38 @@ def _carry_length_cutoff_recovery(messages, capture, tool_calls=(), *, defer_jou
         request_id=getattr(capture, "request_id", None),
         defer_journal=defer_journal,
     )
+    _record_requirement_accounting_carry(
+        capture, recovered=recovered, finish_reason=finish_reason,
+        reasoning=reasoning_content, reply=content)
     return recovered
+
+
+def _record_requirement_accounting_carry(capture, *, recovered, finish_reason, reasoning, reply):
+    """Keep the parts of a no-action turn that may hold the accounting it was asked for.
+
+    Only the newest recovered no-action turn has a carry: each one replaces it,
+    and a turn whose request did not ask for the accounting clears it. The
+    request shows it inside the requirement block until product code changes.
+    """
+    from kernel_requirement_accounting import enabled as requirement_accounting_enabled
+
+    if not recovered or not requirement_accounting_enabled():
+        return
+    from kernel_length_cutoff import MAX_WORKING_NOTE_BYTES, WORKING_NOTE_HEADER
+    from kernel_requirement_accounting import asks_accounting, carry_record, store_carry
+    from kernel_wire_truth_facts import REQUIREMENT_ACCOUNTING_KEY
+
+    runtime = getattr(capture, "completion_owner_runtime", None)
+    truth = getattr(capture, "_wire_truth_context", None)
+    asked = isinstance(truth, Mapping) and asks_accounting(truth.get(REQUIREMENT_ACCOUNTING_KEY))
+    reasoning = reasoning if isinstance(reasoning, str) else ""
+    reply = reply if isinstance(reply, str) else ""
+    note_tail = min(len(reasoning.encode("utf-8", "replace")),
+                    MAX_WORKING_NOTE_BYTES - len(WORKING_NOTE_HEADER.encode("utf-8")))
+    carry = carry_record(cause="length" if finish_reason == "length" else "no_action",
+                         reasoning=reasoning, note_tail_bytes=note_tail,
+                         reply=reply) if asked else None
+    store_carry(runtime, carry)
 
 
 def _record_no_tool_text_action(measurement, reply, *, cutoff_recovered):
@@ -13458,6 +13518,11 @@ def work(d, *, resume=None):
             except Exception as _error:  # noqa: BLE001 - a failed rebind must fall back to replay
                 _kernel_checkpoint.refuse_restored_setup(POC.parent, _error)
         if _spec_witnesses_on:
+            # Requests built while the synchronous extraction below runs say the
+            # requirement list is not ready (kernel_requirement_accounting).
+            from kernel_requirement_accounting import enabled as requirement_accounting_enabled
+            if requirement_accounting_enabled():
+                measurement._spec_obligation_stage = "pending"
             try:
                 _spec_runtime = measurement
                 if (_spec_witnesses_on
@@ -13516,6 +13581,9 @@ def work(d, *, resume=None):
                 if _spec_witnesses_on:
                     _witness_initialization_failed = True
         if _spec_witnesses_on:
+            from kernel_requirement_accounting import enabled as requirement_accounting_enabled
+            if requirement_accounting_enabled():
+                measurement._spec_obligation_stage = "finished"
             measurement._spec_witness_done_gate_on = _spec_witnesses_on and not _witness_decoupled
             measurement._blind_witness_initialization_failed = _witness_initialization_failed
         if os.environ.get("STATEFRAME_HONEST_SUBMIT_VISIBLE_GATE", "off").strip().lower() == "on":
@@ -20312,9 +20380,12 @@ def work(d, *, resume=None):
                         _pvo = bolt.pivot.observe({
                             "kind": "test",
                             "fingerprint": _sig or f"exit:{bolt.last_test_exit}",
-                            # A passing scoped run is neither GREEN nor a product failure.
+                            # A passing scoped run is neither GREEN nor a product failure;
+                            # a check the engine stopped before it completed has no verdict.
                             "result_class": ("GREEN" if bolt.last_test_green
                                              else "PARTIAL_PASS" if bolt.last_test_exit == 0
+                                             else "INCOMPLETE" if (bolt.last_test_exit is None
+                                                                   and _stopped_by_engine(obs))
                                              else "PRODUCT_RED"),
                             "turn": step,
                         })

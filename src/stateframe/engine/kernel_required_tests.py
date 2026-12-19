@@ -953,6 +953,12 @@ def run_visible_pytest(workspace, manifest, selectors, *, collect=False, pinned=
         proc = result.completed
         if refusal := original_test_integrity(root, original_row):
             raise ValueError(refusal)
+        stop = result.execution_stop
+        if isinstance(stop, dict) and stop.get("cause") == "check_bound":
+            # The bound's own words: which selection, the CPU it used and its limit (did not complete).
+            from kernel_check_watchdog import incomplete_label
+            shown = " ".join(selectors[:3]) + (" ..." if len(selectors) > 3 else "") if selectors else None
+            raise ValueError(incomplete_label(stop, selector=shown).splitlines()[0])
         if (result.execution_stop or result.timed_out or result.cleanup_finding
                 or report.is_symlink() or not report.is_file()
                 or report.stat().st_size > MAX_PYTEST_REPORT_BYTES):

@@ -339,7 +339,8 @@ def _selector_scope(selector: str, value: object) -> tuple[str, ...]:
 
 def _execution_termination(exit_code: object, reported: object = None) -> str:
     explicit = _text(reported).strip().upper()
-    if explicit in {"NO_PROGRESS", "TELEMETRY_UNAVAILABLE", "SUPERVISION_ERROR", "USER_DEADLINE", "CANCELLED", "EXTERNAL_SIGNAL"}:
+    if explicit in {"NO_PROGRESS", "TELEMETRY_UNAVAILABLE", "SUPERVISION_ERROR", "USER_DEADLINE", "CANCELLED",
+                    "EXTERNAL_SIGNAL", "CHECK_BOUND"}:
         return explicit
     if explicit in {"RESOURCE_LIMIT", "KILLED", "SIGKILL", "OUT_OF_MEMORY"}:
         return "RESOURCE_LIMIT"

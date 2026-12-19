@@ -24,6 +24,10 @@ try:
 except ImportError:
     from kernel_exec_tracker import (Descendants, ProcessIdentity, ProcessTable, _TaskInfo,
                                      recorded_launch_identity)
+try:
+    from . import kernel_check_bound as _bound
+except ImportError:
+    import kernel_check_bound as _bound
 
 SAMPLE_SECONDS = 0.5
 MAX_SAMPLE_GAP = 1.5
@@ -53,6 +57,9 @@ class CheckWatchdogConfig:
     stall_seconds: float = DEFAULT_STALL_SECONDS
     on_event: EventSink = field(default=_diagnostic_event, compare=False, repr=False)
     on_progress: Callable[[int, str], None] | None = field(default=None, compare=False, repr=False)
+    # Set by run_sandboxed for each execution: the CPU and engine-deadline bound
+    # (kernel_check_bound.CheckBound). Busy work cannot renew it.
+    bound: object | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if (isinstance(self.stall_seconds, bool)
@@ -221,6 +228,17 @@ class CheckWatchdog:
         self.stop_cause: str | None = None
         self._terminal_emitted = False
         self._unsupervised_since: float | None = None
+        bound = config.bound
+        self._meter = (_bound.CheckCpuMeter(getattr(bound, "cgroup", None))
+                       if bound is not None else None)
+        self.bound_trigger: str | None = None
+        self.bound_cpu_seconds = 0.0
+        self.bound_process_cpu_seconds = 0.0
+        self.bound_stopped_at: float | None = None
+
+    def completed_cpu(self, process_peak_hint: float | None = None) -> tuple[float, float] | None:
+        """(busiest-process CPU, tree CPU) of a finished execution; None without a bound."""
+        return self._meter.completed(process_peak_hint) if self._meter is not None else None
 
     def _emit(self, name: str, fields: dict[str, object]) -> None:
         try:
@@ -230,9 +248,45 @@ class CheckWatchdog:
             pass
 
     def observe(self, now: float, current: ProgressSnapshot | None, *,
-                output_bytes: int = 0, completed_work: int = 0) -> bool:
+                output_bytes: int = 0, completed_work: int = 0,
+                process_cpu_peak: float | None = None) -> bool:
         if self.stop_cause is not None:
             return True
+        sampled_before = self._sample_at
+        if self._observe_progress(now, current, output_bytes=output_bytes,
+                                  completed_work=completed_work):
+            return True
+        if self._meter is None or self._sample_at == sampled_before:
+            return False
+        return self._bound_reached(now, current, process_cpu_peak)
+
+    def _bound_reached(self, now: float, current: ProgressSnapshot | None,
+                       process_cpu_peak: float | None = None) -> bool:
+        """Busiest-process CPU, tree CPU and the engine deadline; activity never renews any.
+
+        The deadline is checked first: when it and a CPU limit are both reached, the engine
+        stopping itself is the true reason.
+        """
+        bound = self.config.bound
+        identities = tuple(current.cpu.keys()) if current is not None else ()
+        accumulated = self.cpu_ticks / _bound.TICKS_PER_SECOND
+        self.bound_cpu_seconds, self.bound_process_cpu_seconds = self._meter.take_reading(
+            identities, accumulated, process_cpu_peak)
+        deadline = getattr(bound, "deadline_monotonic", None)
+        if deadline is not None and now >= deadline:
+            self.bound_trigger = _bound.TRIGGER_DEADLINE
+        elif self.bound_process_cpu_seconds >= float(getattr(bound, "cpu_seconds")):
+            self.bound_trigger = _bound.TRIGGER_PROCESS
+        elif self.bound_cpu_seconds >= float(bound.tree_cpu_seconds):
+            self.bound_trigger = _bound.TRIGGER_TREE
+        else:
+            return False
+        self.bound_stopped_at = now
+        self.stop_cause = _bound.CAUSE
+        return True
+
+    def _observe_progress(self, now: float, current: ProgressSnapshot | None, *,
+                          output_bytes: int = 0, completed_work: int = 0) -> bool:
         previous_time = self._sample_at
         if previous_time is not None and now - previous_time < SAMPLE_SECONDS:
             return False
@@ -315,7 +369,29 @@ class CheckWatchdog:
             self.stop_cause = "no_progress"
         return self.stop_cause is not None
 
-    def stop_payload(self, *, cleanup_ok: bool, cause: str = "no_progress") -> dict[str, object]:
+    def stop_payload(self, *, cleanup_ok: bool, cause: str = "no_progress",
+                     output: str = "") -> dict[str, object]:
+        if cause == _bound.CAUSE and self.config.bound is not None:
+            bound = self.config.bound
+            stopped_at = self.bound_stopped_at if self.bound_stopped_at is not None else bound.started_monotonic
+            trigger = self.bound_trigger or _bound.TRIGGER_PROCESS
+            report = _bound.bound_report(bound, trigger=trigger,
+                                         cpu_seconds=self.bound_cpu_seconds,
+                                         process_cpu_seconds=self.bound_process_cpu_seconds,
+                                         now=stopped_at, stdout=output)
+            cpu_trigger = trigger != _bound.TRIGGER_DEADLINE
+            tree = trigger == _bound.TRIGGER_TREE
+            limit = report["tree_limit_cpu_seconds" if tree else "limit_cpu_seconds"]
+            return {"schema": "stateframe-execution-stop/1", "cause": cause, "scope": "check",
+                    "resource": "cpu_seconds" if cpu_trigger else None,
+                    "requested": limit,
+                    "effective": limit,
+                    "observed": report["cpu_seconds" if tree else "process_cpu_seconds"],
+                    "mechanism": _bound.MECHANISM_CPU if cpu_trigger else _bound.MECHANISM_DEADLINE,
+                    "evidence": "observed", "inactivity_seconds": None,
+                    "progress_sequence": self.progress_sequence,
+                    "last_progress_kind": self.last_progress_kind, "cleanup_ok": cleanup_ok,
+                    "bound": report}
         return {"schema": "stateframe-execution-stop/1", "cause": cause, "scope": "check",
                 "resource": None, "requested": None, "effective": None, "observed": None,
                 "mechanism": "host_progress_watchdog", "evidence": "observed",
@@ -323,8 +399,9 @@ class CheckWatchdog:
                 "progress_sequence": self.progress_sequence,
                 "last_progress_kind": self.last_progress_kind, "cleanup_ok": cleanup_ok}
 
-    def stopped(self, *, cleanup_ok: bool, cause: str = "no_progress") -> dict[str, object]:
-        payload = self.stop_payload(cleanup_ok=cleanup_ok, cause=cause)
+    def stopped(self, *, cleanup_ok: bool, cause: str = "no_progress",
+                output: str = "") -> dict[str, object]:
+        payload = self.stop_payload(cleanup_ok=cleanup_ok, cause=cause, output=output)
         if not self._terminal_emitted:
             self._terminal_emitted = True
             self._emit("execution_stopped", payload.copy())
@@ -337,7 +414,15 @@ def execution_stop_outcome(stop: Mapping[str, object]) -> str:
         return "NO_PROGRESS"
     if cause == "resource_limit":
         return "RESOURCE_LIMIT"
+    # check_bound and the other host stops: the check did not complete.
     return "INCOMPLETE"
+
+
+def incomplete_label(stop: Mapping[str, object], *, selector: str | None = None) -> str:
+    """What a caller tells the model about a stopped check."""
+    if stop.get("cause") == _bound.CAUSE and isinstance(stop.get("bound"), Mapping):
+        return _bound.describe_stop(stop, selector=selector)
+    return "check incomplete: " + str(stop["cause"]).replace("_", " ")
 
 
 def validate_execution_stop(value: object) -> dict[str, object] | None:
@@ -349,12 +434,14 @@ def validate_execution_stop(value: object) -> dict[str, object] | None:
     allowed = {"schema", "cause", "scope", "resource", "requested", "effective", "observed",
                "mechanism", "evidence", "inactivity_seconds", "progress_sequence",
                "last_progress_kind", "cleanup_ok"}
+    if value.get("cause") == _bound.CAUSE:
+        allowed = allowed | {"bound"}
     if set(value) != allowed:
         raise ValueError("invalid execution stop fields")
     cause = value["cause"]
     if not isinstance(cause, str) or cause not in {
             "no_progress", "resource_limit", "user_deadline", "cancelled",
-            "external_signal", "supervision_error", "telemetry_unavailable"}:
+            "external_signal", "supervision_error", "telemetry_unavailable", _bound.CAUSE}:
         raise ValueError("invalid execution stop cause")
     scope = value["scope"]
     if not isinstance(scope, str) or scope not in {"check", "shell", "job"}:
@@ -382,7 +469,10 @@ def validate_execution_stop(value: object) -> dict[str, object] | None:
     if value["cause"] == "no_progress" and (value["resource"] is not None
                                              or not value["inactivity_seconds"]):
         raise ValueError("invalid no-progress stop")
-    return dict(value)
+    detached = dict(value)
+    if cause == _bound.CAUSE:
+        detached["bound"] = _bound.validate_bound(value["bound"])
+    return detached
 
 
 class IncompleteCheck(str):

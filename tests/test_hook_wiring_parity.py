@@ -49,9 +49,16 @@ _OPTIONAL_EXTRA_KINDS = (
 )
 
 
+# Kinds this candidate records once per check that the release baseline never recorded:
+# check_started marks every check launch for the CPU bound (kernel_check_bound.STARTED_EVENT).
+# They are dropped from the current side only while the baseline has none of them.
+_PER_CHECK_ADDED_KINDS = ("check_started",)
+
+
 def _assert_journal_kinds_match_release(baseline_kinds, current_kinds):
     """Allow one extra of each optional kind only when that kind is absent from the baseline."""
-    trimmed = list(current_kinds)
+    trimmed = [kind for kind in current_kinds
+               if kind not in _PER_CHECK_ADDED_KINDS or kind in baseline_kinds]
     for kind in _OPTIONAL_EXTRA_KINDS:
         baseline_count = baseline_kinds.count(kind)
         current_count = trimmed.count(kind)
@@ -60,6 +67,16 @@ def _assert_journal_kinds_match_release(baseline_kinds, current_kinds):
         if current_count > baseline_count:
             del trimmed[len(trimmed) - 1 - trimmed[::-1].index(kind)]
     assert trimmed == baseline_kinds
+
+
+def test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none():
+    baseline = ["run_started", "check_receipt", "check_receipt", "run_done"]
+    current = ["run_started", "check_started", "check_receipt", "check_started", "check_receipt", "run_done"]
+    _assert_journal_kinds_match_release(baseline, current)
+    with pytest.raises(AssertionError):
+        _assert_journal_kinds_match_release(baseline, [*current[:-1], "check_receipt", "run_done"])
+    with pytest.raises(AssertionError):
+        _assert_journal_kinds_match_release(["check_started", *baseline], current)
 
 
 def test_journal_kind_parity_rejects_unexpected_extra_kind():

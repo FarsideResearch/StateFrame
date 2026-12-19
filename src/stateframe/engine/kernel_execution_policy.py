@@ -8,7 +8,7 @@ fall back to a raw host process.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import errno
 import logging
@@ -37,6 +37,10 @@ from kernel_check_watchdog import (CheckWatchdog, CheckWatchdogConfig, LaunchPro
                                    host_check_cpu_seconds, progress_sample)
 from kernel_reason_log import emit_kill, emit_refusal
 if __package__:
+    from . import kernel_check_bound as _check_bound
+else:
+    import kernel_check_bound as _check_bound
+if __package__:
     from .kernel_test_isolation import SandboxReadGrants, isolated_command, sandbox_executable
 else:
     from kernel_test_isolation import SandboxReadGrants, isolated_command, sandbox_executable
@@ -60,7 +64,8 @@ DEFAULT_CPU_SECONDS = 30.0
 # small value. With the resident-memory supervisor enforcing the real budget, this is the
 # per-process reservation ceiling; without the supervisor the budget itself stays the limit.
 SUPERVISED_DATA_CEILING_BYTES = 2 * 1024 * 1024 * 1024
-# Checks have no product CPU budget. A positive host override remains available.
+# No per-process RLIMIT_CPU on checks unless the host selects one. Every check is still
+# bounded by kernel_check_bound (busiest-process and tree CPU, and the engine deadline).
 CHECK_CPU_BACKSTOP_SECONDS = None
 MAX_CPU_SECONDS = 86400.0
 DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
@@ -1361,6 +1366,121 @@ def _kill_check_family(process: subprocess.Popen[bytes], *, cause: str, why: str
                            cause=cause, why=why, diagnostic_only=True)
 
 
+def _bound_stop_why(watchdog: CheckWatchdog) -> str:
+    bound = watchdog.config.bound
+    limit = float(getattr(bound, "cpu_seconds", 0.0))
+    if watchdog.bound_trigger == _check_bound.TRIGGER_DEADLINE:
+        return "check still running at the engine deadline"
+    if watchdog.bound_trigger == _check_bound.TRIGGER_TREE:
+        return (f"check process tree used {watchdog.bound_cpu_seconds:.1f} CPU seconds, "
+                f"its bound of {_check_bound.TREE_FACTOR * limit:.1f}")
+    return (f"one check process used {watchdog.bound_process_cpu_seconds:.1f} CPU seconds, "
+            f"its per-process bound of {limit:.1f}")
+
+
+def _bound_identity(command: Sequence[object], root: str | os.PathLike[str],
+                    env: Mapping[object, object] | None) -> tuple[str, str]:
+    try:
+        return (_check_bound.check_key(command, root, env),
+                _check_bound.check_label(command, root))
+    except Exception:  # noqa: BLE001 - an unreadable identity still gets the no-history bound
+        return "", str(command[0]) if command else "check"
+
+
+def _not_rerun_result(key: str, label: str, root: str | os.PathLike[str],
+                      command: Sequence[object]) -> PolicyResult | None:
+    """The recorded bound stop of the same check on unchanged files, or None to execute."""
+    memo = _check_bound.LEDGER.stop_for(key) if key else None
+    if memo is None:
+        return None
+    tree = _check_bound.tree_digest(root)
+    if tree is None or tree != memo.tree:
+        return None
+    stop = dict(memo.stop)
+    stop["bound"] = {**dict(stop["bound"]), "not_rerun": True}
+    _check_bound.publish(_check_bound.NOT_RERUN_EVENT, check=label, check_key=key,
+                         limit_cpu_seconds=stop["bound"]["limit_cpu_seconds"],
+                         process_cpu_seconds=stop["bound"]["process_cpu_seconds"],
+                         cpu_seconds=stop["bound"]["cpu_seconds"])
+    return PolicyResult(
+        completed=subprocess.CompletedProcess(_arguments(command), memo.returncode,
+                                              memo.stdout, memo.stderr),
+        timed_out=False, process_group_killed=False, output_truncated=False,
+        capabilities=memo.capabilities, pid=None, read_grants=memo.read_grants,
+        execution_stop=stop)
+
+
+def policy_not_executed(result: object) -> bool:
+    """True for a bound stop answered from its record: nothing was launched, nothing to reap."""
+    stop = getattr(result, "execution_stop", None)
+    bound = stop.get("bound") if isinstance(stop, Mapping) else None
+    return isinstance(bound, Mapping) and bound.get("not_rerun") is True
+
+
+def _start_bound(key: str, label: str, cgroup: Path | None) -> object:
+    try:
+        profile = host_check_cpu_seconds()
+    except ValueError as error:
+        raise ExecutionPolicyError(str(error)) from error
+    now = time.monotonic()
+    bound = _check_bound.derive_bound(key, label, now=now, profile_cpu_seconds=profile,
+                                      cgroup=str(cgroup) if cgroup is not None else None)
+    left = (round(bound.deadline_monotonic - now, 1)
+            if bound.deadline_monotonic is not None else None)
+    _check_bound.publish(_check_bound.STARTED_EVENT, check=label, check_key=key,
+                         limit_cpu_seconds=round(bound.cpu_seconds, 3),
+                         tree_limit_cpu_seconds=round(bound.tree_cpu_seconds, 3), basis=bound.basis,
+                         prior_cpu_seconds=(round(bound.prior_cpu_seconds, 3)
+                                            if bound.prior_cpu_seconds is not None else None),
+                         engine_deadline_seconds_left=left)
+    return bound
+
+
+def _finish_bound(bound: object, key: str, root: str | os.PathLike[str], process: object,
+                  result: PolicyResult) -> None:
+    """Record a completed check's cost, or remember and report a bound stop."""
+    try:
+        stop = result.execution_stop
+        if isinstance(stop, Mapping) and stop.get("cause") == _check_bound.CAUSE:
+            report = stop["bound"]
+            tree = _check_bound.tree_digest(root) if key else None
+            # The model is told "not re-run on unchanged files" only when this record exists.
+            report["remembered"] = tree is not None
+            if tree is not None:
+                _check_bound.LEDGER.record_stop(key, _check_bound.StopMemo(
+                    tree=tree, stop=dict(stop), returncode=result.completed.returncode,
+                    stdout=_check_bound.tail(result.completed.stdout),
+                    stderr=_check_bound.tail(result.completed.stderr),
+                    capabilities=result.capabilities, read_grants=result.read_grants))
+            _check_bound.publish(_check_bound.STOPPED_EVENT, check=report["check"], check_key=key,
+                                 trigger=report["trigger"], basis=report["basis"],
+                                 limit_cpu_seconds=report["limit_cpu_seconds"],
+                                 tree_limit_cpu_seconds=report["tree_limit_cpu_seconds"],
+                                 process_cpu_seconds=report["process_cpu_seconds"],
+                                 cpu_seconds=report["cpu_seconds"],
+                                 wall_seconds=report["wall_seconds"],
+                                 remembered=report["remembered"],
+                                 prior_cpu_seconds=report["prior_cpu_seconds"],
+                                 last_test=report["last_test"],
+                                 finished_tests=report["finished_tests"],
+                                 cleanup_ok=stop.get("cleanup_ok"))
+            return
+        if stop is None and not result.timed_out and key:
+            measured = getattr(process, "_stateframe_bound_cpu", None)
+            process_cpu, tree_cpu = measured if isinstance(measured, tuple) else (0.0, 0.0)
+            wall = time.monotonic() - float(getattr(bound, "started_monotonic"))
+            _check_bound.LEDGER.record_completed(key, process_cpu, wall)
+            # Engine log only: per-check cost for operators, no journal growth per check.
+            _check_bound.publish(_check_bound.FINISHED_EVENT, journal=False,
+                                 check=getattr(bound, "label", ""), check_key=key,
+                                 process_cpu_seconds=round(process_cpu, 3),
+                                 cpu_seconds=round(tree_cpu, 3), wall_seconds=round(wall, 3),
+                                 limit_cpu_seconds=round(float(getattr(bound, "cpu_seconds")), 3),
+                                 basis=getattr(bound, "basis", ""))
+    except Exception:  # noqa: BLE001 - bookkeeping never changes the check result
+        _LOGGER.debug("check bound bookkeeping failed", exc_info=True)
+
+
 def _collect(process: subprocess.Popen[bytes], input_data: bytes | None, deadline: float | None,
              output_limit: int, *, observer_fd: int | None = None,
              observer_buffer: bytearray | None = None,
@@ -1481,13 +1601,19 @@ def _collect(process: subprocess.Popen[bytes], input_data: bytes | None, deadlin
                 # telemetry still invalidates the evidence window above.
                 pending = (current is None
                            and getattr(process, "_stateframe_check_sample_pending", False))
-                stalled = False if pending else watchdog.observe(now, current, output_bytes=total)
+                stalled = False if pending else watchdog.observe(
+                    now, current, output_bytes=total,
+                    process_cpu_peak=getattr(process, "check_peak_process_cpu_seconds", None))
                 if stalled and not child_exited_unreaped(process):
                     cause = watchdog.stop_cause
                     group_killed = _kill_check_family(process, cause=cause,
                         why=("check made no observed progress for the inactivity window"
-                             if cause == "no_progress" else "check progress telemetry unavailable"))
-                    process.execution_stop = watchdog.stopped(cleanup_ok=group_killed, cause=cause)
+                             if cause == "no_progress"
+                             else _bound_stop_why(watchdog) if cause == _check_bound.CAUSE
+                             else "check progress telemetry unavailable"))
+                    process.execution_stop = watchdog.stopped(
+                        cleanup_ok=group_killed, cause=cause,
+                        output=bytes(buffers["stdout"]).decode("utf-8", errors="replace"))
                     pipe_cleanup_failed = not group_killed
                     break
         if trace is not None and child_exited_unreaped(process):
@@ -1571,6 +1697,10 @@ def _collect(process: subprocess.Popen[bytes], input_data: bytes | None, deadlin
                 time.sleep(.02)
             group_killed = True
     process.check_cpu_seconds_used = _exited_unit_cpu_seconds(process)
+    if watchdog is not None:
+        # Read before the per-command cgroup is removed: (busiest-process CPU, tree CPU).
+        process._stateframe_bound_cpu = watchdog.completed_cpu(
+            getattr(process, "check_peak_process_cpu_seconds", None))
     if pre_reap_cleanup is not None:
         pre_reap_cleanup()
     process.wait(timeout=1)
@@ -1617,6 +1747,12 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
     if isinstance(cpu_seconds, _UnselectedLimit):
         cpu_seconds = check_cpu_backstop_seconds() if check_watchdog is not None else DEFAULT_CPU_SECONDS
     output_limit = int(_limit_value("output_limit", output_limit, maximum=4 * 1024 * 1024))
+    bound_key = bound_label = ""
+    if check_watchdog is not None:
+        bound_key, bound_label = _bound_identity(command, root, env)
+        repeated = _not_rerun_result(bound_key, bound_label, root, command)
+        if repeated is not None:
+            return repeated
     nproc_budget = (int(_limit_value("nproc", nproc, maximum=256))
                     if platform.system() == "Linux" else None)
     payload = input_data.encode("utf-8") if isinstance(input_data, str) else input_data
@@ -1650,6 +1786,13 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
               if nproc_budget is not None else None)
     child_reaped = False
     read_grants: list[SandboxReadGrants] = []
+    if check_watchdog is not None:
+        try:
+            check_watchdog = replace(check_watchdog, bound=_start_bound(bound_key, bound_label, cgroup))
+        except BaseException:
+            if cgroup is not None:
+                _remove_command_cgroup(cgroup)
+            raise
     try:
         spawn_options = {
             "env": env, "internal_env": child_internal_env,
@@ -1788,7 +1931,7 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
     if cleanup_error is not None:
         raise cleanup_error
     profile_payload = bytes(profile_buffer) if profile_buffer else None
-    return PolicyResult(
+    result = PolicyResult(
         completed=subprocess.CompletedProcess(
             _arguments(command), process.returncode, stdout, stderr),
         timed_out=timed_out,
@@ -1811,12 +1954,16 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
         cleanup_finding=cleanup_finding,
         execution_stop=getattr(process, "execution_stop", None),
     )
+    if check_watchdog is not None:
+        _finish_bound(check_watchdog.bound, bound_key, root, process, result)
+    return result
 
 
 __all__ = [
     "CHECK_CPU_BACKSTOP_SECONDS", "CapabilityReport", "DEFAULT_CPU_SECONDS", "DEFAULT_FILE_BYTES",
     "DEFAULT_MEMORY_BYTES", "ExecutionPolicyError", "MAX_OUTPUT_BYTES",
     "PolicyResult", "available", "capability_report", "policy_memory_limit_mechanism",
-    "check_cpu_backstop_seconds", "finish_supervision", "policy_read_grants", "require_capabilities",
+    "check_cpu_backstop_seconds", "finish_supervision", "policy_not_executed", "policy_read_grants",
+    "require_capabilities",
     "run_sandboxed", "sandboxed_popen", "supervised_process",
 ]
