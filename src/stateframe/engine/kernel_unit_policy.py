@@ -1150,11 +1150,16 @@ def run_check_command(clone: Path, selector: str) -> str:
         raise
     if result.cleanup_finding is not None:
         raise UnitCheckCleanupError(result.cleanup_finding)
-    reap_check_group(result.pid, token=token)
+    if __package__:
+        from .kernel_execution_policy import policy_not_executed
+    else:
+        from kernel_execution_policy import policy_not_executed
+    if not policy_not_executed(result):
+        reap_check_group(result.pid, token=token)
     execution_stop = getattr(result, "execution_stop", None)
     if execution_stop is not None:
-        from kernel_check_watchdog import IncompleteCheck
-        return IncompleteCheck("check incomplete: " + str(execution_stop["cause"])
+        from kernel_check_watchdog import IncompleteCheck, incomplete_label
+        return IncompleteCheck(incomplete_label(execution_stop)
                                + "\n" + result.completed.stdout + result.completed.stderr,
                                execution_stop, exit_code=result.completed.returncode)
     if result.timed_out:

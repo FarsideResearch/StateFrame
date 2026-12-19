@@ -56,7 +56,7 @@ _TEST_KINDS = {
 }
 _EXECUTION_STOP_CAUSES = frozenset({
     "no_progress", "resource_limit", "user_deadline", "cancelled",
-    "external_signal", "supervision_error", "telemetry_unavailable",
+    "external_signal", "supervision_error", "telemetry_unavailable", "check_bound",
 })
 _EXECUTION_STOP_OUTCOMES = {
     "NO_PROGRESS": "no_progress",
@@ -66,6 +66,7 @@ _EXECUTION_STOP_OUTCOMES = {
     "EXTERNAL_SIGNAL": "external_signal",
     "SUPERVISION_ERROR": "supervision_error",
     "TELEMETRY_UNAVAILABLE": "telemetry_unavailable",
+    "CHECK_BOUND": "check_bound",
 }
 
 

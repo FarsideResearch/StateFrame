@@ -1955,6 +1955,15 @@
       "stability": "internal"
     },
     {
+      "file": "send-starts.jsonl",
+      "format": "jsonl",
+      "optional": true,
+      "since": "unknown",
+      "fields": [],
+      "condition": "Written when the engine starts or finishes a physical model request.",
+      "stability": "internal"
+    },
+    {
       "file": "vital-events.jsonl",
       "format": "jsonl",
       "optional": true,

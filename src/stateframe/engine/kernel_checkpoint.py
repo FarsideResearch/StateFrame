@@ -80,12 +80,13 @@ MAX_STATE_BYTES = 2 << 30
 # before the engine starts; an older copy would erase that reconciliation.
 # The advisory TESTMAKER worker can publish concurrently, so its keyed tape and
 # the physical send receipts outside the solver replay cursor survive restores.
+# The send start/end rows are physical request records as well and survive for the same reason.
 SKIP_RUN_ENTRIES = frozenset({"checkpoints", "attempts", "parent", ".engine.lock", ".run.lock",
                               "spec.json", "child-traceback.txt", "engine-result.json", "summary.json",
                               "engine.log", "checkpoint-refused.json", "tool-tape.jsonl",
                               "hook-tape.jsonl", "hook-bundle", "hooks", "hook-scratch", "parallel",
                               "mutations", ".workspace-objects.json", ".turn-publication",
-                              "testmaker-tape", "side-sends.jsonl"})
+                              "testmaker-tape", "side-sends.jsonl", "send-starts.jsonl"})
 
 # Keep writer diagnostics independent of the mutable errno.errorcode table and exception text.
 _OS_ERROR_NAMES = types.MappingProxyType({

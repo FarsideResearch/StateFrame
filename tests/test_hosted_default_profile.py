@@ -52,6 +52,8 @@ HOSTED_DELTA = {
     "STATEFRAME_WITNESS_REVISION_BUDGET_S": "90",
     # One validated failing generated check is shown in full on every request while it fails.
     "STATEFRAME_FOCUSED_RED": "on",
+    # Main requests list the task's requirement sentences until the first edit is applied.
+    "STATEFRAME_REQUIREMENT_ACCOUNTING": "on",
 }
 SPEC_SOURCE_SWITCHES = (
     "STATEFRAME_SPEC_EXTRACTION_GUARDS", "STATEFRAME_SPEC_EXTRACTION_REASONING_EFFORT",
@@ -66,8 +68,10 @@ CHECK_VALIDATOR_SWITCHES = (
 )
 # Hosted-only switches added after the R1 gate run: in the delta, absent from its launch environment.
 FOCUSED_RED_SWITCHES = ("STATEFRAME_FOCUSED_RED",)
+REQUIREMENT_ACCOUNTING_SWITCHES = ("STATEFRAME_REQUIREMENT_ACCOUNTING",)
 HOSTED_DELTA_ADDED_AFTER_GATE_RUN = ("STATEFRAME_REMOTE_SILENCE_CAP_S", *SPEC_SOURCE_SWITCHES,
-                                     *CHECK_VALIDATOR_SWITCHES, *FOCUSED_RED_SWITCHES)
+                                     *CHECK_VALIDATOR_SWITCHES, *FOCUSED_RED_SWITCHES,
+                                     *REQUIREMENT_ACCOUNTING_SWITCHES)
 
 
 def _document(name: str) -> dict:

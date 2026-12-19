@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,9 @@ FACT_FIELDS = (
     "last_refused_action_reason",
 )
 FACT_AUX_FIELDS = ("applied_edit_status",)
+# Context key for the task requirement sentences shown beside open_requirement_ids.
+REQUIREMENT_ACCOUNTING_KEY = "requirement_accounting"
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +401,8 @@ def _context_facts(
     if extra_gate is not None:
         certification_complete = False
     return facts, require_done, applied_edit, turns_left, {
+        **({REQUIREMENT_ACCOUNTING_KEY: _requirement_accounting(runtime, request_id)}
+           if _requirement_accounting_enabled() else {}),
         "candidate_changed": changed,
         "current_green": current_green,
         "certification_complete": certification_complete,
@@ -411,6 +417,45 @@ def _context_facts(
             shared_done_decision.to_dict() if shared_done_decision is not None else None
         ),
     }
+
+
+def _requirement_accounting_enabled() -> bool:
+    try:
+        from kernel_requirement_accounting import enabled
+    except ImportError:
+        return False
+    return enabled()
+
+
+def _requirement_accounting(runtime: object, request_id: str) -> str | None:
+    """Task requirement sentences until product code changes; never blocks a request.
+
+    The form (whole, cut, a one-line note, or none) is the one qualification
+    fitted for this request id (kernel_requirement_budget).
+    """
+    try:
+        from kernel_requirement_budget import block_for
+
+        return block_for(runtime, request_id)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError) as error:
+        # Leaving the block out shows nothing false; the request goes ahead.
+        _LOGGER.warning("requirement sentences unavailable (%s)", type(error).__name__)
+        return None
+
+
+def _with_requirement_accounting(
+        rendered: list[dict[str, str]], block: object,
+) -> list[dict[str, str]]:
+    """Place the block directly after the open_requirement_ids fact line."""
+    if not isinstance(block, str) or not block:
+        return rendered
+    prefix = f"[WIRE_TRUTH_FACT {FACT_SCHEMA}] open_requirement_ids: "
+    for index, message in enumerate(rendered):
+        if message["content"].startswith(prefix):
+            updated = dict(message)
+            updated["content"] = message["content"] + "\n\n" + block
+            return [*rendered[:index], updated, *rendered[index + 1:]]
+    return rendered
 
 
 def capture_context(capture: object, runtime: object, body: Mapping[str, object], *,
@@ -590,9 +635,9 @@ def add_fact_messages(
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list):
         return body
-    rendered = render_fact_messages(facts | {
+    rendered = _with_requirement_accounting(render_fact_messages(facts | {
         "done_dispatch_outcome": context.get("done_dispatch_outcome"),
-    })
+    }), context.get(REQUIREMENT_ACCOUNTING_KEY))
     if append_only:
         messages = list(raw_messages)
         messages.extend(message for message in rendered if message not in messages)
@@ -608,7 +653,8 @@ def add_fact_messages(
 
 
 __all__ = [
-    "FACT_AUX_FIELDS", "FACT_FIELDS", "FACT_SCHEMA", "add_fact_messages",
+    "FACT_AUX_FIELDS", "FACT_FIELDS", "FACT_SCHEMA", "REQUIREMENT_ACCOUNTING_KEY",
+    "add_fact_messages",
     "capture_context", "fact_failures", "fact_value", "render_fact_messages",
     "retrieve_fact_omission",
 ]

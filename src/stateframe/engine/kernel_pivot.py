@@ -706,6 +706,8 @@ _GREEN_RESULTS = frozenset({"GREEN", "PRODUCT_GREEN"})
 _NON_PRODUCT_RESULTS = frozenset(
     {
         "NO_VERDICT",
+        # A check the engine stopped before it completed: no pass or fail on the product.
+        "INCOMPLETE",
         "SELECTOR_ERROR",
         "INFRA",
         "INFRA_FAILURE",

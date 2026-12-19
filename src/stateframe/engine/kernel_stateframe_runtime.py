@@ -9936,7 +9936,15 @@ class StateFrameRuntime:
                 tuple(getattr(self.owner, "f2p_ids", ()) or ()),
                 tuple(self.required_public_selectors()))
             executed: dict[str, int] = {}
+            stopped: list[str] = []
             for receipt in canonical_check_receipts:
+                if (isinstance(receipt, Mapping)
+                        and str(receipt.get("termination_reason", "")).upper() == "CHECK_BOUND"):
+                    # Ran and was stopped by the engine before completing: not "not run".
+                    scope = receipt.get("selector_scope")
+                    stopped.extend(str(s).strip() for s in (
+                        scope if isinstance(scope, (list, tuple)) and scope
+                        else [receipt.get("selector") or ""]) if str(s).strip())
                 if not isinstance(receipt, Mapping) or receipt.get("execution_complete") is not True:
                     continue
                 outcome = str(receipt.get("outcome", "")).upper()
@@ -9954,7 +9962,7 @@ class StateFrameRuntime:
             names = list(executed)
             return project_scoped_run(
                 declared, names, [executed[n] for n in names],
-                row if isinstance(row, Mapping) else None)
+                row if isinstance(row, Mapping) else None, stopped=stopped)
         except Exception:  # noqa: BLE001 - advisory projection never breaks verification
             return None, True
 

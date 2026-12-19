@@ -76,6 +76,7 @@ PROFILE_ONLY = {
     "STATEFRAME_WITNESS_MAX_RUNS",
     "STATEFRAME_WITNESS_REVISION_BUDGET_S",
     "STATEFRAME_FOCUSED_RED",
+    "STATEFRAME_REQUIREMENT_ACCOUNTING",
 }
 # Placeholders in the extension guide and prefixes of per-role variables, not settings.
 EXAMPLES = {"STATEFRAME_MY_SWITCH"}

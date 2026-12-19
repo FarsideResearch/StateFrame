@@ -25,6 +25,21 @@ class _CarryNormalPressure(Exception):
     """
 
 
+def _accounting_capacity_response(allocated, tools_changed: bool) -> str | None:
+    """Why a certified build that carries the requirement block gave something up, if it did."""
+    if tools_changed:
+        return "tool_surface_compacted"
+    if allocated is None:
+        return None
+    if getattr(allocated, "fits_without_degrade", True) is not True:
+        return "sources_degraded"
+    snapshot = allocated.rendered.certificate.snapshot
+    for name in ("omission_notice", "guaranteed_floor", "omitted_wire_facts"):
+        if getattr(snapshot, name, None):
+            return name
+    return None
+
+
 class _CarryFloorPressure(Exception):
     """Retry the guaranteed floor with one fewer optional carrier block."""
 
@@ -437,9 +452,14 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
     from kernel_body_serialization_memo import qualification_reuse_enabled
 
     reuse = qualification_reuse_enabled()
+    from kernel_requirement_accounting import NONE_RUNG
+    from kernel_requirement_accounting import enabled as requirement_accounting_enabled
+    from kernel_requirement_budget import select as select_accounting
 
     def build_floor():
         shed = 0
+        # The guaranteed floor never carries the task requirement block.
+        select_accounting(runtime, getattr(capture, "request_id", None), NONE_RUNG)
         # With no carrier left, qualification reports its real capacity stop.
         while True:
             if deadline is not None and time.monotonic() >= deadline:
@@ -454,23 +474,38 @@ def build_qualified_request(capture, runtime, body, *, endpoint, key, deadline=N
     def build_candidate():
         from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
         from kernel_guaranteed_floor import FloorRequired
+        from kernel_requirement_budget import build_with_block
         from kernel_wire_truth_gate import WireTruthBlocked
 
         use_floor = working_set_enabled() and getattr(capture, "_qualified_adapter", None) is not None
         if use_floor and getattr(capture, "_guaranteed_floor_requested", False):
             return build_floor()
-        try:
+
+        def normal_build(shed):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("request deadline expired before normal qualification")
+            return _build_qualified_request(
+                capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
+                reuse=reuse, input_digest=input_digest,
+                recovery="normal" if use_floor else None, shed_carried=shed)
+
+        def earlier_build():
             shed = 0
             while True:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("request deadline expired before normal qualification")
                 try:
-                    return _build_qualified_request(
-                        capture, runtime, body, endpoint=endpoint, key=key, deadline=deadline,
-                        reuse=reuse, input_digest=input_digest,
-                        recovery="normal" if use_floor else None, shed_carried=shed)
+                    return normal_build(shed)
                 except _CarryNormalPressure:
                     shed += 1
+
+        try:
+            if not requirement_accounting_enabled():
+                return earlier_build()
+            # The task requirement block gives way before every other capacity
+            # response, including shedding carried blocks.
+            return build_with_block(
+                runtime, getattr(capture, "request_id", None), normal_build,
+                carried_pressure=_CarryNormalPressure,
+                capacity_errors=(FrameFit5ImpossibleMinimum, FloorRequired, WireTruthBlocked))
         except FrameFit5ImpossibleMinimum:
             if (working_set_enabled() or getattr(capture, "_capacity_retry_compact_tool_prose", False)
                     or not body.get("tools")):
@@ -527,6 +562,7 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         render_visibility_sources,
     )
     from kernel_request_visibility import qualify_visibility
+    from kernel_requirement_budget import AccountingPressure, PressureJournal
     from kernel_request_reprepare import PreparationInput, replacement_wire_layout
     from kernel_request_tool_surface import author_final_tool_surface
     from kernel_tool_schema_lint import lint_tools, ToolSchemaContractError
@@ -562,6 +598,8 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
     truth = capture_context(candidate, context, body, side_call=False)
     from kernel_wire_truth_facts import require_fact_context
     truth = require_fact_context(truth)
+    from kernel_wire_truth_facts import REQUIREMENT_ACCOUNTING_KEY
+    accounting_shown = enabled() and bool(truth.get(REQUIREMENT_ACCOUNTING_KEY))
     if enabled():
         body = add_fact_messages(body, truth, append_only=False)
         from kernel_release_wire_claims import READ_PREFIX, read_contract_capsule
@@ -1048,6 +1086,14 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
                     "messages": body["messages"], "tools": body.get("tools", []),
                 }) <= note_fit_ceiling
 
+            if accounting_shown:
+                # The requirement block is budgeted first: over the ceiling it
+                # shrinks before any working note is trimmed.
+                excess = token_estimate({
+                    "messages": body["messages"], "tools": body.get("tools", []),
+                }) - note_fit_ceiling
+                if excess > 0:
+                    raise AccountingPressure("frame_ceiling_estimate", excess_chars=4 * excess + 4)
             fit_working_note_tail(body["messages"], working_note_fits)
         from kernel_frame_allocation_capture import FrameFit5ImpossibleMinimum
         from kernel_working_set_live import prepare_live
@@ -1055,8 +1101,13 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
         original_tools = body.get("tools")
         carry_recovery = carried and recovery in {"normal", "floor"}
         journal = context.journal
+        candidate_journal = candidate.journal
         if carry_recovery:
             context.journal = _CarryFloorJournal(journal)
+        watches = ()
+        if accounting_shown:
+            watches = (PressureJournal(context.journal), PressureJournal(candidate_journal))
+            context.journal, candidate.journal = watches
         try:
             body, allocated = prepare_live(candidate, context, body,
                 dialect=provider_capabilities.dialect,
@@ -1091,8 +1142,17 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             runtime.working_set_state = copy.deepcopy(context.working_set_state)
             raise
         finally:
-            if carry_recovery:
+            if carry_recovery or accounting_shown:
                 context.journal = journal
+            candidate.journal = candidate_journal
+            for watch in watches:
+                watch.disarm()
+        if accounting_shown:
+            # A watched event may have been swallowed by a fail-open handler.
+            pressure = (next((watch.tripped for watch in watches if watch.tripped), None)
+                        or _accounting_capacity_response(allocated, body.get("tools") != original_tools))
+            if pressure is not None:
+                raise AccountingPressure(pressure)
         if body.get("tools") != original_tools:
             # Tool prose is part of the owner seal. Rebind it through the same
             # author that owns compact capacity-retry surfaces.
@@ -1107,6 +1167,13 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             reconcile_suffix(candidate, body)
         projection_recovered = False
     else:
+        legacy_journals = (context.journal, candidate.journal)
+        legacy_tools = body.get("tools")
+        watches = ()
+        if accounting_shown:
+            # The detached candidate is discarded if the watch stops this build.
+            watches = (PressureJournal(legacy_journals[0]), PressureJournal(legacy_journals[1]))
+            context.journal, candidate.journal = watches
         if not reuse:
             before_fit_bytes = len(json.dumps(body).encode())
         body = finalize_frame_candidate(context, candidate, body, frame_counter=token_estimate)
@@ -1136,6 +1203,12 @@ def _build_qualified_request(capture, runtime, body, *, endpoint, key, deadline,
             fitted_inputs, fitted_delivery,
             meter=_request_token_meter(context, candidate), endpoint=endpoint, key=key,
         )
+        context.journal, candidate.journal = legacy_journals
+        for watch in watches:
+            watch.disarm()
+        if accounting_shown and (projection_recovered or body.get("tools") != legacy_tools
+                                 or any(watch.tripped for watch in watches)):
+            raise AccountingPressure("legacy_capacity_response")
     measurement_trial = getattr(candidate, "_working_set_measurement_trial", None)
     if recovered_wire is None:
         publish_layout_record(candidate)

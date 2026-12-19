@@ -181,7 +181,8 @@ def test_parent_comparison_cache_preserves_completion_wire_and_journal(tmp_path,
         assert response == b'{"choices":[{}]}'
         wire_tape = {
             path.relative_to(run).as_posix(): path.read_bytes().hex()
-            for path in sorted(run.rglob("*")) if path.is_file()
+            # send-starts.jsonl holds a wall-clock time and pid per request: compared separately.
+            for path in sorted(run.rglob("*")) if path.is_file() and path.name != "send-starts.jsonl"
         }
         wire_hashes = {
             path: hashlib.sha256(bytes.fromhex(content)).hexdigest()

@@ -11,7 +11,11 @@ from pathlib import Path
 
 from kernel_authored_check import admit_authored_check
 from kernel_authored_check_lifecycle import pair_executions
-from kernel_check_watchdog import check_watchdog_config, validate_execution_stop
+from kernel_check_watchdog import (
+    check_watchdog_config,
+    incomplete_label,
+    validate_execution_stop,
+)
 from kernel_execution_policy import check_cpu_backstop_seconds, run_sandboxed
 
 
@@ -56,8 +60,13 @@ def _run_side(snapshot: Mapping[str, object], path: str, source: bytes,
     output = result.completed.stdout + result.completed.stderr
     stop = validate_execution_stop(getattr(result, "execution_stop", None))
     if stop is not None:
+        # A bound stop did not complete (no verdict); it is not an unrunnable check.
+        bound_stop = stop["cause"] == "check_bound"
         return {"check_identity": identity, "side": side, "revision": revision,
-                "status": "UNRUNNABLE", "reason": stop["cause"], "execution_stop": stop,
+                "status": "UNKNOWN" if bound_stop else "UNRUNNABLE",
+                # The model reads this result: a bound stop carries its own truthful sentence.
+                "reason": incomplete_label(stop, selector=path) if bound_stop else stop["cause"],
+                "execution_stop": stop,
                 "execution_complete": False, "reached_target": False, "integrity": False,
                 "exit_code": result.completed.returncode, "output_tail": output[-4096:]}
     reached = marker in output

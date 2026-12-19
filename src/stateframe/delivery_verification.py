@@ -189,10 +189,17 @@ def incomplete_apply_refusal(
     terminal = summary.get("engine_terminal")
     status = terminal.get("result") if isinstance(terminal, Mapping) else None
     runtime = summary.get("runtime_outcome")
-    if not (
+    child_exit = summary.get("child_exit_code")
+    # The watchdog stopped the engine at the run deadline (124), with no result or a time-limit
+    # result published: a time-limit stop like the engine's own. The checks below still demand a
+    # retained green capture and a passing host check bound to these exact bytes.
+    watchdog_deadline_stop = (type(child_exit) is int and child_exit == 124
+                              and runtime == "budget_stop"
+                              and (status is None or status in outcomes.BUDGET_STOPS))
+    if not (watchdog_deadline_stop or (
         isinstance(status, str)
-        and type(summary.get("child_exit_code")) is int
-        and summary.get("child_exit_code") == 0
+        and type(child_exit) is int
+        and child_exit == 0
         and (
             (runtime == "budget_stop" and status in outcomes.BUDGET_STOPS)
             or (
@@ -200,7 +207,7 @@ def incomplete_apply_refusal(
                 and status in {"RUN_INCOMPLETE", "STOPPED_INCOMPLETE"}
             )
         )
-    ):
+    )):
         return "the run did not reach an eligible incomplete stop"
     if (
         summary.get("artifact") != "partial"

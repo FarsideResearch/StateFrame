@@ -207,8 +207,11 @@ try:
     kernel_bounded_http.request_bytes(wire, "http://localhost/chat", "")
 finally:
     ACTIVE_REQUEST.reset(active)
+# send-starts.jsonl (per-request start/end rows with a wall-clock time and pid) is newer than
+# the compared tree; every other artifact must still match byte for byte.
+SEND_STARTS = "send-starts.jsonl"
 print(json.dumps({str(p.relative_to(run)):p.read_bytes().hex()
-                  for p in run.rglob("*") if p.is_file()}, sort_keys=True))
+                  for p in run.rglob("*") if p.is_file() and p.name != SEND_STARTS}, sort_keys=True))
 '''
     outputs = []
     for checkout, name in ((baseline, "baseline"), (root, "current")):
@@ -266,8 +269,11 @@ try:
     kernel_bounded_http.request_bytes(wire, "http://localhost/chat", "")
 finally:
     ACTIVE_REQUEST.reset(active)
+# send-starts.jsonl (per-request start/end rows with a wall-clock time and pid) is newer than
+# the compared tree; every other artifact must still match byte for byte.
+SEND_STARTS = "send-starts.jsonl"
 print(json.dumps({str(p.relative_to(run)):p.read_bytes().hex()
-                  for p in run.rglob("*") if p.is_file()}, sort_keys=True))
+                  for p in run.rglob("*") if p.is_file() and p.name != SEND_STARTS}, sort_keys=True))
 '''
     outputs = []
     for checkout, name in ((baseline, "baseline"), (root, "current")):

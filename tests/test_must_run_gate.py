@@ -165,6 +165,7 @@ EXPECTED_ENTRIES = (
     ("tests/test_hook_diet_parity.py::test_no_hooks_diet_breakdown_keeps_021_sections_and_allowlist", "all"),
     ("tests/test_hook_diet_parity.py::test_wired_diet_admits_typed_hook_panel", "all"),
     ("tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes", "requires:host_sandbox"),
+    ("tests/test_hook_wiring_parity.py::test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_release_diet_counts_allow_only_verified_schema_effects", "requires:host_sandbox"),
     ("tests/test_hook_wiring_parity.py::test_spec_key_parity_rejects_unexpected_extra_key", "requires:host_sandbox"),
@@ -582,6 +583,8 @@ EXPECTED_ASSERTIONS = {
         "assert result['sections']['user_hooks']['messages'] == 1",
     "tests/test_hook_wiring_parity.py::test_diet_owner_menu_alignment_rejects_unrelated_input_changes":
         "assert message == current_message and aligned == after",
+    "tests/test_hook_wiring_parity.py::test_journal_kind_parity_drops_per_check_kinds_only_when_the_baseline_has_none":
+        "assert trimmed == baseline_kinds",
     "tests/test_hook_wiring_parity.py::test_journal_kind_parity_rejects_unexpected_extra_kind":
         "assert trimmed == baseline_kinds",
     "tests/test_hook_wiring_parity.py::test_release_diet_counts_allow_only_verified_schema_effects":

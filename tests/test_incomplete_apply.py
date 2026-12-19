@@ -85,6 +85,7 @@ def invoke(tmp_path, monkeypatch, capsys):
         final_value=SELECTED,
         after_checks=None,
         pytest_mode=None,
+        engine_stop=None,
     ):
         def check(command, cwd, **_kwargs):
             # Exercise both baseline and final bytes with a deterministic, offline Python check.
@@ -104,7 +105,8 @@ def invoke(tmp_path, monkeypatch, capsys):
                 "execution_complete": True,
             }
 
-        def drive(run, *_args):
+        def drive(run, options, *_args):
+            options._engine_stop = engine_stop  # as the watchdog records its stop
             worker = tmp_path / ("resumed-worker" if resume else "fixture-worker")
             worker.mkdir()
             value = worker / "value.py"
@@ -511,6 +513,28 @@ def test_cli_applies_checked_capture_and_reports_incomplete(invoke, result, runt
     }
 
 
+STALL_STOP = {"cause": "no_work", "fired_after_s": 100.0, "before_run_deadline_s": 60.0,
+              "idle_s": 600.0, "stall_window_s": 600.0}
+
+
+@pytest.mark.parametrize("result", ["DEADLINE_EXCEEDED", None])
+def test_cli_applies_checked_capture_after_a_stalled_engine_stop(invoke, result):
+    """The watchdog stopped a stalled engine at its wall (124), with or without a published
+    time-limit result: the retained green capture is host-checked and applied like an engine stop."""
+    run, repo, run_dir = invoke
+    status, summary, _ = run(result, child_exit=124, engine_stop=STALL_STOP)
+    assert status == summary["exit_code"] == 1
+    assert summary["runtime_outcome"] == "budget_stop"
+    assert summary["child_exit_code"] == 124
+    assert summary["check_outcome"] == "pass"
+    assert summary["applied_incomplete"] is True
+    assert summary["applied_in_place"] == ["value.py"]
+    assert (repo / "value.py").read_text() == SELECTED
+    receipt = json.loads((run_dir / "apply-receipt.json").read_text())
+    assert receipt["runtime_outcome"] == "budget_stop"
+    assert receipt["check_receipt_id"] == "fixture-public-check"
+
+
 def test_cli_human_summary_names_applied_bytes_and_incomplete_run(invoke):
     run, _, _ = invoke
     status, _, output = run("DEADLINE_EXCEEDED", json_output=False)
@@ -523,8 +547,13 @@ def test_cli_human_summary_names_applied_bytes_and_incomplete_run(invoke):
     ("result", "options", "expected_original"),
     [
         ("DEADLINE_EXCEEDED", {"write_flags": ()}, STARTER),
+        # A kill at the run deadline is not checked or applied, as before.
         ("DEADLINE_EXCEEDED", {"child_exit": 124}, STARTER),
+        ("DEADLINE_EXCEEDED", {"child_exit": 124, "engine_stop": {"cause": "deadline"}}, STARTER),
         ("DEADLINE_EXCEEDED", {"retained": False}, STARTER),
+        ("DEADLINE_EXCEEDED", {"child_exit": 124, "engine_stop": STALL_STOP, "retained": False}, STARTER),
+        ("DEADLINE_EXCEEDED", {"child_exit": 124, "engine_stop": STALL_STOP, "failed": True}, STARTER),
+        ("ENGINE_ERROR", {"child_exit": 124, "engine_stop": STALL_STOP}, STARTER),
         ("DEADLINE_EXCEEDED", {"test": False}, STARTER),
         ("DEADLINE_EXCEEDED", {"failed": True}, STARTER),
         ("DEADLINE_EXCEEDED", {"changed_test": True}, STARTER),

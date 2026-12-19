@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -12,6 +13,65 @@ from stateframe.engine.kernel_prompt_accounting import (
 )
 
 SIDE_SENDS = "side-sends.jsonl"
+# One "start" row before every physical model request and one "end" row when it returns or fails,
+# written by the engine child. A request killed in flight keeps only its start row, so it stays
+# visible and is counted with unknown cost. Its own file: the replay tape (sends.jsonl, wire/) and
+# the side-send receipts keep their exact format.
+SEND_STARTS = "send-starts.jsonl"
+
+
+def append_send_event(run: Path, row: Mapping[str, object]) -> None:
+    """Durably append one send start/end row (fsync: it must survive a kill a moment later)."""
+    line = (json.dumps(dict(row), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    descriptor = os.open(run / SEND_STARTS,
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(descriptor, line)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def unrecorded_requests(run: Path) -> list[dict[str, object]]:
+    """Physical requests that have no usage receipt, one row each, in start order.
+
+    ``in_flight``: started and never ended (the engine was stopped while it waited).
+    ``failed_unrecorded``: ended with an error that left no sends.jsonl or side-send row.
+    ``unreceipted_response``: answered, but no usage receipt exists (a request made outside any
+    engine request capture, or whose receipt row could not be written).
+    Their cost is unknown, never zero. A torn final line from a killed writer is ignored.
+    """
+    try:
+        raw = (run / SEND_STARTS).read_bytes()
+    except FileNotFoundError:
+        return []
+    starts: dict[str, dict[str, object]] = {}
+    ends: dict[str, dict[str, object]] = {}
+    for line in raw.split(b"\n"):
+        try:
+            row = json.loads(line) if line.strip() else None
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        if row.get("event") == "start":
+            starts.setdefault(row["id"], row)
+        elif row.get("event") == "end":
+            ends.setdefault(row["id"], row)
+    result = []
+    for request_id, start in starts.items():
+        end = ends.get(request_id)
+        if end is None:
+            state = "in_flight"
+        elif end.get("recorded") is False:
+            state = "failed_unrecorded" if end.get("outcome") == "error" else "unreceipted_response"
+        else:
+            continue
+        result.append({key: start.get(key) for key in (
+            "id", "send", "call_kind", "auxiliary", "attempt", "request_bytes", "request_sha256",
+            "max_output_tokens", "started_unix")} | {"state": state, **(
+                {"error": end.get("error")} if end is not None else {})})
+    return result
 
 
 def _count(value: object) -> int | None:
