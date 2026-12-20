@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -255,14 +256,62 @@ def test_saves_match_the_original_capture_while_the_run_grows(tmp_path, monkeypa
         assert shortcuts.relearned > 0
 
 
+def _set_pool_scan_age(monkeypatch, age_ns: int) -> None:
+    """Control the verifier's scan age, leaving file metadata and all other clocks real."""
+    clock = checkpoint.time
+    verify = checkpoint._verify_snapshot_bytes
+    started = ContextVar("pool_scan_start", default=None)
+
+    class ScanClock:
+        @staticmethod
+        def time_ns():
+            instant = started.get()
+            return clock.time_ns() if instant is None else instant
+
+        def __getattr__(self, name):
+            return getattr(clock, name)
+
+    def scan(path, before, *args, **kwargs):
+        token = started.set(max(before.st_mtime_ns, before.st_ctime_ns) + age_ns)
+        try:
+            return verify(path, before, *args, **kwargs)
+        finally:
+            started.reset(token)
+
+    monkeypatch.setattr(checkpoint, "time", ScanClock())
+    monkeypatch.setattr(checkpoint, "_verify_snapshot_bytes", scan)
+
+
 @posix_only
 @pytest.mark.parametrize("background", [True, False])
 def test_saves_match_the_original_capture_under_the_racy_window(tmp_path, monkeypatch, background):
-    """Default 2 s window: every file here is recent, so the stable-only shortcut never fires."""
+    """A scan inside the default window must stay ineligible even on a slow host."""
+    assert checkpoint._RACY_WINDOW_NS == 2_000_000_000
+    _set_pool_scan_age(monkeypatch, 1_999_999_999)
     outcomes, shortcuts = _compare(tmp_path, monkeypatch, background=background,
                                    racy=checkpoint._RACY_WINDOW_NS)
     assert all(kind == "saved" for kind, *_ in outcomes)
+    assert not checkpoint._STABLE_POOL_IDENTITIES
     assert shortcuts.unchanged == 0
+
+
+@posix_only
+@pytest.mark.parametrize("age_ns,stable", [(2_000_000_000, False), (2_000_000_001, True)])
+def test_pool_shortcut_requires_a_scan_strictly_outside_the_window(tmp_path, monkeypatch,
+                                                                  age_ns, stable):
+    _set_pool_scan_age(monkeypatch, age_ns)
+    source, target = tmp_path / "live", tmp_path / "pool"
+    data = b"same bytes"
+    known = (len(data), hashlib.sha256(data).hexdigest())
+    for path in (source, target):
+        _write(path, data, 1_000_000_000)
+    for path in (source, target):
+        assert not checkpoint._pooled_unchanged(str(source), str(target), known)
+        assert checkpoint._check_snapshot_file(path, digest_hint=known[1]) == known
+        key = checkpoint._snapshot_file_cache_key(path.lstat(), checkpoint._SECRET_GENERATION, known[1])
+        assert key in checkpoint._VERIFIED_POOL_IDENTITIES
+        assert (key in checkpoint._STABLE_POOL_IDENTITIES) is stable
+    assert checkpoint._pooled_unchanged(str(source), str(target), known) is stable
 
 
 def _rewrite_live_same_size(relative: str):

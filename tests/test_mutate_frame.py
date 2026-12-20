@@ -34,6 +34,127 @@ def test_authoring_surface_keeps_only_live_gate_resolvers():
         pass_gates_vector=lambda _tools: SimpleNamespace(recoveries=())), tools)
 
 
+def test_active_authoring_revalidates_recovery_against_current_tools():
+    from kernel_mutate_projection import (
+        authoring_dispatch_allowed,
+        authoring_tools,
+        require_authoring_surface,
+    )
+
+    pending = True
+
+    def vector(offered):
+        names = {tool["function"]["name"] for tool in offered}
+        available = pending and {"read_check_receipt", "run_tests"} <= names
+        resolvers = ("read_check_receipt", "run_tests") if available else ()
+        return SimpleNamespace(recoveries=tuple({"tool": key} for key in resolvers))
+
+    runtime = SimpleNamespace(pass_gates_vector=vector)
+    tools = [{"function": {"name": name}} for name in
+             ("mutate", "done", "read", "edit", "run_tests", "shell", "read_check_receipt")]
+    selected = authoring_tools(tools, runtime)
+    actions = [tool["function"]["name"] for tool in selected]
+    assert actions == ["mutate", "read", "run_tests", "read_check_receipt"]
+    capture = SimpleNamespace(completion_owner_runtime=runtime, request_action_contract={
+        "callable_actions": actions, "admitted_tool_schemas": selected,
+    })
+    require_authoring_surface(capture)
+    assert not authoring_dispatch_allowed("run_tests", runtime, selected[:-1])
+    pending = False
+    with pytest.raises(RuntimeError, match="broader than the authoring frame"):
+        require_authoring_surface(capture)
+    assert not authoring_dispatch_allowed("run_tests", runtime, selected)
+    assert [tool["function"]["name"] for tool in authoring_tools(tools, runtime)] == ["mutate", "read"]
+
+
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("phase", ["open", "replayed", "ordinary", "off"])
+def test_authoring_control_survives_ordinary_upstream_menu(tmp_path, monkeypatch, checked, phase):
+    import kernel_agent_tools
+    import kernel_completion_owner as owner
+    import kernel_greenlock_menu_authority as authority
+    import kernel_greenlock_terminal_fixes
+    import kernel_mutate_runtime as mutation_runtime
+    import kernel_post_green_menu
+    import kernel_tool_surface
+    from kernel_mutate_projection import authoring_tools
+    from kernel_mutate_records import Journal
+
+    level = "off" if phase == "off" else "authored"
+    monkeypatch.setenv("STATEFRAME_MUTATIONS", level)
+    journal = Journal(tmp_path)
+    mutation = mutation_runtime.MutationRuntime(level="authored", journal=journal)
+    if phase in {"open", "replayed"}:
+        fields = {"op": "enter", "id": "observer", "args": '{"goal":"Observe metadata","kind":"hook"}'}
+        assert "episode e1 OPEN" in mutation.dispatch(fields, "open", remaining_turns=10)
+        if phase == "replayed":
+            mutation = mutation_runtime.MutationRuntime(level="authored", journal=journal)
+            mutation._replay_state(fields, "open")
+        assert mutation.episode is not None
+    monkeypatch.setattr(mutation_runtime, "service", lambda: mutation)
+    monkeypatch.setattr(kernel_agent_tools, "service", lambda: None)
+    monkeypatch.setattr(kernel_tool_surface, "dispatch_admissible",
+                        lambda name, **_kwargs: name != "mutate" or level == "authored")
+    monkeypatch.setattr(kernel_post_green_menu, "capability_floor_needed", lambda _runtime: False)
+    monkeypatch.setattr(kernel_greenlock_terminal_fixes, "red_reopen_rule", lambda *_args: None)
+    monkeypatch.setattr(authority, "_lock_decide", lambda _lock, name, _args, **_kwargs:
+                        authority.Decision(name, True, "not_engaged"))
+    monkeypatch.setattr(owner, "_contract_terminal_text", lambda _runtime: True)
+    runtime = SimpleNamespace(
+        _greenlock_menu_authority_upstream=frozenset({"done", "read", "edit"}),
+        required_public_selectors=lambda: ["check"] if checked else [],
+    )
+    lock = SimpleNamespace(runtime=runtime, terminal_engaged=False)
+    tools = [{"function": {"name": name}} for name in ("done", "read", "edit", "mutate")]
+    decisions = authority.menu_decisions(lock, authoring_tools(tools) if mutation.episode else tools)
+    names = [name for name, decision in decisions.items() if decision.allowed]
+    actively_authoring = phase in {"open", "replayed"}
+    assert ("mutate" in names) is actively_authoring
+    assert authority.decide(lock, "mutate").allowed is actively_authoring
+    if actively_authoring:
+        assert names == ["read", "mutate"]
+        assert owner._contract_route(runtime, [], names, provider_request=True) == ("repair", None)
+    else:
+        assert names == ["done", "read", "edit"]
+        assert owner._contract_route(runtime, [], names, provider_request=True) == ("submit", None)
+
+
+@pytest.mark.parametrize("rule", ["runner_capability_unavailable", "stopped", "continuation_gate",
+                                  "readiness_disposition"])
+def test_mutation_authoring_control_preserves_real_dispatch_denials(monkeypatch, rule):
+    import kernel_agent_tools
+    import kernel_greenlock_menu_authority as authority
+    import kernel_greenlock_terminal_fixes
+    import kernel_mutate_runtime
+    import kernel_post_green_menu
+    import kernel_tool_surface
+
+    monkeypatch.setenv("STATEFRAME_MUTATIONS", "authored")
+    monkeypatch.setattr(kernel_mutate_runtime, "service",
+                        lambda: SimpleNamespace(episode={"id": "e1"}))
+    monkeypatch.setattr(kernel_agent_tools, "service", lambda: None)
+    monkeypatch.setattr(kernel_post_green_menu, "capability_floor_needed", lambda _runtime: False)
+    monkeypatch.setattr(kernel_greenlock_terminal_fixes, "red_reopen_rule", lambda *_args: None)
+    monkeypatch.setattr(kernel_tool_surface, "dispatch_admissible",
+                        lambda _name, **_kwargs: rule != "runner_capability_unavailable")
+    monkeypatch.setattr(authority, "_lock_decide", lambda _lock, name, _args, **_kwargs:
+                        authority.Decision(name, rule != "stopped",
+                                           "stopped" if rule == "stopped" else "not_engaged"))
+    if rule == "continuation_gate":
+        monkeypatch.setattr(authority, "_intersect_continuation",
+                            lambda _lock, decision, **_kwargs:
+                            authority.Decision(decision.action, False, rule))
+    if rule == "readiness_disposition":
+        monkeypatch.setattr(authority, "_intersect_readiness",
+                            lambda _lock, decision, _args, **_kwargs:
+                            authority.Decision(decision.action, False, rule))
+    runtime = SimpleNamespace(_greenlock_menu_authority_upstream=frozenset({"done", "read"}))
+    lock = SimpleNamespace(runtime=runtime, terminal_engaged=False)
+    assert authority.decide(lock, "mutate", for_menu=True).rule == rule
+    decision = authority.decide(lock, "mutate")
+    assert not decision.allowed and decision.rule == rule
+
+
 def test_authoring_view_is_bounded_and_contains_goal():
     from kernel_mutate_projection import authoring_view
     from kernel_context import token_estimate

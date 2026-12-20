@@ -957,7 +957,16 @@ def decide(lock: object, action: object, arguments: Mapping[str, object] | None 
     if (decision.allowed and decision.rule not in {"capability_floor", "live_gate_verification"}
             and upstream is not None and not lock.terminal_engaged
             and name not in upstream and not quiet_pending_verification):
-        decision = Decision(name, False, "upstream_menu_policy")
+        # The mutation authoring frame is projected after the ordinary upstream
+        # menu. Its live episode still needs its control tool to submit or leave.
+        # This only reconciles the stale menu snapshot; capability, green lock,
+        # continuation and readiness decisions above still have to allow it.
+        authoring_control = False
+        if name == "mutate":
+            from kernel_completion_owner import _mutation_authoring_active
+            authoring_control = _mutation_authoring_active()
+        if not authoring_control:
+            decision = Decision(name, False, "upstream_menu_policy")
     if not decision.allowed:
         # Q23 NO_RED_TERMINAL: a tool reopened from a red empty menu must remain
         # dispatchable through the same authority for this request.
