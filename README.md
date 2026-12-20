@@ -8,6 +8,8 @@ StateFrame is an Open Agent Engine for long-running agents, built and measured o
 
 ## Why StateFrame
 
+When you save another checkpoint, the engine can reuse files it has verified in the checkpoint pool. This reduces disk writes on long runs where most files stay unchanged. See [run storage](docs/guide/storage.md) for how to resume.
+
 Each point says whether it is **measured** (we have the number) or **by design** (it follows from how requests are built; no benchmark yet).
 
 - **The engine budgets each prompt.** On a 65,536-token server slot, the default profile starts with 28,512 tokens for the prompt. A required source file can use more room when the minimum reply still fits. In an earlier 300-request run configured for 33,344 prompt tokens, the largest prompt used 32,159.

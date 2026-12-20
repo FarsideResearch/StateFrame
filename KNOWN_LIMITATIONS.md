@@ -1,5 +1,7 @@
 # Known limitations
 
+Checkpoint reuse helps most when many files stay unchanged between saves. New or changed files still require capture and verification. Runs spent mostly waiting for a model or an external command may see little change in total time.
+
 The review diff can represent a new empty regular file with ordinary non-executable permissions when the path uses ASCII letters, digits, slashes, dots, underscores or hyphens. Other empty additions, empty deletions and binary changes can still appear as omission notices. Inspect the work copy for these paths before applying a diff. In-place delivery uses the selected files directly.
 
 On macOS, a PATH entry that cannot be inspected grants no access to its target. A check that actually needs that command can still fail. Exit tracking uses the system wait interface on 64-bit macOS when Python omits it.

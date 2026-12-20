@@ -2618,6 +2618,107 @@ def _pool_identity(path: Path) -> tuple[int, str]:
     return info.st_size, digest.hexdigest()
 
 
+def _relearn_pooled_target(source: Path, target: Path, source_info: os.stat_result,
+                           known: tuple[int, str]) -> tuple[int, str] | None:
+    """The full capture's result for a pooled file whose only stale proof is its pool inode's.
+
+    The forked writer publishes a staged copy by linking it into the pool and removing the staging
+    name. Both change the pool inode's ctime after this process cached its identity, and the writer
+    re-verifies the published inode in its own memory only. So the next save found the target
+    uncached and ran the full capture: a private copy of the live file, fsynced and scanned, then a
+    hash of the pool file, then the copy was discarded because the pool already held those bytes.
+    This runs the same checks in the same order without the throwaway copy. The live bytes are read
+    once under the copy's stat guards, scanned and hashed; the pool file is then verified exactly as
+    the full capture verifies it. Errors keep the full capture's type and text. Returns None (the
+    caller then runs the full capture) whenever that capture would do anything else: the pool file
+    is gone or not a regular file, or the secret set changed during the scan.
+    """
+    artifact_root = _SAVE.get("artifact_root")
+    pool_root = _SAVE.get("pool_root")
+    if not (isinstance(artifact_root, Path) and isinstance(pool_root, Path)):
+        return None
+    try:
+        staged_target = artifact_root / POOL_DIR / target.relative_to(pool_root)
+    except ValueError:
+        return None
+    _private_dir(staged_target.parent)  # the full capture prepares its staging folder first
+
+    def stable_signature(info: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    generation = _SECRET_GENERATION
+    refusal: CheckpointError | None = None
+    descriptor = None
+    try:
+        descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_CLOEXEC", 0))
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode)
+                or stable_signature(opened) != stable_signature(source_info)):
+            raise CheckpointError("run file changed during checkpoint capture")
+        digest = hashlib.sha256()
+        tail = None
+        copied = 0
+        while True:
+            block = os.read(descriptor, 1 << 20)
+            if not block:
+                break
+            copied += len(block)
+            digest.update(block)
+            if refusal is None:
+                # The full capture scans its copy only after the stat checks below, so a
+                # refusal waits until those checks have passed.
+                try:
+                    tail = _check_registered_secrets(
+                        block, tail, final=False, failure_type=_StateFileSecretError)
+                except _StateFileSecretError as error:
+                    refusal = error
+            _writer_progress()
+        after_copy = os.fstat(descriptor)
+        path_after_copy = os.lstat(source)
+        if (copied != opened.st_size
+                or stable_signature(after_copy) != stable_signature(opened)
+                or stable_signature(path_after_copy) != stable_signature(opened)):
+            raise CheckpointError("run file changed during checkpoint capture")
+    except OSError as error:
+        raise CheckpointError("run file could not be captured for checkpoint") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    if refusal is None:
+        try:
+            _check_registered_secrets(b"", tail, failure_type=_StateFileSecretError)
+        except _StateFileSecretError as error:
+            refusal = error
+    if refusal is not None:
+        raise refusal
+    value = digest.hexdigest()
+    if value != known[1]:
+        raise CheckpointError("pooled file changed during checkpoint capture")
+    if generation != _SECRET_GENERATION:
+        return None  # the full capture rescans its copy under the new secret set
+    identity = (opened.st_size, value)
+    if known != identity:
+        raise CheckpointError("pooled file identity changed during checkpoint capture")
+
+    try:
+        current_target = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise CheckpointError("snapshot file could not be inspected") from error
+    if not stat.S_ISREG(current_target.st_mode):
+        return None
+    target_identity = _check_snapshot_file(target, digest_hint=known[1])
+    if target_identity != known:
+        raise CheckpointError("pooled file identity changed during checkpoint capture")
+    if (current_target.st_dev, current_target.st_ino) == (source_info.st_dev, source_info.st_ino):
+        raise CheckpointError("checkpoint artifact identity conflict")
+    if generation == _SECRET_GENERATION:
+        _VERIFIED_POOL_IDENTITIES.add(_snapshot_file_cache_key(source_info, generation, value))
+    return identity
+
+
 def _capture_snapshot_file(
         source: Path, target: Path, *, known: tuple[int, str] | None = None,
         new_pool_files: list[Path] | None = None, prefer_clone: bool = False,
@@ -2659,6 +2760,15 @@ def _capture_snapshot_file(
             _verify_snapshot_bytes(target, target_info, generation, known[1])
             if generation == _SECRET_GENERATION:
                 return known, False
+        elif (known[0] == source_info.st_size and source_cached
+              and stat.S_ISREG(target_info.st_mode) and target_info.st_size == known[0]
+              and (target_info.st_dev, target_info.st_ino)
+              != (source_info.st_dev, source_info.st_ino)
+              and not (sys.platform == "darwin"
+                       and (prefer_clone or source_info.st_size >= _BIG_FILE))):
+            relearned = _relearn_pooled_target(source, target, source_info, known)
+            if relearned is not None:
+                return relearned, False
 
     staged_target = None
     artifact_root = _SAVE.get("artifact_root")
@@ -2922,6 +3032,47 @@ def _is_pooled(relative: str) -> bool:
     return relative in POOLED_DIRS or _is_blob_store(relative)
 
 
+def _pooled_unchanged(source: str, target: str, known: tuple[int, str]) -> bool:
+    """True when ``_capture_snapshot_file(Path(source), Path(target), known=known, ...)`` would
+    return ``known`` from its no-read early path: the live and the pool inode are both verified and
+    stable under the current secret generation.
+
+    It runs that path's own steps (the path-text guard, then an lstat of each side) on plain
+    strings: building two Path objects per file cost about a tenth of a save's walk over
+    thousands of unchanged pooled files. Anything else returns False and the caller runs the full
+    capture, which then decides, records and raises exactly as before.
+    """
+    _check_path_secrets(source)
+    digest = known[1]
+    if not digest:
+        return False
+    try:
+        source_info = os.lstat(source)
+    except OSError:
+        return False
+    if not stat.S_ISREG(source_info.st_mode) or source_info.st_size != known[0]:
+        return False
+    protected_identity = _STATE.get("protected_home_identity")
+    if isinstance(protected_identity, dict) and (
+            source_info.st_dev, source_info.st_ino) == (
+                protected_identity.get("key_st_dev"), protected_identity.get("key_st_ino")):
+        return False
+    generation = _SECRET_GENERATION
+    try:
+        target_info = os.lstat(target)
+    except OSError:
+        return False
+    if (not stat.S_ISREG(target_info.st_mode) or target_info.st_size != known[0]
+            or (target_info.st_dev, target_info.st_ino)
+            == (source_info.st_dev, source_info.st_ino)):
+        return False
+    source_key = _snapshot_file_cache_key(source_info, generation, digest)
+    target_key = _snapshot_file_cache_key(target_info, generation, digest)
+    return (source_key in _STABLE_POOL_IDENTITIES and source_key in _VERIFIED_POOL_IDENTITIES
+            and target_key in _STABLE_POOL_IDENTITIES and target_key in _VERIFIED_POOL_IDENTITIES
+            and generation == _SECRET_GENERATION)
+
+
 # Audit-journal scanner state carried from one checkpoint to the next, keyed by the journal's
 # absolute path: (scan identity, st_dev, st_ino, scanned length, sha256 of the scanned bytes,
 # scanner before its EOF flush). It is resumed only when the open journal is the same inode, the
@@ -3100,10 +3251,15 @@ def _snapshot_tree(source: Path, target: Path, relative: str, pool: Path, manife
             known = _POOL_KNOWN.setdefault(str(store), {
                 name: _pool_identity(store / name) for name in os.listdir(store)})
         live_infos = {entry.name: entry.stat(follow_symlinks=False) for entry in entries}
+        source_text, store_text = os.fspath(source), os.fspath(store)
         for name in names:
             cached = known.get(name)
-            identity, _cloned = _capture_snapshot_file(
-                source / name, store / name, known=cached, new_pool_files=new_pool_files)
+            if cached is not None and _pooled_unchanged(
+                    os.path.join(source_text, name), os.path.join(store_text, name), cached):
+                identity = cached
+            else:
+                identity, _cloned = _capture_snapshot_file(
+                    source / name, store / name, known=cached, new_pool_files=new_pool_files)
             if cached is not None and cached != identity:
                 raise CheckpointError("pooled file identity changed during checkpoint capture")
             known[name] = identity
