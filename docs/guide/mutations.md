@@ -106,7 +106,7 @@ When enabled, StateFrame adds one fixed `mutate` tool. Its fields are `op`, opti
 
 The normal mutation panel shows the active level, ready unit names, latest result, and optional observer output. During an authoring episode, the frame shows its goal, remaining sends, latest diagnostic, and a short draft-source preview. Catalog details are requested on demand with `mutate(op="catalog")`, rather than copied into every request.
 
-While an authoring episode is open, callable tools are narrowed to mutation and read-oriented operations. Direct effect tools are withheld. Mutation replies are marked as untrusted observations and cannot satisfy a check, completion requirement, or done gate.
+During an authoring episode, `mutate` accepts `submit`, `leave`, `inspect` and `catalog`. It remains available when the current run permits it, even if an earlier tool menu omitted it. The menu can also offer read operations and specific actions needed to resolve a pending check. Direct edits, shell commands and `done` are unavailable during authoring. Mutation replies are untrusted observations and cannot satisfy a check, completion requirement, or done gate.
 
 ## Prebuilt catalog
 

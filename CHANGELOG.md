@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.42 (2026-12-20)
+
+- Fixed a run stopping before its next model request after opening a mutation authoring episode. The `mutate` tool stays available to submit or leave the episode when the current run permissions and checks allow it.
+
 ## 0.12.41 (2026-12-20)
 
 - Repeated checkpoints can skip a temporary copy when the engine verifies that the checkpoint pool already holds the file. Changed files still go through the usual capture checks.

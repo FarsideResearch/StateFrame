@@ -1,6 +1,6 @@
 # Known limitations
 
-Checkpoint reuse helps most when many files stay unchanged between saves. New or changed files still require capture and verification. Runs spent mostly waiting for a model or an external command may see little change in total time.
+Checkpoint reuse helps most when many files stay unchanged between saves. New or changed files still require capture and verification. A verified file becomes eligible for reuse only if its scan starts more than two seconds after its latest content or metadata change. A scan at or inside that window still needs later verification. Runs spent mostly waiting for a model or an external command may see little change in total time.
 
 The review diff can represent a new empty regular file with ordinary non-executable permissions when the path uses ASCII letters, digits, slashes, dots, underscores or hyphens. Other empty additions, empty deletions and binary changes can still appear as omission notices. Inspect the work copy for these paths before applying a diff. In-place delivery uses the selected files directly.
 
@@ -539,7 +539,7 @@ Remote endpoints are rejected by default. An explicit override can enable them a
 
 ## Mutation units
 
-A pending action can temporarily hide `mutate` from the action menu. Use the callable actions shown for that turn.
+A pending action can temporarily hide `mutate` from the action menu when the current run restrictions disallow it. During an open authoring episode, StateFrame keeps the control available when those restrictions permit it. Use the callable actions shown for that turn.
 
 - Mutation units default to `off`. The CLI overrides `STATEFRAME_MUTATIONS`, which overrides the profile. Linux uses host qualification. Apple silicon requires macOS 13 or later and a [locally built guest matching the engine](docs/guide/mutations.md#apple-silicon-setup). On unsupported systems, only `list`, `show` and `doctor` remain available. A failed qualification blocks execution. Units that need omitted standard-library extensions can fail.
 - The Mac guest stays offline. Public fetches require a separate sandboxed worker, a Python executable that passes macOS signature verification, and the system CA file. If the broker fails qualification, web calls are refused. A fresh guest boots for validation, smoke checks and each payload phase, including the phase that reads the response. Each account can run [one or two guests](docs/guide/mutations.md#startup-and-concurrent-runs), depending on memory. Contention or memory pressure can cause a startup refusal. If the initial self-test cannot get a slot, run `stateframe mutations selftest --json` when the Mac is less busy and start a new run. A missing stop record can leave a runtime unresolved until a reboot.
