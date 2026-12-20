@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.41 (2026-12-20)
+
+- Repeated checkpoints can skip a temporary copy when the engine verifies that the checkpoint pool already holds the file. Changed files still go through the usual capture checks.
+
 ## 0.12.40 (2026-12-19)
 
 - A check that keeps using CPU without finishing, for example one caught in an endless loop in the code under test, is now stopped. The limit comes from the same check's earlier runs in this run (20 times the CPU of its busiest process, at least 60 seconds) or is 300 CPU seconds on a check's first run, and the model is told that the check did not complete, so the run continues instead of going silent. `STATEFRAME_PUBLIC_CHECK_CPU_SECONDS=0`, the default, no longer means unbounded; a positive value still sets a fixed limit per process.

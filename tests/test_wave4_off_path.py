@@ -40,6 +40,10 @@ from stateframe.scripted_endpoint import Script, serve
 ROOT = Path(__file__).resolve().parents[1]
 BASE_REVISION = PUBLIC_RELEASE
 HISTORICAL_REVISION = "b34f7b667159e6562a774579c65986617b084b41"
+# Frozen signed releases for the original startup qualification. The adjacent
+# release advances independently with each release cut.
+_STARTUP_09_RELEASE = "e7cdad75869097bab22e6c9e38afdf5a63bfe783"
+_STARTUP_10_RELEASE = "66c84dee42171992e47d9ad9810ea5e96d8bc530"
 MODULE_CAPTURE = dedent("""\
     import sys
 
@@ -250,9 +254,9 @@ _HISTORICAL_STARTUP_DELTA = {
     },
 }
 
-# f9a7d547 pins capability probing to the CLI's own source. 5e1435a9 adds
-# the engine orphan reaper. ee3ef58b removes the convergence observer.
-_ADJACENT_STARTUP_DELTA = {
+# The .8/.9 boundary: f9a7d547 pins capability probing to the CLI's own source.
+# 5e1435a9 adds the engine orphan reaper. ee3ef58b removes the convergence observer.
+_V09_STARTUP_DELTA = {
     "CLI": {"added": ["stateframe._own_tree"], "missing": []},
     "engine": {"added": ["orphan_reaper"], "missing": ["kernel_convergence_observer"]},
 }
@@ -294,6 +298,8 @@ _HISTORICAL_PROFILE_FOLLOWON_DELTA = {
         "missing": ["stateframe.engine.kernel_jit_clauses"],
     },
 }
+# .41 receipt and checkpoint speed changes preserve the immediate parent's startup census.
+_CURRENT_STARTUP_DELTA = {}
 _STARTUP_TASK = "Inspect sample.py."
 
 
@@ -343,9 +349,11 @@ def test_disabled_cli_startup_module_set_matches_release(
     release_tree, scripted_startup, startup_script, tmp_path, tmp_path_factory, mode,
 ):
     historical = pinned_tree(HISTORICAL_REVISION, tmp_path_factory)
+    frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
+    frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
     adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     shared = write_shared_profile(historical, tmp_path / "startup-shared-profile.json",
-                                  release_tree, adjacent, ROOT)
+                                  release_tree, frozen09, frozen10, adjacent, ROOT)
     inventories = {}
     wires = {}
     failures = {}
@@ -354,6 +362,10 @@ def test_disabled_cli_startup_module_set_matches_release(
         ("historical-shared", historical, mode, shared),
         ("public", release_tree, mode, shared),
         ("public-enabled", release_tree, "on", shared),
+        ("frozen-09", frozen09, mode, shared),
+        ("frozen-09-enabled", frozen09, "on", shared),
+        ("frozen-10", frozen10, mode, shared),
+        ("frozen-10-enabled", frozen10, "on", shared),
         ("adjacent", adjacent, mode, shared),
         ("adjacent-enabled", adjacent, "on", shared),
         ("current", ROOT, mode, shared),
@@ -370,11 +382,15 @@ def test_disabled_cli_startup_module_set_matches_release(
     pairs = {
         ("historical", "historical-shared"): {},
         ("historical-shared", "public"): _HISTORICAL_STARTUP_DELTA,
-        ("public", "adjacent"): _ADJACENT_STARTUP_DELTA,
-        ("public-enabled", "adjacent-enabled"): _ADJACENT_STARTUP_DELTA,
-        ("adjacent", "current"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
-        ("adjacent-enabled", "current-enabled"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
+        ("public", "frozen-09"): _V09_STARTUP_DELTA,
+        ("public-enabled", "frozen-09-enabled"): _V09_STARTUP_DELTA,
+        ("frozen-09", "frozen-10"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
+        ("frozen-09-enabled", "frozen-10-enabled"): _HISTORICAL_PROFILE_FOLLOWON_DELTA,
+        ("adjacent", "current"): _CURRENT_STARTUP_DELTA,
+        ("adjacent-enabled", "current-enabled"): _CURRENT_STARTUP_DELTA,
         ("public", "public-enabled"): _WAVE4_ENABLED_DELTA,
+        ("frozen-09", "frozen-09-enabled"): _WAVE4_ENABLED_DELTA,
+        ("frozen-10", "frozen-10-enabled"): _WAVE4_ENABLED_DELTA,
         ("adjacent", "adjacent-enabled"): _WAVE4_ENABLED_DELTA,
         ("current", "current-enabled"): _WAVE4_ENABLED_DELTA,
     }
@@ -383,15 +399,17 @@ def test_disabled_cli_startup_module_set_matches_release(
     (tmp_path / "startup-inventory.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
     assert {f"{a}/{b}": comparisons[f"{a}/{b}"] for a, b in pairs} == {
         f"{a}/{b}": expected for (a, b), expected in pairs.items()
-    }, comparisons
+    }, json.dumps(comparisons, indent=2)
 
     _assert_wire_equal(wires["historical"], wires["historical-shared"], step="historical original/shared profile")
-    for name in ("public", "adjacent", "current"):
+    for name in ("public", "frozen-09", "frozen-10", "adjacent", "current"):
         _assert_wire_equal(wires[name], wires[f"{name}-enabled"], step=f"{name} disabled/enabled startup")
     projected = [expected_current_request(body, _STARTUP_TASK) for body in wires["public"]]
     assert projected != wires["public"]
-    _assert_wire_equal(projected, wires["adjacent"], step="signed public .8/frozen .9 startup")
-    _assert_wire_equal(wires["adjacent"], wires["current"], step="frozen .9/current .10 startup")
+    _assert_wire_equal(projected, wires["frozen-09"], step="signed public .8/frozen .9 startup")
+    _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="frozen .9/frozen .10 startup")
+    _assert_wire_equal(wires["frozen-10"], wires["adjacent"], step="frozen .10/signed adjacent startup")
+    _assert_wire_equal(wires["adjacent"], wires["current"], step="signed adjacent/current startup")
 
 
 @pytest.mark.host_sandbox
@@ -399,20 +417,26 @@ def test_disabled_cli_startup_module_set_matches_release(
 def test_disabled_cli_startup_module_set_with_release_profile(
     release_tree, scripted_startup, startup_script, tmp_path, tmp_path_factory, mode,
 ):
+    frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
+    frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
     adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
     inventories = {}
     wires = {}
-    for name, tree in (("release", release_tree), ("adjacent", adjacent), ("current", ROOT)):
+    for name, tree in (("release", release_tree), ("frozen-09", frozen09), ("frozen-10", frozen10),
+                       ("adjacent", adjacent), ("current", ROOT)):
         inventories[name], wires[name] = _startup_inventory(
             tree, name, mode, None, release_tree, scripted_startup, startup_script, tmp_path,
         )
-    assert _module_delta(inventories["release"], inventories["adjacent"]) == _ADJACENT_STARTUP_DELTA
-    assert _module_delta(inventories["adjacent"], inventories["current"]) == _FOLLOWON_STARTUP_DELTA
+    assert _module_delta(inventories["release"], inventories["frozen-09"]) == _V09_STARTUP_DELTA
+    assert _module_delta(inventories["frozen-09"], inventories["frozen-10"]) == _FOLLOWON_STARTUP_DELTA
+    assert _module_delta(inventories["adjacent"], inventories["current"]) == _CURRENT_STARTUP_DELTA
     projected = [expected_current_request(body, _STARTUP_TASK, allow_check_receipt_prefix=True)
                  for body in wires["release"]]
     assert projected != wires["release"]
-    _assert_wire_equal(projected, wires["adjacent"], step="release profile signed .8/frozen .9 startup")
-    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile frozen .9/current .10 startup")
+    _assert_wire_equal(projected, wires["frozen-09"], step="release profile signed .8/frozen .9 startup")
+    _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="release profile frozen .9/frozen .10 startup")
+    _assert_wire_equal(wires["frozen-10"], wires["adjacent"], step="release profile frozen .10/signed adjacent startup")
+    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile signed adjacent/current startup")
 
 
 def test_release_profile_notice_projection_keeps_receipt_and_tail_bytes():

@@ -158,7 +158,7 @@
   "kernel_check_validator.py": "bc0e85eebea629f1083b4c52d36d099ee26602470cb53663a7bed9bca4d16968",
   "kernel_check_watchdog.py": "445176e0cf9947b88c8c0253da5ea3813857c3584056a3e4c1c15be1faa0c9fd",
   "kernel_check_writes.py": "710708084404270d7d8471b971ef66c73d593db0c0790581cf98a89f0f63e4cc",
-  "kernel_checkpoint.py": "16343a3f4baea3f55b53bbfbe38df32954f1120bccae2a05eb6292048d3a6392",
+  "kernel_checkpoint.py": "3786d37b3ab2d7fdcdd9bdf099134086ef312d461d67365d738afbf6969cbd43",
   "kernel_claim_grounding.py": "422dc28784c8fb6ee5091e499d1b1455f9db6f502f83b2825e2bcf56f9579d16",
   "kernel_clause_discriminator.py": "fef7f4800ce5e674b72c0e6423ce8821e77d7f5c275fe9d6d65bc542192eeca3",
   "kernel_clause_review.py": "bcbe5c364178503f6eebe09ca96787dfbd6017017ecfc4d3afb14ad2208f23c6",
