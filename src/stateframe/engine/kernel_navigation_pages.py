@@ -525,6 +525,9 @@ def _page_text(kind: str, metadata: Mapping[str, object], rows: Sequence[str],
     if coordinates_enabled() and "mode" in metadata:
         header += (f" query_mode={metadata['mode']}"
                    f" result={metadata.get('result', 'UNKNOWN')}")
+    non_text_files = metadata.get("non_text_files", 0)
+    if kind == "search" and type(non_text_files) is int and non_text_files > 0:
+        header += f" non_text_files={non_text_files}"
     if metadata["continuation"]:
         remaining = int(metadata["remaining"])
         next_line = f"{remaining} more, page with cursor={metadata['continuation']}"

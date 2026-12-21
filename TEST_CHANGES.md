@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Parallel and recovery switch-off requests | The comparison used the signed 0.12.45 release. | Pin 0.12.46 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |
+| Search coverage | The reference page omitted the number of excluded files. A partial search check looked for the separator in the former caller. | Include the independently counted exclusions and check the rendered separator for complete and partial results. | Preserve the exact output comparison and verify that incomplete searches cannot assert absence. |
 | Parallel and recovery switch-off requests | The comparison used the signed 0.12.44 release. | Pin 0.12.45 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |
 | Shell status | A completed record could disagree with the displayed status. | Keep the original request on missing or contradictory evidence and retain verified file summaries for successful and failed commands. | The saved status and the reply must describe the same result. |
 | Literal replacement | The 42-line check used a non-overlapping count. | Pin the same block with only the counting expression changed. Exercise duplicate starts, valid replacements, line endings and decoding errors. | Overlapping matches put the requested edit at more than one possible location. |

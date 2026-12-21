@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.47 (2026-12-21)
+
+- Repository search now shows how many files it skipped because they contain a NUL byte or invalid UTF-8. The count also appears on pages with matches.
+- When two identical searches skip files and find no matches, the repeated search notice explains that those files may still contain matches. Search permissions and retry limits stay the same.
+
 ## 0.12.46 (2026-12-21)
 
 - Literal edits now count overlapping matches. When the text could refer to more than one position, StateFrame asks for a more specific passage before replacing it.

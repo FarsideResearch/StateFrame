@@ -616,6 +616,8 @@ There is no step limit by default either. Pass `--max-turns N` to stop after N m
 
 ## Repository search
 
+Text search excludes a file if it contains a NUL byte or invalid UTF-8, even when the search term itself is plain ASCII. A search can finish scanning its scope and still exclude files. The `non_text_files` count does not identify their paths or establish whether they contain a match. Read errors and other limits can also leave coverage incomplete.
+
 The per-line CPU guard covers repository and unit-policy regex matching on the main thread when `SIGVTALRM` and `ITIMER_VIRTUAL` are available and unowned. If another component owns either resource, or a search runs off the main thread, regex matching has no per-line CPU guard. Whole-document search in the domain adapter is not covered.
 
 ## License
