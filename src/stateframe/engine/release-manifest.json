@@ -107,7 +107,7 @@
   "kernel_authored_check_context.py": "c5fc343c103ee8ae5f66402213048d803ad1f823b445bf05d8fa429bd5e0a1af",
   "kernel_authored_check_lifecycle.py": "25ea1e37c44c65012fe4cb16bfb0608227b3d1b3482a3e1b0b4a7ce5f7687f53",
   "kernel_authored_mutation.py": "7cb19747cde2f4c803fa2bd79d54431419f2fe2c6311d7001587201957031184",
-  "kernel_authored_witness.py": "8840155ac3868c8a4b91480b5b5fcf8c690975690506a0490da1044475fc64b5",
+  "kernel_authored_witness.py": "f8baf23b24419ce43b25e4185e527637bc0cc66b8c0b487640a1c3808a8d6b3d",
   "kernel_batch_independent_edits.py": "f7481b091b8a57c22e35a8e2d5d948c0cd842108e19e4f00aaaf69d0bcd3fef8",
   "kernel_behavior_witness.py": "aff1ff478f1f6ec27e78d74892a8c034f58e60877cf9e117b89bc6521a698af4",
   "kernel_bestofn.py": "42c84ad8086caae8821e816e7fdd058af8b3dcc1359d3ca4dff12b50baf64a85",

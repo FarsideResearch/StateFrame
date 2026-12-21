@@ -20,14 +20,17 @@ content differs from the parent binding):
     the witness ``ABSENCE_ON_PARENT`` (NEW_BEHAVIOR rows only); any other
     environment/collection failure is not a witness.
 
-Cost: the parent replay runs once per (test path, content hash); every other test
-run pays a dict comparison.  A later failing run of the same authored file on a
-new candidate retires its receipt.  ``STATEFRAME_AUTHORED_WITNESS`` (default ``on``).
+Cost: a parent replay is memoized for an exact bound check context. An unchanged
+test on a revised product needs a new current receipt. A later failing run
+retires the candidate receipt; a fresh stable green in the same context can
+pair with its already observed parent failure.
+``STATEFRAME_AUTHORED_WITNESS`` (default ``on``).
 """
 from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -337,6 +340,33 @@ def _emit(runtime: object, event: str, **fields: object) -> None:
             pass
 
 
+def _check_context(*, parent: Mapping[str, object], binding: Mapping[str, object],
+                   selectors: Sequence[object], command: Sequence[object],
+                   environment: Mapping[str, str] | None, names: Sequence[str]) -> str:
+    """Fingerprint the actual check configuration without retaining environment values."""
+    from kernel_execution_policy import _safe_environment
+
+    revision_keys = ("product_revision", "test_harness_revision", "environment_revision")
+
+    def revision_identity(value: Mapping[str, object]) -> dict[str, object]:
+        identity: dict[str, object] = {
+            key: str(value.get(key) or "") for key in revision_keys
+        }
+        if not identity["test_harness_revision"]:
+            identity["harness_files"] = _files(value, "harness_files")
+        return identity
+
+    payload = {
+        "parent": revision_identity(parent),
+        "candidate": revision_identity(binding),
+        "selectors": [str(item) for item in selectors],
+        "command": [str(item) for item in command],
+        "environment": _safe_environment(environment),
+        "entry_names": list(names),
+    }
+    return _sha256(json.dumps(payload, sort_keys=True).encode())
+
+
 def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: int,
                   binding: Mapping[str, object], observation: object,
                   command: Sequence[object] = (),
@@ -344,7 +374,8 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
     """Fold one host test run; record a receipt when (a)+(b)+(c) all hold."""
     if not enabled():
         return None
-    from kernel_row_role import NEW_BEHAVIOR, enabled as row_role_enabled, runtime_role
+    from kernel_row_role import NEW_BEHAVIOR, runtime_role
+    from kernel_row_role import enabled as row_role_enabled
     if not row_role_enabled():
         return None
     parent = getattr(runtime, "_row_role_parent_binding", None)
@@ -370,7 +401,10 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
             store.pop(receipt_id, None)
             _emit(runtime, "authored_witness_retired", receipt_id=receipt_id)
         return None
-    if filtered:
+    if filtered or not binding_stable or not candidate_revision:
+        return None
+    eligible = [(path, sha) for path, sha in sorted(authored.items()) if path in targeted]
+    if not eligible:
         return None
     tests_seen = re.search(r"\b(\d+) passed\b|Ran\s+([1-9]\d*)\s+tests?", str(observation or ""))
     if tests_seen is None or tests_seen.group(0).startswith("0 "):
@@ -379,17 +413,45 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
     if not isinstance(attempted, dict):
         attempted = {}
         runtime._authored_witness_attempts = attempted
-    pending = [(path, sha) for path, sha in sorted(authored.items())
-               if path in targeted and (path, sha) not in attempted]
-    if not pending:
-        return None
-    if runtime_role(runtime).get("role") != NEW_BEHAVIOR:
-        return None
     names = entry_names(runtime)
+    context = _check_context(parent=parent, binding=binding, selectors=selectors,
+                             command=command, environment=environment, names=names)
+    # A receipt ID names the test and product. Keep its check context private.
+    # A new command can make the parent pass even with identical product bytes.
+    active = getattr(runtime, "_authored_witness_active", None)
+    if not isinstance(active, dict):
+        active = {}
+        runtime._authored_witness_active = active
+    current = {path: (path, sha, context) for path, sha in eligible}
+    for receipt_id, receipt in list(store.items()):
+        path = receipt.get("test_path")
+        if (receipt.get("schema") == SCHEMA and path in current
+                and active.get(path) != current[path]):
+            store.pop(receipt_id)
+            active.pop(path, None)
+            _emit(runtime, "authored_witness_retired", receipt_id=receipt_id)
+    if not host_execution_id:
+        return None
+    pending = []
+    for path, sha in eligible:
+        attempt_key = current[path]
+        prior = attempted.get(attempt_key)
+        parent_result = None
+        if isinstance(prior, Mapping):
+            if not isinstance(prior.get("parent_result"), Mapping):
+                continue
+            if active.get(path) == attempt_key and prior.get("receipt_id") in store:
+                continue
+            # The prior candidate receipt may have been retired after a red run.
+            # Only carry the independently executed parent failure, never its old green.
+            parent_result = dict(prior["parent_result"])
+        pending.append((path, sha, attempt_key, parent_result))
+    if not pending or runtime_role(runtime).get("role") != NEW_BEHAVIOR:
+        return None
     recorded: dict[str, object] | None = None
-    for path, sha in pending:
+    for path, sha, attempt_key, parent_result in pending:
         verdict: dict[str, object] = {"test_path": path, "content_sha256": sha}
-        attempted[(path, sha)] = verdict
+        attempted[attempt_key] = verdict
         try:
             data = (root / path).read_bytes()
         except OSError:
@@ -397,41 +459,41 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
             continue
         if len(data) > _MAX_SOURCE_BYTES or _sha256(data) != sha:
             verdict["reason"] = "CONTENT_CHANGED_SINCE_RUN"
-            attempted.pop((path, sha), None)
+            attempted.pop(attempt_key, None)
             continue
         if not names or not references_entry(data.decode("utf-8", "replace"), names):
             verdict["reason"] = "NO_ENTRY_REFERENCE"
             _emit(runtime, "authored_witness_rejected", verdict=dict(verdict))
             continue
-        replay = replay_on_parent(runtime, root=root, command=command, environment=environment,
-                                  test_path=path, parent=parent, current=binding)
-        witness_kind = classify_parent(replay, names, added_modules(parent, binding))
-        verdict["parent"] = {key: replay.get(key) for key in (
-            "outcome", "exit_code", "tests", "failure_phase", "reason")}
-        if replay.get("execution_stop") is not None:
-            verdict["parent"].update(execution_stop=replay["execution_stop"], execution_complete=False)
-            attempted.pop((path, sha), None)
-        if witness_kind is None:
-            verdict["reason"] = ("PARENT_PASSED" if replay.get("outcome") == "PASS"
-                                 else str(replay.get("reason") or "PARENT_NOT_BEHAVIOR_FAIL"))
-            if str(replay.get("outcome", "")).upper() in {
-                    "ENVIRONMENT", "RESOURCE_LIMIT", "UNRUNNABLE", "TIMEOUT"}:
-                # Setup/runner incapacity is retryable after the host changes;
-                # it must not consume the only authored-check route forever.
-                attempted.pop((path, sha), None)
-                verdict["reason"] = "UNRUNNABLE"
-            _emit(runtime, "authored_witness_rejected", verdict=dict(verdict))
-            continue
-        if not binding_stable:
-            verdict["reason"] = "UNSTABLE_BINDING"
-            _emit(runtime, "authored_witness_rejected", verdict=dict(verdict))
-            continue
+        if parent_result is None:
+            replay = replay_on_parent(runtime, root=root, command=command, environment=environment,
+                                      test_path=path, parent=parent, current=binding)
+            witness_kind = classify_parent(replay, names, added_modules(parent, binding))
+            verdict["parent"] = {key: replay.get(key) for key in (
+                "outcome", "exit_code", "tests", "failure_phase", "reason")}
+            if replay.get("execution_stop") is not None:
+                verdict["parent"].update(execution_stop=replay["execution_stop"], execution_complete=False)
+                attempted.pop(attempt_key, None)
+            if witness_kind is None:
+                verdict["reason"] = ("PARENT_PASSED" if replay.get("outcome") == "PASS"
+                                      else str(replay.get("reason") or "PARENT_NOT_BEHAVIOR_FAIL"))
+                if str(replay.get("outcome", "")).upper() in {
+                        "ENVIRONMENT", "RESOURCE_LIMIT", "UNRUNNABLE", "TIMEOUT"}:
+                    # Setup/runner incapacity is retryable after the host changes.
+                    attempted.pop(attempt_key, None)
+                    verdict["reason"] = "UNRUNNABLE"
+                _emit(runtime, "authored_witness_rejected", verdict=dict(verdict))
+                continue
+            parent_result = {**verdict["parent"], "raw_outcome": verdict["parent"].get("outcome"),
+                             "outcome": "BEHAVIOR_FAIL", "witness_kind": witness_kind,
+                             "revision": str(parent.get("product_revision") or ""),
+                             "output_tail": str(replay.get("output_tail") or "")[-600:]}
+        else:
+            witness_kind = parent_result["witness_kind"]
+        # Keep the parent result private to the attempt, independent of receipt retirement.
+        verdict["parent_result"] = dict(parent_result)
         receipt_id = "authored:" + hashlib.sha256(
-            f"{path}\0{sha}\0{candidate_revision}".encode("utf-8")).hexdigest()[:24]
-        parent_result = {**verdict["parent"], "raw_outcome": verdict["parent"].get("outcome"),
-                         "outcome": "BEHAVIOR_FAIL", "witness_kind": witness_kind,
-                         "revision": str(parent.get("product_revision") or ""),
-                         "output_tail": str(replay.get("output_tail") or "")[-600:]}
+            f"{path}\0{sha}\0{candidate_revision}".encode()).hexdigest()[:24]
         candidate_result = {"outcome": "PASS", "exit_code": exit_code,
                             "revision": candidate_revision,
                             "observation": str(observation or "")[-2000:],
@@ -456,10 +518,15 @@ def note_test_run(runtime: object, *, selectors: Sequence[object], exit_code: in
             "candidate_result": candidate_result,
         }
         store[receipt_id] = receipt
+        active[path] = attempt_key
         verdict["receipt_id"] = receipt_id
         _emit(runtime, "authored_witness_recorded", receipt={
             key: value for key, value in receipt.items() if key != "parent_result"},
-            parent_outcome=verdict["parent"])
+            parent_outcome={
+                "outcome": parent_result["raw_outcome"],
+                **{key: parent_result.get(key) for key in (
+                    "exit_code", "tests", "failure_phase", "reason")},
+            })
         recorded = receipt
     return recorded
 
