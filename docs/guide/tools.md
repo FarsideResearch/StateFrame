@@ -6,6 +6,10 @@ If no repository tests exist, a declared build or type check can verify the resu
 
 The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str_replace`, `insert_before`, `authored_check`, `file_create`, `run_tests`, `read_check_receipt`, `recall` and `done`. Some runs also offer probe and whole-module operations. The following tools add command execution, file housekeeping and outside observations. Each accepts an optional `why` string.
 
+A repository search page can report `total=0` and `scan_complete=true` alongside `non_text_files=2`. The search found no matches in the text it could scan and skipped two files. A page with hits can also report skipped files. The count covers the search, so do not add it across pages. When the count is zero the field is omitted.
+
+A second identical empty search at the same revision keeps the exclusion count in the repeated search notice. Use another permitted lookup to check a relevant file. Repeating the same query cannot recover the skipped text.
+
 A `grep` miss can include a hint about a Python definition in the requested scope. If an edit moved the definition or changed its signature, the next lookup uses the current file. A hint is a place to read. It does not count as a matching line.
 
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.

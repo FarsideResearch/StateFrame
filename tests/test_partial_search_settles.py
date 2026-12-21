@@ -44,4 +44,23 @@ def test_partial_search_with_no_hits_is_never_proof_of_absence():
     source = (ENGINE / "probes" / "react_repair.py").read_text(encoding="utf-8")
     assert "zero=(_grep_total == 0 and _grep_complete))" in source
     assert re.search(r'"hit_count": \(_grep_total if _grep_total or _grep_complete\s+else None\)', source)
-    assert '"\\n(no grep matches)\\n" if _grep_complete' in source
+    assert "render_grep_result(_grep_page, symbol=_grep_definition_hint.name)" in source
+
+
+def test_definition_hint_only_labels_a_complete_miss(monkeypatch):
+    import kernel_navigation_pages as pages
+    import kernel_owner_first as owners
+    from symbol_registry import SymbolHint
+
+    # Exercise the renderer that owns the separator, with identical hint text.
+    monkeypatch.setattr(owners, "coordinates_enabled", lambda: False)
+    monkeypatch.setattr(pages._workspace_truth, "enabled", lambda: False)
+    monkeypatch.setattr(SymbolHint, "answer", lambda self: "definition in helpers.py")
+    hint = SymbolHint("example")
+    for complete, separator in ((False, "\n"), (True, "\n(no grep matches)\n")):
+        page = pages.NavigationPage(
+            "results", {"total": 0, "scan_complete": complete}, definition_hint=hint
+        )
+        assert pages.render_grep_result(page, symbol=hint.name) == (
+            "results" + separator + "definition in helpers.py"
+        )

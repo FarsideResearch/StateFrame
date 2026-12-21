@@ -123,7 +123,7 @@ def _entry_fact(runtime: object, query: str) -> str:
     return rendered or ""
 
 
-def render(runtime: object, tool: str, arguments: object) -> str:
+def render(runtime: object, tool: str, arguments: object, *, non_text_files: int = 0) -> str:
     query = normalised_args(arguments)
     shown = query if len(query) <= 160 else query[:157] + "..."
     lines = [f"{HEADER} {tool} {shown} returned 0 results twice at this revision "
@@ -131,7 +131,12 @@ def render(runtime: object, tool: str, arguments: object) -> str:
     fact = _entry_fact(runtime, query)
     if fact:
         lines.append(fact)
-    lines.append("It is absent from the searched scope; repeating the call cannot change the answer.")
+    if tool == "grep" and type(non_text_files) is int and non_text_files > 0:
+        lines[0] += f" non_text_files={non_text_files}"
+        lines.append("Files with NUL or invalid UTF-8 were skipped. "
+                     "The search cannot rule out matches in those files.")
+    else:
+        lines.append("It is absent from the searched scope; repeating the call cannot change the answer.")
     lines.append("Next routes: use a different bounded public lookup with the current scope/cursor, "
                  "read the relevant source owner, or run the named check. This identical call is "
                  "refused until the workspace changes.")
@@ -139,7 +144,7 @@ def render(runtime: object, tool: str, arguments: object) -> str:
 
 
 def observe(runtime: object, tool: object, arguments: object, observation: str, *,
-            zero: bool | None = None) -> str:
+            zero: bool | None = None, non_text_files: int = 0) -> str:
     """Return ``observation``, or the ``[REPEATED ZERO]`` block on the second identical zero."""
     if not enabled():
         return observation
@@ -161,7 +166,7 @@ def observe(runtime: object, tool: object, arguments: object, observation: str, 
         return observation
     state["suppressed"].add(key)  # type: ignore[union-attr]
     _emit(runtime, "repeated_zero", tool=name, arguments=key[1][:240], count=count)
-    return render(runtime, name, arguments)
+    return render(runtime, name, arguments, non_text_files=non_text_files)
 
 
 def refusal(runtime: object, tool: object, arguments: object) -> str | None:

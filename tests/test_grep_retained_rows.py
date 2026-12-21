@@ -151,6 +151,8 @@ def _plain_search(root: Path, pattern: str, scope: object = None, *, mode: str =
     header = (f"[search page] shown={metadata['shown']} total={metadata['total']} "
               f"offset={metadata['offset']} complete={str(metadata['complete']).lower()}"
               f"{scan_status}")
+    if non_text:
+        header += f" non_text_files={non_text}"
     if continuation:
         next_line = f"{remaining} more, page with cursor={continuation}"
     else:

@@ -19256,7 +19256,8 @@ def work(d, *, resume=None):
                         obs = _rz_observe(
                             measurement, "grep",
                             _grep_args if _grep_args else {"pattern": pat, "path": argv[1] if len(argv) > 1 else ""},
-                            obs, zero=(_grep_total == 0 and _grep_complete))
+                            obs, non_text_files=_grep_metadata.get("non_text_files", 0),
+                            zero=(_grep_total == 0 and _grep_complete))
                         if obs != _before_zero_notice:
                             # Q6 replaces the tool page. Carry the current typed
                             # positive to Bolt so it can follow the new notice.
