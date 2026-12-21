@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import tomllib
+from datetime import date, time
 
 
 MAX_INPUT = 4 << 20
@@ -13,11 +14,21 @@ MAX_COLUMNS = 100
 MAX_CELL_CHARS = 2048
 
 
+def _temporal_iso(value):
+    # datetime is a date subclass; tomllib also returns standalone times.
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    raise TypeError(f"unsupported preview value: {type(value).__name__}")
+
+
 def _cell(value):
     if isinstance(value, str):
         text = value
+    elif isinstance(value, (date, time)):
+        text = _temporal_iso(value)
     else:
-        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                          default=_temporal_iso)
     return text[:MAX_CELL_CHARS]
 
 

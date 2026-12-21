@@ -39,21 +39,32 @@ def handle(input, ctx):
     data = ctx.input_bytes(input_id, limit=MAX_READ)
     size_bytes = path.stat().st_size
     encoding, marker, content = _encoding(data)
-    binary = (encoding == "unknown" or
-              (encoding == "utf-8" and b"\x00" in content))
-    if not binary and content:
-        controls = sum(byte < 32 and byte not in (9, 10, 12, 13) for byte in content)
-        binary = controls / len(content) > 0.10
+    bom = encoding if marker else "none"
     text = ""
-    if not binary:
-        codec = encoding if encoding != "utf-8" else "utf-8"
+    control_bytes = content
+    wide_encoding = encoding in {"utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
+    if wide_encoding:
         try:
-            text = content.decode(codec, errors="strict")
+            text = content.decode(encoding, errors="strict")
+        except UnicodeDecodeError:
+            encoding = "unknown"
+        else:
+            # Encoding padding is not a control character. Preserve the established
+            # UTF-8 byte-based binary convention for the same decoded text.
+            control_bytes = text.encode("utf-8")
+    binary = encoding == "unknown" or b"\x00" in control_bytes
+    if not binary and control_bytes:
+        controls = sum(byte < 32 and byte not in (9, 10, 12, 13) for byte in control_bytes)
+        binary = controls / len(control_bytes) > 0.10
+    if not binary and not wide_encoding:
+        try:
+            text = content.decode(encoding, errors="strict")
         except (UnicodeDecodeError, LookupError):
             binary = True
             encoding = "unknown"
+    if binary:
+        text = ""
     line_count = len(text.splitlines()) if text else 0
-    bom = encoding if marker else "none"
     return {
         "size_bytes": size_bytes,
         "line_count": line_count,

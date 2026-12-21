@@ -1,5 +1,7 @@
 # Known limitations
 
+`file_facts` needs a byte order mark to identify UTF-16 or UTF-32. Its result describes a bounded sample. An incomplete character at the read limit can make the sample undecodable. Search and snapshot comparison still read text as UTF-8 and replace invalid sequences. Snapshot hashes cover only the bytes read, so check `truncated` before relying on a comparison.
+
 When a task requires a test to demonstrate new behavior, changing the product, test command or permitted test environment can require another local comparison with the starting code. A filtered or unstable result cannot establish that the new behavior works. An unchanged test that passes on both versions cannot establish it either.
 
 Checkpoint reuse helps most when many files stay unchanged between saves. New or changed files still require capture and verification. A verified file becomes eligible for reuse only if its scan starts more than two seconds after its latest content or metadata change. A scan at or inside that window still needs later verification. Runs spent mostly waiting for a model or an external command may see little change in total time.

@@ -18,7 +18,7 @@ def _read(ctx, input_id):
     truncated = len(raw) > MAX_INPUT
     raw = raw[:MAX_INPUT]
     lines = []
-    for line in io.StringIO(raw.decode("utf-8", errors="replace")):
+    for line in io.StringIO(raw.decode("utf-8", errors="replace"), newline=None):
         if len(lines) >= MAX_LINES:
             truncated = True
             break

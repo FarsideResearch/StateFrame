@@ -123,6 +123,12 @@ Use `stateframe mutations list` to list the shipped catalog and `stateframe muta
 | `log_watch` | Count literal patterns in a bounded log tail and classify rotation or truncation. |
 | `html_extract` | Fetch HTML through the host broker and extract bounded text, links, and tables. Requires the public-web grant. |
 
+`file_facts` recognizes UTF-16 and UTF-32 when a byte order mark identifies the encoding. It checks the decoded text for binary content. A malformed sample can still have a recognizable byte order mark. Other helpers keep their own decoding rules.
+
+`structured_peek` displays TOML dates, times and date-times in ISO 8601 format, including values inside arrays and tables. For example, a UTC suffix of `Z` can appear as `+00:00`.
+
+`snapshot_diff` and `text_grep_struct` count CR, LF and CRLF as line endings. A CRLF pair ends one line. Two snapshots that differ only in line endings can have different hashes and an empty list of added and removed lines. The hashes cover the bytes read before line splitting.
+
 ## Worked example: preview a CSV
 
 Suppose `data/scores.csv` contains:

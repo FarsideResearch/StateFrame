@@ -52,7 +52,9 @@ stateframe run --profile r2hc3 --repo ~/code/shop \
   --mutations prebuilt
 ```
 
-`structured_peek` handles CSV, TSV, JSON, JSONL, TOML and INI, and needs no network or write grant. The `authored` level also lets the model submit helpers for validation and smoke checks. Mutations are off by default.
+`structured_peek` handles CSV, TSV, JSON, JSONL, TOML and INI without a network or write grant. It displays TOML dates and times in ISO 8601 format. See [the prebuilt helpers](docs/guide/mutations.md#prebuilt-catalog) for file encoding and line ending support.
+
+The `authored` level also lets the model submit helpers for validation and smoke checks. Mutations are off by default.
 
 On Apple silicon, [build the offline guest](docs/guide/mutations.md#apple-silicon-setup) once for the installed engine. A Mac with enough free memory can run two independent guests at once. Each guest still handles just one request. All eight prebuilt helpers work on Linux and Apple silicon. Both platforms use a separate broker for `html_extract` and authored web requests. [Grant public web access](docs/guide/mutations.md#public-web-example) with `--mutation-network public-web --shell-network full` and restrict destinations with `--mutation-domain DOMAIN`. Proposed edits still need `--mutation-write GLOB`.
 

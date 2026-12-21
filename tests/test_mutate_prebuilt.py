@@ -465,3 +465,228 @@ def test_fetch_broker_crash_exits_nonzero_without_error_frame():
                                capture_output=True, timeout=15, check=False)
     assert completed.returncode == 7
     assert completed.stdout == b""
+
+
+def test_file_facts_marked_wide_text_matches_existing_utf8_binary_convention(tmp_path):
+    module = _load_unit("file_facts")
+    widths = (
+        ("utf-16-le", b"\xff\xfe"),
+        ("utf-16-be", b"\xfe\xff"),
+        ("utf-32-le", b"\xff\xfe\x00\x00"),
+        ("utf-32-be", b"\x00\x00\xfe\xff"),
+    )
+    samples = (
+        ("Ink\r\nPaper\n", False, 2, "mixed"),
+        # Established UTF-8 behavior counts controls per encoded byte.
+        ("ééééé\x01", False, 1, "none"),
+        ("🙂🙂🙂\x01", False, 1, "none"),
+        ("123456789\x01", False, 1, "none"),
+        ("abcd\x01", True, 0, "none"),
+        ("x" * 100 + "\x00", True, 0, "none"),
+    )
+    for index, (text, binary, count, newline) in enumerate(samples):
+        utf8_path = _write(tmp_path, f"utf8-{index}", text.encode())
+        ordinary = module.handle({"input_id": "in0"}, FakeContext({"in0": utf8_path}))
+        assert (ordinary["binary"], ordinary["line_count"], ordinary["newline"]) == (binary, count, newline)
+        for codec, bom in widths:
+            raw = bom + text.encode(codec)
+            path = _write(tmp_path, f"{codec}-{index}", raw)
+            result = module.handle({"input_id": "in0"}, FakeContext({"in0": path}))
+            assert result == {
+                "size_bytes": len(raw), "line_count": count, "encoding": codec,
+                "newline": newline, "bom": codec, "binary": binary,
+            }
+    malformed = (
+        ("utf-16-le", b"\xff\xfe\x61"),
+        ("utf-16-le", b"\xff\xfe\x00"),
+        ("utf-16-be", b"\xfe\xff\x00"),
+        ("utf-32-le", b"\xff\xfe\x00\x00\x00"),
+        ("utf-32-be", b"\x00\x00\xfe\xff\x00"),
+        ("utf-8", b"\xef\xbb\xbf\xff"),
+    )
+    for index, (bom_name, raw) in enumerate(malformed):
+        invalid = _write(tmp_path, f"invalid-{index}", raw)
+        result = module.handle({"input_id": "in0"}, FakeContext({"in0": invalid}))
+        assert result == {
+            "size_bytes": len(raw), "line_count": 0, "encoding": "unknown",
+            "newline": "none", "bom": bom_name, "binary": True,
+        }
+
+
+def test_structured_peek_toml_native_temporal_values_match_literal_siblings(tmp_path):
+    source = _write(tmp_path, "temporal.toml", (
+        b'quoted = "2025-02-03"\n'
+        b'date = 2025-02-03\n'
+        b'clock = 04:05:06.123456\n'
+        b'local = 2025-02-03T04:05:06\n'
+        b'utc = 2025-02-03T04:05:06Z\n'
+        b'offset = 2025-02-03T04:05:06+05:30\n'
+        b'values = [2025-02-03, 04:05:06, {when = 2025-02-03T04:05:06Z}]\n'
+        b'[nested]\nwhen = 2025-02-03T04:05:06+05:30\n'
+    ))
+    result = _run("structured_peek", {"input_id": "in0", "format": "toml"}, {"in0": source})
+    assert result["error"] == ""
+    assert result["row_count"] == 1
+    assert result["top_level_type"] == "object"
+    assert result["truncated"] is False
+    cells = dict(zip(result["columns"], result["rows"][0], strict=True))
+    assert cells["quoted"] == cells["date"] == "2025-02-03"
+    assert cells["clock"] == "04:05:06.123456"
+    assert cells["local"] == "2025-02-03T04:05:06"
+    assert cells["utc"] == "2025-02-03T04:05:06+00:00"
+    assert cells["offset"] == "2025-02-03T04:05:06+05:30"
+    assert json.loads(cells["values"]) == [
+        "2025-02-03", "04:05:06", {"when": "2025-02-03T04:05:06+00:00"},
+    ]
+    assert json.loads(cells["nested"]) == {"when": "2025-02-03T04:05:06+05:30"}
+
+    ordinary = _write(tmp_path, "siblings.json", b'{"date":"2025-02-03","values":["04:05:06"]}')
+    healthy = _run("structured_peek", {"input_id": "in0", "format": "json"}, {"in0": ordinary})
+    assert healthy["rows"] == [["2025-02-03", '["04:05:06"]']]
+    invalid = _write(tmp_path, "invalid.toml", b"date = impossible")
+    assert _run("structured_peek", {"input_id": "in0", "format": "toml"},
+                {"in0": invalid})["error"] == "parse_error"
+
+
+def test_snapshot_diff_universal_newlines_preserve_raw_hashes_and_line_identity(tmp_path):
+    for index, separator in enumerate((b"\r", b"\r\n", b"\n")):
+        left_raw = separator.join((b"keep", b"old", b"tail", b""))
+        right_raw = separator.join((b"keep", b"new", b"tail", b""))
+        left = _write(tmp_path, f"left-{index}", left_raw)
+        right = _write(tmp_path, f"right-{index}", right_raw)
+        result = _run("snapshot_diff", {"left_id": "left", "right_id": "right"},
+                      {"left": left, "right": right})
+        assert result["removed_lines"] == ["old"]
+        assert result["added_lines"] == ["new"]
+        assert result["left_sha256"] == hashlib.sha256(left_raw).hexdigest()
+        assert result["right_sha256"] == hashlib.sha256(right_raw).hexdigest()
+        assert result["left_bytes"] == len(left_raw)
+        assert result["right_bytes"] == len(right_raw)
+        assert not result["truncated"]
+
+    left_raw = "keep\u2028old\r\nunchanged\rfinal\n".encode()
+    right_raw = "keep\u2028new\r\nunchanged\rfinal\n".encode()
+    left = _write(tmp_path, "unicode-left", left_raw)
+    right = _write(tmp_path, "unicode-right", right_raw)
+    result = _run("snapshot_diff", {"left_id": "left", "right_id": "right"},
+                  {"left": left, "right": right})
+    assert result["removed_lines"] == ["keep\u2028old"]
+    assert result["added_lines"] == ["keep\u2028new"]
+
+
+def test_snapshot_diff_split_crlf_at_read_budget_keeps_raw_prefix_digest(tmp_path):
+    module = _load_unit("snapshot_diff")
+    left_raw = b"keep\r\nold\r\nend"
+    right_raw = b"keep\r\nnew\r\nend"
+    module.MAX_INPUT = len(b"keep\r\nold\r")
+    left = _write(tmp_path, "left", left_raw)
+    right = _write(tmp_path, "right", right_raw)
+    result = module.handle({"left_id": "left", "right_id": "right"},
+                           FakeContext({"left": left, "right": right}))
+    assert result["removed_lines"] == ["old"]
+    assert result["added_lines"] == ["new"]
+    assert result["left_sha256"] == hashlib.sha256(left_raw[:module.MAX_INPUT]).hexdigest()
+    assert result["right_sha256"] == hashlib.sha256(right_raw[:module.MAX_INPUT]).hexdigest()
+    assert result["left_bytes"] == len(left_raw)
+    assert result["right_bytes"] == len(right_raw)
+    assert result["truncated"] is True
+
+
+def test_text_grep_struct_universal_newlines_keep_column_and_budget_semantics(tmp_path):
+    outputs = []
+    expected = [
+        {"line": 2, "column": 3, "match": "WARN"},
+        {"line": 3, "column": 1, "match": "WARN"},
+    ]
+    for index, separator in enumerate((b"\r", b"\r\n", b"\n")):
+        raw = separator.join((b"first", b"  WARN", b"WARN", b"last"))
+        path = _write(tmp_path, f"log-{index}", raw)
+        result = _run("text_grep_struct", {"input_id": "in0", "pattern": "WARN"}, {"in0": path})
+        assert result["matches"] == expected
+        assert result["error"] == ""
+        assert 0 < result["steps"] <= result["step_limit"]
+        outputs.append(result)
+    assert outputs[0] == outputs[1] == outputs[2]
+
+    mixed = _write(tmp_path, "mixed-log", "a\u2028WARN\r\nlast\rWARN\n".encode())
+    result = _run("text_grep_struct", {"input_id": "in0", "pattern": "WARN"}, {"in0": mixed})
+    assert result["matches"] == [
+        {"line": 1, "column": 3, "match": "WARN"},
+        {"line": 3, "column": 1, "match": "WARN"},
+    ]
+
+
+def test_text_grep_struct_split_crlf_at_read_budget_does_not_move_match(tmp_path):
+    module = _load_unit("text_grep_struct")
+    raw = b"first\r\nWARN\r\nlast"
+    module.MAX_INPUT = len(b"first\r\nWARN\r")
+    path = _write(tmp_path, "log", raw)
+    result = module.handle({"input_id": "in0", "pattern": "WARN"}, FakeContext({"in0": path}))
+    assert result["matches"] == [{"line": 2, "column": 1, "match": "WARN"}]
+    assert result["error"] == ""
+    assert result["steps"] <= result["step_limit"]
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux bubblewrap/seccomp isolate mutation payloads")
+def test_prebuilt_reader_repairs_run_through_real_admitted_read_only_consumer(tmp_path):
+    from kernel_mutate_exec import MutationExecutor
+    from kernel_mutate_policy import MutationPolicy
+    from kernel_mutate_records import Journal
+    from kernel_mutate_runtime import MutationRuntime
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+    parent = tmp_path / "runtime"
+    parent.mkdir()
+    root = parent / ("a" * 32)
+    root.mkdir()
+    raw_sources = {
+        "wide.txt": b"\xff\xfe" + "one\r\ntwo\n".encode("utf-16-le"),
+        "temporal.toml": b"dates = [2025-02-03, 04:05:06]\n",
+        "left.txt": b"keep\rold\r",
+        "right.txt": b"keep\rnew\r",
+        "log.txt": b"INFO\r WARN\r\nWARN\n",
+    }
+    for name, data in raw_sources.items():
+        (repo / name).write_bytes(data)
+    runtime = MutationRuntime(
+        level="prebuilt", journal=Journal(run), run_dir=None,
+        policy=MutationPolicy(level="prebuilt"), repo=repo, runtime_root=root,
+        executor_factory=lambda: MutationExecutor(root, network_envelope="none"),
+    )
+
+    def observe(unit, value, paths):
+        reply = runtime.dispatch({"op": "use", "id": unit, "args": json.dumps({
+            "input": value, "inputs": paths,
+        })}, "call-" + unit)
+        assert reply.startswith(f"[untrusted mutation observation {unit} "), reply
+        return json.loads(reply.split("\n", 1)[1])
+
+    try:
+        result = observe("file_facts", {"input_id": "in0"}, ["wide.txt"])
+        assert result["line_count"] == 2
+        assert result["binary"] is False
+        assert result["encoding"] == "utf-16-le"
+
+        result = observe("structured_peek", {"input_id": "in0", "format": "toml"}, ["temporal.toml"])
+        assert result["error"] == ""
+        assert json.loads(result["rows"][0][0]) == ["2025-02-03", "04:05:06"]
+
+        result = observe("snapshot_diff", {"left_id": "in0", "right_id": "in1"}, ["left.txt", "right.txt"])
+        assert result["added_lines"] == ["new"]
+        assert result["removed_lines"] == ["old"]
+        assert result["left_sha256"] == hashlib.sha256(raw_sources["left.txt"]).hexdigest()
+
+        result = observe("text_grep_struct", {"input_id": "in0", "pattern": "WARN"}, ["log.txt"])
+        assert result["matches"] == [
+            {"line": 2, "column": 2, "match": "WARN"},
+            {"line": 3, "column": 1, "match": "WARN"},
+        ]
+        assert result["error"] == ""
+    finally:
+        runtime.close()
+    assert not root.exists()
+    assert {path.name: path.read_bytes() for path in repo.iterdir()} == raw_sources
