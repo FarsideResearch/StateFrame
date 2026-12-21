@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.46 (2026-12-21)
+
+- Literal edits now count overlapping matches. When the text could refer to more than one position, StateFrame asks for a more specific passage before replacing it.
+- After a long foreground shell command, StateFrame can keep the complete file change summary in the next request when it fits alongside the output already shown. It checks the command and exit status against the saved record first.
+
 ## 0.12.45 (2026-12-21)
 
 - A Python definition hint after a search miss now follows edits to the file. A successful search skips the extra definition lookup.

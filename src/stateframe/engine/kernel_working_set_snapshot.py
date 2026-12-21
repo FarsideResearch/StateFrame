@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING, Literal
 
 if __package__:
     from .kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+    from .kernel_execution_reply_budget import ShellDelivery, freeze_shell_deliveries
     from .kernel_read_receipts import ReceiptIdentity, DecodedSpan, line_digests_with_numbers
 else:
     from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+    from kernel_execution_reply_budget import ShellDelivery, freeze_shell_deliveries
     from kernel_read_receipts import ReceiptIdentity, DecodedSpan, line_digests_with_numbers
 
 if TYPE_CHECKING:
@@ -180,6 +182,8 @@ class PreparationSnapshot:
     hero_source_evidence: bool = field(default=False, repr=False)
     expected_output_tokens: int | None = field(default=None, repr=False)
     omitted_wire_facts: bool = field(default=False, repr=False)
+    # Exact host-owned shell partitions, detached before any envelope shortening.
+    shell_deliveries: tuple[ShellDelivery, ...] = field(default=(), repr=False)
 
     @property
     def slots(self) -> tuple[SourceSlot, ...]:
@@ -211,6 +215,8 @@ class PreparationSnapshot:
             state.pop("expected_output_tokens", None)
         if not self.omitted_wire_facts:
             state.pop("omitted_wire_facts", None)
+        if not self.shell_deliveries:
+            state.pop("shell_deliveries", None)
         return state
 
     def __post_init__(self) -> None:
@@ -241,6 +247,13 @@ class PreparationSnapshot:
                 for row in grep_digests) or len(dict(grep_digests)) != len(grep_digests)):
             raise ValueError("invalid grep result-set bindings")
         object.__setattr__(self, "grep_result_digests", grep_digests)
+        if not isinstance(self.shell_deliveries, (list, tuple)):
+            raise TypeError("shell delivery bindings must be finite")
+        deliveries = tuple(self.shell_deliveries)
+        if (not all(isinstance(delivery, ShellDelivery) for delivery in deliveries)
+                or len({delivery.call_id for delivery in deliveries}) != len(deliveries)):
+            raise ValueError("invalid shell delivery bindings")
+        object.__setattr__(self, "shell_deliveries", deliveries)
         effort = self.provider_reasoning_effort
         if (effort is not None and
                 (not isinstance(effort, str) or not effort or effort != effort.strip().lower())):
@@ -901,4 +914,5 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
         provider_reasoning_effort=provider_effort,
         truthful_read_panels=truthful_read_panels_enabled(),
         recent_source_keys=tuple(sorted(recent)), source_first=source_first,
-        public_check_output=check_output, hero_source_evidence=hero_source_evidence)
+        public_check_output=check_output, hero_source_evidence=hero_source_evidence,
+        shell_deliveries=freeze_shell_deliveries(messages))

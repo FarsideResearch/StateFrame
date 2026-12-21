@@ -4369,7 +4369,7 @@ class StateFrameRuntime:
             "kernel_context.py", "kernel_wave3.py", "kernel_action_identity.py",
             "kernel_retry_gate.py", "kernel_bolt.py", "kernel_effect_boundary.py",
             "kernel_measurement.py", "kernel_stateframe_runtime.py", "kernel_completion_disposition.py",
-            "kernel_length_cutoff.py",
+            "kernel_length_cutoff.py", "kernel_exact_match.py",
             "kernel_idealpath.py",
             "kernel_catalog.py", "kernel_catalog_assume.py", "kernel_liveness.py", "kernel_unknowns_ledger.py",
             "kernel_reprospec.py", "kernel_testwriter.py", "kernel_causal_localizer.py",

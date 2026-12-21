@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from kernel_edit_guard import contains_source_omission
 from kernel_edit_refusal_codes import Refusal, RefusalCode
+from kernel_exact_match import first_two_starts
 from kernel_revision_bound_edit import EditOperation, EditPlan, bind_site
 
 MAX_EDITS = 4
@@ -284,16 +285,14 @@ def validate_edit_source_batch(
             continue
 
         needle = edit.old_text.encode("utf-8")
-        window = raw[span.start:span.end]
-        count = window.count(needle)
-        if count == 0:
+        offset, second = first_two_starts(raw, needle, span.start, span.end)
+        if offset < 0:
             code = RefusalCode.UNCOVERED_SOURCE if needle in raw else RefusalCode.OLD_NOT_FOUND
             refuse(code, index, path, edit.old_text)
             continue
-        if count > 1:
+        if second >= 0:
             refuse(RefusalCode.AMBIGUOUS_MATCH, index, path, edit.old_text)
             continue
-        offset = span.start + window.index(needle)
         matches.append(_Match(index, offset, offset + len(needle),
                               edit.new_text.encode("utf-8"), edit.old_text))
 

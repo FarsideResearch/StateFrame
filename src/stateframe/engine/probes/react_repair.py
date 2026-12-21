@@ -5508,9 +5508,10 @@ def _str_replace_nonpy_edit(path: pathlib.Path, old_str: str, new_str: str, *,
             root or path.parent, path, operation="str_replace", current_source=source)
         if stale is not None:
             return stale
+    from kernel_exact_match import count_exact_matches
     old_bytes = old_str.encode("utf-8")
     new_bytes = new_str.encode("utf-8")
-    count = source.count(old_bytes)
+    count = count_exact_matches(source, old_bytes)
     if count == 0:
         if os.environ.get("STATEFRAME_EMPIRICAL_FIXES", "off") == "on":
             try:
@@ -5665,7 +5666,8 @@ def str_replace_edit(path: pathlib.Path, old_str: str, new_str: str, *,
             return _outcome.observation
         new_src = _outcome.candidate.decode("utf-8")
     else:
-        n = src.count(old_str)
+        from kernel_exact_match import count_exact_matches
+        n = count_exact_matches(src, old_str)
         if n == 0:
             if os.environ.get("STATEFRAME_EMPIRICAL_FIXES", "off") == "on":
                 from kernel_empirical_fixes import normalized_str_replace_candidate
@@ -15658,7 +15660,8 @@ def work(d, *, resume=None):
                                         and isinstance(_guard_new, str)):
                                     _guard_source = _guard_path.read_text(
                                         encoding="utf-8", errors="replace")
-                                    if _guard_old and _guard_source.count(_guard_old) == 1:
+                                    from kernel_exact_match import unique_exact_match
+                                    if unique_exact_match(_guard_source, _guard_old):
                                         _after_guard = _guard_source.replace(
                                             _guard_old, _guard_new, 1)
                                 _collection_feedback = _collection_refusal(
