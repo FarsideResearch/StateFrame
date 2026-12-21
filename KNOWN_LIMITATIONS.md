@@ -1,5 +1,9 @@
 # Known limitations
 
+On a task without a configured check, the automatic acceptance checklist holds 64 entries. One instruction may need several entries. If a required check is left out, review the saved files and the first omitted check before applying changes. A successful syntax check alone cannot establish full coverage.
+
+A Python definition hint is optional. A miss in a large search scope may take longer to resolve. A malformed file or a definition outside the requested scope can leave a search without a hint.
+
 `file_facts` needs a byte order mark to identify UTF-16 or UTF-32. Its result describes a bounded sample. An incomplete character at the read limit can make the sample undecodable. Search and snapshot comparison still read text as UTF-8 and replace invalid sequences. Snapshot hashes cover only the bytes read, so check `truncated` before relying on a comparison.
 
 When a task requires a test to demonstrate new behavior, changing the product, test command or permitted test environment can require another local comparison with the starting code. A filtered or unstable result cannot establish that the new behavior works. An unchanged test that passes on both versions cannot establish it either.
@@ -174,6 +178,8 @@ selected file set. This can include tests added during the run that are outside
 the checkpoint's declared visible checks. A verified return to the starting
 files can produce an empty patch. Check the run outcome and delivery receipt
 when reviewing `final.diff`.
+
+The saved `final.diff` uses line feeds to separate patch lines. A carriage return inside a quoted CSV field, for example, stays in that field. Terminal and chat previews can display line endings differently. If the patch reports an omitted text diff, check the corresponding file in the working copy before transferring it.
 
 ## OpenTelemetry export
 

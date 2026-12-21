@@ -15,6 +15,7 @@ import sys
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from threading import Lock
+from typing import TYPE_CHECKING
 
 import kernel_effect_boundary as keb
 import kernel_workspace_truth as _workspace_truth
@@ -28,6 +29,9 @@ from kernel_history_receipts import (
     receipts as _receipt_history,
 )
 from kernel_edit_tool_names import PROTOCOL_EDIT_TOOL_NAMES
+
+if TYPE_CHECKING:
+    from symbol_registry import SymbolHint
 
 POC = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(POC))
@@ -253,7 +257,9 @@ class KernelBolt:
         return "\n(no grep matches)\n" + answer
 
     def observe(self, cmd: str, obs: str, *, step: int | None = None,
-                grep_page: bool = False) -> str:
+                grep_page: bool = False, grep_symbol_owned: bool = False,
+                grep_symbol_hint: SymbolHint | None = None,
+                grep_symbol_delivered: bool = False) -> str:
         """Every command passes through here. Returns a possibly-augmented observation."""
         from kernel_intervention_policy import interventions_enabled
         if not interventions_enabled():
@@ -317,6 +323,12 @@ class KernelBolt:
         from kernel_gate_switches import repeat_gate_enabled
         if not repeat_gate_enabled():
             # Ablation switch: fresh observations always pass through unchanged.
+            # An earlier page owner may have had its positive replaced by Q6;
+            # restore that already-authorized fact, never a standalone lookup.
+            if grep_symbol_owned and grep_symbol_hint is not None and not grep_symbol_delivered:
+                answer = grep_symbol_hint.answer()
+                if answer:
+                    return obs + "\n[kernel] " + answer
             return out
 
         _dead_grep = (getattr(self, "last_grep_hits", None) == 0
@@ -325,6 +337,27 @@ class KernelBolt:
         if indexed_grep and _dead_grep and not grep_page and "scan_complete=false" not in obs:
             query = re.sub(r"^grep\s+", "", cmd).strip().strip("\"'`")
             out = obs = obs + self.grep_symbol_advisory(query)
+
+        positive_symbol = False
+        if not indexed_grep and cmd.startswith("grep") and _dead_grep:
+            if grep_symbol_owned:
+                # The actual search owns scope and source bytes, including an
+                # empty or unavailable hint. Never widen that search here.
+                if grep_symbol_hint is not None:
+                    if not self.status.get("symbol", "").startswith("engaged"):
+                        self.status["symbol"] = "engaged (current scoped grep evidence)"
+                        self._rec("liveness", "ORGAN_ARMED", "organ=bolt.symbol " + self.status["symbol"])
+                    answer = grep_symbol_hint.answer()
+                    if answer:
+                        positive_symbol = True
+                        if not grep_symbol_delivered:
+                            out = obs = obs + "\n[kernel] " + answer
+                        self._rec("symbol", "answered_dead_grep", grep_symbol_hint.name[:160])
+            else:
+                answer = self._standalone_grep_answer(cmd)
+                if answer:
+                    positive_symbol = True
+                    out = obs = obs + "\n[kernel] " + answer
 
         # CYLINDER 2 — negative work, on QUERIES only. Measured live: an agent re-ran an
         # identical grep it had already run three steps earlier. Handing back the previous
@@ -352,55 +385,52 @@ class KernelBolt:
             out = (f"[kernel] (repeat #{n}) You already ran `{key}` and got:\n"
                    f"{self.seen[key][:400]}\n{nudge}")
             self._rec("ledger", "repeat_blocked", f"{key} (#{n})")
-            if indexed_grep:
+            if indexed_grep or positive_symbol:
+                # Repeating a current positive may truncate the cached page
+                # before the definition. Keep the full current reply and add
+                # the repeat notice instead of losing the located evidence.
                 return f"{obs}\n[kernel] (repeat #{n}) {nudge}"
             return out
         self.seen[key] = obs
+        return out
 
-        # CYLINDER 1: a dead search can still benefit from a known definition.
-        # Registry misses are not absence evidence for attributes, locals or
-        # other languages. Append only a positive fact with source locations.
-        if indexed_grep:
-            return obs
-        if cmd.startswith("grep") and _dead_grep and getattr(self, "_defer_symbols", False):
+    def _standalone_grep_answer(self, cmd: str) -> str:
+        """Compatibility for callers that do not supply an owned search page."""
+        if getattr(self, "_defer_symbols", False):
             self._defer_symbols = False
             self._build_symbols()
             status = self.status["symbol"]
             self._rec("liveness", "ORGAN_ARMED" if self._reg is not None else "ORGAN_DISARMED",
                       f"organ=bolt.symbol status={status[:160]}")
-        if self._reg is not None and cmd.startswith("grep") and _dead_grep:
-            tok = re.sub(r"^grep\s+", "", cmd)
-            tok = re.sub(r"^(def|class|async def)\s+", "", tok.strip("\"'`"))
-            tok = re.split(r"[^\w]", tok)[0] if tok else ""
-            if tok or _workspace_truth.enabled():
-                answer = None
-                if _workspace_truth.enabled():
-                    query = re.sub(r"^grep\s+", "", cmd).strip().strip("\"'`")
-                    probe = "invalid-grep-command" if query.startswith("-") else "literal"
-                    fact = _workspace_truth.probe_live_workspace(
-                        self.root, probe, query, journal=self,
-                    )
-                    if fact.exists is True and fact.status == "matches" and fact.matches:
-                        # The literal fact carries a count. Include bounded live
-                        # search rows too, so occurrence help has source locations.
-                        from kernel_navigation_pages import search_repository
-                        try:
-                            page = search_repository(self.root, query, mode="literal")
-                        except (OSError, TypeError, ValueError):
-                            page = None
-                        if page is not None and page.metadata.get("total", 0) > 0:
-                            answer = _workspace_truth.render_fact(fact) + "\n" + page.text
-                    if answer is None and tok:
-                        fact = _workspace_truth.symbol_defined(self.root, tok, journal=self)
-                        if fact.exists is True and fact.status == "indexed" and fact.definitions:
-                            answer = _workspace_truth.render_fact(fact)
-                elif self._reg.where(tok):
-                    answer = self._reg.answer(tok)
-                if answer:
-                    out = obs + "\n[kernel] " + answer
-                    self._rec("symbol", "answered_dead_grep",
-                              query[:160] if _workspace_truth.enabled() else tok)
-        return out
+        if self._reg is None:
+            return ""
+        from symbol_registry import grep_symbol_name
+
+        query = re.sub(r"^grep\s+", "", cmd).strip().strip("\"'`")
+        tok = grep_symbol_name(query)
+        answer = ""
+        if _workspace_truth.enabled():
+            probe = "invalid-grep-command" if query.startswith("-") else "literal"
+            fact = _workspace_truth.probe_live_workspace(self.root, probe, query, journal=self)
+            if fact.exists is True and fact.status == "matches" and fact.matches:
+                from kernel_navigation_pages import search_repository
+                try:
+                    page = search_repository(self.root, query, mode="literal")
+                except (OSError, TypeError, ValueError):
+                    page = None
+                if page is not None and page.metadata.get("total", 0) > 0:
+                    answer = _workspace_truth.render_fact(fact) + "\n" + page.text
+            if not answer and tok:
+                fact = _workspace_truth.symbol_defined(self.root, tok, journal=self)
+                if fact.exists is True and fact.status == "indexed" and fact.definitions:
+                    answer = _workspace_truth.render_fact(fact)
+        elif tok:
+            # Cached locations are only candidates; current authorized bytes
+            # must support every positive before it may be emitted.
+            answer = self._reg.current_hint(tok).answer()
+        if answer:
+            self._rec("symbol", "answered_dead_grep", query[:160] if _workspace_truth.enabled() else tok)
+        return answer
 
     # --------------------------------------------------------- cylinder 4
     def note(self, kind: str, text: str) -> None:

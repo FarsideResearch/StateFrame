@@ -234,6 +234,7 @@ def test_native_grep_never_claims_attribute_absent(tmp_path: Path, monkeypatch, 
         {"pattern": "missing_symbol", "path": "shop/pricing"},
         {"pattern": "minimum_spend|min_spend", "path": "shop/pricing"},
         {"pattern": "qualifies", "path": "tests", "mode": "literal"},
+        {"pattern": "def qualifies(basket)", "path": "shop/pricing", "mode": "literal"},
     ]
     script = Script({"model": "scripted", "tokenize": {"mode": "ok"}, "steps": [
         {"tool": "grep", "required": True, "arguments": query} for query in queries
@@ -273,5 +274,8 @@ def test_native_grep_never_claims_attribute_absent(tmp_path: Path, monkeypatch, 
             assert absence not in reply.lower(), reply
     assert any("shop/pricing/rules.py:2:    cart.minimum_spend = 25" in reply for reply in searches)
     assert any("no hits" in reply.lower() and "literal" in reply for reply in searches)
-    assert any("pattern='qualifies'" in reply and "/tests'" in reply
-               and "shop/pricing/rules.py:1" in reply for reply in searches), searches
+    scoped = [reply for reply in searches if "pattern='qualifies'" in reply and "/tests'" in reply]
+    assert scoped and all("shop/pricing/rules.py" not in reply for reply in scoped), searches
+    assert any("pattern='def qualifies(basket)'" in reply and "/shop/pricing'" in reply
+               and "shop/pricing/rules.py:1" in reply and "def qualifies(cart)" in reply
+               for reply in searches), searches

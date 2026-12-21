@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.45 (2026-12-21)
+
+- A Python definition hint after a search miss now follows edits to the file. A successful search skips the extra definition lookup.
+- Saved Git patches preserve carriage returns and Unicode line separators inside lines, including a final carriage return without a line feed.
+- When the automatic acceptance checklist reaches 64 items and omits a required check, the run reports incomplete verification. A failed check still reports failure.
+- `stateframe inspect` shows the recorded check outcome, including incomplete and unverified runs. It reports unknown when a saved decision cannot be established.
+- Waiting for job output handles UTF-8 characters split at a buffer boundary without reporting an incomplete character as newly available text.
+
 ## 0.12.44 (2026-12-21)
 
 - Fixed incorrect binary reports for UTF-16 and UTF-32 text with a byte order mark in `file_facts`. TOML previews now include native dates and times, even in nested values.

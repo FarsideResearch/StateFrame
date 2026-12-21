@@ -37,6 +37,8 @@ FALLBACK_TEXT = "the brief's request is satisfied"
 MAX_ITEMS = 64
 MAX_LITERAL = 200
 MAX_READ_BYTES = 4 << 20
+COVERAGE_SCHEMA = "stateframe-task-acceptance-coverage/1"
+HOST_COVERAGE_LIMIT = "acceptance_host_item_limit"
 
 # Same path shape task_row.TASK_PATH accepts for named outputs.
 _PATH = re.compile(r"(?<![\w./-])(?:(?:[\w.-]+/)+[\w.-]*|[\w.-]+\.[\w-]+)")
@@ -144,11 +146,17 @@ class _Builder:
         self.brief = brief
         self.items: list[AcceptanceItem] = []
         self._seen: set[tuple[object, ...]] = set()
+        self.first_omitted: dict[str, object] | None = None
 
     def add(self, kind: str, verify: str, text: str, span: tuple[int, int], *,
             path: str | None = None, literal: str | None = None, command: str | None = None) -> None:
         key = (kind, path, literal, command) if verify == "host" else (kind, span)
-        if key in self._seen or len(self.items) >= MAX_ITEMS:
+        if key in self._seen:
+            return
+        if len(self.items) >= MAX_ITEMS:
+            if verify == "host" and self.first_omitted is None:
+                self.first_omitted = {"kind": kind, "path": path, "literal": literal,
+                                      "command": command, "span": list(span)}
             return
         self._seen.add(key)
         self.items.append(AcceptanceItem(
@@ -201,21 +209,27 @@ def _clause_items(builder: _Builder, start: int, end: int, default_path: str | N
     return len(builder.items) > before
 
 
-def extract_acceptance(brief: str, mentioned_files: Iterable[str]) -> list[AcceptanceItem]:
-    """Deterministic acceptance items from the brief's own text."""
+def extract_acceptance_with_coverage(brief: str, mentioned_files: Iterable[str]
+                                     ) -> tuple[list[AcceptanceItem], dict[str, object] | None]:
+    """Retained signed-parser items and the first distinct host predicate omitted by the fixed cap."""
     if not isinstance(brief, str):
         raise TypeError("brief must be a string")
     files = sorted({str(path) for path in mentioned_files or ()})
     default_path = files[0] if len(files) == 1 else None
     builder = _Builder(brief)
     checked: list[tuple[int, int]] = []
-    for start, end in _segments(brief):
+    segments = _segments(brief)
+    for start, end in segments:
         if _clause_items(builder, start, end, default_path):
             checked.append((start, end))
+        if builder.first_omitted is not None:
+            break  # capacity is full; no subsequent row can be retained
     # Clauses come from this module's own segmenter, not the obligation seed: the seed's output
     # depends on engine switches, and the host (settle) and the engine (self-review) must derive
     # byte-identical items and ids from the same brief.
-    for start, end in _segments(brief):
+    for start, end in segments:
+        if len(builder.items) >= MAX_ITEMS:
+            break
         covered = any(cs < end and start < ce for cs, ce in checked)
         if not covered:
             text = brief[start:end].strip()
@@ -227,7 +241,22 @@ def extract_acceptance(brief: str, mentioned_files: Iterable[str]) -> list[Accep
         offset = brief.find(stripped) if stripped else 0
         builder.add("attested", "attested", FALLBACK_TEXT,
                     (_byte(brief, offset), _byte(brief, offset + len(stripped))))
-    return builder.items
+    coverage = None if builder.first_omitted is None else {
+        "schema": COVERAGE_SCHEMA, "status": "incomplete", "reason": HOST_COVERAGE_LIMIT,
+        "limit": MAX_ITEMS, "first_omitted": builder.first_omitted,
+    }
+    return builder.items, coverage
+
+
+def extract_acceptance(brief: str, mentioned_files: Iterable[str]) -> list[AcceptanceItem]:
+    """Deterministic acceptance items from the brief's own text."""
+    return extract_acceptance_with_coverage(brief, mentioned_files)[0]
+
+
+def coverage_incomplete(summary: Mapping[str, object]) -> bool:
+    coverage = summary.get("host_coverage")
+    return (isinstance(coverage, Mapping) and coverage.get("schema") == COVERAGE_SCHEMA
+            and coverage.get("status") == "incomplete" and coverage.get("reason") == HOST_COVERAGE_LIMIT)
 
 
 # --- host verification ------------------------------------------------------------------------
@@ -516,10 +545,14 @@ def verification_text(summary: Mapping[str, object]) -> str:
     total, passed = int(summary.get("host_total") or 0), int(summary.get("host_passed") or 0)
     attested = int(summary.get("attested") or 0)
     host = f"host-verified {passed}/{total}" if total else "no host-verifiable items"
-    return f"{host}; attested {attested} (model self-review, not host-verified)"
+    text = f"{host}; attested {attested} (model self-review, not host-verified)"
+    if coverage_incomplete(summary):
+        text += "; host coverage incomplete (acceptance item limit)"
+    return text
 
 
 __all__ = [
-    "ATTESTED_LABEL", "AcceptanceItem", "HOST_LABEL", "SCHEMA", "SWITCH", "enabled",
-    "extract_acceptance", "parses", "summarize", "verification_text", "verify_host",
+    "ATTESTED_LABEL", "COVERAGE_SCHEMA", "HOST_COVERAGE_LIMIT", "HOST_LABEL", "SCHEMA", "SWITCH",
+    "AcceptanceItem", "coverage_incomplete", "enabled", "extract_acceptance",
+    "extract_acceptance_with_coverage", "parses", "summarize", "verification_text", "verify_host",
 ]

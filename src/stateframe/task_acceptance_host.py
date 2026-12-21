@@ -45,9 +45,9 @@ def scope_switch(environment: MutableMapping[str, str], sources: MutableMapping[
     return active
 
 
-def _items(row: Mapping[str, object]) -> list[acceptance.AcceptanceItem]:
+def _items(row: Mapping[str, object]) -> tuple[list[acceptance.AcceptanceItem], dict[str, object] | None]:
     files = row.get("files")
-    return acceptance.extract_acceptance(
+    return acceptance.extract_acceptance_with_coverage(
         str(row.get("msg") or ""), sorted(files) if isinstance(files, Mapping) else [])
 
 
@@ -59,14 +59,18 @@ def _append(run_dir: Path, records: Iterable[Mapping[str, object]]) -> None:
 
 def prepare(run_dir: Path, row: Mapping[str, object]) -> list[acceptance.AcceptanceItem]:
     """Extract, persist and journal the run's acceptance items (deterministic from the brief)."""
-    items = _items(row)
+    items, coverage = _items(row)
     _append(run_dir, ({"schema": acceptance.SCHEMA, "phase": "prepare", **item.as_dict()}
                       for item in items))
+    if coverage is not None:
+        _append(run_dir, ({"schema": acceptance.COVERAGE_SCHEMA, "phase": "prepare_coverage",
+                          "host_coverage": coverage},))
     Journal(run_dir).append(
         "task_acceptance", phase="prepare", items=len(items),
         host=sum(1 for item in items if item.verify == "host"),
         attested=sum(1 for item in items if item.verify == "attested"),
-        commands=sum(1 for item in items if item.kind == "command_ok"))
+        commands=sum(1 for item in items if item.kind == "command_ok"),
+        **({"host_coverage": coverage} if coverage is not None else {}))
     return items
 
 
@@ -105,7 +109,7 @@ def settle(run_dir: Path, row: Mapping[str, object], root: Path, changed: Iterab
            run_command: acceptance.CommandRunner | None) -> tuple[dict[str, object] | None,
                                                                    dict[str, object]]:
     """Verify host items on an isolated copy; return (tests_after or None, summary block)."""
-    items = _items(row)
+    items, coverage = _items(row)
     by_id = {item.id: item for item in items}
     try:
         results = _isolated_results(items, root, changed, run_command)
@@ -133,14 +137,25 @@ def settle(run_dir: Path, row: Mapping[str, object], root: Path, changed: Iterab
     counts = acceptance.summarize(results)
     _append(run_dir, ({"schema": acceptance.SCHEMA, "phase": "settle", "candidate_sha256": digest,
                        **record} for record in rows))
-    Journal(run_dir).append("task_acceptance", phase="settle", candidate_sha256=digest, **counts)
     summary = {**counts, "items": rows}
-    if not counts["host_total"]:
+    if coverage is not None:
+        coverage = {**coverage, "candidate_sha256": digest}
+        summary["host_coverage"] = coverage
+        _append(run_dir, ({"schema": acceptance.COVERAGE_SCHEMA, "phase": "settle_coverage",
+                          "candidate_sha256": digest, "host_coverage": coverage},))
+    Journal(run_dir).append("task_acceptance", phase="settle", candidate_sha256=digest, **counts,
+                            **({"host_coverage": coverage} if coverage is not None else {}))
+    if not counts["host_total"] and coverage is None:
         # Zero host items is "not_run", never "pass".
         return None, summary
-    passed = counts["host_passed"] == counts["host_total"]
-    after = {"command": "task acceptance", "exit_code": 0 if passed else 1, "passed": passed,
-             "execution_complete": True, "candidate_sha256": digest, "tail": render(summary)}
+    failed = not bound or counts["host_passed"] < counts["host_total"]
+    incomplete = coverage is not None and not failed
+    passed = not failed and not incomplete
+    after = {"command": "task acceptance", "exit_code": None if incomplete else 0 if passed else 1,
+             "passed": passed, "execution_complete": not incomplete, "candidate_sha256": digest,
+             "tail": render(summary)}
+    if incomplete:
+        after["termination_reason"] = acceptance.HOST_COVERAGE_LIMIT
     return after, summary
 
 

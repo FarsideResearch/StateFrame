@@ -95,9 +95,15 @@ def test_final_diff_keeps_safe_export_bytes_unchanged(
     run_dir = tmp_path / "run"
     _run_with_home(run_dir, repo, home, identity)
     expected = workcopy.unified_diff(work).encode("utf-8", errors="surrogateescape")
+    # Git counts LF-delimited records. A final CR is file content.
+    suffix = {
+        b"\n": b"\n",
+        b"\r\n": b"\r\n",
+        b"\r": b"\r\n\\ No newline at end of file\n",
+        b"": b"\n\\ No newline at end of file\n",
+    }[ending]
     assert expected == (
-        b"--- a/payload.bin\n+++ b/payload.bin\n@@ -1 +1 @@\n-before\n+after"
-        + (ending if ending else b"\n\\ No newline at end of file\n"))
+        b"--- a/payload.bin\n+++ b/payload.bin\n@@ -1 +1 @@\n-before\n+after" + suffix)
 
     assert runner._export_final_diff(work, run_dir, identity) is None
     assert (run_dir / "final.diff").read_bytes() == expected
