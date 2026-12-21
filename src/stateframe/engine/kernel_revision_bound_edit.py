@@ -27,6 +27,7 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 import kernel_workspace_truth as _workspace_truth
+from kernel_exact_match import count_exact_matches, first_two_starts, unique_exact_match
 try:  # Python 3.9 does not expose TypeAlias in typing.
     from typing import TypeAlias, Union
 except ImportError:  # pragma: no cover - exercised by the repository's 3.9 runner
@@ -666,17 +667,16 @@ class EditAuthority:
             if not isinstance(old_text, str) or not old_text:
                 raise refuse("EMPTY_OLD_TEXT", "old_text is required and must be non-empty")
             needle = old_text.encode("utf-8")
-            span = current[record.start:record.end]
-            count = span.count(needle)
-            if count == 0:
-                if current.count(needle):
+            start, second = first_two_starts(current, needle, record.start, record.end)
+            if start < 0:
+                if needle in current:
                     raise refuse("UNCOVERED_SOURCE",
                                  f"old_text lies outside the span of {record.handle}")
                 raise refuse("OLD_NOT_FOUND", f"old_text does not occur in the span of {record.handle}")
-            if count > 1:
+            if second >= 0:
+                count = count_exact_matches(current, needle, record.start, record.end)
                 raise refuse("AMBIGUOUS_MATCH",
                              f"old_text occurs {count} times in the span of {record.handle}")
-            start = record.start + span.index(needle)
             end = start + len(needle)
         ref = bind_site(path=record.path, file_revision=record.revision, source=current,
                         start=start, end=end, node_kind=node_kind,
@@ -782,7 +782,8 @@ class EditAuthority:
                         edit.legacy_old or "", source=current[edit.legacy_path])) is not None:
                     diagnostics.append(f"OMISSION_MARKER[{index}]: {rejection}")
                     indexes.append(index)
-                elif edit.legacy_old is None or current[edit.legacy_path].count(edit.legacy_old.encode()) != 1:
+                elif edit.legacy_old is None or not unique_exact_match(
+                        current[edit.legacy_path], edit.legacy_old.encode()):
                     diagnostics.append(f"MATCH[{index}]: legacy old_str must match exactly once")
                     indexes.append(index)
                 continue
@@ -842,8 +843,8 @@ class EditAuthority:
 
 def _legacy_apply(source: bytes, old: str, new: str) -> bytes:
     old_bytes = old.encode("utf-8")
-    count = source.count(old_bytes)
-    if count != 1:
+    if not unique_exact_match(source, old_bytes):
+        count = count_exact_matches(source, old_bytes)
         raise EditPlanError("MATCH", f"legacy old_str matches {count} places; expected exactly one")
     return source.replace(old_bytes, new.encode("utf-8"), 1)
 

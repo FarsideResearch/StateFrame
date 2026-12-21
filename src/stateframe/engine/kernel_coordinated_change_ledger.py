@@ -2038,6 +2038,7 @@ def validate_batch(root: str | Path, edits: Sequence[object], *,
                    journal: object = None) -> BatchValidation:
     """Preflight every edit and only the affected Python import/export edges."""
     from kernel_edit_guard import contains_source_omission, omission_anchor_rejection
+    from kernel_exact_match import count_exact_matches
 
     if plan is not None:
         return validate_typed_plan(root, plan, journal=journal)
@@ -2088,7 +2089,7 @@ def validate_batch(root: str | Path, edits: Sequence[object], *,
                     index, relative, "STALE_REVISION",
                     f"stale revision for {relative}: expected {expected}, current {actual}"))
                 continue
-        count = current.count(edit.old)
+        count = count_exact_matches(current, edit.old)
         if count != 1:
             failures.append(BatchFailure(
                 index, relative, "MATCH", f"old text matches {count} places in {relative}; expected exactly one"))

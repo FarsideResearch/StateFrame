@@ -5,9 +5,12 @@ tool identity, status and effect summaries remain in the newest exchange.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import hashlib
 import json
+import os
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -62,6 +65,184 @@ def _parts(content: str, name: str, run_dir: Path | None = None,
     elif content.startswith("REFUSED "):
         return content, b"", "", None
     return "".join(lines[:header_lines]), "".join(lines[header_lines:]).encode(), "", None
+
+
+
+@dataclass(frozen=True)
+class ShellDelivery:
+    """Detached, exact call-owned partition of a completed shell observation."""
+    call_id: str
+    arguments_sha256: str
+    head: str
+    output: str
+    tail: str
+    omitted_bytes: int
+
+    @property
+    def original(self) -> str:
+        return self.head + self.output + self.tail
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.call_id, str) or not self.call_id
+                or not isinstance(self.arguments_sha256, str)
+                or len(self.arguments_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in self.arguments_sha256)
+                or not all(isinstance(item, str) for item in (self.head, self.output, self.tail))
+                or not self.head or not self.tail
+                or type(self.omitted_bytes) is not int or self.omitted_bytes < 0):
+            raise ValueError("invalid detached shell delivery")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate shell delivery key")
+        result[key] = value
+    return result
+
+
+def _canonical_arguments(arguments: object) -> bytes:
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments, object_pairs_hook=_unique_object)
+    if not isinstance(arguments, dict) or "_shell_state" in arguments:
+        raise ValueError("invalid native shell arguments")
+    return json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def shell_delivery_row(messages: Sequence[Mapping[str, object]], call_id: str):
+    """Find a unique native shell request/reply in the newest complete exchange."""
+    from kernel_stateframe_f4 import latest_complete_tool_exchange
+
+    exchange = latest_complete_tool_exchange(messages)
+    if not exchange:
+        return None
+    # Duplicate IDs elsewhere in a transcript cannot acquire the latest call's authority.
+    calls = [call for row in messages if row.get("role") == "assistant"
+             and isinstance(row.get("tool_calls"), list) for call in row["tool_calls"]
+             if isinstance(call, Mapping) and call.get("id") == call_id]
+    rows = [row for row in messages if row.get("role") == "tool"
+            and row.get("tool_call_id") == call_id]
+    if len(calls) != 1 or len(rows) != 1 or rows[0] not in exchange[1:]:
+        return None
+    call, row = calls[0], rows[0]
+    function = call.get("function")
+    if (call not in exchange[0]["tool_calls"] or call.get("type") != "function"
+            or not isinstance(function, Mapping) or function.get("name") != "shell"
+            or row.get("name", "shell") != "shell" or not isinstance(row.get("content"), str)):
+        return None
+    try:
+        arguments = _canonical_arguments(function.get("arguments"))
+    except (ValueError, TypeError):
+        return None
+    return row, arguments
+
+
+def _read_owned_delivery(run_dir: Path, call_id: str, content: str, arguments: bytes):
+    """Open only the call-keyed host metadata, bounded and without following links."""
+    if not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")):
+        return None
+    directory_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    bound = len(json.dumps(content, ensure_ascii=True).encode()) + 256
+    # Each component below the trusted run root is opened relative to its
+    # parent descriptor. A model-supplied string never becomes a path.
+    root_fd = os.open(run_dir, directory_flags)
+    try:
+        directory_fd = os.open("execution-delivery", directory_flags, dir_fd=root_fd)
+        try:
+            name = _delivery_path(run_dir, content, call_id).name
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > bound:
+                    return None
+                raw = stream.read(bound + 1)
+        finally:
+            os.close(directory_fd)
+    finally:
+        os.close(root_fd)
+    if len(raw) > bound:
+        return None
+    metadata = json.loads(raw, object_pairs_hook=_unique_object)
+    if not isinstance(metadata, dict) or set(metadata) != {"parts", "omitted_bytes"}:
+        return None
+    parts, omitted = metadata["parts"], metadata["omitted_bytes"]
+    if (not isinstance(parts, list) or len(parts) != 3
+            or not all(isinstance(part, str) for part in parts) or "".join(parts) != content
+            or not parts[0] or not parts[2] or type(omitted) is not int or omitted < 0):
+        return None
+    return ShellDelivery(call_id, hashlib.sha256(arguments).hexdigest(), *parts, omitted)
+
+
+
+def _matches_numeric_shell_status(delivery: ShellDelivery, command: object, exit_code: int) -> bool:
+    """Reconcile the taped code with the emitter's exact ordinary status prefix."""
+    if not isinstance(command, str):
+        return False
+    prefix = f"$ {command[:200]}\nexit {exit_code} | "
+    if not delivery.head.startswith(prefix):
+        return False
+    details = delivery.head[len(prefix):]
+    # The producer writes one status line after the exact (possibly multiline)
+    # command excerpt. Timeout/refusal headers do not expose the same numeric
+    # status grammar, so leave their existing delivery alone.
+    return details.endswith("\n") and bool(details[:-1]) and "\n" not in details[:-1]
+
+
+def freeze_shell_deliveries(messages: Sequence[Mapping[str, object]]) -> tuple[ShellDelivery, ...]:
+    """Bind only completed foreground shell calls from the current host and tape."""
+    from kernel_agent_tools import service
+    from kernel_stateframe_f4 import latest_complete_tool_exchange
+    from kernel_tool_tape import tape_for_run
+
+    exchange = latest_complete_tool_exchange(messages)
+    if not exchange:
+        return ()
+    shell_ids = {call["id"] for call in exchange[0]["tool_calls"]
+                 if isinstance(call.get("function"), Mapping) and call["function"].get("name") == "shell"}
+    if not shell_ids:
+        return ()
+    host = service()
+    if host is None:
+        return ()
+    try:
+        tape = tape_for_run()
+        run_dir = Path(host.shell.run_dir).absolute()
+        if (run_dir.resolve(strict=True) != run_dir
+                or tape.path.absolute() != run_dir / "tool-tape.jsonl"
+                or not tape.path.is_file() or tape.path.resolve(strict=True) != tape.path.absolute()
+                or tape.path.stat().st_nlink != 1):
+            return ()
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        return ()
+    deliveries = []
+    for row in exchange[1:]:
+        call_id = row.get("tool_call_id")
+        if not isinstance(call_id, str) or call_id not in shell_ids:
+            continue
+        bound = shell_delivery_row(messages, call_id)
+        if bound is None:
+            continue
+        _, arguments = bound
+        content = row["content"]
+        record = tape.lookup(call_id)
+        if (record is None or not record.completed or record.tool != "shell"
+                or record.observation != content or type(record.exit_code) is not int
+                or not isinstance(record.args, dict)):
+            continue
+        try:
+            # Stateful shell adds its own state witness to the taped intent.
+            recorded = dict(record.args)
+            recorded.pop("_shell_state", None)
+            if len(content.encode()) <= 512 or _canonical_arguments(recorded) != arguments:
+                continue
+            delivery = _read_owned_delivery(run_dir, call_id, content, arguments)
+        except (OSError, TypeError, ValueError, UnicodeError):
+            continue
+        if delivery is not None and _matches_numeric_shell_status(
+                delivery, recorded.get("command"), record.exit_code):
+            deliveries.append(delivery)
+    return tuple(deliveries)
 
 
 def fit_execution_replies(

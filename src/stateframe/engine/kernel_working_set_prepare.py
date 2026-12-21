@@ -257,6 +257,15 @@ def _excerpt(output: bytes, allowance: int) -> tuple[str, str, int]:
     return left, right, len(output) - len(left.encode()) - len(right.encode())
 
 
+
+def _execution_delivery_marker(call_id, original: str, omitted: int, prior_omitted: int | None) -> str:
+    return (f"\n{_EXECUTION_MARKER} {omitted} observation bytes omitted; "
+            f"process output bytes already omitted: "
+            f"{prior_omitted if prior_omitted is not None else 'unknown'}; "
+            f"full observation in tool-tape.jsonl call {call_id}; "
+            f"sha256 {hashlib.sha256(original.encode()).hexdigest()}]\n")
+
+
 def _bounded_search_page(content, arguments, schema, allowance, *, result_set_digest=None):
     """Keep whole hits. Resume the same result set at the first omitted row."""
     from kernel_completion_owner import validate_json_schema
@@ -362,11 +371,7 @@ def _bound_exchange(body: dict[str, object], boundary: int, allowance: int,
             if len(output) <= threshold:
                 continue
             left, right, omitted = _excerpt(output, allowance)
-            marker = (f"\n{_EXECUTION_MARKER} {omitted} observation bytes omitted; "
-                      f"process output bytes already omitted: "
-                      f"{prior_omitted if prior_omitted is not None else 'unknown'}; "
-                      f"full observation in tool-tape.jsonl call {call_id}; "
-                      f"sha256 {hashlib.sha256(content.encode()).hexdigest()}]\n")
+            marker = _execution_delivery_marker(call_id, content, omitted, prior_omitted)
             row["content"] = head + left + marker + right + "\n" + tail
             changed = True
         elif role == "assistant" or (role == "user" and index < boundary
@@ -1249,16 +1254,107 @@ def without_working_notes(snapshot: PreparationSnapshot) -> PreparationSnapshot:
                                                if old in snapshot.truth_message_indexes))
 
 
+
+def _restored_shell_content(delivery, content: str) -> str | None:
+    """Recognize the exact legacy truncation and retain its delivered progress."""
+    from kernel_execution_reply_budget import _parts
+
+    if content.endswith((delivery.tail, delivery.tail + "\n")) or _EXECUTION_MARKER in delivery.original:
+        return None
+    head, output, _, prior_omitted = _parts(delivery.original, "shell")
+    if head != delivery.head:
+        return None
+    for allowance in EXCHANGE_ALLOWANCES:
+        if len(output) <= max(allowance, 512):
+            continue
+        left, right, omitted = _excerpt(output, allowance)
+        marker = _execution_delivery_marker(delivery.call_id, delivery.original, omitted, prior_omitted)
+        if content != head + left + marker + right + "\n" or not delivery.tail.endswith(right):
+            continue
+        if not delivery.output.startswith(left):
+            # All process bytes already reached the left slice. The original
+            # observation preserves those bytes and the complete host suffix.
+            return delivery.original
+        missing = len(delivery.output.encode()) - len(left.encode())
+        if not missing:
+            return delivery.original
+        marker = _execution_delivery_marker(delivery.call_id, delivery.original, missing,
+                                            delivery.omitted_bytes)
+        return head + left + marker + "\n" + delivery.tail
+    return None
+
+
+def _preserve_shell_effects(prepared: PreparedCandidate, measure: Measure | None) -> PreparedCandidate:
+    """Offer one exact re-render of a clipped shell record after ordinary admission.
+
+    The chosen layout, source assignment and all other wire fields must stay
+    identical. The original complete candidate remains the fallback if the
+    additional genuine evidence cannot fit the same signed limits.
+    """
+    from kernel_execution_reply_budget import shell_delivery_row
+
+    certificate = prepared.rendered.certificate
+    snapshot = certificate.snapshot
+    if not snapshot.shell_deliveries or len(prepared.trials) >= MAX_MEASUREMENTS:
+        return prepared
+    fixed = json.loads(snapshot.fixed_body)
+    expected = json.loads(prepared.wire)
+    changed = False
+    for delivery in snapshot.shell_deliveries:
+        bound = shell_delivery_row(fixed["messages"], delivery.call_id)
+        wire_bound = shell_delivery_row(expected["messages"], delivery.call_id)
+        if bound is None or wire_bound is None:
+            continue
+        row, arguments = bound
+        wire_row, wire_arguments = wire_bound
+        if (row["content"] != wire_row["content"] or arguments != wire_arguments
+                or hashlib.sha256(arguments).hexdigest() != delivery.arguments_sha256):
+            continue
+        content = _restored_shell_content(delivery, row["content"])
+        if content is None:
+            continue
+        row["content"] = wire_row["content"] = content
+        changed = True
+    if not changed:
+        return prepared
+    expected_wire = json.dumps(expected).encode()
+    if len(expected_wire) > min(snapshot.byte_cap, prepared.cap):
+        return prepared
+    try:
+        rendered = render_fixed_assignment(replace(snapshot, fixed_body=json.dumps(fixed).encode()),
+                                           assignment=certificate.assignment, layout=certificate.layout)
+        if rendered.wire != expected_wire:
+            return prepared
+        raw = measure(rendered.wire) if measure is not None else _offline_measure(snapshot, rendered.wire)
+        measured = raw if isinstance(raw, Measurement) else Measurement(*raw)
+        if (not measured.contract_valid or measured.method != prepared.measurement.method
+                or measured.tokenizer_identity != prepared.measurement.tokenizer_identity
+                or measured.provider_usage_calibrated != prepared.measurement.provider_usage_calibrated
+                or _violations(snapshot, rendered, measured)):
+            return prepared
+    except (ValueError, TypeError, KeyError, OSError):
+        return prepared
+    trial = Trial(rendered.certificate.assignment_digest, rendered.certificate.body_sha256,
+                  len(rendered.wire), measured, ())
+    return replace(prepared, rendered=rendered, measurement=measured, trials=(*prepared.trials, trial))
+
+
 @transaction
 def prepare_candidate(snapshot: PreparationSnapshot, *, measure: Measure | None = None,
                       linked_keep_first: Sequence[str] = ()
                       ) -> PreparedCandidate | Blocked:
-    """Keep admitted reads on the next wire when compact tool descriptions suffice."""
+    """Keep admitted reads and verified shell effects on the next fitted wire."""
+    result = _prepare_with_menu(snapshot, measure=measure, linked_keep_first=linked_keep_first)
+    return _preserve_shell_effects(result, measure) if isinstance(result, PreparedCandidate) else result
+
+
+def _prepare_with_menu(snapshot: PreparationSnapshot, *, measure: Measure | None,
+                       linked_keep_first: Sequence[str]) -> PreparedCandidate | Blocked:
     result = _prepare_candidate(snapshot, measure=measure, linked_keep_first=linked_keep_first)
     if isinstance(result, Blocked) or not result.fits_without_degrade:
         stripped = without_working_notes(snapshot)
         if stripped is not snapshot:
-            return prepare_candidate(stripped, measure=measure, linked_keep_first=linked_keep_first)
+            return _prepare_with_menu(stripped, measure=measure, linked_keep_first=linked_keep_first)
     fresh = {slot.key for slot in snapshot.sources if slot.state == "DUE" and slot.capture_ids}
 
     def full_captures(candidate: PreparedCandidate) -> set[str]:

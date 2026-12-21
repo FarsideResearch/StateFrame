@@ -12,6 +12,7 @@ import textwrap
 
 from kernel_continuation_menu_authority import EDIT_TOOLS
 from kernel_continuation_state import ContinuationError
+from kernel_exact_match import unique_exact_match
 from kernel_native_prefix import argument_hash, delivered_source, require
 from kernel_native_prefix_delivery import _acquired_source, _anchor_delivered
 
@@ -227,7 +228,10 @@ class OrderedSources:
             old, replacement = args.get("old_str"), args.get("new_str")
             require(isinstance(old, str) and bool(old) and isinstance(replacement, str),
                     "invalid original exact-edit precondition")
-            require(source.count(old) == 1,
+            # New proposals require one exact start. Reconstruct an already applied
+            # prefix under its historical first-match semantics.
+            unique = unique_exact_match(source, old) if pending else source.count(old) == 1
+            require(unique,
                     f"call {number + 1} not applied: old_str is no longer unique; re-issue against current text")
             start, end = source.index(old), source.index(old) + len(old)
         elif tool == "edit" and self.edit_mode == "whole_file":

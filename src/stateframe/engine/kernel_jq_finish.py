@@ -52,14 +52,22 @@ def current_revision(path: pathlib.Path) -> str:
     return revision(path.read_text(encoding="utf-8"))
 
 
-def _read_source(path: pathlib.Path, *, nonpy: bool) -> str:
+def _read_source(path: pathlib.Path, *, nonpy: bool, exact_text: bool = False) -> str:
     from kernel_scope_widen_guard import admitted, read as guarded_read
-    if admitted(path):
+    # A literal replacement refers to the exact text, including its line
+    # endings. Whole-module revisions retain their historical text view.
+    if exact_text or nonpy or admitted(path):
         return guarded_read(path).decode(
             "utf-8", errors="surrogateescape" if nonpy else "strict")
-    if nonpy:
-        return path.read_bytes().decode("utf-8", errors="surrogateescape")
     return path.read_text(encoding="utf-8")
+
+
+def _literal_decode_refusal(error: UnicodeDecodeError, prefix: str) -> str:
+    # The current source cannot be matched exactly, so there is no draft to
+    # retain. Report only the safe byte offset, never the exception's bytes.
+    return (f"{prefix} REJECTED: current source is not valid UTF-8 (byte {error.start}). "
+            "Nothing was changed; leave it unchanged or rewrite the file as valid UTF-8 "
+            "if the task requires it.")
 
 
 _CANDIDATES: dict[str, dict[str, object]] = {}
@@ -255,7 +263,8 @@ def _replace_qualified_source(current: str, tree: ast.Module, target: str,
     return current.replace(old, replacement, 1)
 
 
-def _atomic_write(path: pathlib.Path, source: str, *, errors: str | None = None) -> None:
+def _atomic_write(path: pathlib.Path, source: str, *, errors: str | None = None,
+                  exact_text: bool = False) -> None:
     from kernel_scope_widen_guard import admitted, write as guarded_write
     if admitted(path):
         guarded_write(path, source.encode("utf-8", errors=errors or "strict"))
@@ -264,6 +273,7 @@ def _atomic_write(path: pathlib.Path, source: str, *, errors: str | None = None)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors=errors,
+                                         newline="" if exact_text else None,
                                          dir=path.parent, prefix=f".{path.name}.",
                                          suffix=".candidate", delete=False) as handle:
             temporary = pathlib.Path(handle.name)
@@ -283,7 +293,8 @@ def _reject(path: pathlib.Path, source: str, reason: str, prefix: str) -> str:
 
 def validate_and_publish(path: pathlib.Path, source: str, *, root: pathlib.Path | None = None,
                          protected_paths: Iterable[object] = (), prefix: str = "write",
-                         require_new: bool = False, public_brief: object = None) -> str:
+                         require_new: bool = False, public_brief: object = None,
+                         exact_text: bool = False) -> str:
     """Validate syntax/scope/protection and atomically publish source."""
     warning = None
     nonpy = _v21_nonpy_enabled(path)
@@ -304,7 +315,12 @@ def validate_and_publish(path: pathlib.Path, source: str, *, root: pathlib.Path 
             from kernel_tokenlab_nonpy_edits import emit
             emit(path, operation=prefix, outcome="REJECTED", reason=str(exc))
         return _reject(path, source, str(exc), prefix)
-    existing = _read_source(path, nonpy=nonpy) if path.exists() else None
+    try:
+        existing = _read_source(path, nonpy=nonpy, exact_text=exact_text) if path.exists() else None
+    except UnicodeDecodeError as error:
+        if not exact_text or nonpy:
+            raise
+        return _literal_decode_refusal(error, prefix)
     if existing == source:
         return f"{prefix} NO-OP: replacement is identical"
     from kernel_destructive_edit_guard import guard_write
@@ -318,7 +334,8 @@ def validate_and_publish(path: pathlib.Path, source: str, *, root: pathlib.Path 
     if refusal is not None:
         return f"{prefix} REJECTED: {refusal}"
     try:
-        _atomic_write(path, source, errors="surrogateescape" if nonpy else None)
+        _atomic_write(path, source, errors="surrogateescape" if nonpy else None,
+                      exact_text=exact_text)
     except OSError as exc:
         if nonpy:
             from kernel_tokenlab_nonpy_edits import emit
@@ -370,21 +387,32 @@ def validated_str_replace(path: pathlib.Path, old_str: str, new_str: str, *,
             fact = _workspace_truth.exists(root, str(path), journal=journal)
             return "str_replace REJECTED: " + _workspace_truth.render_fact(fact)
         return f"str_replace REJECTED: {path.name} does not exist."
-    current = _read_source(path, nonpy=_v21_nonpy_enabled(path))
+    if not old_str:
+        return ("str_replace REJECTED: old_str is required and must be non-empty: copy the "
+                "exact current text to replace. Nothing was changed.")
+    nonpy = _v21_nonpy_enabled(path)
+    try:
+        current = _read_source(path, nonpy=nonpy, exact_text=True)
+    except UnicodeDecodeError as error:
+        if nonpy:
+            raise
+        return _literal_decode_refusal(error, "str_replace")
     from kernel_edit_guard import omission_anchor_rejection
+    from kernel_exact_match import count_exact_matches
     rejection = omission_anchor_rejection(old_str, source=current)
     if rejection is not None:
         # Presentation gaps are recovery instructions, never resubmittable drafts.
         return "str_replace REJECTED: " + rejection
-    count = current.count(old_str)
-    if count != 1:
-        reason = ("old_str not found. Copy the exact current text (check whitespace)"
-                  if count == 0 else f"old_str matches {count} places")
-        return _reject(path, current.replace(old_str, new_str, 1) if count else new_str,
-                       reason, "str_replace")
+    count = count_exact_matches(current, old_str)
+    if count == 0:
+        return _reject(path, new_str, "old_str not found. Copy the exact current text (check whitespace)",
+                       "str_replace")
+    if count > 1:
+        return (f"str_replace REJECTED: old_str matches {count} places. Include more "
+                "surrounding lines so it is unique.")
     candidate = current.replace(old_str, new_str, 1)
     return validate_and_publish(path, candidate, root=root, protected_paths=protected_paths,
-                                prefix="str_replace", public_brief=public_brief)
+                                prefix="str_replace", public_brief=public_brief, exact_text=True)
 
 
 @dataclass(frozen=True)

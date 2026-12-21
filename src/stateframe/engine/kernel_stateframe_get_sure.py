@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import kernel_parse_cache as _parse_cache
+from kernel_exact_match import unique_exact_match
 from kernel_tree_digest import path_entry, tree_digest as canonical_tree_digest
 from kernel_obligation_assess import UnavailableEvidence, _unavailable_evidence
 
@@ -690,10 +691,11 @@ def predict_candidate(root: str | Path, candidate: Mapping[str, object], table: 
                 old = candidate.get("old_str")
                 new = candidate.get("new_str")
                 if isinstance(old, str) and isinstance(new, str):
-                    current = path.read_text(encoding="utf-8")
-                    if current.count(old) != 1:
+                    # Match the exact text the edit owner sees, including carriage returns.
+                    current = path.read_bytes().decode("utf-8")
+                    if not unique_exact_match(current, old):
                         raise ValueError("candidate old_str must match exactly once")
-                    path.write_text(current.replace(old, new, 1), encoding="utf-8")
+                    path.write_bytes(current.replace(old, new, 1).encode("utf-8"))
                 elif isinstance(candidate.get("content"), str) or isinstance(candidate.get("function_source"), str):
                     source = str(candidate.get("content", candidate.get("function_source")))
                     if isinstance(candidate.get("function_source"), str):

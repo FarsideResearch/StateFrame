@@ -14,6 +14,7 @@ from pathlib import Path
 
 from kernel_edit_refusal_codes import RefusalCode, public_text
 from kernel_edit_source_batch import CoveredSpan, validate_edit_source_batch
+from kernel_exact_match import count_exact_matches
 from kernel_revision_bound_edit import EditAuthority, EditPlanError, compose_candidate
 
 SYNTHETIC_HANDLE = "q0h1"            # never reaches a model; whole-file span for one path-addressed edit
@@ -49,7 +50,7 @@ def legacy_prose(code: RefusalCode, *, old_text: str, source: str, parse_detail:
         # A marker that is not in the file means old_text is not in the file either.
         return _NOT_FOUND
     if code is RefusalCode.AMBIGUOUS_MATCH:
-        return (f"str_replace REJECTED: old_str matches {source.count(old_text)} places. Include more "
+        return (f"str_replace REJECTED: old_str matches {count_exact_matches(source, old_text)} places. Include more "
                 f"surrounding lines so it is unique.")
     if code is RefusalCode.PARSE_BREAK:
         return (f"str_replace REJECTED: the file would not parse afterwards "

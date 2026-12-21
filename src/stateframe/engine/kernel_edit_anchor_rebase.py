@@ -9,6 +9,8 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 
+from kernel_exact_match import count_exact_matches, unique_exact_match
+
 
 FLAG = "STATEFRAME_EDIT_ANCHOR_REBASE"
 SCHEMA = "edit-anchor-rebase/1"
@@ -122,17 +124,18 @@ def _span(path: str, source: bytes, start: int, end: int, *, kind: str,
     return record
 
 
-def _occurrences(source: bytes, needle: bytes) -> list[int]:
+def _occurrences(source: bytes, needle: bytes, *, limit: int | None = None) -> list[int]:
     if not needle:
         return []
     found: list[int] = []
     cursor = 0
-    while True:
+    while limit is None or len(found) < limit:
         offset = source.find(needle, cursor)
         if offset < 0:
-            return found
+            break
         found.append(offset)
         cursor = offset + 1
+    return found
 
 
 def _context_around(source: bytes, start: int, end: int, *, max_bytes: int = _MAX_CONTEXT_BYTES) -> tuple[int, int]:
@@ -154,7 +157,7 @@ def _context_around(source: bytes, start: int, end: int, *, max_bytes: int = _MA
         return left, right
     while right - left <= max_bytes:
         snippet = source[left:right]
-        if snippet and source.count(snippet) == 1:
+        if unique_exact_match(source, snippet):
             return left, right
         expanded = False
         if left_index > 0 and right - offsets[left_index - 1] <= max_bytes:
@@ -268,9 +271,9 @@ def _prior_locations(source: bytes, delta: Mapping[str, object] | None) -> list[
                 new_bytes = base64.b64decode(encoded, validate=True)
             except (ValueError, TypeError):
                 continue
-            found = _occurrences(source, new_bytes)
+            found = _occurrences(source, new_bytes, limit=3)
             if found:
-                locations.extend((offset, offset + len(new_bytes)) for offset in found[:3])
+                locations.extend((offset, offset + len(new_bytes)) for offset in found)
     return locations
 
 
@@ -361,7 +364,7 @@ def _anchor(path: str, source: bytes, start: int, end: int, *, kind: str,
     result = _span(path, source, start, end, kind=kind, max_bytes=max_bytes)
     exact_start, exact_end = result["byte_range"]
     exact = source[int(exact_start):int(exact_end)]
-    result["unique_exact_match"] = bool(exact) and source.count(exact) == 1
+    result["unique_exact_match"] = unique_exact_match(source, exact)
     target_start, target_end = target_range if target_range is not None else (start, end)
     result["target_byte_range"] = [target_start, target_end]
     return result
@@ -524,10 +527,11 @@ def rejection_payload(*, path: str, source: bytes, old_text: str,
     if type(context_radius) is not int or not 0 <= context_radius <= 12:
         raise ValueError("context_radius must be an integer from 0 through 12")
     stale = old_text.encode("utf-8")
-    matches = _occurrences(source, stale)
+    matches = _occurrences(source, stale, limit=8)
+    match_count = count_exact_matches(source, stale) if matches else 0
     prior = _latest_prior_delta(receipts, path)
     if matches:
-        locations = [(offset, offset + len(stale)) for offset in matches[:8]]
+        locations = [(offset, offset + len(stale)) for offset in matches]
         span_locations = locations
         selection = "exact_duplicate_occurrences"
         fallback = False
@@ -584,7 +588,7 @@ def rejection_payload(*, path: str, source: bytes, old_text: str,
         ]
         suggestion: dict[str, object] = {
             "tool": "str_replace",
-            "match_count": len(matches),
+            "match_count": match_count,
             "selection_basis": selection,
             "anchors": anchors,
             "instruction": (

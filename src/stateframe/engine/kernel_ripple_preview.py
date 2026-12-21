@@ -868,8 +868,8 @@ def build_overlay(base_source: str, patch: object, *, base_revision: str | None 
     elif function_name and not old:
         after, error = _replace_definition(source, function_name, new)
     elif old:
-        count = source.count(old)
-        if count != 1:
+        from kernel_exact_match import unique_exact_match
+        if not unique_exact_match(source, old):
             after = source
             error = "candidate anchor is not unique"
         else:

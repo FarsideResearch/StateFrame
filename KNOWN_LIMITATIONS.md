@@ -1,5 +1,7 @@
 # Known limitations
 
+The next request can still contain a partial shell reply. StateFrame can keep a complete foreground file summary only when it matches the saved command and numeric exit status and fits the request limits. A timeout or a missing record can leave the summary incomplete. Check the workspace changes before repeating the command.
+
 On a task without a configured check, the automatic acceptance checklist holds 64 entries. One instruction may need several entries. If a required check is left out, review the saved files and the first omitted check before applying changes. A successful syntax check alone cannot establish full coverage.
 
 A Python definition hint is optional. A miss in a large search scope may take longer to resolve. A malformed file or a definition outside the requested scope can leave a search without a hint.

@@ -581,6 +581,8 @@ def snapshot_digest(snapshot: PreparationSnapshot, *, degraded: bool | None = No
         authority.pop("expected_output_tokens")
     if not snapshot.omitted_wire_facts:
         authority.pop("omitted_wire_facts")
+    if not snapshot.shell_deliveries:
+        authority.pop("shell_deliveries")
     if not snapshot.guaranteed_floor:
         authority.pop("guaranteed_floor")
     if not snapshot.omission_notice:

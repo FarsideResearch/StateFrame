@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from kernel_continuation_evidence import binding_versions
+from kernel_exact_match import unique_exact_match
 from kernel_measurement import digest
 
 SWITCH = "STATEFRAME_CANDIDATE_RESTART_RECONCILE"
@@ -67,7 +68,7 @@ def _intent(runtime, *, effect_id: str, arguments: Mapping[str, object],
         before = before_bytes.decode("utf-8")
     except (OSError, UnicodeError):
         return None
-    if before.count(old) != 1:
+    if not unique_exact_match(before, old):
         return None
     after = before.replace(old, new, 1)
     after_bytes = after.encode("utf-8")

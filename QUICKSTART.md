@@ -55,6 +55,8 @@ For completed submissions only, add `--on-incomplete review`.
 With write permission, an incomplete run can change files and still exit with status 1.
 Check `apply-receipt.json` for the paths and [review the limits](KNOWN_LIMITATIONS.md#in-place-delivery-while-the-repository-is-being-edited).
 
+A command can change files before it fails. If its output was shortened, compare the reported changes with `final.diff` before retrying the command.
+
 The run records the results
 of any witness checks it generated during verification. A witness failure
 can include the file and line reached by the check.

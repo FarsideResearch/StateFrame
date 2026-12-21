@@ -6,13 +6,13 @@ import pathlib
 import textwrap
 
 REACT = pathlib.Path(__file__).resolve().parents[1] / "src" / "stateframe" / "engine" / "probes" / "react_repair.py"
-PINNED = "8abf4def129fcc79196aca765cfa9f792245e92d54a3c4cd77a7b6528c0470aa"  # dedented 42-line block at a69f5b52 (verified)
+PINNED = "efea5aade15c319489137cb928e6de17da7699e5a4ab59a528dd0ed9e27e845f"  # exact-start overlap correction; routing remains byte-pinned
 
 
 def _block() -> str:
     src = REACT.read_text(encoding="utf-8")
     fn = src.index("def str_replace_edit(")
-    start = src.index("n = src.count(old_str)", fn)
+    start = src.index("n = count_exact_matches(src, old_str)", fn)
     end = src.index("Nothing was changed.\")", src.index("the file would not parse afterwards", src.index("if n > 1:", start)))
     end = src.index("\n", end) + 1
     return textwrap.dedent(src[src.rfind("\n", 0, start) + 1:end])
