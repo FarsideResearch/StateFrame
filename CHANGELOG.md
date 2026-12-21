@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.44 (2026-12-21)
+
+- Fixed incorrect binary reports for UTF-16 and UTF-32 text with a byte order mark in `file_facts`. TOML previews now include native dates and times, even in nested values.
+- Fixed search line numbers and snapshot line comparisons for files that use carriage returns alone. Snapshot hashes still reflect the original bytes read.
+
 ## 0.12.43 (2026-12-21)
 
 - A test written during a run can now confirm new behavior again after a later edit or a failed check. StateFrame requires a fresh passing result on the current code and a matching failure on the starting code. Changing the test command or its permitted environment triggers a new comparison.

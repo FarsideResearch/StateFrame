@@ -317,7 +317,7 @@ def handle(input, ctx):
     budget = [0]
     try:
         states, start_state, ignore_case = _compile(pattern)
-        for line_number, line in enumerate(io.StringIO(text), 1):
+        for line_number, line in enumerate(io.StringIO(text, newline=None), 1):
             line = line.rstrip("\r\n")
             _line_matches(states, start_state, line, ignore_case, budget,
                           line_number, matches)
