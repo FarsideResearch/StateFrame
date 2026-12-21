@@ -1,5 +1,7 @@
 # Known limitations
 
+When a task requires a test to demonstrate new behavior, changing the product, test command or permitted test environment can require another local comparison with the starting code. A filtered or unstable result cannot establish that the new behavior works. An unchanged test that passes on both versions cannot establish it either.
+
 Checkpoint reuse helps most when many files stay unchanged between saves. New or changed files still require capture and verification. A verified file becomes eligible for reuse only if its scan starts more than two seconds after its latest content or metadata change. A scan at or inside that window still needs later verification. Runs spent mostly waiting for a model or an external command may see little change in total time.
 
 The review diff can represent a new empty regular file with ordinary non-executable permissions when the path uses ASCII letters, digits, slashes, dots, underscores or hyphens. Other empty additions, empty deletions and binary changes can still appear as omission notices. Inspect the work copy for these paths before applying a diff. In-place delivery uses the selected files directly.

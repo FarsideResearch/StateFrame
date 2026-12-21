@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.43 (2026-12-21)
+
+- A test written during a run can now confirm new behavior again after a later edit or a failed check. StateFrame requires a fresh passing result on the current code and a matching failure on the starting code. Changing the test command or its permitted environment triggers a new comparison.
+
 ## 0.12.42 (2026-12-20)
 
 - Fixed a run stopping before its next model request after opening a mutation authoring episode. The `mutate` tool stays available to submit or leave the episode when the current run permissions and checks allow it.
