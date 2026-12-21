@@ -6,6 +6,8 @@ If no repository tests exist, a declared build or type check can verify the resu
 
 The existing file and check tools are `grep`, `list_files`, `read`, `edit`, `str_replace`, `insert_before`, `authored_check`, `file_create`, `run_tests`, `read_check_receipt`, `recall` and `done`. Some runs also offer probe and whole-module operations. The following tools add command execution, file housekeeping and outside observations. Each accepts an optional `why` string.
 
+A `grep` miss can include a hint about a Python definition in the requested scope. If an edit moved the definition or changed its signature, the next lookup uses the current file. A hint is a place to read. It does not count as a matching line.
+
 If a `run_tests` selector is refused before dispatch, the tool reply names the refusal and the run can continue with another action. The refusal does not count as a passing or failing test.
 Text replacement takes a path, the exact text to find, and replacement text. The old text must occur exactly once, and each call replaces that one occurrence. It has no batch form. For a pytest check, a target may be a test file, a file and test name separated by `::`, a bare test name, or an existing test directory. Directory paths such as `tests/` and `./tests/` are accepted. A path-like target must resolve inside the repository before the check starts.
 
@@ -64,6 +66,8 @@ parent-only. See
 `shell(command, timeout_seconds?, background?)` runs `/bin/sh -c` in the run's execution session. `command` is required, nonempty text of at most 16,384 characters. A foreground call defaults to 120 seconds; `timeout_seconds` accepts 1 through 600. `background: true` starts a job, with a 600-second default and the same 1 through 600 range. At most four jobs may run at once. The shell tool is offered unless `--shell off` is set. Each foreground call starts at the workspace root with a fresh environment, unless `STATEFRAME_SHELL_STATE=on` keeps the directory and exported variables between calls (see [Running](running.md)).
 
 A foreground reply shows the command (first 200 characters), exit code or timeout, elapsed time, shell policy, network mode and bounded merged stdout and stderr. It also lists authorized file effects, restored unauthorized effects and a changed environment identity when applicable. ANSI escapes are removed, carriage-return progress lines are collapsed and run, home and scratch paths are normalized. Binary output gets a byte-count notice. Text output initially keeps up to 6 KiB from each end with an omitted-byte count. Near the prompt limit, delivery shrinks further against a measurement of the whole request. The status and effect summary remain intact, and the tool tape retains the full observation; process output itself is retained only up to the supervisor's output cap. The shorter delivery states both its omitted observation bytes and bytes already omitted from process output. A zero exit code, including from a shell-run test command, does not satisfy the engine's completion checks.
+
+When `job_wait` waits for text, a UTF-8 character can arrive in separate reads. The wait checks complete text while output is still arriving. Only retained output is available to a new wait, so an earlier match can already have left the buffer.
 
 Background jobs receive a read-only working copy and a writable job scratch directory. They cannot generate product files. A successful launch replies `started job j1: <command>`. Job controls remain available while a job exists, including after checks turn green:
 

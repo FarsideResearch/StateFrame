@@ -43,10 +43,14 @@ import json
 import logging
 import os
 import pathlib
+import re
 import sys
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from itertools import chain, islice
+from types import MappingProxyType
 
 import kernel_parse_cache as _parse_cache
 import kernel_workspace_truth as _workspace_truth
@@ -54,6 +58,94 @@ from repo_intel_core import python_index
 
 _READ_WINDOW = 64
 _READ_CHARS = 64 * 1024
+_CACHED_HINT_BYTES = 16 << 10
+
+
+def grep_symbol_name(pattern: str) -> str:
+    token = re.sub(r"^(def|class|async def)\s+", "", pattern).strip()
+    token = re.split(r"[^\w]", token, maxsplit=1)[0]
+    return token if token.isidentifier() else ""
+
+
+def symbol_source_eligible(relative: str) -> bool:
+    """Keep the workcopy's source exclusions even for files added later."""
+    from stateframe.workcopy import frame_source_path_allowed
+
+    return (relative.endswith(".py") and frame_source_path_allowed(relative)
+            and not any("\ud800" <= char <= "\udfff" for char in relative))
+
+
+def may_define_symbol(name: str, raw: bytes) -> bool:
+    # The AST normalizes Unicode identifiers. Only a purely ASCII file can
+    # safely be ruled out by the absence of the literal spelling.
+    return (not raw.isascii() or (name.isascii() and name.encode() in raw))
+
+
+@dataclass(frozen=True)
+class SymbolHint:
+    """Positives from admitted current files; retain only the displayed rows."""
+
+    name: str
+    rows: tuple[Mapping[str, object], ...] = ()
+    count: int = 0
+
+    def merge(self, other: SymbolHint) -> SymbolHint:
+        if self.name != other.name:
+            raise ValueError("symbol hints must identify the same name")
+        return SymbolHint(self.name, (self.rows + other.rows)[:6], self.count + other.count)
+
+    def answer(self) -> str:
+        if not self.rows:
+            return ""
+        return _workspace_truth.render_legacy_symbol_answer(
+            self.name, self.rows, (), 0, 0, 0, total_hits=self.count,
+        )
+
+    def retained_weight(self) -> int:
+        return (len(self.name) * 4 + 128
+                + sum(512 + sum(len(value) * 4 for value in row.values() if isinstance(value, str))
+                      for row in self.rows))
+
+
+class _UncachedHint(Exception):
+    def __init__(self, hint: SymbolHint):
+        self.hint = hint
+
+
+def symbol_hint_in_source(name: str, relative: str, raw: bytes) -> SymbolHint:
+    """Derive a bounded positive from bytes already admitted by the search."""
+    empty = SymbolHint(name)
+    if (not symbol_source_eligible(relative) or b"\x00" in raw
+            or not may_define_symbol(name, raw)):
+        return empty
+    try:
+        text = raw.decode("utf-8")
+
+        def build(source):
+            try:
+                tree = _parse_cache.parse(source, relative)
+                registry = SymbolRegistry()
+                registry._walk(tree, relative, None)
+                hits = registry.where(name)
+                rows = tuple(MappingProxyType(row) for row in hits[:6])
+                hint = SymbolHint(name, rows, len(hits))
+            except (SyntaxError, ValueError, RecursionError):
+                # A malformed source contributes no positive. Cache that
+                # advisory result at this exact content revision, not an AST
+                # error or any claim about an absent symbol.
+                hint = empty
+            if hint.retained_weight() > _CACHED_HINT_BYTES:
+                # Return exact large rows to the bounded current search,
+                # but do not keep them in the count-bounded derived cache.
+                raise _UncachedHint(hint)
+            return hint
+
+        kind = ("grep-symbol", name, _parse_cache.parse_settings_version())
+        return _parse_cache.derived_source(kind, text, relative, build)
+    except _UncachedHint as large:
+        return large.hint
+    except (SyntaxError, UnicodeError, ValueError, RecursionError):
+        return empty
 
 
 def _read_source(path: pathlib.Path, limit: int = -1) -> str | None:
@@ -228,6 +320,26 @@ class SymbolRegistry:
 
     def where(self, name: str) -> list[dict]:
         return self.defs.get(name, [])
+
+    def current_hint(self, name: str) -> SymbolHint:
+        """Revalidate only known positive paths when no current search was supplied."""
+        from kernel_navigation_pages import current_file_definition_hint
+
+        result = SymbolHint(name)
+        if self.root is None:
+            return result
+        paths = dict.fromkeys(row["file"] for row in self.where(name))
+        for relative in paths:
+            path = self.root / relative
+            try:
+                if path.resolve() != path or not path.is_file():
+                    continue
+                hint = current_file_definition_hint(self.root, relative, name)
+            except (OSError, TypeError, ValueError):
+                continue
+            if hint is not None and all(row["file"] == relative for row in hint.rows):
+                result = result.merge(hint)
+        return result
 
     def near(self, name: str, n: int = 5) -> list[str]:
         """Closest REAL names — the answer to an invented symbol."""

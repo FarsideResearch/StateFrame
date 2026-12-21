@@ -78,6 +78,56 @@ def _usage_value(value: object) -> str:
     return "unknown" if value is None else str(value)
 
 
+def _check_status(summary: dict) -> str:
+    """Report the run's final check status, even if a raw result looked conclusive."""
+    if "check_outcome" in summary:
+        outcome = summary["check_outcome"]
+        if outcome in ("pass", "fail", "not_run", "incomplete", "no_progress", "unverified"):
+            return outcome.upper()
+        return "UNKNOWN"
+
+    # A modern record missing its final decision cannot be reconstructed
+    # from one check. It may belong to another revision or an unfinished run.
+    if summary.get("engine_result") == "PARTIAL" or any(
+        key in summary for key in ("runtime_outcome", "engine_terminal", "candidate_sha256", "check_source")
+    ):
+        return "UNKNOWN"
+
+    from .outcomes import check_label
+
+    after = summary.get("tests_after")
+    if not isinstance(after, dict) or "passed" not in after:
+        return "UNKNOWN"
+    passed = after["passed"]
+    if passed is not None and not isinstance(passed, bool):
+        return "UNKNOWN"
+
+    # Only fall back to an older individual result with consistent evidence.
+    if "candidate_sha256" in after:
+        return "UNKNOWN"
+    complete = after.get("execution_complete", True)
+    if not isinstance(complete, bool):
+        return "UNKNOWN"
+    if complete and passed is None:
+        # An older unexecuted check can carry a null exit and a not-started flag.
+        if not after.keys() <= {"passed", "exit_code", "command", "not_started"}:
+            return "UNKNOWN"
+        if after.get("exit_code") is not None or after.get("not_started", True) is not True:
+            return "UNKNOWN"
+        command = after.get("command")
+        if command is not None and not isinstance(command, str):
+            return "UNKNOWN"
+    elif complete:
+        if (after.get("not_started") or after.get("execution_stop") is not None
+                or after.get("cut_at_deadline_after_s") is not None or after.get("termination_reason")):
+            return "UNKNOWN"
+        if "exit_code" in after:
+            code = after["exit_code"]
+            if type(code) is not int or passed is not (code == 0):
+                return "UNKNOWN"
+    return check_label(after).replace(" ", "_")
+
+
 def overview(run: Path) -> str:
     summary_path = run / "summary.json"
     summary = json.loads(summary_path.read_text()) if summary_path.exists() else None
@@ -94,7 +144,7 @@ def overview(run: Path) -> str:
     lines.append(f"preflight records: {preflight_count} (preflight data, not wire requests)")
     if summary is not None:
         lines.append(f"result: {summary.get('engine_result')}  tests after: "
-                     f"{'PASS' if (summary.get('tests_after') or {}).get('passed') else 'FAIL'}  "
+                     f"{_check_status(summary)}  "
                      f"files changed: {', '.join(summary.get('files_changed') or []) or 'none'}")
         problems = summary.get("problems")
         if isinstance(problems, dict) and problems.get("unknown"):

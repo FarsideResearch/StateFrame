@@ -640,17 +640,18 @@ def render_legacy_claim_fact(cited: str, closest: Sequence[str]) -> str:
 
 def render_legacy_symbol_answer(
     name: str, hits: Sequence[Mapping[str, object]], near: Sequence[str],
-    indexed: int, scanned: int, failed: int,
+    indexed: int, scanned: int, failed: int, *, total_hits: int | None = None,
 ) -> str:
     if hits:
-        out = [f"`{name}` EXISTS ({len(hits)} definition"
-               f"{'s' if len(hits) > 1 else ''}):"]
+        count = len(hits) if total_hits is None else total_hits
+        out = [f"`{name}` EXISTS ({count} definition"
+               f"{'s' if count > 1 else ''}):"]
         for row in hits[:6]:
             loc = f"{row['file']}:{row['line']}"
             owner = f" in class {row['cls']}" if row.get("cls") else ""
             out.append(f"  {loc:52s} {row['signature']}{owner}")
-        if len(hits) > 6:
-            out.append(f"  ... and {len(hits) - 6} MORE definition(s) not shown — this "
+        if count > 6:
+            out.append(f"  ... and {count - 6} MORE definition(s) not shown — this "
                        f"name is ambiguous, so confirm which one the caller means.")
         return "\n".join(out)
     msg = [f"`{name}`{LEGACY_SYMBOL_ABSENCE_PREFIX} "

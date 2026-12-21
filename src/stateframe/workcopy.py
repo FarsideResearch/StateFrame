@@ -768,11 +768,13 @@ def unified_diff(work: WorkCopy, *, scan_bytes: Callable[[bytes], object] | None
             )
             continue
         file_diff = list(difflib.unified_diff(
-            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            # Git terminates records only at LF. CR and Unicode separators are content.
+            [line.decode("utf-8") for line in io.BytesIO(before_bytes)],
+            [line.decode("utf-8") for line in io.BytesIO(after_bytes)],
             fromfile=f"a/{rel}" if kind != "added" else "/dev/null",
             tofile=f"b/{rel}" if kind != "deleted" else "/dev/null"))
         for index, line in enumerate(file_diff):
-            if line.startswith((" ", "+", "-")) and not line.endswith(("\n", "\r")):
+            if line.startswith((" ", "+", "-")) and not line.endswith("\n"):
                 file_diff[index] = line + "\n\\ No newline at end of file\n"
         if not file_diff:
             if kind == "added" and not after_bytes and _plain_empty_addition(work.copy / rel, rel):

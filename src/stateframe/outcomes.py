@@ -262,6 +262,18 @@ def provider_transport_failure(
     }
 
 
+def _acceptance_coverage(summary: dict[str, object]) -> dict[str, object] | None:
+    """A host-recorded coverage gap only in the no-check generic lane."""
+    if summary.get("runner_kind") != "generic" or summary.get("check_source") != "acceptance":
+        return None
+    from .engine.kernel_task_acceptance import coverage_incomplete
+
+    block = summary.get("acceptance")
+    if isinstance(block, dict) and coverage_incomplete(block):
+        return block["host_coverage"]
+    return None
+
+
 def project(summary: dict[str, object], *, cancelled: bool = False,
             timed_out: bool = False, check_output: str = "",
             check_repo: Path | None = None, declared_test_command: bool = False) -> dict[str, object]:
@@ -314,6 +326,10 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
     after = summary.get("tests_after") or {}
     digest = summary.get("candidate_sha256")
     bound = bool(digest) and after.get("candidate_sha256") == digest
+    coverage = _acceptance_coverage(summary)
+    coverage_bound = coverage is not None and bound and coverage.get("candidate_sha256") == digest
+    stop = None
+    coverage_stop = False
     check = "not_run"
     if status == "PARTIAL":
         check = "unverified"
@@ -325,6 +341,18 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
             check = "no_progress" if stop is not None and stop["cause"] == "no_progress" else "incomplete"
         else:
             check = "pass" if after.get("passed") is True and after.get("exit_code") == 0 else "fail"
+        # A known host coverage gap cannot be silently projected as a pass.
+        # Prefer a bound, failed retained predicate to a capacity-only stop.
+        if coverage is not None and stop is None and (
+                check == "pass" or (check == "incomplete" and after.get("termination_reason") == coverage["reason"])):
+            block = summary["acceptance"]
+            failed = coverage_bound and int(block.get("host_total") or 0) > int(block.get("host_passed") or 0)
+            check = "fail" if failed else "incomplete"
+            coverage_stop = not failed
+    elif coverage is not None:
+        # An unbound coverage receipt is no authority to report acceptance.
+        check = "incomplete"
+        coverage_stop = True
     sealed_digest = sealed_artifact_digest(terminal)
     stored = sealed_digest is not None and summary.get("candidate_artifact_digest") == sealed_digest
     captured = summary.get("candidate_captured") is True
@@ -372,8 +400,10 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         # An agent-written red/green check is executed evidence; host acceptance must not hide it.
         projected["verification"] = (
             "verified by an agent-written check"
-            if summary.get("authored_check_receipt_id") and not host_failed else
+            if summary.get("authored_check_receipt_id") and not host_failed and coverage is None else
             verification_text(block))
+        if coverage is not None and not coverage_bound:
+            projected["verification"] = "host coverage incomplete (acceptance evidence stale)"
     elif summary.get("runner_kind") == "generic" and runtime == "completed" and artifact == "saved":
         if check == "pass":
             projected["verification"] = test_label or {"build": "verified by build only",
@@ -400,7 +430,15 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         detail = "; ".join(f"{item['test']} ({item['reason']}; heuristic)" for item in findings)
         count = len({item["test"].split("::", 1)[0] for item in findings})
         projected["verification"] += f", but {count} test file weakened: {detail}"
-    if check in {"no_progress", "incomplete"}:
+    if coverage_stop and runtime == "completed" and artifact == "saved":
+        if coverage_bound:
+            projected["verification_detail"] = "host acceptance item limit reached"
+            if summary.get("authored_check_receipt_id"):
+                projected["verification_detail"] += "; agent-written check receipt recorded"
+        else:
+            projected["verification"] = "host coverage incomplete (acceptance evidence stale)"
+            projected["verification_detail"] = "acceptance coverage is not bound to this candidate"
+    elif check in {"no_progress", "incomplete"}:
         projected["verification"] = "verification incomplete"
         projected["verification_detail"] = str((stop or {}).get("cause", "check interrupted")).replace("_", " ")
     elif status == "TEST_REPORTED_WRONG" and summary.get("wrong_test_evidence"):
@@ -506,6 +544,9 @@ def exit_code(summary: dict[str, object]) -> int:
         return 2
     engine_result = summary.get("engine_result",
                                 (summary.get("engine_terminal") or {}).get("result"))
+    if (_acceptance_coverage(summary) is not None
+            and not (summary.get("applied_with_contested_originals") and summary.get("applied_in_place"))):
+        return 1
     if (runtime == "completed" and engine_result == "SUBMITTED"
             and summary.get("artifact") == "saved"
             and (summary.get("check_outcome") == "pass"

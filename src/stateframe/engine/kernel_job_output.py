@@ -41,6 +41,7 @@ class JobOutputCollector:
         self.total_bytes = 0
         self.lost_bytes = 0
         self._ring = bytearray()
+        self._clipped = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._matchers: list[LiteralMatcher] = []
         self._finished = False
@@ -53,12 +54,44 @@ class JobOutputCollector:
         if len(self._matchers) >= 16:
             raise ValueError("at most 16 active literal matchers")
         matcher = LiteralMatcher(text)
-        matcher.feed(self.snapshot().decode("utf-8", "replace"))
+        # feed() or finish() will emit any incomplete character. Decoding
+        # those bytes here as final would insert a spurious replacement.
+        retained = self.snapshot()[self._clipped:]
+        pending, _ = self._decoder.getstate()
+        if pending:
+            retained = retained[:-len(pending)]
+        matcher.feed(retained.decode("utf-8", "replace"))
         self._matchers.append(matcher)
         return matcher
 
     def unwatch(self, matcher: LiteralMatcher) -> None:
         self._matchers.remove(matcher)
+
+    def _clipped_prefix(self, chunk: bytes) -> int:
+        """Count retained bytes of a character whose start fell out of the ring."""
+        edge = len(chunk) - self.capacity
+        removed = len(self._ring) + edge
+        if removed <= 0:
+            return 0
+        pending, _ = self._decoder.getstate()
+        if edge > -len(pending):
+            # The new edge is in the arriving data or the live decoder's
+            # unfinished sequence. A tiny ring might lack its first byte.
+            data = pending + chunk
+            pos = len(pending) + edge
+        else:
+            if removed < self._clipped:
+                return self._clipped - removed
+            data, pos = self._ring, removed
+        if pos == len(data) or not 0x80 <= data[pos] <= 0xBF:
+            return 0
+        # A UTF-8 scalar spans at most four bytes. Splitting it introduces
+        # one extra replacement per orphaned continuation. Count only those
+        # extras, preserving genuinely malformed bytes and literal U+FFFD.
+        left = data[max(0, pos - 3):pos]
+        right = data[pos:pos + 3]
+        return (len(left.decode("utf-8", "replace")) + len(right.decode("utf-8", "replace"))
+                - len((left + right).decode("utf-8", "replace")))
 
     def feed(self, data: bytes) -> None:
         if self._finished:
@@ -66,6 +99,7 @@ class JobOutputCollector:
         # Bound temporary decode/matcher state even for a large caller-provided chunk.
         for offset in range(0, len(data), 65536):
             chunk = data[offset:offset + 65536]
+            self._clipped = self._clipped_prefix(chunk)
             text = self._decoder.decode(chunk)
             for matcher in self._matchers:
                 matcher.feed(text)

@@ -1008,22 +1008,6 @@ it is the only real feedback available to you, and you cannot get it without act
   * Do not end on an intention. If your final step would be "next I would try X", do X now."""
 
 
-_REG_CACHE: dict[str, object] = {}
-
-
-def _registry_for(root: pathlib.Path):
-    """Build the symbol index once per sandbox and reuse it.
-
-    Indexing a 2.5M-LOC tree takes seconds; doing it per failed grep would make the bolt-on
-    cost more than the six wasted steps it exists to prevent.
-    """
-    key = str(root)
-    if key not in _REG_CACHE:
-        from symbol_registry import SymbolRegistry
-        _REG_CACHE[key] = SymbolRegistry().build(root)
-    return _REG_CACHE[key]
-
-
 def fn_src(src, name):
     if "." in name:
         from kernel_edit_affordance import enabled, qualified_source
@@ -19180,6 +19164,8 @@ def work(d, *, resume=None):
                     _grep_audit_status = "ERROR"
                     _grep_error = None
                     _grep_page = None
+                    _grep_definition_hint = None
+                    _grep_definition_delivered = False
                     try:
                         _unit = getattr(measurement, "_unit_policy", None)
                         if _unit is not None:
@@ -19194,6 +19180,10 @@ def work(d, *, resume=None):
                         else:
                             from kernel_model_policy import resolve_model_policy
                             from kernel_navigation_pages import search_repository
+                            definition_symbol = None
+                            if not _indexed_grep_symbols and interventions:
+                                from symbol_registry import grep_symbol_name
+                                definition_symbol = grep_symbol_name(pat) or None
                             _grep_page = search_repository(
                                 root, pat, scope,
                                 mode=_grep_args.get("mode"),
@@ -19202,6 +19192,7 @@ def work(d, *, resume=None):
                                 requested_page_size=_grep_args.get("page_size"),
                                 policy=resolve_model_policy(MODEL),
                                 journal=measurement.journal,
+                                definition_symbol=definition_symbol,
                             )
                     except (OSError, TypeError, ValueError) as error:
                         _grep_error = str(error)
@@ -19245,44 +19236,28 @@ def work(d, *, resume=None):
                                     and getattr(measurement, "_unit_policy", None) is None):
                                 obs += bolt.grep_symbol_advisory(pat, page=True)
                         else:
-                            _grep_symbol_fact = None
+                            # Definition advice is drawn only from the same
+                            # authorized current search, never a workspace-wide
+                            # registry retained across edits or scoped requests.
                             if (_grep_total == 0 and interventions
                                     and getattr(measurement, "_unit_policy", None) is None):
-                                # Definitions help localize a failed scoped search; registry
-                                # misses cannot establish symbol absence. The symbol registry
-                                # stays a Python-only aid and never defines repository search
-                                # completeness or suppresses pages in a subframe.
-                                try:
-                                    token = re.sub(r"^(def|class|async def)\s+", "", pat).strip()
-                                    token = re.split(r"[^\w]", token)[0] if token else ""
-                                    if token:
-                                        reg = _registry_for(root)
-                                        _grep_symbol_fact = (token, reg.where(token))
-                                except Exception:                            # noqa: BLE001
-                                    pass
-                            from kernel_owner_first import coordinates_enabled
-                            if ((coordinates_enabled() or _workspace_truth.enabled())
-                                    and getattr(measurement, "_unit_policy", None) is None):
-                                from kernel_navigation_pages import render_grep_result
-                                obs = render_grep_result(
-                                    _grep_page,
-                                    symbol=_grep_symbol_fact[0] if _grep_symbol_fact else None,
-                                    symbol_definitions=_grep_symbol_fact[1] if _grep_symbol_fact else (),
-                                    workspace_root=root,
-                                    journal=measurement.journal,
-                                )
-                            else:
-                                obs = _grep_page.text
-                                if _grep_symbol_fact and _grep_symbol_fact[1]:
-                                    obs += ("\n(no grep matches)\n" if _grep_complete else "\n") + _workspace_truth.render_legacy_symbol_answer(
-                                        _grep_symbol_fact[0], _grep_symbol_fact[1], (), 0, 0, 0,
-                                    )
+                                _grep_definition_hint = _grep_page.definition_hint
+                            from kernel_navigation_pages import render_grep_result
+                            obs = _grep_page.text
+                            if _grep_definition_hint and _grep_definition_hint.rows:
+                                obs = render_grep_result(_grep_page, symbol=_grep_definition_hint.name)
+                                _grep_definition_delivered = True
                         # Q6: the second identical zero grep at one revision changes the route.
                         from kernel_repeated_zero import observe as _rz_observe
+                        _before_zero_notice = obs
                         obs = _rz_observe(
                             measurement, "grep",
                             _grep_args if _grep_args else {"pattern": pat, "path": argv[1] if len(argv) > 1 else ""},
                             obs, zero=(_grep_total == 0 and _grep_complete))
+                        if obs != _before_zero_notice:
+                            # Q6 replaces the tool page. Carry the current typed
+                            # positive to Bolt so it can follow the new notice.
+                            _grep_definition_delivered = False
                     else:
                         obs = "Search failed: no page was produced. Retry the query or scope."
                     _grep_audit_status = ("GREP" if _grep_error is None and _grep_page is not None else "ERROR")
@@ -20880,6 +20855,10 @@ def work(d, *, resume=None):
                     pass
             if _indexed_grep_symbols and line.startswith("grep "):
                 obs = bolt.observe(line, obs, step=step, grep_page=True)
+            elif line.startswith("grep "):
+                obs = bolt.observe(line, obs, step=step, grep_symbol_owned=True,
+                                   grep_symbol_hint=_grep_definition_hint,
+                                   grep_symbol_delivered=_grep_definition_delivered)
             else:
                 obs = bolt.observe(line, obs, step=step)
             # E415: a dossier opened by this turn's receipt reaches the model NOW.
