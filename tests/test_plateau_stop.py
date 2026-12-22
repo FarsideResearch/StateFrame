@@ -900,6 +900,7 @@ def test_live_quiet_run_stops_after_the_window_and_is_journaled(tmp_path, monkey
     assert stop["last_new_red_req"] == 0 and stop["request_index"] == 5
     assert _main_requests(rows) == 4, output.out + output.err
     assert terminal.get("result") == "STALLED", terminal
+    assert terminal.get("reason_code") == ps.TERMINAL_REASON_CODE, terminal
     assert (run / "engine-result.json").is_file()
     assert any(row.get("kind") == "provider_request_not_dispatched"
                and row.get("reason_code") == "plateau_stop" for row in rows)
@@ -982,6 +983,8 @@ def test_live_off_is_byte_identical_to_a_window_that_never_fires(tmp_path, monke
         name = f"{ordinal:04d}.request.json"
         assert (off_run / "wire" / name).read_bytes() == (on_run / "wire" / name).read_bytes()
     assert off_terminal.get("result") == on_terminal.get("result")
+    assert off_terminal.get("reason_code") != ps.TERMINAL_REASON_CODE
+    assert on_terminal.get("reason_code") != ps.TERMINAL_REASON_CODE
     assert not _stops(off_rows) and not _stops(on_rows)
     plateau = [row for row in off_rows if "plateau" in json.dumps(row)]
     assert plateau == [], "off writes nothing"

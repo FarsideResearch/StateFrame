@@ -1,5 +1,8 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| No-progress stop delivery | Checked work was saved for review after a no-progress stop. | Apply it only when every delivery condition holds. Exercise refusals for other stalls, killed engines, review-only runs, weak or contradictory test reports, stale files, conflicts and resume. | A verified change should reach a repository the user allowed StateFrame to write. |
+| No-progress stop record | The stop result did not say which kind of stall occurred. | Require the reason code on a window stop and its absence when the window never fires. | Other stalls must not qualify. |
+| Whole definition edits | Whitespace and separators inside string literals could be altered. | Keep literal content through function and class replacement, normalize only real newlines and still reject invalid classes. | An edit must not change data the model sent. |
 | Parallel and recovery switch-off requests | The comparison used the signed 0.12.47 release. | Pin 0.12.48 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |
 | Final automatic Python build | A command chosen before an edit could skip a new file. | Compile current files after additions, removals and renames. Exercise invalid modules, grouped selections, excluded fixtures and explicit commands. | Keep the build tied to the files being delivered. |
 | Async helper source headers | Ordinary code or documentation could resemble an encoding declaration. | Admit ordinary parameter and comment text while retaining the exclusions for declarations and byte order marks. | Preserve the original assertion and review requirements. |

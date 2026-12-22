@@ -153,9 +153,15 @@ Long runs can stop during request preparation, recovery or submission in the fol
 - With a run time limit, an engine that shows no work for 10 minutes at its own wall is stopped there so its last checked revision is delivered. Stalls that begin less than 10 minutes before that wall, streams that send only keepalive comments, waits on a side-call request, and runs shorter than about 11 minutes are not stopped early and end at the run deadline as in the previous release.
 - Tasks that ask for a report on named files can finish with an unchanged workspace. For broader reviews, include "do not modify any files" when an unchanged workspace is expected. A conditional repair that calls for verification needs passing receipts for every declared public check on the submitted revision to finish unchanged.
 
+## Replacing whole definitions
+
+A replacement for a nested class named with its parent, such as `Outer.Inner`, can still be refused when a string inside it contains a Unicode line separator. Nothing is written when that happens. Replacing a class in a file with CRLF line endings can still leave a mix of line endings. Check the line endings in `final.diff` for such files.
+
 ## In-place delivery while the repository is being edited
 
 New runs with `--apply-changes`, `--in-place` or a saved `apply_changes = true` can write files and exit with status 1. If your automation assumes an incomplete exit leaves the repository untouched, add `--on-incomplete review` or save `on_incomplete = "review"` in the `[editing]` section of your user configuration. Inspect `summary.json` for `applied_incomplete` and the paths in `applied_in_place`. A passing check can miss a requirement. Review the changes before relying on them.
+
+A no-progress stop has extra conditions. It can write only for pytest runs, after the engine exits normally, with a complete record of the original tests and a fresh passing check on the exact files to be written. Other `STALLED` stops, such as repeated unchanged reads, leave your repository alone. So do stops where the engine was killed. If the run edited, removed or weakened an original test, the work is saved for review, whatever `--protect-tests` is set to.
 
 For an incomplete run, StateFrame requires a retained passing snapshot from this run and a final passing check on the same files. It checks the original tree against the starting snapshot or the last verified application on resume. It skips the write if the tree has drifted. StateFrame rechecks the staged bytes and original tree before replacement and verifies the resulting tree before publishing the receipt. A race during replacement can leave some files written. Check `apply_error` for their paths. This path does not merge concurrent changes. It refuses to replace or delete read-only files or files owned by another user. Read-only files outside the change set can still provide context. A hard interruption can leave too little time for the final check or the write. Check the run directory for available artifacts before resuming.
 
@@ -321,7 +327,7 @@ Hosted endpoints cannot use prompt-cache reuse, KV chunk reuse, self-plan prefil
 
 - The first time a per-request observer (such as the token meter) attaches to a run journal, StateFrame still makes one full verifying pass over the journal. Later attaches reuse rows already verified, so the cost stays near flat, but that first pass grows with the length of the run, and a changed journal prefix forces the full pass again.
 - Against a strict OpenAI-compatible provider, a TLS failure that arrives before any reply bytes can mean the provider already accepted the request. StateFrame resends it once rather than void the run, and records `possible_double_bill` on that attempt in the journal. In that case the provider may bill the request twice. A second such failure ends the attempt.
-- The plateau stop (40 main requests with no product change and no newly red check) ends the run as `STALLED` and delivers the live workspace without picking a best state. A run that is only slow, but still changing files or turning checks red, is not stopped by it.
+- The plateau stop (40 main requests with no product change and no newly red check) ends the run as `STALLED` and saves the live workspace without picking a best state. It writes to your repository only under the [conditions for incomplete runs](#in-place-delivery-while-the-repository-is-being-edited). A run that is only slow, but still changing files or turning checks red, is not stopped by it.
 
 ## Request-compatible digest residual
 
