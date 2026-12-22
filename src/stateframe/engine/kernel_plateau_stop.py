@@ -51,6 +51,7 @@ ERROR_EVENT = "plateau_stop_error"
 DEFERRED_EVENT = "plateau_stop_deferred"
 PRODUCER = "kernel_plateau_stop"
 STOP_OUTCOME = "stalled"
+TERMINAL_REASON_CODE = "PLATEAU_STOP"
 PLATEAU_FLAG = "_plateau_stopped"
 
 # Same exclusions as the candidate capture (kernel_bridge_evidence.capture_candidate).
@@ -439,9 +440,17 @@ def check(runtime: object, root: str | Path) -> bool:
     return True
 
 
+def terminal_reason(runtime: object, *, stopped_here: bool) -> str | None:
+    """Only the invocation that took the plateau boundary may label its stalled terminal."""
+    if (stopped_here is True and getattr(runtime, PLATEAU_FLAG, False) is True
+            and getattr(runtime, "system_outcome", None) == STOP_OUTCOME):
+        return TERMINAL_REASON_CODE
+    return None
+
+
 __all__ = [
     "DEFAULT_WINDOW", "DEFERRED_EVENT", "ERROR_EVENT", "MODE_ENV", "PLATEAU_FLAG", "PlateauWindow", "SOURCE_KEY",
-    "STOP_EVENT", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled",
+    "STOP_EVENT", "TERMINAL_REASON_CODE", "WINDOW_ENV", "WINDOW_EVENT", "WINDOW_RANGE", "check", "checks_green", "enabled",
     "file_hashes", "main_requests", "mode", "product_hash", "red_ids", "remember",
-    "response_source", "window_size",
+    "response_source", "terminal_reason", "window_size",
 ]

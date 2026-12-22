@@ -40,6 +40,7 @@ from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discove
                             validate_patterns)
 from .engine.kernel_original_tests import (ORIGINAL_TESTS_CHANGED, changed_capture_tests,
                                           original_test_refusal)
+from .engine.kernel_plateau_stop import TERMINAL_REASON_CODE
 from .engine.kernel_mutate_records import Journal
 from .engine.kernel_prompt_accounting import ProviderCost
 from .test_changes import inspect_test_changes
@@ -817,6 +818,8 @@ class RunOptions:
     _deadline: float | None = field(default=None, init=False, repr=False)
     # How and when the watchdog stopped this attempt's engine; None when it ended on its own.
     _engine_stop: dict[str, object] | None = field(default=None, init=False, repr=False)
+    # Kept only in this host process and set by drive after a real normal plateau exit.
+    _normal_plateau_generation: tuple[int, int, int] | None = field(default=None, init=False, repr=False)
     route_cli: list[str] = field(default_factory=list)
     routes_file: Path | None = None
     _routes: routes.RouteTable | None = field(default=None, init=False, repr=False)
@@ -4151,6 +4154,7 @@ def _ensure_engine_bytecode(options: RunOptions, remaining: float) -> None:
 def drive(run: Path, options: RunOptions, printer=print) -> int:
     """Start the engine child and stream its progress lines."""
     options._engine_stop = None
+    options._normal_plateau_generation = None
     _validate_timeout(options.timeout_s)
     _ensure_engine_bytecode(options, _remaining(options))
     remaining = _remaining(options)
@@ -4255,7 +4259,10 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
         capture_launch_identity(process, session_leader=True)
         assert process.stdout is not None
         timed_out = threading.Event()
+        watchdog_entered = threading.Event()
         engine_status = None
+        published_plateau = None
+        engine_end_events = 0
         engine_started = time.monotonic()
         from .engine_watchdog import EngineWatchdog, StallMonitor
         pid = getattr(process, "pid", None)
@@ -4263,6 +4270,9 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
         monitor = StallMonitor(pid, run) if isinstance(pid, int) else None
 
         def on_timeout(cause: str, idle_s: float, in_flight: dict[str, object] | None) -> None:
+            # Record entry before consulting the published result; a callback already in flight
+            # when a normal exit arrives cannot establish new plateau write authority.
+            watchdog_entered.set()
             if engine_status is not None:
                 return
             fired = time.monotonic()
@@ -4356,16 +4366,23 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
                         continue
                     if not isinstance(event, dict):
                         continue
-                    if event.get("kind") == "engine_end" and engine_status is None:
-                        engine_status = _published_engine_status(result_path, previous_result, event)
-                        if engine_status is not None:
-                            if watchdog is not None:
-                                watchdog.cancel()
-                            until = time.monotonic() + ENGINE_TEARDOWN_SECONDS
-                            drain_until = until if drain_until is None else min(drain_until, until)
-                            if teardown is None:
-                                from .engine.kernel_exec_session import NoProgressWindow
-                                teardown = NoProgressWindow(process)
+                    if event.get("kind") == "engine_end":
+                        engine_end_events += 1
+                        if engine_status is None:
+                            receipt = _published_engine_receipt(result_path, previous_result, event)
+                            if receipt is not None:
+                                engine_status = receipt.status
+                                if receipt.plateau_reason_verified:
+                                    published_plateau = receipt.generation
+                                if watchdog is not None:
+                                    watchdog.cancel()
+                                until = time.monotonic() + ENGINE_TEARDOWN_SECONDS
+                                drain_until = until if drain_until is None else min(drain_until, until)
+                                if teardown is None:
+                                    from .engine.kernel_exec_session import (
+                                        NoProgressWindow,
+                                    )
+                                    teardown = NoProgressWindow(process)
                     if cache_writer is not None and event.get("kind") == "request_sealed":
                         cache_writer.seal()
                     _warn_checkpoint_event(event, checkpoint_warned)
@@ -4397,6 +4414,11 @@ def drive(run: Path, options: RunOptions, printer=print) -> int:
             if timed_out.is_set() and (engine_status is None or code != engine_status):
                 printer("engine timed out: deadline exhausted; engine stopped")
                 return 124
+            # Unlike the earlier SIGKILL recovery, this is the child's observed exit status.
+            if (code == 0 and engine_end_events == 1 and not timed_out.is_set()
+                    and not watchdog_entered.is_set() and options._engine_stop is None
+                    and published_plateau is not None):
+                options._normal_plateau_generation = published_plateau
             return code
         except KeyboardInterrupt:
             _request_engine_stop(process, output, log)
@@ -4432,16 +4454,33 @@ def _regular_file_generation(row: os.stat_result) -> tuple[int, int, int] | None
     return (row.st_dev, row.st_ino, row.st_ctime_ns) if stat.S_ISREG(row.st_mode) else None
 
 
-def _published_engine_status(path: Path, previous: tuple[int, int, int] | None,
-                             event: Mapping[str, object] | None = None) -> int | None:
+@dataclass(frozen=True)
+class _PublishedEngineReceipt:
+    status: int
+    generation: tuple[int, int, int]
+    plateau_reason_verified: bool
+
+
+def _published_engine_receipt(path: Path, previous: tuple[int, int, int] | None,
+                              event: Mapping[str, object] | None = None) -> _PublishedEngineReceipt | None:
     """Read a fresh receipt and, before teardown, match its terminal event."""
+    duplicate_fields = False
+
+    def object_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal duplicate_fields
+        result = dict(pairs)
+        duplicate_fields = duplicate_fields or len(result) != len(pairs)
+        return result
+
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
-            generation = _regular_file_generation(os.fstat(stream.fileno()))
+            info = os.fstat(stream.fileno())
+            generation = _regular_file_generation(info)
             if generation is None or generation == previous:
                 return None
-            receipt = json.load(stream)
+            receipt = json.load(stream, object_pairs_hook=object_fields)
+            same_generation = _regular_file_generation(os.fstat(stream.fileno())) == generation
     except (FileNotFoundError, ValueError):
         return None
     except OSError as error:
@@ -4454,9 +4493,49 @@ def _published_engine_status(path: Path, previous: tuple[int, int, int] | None,
     result = receipt["result"]
     kind = result.get("result") if isinstance(result, dict) else str(result)
     status = receipt.get("exit_status")
-    if type(status) is int and status in (0, 1) and (event is None or kind == event.get("result")):
-        return status
-    return None
+    if type(status) is not int or status not in (0, 1) or (event is not None and kind != event.get("result")):
+        return None
+    # Ordinary terminal handling stays compatible. Only promotion after a plateau needs
+    # this stronger check of the exact private file from the current child.
+    normal_plateau = (
+        status == 0 and kind == "STALLED" and isinstance(result, dict)
+        and result.get("reason_code") == TERMINAL_REASON_CODE
+        and not any(key in result for key in ("error", "error_type", "error_message", "failure_origin",
+                                             "submission", "submission_error", "done_seal", "stop_reason",
+                                             "resumable", "accepted", "certified", "outcome", "result_class"))
+        and not duplicate_fields and same_generation and info.st_uid == os.getuid() and info.st_nlink == 1
+        and stat.S_IMODE(info.st_mode) == 0o600
+    )
+    if normal_plateau:
+        try:
+            directory = path.parent.lstat()
+            normal_plateau = (
+                stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid()
+                and stat.S_IMODE(directory.st_mode) == 0o700
+                and path.resolve(strict=True) == path
+                and _result_generation(path) == generation
+            )
+        except (OSError, RuntimeError):
+            normal_plateau = False
+    return _PublishedEngineReceipt(status, generation, normal_plateau)
+
+
+def _published_engine_status(path: Path, previous: tuple[int, int, int] | None,
+                             event: Mapping[str, object] | None = None) -> int | None:
+    receipt = _published_engine_receipt(path, previous, event)
+    return receipt.status if receipt is not None else None
+
+
+def _current_normal_plateau(run: Path, options: RunOptions, spec: Mapping[str, object]) -> bool:
+    generation = options._normal_plateau_generation
+    environment = spec.get("environment")
+    if (generation is None or options._engine_stop is not None or options.runner_kind != "pytest"
+            or spec.get("runner_kind") != "pytest" or options.protect_tests != spec.get("protect_tests")
+            or not isinstance(environment, Mapping)
+            or str(environment.get("STATEFRAME_PLATEAU_STOP", "off")).strip().lower() != "on"):
+        return False
+    receipt = _published_engine_receipt(run / "engine-result.json", None)
+    return bool(receipt and receipt.plateau_reason_verified and receipt.generation == generation)
 
 
 def _journal_advisories(run: Path, *, pytest_expectations: bool = False) -> dict[str, object]:
@@ -7365,6 +7444,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     try:
         _remaining(options)
         try:
+            options._normal_plateau_generation = None
             child_exit = drive(run_dir, options, printer)
         except KeyboardInterrupt:
             child_exit, cancelled = 130, True
@@ -7683,14 +7763,20 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             and (apply_changes or prior_context is not None) and prior_context_error is None
             and not summary["succeeded"]
             and not summary.get("applied_in_place")
-            and summary.get("runtime_outcome") in {"budget_stop", "incomplete"}):
+            and (summary.get("runtime_outcome") in {"budget_stop", "incomplete"}
+                 or (summary.get("runtime_outcome") == "stalled"
+                     and options._normal_plateau_generation is not None))):
+        normal_plateau = (summary.get("runtime_outcome") == "stalled"
+                          and _current_normal_plateau(run_dir, options, spec))
         pytest_inventory = options.runner_kind == "pytest" and _pytest_inventory_preserved(
-            before, after, spec.get("incomplete_pytest_files", ())
+            before, after, spec.get("incomplete_pytest_files", ()),
+            reject_contradictory_final=normal_plateau,
         )
         refusal = _incomplete_apply_refusal(
             summary, selection_reason=delivery.selection_reason, check_receipt_id=delivery.check_receipt_id,
             selection_bound=_matches_retained_delivery(delivery, apply_changes, candidate_file_digests),
             declared_check=bool(options.check_cmd), pytest_inventory=pytest_inventory,
+            normal_plateau=normal_plateau,
         )
         if not refusal and options.runner_kind == "pytest" and not pytest_inventory:
             refusal = "the final check did not preserve the original pytest selection"
@@ -7703,6 +7789,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                 if current_digest != digest or current_files != candidate_file_digests:
                     raise workcopy.WorkCopyError(CANDIDATE_CHECKS_STALE_ERROR)
                 _remaining(options)
+                if normal_plateau and not _current_normal_plateau(run_dir, options, spec):
+                    raise workcopy.WorkCopyError("plateau terminal receipt changed before incomplete application")
                 if apply_changes:
                     _begin_incomplete_apply(run_dir, digest)
                 applied = _apply_checked_context(prior_context or work, apply_changes, candidate_file_digests)

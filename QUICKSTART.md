@@ -48,7 +48,7 @@ The `authored` level also lets a run submit helpers for sandboxed validation. Wo
 
 ## Large repositories
 
-In a repository with more than 200 source files, name the files the change may touch with `--target` and `--edit`. Without them, StateFrame ranks the files by how well they match the task and the checks, picks up to 12, and prints the list. If the checks plus the editable files are too big to send whole, the files your checks import and the task names go in full and the rest stay editable but are listed by size, so the model reads them on demand. If even the top-ranked file cannot fit the request limit, the run stops before sending anything instead of cutting it. A run that goes 40 main requests without changing a product file or turning a check newly red stops as `STALLED` and delivers the workspace as it is. See [Real repositories](README.md#real-repositories).
+In a repository with more than 200 source files, name the files the change may touch with `--target` and `--edit`. Without them, StateFrame ranks the files by how well they match the task and the checks, picks up to 12, and prints the list. If the checks plus the editable files are too big to send whole, the files your checks import and the task names go in full and the rest stay editable but are listed by size, so the model reads them on demand. If even the top-ranked file cannot fit the request limit, the run stops before sending anything instead of cutting it. A run that goes 40 main requests without changing a product file or turning a check newly red stops as `STALLED` and saves the workspace for review. With write permission it can sometimes [apply a checked change](docs/guide/running.md#applying-checked-work-after-a-no-progress-stop). See [Real repositories](README.md#real-repositories).
 
 ## Review or apply a result
 
@@ -56,6 +56,11 @@ Open `final.diff` in the run directory to review the result. By default, your
 repository stays unchanged. Use `--apply-changes` (also `--in-place`) to
 apply verified work, including a checked partial result on an eligible early stop.
 For completed submissions only, add `--on-incomplete review`.
+This also covers a pytest run that stops for lack of progress. To lock every original test for the whole run as well:
+
+```bash
+stateframe run --profile r2hc3 --repo path/to/your-repo --task "..." --in-place --protect-tests all --on-incomplete apply-checked
+```
 With write permission, an incomplete run can change files and still exit with status 1.
 Check `apply-receipt.json` for the paths and [review the limits](KNOWN_LIMITATIONS.md#in-place-delivery-while-the-repository-is-being-edited).
 

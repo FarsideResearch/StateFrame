@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.50 (2026-12-22)
+
+- **Write behavior changed.** A run that reaches its no-progress window can now apply a change that passed the final check. This needs write permission (`--in-place` or its equivalents) and pytest. Every original test must pass unchanged. It covers both `--on-incomplete apply-checked` and the default `auto`. Before, the change was only saved for review. The run still reports `STALLED` and exits with status 1. Use `--on-incomplete review` to keep the earlier behavior. For this stop, a `session_end` hook now receives `PLATEAU_STOP` as its stop reason.
+- Replacing a complete top-level function or class now keeps whitespace-only lines and Unicode separators inside string literals.
+
 ## 0.12.49 (2026-12-22)
 
 - When StateFrame chooses Python compilation as the build check, the final check now includes new and renamed Python source files. Previously an invalid new module could go unchecked because the command listed only files from the start of the run.

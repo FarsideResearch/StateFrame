@@ -5768,11 +5768,12 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                journal: object = None, model_read_revisions=None) -> str:
     """Swap one top-level function or class's source in place."""
     from kernel_edit_guard import edit_guard_mode
+    from kernel_jq_class_edit import _dedent_source_preserving_literal_blank_lines
     edit_guard_mode()
     hardening = _edit_hardening_enabled()
     if hardening:
         original_source = new_src
-        new_src = textwrap.dedent(new_src)
+        new_src = _dedent_source_preserving_literal_blank_lines(new_src)
         _emit_edit_hardening(path=str(path), target=str(name), dedented=(new_src != original_source),
                              class_scope_resolved=False, multi_definition_add=False)
     if multi_file is None:
@@ -6065,7 +6066,8 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                 if target_kind == "class":
                     return "edit failed: could not locate the class body"
                 return "edit failed: could not locate the function body"
-            replacement = textwrap.dedent(new_src) if multi_file else new_src
+            replacement = (_dedent_source_preserving_literal_blank_lines(new_src)
+                           if multi_file else new_src)
             if multi_file and not replacement.strip():
                 return (f"edit REJECTED: the replacement for `{name}` is empty. "
                         "Send the COMPLETE function in the ```python block.")
@@ -10859,6 +10861,7 @@ def work(d, *, resume=None):
     if isinstance(d, ArbitraryRepoRow):
         return run_arbitrary_repo(d, resume=resume)
     run_limitations: list[str] = []
+    _plateau_boundary_stopped = False
     _entry_ticket_text = str(d.get("msg") or "")
     from kernel_native_tools import NativeToolBatch, validate_configuration
     from kernel_step_contract import (
@@ -14620,6 +14623,7 @@ def work(d, *, resume=None):
             # requests sent so far is in the workspace and receipts; the next request is not yet sent.
             from kernel_plateau_stop import check as _plateau_check
             if _provider_request and _plateau_check(measurement, root):
+                _plateau_boundary_stopped = True
                 _record_prepared_provider_not_dispatched(
                     measurement, _prepared, provider_request=_provider_request,
                     reason_code="plateau_stop")
@@ -21966,6 +21970,17 @@ def work(d, *, resume=None):
                 "unit_context_too_large": "SUBFRAME_CONTEXT_TOO_LARGE",
                 "needs_source_capacity": "SUBFRAME_CONTEXT_TOO_LARGE",
             }.get(measurement.system_outcome, measurement.system_outcome.upper())
+            if (_plateau_boundary_stopped and _terminal_result == "STALLED"
+                    and _done_terminal is None and done_sealed(measurement) is None
+                    and not locals().get("_discovery_terminal_fields")):
+                # This invocation stopped at the real plateau boundary, independently of replayed
+                # journal rows or another heuristic that can also report STALLED.
+                from kernel_plateau_stop import (
+                    terminal_reason as _plateau_terminal_reason,
+                )
+
+                if _plateau_reason := _plateau_terminal_reason(measurement, stopped_here=_plateau_boundary_stopped):
+                    _unit_terminal["reason_code"] = _plateau_reason
             _unit_check_receipt = getattr(measurement, "_unit_check_receipt", None)
             if _unit_check_receipt is not None:
                 _unit_terminal["check_receipt"] = _unit_check_receipt.to_json()

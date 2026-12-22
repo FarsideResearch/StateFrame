@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import best_checkpoint, outcomes, workcopy
+from .engine.kernel_plateau_stop import TERMINAL_REASON_CODE
 from .storage_gc import _fsync_directory
 
 
@@ -112,6 +113,8 @@ def pytest_inventory_preserved(
     before: Mapping[str, object],
     after: Mapping[str, object],
     required_files: object = (),
+    *,
+    reject_contradictory_final: bool = False,
 ) -> bool:
     """A passing check must still exercise failing originals as well as old passes."""
     baseline = before.get("required_test_report")
@@ -132,6 +135,11 @@ def pytest_inventory_preserved(
     ):
         return False
     if not isinstance(required_files, (list, tuple)):
+        return False
+    if reject_contradictory_final and any(
+        not isinstance(node, str) or not node or outcome not in ("passed", "skipped")
+        for node, outcome in final.items()
+    ):
         return False
     passed_paths = {
         node.partition("::")[0]
@@ -184,6 +192,7 @@ def incomplete_apply_refusal(
     selection_bound: bool,
     declared_check: bool = False,
     pytest_inventory: bool = False,
+    normal_plateau: bool = False,
 ) -> str | None:
     """Return why a stopped task cannot apply its independently checked capture."""
     terminal = summary.get("engine_terminal")
@@ -196,7 +205,19 @@ def incomplete_apply_refusal(
     watchdog_deadline_stop = (type(child_exit) is int and child_exit == 124
                               and runtime == "budget_stop"
                               and (status is None or status in outcomes.BUDGET_STOPS))
-    if not (watchdog_deadline_stop or (
+    # The host vouches only for a current, normal child exit with a matching new
+    # terminal receipt. A stalled status or a historical journal event is insufficient.
+    plateau_stop = (
+        normal_plateau is True
+        and runtime == "stalled"
+        and status == summary.get("engine_result") == "STALLED"
+        and terminal.get("reason_code") == TERMINAL_REASON_CODE
+        and type(child_exit) is int and child_exit == 0
+        and "engine_stop" not in summary
+        and summary.get("runner_kind") == "pytest"
+        and pytest_inventory is True
+    )
+    if not (watchdog_deadline_stop or plateau_stop or (
         isinstance(status, str)
         and type(child_exit) is int
         and child_exit == 0

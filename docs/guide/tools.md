@@ -91,6 +91,12 @@ tool surface; deletes, moves, shell, Git, web, custom tools, MCP tools, `skill_l
 parent-only. See
 [Subframes](subframes.md) for the contract, admission checks, wire-visible request behavior, and recovery rules.
 
+## Replacing a whole function or class
+
+Some runs let the agent replace a complete top-level function or class. Text inside string literals is treated as data. Lines that hold only spaces, and characters such as the Unicode line separator, are kept as the agent sent them. For example, a template that needs an indented blank line keeps it.
+
+See [known limitations](../../KNOWN_LIMITATIONS.md#replacing-whole-definitions) for nested classes and CRLF files.
+
 ## Choosing a unique replacement
 
 A literal replacement needs a single starting position. For example, `ana` occurs twice in `banana`, starting at the second and fourth characters. To change the last occurrence, supply enough surrounding text to identify it uniquely. The edit preview and the replacement use the same rule.

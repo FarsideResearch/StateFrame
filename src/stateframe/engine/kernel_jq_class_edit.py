@@ -167,7 +167,7 @@ def _literal_blank_line_indexes(source: str) -> set[int] | None:
                 continue
             # The opening line's head is code; every later line of the literal is its content.
             blank.update(index for index in range(first, min(token.end[0], len(lines)))
-                         if not lines[index].strip(" \t\f\r\n"))
+                         if lines[index].isspace())
     except (SyntaxError, tokenize.TokenError):
         # Invalid payloads keep legacy normalization; the AST parser owns refusal.
         return None
@@ -177,6 +177,8 @@ def _literal_blank_line_indexes(source: str) -> set[int] | None:
 def _dedent_source_preserving_literal_blank_lines(source: str) -> str:
     """Dedent a payload without erasing whitespace-only lines inside strings."""
     dedented = textwrap.dedent(source)
+    if dedented == source:
+        return source
     blank = _literal_blank_line_indexes(source)
     if not blank:
         return dedented
@@ -262,6 +264,9 @@ def _reindent(segment: str, column: int) -> str:
     replacement (or, harmlessly, an over-indented top-level one).
     """
     normalized = _dedent_source_preserving_literal_blank_lines(segment)
+    if column == 0:
+        # No indentation is needed. Only physical Python newlines are structural.
+        return normalized.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.splitlines()
     if not lines:
         return normalized
