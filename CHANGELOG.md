@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.48 (2026-12-22)
+
+- StateFrame can keep a generated Python check when a test runs an async helper with `asyncio.run` and the helper compares a public function's result with a literal. Previously, StateFrame could miss the assertion and drop the check before review.
+- The reviewer must confirm that the check agrees with the task. StateFrame reserves review capacity for the remaining checks and their possible repairs. The original check still has to run to establish a result.
+
 ## 0.12.47 (2026-12-21)
 
 - Repository search now shows how many files it skipped because they contain a NUL byte or invalid UTF-8. The count also appears on pages with matches.

@@ -54,6 +54,8 @@ The older `STATEFRAME_FRESH_EYES` option added one model call at the first compl
 
 ## Specification extraction and witness execution
 
+StateFrame recognizes a limited form of [generated async check](docs/guide/tools.md#generated-checks-with-async-helpers). It requires one test, a direct `asyncio.run` call and an unambiguous public function in a simple Python module. Custom test collection, competing imports, conditional calls and scheduled tasks can prevent recognition. If the reviewer is unavailable, lacks capacity or cannot confirm the assertion, StateFrame omits this additional check. A reviewer can still approve a mistaken expectation.
+
 The hosted profile sets `STATEFRAME_SPEC_OBLIGATIONS_MAX_TOKENS` to 16,000 for the first extraction request. A profile that omits this setting starts at 6,000. With `STATEFRAME_SPEC_EXTRACTION_GUARDS` enabled in the profile, a reply that reports using the entire output budget counts as cut even if the tool call appears complete. When there is room, extraction retries with a larger budget. If a cut still prevents a full answer, StateFrame can keep complete entries and mark extraction incomplete.
 
 A document that the task, top-level README and directly named documents never reference may be missed. The selector skips parent-directory references and uses a limited reading of the top-level `.gitignore`. It ignores negated patterns and nested ignore files. A path can therefore be omitted or included differently from Git. Selection limits can also leave out part or all of a file. The journal records selected files and a bounded list of omissions. A resumed run that has already extracted requirements reuses the saved text for the same task. Later document edits do not refresh those requirements.

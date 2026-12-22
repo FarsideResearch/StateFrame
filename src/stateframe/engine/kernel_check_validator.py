@@ -422,12 +422,12 @@ class CheckValidator:
             "completion_tokens_total": int(self._book["completion_tokens"]),
         }
 
-    def _ask(self, prompt: str) -> tuple[Answer | None, str, dict[str, object]]:
+    def _ask(self, prompt: str, *, reserved_calls: int = 0) -> tuple[Answer | None, str, dict[str, object]]:
         """One bounded side call. Returns (answer, outcome, meter); answer None means no verdict."""
         meter: dict[str, object] = {"prompt_bytes": len(prompt.encode("utf-8")),
                                     "max_tokens": self.config.max_tokens}
         with self._lock:
-            if self.calls_used >= self.config.max_calls:
+            if self.calls_used >= self.config.max_calls - reserved_calls:
                 return None, "skipped_budget", meter
             # Counted before sending, so an interrupted call is never repeated beyond the budget.
             self._book["calls"] = self.calls_used + 1
@@ -456,8 +456,12 @@ class CheckValidator:
 
     # -- public -----------------------------------------------------------------------------
 
-    def review(self, obligation_id: str, check_code: str, *, attempt: str = "original") -> Review:
+    def review(
+        self, obligation_id: str, check_code: str, *, attempt: str = "original", reserved_calls: int = 0,
+    ) -> Review:
         """Decide whether one host-written check is retired. Default and every doubt: live."""
+        if type(reserved_calls) is not int or reserved_calls < 0:
+            raise ValueError("reserved_calls must be a non-negative integer")
         check_sha = _sha256(check_code)
         base = {"id": obligation_id, "attempt": attempt, "spec_sha256": self._spec_sha,
                 "check_sha256": check_sha}
@@ -485,7 +489,7 @@ class CheckValidator:
             self._journal(VERDICT_EVENT, **base, outcome=review.outcome, cached=True, **self._cost_fields())
             return review
 
-        review, answered, extra = self._evaluate(check_code)
+        review, answered, extra = self._evaluate(check_code, reserved_calls=reserved_calls)
         self._journal(VERDICT_EVENT, **base, cached=False, outcome=review.outcome, **extra, **self._cost_fields())
         if answered and isinstance(cache, MutableMapping):
             # Only final answers are cached. A failed fact follow-up may be retried later.
@@ -503,9 +507,9 @@ class CheckValidator:
                           reason=_clip(review.reason, _JOURNAL_REASON_CHARS))
         return review
 
-    def _evaluate(self, check_code: str) -> tuple[Review, bool, dict[str, object]]:
+    def _evaluate(self, check_code: str, *, reserved_calls: int = 0) -> tuple[Review, bool, dict[str, object]]:
         prompt = build_prompt(self.spec_text, check_code)
-        answer, outcome, meter = self._ask(prompt)
+        answer, outcome, meter = self._ask(prompt, reserved_calls=reserved_calls)
         extra: dict[str, object] = {"calls": [meter]}
         if answer is None:
             return Review(retire=False, outcome=outcome), False, extra
@@ -514,7 +518,8 @@ class CheckValidator:
             extra["facts"] = facts
             if not facts or any(_facts.NOT_AVAILABLE in fact for fact in facts):
                 return Review(retire=False, outcome="facts_unavailable"), False, extra
-            second, second_outcome, second_meter = self._ask(build_prompt(self.spec_text, check_code, facts))
+            second, second_outcome, second_meter = self._ask(
+                build_prompt(self.spec_text, check_code, facts), reserved_calls=reserved_calls)
             extra["calls"].append(second_meter)
             if second is None:
                 return Review(retire=False, outcome=f"facts_{second_outcome}"), False, extra
@@ -523,6 +528,10 @@ class CheckValidator:
                      document_sentence=_clip(answer.document_sentence, _JOURNAL_QUOTE_CHARS),
                      check_line=_clip(answer.check_line, _JOURNAL_QUOTE_CHARS),
                      reason=_clip(answer.reason, _JOURNAL_REASON_CHARS))
+        # A second request for facts never receives an answer. Preserve the
+        # live check and cache policy, but do not record positive confirmation.
+        if answer.verdict == "consistent" and answer.facts_needed:
+            return Review(retire=False, outcome="facts_unresolved"), True, extra
         if answer.verdict != "contradicts":
             return Review(retire=False, outcome=str(answer.verdict)), True, extra
         if answer.facts_needed:

@@ -181,6 +181,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 StateFrame uses the [selected Python definition](docs/guide/running.md#reviewing-python-edits-and-empty-files) even if a code sample or another method contains identical text.
 
+The hosted profile can [recognize a generated Python assertion inside an async helper](docs/guide/tools.md#generated-checks-with-async-helpers) when the test runs the helper with `asyncio.run`. A reviewer checks the assertion against the task before StateFrame keeps it.
+
 An edit can turn the public checks green while a requested file is still missing. StateFrame keeps [permitted file creation available](docs/guide/running.md#finishing-a-batch-of-edits) so the agent can finish the change.
 
 If the agent mistypes the name of a test it just edited, it can [correct the selection](docs/guide/running.md#reading-test-summaries) and continue. StateFrame keeps the failed attempt visible.
