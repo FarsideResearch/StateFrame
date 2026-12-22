@@ -8,12 +8,13 @@ import json
 import os
 import re
 import shlex
+import stat
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .workcopy import IGNORE_DIRS
+from .workcopy import IGNORE_DIRS, frame_source_path_allowed
 
 
 class TestDiscoveryError(ValueError):
@@ -658,16 +659,152 @@ def _compileall_files(directory: Path, repo: Path) -> set[str]:
     return found
 
 
-def _bounded_compile_targets(repo: Path, sources: list[str]) -> list[str]:
+def _compile_operand(path: str) -> str:
+    # compileall parses leading '-' as an option; retain the same relative file.
+    return "./" + path if path.startswith("-") else path
+
+
+def _compile_group_argv(operands: Sequence[str], excluded: Sequence[str]) -> list[str]:
+    if not excluded:
+        return list(operands)
+    # compileall sees the neutralized directory spelling in each walked path.
+    pattern = "^(?:" + "|".join(re.escape(path) for path in excluded) + ")$"
+    return ["-x", pattern, *operands]
+
+
+@dataclass(frozen=True)
+class _CompileAllocation:
+    operands: tuple[str, ...]
+    excluded: tuple[str, ...]
+    # Operand lengths plus escaped exclusion lengths and one separator per
+    # exclusion. Regex and option overhead is charged once at the outer bound.
+    chars: int
+
+
+def _bounded_compile_allocation(repo: Path, wanted: set[str], head: Sequence[str]) -> list[str] | None:
+    """Find a feasible exact allocation when the fast greedy selection overflows.
+
+    Each subtree can use a directory with its exact exclusions, or a disjoint
+    union of its child selections. For each (exclusion count, operand count),
+    retain only the least character cost and drop dominated combinations. The
+    unchanged policy caps both dimensions; no enumeration of file subsets.
+    """
+    helper = check_argv_module()
+    max_count = helper.MAX_ARGV_ITEMS - len(head)
+    max_chars = helper.MAX_ARGV_BYTES - sum(map(len, head))
+    # "-x", "^(?:", ")$", less the unused final separator.
+    regex_overhead = len("-x") + len("^(?:") + len(")$") - 1
+    if max_count < 1 or max_chars < 1:
+        return None
+
+    def fits(exclusions: int, operands: int, chars: int) -> bool:
+        return (exclusions <= _MAX_COMPILE_EXCLUDES
+                and operands + (2 if exclusions else 0) <= max_count
+                and chars + (regex_overhead if exclusions else 0) <= max_chars)
+
+    def retain(states: dict[tuple[int, int], _CompileAllocation], plan: _CompileAllocation) -> None:
+        key = (len(plan.excluded), len(plan.operands))
+        previous = states.get(key)
+        if fits(*key, plan.chars) and (previous is None or plan.chars < previous.chars):
+            states[key] = plan
+
+    def prune(states: dict[tuple[int, int], _CompileAllocation]) -> dict[tuple[int, int], _CompileAllocation]:
+        # Prefix minima: a plan with no more exclusions, operands, or characters
+        # always dominates this plan in any subsequent independent subtree.
+        cheapest = [max_chars + 1] * (max_count + 1)
+        frontier = {}
+        for key, plan in sorted(states.items()):
+            count = key[1]
+            if cheapest[count] <= plan.chars:
+                continue
+            frontier[key] = plan
+            for index in range(count, max_count + 1):
+                if cheapest[index] <= plan.chars:
+                    break
+                cheapest[index] = plan.chars
+        return frontier
+
+    def combine(left: dict[tuple[int, int], _CompileAllocation],
+                right: dict[tuple[int, int], _CompileAllocation]) -> dict[tuple[int, int], _CompileAllocation]:
+        merged: dict[tuple[int, int], _CompileAllocation] = {}
+        for (left_e, left_n), first in left.items():
+            for (right_e, right_n), second in right.items():
+                key = (left_e + right_e, left_n + right_n)
+                chars = first.chars + second.chars
+                previous = merged.get(key)
+                if fits(*key, chars) and (previous is None or chars < previous.chars):
+                    merged[key] = _CompileAllocation(first.operands + second.operands,
+                                                     first.excluded + second.excluded, chars)
+        return prune(merged)
+
+    empty = {(0, 0): _CompileAllocation((), (), 0)}
+
+    def split(paths: set[str], parent: str) -> dict[str, set[str]]:
+        children: dict[str, set[str]] = {}
+        prefix = parent + "/" if parent else ""
+        for path in paths:
+            child = prefix + path[len(prefix):].split("/", 1)[0]
+            children.setdefault(child, set()).add(path)
+        return children
+
+    def visit(relative: str, desired: set[str], actual: set[str]) -> dict[tuple[int, int], _CompileAllocation]:
+        states: dict[tuple[int, int], _CompileAllocation] = {}
+        operand = _compile_operand(relative)
+        if relative in desired:
+            # A literal file is a complete leaf in the admitted desired set.
+            if desired == {relative}:
+                retain(states, _CompileAllocation((operand,), (), len(operand)))
+            return states
+        extras = actual - desired
+        if desired <= actual and len(extras) <= _MAX_COMPILE_EXCLUDES:
+            excluded = tuple(sorted(_compile_operand(path) for path in extras))
+            chars = len(operand) + sum(len(re.escape(path)) + 1 for path in excluded)
+            retain(states, _CompileAllocation((operand,), excluded, chars))
+            if not excluded:
+                # A clean directory has the shortest possible operand, with no
+                # exclusion overhead. No split below it can improve any bound.
+                return states
+        split_states = empty
+        actual_children = split(actual, relative)
+        for child, paths in sorted(split(desired, relative).items()):
+            split_states = combine(split_states, visit(child, paths, actual_children.get(child, set())))
+            if not split_states:
+                break
+        for plan in split_states.values():
+            retain(states, plan)
+        return prune(states)
+
+    states = empty
+    for child, paths in sorted(split(wanted, "").items()):
+        path = repo / child
+        actual = (_compileall_files(path, repo)
+                  if path.is_dir() and not path.is_symlink() and child != "__pycache__" else set())
+        states = combine(states, visit(child, paths, actual))
+        if not states:
+            return None
+    if not states:
+        return None
+    best = min(states.values(), key=lambda p: (len(p.operands) + (2 if p.excluded else 0),
+                                              p.chars + (regex_overhead if p.excluded else 0),
+                                              len(p.excluded), p.operands, p.excluded))
+    argv = _compile_group_argv(best.operands, best.excluded)
+    return argv if helper.fits([*head, *argv]) else None
+
+
+def _bounded_compile_targets(
+    repo: Path, sources: list[str], *,
+    head: Sequence[str] = ("python", "-m", "compileall", "-q"),
+) -> list[str]:
     """Keep the explicit file list when it fits; else the fewest exact directories plus files.
 
     A directory is passed only when compileall would compile exactly the files already in
     ``sources`` beneath it, so the verdict is unchanged. Otherwise fail closed.
     """
     helper = check_argv_module()
-    head = ["python", "-m", "compileall", "-q"]
-    if helper.fits(head + sources):
-        return sources
+    head = list(head)
+    operands = [_compile_operand(path) for path in sources]
+    if helper.fits(head + operands):
+        return operands
     wanted = set(sources)
     chosen: list[str] = []
     excluded: list[str] = []  # files under a chosen directory that compileall must skip (-x)
@@ -700,12 +837,169 @@ def _bounded_compile_targets(repo: Path, sources: list[str]) -> list[str]:
         covered |= _compileall_files(repo / item, repo) if (repo / item).is_dir() else {item}
     covered -= set(excluded)
     chosen.extend(sorted(wanted - covered))  # anything compileall's walk would miss stays explicit
-    if excluded:
-        pattern = "^(?:" + "|".join(re.escape(path) for path in excluded) + ")$"
-        chosen = ["-x", pattern, *chosen]
-    if not helper.fits(head + chosen):
+    chosen = [_compile_operand(path) for path in chosen]
+    chosen = _compile_group_argv(chosen, [_compile_operand(path) for path in excluded])
+    if helper.fits(head + chosen):
+        return chosen
+    alternative = _bounded_compile_allocation(repo, wanted, head)
+    if alternative is None:
         raise helper.unbounded_error(head + chosen)
-    return chosen
+    return alternative
+
+
+def _compile_exclusions(pattern: str) -> set[str] | None:
+    """Decode only the exact literal alternatives emitted by the compile grouper."""
+    if not pattern.startswith("^(?:") or not pattern.endswith(")$"):
+        return None
+    paths: list[str] = []
+    part: list[str] = []
+    escaped = False
+    for char in pattern[4:-2]:
+        if escaped:
+            part.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == "|":
+            paths.append("".join(part))
+            part.clear()
+        else:
+            part.append(char)
+    paths.append("".join(part))
+    if (escaped or not all(paths) or len(paths) > _MAX_COMPILE_EXCLUDES
+            or len(set(paths)) != len(paths)
+            or pattern != "^(?:" + "|".join(re.escape(path) for path in paths) + ")$"):
+        return None
+    for path in paths:
+        relative = path[2:] if path.startswith("./-") else path
+        if (not relative.endswith(".py") or "\x00" in relative
+                or path != _compile_operand(relative)
+                or any(part in {"", ".", ".."} for part in relative.split("/"))):
+            return None
+    return set(paths)
+
+
+def _grouped_snapshot_coverage(root: Path, targets: list[str]) -> set[str] | None:
+    """Evaluate generated literal operands on the captured tree, never arbitrary regexes."""
+    excluded: set[str] = set()
+    if targets[:1] == ["-x"]:
+        if len(targets) < 3 or (parsed := _compile_exclusions(targets[1])) is None:
+            return None
+        excluded = parsed
+        targets = targets[2:]
+    covered: set[str] = set()
+    directories: list[str] = []
+    for operand in targets:
+        relative = operand[2:] if operand.startswith("./-") else operand
+        if operand != _compile_operand(relative) or not frame_source_path_allowed(relative):
+            return None
+        target = root / relative
+        if target.resolve() != target:
+            return None
+        if target.is_dir():
+            directories.append(operand)
+            files = _compileall_files(target, root)
+        elif target.is_file() and relative.endswith(".py"):
+            files = {relative}
+        else:
+            return None
+        selected = {path for path in files if _compile_operand(path) not in excluded}
+        if covered & selected:
+            return None
+        covered |= selected
+    if any(not any(path.startswith(directory + "/") for directory in directories) for path in excluded):
+        return None
+    return covered
+
+
+def _prove_grouped_compile_selection(targets: list[str], original: list[str],
+                                     baseline_root: Path | None) -> bool:
+    """Prove exact automatic selection from the immutable baseline snapshot."""
+    if baseline_root is None:
+        return False
+    try:
+        baseline_root = baseline_root.resolve()
+        if not baseline_root.is_dir():
+            return False
+        sources = sorted(path for path in repository_paths(baseline_root)
+                         if path.endswith(".py") and not is_test_file(path))
+        if sources != original:
+            return False
+        try:
+            if _bounded_compile_targets(baseline_root, sources) == targets:
+                return True
+        except check_argv_module().CheckArgvUnbounded:
+            pass
+        # Discovery may have excluded files intentionally absent from the copy.
+        # Prove the previous literal selection on the immutable snapshot instead.
+        return _grouped_snapshot_coverage(baseline_root, targets) == set(original)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _current_compile_paths(root: Path, paths: list[str], current: Mapping[str, str]) -> list[str]:
+    """Compile only extant admitted files, including authorized additions and renames."""
+    root = root.resolve()
+    if not root.is_dir():
+        raise ValueError("automatic compile workspace is unavailable")
+    sources = []
+    for path in paths:
+        if "\x00" in path or not frame_source_path_allowed(path):
+            raise ValueError("automatic compile target is outside the admitted relative file set")
+        target = root / path
+        try:
+            if target.resolve() != target:
+                raise ValueError("automatic compile target is redirected")
+            try:
+                mode = target.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                mode = None
+        except (OSError, RuntimeError) as error:
+            raise ValueError("automatic compile target could not be resolved") from error
+        if path in current:
+            if mode is None or not stat.S_ISREG(mode):
+                raise ValueError("automatic compile target differs from the checked candidate file set")
+            sources.append(path)
+        elif mode is not None and not stat.S_ISDIR(mode):
+            raise ValueError("automatic compile target removal is not proven by the checked candidate")
+        # A removed file or a file replaced by a directory is no longer a file
+        # operand. Only its admitted current Python descendants can be grouped.
+    if not sources:
+        # Empty compileall operands would invoke its implicit broader selection.
+        raise ValueError("automatic Python build has no admitted current product files")
+    return sources
+
+
+def include_new_python(argv: list[str], source: str | None, baseline: Mapping[str, str],
+                       current: Mapping[str, str], root: Path, *,
+                       baseline_root: Path | None = None) -> list[str]:
+    """Rebind proven automatic Python build inputs to the final candidate only."""
+    if source != "build" or list(argv[1:4]) != ["-m", "compileall", "-q"]:
+        return argv
+    original = sorted(p for p in baseline if p.endswith(".py") and not is_test_file(p))
+    if not original:
+        raise ValueError("automatic Python build original selection is unavailable")
+    operands = [_compile_operand(path) for path in original]
+    grouped = list(argv[4:]) not in (original, operands)
+    if grouped and not _prove_grouped_compile_selection(list(argv[4:]), original, baseline_root):
+        raise ValueError("automatic Python build original grouping could not be verified")
+    extra = sorted(path for path in current if path not in baseline
+                   and path.endswith(".py") and not is_test_file(path))
+    sources = _current_compile_paths(root, [*original, *extra], current)
+    helper = check_argv_module()
+    head = argv[:4]
+    if not grouped:
+        extended = [*head, *(_compile_operand(path) for path in sources)]
+        if helper.fits(extended):
+            return argv if extended == argv else extended
+    # Both an expanded literal list and a proven initial grouping need a fresh
+    # exact coverage check against the actual candidate. Use the real interpreter
+    # for every argument-bound decision, including any rebuilt exclusion pattern.
+    targets = _bounded_compile_targets(root, sources, head=head)
+    extended = [*head, *targets]
+    if not helper.fits(extended):
+        raise helper.unbounded_error(extended)
+    return argv if extended == argv else extended
 
 
 def discover_check(

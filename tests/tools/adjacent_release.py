@@ -1,12 +1,12 @@
-"""Exact adjacent source used by the 0.12.48 release comparisons."""
+"""Exact adjacent source used by the 0.12.49 release comparisons."""
 
 import json
 from pathlib import Path
 
 from _hero_profile import drop_retired_switches
 
-# Verified signed public StateFrame 0.12.47 merge.
-ADJACENT_RELEASE = "ffea523b230b35e16d1e5c1b5401aa056deb32d5"
+# Verified signed public StateFrame 0.12.48 merge.
+ADJACENT_RELEASE = "03991b403779e79f1245272185ef3c0969a8d69e"
 
 PROFILE_PATH = Path("src/stateframe/profiles/r2hc3.json")
 SWITCH_REGISTRY = Path("src/stateframe/engine/switch-registry.json")

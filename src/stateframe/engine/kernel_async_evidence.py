@@ -23,10 +23,20 @@ else:
 
 
 def _plain_utf8(source: str) -> bool:
-    # The validator and API reader see UTF-8 text. Reject explicit codec directives
-    # before parsing bytes, including a second-line cookie after a shebang.
+    if source.startswith("\ufeff"):
+        return False
+    # A Python encoding declaration must be a comment on line one or two.
+    # After the first line of code, even a standalone comment is ordinary text.
     header = source.replace("\r\n", "\n").replace("\r", "\n").split("\n", 2)[:2]
-    return not source.startswith("\ufeff") and all("coding:" not in line and "coding=" not in line for line in header)
+    for line in header:
+        line = line.lstrip(" \t\f")
+        if not line:
+            continue
+        if not line.startswith("#"):
+            break
+        if "coding:" in line or "coding=" in line:
+            return False
+    return True
 
 
 def _plain(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

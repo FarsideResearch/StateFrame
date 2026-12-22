@@ -179,6 +179,8 @@ Add `--instructions` to `run` or `chat` to give the agent your repository's own 
 
 ## Closing requirement check
 
+When StateFrame selects [Python compilation](docs/guide/tools.md#automatic-python-build-checks), it checks the final set of eligible source files. A syntax error in a module created during the run can now stop the change from being applied.
+
 StateFrame uses the [selected Python definition](docs/guide/running.md#reviewing-python-edits-and-empty-files) even if a code sample or another method contains identical text.
 
 The hosted profile can [recognize a generated Python assertion inside an async helper](docs/guide/tools.md#generated-checks-with-async-helpers) when the test runs the helper with `asyncio.run`. A reviewer checks the assertion against the task before StateFrame keeps it.

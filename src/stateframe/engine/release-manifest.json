@@ -103,7 +103,7 @@
   "kernel_anchor_recovery.py": "7e28daac442a96db1c767ebdfdf0e886af96c74b0af452024263bf30c7973ec5",
   "kernel_answer_reserve.py": "3345dacafc2993764d928428ce2d8037091bc5dafba1d594bbd38949fd148637",
   "kernel_arbitrary_repo_agent.py": "564efeb03a5a99b8f0819a7164f9f51b54bc82932ec54e03a96cba4920101f44",
-  "kernel_async_evidence.py": "7a4e76e112677e01e8d1f067de5a5bf1d4e2d1527408b07d075fb399321bfa6f",
+  "kernel_async_evidence.py": "cfddc1971379f20c58994ded99e8beac59c6d0d879c50c3e67eadadc0045a2ec",
   "kernel_authored_check.py": "21196efb2bd4bdc58bf7e2ae12398cf9179884e3c9590052250b67c2589668df",
   "kernel_authored_check_context.py": "c5fc343c103ee8ae5f66402213048d803ad1f823b445bf05d8fa429bd5e0a1af",
   "kernel_authored_check_lifecycle.py": "25ea1e37c44c65012fe4cb16bfb0608227b3d1b3482a3e1b0b4a7ce5f7687f53",
