@@ -27,7 +27,15 @@ A run can fix an import, make a second edit that breaks a calculation, then run 
 
 This comparison applies to the default pytest command when all original tests are protected and the ordered check paths match the pinned files. A custom command, changed selection, incomplete run, skipped case or fixture error leaves the existing fallback in place. Scoring can run extra local checks within the remaining time budget. It does not request another model response.
 
+## Automatic Python build checks
+
+When StateFrame finds Python packaging metadata and source files but no runnable pytest tests, it can select `python -m compileall`. Suppose a run starts with `app.py` and moves a function into a new `labels.py`. The final build checks both modules. If the run renames `app.py`, the build checks the new path.
+
+For a long list, StateFrame can combine files into directory arguments and exclude unrelated files. It must verify the exact selection before using a grouped command. If there is no safe selection within the command limits, the build cannot confirm the change. A command you supply keeps its original scope.
+
 ## Generated checks with async helpers
+
+A parameter such as `encoding="utf-8"` in a function signature is ordinary code. The reader also allows that text in a docstring or after code on the same line. It still skips a source encoding declaration at the top of either file.
 
 A generated test can run a small coroutine to check a public function. For example, if the task requires `normalize` to return uppercase text, the test might contain this assertion.
 

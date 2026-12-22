@@ -96,6 +96,35 @@ class AsyncEvidence(unittest.TestCase):
                 self.assertIsNone(self.recover("```python\n" + header + check + "```"))
                 self.assertIsNone(self.recover(check, root=self.fresh(header + PRODUCT)))
 
+    def test_encoding_text_in_product_code_is_not_a_directive(self) -> None:
+        for source in (
+            PRODUCT.replace("key: str", "key: str, encoding: str = 'utf-8'"),
+            PRODUCT.replace("key: str", "key: str, encoding='utf-8'"),
+            "\n" + PRODUCT.replace("key: str", "key: str, encoding='utf-8'"),
+            '"""Display encoding: utf-8."""\n' + PRODUCT,
+            '"""Use encoding="utf-8" for export."""\n' + PRODUCT,
+            PRODUCT.replace("-> str:", "-> str:  # display encoding: utf-8"),
+            PRODUCT.replace("    return", "    # encoding: utf-8\n    return", 1),
+        ):
+            with self.subTest(source=source):
+                root = self.fresh(source)
+                api = witness._public_api_signatures(root)
+                self.assertEqual(recover_async_witness(NESTED, "O1", root=root, api=api), NESTED)
+
+    def test_comments_after_code_cannot_declare_an_encoding(self) -> None:
+        for check in (
+            NESTED.replace("import asyncio", "import asyncio  # encoding: utf-8"),
+            NESTED.replace("import asyncio", "import asyncio  # open with encoding='utf-8'"),
+            NESTED.replace("import asyncio", "import asyncio\n# encoding: utf-8"),
+            NESTED.replace("label, lookup", "label, lookup  # encoding: utf-8"),
+        ):
+            with self.subTest(check=check):
+                self.assertEqual(self.recover(check), check)
+        for header in ("# encoding: utf-8\n", "# note\n\t# coding=utf-8\n", "# coding:\n"):
+            with self.subTest(header=header):
+                self.assertIsNone(self.recover(header + NESTED))
+                self.assertIsNone(self.recover(NESTED, root=self.fresh(header + PRODUCT)))
+
     def test_src_layout_and_packaging_metadata(self) -> None:
         src = self.root / "src"
         src.mkdir()

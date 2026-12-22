@@ -25,6 +25,8 @@ stateframe chat --profile r2hc3 --repo path/to/your-repo
 
 The server-visible action list grows as actions first appear, but each step still controls which actions can run. To restore per-step lists, set `STATEFRAME_STABLE_TOOL_HEAD=off` in the shell before starting StateFrame.
 
+If StateFrame automatically selects `compileall`, the final build checks new Python modules too. Supply your own test command when you need to verify behavior. That command controls which files it checks.
+
 When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it.
 
 Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. Stop a run with Ctrl-C.

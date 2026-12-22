@@ -35,7 +35,8 @@ from . import (_STARTUP_SPEC_KEY, _STARTUP_SWITCH, _startup_optimization_enabled
                cache_metrics, outer_checks, outcomes, preflight, profiles, routes,
                storage_gc, test_interpreter, workcopy)
 from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discover_check,
-                            lock_initial_failing_tests, original_test_paths, parse_command,
+                            include_new_python, lock_initial_failing_tests, original_test_paths,
+                            parse_command,
                             validate_patterns)
 from .engine.kernel_original_tests import (ORIGINAL_TESTS_CHANGED, changed_capture_tests,
                                           original_test_refusal)
@@ -7276,7 +7277,13 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         except (RunError, workcopy.WorkCopyError, OSError, ValueError) as error:
             candidate_error = str(error)
         candidate_file_digests = {} if options.in_place or task_scope else None
-        digest = (candidate_digest(work.copy, file_digests=candidate_file_digests)
+        # The initial compileall file list predates files created during the run.
+        auto_compile = (options.check_source == "build" and test_cmd is not None
+                        and test_cmd.startswith("python -m compileall -q "))
+        check_files = candidate_file_digests
+        if auto_compile and check_files is None:
+            check_files = {}
+        digest = (candidate_digest(work.copy, file_digests=check_files)
                   if candidate is not None and not candidate_error else None)
         if digest and candidate_file_digests is not None:
             promotion_changes = _promotion_changes_for_summary(
@@ -7295,7 +7302,17 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             after = _check_not_started(test_cmd, check_deadline + DELIVERY_RECORD_MARGIN_S - check_started)
         elif check_due:
             try:
-                after = run_test_cmd(bound_command, work.copy,
+                final_command = bound_command
+                if auto_compile and check_files is not None and bound_command:
+                    raw_argv = shlex.split(bound_command)
+                    try:
+                        expanded = include_new_python(raw_argv, options.check_source, work.baseline,
+                                                      check_files, work.copy, baseline_root=work.snapshot)
+                    except ValueError as error:
+                        raise RunError(str(error)) from error
+                    if expanded != raw_argv:
+                        final_command = shlex.join(expanded)
+                after = run_test_cmd(final_command, work.copy,
                                      test_env=options.test_env, python=_tests_python(options),
                                      pytest_plugins=options.pytest_plugins, deadline=check_deadline,
                                      check_settings=check_settings, test_python=_outer_test_python(options),

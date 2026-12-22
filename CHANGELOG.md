@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.49 (2026-12-22)
+
+- When StateFrame chooses Python compilation as the build check, the final check now includes new and renamed Python source files. Previously an invalid new module could go unchecked because the command listed only files from the start of the run.
+- StateFrame can keep a generated async check when a function parameter, docstring or comment after code contains text such as `encoding="utf-8"`. It still skips files with an encoding declaration or byte order mark on this path.
+
 ## 0.12.48 (2026-12-22)
 
 - StateFrame can keep a generated Python check when a test runs an async helper with `asyncio.run` and the helper compares a public function's result with a literal. Previously, StateFrame could miss the assertion and drop the check before review.

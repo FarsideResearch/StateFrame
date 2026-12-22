@@ -1,5 +1,7 @@
 # Known limitations
 
+The automatic Python build checks syntax. It cannot establish that imports resolve or that the program behaves correctly. Only the final build accounts for the complete set of new Python files. Earlier feedback can still reflect the initial selection. If StateFrame cannot fit the exact file selection within its command limits, it reports a check problem. An explicit command keeps the file selection you gave it.
+
 The next request can still contain a partial shell reply. StateFrame can keep a complete foreground file summary only when it matches the saved command and numeric exit status and fits the request limits. A timeout or a missing record can leave the summary incomplete. Check the workspace changes before repeating the command.
 
 On a task without a configured check, the automatic acceptance checklist holds 64 entries. One instruction may need several entries. If a required check is left out, review the saved files and the first omitted check before applying changes. A successful syntax check alone cannot establish full coverage.
@@ -53,6 +55,8 @@ On older builds that still offer `STATEFRAME_BOUNDED_EDITS`, leave it off. Pairi
 The older `STATEFRAME_FRESH_EYES` option added one model call at the first completion attempt and could defer that attempt once based on the request and visible work. Neither experiment showed an overall improvement, and both have been removed from the current code. The separate `STATEFRAME_DONE_DEFERRAL` gate still blocks completion while a generated product check fails on the current tree.
 
 ## Specification extraction and witness execution
+
+The generated async check reader skips an explicit source encoding declaration, a byte order mark or an ambiguous encoding comment at the start of a file. Ordinary uses of `encoding` in code and docstrings are allowed.
 
 StateFrame recognizes a limited form of [generated async check](docs/guide/tools.md#generated-checks-with-async-helpers). It requires one test, a direct `asyncio.run` call and an unambiguous public function in a simple Python module. Custom test collection, competing imports, conditional calls and scheduled tasks can prevent recognition. If the reviewer is unavailable, lacks capacity or cannot confirm the assertion, StateFrame omits this additional check. A reviewer can still approve a mistaken expectation.
 
