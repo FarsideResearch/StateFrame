@@ -1,5 +1,7 @@
 | test | old pin | new behavior | why |
 |---|---|---|---|
+| Parallel and recovery switch-off requests | The comparison used the signed 0.12.46 release. | Pin 0.12.47 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |
+| Generated Python assertions | The ordinary reader missed assertions inside an executed coroutine. | Check executed and discarded helpers, import resolution, review outcomes, ordinary repairs and remaining capacity across waves. | Preserve valid checks while rejecting unsupported or unconfirmed additions. |
 | Parallel and recovery switch-off requests | The comparison used the signed 0.12.45 release. | Pin 0.12.46 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |
 | Search coverage | The reference page omitted the number of excluded files. A partial search check looked for the separator in the former caller. | Include the independently counted exclusions and check the rendered separator for complete and partial results. | Preserve the exact output comparison and verify that incomplete searches cannot assert absence. |
 | Parallel and recovery switch-off requests | The comparison used the signed 0.12.44 release. | Pin 0.12.45 and compare three parallel and seven recovery requests to that release. | Keep the comparison tied to the immediate predecessor. |

@@ -1780,6 +1780,31 @@ class _AuthorResult:
     retry: Callable[[], bool] | None = None
 
 
+def _review_async_recovery(
+    response: object, obligation_id: str, *, root: Path, api: str, validator: object,
+    remaining_ids: int,
+) -> str | None:
+    """An otherwise missing check needs affirmative review using only spare capacity."""
+    # Each later obligation can need an original and a replacement, both with
+    # one fact follow-up. This check can use only its original and follow-up.
+    if validator is None or type(remaining_ids) is not int or remaining_ids < 0:
+        return None
+    if __package__:
+        from .kernel_async_evidence import recover_async_witness
+    else:
+        from kernel_async_evidence import recover_async_witness
+
+    try:
+        source = recover_async_witness(response, obligation_id, root=root, api=api)
+        if source is not None:
+            review = validator.review(obligation_id, source, attempt="original", reserved_calls=4 * remaining_ids)
+            if review.retire is False and review.outcome == "consistent":
+                return source
+    except Exception as error:  # noqa: BLE001 - optional recovery cannot interrupt ordinary authoring
+        _LOGGER.debug("async witness recovery unavailable", extra={"error_type": type(error).__name__})
+    return None
+
+
 def author_witnesses(
     obligations: Sequence[object],
     *,
@@ -1791,6 +1816,7 @@ def author_witnesses(
     journal: object,
     api_signatures: str | None = None,
     validator: object | None = None,
+    pending_obligations: int = 0,
 ) -> dict[str, str]:
     """Batch ready witnesses by clause and persist one immutable file per obligation.
 
@@ -1964,7 +1990,9 @@ def author_witnesses(
                                if responses[key].retry is not None]
                     number += 1
 
+    remaining_ids = pending_obligations + sum(len(batch[0]) for batch in prepared.values())
     for group_key, (jobs, _prompt, _max_tokens) in prepared.items():
+        remaining_ids -= len(jobs)
         result = responses[group_key]
         if result.error_type is not None:
             _LOGGER.debug("blind witness author call failed", extra={"error_type": result.error_type})
@@ -1987,13 +2015,20 @@ def author_witnesses(
                            dropped_count=len(obligation_ids) - len(sources), trigger=missing_reason)
         for obligation_id, record, target_rel, target in jobs:
             source = sources.get(obligation_id)
+            recovered = False
+            if (source is None and len(jobs) == 1 and finish_reason != "length"
+                    and response_text is not None and "async" in response_text):
+                source = _review_async_recovery(
+                    response, obligation_id, root=root, api=api, validator=validator,
+                    remaining_ids=remaining_ids)
+                recovered = source is not None
             if source is None:
                 _missing(journal, obligation_id, missing_reason)
                 _check_validator.record_structural_fault(
                     getattr(journal, "emit", None), obligation_id, missing_reason)
                 continue
             original_source = source
-            if validator is not None:
+            if validator is not None and not recovered:
                 source = _validated_witness_source(
                     validator, obligation_id, record, source, spec_text=spec_text, root=root,
                     api=api, call=call, window=window, cap=cap, journal=journal)
@@ -2257,6 +2292,7 @@ def author_witness_wave(
                     selected_obligations, spec_text=spec_text, repo_root=root, call=call,
                     window=window, cap=cap, journal=journal,
                     api_signatures=str(schedule["api_signatures"]), validator=validator,
+                    pending_obligations=sum(len(_schedule_group_ids(group)) for group in groups[stop:]),
                 )
             except Exception as error:
                 error_type = type(error).__name__

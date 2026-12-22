@@ -25,6 +25,8 @@ stateframe chat --profile r2hc3 --repo path/to/your-repo
 
 The server-visible action list grows as actions first appear, but each step still controls which actions can run. To restore per-step lists, set `STATEFRAME_STABLE_TOOL_HEAD=off` in the shell before starting StateFrame.
 
+When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it.
+
 Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. Stop a run with Ctrl-C.
 
 With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.

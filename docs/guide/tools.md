@@ -27,6 +27,24 @@ A run can fix an import, make a second edit that breaks a calculation, then run 
 
 This comparison applies to the default pytest command when all original tests are protected and the ordered check paths match the pinned files. A custom command, changed selection, incomplete run, skipped case or fixture error leaves the existing fallback in place. Scoring can run extra local checks within the remaining time budget. It does not request another model response.
 
+## Generated checks with async helpers
+
+A generated test can run a small coroutine to check a public function. For example, if the task requires `normalize` to return uppercase text, the test might contain this assertion.
+
+```python
+import asyncio
+from labels import normalize
+
+def test_normalize():
+    async def check():
+        assert await normalize("blue") == "BLUE"
+    asyncio.run(check())
+```
+
+StateFrame checks that the test calls the helper and that the comparison uses the function's result. Calling `check()` alone would create a coroutine without running the assertion.
+
+When the ordinary check reader misses this pattern, StateFrame asks the existing reviewer to compare the test with the task. A follow-up question can use one more review call. Both calls leave room for the remaining checks and their possible replacements. Approval keeps the original test intact. Read its execution result to see whether the product met the requirement.
+
 ## Reading pytest results
 
 Suppose pytest reports `FAILED test_cart.py::test_total[gift card-usd] - assert 3 == 2`. The failure detail now keeps the full example ID. Use the entire ID as one test target. If you rerun it in a shell, quote it so the space and brackets reach pytest unchanged.
