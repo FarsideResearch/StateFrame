@@ -28,6 +28,12 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised",
+     "linux"),
+    ("tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised",
+     "linux"),
+    ("tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file",
+     "linux"),
     ("tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice",
      "all"),
     ("tests/test_shell_late_writer_parity.py::test_late_write_meets_the_multi_read_outcome",
@@ -318,6 +324,12 @@ EXPECTED_OPTIONAL_DEPENDENCIES = (
 )
 
 _PLATFORM_REASONS = {
+    "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised":
+        "the full request test has not run on macOS yet",
+    "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised":
+        "the full request test has not run on macOS yet",
+    "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file":
+        "the full request test has not run on macOS yet",
     "tests/test_green_partial_done_continues_on_same_candidate.py::test_off_wire_parity_with_baseline_including_resume":
         "scripted CLI requires Linux abstract Unix sockets",
     "tests/test_honest_submit_visible_gate.py::test_no_designated_case_wire_parity":
@@ -355,6 +367,12 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised":
+        "assert full >= FULL_STATES * len(seeds)",
+    "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised":
+        "assert not report",
+    "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file":
+        "assert set(promised(facts)) <= whole_files(body, facts.files)",
     "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice":
         'assert result == original.replace("= 0", "= 1")',
     "tests/test_shell_late_writer_parity.py::test_late_write_meets_the_multi_read_outcome":
@@ -730,6 +748,30 @@ REPLAY_CASE_IDS = (
 
 
 PARAMETERIZED_ITEM_SUFFIXES = {
+    "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised": (
+        "0", "1", "2", "3"),
+    "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised": (
+        "a read larger than the request", "a small edit after such a read", "a small change, then a large page",
+        "a small named file beside two skills", "a small named file where the skill just fits",
+        "a small named file after a larger one", "a large named file beside a large read",
+        "a skill beside a large changed file", "a skill in the request after the choice",
+        "a skill beside a large check file", "unnamed small files cost the skill, in a draft of the fix",
+        "unnamed small files cost the skill beside a large check file",
+        "unnamed small files cost a large skill beside a long read",
+        "unnamed small files cost the skill beside a long task",
+        "unnamed small files cost the skill beside a longer read",
+        "files kept from request 1 cost the skill in request 3",
+        "files kept from request 1 cost two skills in request 2", "0.12.52 refused the first request",
+        "a changed file among 46 was neither shown nor listed",
+        "a small named file was only listed beside two skills, with a tokenizer",
+        "a small named file was only listed beside one skill",
+        "an output that shares the room with 46 small files keeps just 2,000 bytes", "large read", "long output",
+        "large read with a skill", "named file near the bound", "named file of 7,900 where the skill just fits",
+        "named file of 1,000 where the skill just fits", "small files after a larger one, read of 72,000",
+        "small files after a larger one, read of 73,500", "large check file", "edit after a large read"),
+    "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file": (
+        "a small named file beside two skills", "a small named file where the skill just fits",
+        "named file of 7,900 where the skill just fits", "named file of 1,000 where the skill just fits"),
     "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice": (
         "frame_integrity", "hosted", "jq_finish", "legacy_class"),
     "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases":

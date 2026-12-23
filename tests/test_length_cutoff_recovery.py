@@ -366,9 +366,11 @@ def test_recorded_cutoffs_reach_the_next_provider_wire(tmp_path, monkeypatch, ca
     original, first_recovery, second_recovery = map(json.loads, sent)
     output_ceiling = saved_request["max_tokens"]
     assert output_ceiling == second_saved_request["max_tokens"]
-    assert 0 < original["max_tokens"] <= output_ceiling
-    assert 0 < first_recovery["max_tokens"] <= output_ceiling
-    assert 0 < second_recovery["max_tokens"] <= output_ceiling
+    # Fitting may lower the cap for a larger live frame, but never below the 16,000-token
+    # reply room the engine reserves: a tiny cap would cut every recovery reply again.
+    assert 16_000 <= original["max_tokens"] <= output_ceiling
+    assert 16_000 <= first_recovery["max_tokens"] <= output_ceiling
+    assert 16_000 <= second_recovery["max_tokens"] <= output_ceiling
     for sequence, raw in enumerate(sent, start=2):
         assert raw == (run / "wire" / f"{sequence:04d}.request.json").read_bytes()
     for request, sequence in ((first_recovery, 5), (second_recovery, 6)):

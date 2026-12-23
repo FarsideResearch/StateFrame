@@ -3927,6 +3927,103 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert result == original.replace(\"= 0\", \"= 1\")"
+    },
+    {
+      "scenario_id": "test_full_request_choice_test_a_full_request_keeps_what_was_promised",
+      "nodeid": "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised",
+      "item_nodeids": [
+        "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised[0]",
+        "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised[1]",
+        "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised[2]",
+        "tests/test_full_request_choice.py::test_a_full_request_keeps_what_was_promised[3]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "the full request test has not run on macOS yet"
+        }
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert full >= FULL_STATES * len(seeds)"
+    },
+    {
+      "scenario_id": "test_full_request_choice_test_a_known_full_request_keeps_what_was_promised",
+      "nodeid": "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised",
+      "item_nodeids": [
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a read larger than the request]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small edit after such a read]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small change, then a large page]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small named file beside two skills]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small named file where the skill just fits]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small named file after a larger one]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a large named file beside a large read]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a skill beside a large changed file]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a skill in the request after the choice]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a skill beside a large check file]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[unnamed small files cost the skill, in a draft of the fix]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[unnamed small files cost the skill beside a large check file]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[unnamed small files cost a large skill beside a long read]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[unnamed small files cost the skill beside a long task]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[unnamed small files cost the skill beside a longer read]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[files kept from request 1 cost the skill in request 3]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[files kept from request 1 cost two skills in request 2]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[0.12.52 refused the first request]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a changed file among 46 was neither shown nor listed]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small named file was only listed beside two skills, with a tokenizer]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[a small named file was only listed beside one skill]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[an output that shares the room with 46 small files keeps just 2,000 bytes]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[large read]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[long output]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[large read with a skill]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[named file near the bound]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[named file of 7,900 where the skill just fits]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[named file of 1,000 where the skill just fits]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[small files after a larger one, read of 72,000]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[small files after a larger one, read of 73,500]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[large check file]",
+        "tests/test_full_request_choice.py::test_a_known_full_request_keeps_what_was_promised[edit after a large read]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "the full request test has not run on macOS yet"
+        }
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert not report"
+    },
+    {
+      "scenario_id": "test_full_request_choice_test_a_skill_that_just_fits_stays_whole_beside_a_small_file",
+      "nodeid": "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file",
+      "item_nodeids": [
+        "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file[a small named file beside two skills]",
+        "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file[a small named file where the skill just fits]",
+        "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file[named file of 7,900 where the skill just fits]",
+        "tests/test_full_request_choice.py::test_a_skill_that_just_fits_stays_whole_beside_a_small_file[named file of 1,000 where the skill just fits]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": {
+          "disposition": "NA_PLATFORM",
+          "platform": "linux",
+          "reason": "the full request test has not run on macOS yet"
+        }
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert set(promised(facts)) <= whole_files(body, facts.files)"
     }
   ],
   "optional_dependencies": [
