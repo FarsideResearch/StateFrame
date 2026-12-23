@@ -33,6 +33,7 @@ from test_r200_f060_read_only_view import (
 from tools.adjacent_release import ADJACENT_RELEASE, write_shared_profile
 from tools.front_door_notice import expected_current_request
 from tools.pinned_tree import pinned_tree
+from tools.stale_notice import notices_left_out, without_stale_notice
 
 from stateframe import profiles
 from stateframe.scripted_endpoint import Script, serve
@@ -420,10 +421,12 @@ def test_disabled_cli_startup_module_set_with_release_profile(
     frozen09 = pinned_tree(_STARTUP_09_RELEASE, tmp_path_factory)
     frozen10 = pinned_tree(_STARTUP_10_RELEASE, tmp_path_factory)
     adjacent = pinned_tree(ADJACENT_RELEASE, tmp_path_factory)
+    # The current tree no longer calls a passing result for the current files stale.
+    truthful = without_stale_notice(adjacent, tmp_path / "adjacent-truthful-tree")
     inventories = {}
     wires = {}
     for name, tree in (("release", release_tree), ("frozen-09", frozen09), ("frozen-10", frozen10),
-                       ("adjacent", adjacent), ("current", ROOT)):
+                       ("adjacent", adjacent), ("truthful", truthful), ("current", ROOT)):
         inventories[name], wires[name] = _startup_inventory(
             tree, name, mode, None, release_tree, scripted_startup, startup_script, tmp_path,
         )
@@ -436,7 +439,8 @@ def test_disabled_cli_startup_module_set_with_release_profile(
     _assert_wire_equal(projected, wires["frozen-09"], step="release profile signed .8/frozen .9 startup")
     _assert_wire_equal(wires["frozen-09"], wires["frozen-10"], step="release profile frozen .9/frozen .10 startup")
     _assert_wire_equal(wires["frozen-10"], wires["adjacent"], step="release profile frozen .10/signed adjacent startup")
-    _assert_wire_equal(wires["adjacent"], wires["current"], step="release profile signed adjacent/current startup")
+    assert notices_left_out(truthful) and wires["truthful"] != wires["adjacent"]
+    _assert_wire_equal(wires["truthful"], wires["current"], step="release profile signed adjacent/current startup")
 
 
 def test_release_profile_notice_projection_keeps_receipt_and_tail_bytes():
@@ -603,7 +607,9 @@ def test_disabled_qualification_and_receipts_match_release(release_tree, scripte
         # limit, so the digest is aligned at the pre-fit limit on both sides.
         return run, qualification_records(run, allocations, require_prefit_limit=False)
 
-    run, release = capture(release_tree, "release", stable_tool_head="on", final_cache_layout="on")
+    released = without_stale_notice(release_tree, tmp_path / "released-tree")
+    run, release = capture(released, "release", stable_tool_head="on", final_cache_layout="on")
+    assert notices_left_out(released), "the released engine no longer writes the stale notice here"
     release_run = tmp_path / "release"
     run.rename(release_run)
     current_run, current = capture(ROOT, "current", stable_tool_head="on", final_cache_layout="on")

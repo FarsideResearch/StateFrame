@@ -132,6 +132,9 @@ def test_legacy_task_row_request_digest_is_unchanged():
     )
     body = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     target_row = build_row(MemoryWork(), target="src/file.py", **options)
+    # The named file is the one new field; everything else in the row is as before.
+    assert target_row.pop("named_target_path") == "src/file.py"
+    assert "named_target_path" not in row
     target_body = json.dumps(
         target_row, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode()

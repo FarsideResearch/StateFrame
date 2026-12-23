@@ -708,6 +708,9 @@ def build_row(work: WorkCopy, *, task: str, checks: list[str] | None = None,
         "test_src_public": True,
         "_skip_db": True,
     }
+    if target:
+        # Only for choosing what a request shows. "target_path" would declare an output the run may edit.
+        row["named_target_path"] = target
     if named:
         row["task_file_scope"] = list(named)
     if protect_tests != "all":
@@ -819,6 +822,8 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         "new_file_roots": new_roots, "entry": {"fn": "", "path": entry},
         "path": entry, "rel": entry, "fn": "", "_skip_db": True,
     }
+    if selected_target:
+        row["named_target_path"] = selected_target
     if named:
         row["task_file_scope"] = list(named)
     if protect_tests != "all":

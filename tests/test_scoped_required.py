@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_turn_rebuild_fresh_allocation import _run_live_turn
 
 from stateframe.workcopy import create
+from _separate_runs import separate_runs  # noqa: F401
 
 CONTEXT = 65_536
 BIG = 70_000
@@ -357,8 +360,6 @@ def test_huge_files_are_skipped_with_a_note_never_required(odd_run):
 
 
 def _windows(tmp_path, monkeypatch, *, mode):
-    from types import SimpleNamespace
-
     from kernel_working_set_windows import whole_task_windows
 
     monkeypatch.setenv("STATEFRAME_SCOPED_REQUIRED", mode)
@@ -469,8 +470,6 @@ class _Journal:
 
 
 def _world(limit, count=6):
-    from types import SimpleNamespace
-
     slots = [_slot("tests/test_core.py", "from pkg.core import run\n", 1)]
     slots += [_slot(f"pkg/{name}.py", "x = 1\n" * 100, number + 2)
               for number, name in enumerate(["core", *[f"m{i}" for i in range(count)]])]
@@ -508,7 +507,7 @@ def test_narrow_keeps_the_ranked_subset_and_journals_it_once():
     event, = capture.journal.events
     assert event["kind"] == "scoped_required_selected"
     assert event["admitted"][0] == "pkg/core.py" and event["paged"] == []
-    assert "[Scoped source index]" in narrowed.public_check_output
+    assert "[Scoped source index]" in narrowed.source_index
     # the same selection is not journaled again
     from kernel_scoped_required import emit_selected, fits_selection
 
@@ -540,15 +539,159 @@ def test_memo_replays_the_selection_before_any_block():
     assert apply_memo(untouched_runtime, snap) is snap
 
 
-def test_narrow_fails_closed_with_an_event_when_the_checks_alone_do_not_fit():
+def test_narrow_lists_every_file_when_not_even_the_checks_fit():
     snap, trial, fresh = _world(limit=5)
     runtime, capture = fresh()
 
-    assert _narrow(snap, trial, runtime, capture) is None
+    narrowed, (result, _dropped, _suffix) = _narrow(snap, trial, runtime, capture)
+
+    assert result == "ok" and narrowed.sources == ()
+    event, = capture.journal.events
+    assert event["kind"] == "scoped_required_selected" and event["admitted"] == []
+    assert event["checks_not_shown"] == ["tests/test_core.py"]
+    products = [f"pkg/{name}.py" for name in ["core", *[f"m{i}" for i in range(6)]]]
+    assert sorted(event["navigable"]) == sorted(products)
+    for path in (*products, "tests/test_core.py"):
+        assert f"- {path} (" in narrowed.source_index
+    assert "These test files are part of the public checks" in narrowed.source_index
+
+
+def test_narrow_fails_closed_with_an_event_when_nothing_fits():
+    snap, _trial, fresh = _world(limit=5)
+    runtime, capture = fresh()
+
+    assert _narrow(snap, lambda _candidate: ("blocked", [], ()), runtime, capture) is None
     event, = capture.journal.events
     assert event["kind"] == "scoped_required_unfit"
     assert event["scope_files"] == sorted(f"pkg/{n}.py" for n in ["core", *[f"m{i}" for i in range(6)]])
-    assert event["required_bytes"] > event["cap"] or event["cap"] > 0
+    assert event["required_bytes"] > 0
+
+
+def _exception_world():
+    """The checks alone are over the ordinary byte cap, as after a provider count is learned."""
+    slots = [_slot("tests/test_core.py", "from pkg.core import run\n" + "# x\n" * 1_000, 1),
+             _slot("pkg/core.py", "x = 1\n" * 1_000, 2)]
+    runtime = SimpleNamespace(_scoped_required_checks=frozenset({"tests/test_core.py"}),
+                              _scoped_required_skipped={})
+    return _snapshot(slots, byte_cap=3_000), runtime, SimpleNamespace(journal=_Journal(), request_id="r1")
+
+
+def test_the_exception_room_is_not_judged_by_the_ordinary_byte_cap():
+    from kernel_scoped_required import narrow
+
+    snap, runtime, capture = _exception_world()
+
+    def sized(limit):
+        return lambda candidate: (
+            "blocked" if sum(len(slot.payload) for slot in candidate.sources) > limit else "ok", [], ())
+
+    narrowed, _ = narrow(runtime, capture, snap, snap, sized(20_000), ordinary_trial=sized(2_000),
+                         exception_byte_cap=20_000, is_blocked=lambda value: value == "blocked",
+                         task_text="")
+
+    assert {slot.identity.path for slot in narrowed.sources} == {"tests/test_core.py", "pkg/core.py"}
+
+
+def test_narrow_leaves_out_a_file_that_would_cost_the_task_or_the_newest_reply():
+    from kernel_scoped_required import narrow
+
+    snap, runtime, capture = _exception_world()
+
+    def trial(candidate):
+        cut = [{"slot_id": "message:7", "kind": "message", "role": "tool",
+                "original_bytes": 900, "retained_bytes": 0}]
+        return "ok", cut if candidate.sources else [], ()
+
+    narrowed, _ = narrow(runtime, capture, snap, snap, trial,
+                         is_blocked=lambda value: value == "blocked", task_text="")
+
+    assert narrowed.sources == ()
+    assert "- pkg/core.py (" in narrowed.source_index
+
+
+def test_files_left_out_earlier_stay_in_the_index_that_is_sent():
+    snap, trial, fresh = _world(limit=1_300)
+    runtime, capture = fresh()
+    runtime._scoped_required_memo = {"navigable": ("pkg/gone.py",), "sizes": {"pkg/gone.py": 777}}
+    priced = []
+
+    def watched(candidate):
+        priced.append(candidate.source_index)
+        return trial(candidate)
+
+    _narrow(snap, watched, runtime, capture)
+
+    assert "- pkg/gone.py (777 bytes)" in priced[-1]
+
+
+def test_ranking_follows_relative_imports_and_names_the_task_uses():
+    from kernel_scoped_required import RankInputs, ranked_order
+
+    sources = {"pkg/__init__.py": "from .engine import Engine\nfrom . import util\n",
+               "pkg/engine.py": "", "pkg/other.py": "", "pkg/rates.py": "def apply_rate(): ...\n",
+               "pkg/util.py": "def apply_rate(): ...\n"}
+    order = ranked_order(RankInputs(tuple(sorted(sources)), sources,
+                                    {"tests/test_x.py": "import pkg\n"},
+                                    "`apply_rate` rounds the wrong way."))
+
+    assert order == [("pkg/__init__.py", "a"), ("pkg/util.py", "c"), ("pkg/engine.py", "c"),
+                     ("pkg/rates.py", "d"), ("pkg/other.py", "d")]
+
+
+def _request_leaving_out(monkeypatch, *paths, text=""):
+    """A request built by the host that lists ``paths``; ``text`` is ordinary content in it."""
+    from kernel_scoped_required import apply_memo
+
+    monkeypatch.setenv("STATEFRAME_SCOPED_REQUIRED", "on")
+    slots = [_slot(path, "x = 1\n", number) for number, path in enumerate((*paths, "app/shown.py"), 1)]
+    capture = SimpleNamespace(journal=_Journal(), request_id="r1", qualified_request=SimpleNamespace(
+        body={"messages": [{"role": "user", "content": text}]}))
+    memo = {"navigable": paths, "checks": {}, "sizes": {}} if paths else None
+    apply_memo(SimpleNamespace(_scoped_required_memo=memo), _snapshot(slots, byte_cap=100_000), capture)
+    return capture
+
+
+def test_replacing_a_whole_file_that_was_not_shown_is_refused(monkeypatch):
+    from kernel_scoped_required import INDEX_LIMIT, unshown_replacement_refusal
+
+    capture = _request_leaving_out(monkeypatch, "app/tables.py")
+    refusal = unshown_replacement_refusal(capture, "app/tables.py", read=False)
+    assert "not shown in full" in refusal and "read app/tables.py" in refusal
+    assert unshown_replacement_refusal(capture, "app/tables.py", read=True) is None
+    assert unshown_replacement_refusal(capture, "app/shown.py", read=False) is None
+    assert unshown_replacement_refusal(None, "app/tables.py", read=False) is None
+    # Files past the index limit are only counted in the text. They are protected all the same.
+    many = [f"app/f{number:03d}.py" for number in range(INDEX_LIMIT + 1)]
+    capture = _request_leaving_out(monkeypatch, *many)
+    assert all(unshown_replacement_refusal(capture, path, read=False) for path in many)
+    assert unshown_replacement_refusal(capture, "app/shown.py", read=False) is None
+
+
+def test_the_words_of_the_index_in_an_ordinary_file_refuse_nothing(monkeypatch):
+    """A repository may hold a file, a task or a test that quotes the host's own list."""
+    from kernel_scoped_required import navigable_index, unshown_replacement_refusal
+
+    quoted = navigable_index([("app/shown.py", 9_000)]) + "\n- and 4 more editable files (90 bytes)"
+    for paths in ((), ("app/tables.py",)):
+        capture = _request_leaving_out(monkeypatch, *paths, text=quoted)
+        assert unshown_replacement_refusal(capture, "app/shown.py", read=False) is None
+        assert unshown_replacement_refusal(capture, "app/other.py", read=False) is None
+
+
+def test_check_output_that_quotes_the_index_arrives_in_full():
+    """The list is replaced by where the host keeps it. Test output may contain the same line."""
+    from kernel_scoped_required import INDEX_HEADER, with_index
+    from kernel_working_set_render import render_assignment
+
+    output = f"1 failed\nbefore\n{INDEX_HEADER}\n- app/quoted.py (5 bytes)\nE   the last line of the failure"
+    snapshot = replace(_snapshot([], byte_cap=100_000), public_check_output=output)
+    first = with_index(snapshot, [("app/one.py", 10)])
+    second = with_index(first, [("app/two.py", 20)])
+    text = "\n".join(row["content"] for row in json.loads(
+        render_assignment(second, {}).wire)["messages"])
+    assert output + "\n" + second.source_index in text
+    assert "app/two.py (20 bytes)" in text and "app/one.py" not in text
+    assert with_index(second, []) == snapshot, "without files to list nothing of the list stays"
 
 
 def test_navigable_index_is_bounded():
@@ -681,8 +824,6 @@ def test_not_selected_paths_ignore_rows_that_carry_selected_units():
 # ---- vendored trees are never scanned (amendment) ----
 
 def test_declared_files_are_the_only_reads_next_to_a_huge_vendored_tree(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     import kernel_stateframe_action_ledger as ledger
     from kernel_working_set_windows import whole_task_windows
 
@@ -717,8 +858,6 @@ def test_ranking_skips_minified_bundles_cheaply():
 # ---- ordering with the frame-ceiling floor exception (pure) ----
 
 def _unfit_world():
-    from types import SimpleNamespace
-
     slots = [_slot("tests/test_core.py", "from pkg.core import run\n", 1),
              _slot("pkg/core.py", "x = 1\n" * 1000, 2), _slot("pkg/small.py", "x = 1\n", 3)]
     runtime = SimpleNamespace(_scoped_required_checks=frozenset({"tests/test_core.py"}),
@@ -792,6 +931,87 @@ def test_narrow_keeps_files_an_earlier_pass_already_made_navigable():
 
     event, = capture.journal.events
     assert "pkg/gone.py" in event["navigable"] and event["reasons"]["pkg/gone.py"] == "not_selected"
-    assert "pkg/gone.py (777 bytes)" in narrowed.public_check_output
+    assert "pkg/gone.py (777 bytes)" in narrowed.source_index
     assert "pkg/gone.py" in runtime._scoped_required_memo["navigable"]
     assert runtime._scoped_required_memo["sizes"]["pkg/gone.py"] == 777
+
+
+# ---- files changed in this run ----
+
+def _narrow_after_changes(changed, *, limit, large=0, memo=None):
+    """Ten equal files of which ``limit`` bytes fit; ``large`` makes the file ``pkg/m08.py`` that size."""
+    from kernel_scoped_required import apply_memo, narrow
+
+    slots = [_slot("tests/test_core.py", "from pkg.m00 import run\n", 1)]
+    slots += [_slot(f"pkg/m{index:02d}.py", "x = 1\n" * (large // 6 if large and index == 8 else 100), index + 2)
+              for index in range(10)]
+    snapshot = _snapshot(slots, byte_cap=1_000_000)
+    runtime = SimpleNamespace(_scoped_required_checks=frozenset({"tests/test_core.py"}),
+                              _scoped_required_skipped={}, _scoped_required_changed=changed,
+                              _scoped_required_memo=memo)
+    capture = SimpleNamespace(journal=_Journal(), request_id="r1")
+
+    def trial(candidate):
+        return "blocked" if sum(len(slot.payload) for slot in candidate.sources) > limit else "ok", [], ()
+
+    offered = apply_memo(runtime, snapshot, capture)
+    narrowed, _outcome = narrow(runtime, capture, offered, offered, trial, task_text="",
+                                is_blocked=lambda value: value == "blocked")
+    shown = [slot.identity.path for slot in narrowed.sources if slot.identity.path.startswith("pkg/")]
+    return shown, narrowed.source_index, runtime._scoped_required_memo
+
+
+def test_a_changed_file_is_shown_before_all_others(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SCOPED_REQUIRED", "on")
+    before, index, memo = _narrow_after_changes((), limit=1_300)
+    assert before == ["pkg/m00.py", "pkg/m01.py"] and "- pkg/m07.py (600 bytes)" in index
+
+    after, index, _memo = _narrow_after_changes(("pkg/m07.py",), limit=1_300, memo=memo)
+
+    assert after == ["pkg/m00.py", "pkg/m07.py"]
+    assert "m07" not in index and "changed in this run" not in index
+
+
+def test_changed_files_that_do_not_all_fit_leave_the_latest_and_name_the_rest(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SCOPED_REQUIRED", "on")
+    _shown, _index, memo = _narrow_after_changes((), limit=1_300)
+
+    shown, index, _memo = _narrow_after_changes(
+        ("pkg/m09.py", "pkg/m05.py", "pkg/m07.py"), limit=1_300, memo=memo)
+
+    assert shown == ["pkg/m05.py", "pkg/m09.py"]
+    assert "- pkg/m07.py (600 bytes, changed in this run)" in index and "- pkg/m00.py (600 bytes)" in index
+
+
+def test_a_changed_file_too_large_to_show_does_not_cost_the_others_their_place(monkeypatch):
+    monkeypatch.setenv("STATEFRAME_SCOPED_REQUIRED", "on")
+    _shown, _index, memo = _narrow_after_changes((), limit=1_300, large=60_000)
+
+    shown, index, _memo = _narrow_after_changes(
+        ("pkg/m08.py", "pkg/m07.py"), limit=1_300, large=60_000, memo=memo)
+
+    assert shown == ["pkg/m00.py", "pkg/m07.py"]
+    assert "- pkg/m08.py (60000 bytes, changed in this run)" in index
+
+
+def test_changed_files_come_from_edits_and_from_commands_the_latest_first():
+    from kernel_scoped_required import changed_files
+
+    receipts = [{"kind": "read", "turn": 9}, {"kind": "shell_effect", "turn": 4, "changed_files": [{"path": "b.py"}]},
+                {"kind": "shell_effect", "turn": 7, "changed_files": [{"path": "a.py"}, {"path": "c.py"}]}]
+    runtime = SimpleNamespace(owner=SimpleNamespace(_receipts=receipts))
+    edits = [{"file": "a.py", "turn": 2}, {"file": "d.py", "turn": 5}, {"file": "e.py"}, "odd"]
+
+    assert changed_files(runtime, edits, frozenset({"b.py", "c.py"})) == ("a.py", "c.py", "d.py", "b.py", "e.py")
+    assert changed_files(SimpleNamespace(owner=None)) == ()
+
+
+def test_a_command_over_the_whole_tree_only_counts_for_files_the_model_works_with():
+    from kernel_scoped_required import changed_files
+
+    tree = [{"path": f"pkg/m{index:03d}.py"} for index in range(200)]
+    runtime = SimpleNamespace(owner=SimpleNamespace(_receipts=[
+        {"kind": "shell_effect", "turn": 3, "changed_files": tree}]))
+
+    assert changed_files(runtime, [{"file": "pkg/m150.py", "turn": 1}], frozenset({"pkg/m007.py"})) == (
+        "pkg/m007.py", "pkg/m150.py")

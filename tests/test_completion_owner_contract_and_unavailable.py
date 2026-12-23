@@ -29,9 +29,16 @@ def _raise(error: BaseException):
     return raised
 
 
+# Offered by the host, but refused by the run, by the unit, or not defined at all.
+_CUT_COMMANDS = (
+    "mcp_fixture__run_refuses_read", "mcp_fixture__run_refuses_write",
+    "mcp_fixture__unit_refuses_read", "mcp_fixture__unit_refuses_write", "mcp_fixture__unknown",
+)
+
+
 @pytest.mark.parametrize("green_open", [False, True])
 @pytest.mark.parametrize("has_job", [False, True])
-def test_stall_and_route_keep_only_current_read_only_host_tools(monkeypatch, green_open, has_job):
+def test_stall_and_route_keep_only_current_user_selected_host_tools(monkeypatch, green_open, has_job):
     read_only = _tool("mcp_fixture__echo")
     read_only["function"]["parameters"] = {
         "type": "object", "properties": {"value": {"type": "string"}},
@@ -40,20 +47,20 @@ def test_stall_and_route_keep_only_current_read_only_host_tools(monkeypatch, gre
     job = _tool("job_wait")
     definitions = {
         "mcp_fixture__echo": SimpleNamespace(writes="none"),
-        "mcp_fixture__blocked": SimpleNamespace(writes="none"),
-        "mcp_fixture__other": SimpleNamespace(writes="none"),
         "mcp_fixture__write": SimpleNamespace(writes="workspace"),
+        **{name: SimpleNamespace(writes="workspace" if name.endswith("write") else "none")
+           for name in _CUT_COMMANDS if name != "mcp_fixture__unknown"},
     }
     host = SimpleNamespace(
         custom=definitions, names={*definitions, "job_wait"},
         offered=lambda name: name in definitions or (name == "job_wait" and has_job),
     )
     runtime, _ = _journal()
-    runtime.tool_surface_allows = lambda name: name != "mcp_fixture__blocked"
+    runtime.tool_surface_allows = lambda name: "__run_refuses_" not in name
     runtime._completion_owner_full_tools = [recovery]
     runtime._unit_policy = SimpleNamespace(allowed_tools={
-        "read", "job_wait", "mcp_fixture__echo", "mcp_fixture__blocked",
-        "mcp_fixture__write", "mcp_fixture__unknown",
+        "read", "job_wait", "mcp_fixture__echo", "mcp_fixture__write",
+        *(name for name in _CUT_COMMANDS if "__unit_refuses_" not in name),
     })
     monkeypatch.setattr(kernel_agent_tools, "_active", host)
     monkeypatch.setattr(owner, "_green_current", lambda _: green_open)
@@ -61,16 +68,15 @@ def test_stall_and_route_keep_only_current_read_only_host_tools(monkeypatch, gre
     monkeypatch.setattr(owner, "stall_open_work_actions", lambda *_: ({"tool": "read"},))
     monkeypatch.setattr(owner, "legal_next_actions",
                         lambda *_args, **_kwargs: ({"tool": "read", "arguments": {}},))
-    offered = [
-        recovery, read_only, job, *(_tool(name) for name in (
-            "mcp_fixture__blocked", "mcp_fixture__other", "mcp_fixture__write", "mcp_fixture__unknown",
-        )),
-    ]
+    writing = _tool("mcp_fixture__write")
+    offered = [recovery, read_only, job, writing, *(_tool(name) for name in _CUT_COMMANDS)]
     expected = [recovery]
     if green_open:
         expected.append(read_only)
         if has_job:
             expected.append(job)
+        # The user configured this command. Its write effect is judged on the call, not here.
+        expected.append(writing)
 
     live = owner.project_stall_open_work(runtime, offered)
     assert live == expected
@@ -79,11 +85,12 @@ def test_stall_and_route_keep_only_current_read_only_host_tools(monkeypatch, gre
     names = [tool["function"]["name"] for tool in expected]
     assert owner._completion_route_surface_error_uncached(runtime, names) is None
     if green_open:
-        error = owner._completion_route_surface_error_uncached(runtime, [*names, "mcp_fixture__write"])
-        assert error is not None and "completion route invariant failed" in error
+        for refused in _CUT_COMMANDS:
+            error = owner._completion_route_surface_error_uncached(runtime, [*names, refused])
+            assert error is not None and "completion route invariant failed" in error
         host.offered = lambda name: name in definitions
         route = owner.completion_route_decision(runtime, offered_host_tools=live)
-        assert route.tool_schemas == (recovery, read_only)
+        assert route.tool_schemas == (recovery, read_only, writing)
 
 
 @pytest.mark.parametrize(("green_open", "holder", "allowed", "keep_recall"), [

@@ -12,6 +12,7 @@ from test_hero_reduced_reserve_seal import (
     _qualify_recorded_request, _recorded_request, _required_permissions_files,
 )
 from test_turn_rebuild_fresh_allocation import _run_live_turn
+from _separate_runs import separate_runs  # noqa: F401
 
 
 def _work_copy(tmp_path: Path) -> Path:
@@ -104,7 +105,7 @@ def _assert_fitted_or_typed_stop(events, requests, *, ceiling: int,
     suspension = blocked[-1]["suspension"]
     assert suspension["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
     assert suspension["proof"]["token_cap"] == ceiling
-    assert str(ceiling) in suspension["detail"]
+    assert f"limit {ceiling:,}. " in suspension["detail"]
     assert not requests
     assert not any(event.get("error_type") == "FrameFit5Error"
                    for event in events)
@@ -142,7 +143,7 @@ def test_reduced_reserve_frame_ceiling_survives_one_turn_contract_rebuild(
     assert blocked["suspension"]["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
     assert blocked["suspension"]["proof"]["token_cap"] == ceiling
     assert blocked["suspension"]["proof"]["measured_tokens"] == 40_100
-    assert str(ceiling) in blocked["suspension"]["detail"]
+    assert f"limit {ceiling:,}. " in blocked["suspension"]["detail"]
     assert not requests
     assert not any(event.get("error_type") == "FrameFit5Error" for event in events)
     assert not (isinstance(outcome, dict)

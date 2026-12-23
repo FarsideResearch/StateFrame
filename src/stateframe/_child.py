@@ -458,13 +458,43 @@ def _testmaker_wire(run: Path, original, wire: bytes, endpoint: str, key: str,
     return raw
 
 
+STOP_SIGNAL_GRACE_SECONDS = 2.0
+
+
+def _stopped_mid_request(error: BaseException, stop_requested: Callable[[], bool] | None) -> bool:
+    """Whether a live request ended without an answer because this engine was told to stop.
+
+    The runner stops the whole engine group at once, so the HTTP helper can die a moment before
+    this process has run its own stop handler. A helper that died without reporting anything is
+    therefore given a short moment for that stop to show. A provider error, or a helper that died
+    with no stop following, is a failed request as before.
+    """
+    if stop_requested is None:
+        return False
+    if stop_requested():
+        return True
+    if getattr(error, "error_type", None) != "ChildProcessError":
+        return False
+    until = time.monotonic() + STOP_SIGNAL_GRACE_SECONDS
+    while time.monotonic() < until:
+        if stop_requested():
+            return True
+        time.sleep(0.01)
+    return stop_requested()
+
+
 def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = None,
                           routed_endpoints: set[str] | None = None, hook_wiring=None,
                           *, send_ledger=None, send_cap: int | None = None,
                           launch_started_ns: int | None = None,
                           repository_context: dict | None = None,
-                          startup_cache: bool = False, testmaker_replay: bool = True) -> None:
+                          startup_cache: bool = False, testmaker_replay: bool = True,
+                          stop_requested: Callable[[], bool] | None = None) -> None:
     """Record every physical chat send: exact identity bytes, response bytes, usage.
+
+    ``stop_requested`` says whether this engine has been told to stop. A live request that ends
+    without an answer for that reason is in flight, not failed: nothing is recorded for it, so a
+    resume restores the newest checkpoint and checks the rebuilt request against this one.
 
     On ``stateframe resume`` a send the interrupted attempt already completed is answered from its
     recorded response (``replayer``), and is recorded here like any other send, marked ``replayed``.
@@ -962,6 +992,10 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
             else:
                 response = author_attempt.transport(lambda: replayed)
         except Exception as error:
+            if (replayed is None and replayed_failure is None
+                    and _stopped_mid_request(error, stop_requested)):
+                # Leave the request as a kill would: recorded, unanswered, its start row open.
+                raise KeyboardInterrupt("engine stop requested during a model request") from error
             settle_after_error(index, transport_attempts)
             detail = getattr(error, "error_detail", None)
             detail = detail if isinstance(detail, str) and detail else None
@@ -2641,6 +2675,8 @@ def _main(argv: list[str], lifetime: ExitStack, *, teardown: EngineTeardown | No
                               send_ledger=send_ledger, send_cap=send_cap,
                               repository_context=HOST_STATE["repo_context"],
                               startup_cache=spec.get("send1_wave4") is True,
+                              **({"stop_requested": lambda: teardown.deadline is not None}
+                                 if teardown is not None else {}),
                               **({"testmaker_replay": False}
                                  if testmaker and resume and resume.get("restart_live") else {}),
                               **({"launch_started_ns": launch_record["prepare_started_ns"]}

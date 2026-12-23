@@ -116,7 +116,8 @@ def test_skill_edit_under_default_off_is_reported_as_weakened(tmp_path):
     assert "1 test file weakened: tests/test_app.py::AppTest::test_value_is_available" in case.summary["verification"]
 
 
-def test_skill_tools_require_trust_and_use_custom_command_path(tmp_path):
+@pytest.mark.parametrize("start", ["pending", "before"], ids=["red-start", "green-start"])
+def test_skill_tools_require_trust_and_use_custom_command_path(tmp_path, start):
     definition = {"schema": "stateframe-tools/1", "tools": [{
         "name": "say_value", "description": "Print one value", "parameters": {"type": "object", "properties": {
             "value": {"type": "string", "maxLength": 20}}, "required": ["value"]},
@@ -124,12 +125,12 @@ def test_skill_tools_require_trust_and_use_custom_command_path(tmp_path):
         "replay": "local", "timeout_seconds": 10}]}
     selected = skill_dir(tmp_path, tools=definition)
     repo = copy_repo(tmp_path)
-    # Start with a failing check so the custom call precedes post-green menu filtering.
+    # Both start states matter: a passing check narrows the menu, a failing one does not.
     app = repo / "app.py"
-    app.write_text(app.read_text().replace('VALUE = "before"', 'VALUE = "pending"'))
+    app.write_text(app.read_text().replace('VALUE = "before"', f'VALUE = "{start}"'))
     steps = [
         {"tool": "say_value", "arguments": {"value": "accepted"}},
-        {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": 'VALUE = "pending"',
+        {"tool": "str_replace", "arguments": {"path": "app.py", "old_str": f'VALUE = "{start}"',
                                                 "new_str": 'VALUE = "after"'}},
         *standard_steps()[2:],
     ]

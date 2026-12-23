@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
 
+from kernel_check_receipts import run_files, run_receipt_ids, run_result
 from kernel_evidence_pin import neutralize_pin_body, pin_dedup_enabled
 from kernel_request_source_window import MODEL_WINDOW_MARKER, WINDOW_MARKER
+
+logger = logging.getLogger(__name__)
 
 MODE_ENV = "STATEFRAME_REFUSAL_COMPACT"
 START = "[STATEFRAME compact refusal]"
@@ -792,25 +796,17 @@ def _unresolved_historical_failures(
     return result
 
 
-def _action_check_output(selected: Mapping[str, object], checks: Sequence[Mapping[str, object]]) -> str:
-    """The selected check, or every child of its multi-selector action.
-
-    One automatic action runs one child per selector; showing only the last
-    child hid its siblings' counts and verdicts.  Children are canonical rows
-    sharing the selected row's selector scope and revision, in run order.
-    """
-    scope = selected.get("selector_scope")
-    if not isinstance(scope, list) or len(scope) < 2 or not selected.get("execution_id"):
+def _action_check_output(selected: Mapping[str, object], checks: Sequence[Mapping[str, object]],
+                         result: Mapping[str, object], run_ids: Sequence[object] = ()) -> str:
+    """The selected check, or every file of its run: showing only the last file hid the others."""
+    files = sorted(run_files(selected, checks, run_ids), key=lambda row: int(row.get("ordinal", -1)))
+    shown = files[-_MAX_ACTION_CHILDREN:]
+    if any(row is result for row in files) and not any(row is result for row in shown):
+        # The headline must not name a result that the output leaves out.
+        shown = [result, *shown[1:]]
+    if len(shown) < 2:
         return _clip(selected.get("text", "NO CHECK OUTPUT RECORDED"), 1400)
-    siblings = sorted(
-        (row for row in checks
-         if row.get("execution_id") and row.get("selector_scope") == scope
-         and row.get("revision") == selected.get("revision")),
-        key=lambda row: int(row.get("ordinal", -1)),
-    )[-_MAX_ACTION_CHILDREN:]
-    if len(siblings) < 2:
-        return _clip(selected.get("text", "NO CHECK OUTPUT RECORDED"), 1400)
-    return "\n".join(_clip(row.get("text", ""), 1400) for row in siblings)
+    return "\n".join(_clip(row.get("text", ""), 1400) for row in shown)
 
 
 def render_evidence_pin(
@@ -841,6 +837,9 @@ def render_evidence_pin(
         if (current_checks or checks) else None
     if selected is None:
         selected = {"status": "NO_CHECK", "text": "NO CHECK OUTPUT RECORDED", "revision": "UNKNOWN"}
+    # The newest row is only the last file of its run. The headline speaks for all of them.
+    run_ids = run_receipt_ids(runtime)
+    result = run_result(selected, sorted(checks, key=lambda row: int(row.get("ordinal", -1))), run_ids)
     measured_revision = str(selected.get("revision") or "UNKNOWN")
     if current_revision == "UNKNOWN" or measured_revision in {"", "UNKNOWN"}:
         freshness = "UNKNOWN"
@@ -848,7 +847,7 @@ def render_evidence_pin(
     elif measured_revision == current_revision:
         freshness = "FRESH"
         readiness = ("VALID_ONLY_FOR_MEASURED_REVISION"
-                     if selected.get("status") in _PASS_STATUSES | _FAILURE_STATUSES
+                     if result.get("status") in _PASS_STATUSES | _FAILURE_STATUSES
                      else "UNKNOWN_CHECK_OUTCOME")
     else:
         freshness = "STALE"
@@ -887,9 +886,9 @@ def render_evidence_pin(
     retrieval_action = "read_ticket" if "read_ticket" in menu_names else "none"
     lines = [
         EVIDENCE_START,
-        f"check_status={selected.get('status', 'UNKNOWN')}; freshness={freshness}",
+        f"check_status={result.get('status', 'UNKNOWN')}; freshness={freshness}",
         f"readiness_claim={readiness}",
-        "check_output=" + _action_check_output(selected, checks),
+        "check_output=" + _action_check_output(selected, checks, result, run_ids),
         ("resolved_outcome=" if resolved is not None else "prior_refusal=") + refusal_text,
     ]
     # Native tool schemas are the complete action contract; do not repeat their
@@ -899,17 +898,17 @@ def render_evidence_pin(
         lines.insert(1, "action_menu=[none]")
     if resolved is None:
         lines.append("rejected_arguments=" + refusal_arguments)
-    full_output_handle = selected.get("full_output_handle") or selected.get("receipt_id")
+    full_output_handle = result.get("full_output_handle") or result.get("receipt_id")
     if full_output_handle:
         lines.insert(
             5,
             "check_output_receipt=" + _clip(full_output_handle, 180)
-            + "; stdout_omitted_bytes=" + str(selected.get("stdout_omitted_bytes", 0))
-            + "; stderr_omitted_bytes=" + str(selected.get("stderr_omitted_bytes", 0))
+            + "; stdout_omitted_bytes=" + str(result.get("stdout_omitted_bytes", 0))
+            + "; stderr_omitted_bytes=" + str(result.get("stderr_omitted_bytes", 0))
             + "; assertion_context_omitted_bytes="
-            + str(selected.get("assertion_context_omitted_bytes", 0)),
+            + str(result.get("assertion_context_omitted_bytes", 0)),
         )
-    historical_failures = _unresolved_historical_failures(failures, current_checks, selected)
+    historical_failures = _unresolved_historical_failures(failures, current_checks, result)
     if historical_failures:
         historical = max(historical_failures, key=lambda row: int(row.get("ordinal", -1)))
         historical_revision = str(historical.get("revision") or "UNKNOWN")
@@ -1371,6 +1370,10 @@ def ensure_final_evidence_pin(
     return result, True
 
 
+# Reasons that make a claim about the test results themselves.
+_TEST_EVIDENCE_CODES = frozenset({"STALE", "STALE_EVIDENCE", "TESTS_RED", "MISSING_TEST_EVIDENCE"})
+
+
 def _finding(runtime: object) -> Mapping[str, object]:
     continuation = getattr(runtime, "continuation", None)
     method = getattr(continuation, "completion_finding", None)
@@ -1420,18 +1423,67 @@ def _refresh_action(finding: Mapping[str, object], tools: object) -> str:
     return "preserve the refusal until a refresh action is offered"
 
 
+def _required_test_state(runtime: object) -> str:
+    """Return what the required tests say about the files as they are now."""
+    method = getattr(runtime, "public_test_verdict", None)
+    try:
+        return str(getattr(method(), "state", "")) if callable(method) else ""
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("the required test result is unavailable for the completion notice: %s", type(error).__name__)
+        return ""
+
+
+def _refused_earlier_files(runtime: object, decision: object) -> bool:
+    """Say whether a refusal was recorded for files that have changed since."""
+    recorded = getattr(getattr(decision, "basis", None), "binding_digest", None)
+    binding = getattr(runtime, "binding", None)
+    if not recorded or not callable(binding):
+        return False
+    from kernel_verdict import CompletionBasis
+    try:
+        return CompletionBasis.capture(None, binding()).binding_digest != recorded
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("the files of a refusal cannot be compared for the completion notice: %s", type(error).__name__)
+        return False
+
+
+def _notice_code(runtime: object, decision: object, finding: Mapping[str, object]) -> str:
+    """Name why completion is refused, as the current test results show it.
+
+    A finding follows the bookkeeping of the completion gate, and a decision is as old as the last
+    refused ``done``. Neither says what the tests report now. The evidence block in the same request
+    does, so a reason about test evidence must follow the same results or be left out. A reported
+    failure is left out only if it was a refusal of earlier files. Any other failure may be one that
+    the required tests do not show, and hiding it would hide something true.
+    """
+    if finding.get("code"):
+        reasons = [finding["code"]]
+    else:
+        reasons = list(getattr(decision, "reason_codes", ()) or ()) or ["COMPLETION_REFUSED"]
+    codes = [_text(reason, 100).upper() for reason in reasons]
+    detail = _text(finding.get("detail"), 240).upper()
+    state = _required_test_state(runtime)
+    if state not in {"SATISFIED", "VIOLATED"}:
+        return "STALE_EVIDENCE" if "STALE" in codes[0] or "STALE" in detail else codes[0]
+    for code in codes:
+        if code not in _TEST_EVIDENCE_CODES:
+            return code
+        if state == "VIOLATED":
+            return "TESTS_RED"
+        if code == "TESTS_RED" and (finding.get("code") or not _refused_earlier_files(runtime, decision)):
+            return code
+    return ""
+
+
 def render(runtime: object, decision: object, tools: object) -> str:
     if not enabled():
         return ""
     finding = _finding(runtime)
     if not finding and (decision is None or getattr(decision, "accepted", False)):
         return ""
-    reason_codes = tuple(getattr(decision, "reason_codes", ()) or ())
-    code = _text(finding.get("code"), 100).upper()
+    code = _notice_code(runtime, decision, finding)
     if not code:
-        code = _text(next(iter(reason_codes), "COMPLETION_REFUSED"), 100).upper()
-    if "STALE" in code or "STALE" in _text(finding.get("detail"), 240).upper():
-        code = "STALE_EVIDENCE"
+        return ""
     item = _stale_item(runtime, decision, finding)
     action = _refresh_action(finding, tools)
     text = (f"{START}\ncode={code}; stale item={item}; available refresh action={action}\n{END}")

@@ -14,6 +14,7 @@ from stateframe.scripted_endpoint import Script, serve
 from stateframe.task_row import build_row
 from stateframe.workcopy import create
 from _journal import measurement_events
+from _separate_runs import separate_runs  # noqa: F401
 
 
 class _StopAfterSend(BaseException):
@@ -51,8 +52,11 @@ def _run_live_turn(
     task_text: str = "Fix answer so the public test passes",
     measure_prompt_tokens: object = None,
     slots: list[int] | None = None,
+    tokenize: bool = True,
 ) -> tuple[object, list[dict[str, object]], list[dict[str, object]],
            list[object], list[bytes]]:
+    # A real run has its own process. Nothing an earlier run left waiting may reach this one.
+    importlib.import_module("kernel_wire_delivery").reset()
     run_dir = tmp_path / task_id / "run"
     journal_parent = run_dir / "worker" / "measurement-runs"
     journal_parent.mkdir(parents=True)
@@ -115,7 +119,7 @@ def _run_live_turn(
     script = Script({
         "model": "scripted",
         "steps": list(script_steps or []),
-        "tokenize": {"mode": "ok"},
+        **({"tokenize": {"mode": "ok"}} if tokenize else {}),
         "request_log": str(request_log),
         **({"slots": list(slots)} if slots else {}),
     })

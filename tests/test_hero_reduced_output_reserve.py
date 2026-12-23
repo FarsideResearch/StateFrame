@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_hero_fail_open import MIGRATION, _request, replay as hero_replay
+from _separate_runs import separate_runs  # noqa: F401
 
 
 def _hero_size(monkeypatch):
@@ -106,8 +107,11 @@ def test_required_set_beyond_reduced_reserve_stops_with_token_proof(
     assert proof["verified"] is True
     assert proof["measured_tokens"] == 50_000
     assert proof["token_cap"] == size.context_tokens - 16_000 - size.safety_tokens
+    # The user reads the limit that is exceeded: prompt tokens, not the 16 MB byte limit.
+    limit = proof["token_cap"]
     assert outcome["suspension"]["detail"].startswith(
-        "whole product and test request needs 50000 prompt tokens")
+        f"the smallest request needs 50,000 prompt tokens, limit {limit:,}. ")
+    assert "bytes" not in outcome["suspension"]["detail"]
 
 
 def test_minimum_output_reserve_is_resolved_and_defaults_to_16000():

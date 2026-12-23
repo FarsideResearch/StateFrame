@@ -75,6 +75,11 @@ class SourcePage:
 
 
 _TASK_PREFIX = "@stateframe-task-"
+
+
+def is_task_page(path: str) -> bool:
+    """Whether a source is a page of the user's own task. No project file has such a path."""
+    return path.startswith(_TASK_PREFIX)
 _TASK_MARKER = "[Authorized task page]"
 
 

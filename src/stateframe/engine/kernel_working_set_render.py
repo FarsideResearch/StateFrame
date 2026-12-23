@@ -575,6 +575,10 @@ def snapshot_digest(snapshot: PreparationSnapshot, *, degraded: bool | None = No
         authority.pop("source_first")
     if not snapshot.public_check_output:
         authority.pop("public_check_output")
+    if not snapshot.source_index:
+        authority.pop("source_index")
+    if not snapshot.skills_first:
+        authority.pop("skills_first")
     if not snapshot.hero_source_evidence:
         authority.pop("hero_source_evidence")
     if snapshot.expected_output_tokens is None:
@@ -1015,9 +1019,9 @@ def _render_assignment(snapshot: PreparationSnapshot,
         categories[len(generated)] = "coverage"
         generated.append({"role": "user", "content":
                           f"kept {len(carriers)} selected source windows; about {chars} chars of source fit"})
-    if snapshot.public_check_output:
+    if facts := "\n".join(part for part in (snapshot.public_check_output, snapshot.source_index) if part):
         categories[len(generated)] = "host_facts"
-        generated.append({"role": "user", "content": snapshot.public_check_output})
+        generated.append({"role": "user", "content": facts})
     if snapshot.omission_notice:
         if __package__:
             from .kernel_working_set_omission import NOTICE

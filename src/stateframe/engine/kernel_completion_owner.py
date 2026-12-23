@@ -53,6 +53,8 @@ NO_HOST_CHECKS_TERMINAL_LINE = (
 )
 _STALL_RULE_TRUTHY = frozenset({"1", "on", "true", "yes"})
 _STALL_RULE_TOOLS = ("edit", "str_replace", "read")
+# Built-in tools that exist in a run only because the user asked for them (--skill, --web).
+_USER_SELECTED_TOOLS = frozenset({"skill_load", "web_fetch"})
 _STALL_RULE_EDIT_TOOLS = frozenset({"edit", "str_replace", *PROTOCOL_EDIT_TOOL_NAMES})
 _DECLARED_REPAIR_TOOLS = ("edit", "str_replace", "read")
 _CHURN_DECISIONS = frozenset({"ALLOW", "VERIFY_REQUIRED", "RECOVERY_REQUIRED", "STOP_INCOMPLETE"})
@@ -2718,7 +2720,14 @@ def _stall_rule_fallback_tool(name: str) -> dict[str, object]:
 def _green_open_observation_tools(
         runtime: object, incoming: Sequence[object], selected: Sequence[object],
 ) -> list[dict[str, object]]:
-    """Retain already offered observation routes with a live runtime owner."""
+    """Retain already offered job routes and the tools the user selected for this run.
+
+    Skills, web access and custom or MCP commands exist only when the user asked for them, so open
+    work after a passing check must not withdraw them. Retaining one changes only this menu: each
+    call still passes the same admission, permission and effect checks as on any other turn.
+    ``git`` is left out because the run record does not say whether the user asked for it or it
+    is there by default.
+    """
     from kernel_agent_tools import JOB_NAMES, service
 
     host = service()
@@ -2735,7 +2744,7 @@ def _green_open_observation_tools(
             active = generated is not None
         else:
             active = (host is not None
-                      and (name in JOB_NAMES or getattr(host.custom.get(name), "writes", None) == "none")
+                      and (name in JOB_NAMES or name in _USER_SELECTED_TOOLS or name in host.custom)
                       and host.offered(name))
         if not active or not _action_dispatch_admissible(runtime, name):
             continue

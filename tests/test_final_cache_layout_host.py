@@ -16,10 +16,11 @@ from kernel_cache_layout_view import CacheLayoutError, FINAL_LAYOUT_NAME, semant
 import kernel_provider_dialect as provider_dialect
 from kernel_stateframe_page_log import _payload_has_authority_keys
 from _hero_profile import historical_profile_args, worker_profile
-from _journal import measurement_blob, measurement_events
+from _journal import measurement_events
 from stateframe.scripted_endpoint import Script, serve
 from tools.immediate_baseline import baseline_checkout as baseline_checkout
 from tools.sandbox_temp import timeout_scale
+from _separate_runs import separate_runs  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.host_sandbox
@@ -471,22 +472,53 @@ def test_scripted_final_sealed_wire_and_planted_violation(tmp_path):
         semantic_messages(broken)
 
 
-def _assert_unmetered_source_floor(run_dir, source_line):
-    terminal = json.loads((run_dir / "summary.json").read_bytes())["engine_terminal"]
-    assert terminal["result"] == "BLOCKED" and terminal["resumable"]
-    assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
-    suspension = terminal["suspension"]
-    proof = suspension["proof"]
-    assert suspension["violated_limits"] == ["serialized_bytes"]
-    assert proof["verified"] and proof["mandatory_only"]
-    raw = json.loads(measurement_blob(run_dir, suspension["minimum_policy_candidate_ref"])).encode()
-    assert hashlib.sha256(raw).hexdigest() == proof["body_sha256"]
-    assert len(raw) == proof["mandatory_bytes"] == suspension["floor_bytes"]
-    assert len(raw) > proof["byte_cap"]
-    [pricing] = [row["content"] for row in json.loads(raw)["messages"]
-                 if row["content"].startswith("[Current source: shop/pricing.py]")]
-    assert source_line in pricing
-    assert "return round(price * percent / 100, 2)" in pricing
+def test_shipped_profile_starts_beside_one_file_too_large_to_send_whole(tmp_path):
+    """Without a tokenizer, one 70 KB line cannot be sent whole: list it, page it, protect it."""
+    from _narrowed_request import (
+        assert_left_out_and_readable, assert_within_measured_cap, tool_replies,
+    )
+    from _stateframe_home import isolated_stateframe_home
+    from _timeouts import scaled
+    from engine_run import run_monitored
+    from stateframe.scripted_endpoint import Script
+
+    repo, run_dir = tmp_path / "repo", tmp_path / "run"
+    shutil.copytree(ROOT / "examples/discount_bug", repo)
+    source_path = repo / "shop/pricing.py"
+    source_path.write_text(source_path.read_text(encoding="utf-8") + "\nPADDING = '" + "x" * 70_000 + "'\n",
+                           encoding="utf-8")
+    source = source_path.read_bytes()
+    script = Script({"model": "scripted", "slots": [131_072], "steps": [
+        {"tool": "edit", "arguments": {"path": "shop/pricing.py", "function_source": "VALUE = 1\n"}},
+        {"tool": "read", "arguments": {"path": "shop/pricing.py", "max_chars": 46_000}},
+        {"tool": "done", "arguments": {"summary": "Read the pricing module."}, "required": False},
+    ]})
+    server = serve(script)
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("STATEFRAME_", "LLAMA_CPP_TOKENIZE_"))}
+    environment.update(PYTHONPATH=str(ROOT / "src"), STATEFRAME_HOME=isolated_stateframe_home())
+    try:
+        run_monitored(
+            [sys.executable, "-m", "stateframe", "run", "--repo", str(repo), "--task",
+             "Fix apply_discount in shop/pricing.py and pass tests/test_pricing.py.",
+             "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+             "--model", "scripted", "--run-dir", str(run_dir), "--test-python", sys.executable,
+             "--max-turns", "3", "--no-run-env", "--quiet", "--json"],
+            env=environment, run_dir=run_dir, expected_seconds=scaled(900))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    wires = [path.read_bytes() for path in sorted((run_dir / "wire").glob("*.request.json"))]
+    sent = [(wire, json.loads(wire)) for wire in wires if b"[StateFrame]\\n" in wire]
+    assert len(sent) >= 3
+    events = measurement_events(run_dir)
+    for wire, _body in sent:
+        assert_within_measured_cap(wire, events)
+    assert_left_out_and_readable(sent[0][1], "shop/pricing.py")
+    assert "REJECTED" in tool_replies(sent[1][1])
+    assert (run_dir / "workspace/shop/pricing.py").read_bytes() == source
+    assert "return round(price * percent / 100, 2)" in tool_replies(sent[2][1])
 
 
 def _assert_compact_page_refit(wire, events, full_tools, source):
@@ -518,7 +550,6 @@ def _assert_compact_page_refit(wire, events, full_tools, source):
     (44_000, "estimated-prompt-overage"),
     (46_000, "protected-page-refit"),
     (60_000, "protected-bytes-over-limit"),
-    (46_000, "shipped-whole-source"),
 ])
 def test_calibrated_over_limit_wire_trims_or_resumes_when_no_trim_remains(
     tmp_path, read_chars, case,
@@ -594,8 +625,7 @@ def test_calibrated_over_limit_wire_trims_or_resumes_when_no_trim_remains(
         STATEFRAME_FINAL_CACHE_LAYOUT=layout,
         STATEFRAME_PAGE_LOG="off",
     )
-    if case != "shipped-whole-source":
-        environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
+    environment["STATEFRAME_WORKING_SET_ALLOCATOR"] = "off"
     environment.pop("LLAMA_CPP_TOKENIZE_URL", None)
     environment.pop("LLAMA_CPP_TOKENIZE_KEY_ENV", None)
     command = [
@@ -616,12 +646,6 @@ def test_calibrated_over_limit_wire_trims_or_resumes_when_no_trim_remains(
         while (not script.waiting.is_set() and process.poll() is None
                and time.monotonic() < deadline):
             time.sleep(0.05)
-        if case == "shipped-whole-source":
-            assert process.poll() is not None and process.returncode != 0
-            assert not script.requests
-            assert not list((run_dir / "wire").glob("*.request.json"))
-            _assert_unmetered_source_floor(run_dir, padding)
-            return
         if case == "protected-bytes-over-limit":
             assert not script.waiting.is_set(), "over-byte-limit minimum reached the endpoint"
             assert process.poll() is not None and process.returncode != 0

@@ -11,6 +11,7 @@ import shlex
 import shutil
 import tempfile
 import tomllib
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
@@ -1326,6 +1327,41 @@ def _pytest_selection_options(arguments):
     return _declared_pytest_options({"test_command": ["pytest", *arguments]})
 
 
+@lru_cache(maxsize=64)
+def _literal_reads(source):
+    """Literal paths one test file or fixture file reads.
+
+    Keyed on the text itself, so a changed file is always read anew. Without this, a file was
+    parsed once for every test in it, and a large test file kept a run from ever starting.
+    """
+    found = set()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, TypeError):
+        return frozenset()
+    for call in (item for item in ast.walk(tree) if isinstance(item, ast.Call)):
+        function = call.func
+        name = function.id if isinstance(function, ast.Name) else (
+            function.attr if isinstance(function, ast.Attribute) else "")
+        if name not in {"open", "read_csv", "read_excel", "read_json", "read_text", "read_bytes", "read"}:
+            continue
+        if name == "open":
+            mode_index = (0 if isinstance(function, ast.Attribute)
+                          and isinstance(function.value, ast.Call) else 1)
+            mode = call.args[mode_index] if len(call.args) > mode_index else next(
+                (keyword.value for keyword in call.keywords if keyword.arg == "mode"), None)
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+                    and any(flag in mode.value for flag in "wax+"):
+                continue
+        argument = call.args[0] if call.args else None
+        if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Call):
+            constructor = function.value
+            argument = constructor.args[0] if constructor.args else argument
+        if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+            found.add(argument.value)
+    return frozenset(found)
+
+
 def _case_literal_inputs(root, nodes, sources, fixtures):
     """Resolve literal read paths in tests/fixtures to task-start workspace files."""
     candidates = set()
@@ -1338,30 +1374,7 @@ def _case_literal_inputs(root, nodes, sources, fixtures):
                     source = (root / relative).read_text(encoding="utf-8")
                 except (OSError, UnicodeError):
                     continue
-            try:
-                tree = ast.parse(source)
-            except (SyntaxError, ValueError, TypeError):
-                continue
-            for call in (item for item in ast.walk(tree) if isinstance(item, ast.Call)):
-                function = call.func
-                name = function.id if isinstance(function, ast.Name) else (
-                    function.attr if isinstance(function, ast.Attribute) else "")
-                if name not in {"open", "read_csv", "read_excel", "read_json", "read_text", "read_bytes", "read"}:
-                    continue
-                if name == "open":
-                    mode_index = (0 if isinstance(function, ast.Attribute)
-                                  and isinstance(function.value, ast.Call) else 1)
-                    mode = call.args[mode_index] if len(call.args) > mode_index else next(
-                        (keyword.value for keyword in call.keywords if keyword.arg == "mode"), None)
-                    if isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
-                            and any(flag in mode.value for flag in "wax+"):
-                        continue
-                argument = call.args[0] if call.args else None
-                if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Call):
-                    constructor = function.value
-                    argument = constructor.args[0] if constructor.args else argument
-                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                    candidates.add(argument.value)
+            candidates |= _literal_reads(source)
     result = set()
     root = Path(root).resolve()
     for raw in candidates:

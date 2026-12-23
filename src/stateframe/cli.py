@@ -907,6 +907,12 @@ def _request_fit_rows(terminal: object) -> list[tuple[str, str]]:
         qualifier = "estimated" if measure.method == "calibrated_bytes" else "tokenizer-counted"
         rows.append(("request fit", f"{measure.measured_tokens:,} {qualifier} prompt tokens "
                                     f"exceed the {measure.token_limit:,}-token limit"))
+    elif "prompt_tokens" in limits and isinstance(proof := suspension.get("proof"), dict):
+        # A counted minimum without the separate diagnostic still says which limit it exceeds.
+        tokens, limit = proof.get("measured_tokens"), proof.get("token_cap")
+        if type(tokens) is int and type(limit) is int and 0 < limit < tokens <= (1 << 53) - 1:
+            rows.append(("request fit", f"{tokens:,} tokenizer-counted prompt tokens "
+                                        f"exceed the {limit:,}-token limit"))
     return rows
 
 
@@ -1074,6 +1080,9 @@ def _print_summary(summary: dict) -> None:
           f"unresolved requirements={facts.get('unresolved_gating_items', 'unknown')}")
     from .generated_checks import terminal_lines
     for line in terminal_lines(summary.get("generated_checks")):
+        print(line)
+    from .skill_usage import terminal_lines as skill_lines
+    for line in skill_lines(summary.get("skills")):
         print(line)
     if summary.get("apply_error"):
         print(f"apply error: {summary['apply_error']}")

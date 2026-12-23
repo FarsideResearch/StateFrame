@@ -1,12 +1,14 @@
 """Pinned, configuration-independent read access to repository history."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import difflib
+import hashlib
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Callable, Mapping
+from typing import Callable, Iterator, Mapping
 
 from stateframe.engine.kernel_secret_paths import SECRET_DIRS, SECRET_NESTED_DIRS, SECRET_PATHSPEC_GLOBS
 from stateframe.workcopy import IGNORE_DIRS, IGNORE_GLOBS, _ignored, dirs_ignored
@@ -14,6 +16,11 @@ from stateframe.workcopy import IGNORE_DIRS, IGNORE_GLOBS, _ignored, dirs_ignore
 _OID = re.compile(r"[0-9a-fA-F]{40,64}\Z")
 _REF = re.compile(r"(?:refs/)?[A-Za-z0-9_./-]+(?:[~^][0-9]*)*\Z")
 _MAX_OUTPUT = 64 * 1024
+# Larger files are never loaded or diffed: they are compared by size, then in blocks.
+_MAX_FILE = 1 << 20
+# Bytes of equally sized large files one request may compare; past it a file is named as not compared.
+_MAX_LARGE_COMPARE = 256 << 20
+_MAX_LARGE_NOTES = 50
 
 
 # Repository config is untrusted (a workspace .git can be written by the model): these
@@ -332,7 +339,7 @@ class GitView:
     def _excluded(self, path: str) -> bool:
         return excluded_path(path) or self.secret_filter(path)
 
-    def head_files(self, session_runner: Callable) -> tuple[dict[str, bytes], tuple[str, ...]]:
+    def head_files(self, session_runner: Callable) -> tuple[dict[str, bytes | _LargeFile], tuple[str, ...]]:
         """Read only baseline/working paths from the pinned tree, without an index."""
         base = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.workspace}", "--no-pager"]
         roots = (*self.object_dirs, self.git_dir, self.workspace)
@@ -343,7 +350,7 @@ class GitView:
         if raw and not raw.endswith(b"\0"):
             raise GitObjectError("pinned tree listing is incomplete")
         eligible = _files(self.baseline).keys() | _files(self.workspace).keys()
-        blobs: dict[str, bytes] = {}
+        blobs: dict[str, bytes | _LargeFile] = {}
         submodules: list[str] = []
         for entry in raw.split(b"\0"):
             if not entry:
@@ -365,7 +372,8 @@ class GitView:
                     blob_size = int(size)
                 except ValueError as exc:
                     raise GitObjectError(f"invalid pinned blob size for {path}") from exc
-                if blob_size > (1 << 20):
+                if blob_size > _MAX_FILE:
+                    blobs[path] = _LargeFile(blob_size, oid=oid.decode("ascii"))
                     continue
                 code, data = session_runner(base + ["cat-file", "blob", oid.decode("ascii")],
                                             self.env(), roots)
@@ -375,8 +383,77 @@ class GitView:
         return blobs, tuple(sorted(submodules))
 
 
-def _files(root: Path) -> dict[str, bytes]:
-    result: dict[str, bytes] = {}
+@dataclass(frozen=True)
+class _LargeFile:
+    """A file over the per-file limit, known by size and by where its bytes can be compared."""
+    size: int
+    path: Path | None = None
+    identity: tuple[int, int] | None = None
+    oid: str | None = None  # pinned blob: compared by hashing the other side, never fetched
+
+    def blocks(self) -> Iterator[bytes]:
+        """The recorded file's bytes; OSError when it was replaced or resized since the listing."""
+        assert self.path is not None
+        descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != self.identity
+                    or info.st_size != self.size):
+                raise OSError("file changed while it was compared")
+            remaining = self.size
+            while remaining:
+                block = stream.read(min(remaining, _MAX_FILE))
+                if not block:
+                    raise OSError("file changed while it was compared")
+                remaining -= len(block)
+                yield block
+
+
+def _large_equal(old: _LargeFile, new: _LargeFile) -> bool | None:
+    """Whether two equally sized large files match; None when that cannot be read."""
+    try:
+        if old.oid is None:
+            return all(a == b for a, b in zip(old.blocks(), new.blocks(), strict=True))
+        digest = (hashlib.sha256 if len(old.oid) == 64 else hashlib.sha1)(usedforsecurity=False)
+        digest.update(b"blob %d\0" % new.size)
+        for block in new.blocks():
+            digest.update(block)
+        return digest.hexdigest() == old.oid
+    except OSError:
+        return None
+
+
+def _changes(before: Mapping[str, bytes | _LargeFile], after: Mapping[str, bytes | _LargeFile],
+             skip: Callable[[str], bool]) -> tuple[dict[str, str], str]:
+    """Changed paths with their D/A/M state, and a note on large files that were not compared."""
+    changed: dict[str, str] = {}
+    unknown: list[str] = []
+    budget = _MAX_LARGE_COMPARE
+    for rel in sorted(before.keys() | after.keys()):
+        if skip(rel):  # first: a withheld path is neither read nor named
+            continue
+        old, new = before.get(rel), after.get(rel)
+        if isinstance(old, _LargeFile) and isinstance(new, _LargeFile) and old.size == new.size:
+            equal = None
+            if new.size <= budget:
+                budget -= new.size
+                equal = _large_equal(old, new)
+            if equal is None:
+                unknown.append(f"Large file not compared, may have changed: {rel} ({new.size} bytes)\n")
+        else:
+            equal = old == new
+        if equal is False:
+            changed[rel] = "D" if new is None else "A" if old is None else "M"
+    return changed, _large_notes(unknown)
+
+
+def _large_notes(lines: list[str]) -> str:
+    extra = len(lines) - _MAX_LARGE_NOTES
+    return "".join(lines[:_MAX_LARGE_NOTES]) + (f"... and {extra} more large files\n" if extra > 0 else "")
+
+
+def _files(root: Path) -> dict[str, bytes | _LargeFile]:
+    result: dict[str, bytes | _LargeFile] = {}
     total = 0
     if not root.is_dir():
         return result
@@ -393,12 +470,15 @@ def _files(root: Path) -> dict[str, bytes]:
                     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
                     try:
                         info = os.fstat(descriptor)
-                        if not stat.S_ISREG(info.st_mode) or info.st_size > (1 << 20):
-                            raise GitRequestError(f"workspace file exceeds Git view size limit: {rel}")
+                        if not stat.S_ISREG(info.st_mode):
+                            raise GitRequestError(f"workspace file is not a regular file: {rel}")
+                        if info.st_size > _MAX_FILE:
+                            result[rel] = _LargeFile(info.st_size, path, (info.st_dev, info.st_ino))
+                            continue
                         chunks: list[bytes] = []
                         length = 0
-                        while length <= (1 << 20):
-                            chunk = os.read(descriptor, (1 << 20) + 1 - length)
+                        while length <= _MAX_FILE:
+                            chunk = os.read(descriptor, _MAX_FILE + 1 - length)
                             if not chunk:
                                 break
                             chunks.append(chunk)
@@ -408,8 +488,9 @@ def _files(root: Path) -> dict[str, bytes]:
                         os.close(descriptor)
                 except OSError as exc:
                     raise GitRequestError(f"cannot read workspace file {rel}: {exc}") from exc
-                if len(data) > (1 << 20):
-                    raise GitRequestError(f"workspace file exceeds Git view size limit: {rel}")
+                if len(data) > _MAX_FILE:  # grew while it was read
+                    result[rel] = _LargeFile(len(data), path, (info.st_dev, info.st_ino))
+                    continue
                 total += len(data)
                 if total > (64 << 20):
                     raise GitRequestError("workspace exceeds Git view total size limit")
@@ -417,23 +498,35 @@ def _files(root: Path) -> dict[str, bytes]:
     return result
 
 
-def engine_diff(baseline_manifest_or_dir: Mapping[str, bytes] | Path, workspace: Path,
+def engine_diff(baseline_manifest_or_dir: Mapping[str, bytes | _LargeFile] | Path, workspace: Path,
                 *, secret_filter: Callable[[str], bool] = lambda _: False,
                 paths: set[str] | None = None) -> str:
-    """Unified diff over baseline paths union additions, retaining deleted paths."""
+    """Unified diff over baseline paths union additions, retaining deleted paths.
+
+    A changed large file gets one line with its name and size, after every diff.
+    """
     before = (_files(baseline_manifest_or_dir) if isinstance(baseline_manifest_or_dir, Path)
               else dict(baseline_manifest_or_dir))
     after = _files(workspace)
+    changed, unknown = _changes(before, after, lambda rel: (
+        excluded_path(rel) or secret_filter(rel) or (paths is not None and rel not in paths)))
     chunks: list[str] = []
-    for rel in sorted(before.keys() | after.keys()):
-        if excluded_path(rel) or secret_filter(rel) or (paths is not None and rel not in paths) or before.get(rel) == after.get(rel):
+    omitted: list[str] = []
+    for rel, state in changed.items():
+        old_data, new_data = before.get(rel, b""), after.get(rel, b"")
+        if isinstance(old_data, _LargeFile) or isinstance(new_data, _LargeFile):
+            sizes = [str(data.size if isinstance(data, _LargeFile) else len(data))
+                     for data in (before.get(rel), after.get(rel)) if data is not None]
+            omitted.append(f"Large file changed, diff not shown: {state} {rel} ({' -> '.join(sizes)} bytes)\n")
             continue
-        old = before.get(rel, b"").decode("utf-8", errors="replace")
-        new = after.get(rel, b"").decode("utf-8", errors="replace")
+        old = old_data.decode("utf-8", errors="replace")
+        new = new_data.decode("utf-8", errors="replace")
         chunks.extend(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                       fromfile=f"a/{rel}" if rel in before else "/dev/null",
                       tofile=f"b/{rel}" if rel in after else "/dev/null"))
-    return "".join(chunks)
+    if chunks and (omitted or unknown) and not chunks[-1].endswith("\n"):
+        chunks.append("\n")
+    return "".join(chunks) + _large_notes(omitted) + unknown
 
 
 def _bounded(text: str) -> tuple[str, int, bool]:
@@ -464,12 +557,11 @@ def handle_git_call(view: GitView | None, session_runner: Callable, arguments: M
             else:
                 before = _files(view.baseline)
             selected = set(params.get("paths", [])) if action == "diff" and params.get("paths") else None
-            patch = engine_diff(before, view.workspace, secret_filter=view.secret_filter, paths=selected)
             if action == "status":
-                after = _files(view.workspace)
-                patch = "".join(f"{('D' if p not in after else 'A' if p not in before else 'M')} {p}\n"
-                                for p in sorted(before.keys() | after.keys())
-                                if before.get(p) != after.get(p) and not view._excluded(p))
+                changed, unknown = _changes(before, _files(view.workspace), view._excluded)
+                patch = "".join(f"{state} {rel}\n" for rel, state in changed.items()) + unknown
+            else:
+                patch = engine_diff(before, view.workspace, secret_filter=view.secret_filter, paths=selected)
             if submodules:
                 patch += "Submodules not traversed: " + ", ".join(submodules) + "\n"
             output = patch

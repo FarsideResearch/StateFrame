@@ -136,10 +136,10 @@ def test_next_solver_request_contains_the_refusal_explanation(tmp_path: Path) ->
                  and "tests/test_core.py::test_add failed" in event["observation"]["observation"]]
     assert any(_kind(event) == "skeptic_fired" for event in events)
     wire = solver[3]
-    # The catalog blocker is the renderer's highest-priority finding in this fixture.
+    # The check failed on the current files, so the notice names the failure.
     panel = (
-        f"{compact.START}\ncode=CATALOG_UNKNOWN; stale item=continuation binding/dependencies; "
-        f"available refresh action=read the current public check\n{compact.END}"
+        f"{compact.START}\ncode=TESTS_RED; stale item=tests/test_core.py; "
+        f"available refresh action=read tests/test_core.py\n{compact.END}"
     )
     assert wire.count(_json_bytes(panel)) == 1, "refusal never reached the next solver request intact"
     digest = "sha256:" + hashlib.sha256(wire).hexdigest()

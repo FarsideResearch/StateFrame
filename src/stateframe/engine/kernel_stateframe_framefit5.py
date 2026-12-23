@@ -1282,6 +1282,7 @@ def _journal_truth_projection(
     if any(not isinstance(record, Mapping) for record in records):
         raise FrameFit5Error("FRAMEFIT5 journal receipt projection is malformed")
     from kernel_stateframe_action_ledger import _candidate_revision
+    from kernel_check_receipts import task_files
     from kernel_vacuity_truth import journal_applied_edit_rows, project_journal_truth
 
     binding_method = getattr(runtime, "binding", None)
@@ -1289,6 +1290,7 @@ def _journal_truth_projection(
     candidate_revision = _candidate_revision(messages)
     truth = project_journal_truth(
         records, binding, current_revision=candidate_revision or None,
+        names=task_files(runtime),
     )
     status = truth.last_status
     if status is None:
@@ -1828,16 +1830,16 @@ def build_typed_state(
         action_context, runtime, messages,
     )
     ledger["applied_edits"] = applied_edits
+    from kernel_check_receipts import task_files, task_run, worst_file
+
     run_checks = _run_check_receipts(action_context["journal_receipt_records"])
-    latest_check = run_checks[-1] if run_checks else None
+    # The worst file of the run decides, and it is the one the verdict names.
+    run = task_run(run_checks, task_files(runtime))
+    latest_check = (worst_file(run) or run[-1]) if run else None
     if isinstance(latest_check, Mapping):
         latest_test = ledger.get("last_test")
         latest_test = dict(latest_test) if isinstance(latest_test, Mapping) else {}
         receipt_status = str(latest_check.get("status") or "UNKNOWN").strip().upper()
-        if receipt_status in {"PASS", "PASSED", "GREEN"} and any(
-                str(check.get("status") or "").strip().upper() in {"FAIL", "FAILED", "RED", "BEHAVIOR_FAIL"}
-                for check in run_checks):
-            receipt_status = "FAIL"  # one failing selector makes the run red
         if receipt_status in {"PASS", "PASSED", "GREEN"}:
             latest_test["verdict"] = "GREEN"
             ratio = _scoped_ratio(runtime, run_checks)

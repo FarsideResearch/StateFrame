@@ -12,6 +12,10 @@ from pathlib import Path
 import pytest
 
 from _stateframe_home import isolated_stateframe_home
+from _journal import measurement_events
+from _narrowed_request import (
+    assert_left_out_and_readable, assert_within_measured_cap, solver_bodies, tool_replies,
+)
 from _timeouts import scaled
 from kernel_working_set_live import read_admission_floor
 from kernel_working_set_prepare import Measurement
@@ -19,6 +23,7 @@ from kernel_working_set_proof import verify_certificate
 from test_byte_wall_no_stop import (
     DONE, Provider, _complete, _interrupt, _native_read, _serve, read,
 )
+from _separate_runs import separate_runs  # noqa: F401
 
 
 def _resume_args(args):
@@ -240,7 +245,8 @@ def test_degraded_required_page_keeps_an_executable_deferred_receipt(tmp_path):
 
 
 def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: bool,
-         frame_ceiling: int | None = None, lines: int = 1200):
+         frame_ceiling: int | None = None, lines: int = 1200, steps: list[dict] | None = None,
+         switches: dict[str, str] | None = None):
     repo = tmp_path / "repo"
     repo.mkdir()
     for index, path in enumerate(PATHS):
@@ -260,7 +266,7 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
         env["STATEFRAME_CONTEXT_TOKENS"] = "100000"
     if pageable:
         env["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
-    steps = [
+    steps = steps or [
         {**read(PATHS[0], max_lines=1000, max_chars=64000),
          "also": [read(path, max_lines=1000, max_chars=64000) for path in PATHS[1:]]},
         read(PATHS[0], max_lines=1000, max_chars=64000),
@@ -277,9 +283,12 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
     run = tmp_path / "run"
     common = ["--endpoint", endpoint, "--quiet", "--json"]
     profile_args = ["--profile", "r2hc3"]
+    switches = dict(switches or {})
     if frame_ceiling is not None:
+        switches["STATEFRAME_CEILING"] = str(frame_ceiling)
+    if switches:
         profile = json.loads((ROOT / "src/stateframe/profiles/r2hc3.json").read_text())
-        profile["switches"]["STATEFRAME_CEILING"] = str(frame_ceiling)
+        profile["switches"].update(switches)
         profile_path = tmp_path / "frame-ceiling.json"
         profile_path.write_text(json.dumps(profile))
         profile_args = ["--profile", str(profile_path)]
@@ -308,12 +317,55 @@ def _run(tmp_path: Path, budget: int, *, interrupt_at: int | None, pageable: boo
 @pytest.mark.parametrize(("frame_ceiling", "expected_cap", "lines"),
                          [(None, 40_000, 1200), (52_000, 49_000, 1500)],
                          ids=["profile-frame-ceiling", "requested-prompt-ceiling"])
-def test_default_owner_refuses_oversized_whole_source_before_dispatch(
+def test_default_owner_lists_files_that_are_each_too_large_to_send(
         tmp_path, frame_ceiling, expected_cap, lines):
-    # Each file alone must exceed the cap (1500 lines is over 49k tokens), or the engine keeps
-    # the top-ranked file whole, defers the rest to the scoped index and dispatches (6ff56add).
+    """Each file alone exceeds the cap: the run still starts, with every file named as left out."""
+    steps = [
+        {"tool": "edit", "arguments": {"path": PATHS[0], "function_source": "VALUE = 1\n"}},
+        read(PATHS[1], max_lines=200, max_chars=8000),
+        {**DONE, "required": False},
+    ]
+    _summary, wires, _provider = _run(tmp_path, 49_000, interrupt_at=None, pageable=False,
+                                     frame_ceiling=frame_ceiling, lines=lines, steps=steps)
+
+    sent = [(wire, json.loads(wire)) for wire in wires if b"[StateFrame]\\n" in wire]
+    assert len(sent) >= 3
+    events = measurement_events(tmp_path / "run")
+    for wire, _body in sent:
+        assert_within_measured_cap(wire, events)
+    assert all(row["prompt_limit"] <= max(expected_cap, 49_000)
+               for row in events if row["kind"] == "working_set_capacity")
+    for path in PATHS:
+        assert_left_out_and_readable(sent[0][1], path)
+    # The blind replacement is refused and changes nothing; the read returns real source.
+    assert "REJECTED" in tool_replies(sent[1][1])
+    assert (tmp_path / "run/workspace" / PATHS[0]).read_text() == _source("page-0", lines)
+    assert "".join(_source("page-1", lines).splitlines(keepends=True)[:20]) in tool_replies(sent[2][1])
+
+
+@pytest.mark.host_sandbox
+def test_a_request_that_does_not_fit_without_any_source_stops_and_says_what_to_do(tmp_path):
+    summary, wires, provider = _run(tmp_path, 2_500, interrupt_at=None, pageable=False)
+
+    terminal = summary["engine_terminal"]
+    assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
+    assert not wires and not solver_bodies(provider.requests)
+    told = json.dumps(summary) + (tmp_path / "run/engine.log").read_text()
+    assert "the smallest request needs" in told and "Source files are already left out" in told
+    for advice in ("context_tokens", "shorten the task", "--target"):
+        assert advice in told
+    assert "or raise STATEFRAME_CEILING" not in told, "the context sets this limit, not the ceiling"
+
+
+@pytest.mark.host_sandbox
+@pytest.mark.parametrize(("frame_ceiling", "expected_cap", "lines"),
+                         [(None, 40_000, 1200), (52_000, 49_000, 1500)],
+                         ids=["profile-frame-ceiling", "requested-prompt-ceiling"])
+def test_owner_refuses_oversized_whole_source_when_narrowing_is_off(
+        tmp_path, frame_ceiling, expected_cap, lines):
     summary, wires, provider = _run(tmp_path, 49_000, interrupt_at=None, pageable=False,
-                                    frame_ceiling=frame_ceiling, lines=lines)
+                                    frame_ceiling=frame_ceiling, lines=lines,
+                                    switches={"STATEFRAME_SCOPED_REQUIRED": "off"})
     terminal = summary["engine_terminal"]
     assert terminal["reason_code"] == "HERO_REQUIRED_SOURCE_OVER_CAP"
     proof = terminal["suspension"]["proof"]
@@ -321,6 +373,8 @@ def test_default_owner_refuses_oversized_whole_source_before_dispatch(
         len(_source(f"page-{index}", lines).encode()) for index in range(len(PATHS))
     )
     assert proof["measured_tokens"] > proof["token_cap"] == expected_cap
+    setting = "STATEFRAME_CEILING" if expected_cap < 49_000 else "context_tokens"
+    assert f"or raise {setting} if" in (tmp_path / "run/engine.log").read_text()
     assert not provider.requests
     assert not wires
 

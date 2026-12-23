@@ -418,7 +418,7 @@ def _refresh_vacuity_view(runtime: object, receipt: Mapping[str, object]) -> Non
             full_records = getattr(journal, "cached_records", None)
             if callable(exact_records) or callable(full_records):
                 try:
-                    from kernel_check_receipts import _current_revision
+                    from kernel_check_receipts import _current_revision, task_files
                     try:
                         bounded = getattr(journal, "_record_cache_limit", None) is not None
                         records = (exact_records() if bounded and callable(exact_records)
@@ -431,7 +431,8 @@ def _refresh_vacuity_view(runtime: object, receipt: Mapping[str, object]) -> Non
                         records = full_records()
                     certificate = current_view(
                         certificate, binding, journal_records=records,
-                        current_revision=_current_revision(runtime))
+                        current_revision=_current_revision(runtime),
+                        names=task_files(runtime))
                 except Exception as error:
                     # In vacuity-truth mode the journal decides whether the check is
                     # still current (edits since, never-run gates). Without it the

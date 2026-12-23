@@ -1,7 +1,7 @@
 """Fit a certified request after the ordinary working-set policy is exhausted."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 
 from kernel_working_set_allocator import DEGRADED, DEFERRED, FULL
@@ -23,6 +23,66 @@ NOTICE = "Some request context was omitted for space. Re-read omitted source as 
 def slot_bytes(slot_id, kind, original_bytes, retained_bytes=0, **fields):
     return {"slot_id": slot_id, "kind": kind, "original_bytes": original_bytes,
             "retained_bytes": retained_bytes, **fields}
+
+
+# A page the model asked for is useful when it is whole or holds at least this much text.
+USEFUL_PAGE_BYTES = 2_000
+
+
+@dataclass(frozen=True)
+class RequestLoss:
+    """What fitting took from the parts of a request the model cannot work without."""
+
+    task_cut: bool      # the user's task is shown as a head plus a page route
+    reply_bytes: int    # text missing from the newest exchange and the pages it fetched
+    starved: int        # replies left with less than one useful page
+    other_bytes: int    # everything else, not counting whole-file sources
+    reply_kept: int = 0  # text still shown of the replies that were cut
+    held_bytes: int = 0  # text missing from loaded skills and from a new page of the user's task
+
+    @property
+    def harmful(self) -> bool:
+        return self.task_cut or self.starved > 0
+
+
+def request_loss(snapshot, dropped):
+    """Read the loss from the omission rows ``prepare_omission`` returned for ``snapshot``."""
+    from kernel_guaranteed_floor import TASK_HEAD_CHARS
+    from kernel_skills import service as skills_service
+    from kernel_working_set_paging import is_task_page
+
+    messages = json.loads(snapshot.fixed_body)["messages"]
+    task, words = next(((f"message:{i}", row.get("content")) for i, row in enumerate(messages)
+                        if row.get("role") == "user"), (None, ""))
+    # A page head keeps the first characters of the task. The host's listing follows the user's
+    # words, so a shorter task loses none of them and is not cut.
+    longer_than_head = isinstance(words, str) and len(words) > TASK_HEAD_CHARS
+    captured = {slot.key for slot in snapshot.sources if slot.capture_ids}
+    seen = {slot.key for slot in snapshot.sources if slot.capture_ids and slot.state != "DUE"}
+    whole_files = {slot.key for slot in snapshot.sources if slot.kind == "task_source"}
+    skills = skills_service()
+    held_rows = {slot.key for slot in snapshot.sources
+                 if slot.state == "DUE" and is_task_page(slot.identity.path)}
+    if skills is not None:
+        held_rows.update(f"message:{i}" for i, row in enumerate(messages)
+                         if skills.omission_notices(row.get("content")) is not None)
+    task_cut, replies, starved, other, shown, held = False, 0, 0, 0, 0, 0
+    for row in dropped:
+        size, kept = row["original_bytes"], row["retained_bytes"]
+        lost = max(0, size - kept)
+        held += lost if row["slot_id"] in held_rows else 0
+        if row["slot_id"] == task:
+            task_cut = longer_than_head
+        elif row["slot_id"] in seen:
+            # Already shown in an earlier request, so only a useful rest of it is counted.
+            starved += lost > 0 and kept < min(size, USEFUL_PAGE_BYTES)
+        elif row["slot_id"] in captured or row.get("role") == "tool":
+            replies += lost
+            shown += kept if lost else 0
+            starved += lost > 0 and kept < min(size, USEFUL_PAGE_BYTES)
+        elif row["slot_id"] not in whole_files:
+            other += lost
+    return RequestLoss(task_cut, replies, starved, other, shown, held)
 
 
 def source_omissions(snapshot, prepared):
@@ -214,13 +274,17 @@ def _elided_read_page(content: str) -> str:
 def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_task,
                      strict_prompt_limit=False, offline_byte_limit=None,
                      reduced_prompt_limit=None, done_dispatch_outcome=None, carried_first=False,
-                     floor_exception=None):
+                     floor_exception=None, exchange_in_exception=False, keep_task=False):
     """Price the required envelope, then recent source, then older context.
 
     ``carried_first`` is the retry used only when the ordinary order shed a
     carried block: it admits carried rows before optional source growth.
     ``floor_exception`` is ``(prompt_tokens, bytes)`` of room above a frame
     ceiling. Only the minimum required envelope may use it, never optional rows.
+    ``exchange_in_exception`` (a narrowed set) counts the whole task, the typed frame and the
+    newest exchange as part of that envelope, before anything is cut to fit the ordinary room.
+    ``keep_task`` never replaces the task with a page: optional host text, then the exchange, give
+    way instead, and a request that still does not fit is refused.
     """
     fixed = json.loads(snapshot.fixed_body)
     original_tools = fixed.get("tools")
@@ -251,17 +315,51 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
     tail = {i for i in snapshot.truth_message_indexes if i > exchange_start or i == len(messages) - 1}
     suffix_start = exchange_start if exchange else min(tail, default=len(messages))
     suffix_indexes = set(range(suffix_start - len(newest_suffix), suffix_start))
-    keep = surface_indexes | exchange_indexes | tail | suffix_indexes | {task_index, frame_index}
+    from kernel_skills import is_omission_notice, service as skills_service
+    skills = skills_service()
+    # A notice in place of each skill body is part of the required envelope, so a body that does
+    # not fit is always named. The body itself is optional and is taken whole or not at all.
+    skill_notices = {}
+    skill_rows = set()
+    if skills is not None:
+        skill_notices = {index: notices for index, row in enumerate(messages)
+                         if (notices := skills.omission_notices(row.get("content"))) is not None}
+        skill_rows = set(skill_notices) | {index for index, row in enumerate(messages)
+                                           if row.get("role") == "user"
+                                           and is_omission_notice(row.get("content"))}
+    keep = (surface_indexes | exchange_indexes | tail | suffix_indexes | skill_rows
+            | {task_index, frame_index})
     keep.discard(None)
-    optional = sorted(set(range(len(messages))) - keep, reverse=True)
+    optional = sorted((set(range(len(messages))) - keep) | set(skill_notices), reverse=True)
     insertion = _insertion_index(snapshot, messages)
 
     base = replace(snapshot, sources=(), deferred_paths=(), layouts=("plain",),
-                   degrade_due_keys=(), degrade_excerpts=(), omission_notice=True)
+                   degrade_due_keys=(), degrade_excerpts=(), omission_notice=True, skills_first=False)
     selected = []
     modes = {}
     prefixes = {}
     rows = {i: messages[i] for i in keep}
+    # Reserve the longest wording first; the final wording can only free space.
+    rows.update((index, max(notices, key=lambda row: len(row["content"])))
+                for index, notices in skill_notices.items())
+
+    def settle_skill_notices():
+        """Word the notices for the bodies this request really carries; True when one changed.
+
+        The reserved wording names another skill as in view. That is untrue when neither is.
+        """
+        if skills is None:
+            return False
+        before = dict(rows)
+        in_view = [skills.body_name(messages[index]["content"]) for index in skill_notices
+                   if rows[index] is messages[index]]
+        if not in_view:
+            rows.update((index, notices[2]) for index, notices in skill_notices.items())
+        standing = skills.standing_notice(skills.resident)
+        for index in skill_rows - skill_notices.keys():
+            if standing is not None and messages[index].get("content") == standing["content"]:
+                rows[index] = skills.standing_notice(in_view)
+        return rows != before
 
     def render_candidate():
         indexes = sorted(rows)
@@ -287,6 +385,47 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
         return PreparedCandidate(
             candidate, measured, len(surface_wire), value.byte_cap, (trial,), False,
         )
+
+    def priced_in_exception(value):
+        """The rows and sources held now, unchanged, in the required-floor room; None if over it."""
+        wide = replace(value, prompt_limit=floor_exception[0], byte_cap=floor_exception[1])
+        candidate = render_assignment(wide, modes)
+        measured = _fit_measurement(wide, candidate, measure, strict_prompt_limit=False)
+        if measured is None:
+            return None
+        trial = Trial(candidate.certificate.assignment_digest, candidate.certificate.body_sha256,
+                      len(candidate.wire), measured, ())
+        prepared = PreparedCandidate(candidate, measured, len(surface_wire),
+                                     wide.byte_cap, (trial,), False)
+        return prepared, source_omissions(snapshot, prepared) + [
+            slot_bytes(f"message:{index}", "message", len(json.dumps(row).encode()),
+                       len(json.dumps(rows[index]).encode()) if index in rows else 0,
+                       role=row.get("role"))
+            for index, row in enumerate(messages) if rows.get(index) != row
+        ], tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
+
+    def with_skills_in_exception(fitted):
+        """Add loaded skill bodies, newest first, to a request that holds everything required.
+
+        They come before any optional context. One that does not fit leaves its notice.
+        """
+        skill_kept = False
+        for index in (index for index in optional if index in skill_notices):
+            reserved_notice = rows[index]
+            rows[index] = messages[index]
+            tried = priced_in_exception(render_candidate()[0])
+            if tried is not None:
+                skill_kept = True
+            else:
+                alone, beside, _ = skill_notices[index]
+                rows[index] = beside if skill_kept else alone
+                tried = priced_in_exception(render_candidate()[0])
+                if tried is None:
+                    rows[index] = reserved_notice
+            fitted = tried or fitted
+        if settle_skill_notices():
+            fitted = priced_in_exception(render_candidate()[0]) or fitted
+        return fitted
 
     def can_page(slot):
         if (len(slot.payload) <= 1 or slot.recovery_pin or slot.previous_mode == "O"
@@ -373,6 +512,28 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             reserved.append(slot)
             modes[slot.key] = DEGRADED
             prefixes[slot.key] = 1
+    if exchange_in_exception and floor_exception is not None and required:
+        held = list(selected), dict(modes), dict(prefixes)
+        fetched = [slot for slot in snapshot.sources if slot.capture_ids and slot not in required]
+        # A read of a file that has changed since goes out as its stale notice, never as text,
+        # and does not decide whether the current files and pages may use this room. A current
+        # page that cannot be whole for any other reason still does.
+        stale = [slot for slot in fetched if stale_resident(snapshot, slot)]
+        current = [slot for slot in fetched if slot not in stale]
+        selected[:] = [*required, *current, *stale]
+        modes.clear()
+        modes.update((slot.key, FULL) for slot in (*required, *current))
+        modes.update((slot.key, DEFERRED) for slot in stale)
+        prefixes.clear()
+        if all(FULL in domain(replace(base, sources=(slot,)), slot) for slot in current):
+            in_exception = priced_in_exception(render_candidate()[0])
+            if in_exception is not None:
+                return with_skills_in_exception(in_exception)
+        selected[:] = held[0]
+        modes.clear()
+        modes.update(held[1])
+        prefixes.clear()
+        prefixes.update(held[2])
     try:
         prepared = render()
     except RecoveryRouteUnavailable:
@@ -406,7 +567,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                     rows[index] = {**row, "content": content.replace(isolated_pin, "\n\n", 1)}
             prepared = render()
     # Page the long task before sacrificing working truth or the newest user turn.
-    if prepared is None and task_index is not None and frame_index is not None:
+    if prepared is None and not keep_task and task_index is not None and frame_index is not None:
         from kernel_guaranteed_floor import _with_task_page
         indexes = sorted(rows)
         page_input = replace(base, fixed_body=json.dumps({**fixed,
@@ -520,21 +681,11 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             # The frame ceiling caps optional content. This minimum is the
             # required floor and the verified context holds it: reprice that
             # same candidate at the wider room and stop (no optional growth).
-            wide = replace(value, prompt_limit=floor_exception[0], byte_cap=floor_exception[1])
-            wide_candidate = render_assignment(wide, modes)
-            wide_measured = _fit_measurement(wide, wide_candidate, measure, strict_prompt_limit=False)
-            if wide_measured is not None:
-                trial = Trial(wide_candidate.certificate.assignment_digest,
-                              wide_candidate.certificate.body_sha256, len(wide_candidate.wire),
-                              wide_measured, ())
-                prepared = PreparedCandidate(wide_candidate, wide_measured, len(surface_wire),
-                                             wide.byte_cap, (trial,), False)
-                return prepared, source_omissions(snapshot, prepared) + [
-                    slot_bytes(f"message:{index}", "message", len(json.dumps(row).encode()),
-                               len(json.dumps(rows[index]).encode()) if index in rows else 0,
-                               role=row.get("role"))
-                    for index, row in enumerate(messages) if rows.get(index) != row
-                ], tuple(rows[index] for index in sorted(suffix_indexes) if index in rows)
+            if settle_skill_notices():
+                value, _ = render_candidate()
+            in_exception = priced_in_exception(value)
+            if in_exception is not None:
+                return in_exception
         proof = None
         token_cap = (reduced_prompt_limit if not strict_prompt_limit and type(reduced_prompt_limit) is int
                      and reduced_prompt_limit > value.prompt_limit else value.prompt_limit)
@@ -558,7 +709,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                     original_task=original_task, strict_prompt_limit=True,
                     offline_byte_limit=offline_byte_limit,
                     done_dispatch_outcome=done_dispatch_outcome,
-                    floor_exception=floor_exception,
+                    floor_exception=floor_exception, keep_task=keep_task,
                 )
             if measured.prompt_tokens > token_cap:
                 proof = MandatoryEnvelopeProof(wire, cap, (("fixed", size),),
@@ -570,6 +721,8 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                       f"available {token_cap}; needs {size} bytes, available {cap} bytes")
         else:
             detail = f"whole product and test request needs {size} bytes, available {cap} bytes"
+            if floor_exception is not None and floor_exception[1] > cap:
+                detail += f" ({floor_exception[1]} bytes for required source alone)"
         reason = (ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP if proof is not None
                   else ReasonCode.PREPARATION_CONTRACT_FAILURE)
         certificate = candidate.certificate
@@ -629,6 +782,14 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             rows.pop(index)
         else:
             prepared = candidate
+
+    for index in (index for index in optional if snapshot.skills_first and index in skill_notices):
+        reserved_notice = rows[index]
+        rows[index] = messages[index]
+        candidate = render()
+        if candidate is None:
+            rows[index] = reserved_notice
+        prepared = candidate or prepared
 
     # Captures already present in a required tool reply have priority over
     # another copy of the same page in a source panel.
@@ -710,13 +871,36 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
             if slot.key not in modes and slot.capture_ids:
                 prepared = add_source(slot) or prepared
     working_notes = [index for index in optional if is_working_note(messages[index])]
+    skill_kept = False
     for index in (index for index in optional if index not in working_notes):
+        if index in skill_notices:
+            # A body that does not fit leaves its notice and lets older context still be tried.
+            reserved_notice = rows[index]
+            rows[index] = messages[index]
+            candidate = render()
+            if candidate is not None:
+                skill_kept = True
+            else:
+                alone, beside, _ = skill_notices[index]
+                rows[index] = beside if skill_kept else alone
+                candidate = render()
+                if candidate is None:
+                    rows[index] = reserved_notice
+            prepared = candidate or prepared
+            continue
         rows[index] = messages[index]
         candidate = render()
         if candidate is None:
             rows.pop(index)
             break
         prepared = candidate
+    reserved_rows = dict(rows)
+    if settle_skill_notices():
+        candidate = render()
+        if candidate is None:
+            rows.clear()
+            rows.update(reserved_rows)
+        prepared = candidate or prepared
     selected_keys = set(modes)
     for slot in sources:
         if slot.key in recent or slot.key in selected_keys:
@@ -763,7 +947,7 @@ def prepare_omission(snapshot, *, measure, frame_index, newest_suffix, original_
                 original_task=original_task, strict_prompt_limit=strict_prompt_limit,
                 offline_byte_limit=offline_byte_limit, reduced_prompt_limit=reduced_prompt_limit,
                 done_dispatch_outcome=done_dispatch_outcome, carried_first=True,
-                floor_exception=floor_exception)
+                floor_exception=floor_exception, keep_task=keep_task)
             if isinstance(retried[0], PreparedCandidate) and all(
                     json.dumps(row["content"])[1:-1].encode() in retried[0].wire for row in shed):
                 return retried

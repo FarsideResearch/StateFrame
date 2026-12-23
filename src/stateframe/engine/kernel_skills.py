@@ -79,6 +79,31 @@ def note_budget_omission(messages: list[dict[str, object]], removed: object) -> 
     messages.insert((state_index + 1) if state_index is not None else 0, notice)
 
 
+def is_omission_notice(content: object) -> bool:
+    return isinstance(content, str) and content.startswith(_NOTICE_PREFIX)
+
+
+def _notice(text: str) -> dict[str, object]:
+    return {"role": "user", "content": _NOTICE_PREFIX + "\n" + text, "_request_budget_section": "skills"}
+
+
+def _omission_line(name: str, kept: Sequence[str], *, out_of_view: Sequence[str] = ()) -> str:
+    """Name a body that is not in the request and say how to get it back.
+
+    ``kept`` are the bodies this request carries instead, ``out_of_view`` other loaded ones that
+    it does not carry either.
+    """
+    line = f"skill body {name} omitted for budget; call skill_load again"
+    if out_of_view and not kept:
+        return (f"{line} when the request is smaller. {', '.join(out_of_view)} is not in view either, "
+                "so work without them for now.")
+    if kept:
+        return (f"{line} to swap it in. Only one of these fits in a request: loading {name} takes "
+                f"{', '.join(kept)} out of view. Finish with one before you load the other.")
+    return (f"{line} when the request is smaller. It did not fit even without another skill, "
+            "so work without it for now.")
+
+
 class SkillRuntime:
     def __init__(self, records: list[dict[str, object]], digest: str, endpoint: str | None,
                  measurements: dict[str, object] | None = None, *, auth_key: str | None = None,
@@ -92,6 +117,8 @@ class SkillRuntime:
         )
         self.resident: list[str] = []
         self.evicted: list[str] = []
+        # Bodies the last request could not carry, with the bodies it carried instead.
+        self.omitted: dict[str, tuple[str, ...]] = {}
         self.meter = RequestTokenMeter(
             endpoint=endpoint, template_overhead_tokens=0,
             auth_key=auth_key, generation_endpoint=generation_endpoint,
@@ -129,6 +156,9 @@ class SkillRuntime:
         current = read_skill_file(skill.path / "SKILL.md", skill.path, maximum=MAX_BODY_BYTES + 4096)
         if hashlib.sha256(current).hexdigest() != skill.skill_md_sha256:
             raise SkillError(f"skill {name} changed since the run started (SKILL.md digest mismatch)")
+        kept = self.omitted.pop(name, None)
+        if kept is not None:
+            return self._reload(name, kept)
         removed = None
         if len(self.resident) == MAX_RESIDENT:
             removed = self.resident.pop(0)
@@ -138,6 +168,21 @@ class SkillRuntime:
             self.evicted.remove(name)
         self.resident.append(name)
         return f"skill {name} loaded" + (f"; evicted: {removed}" if removed else "")
+
+    def _reload(self, name: str, kept: Sequence[str]) -> str:
+        """Bring back an omitted body, in place of the bodies it did not fit beside."""
+        replaced = [other for other in self.resident if other in kept]
+        for other in replaced:
+            self.resident.remove(other)
+            self.omitted[other] = (name,)
+        while len(self.resident) >= MAX_RESIDENT:
+            self.evicted.append(self.resident.pop(0))
+        self.resident.append(name)
+        if replaced:
+            return (f"skill {name} loaded; it replaces {', '.join(replaced)}, "
+                    "because only one of them fits in a request")
+        return (f"skill {name} loaded; it did not fit in an earlier request. The next request shows "
+                "its text, or says that it still does not fit")
 
     def messages(self) -> list[dict[str, object]]:
         result = []
@@ -151,16 +196,53 @@ class SkillRuntime:
                 header += " evicted: " + ", ".join(self.evicted)
             result.append({"role": "user", "content": header + "\n" + skill.body,
                            "_request_budget_section": SECTION})
-        return result
+        notice = self.standing_notice(self.resident)
+        return result + [notice] if notice else result
+
+    def standing_notice(self, in_view: Sequence[str]) -> dict[str, object] | None:
+        """Name the bodies left out before this request, as true beside the bodies ``in_view``."""
+        lines = []
+        for name, kept in self.omitted.items():
+            shown = [other for other in kept if other in in_view]
+            lines.append(_omission_line(name, shown, out_of_view=[o for o in kept if o not in shown]))
+        lines += [f"skill body {name} is no longer loaded: at most {MAX_RESIDENT} stay loaded; "
+                  "call skill_load again to bring it back"
+                  for name in self.evicted if name not in self.omitted]
+        return _notice("\n".join(lines)) if lines else None
+
+    def body_name(self, content: object) -> str | None:
+        """The loaded skill whose body this is, or None."""
+        match = _BODY_NAME.match(content) if isinstance(content, str) else None
+        return match.group(1) if match is not None and match.group(1) in self.resident else None
+
+    def omission_notices(self, content: object) -> tuple[dict[str, object], ...] | None:
+        """The notices that can stand in for this body.
+
+        In order: it did not fit alone, another body stays instead, no loaded body is in view.
+
+        None when the content is not the body of a loaded skill.
+        """
+        name = self.body_name(content)
+        if name is None:
+            return None
+        others = [other for other in self.resident if other != name]
+        return (_notice(_omission_line(name, ())), _notice(_omission_line(name, others)),
+                _notice(_omission_line(name, (), out_of_view=others)))
 
     def commit_delivery(self, messages: list[dict[str, object]]) -> None:
-        """Retire only bodies omitted from the sealed request, not fitting drafts."""
-        delivered = {match.group(1) for message in messages
-                     if (match := _BODY_NAME.match(str(message.get("content") or ""))) is not None}
-        omitted = {name for name in self.resident if any(
-            f"skill body {name} omitted for budget; call skill_load again" in
-            str(message.get("content") or "") for message in messages)}
-        self.resident = [name for name in self.resident if name in delivered or name not in omitted]
+        """Record which bodies the sealed request carries, not what fitting drafts dropped.
+
+        Every body it does not carry is retired, so skill_load brings it back instead of
+        answering "already loaded", and the next request names it.
+        """
+        contents = [str(message.get("content") or "") for message in messages]
+        # The final layout can join several messages, so look inside each one.
+        delivered = [name for name in self.resident if any(
+            f"USER-PROVIDED SKILL INSTRUCTIONS: {name} (sha256 " in content for content in contents)]
+        for name in self.resident:
+            if name not in delivered:
+                self.omitted[name] = tuple(delivered)
+        self.resident = delivered
 
 
 _active: SkillRuntime | None = None
