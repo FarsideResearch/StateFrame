@@ -19,7 +19,11 @@ KEPT = (
     "app/models/secret_binding.py", ".env.schema.ts", "id_rsa_tools.go",
     "id_dsa_config.rs", "id_ecdsa_loader.java", "id_ed25519_check.rb", ".env.setup.js",
     "id_rsa_codec.c", "id_rsa_codec.H", "secret_helper.sh",
-    "credential_store/module.py", ".envrc.example",
+    "credential_store/module.py", ".envrc.example", ".envrc.sh", "example.tfvars",
+    # Usually ordinary project files, so they stay in the copy.
+    "deploy/web.env", "locales/en/auth.json", ".yarnrc.yml", "gradle.properties", "nuget.config",
+    "google-services.json", "service-account.yaml", "ca.crt", "main.tf", ".terraform.lock.hcl",
+    "terraform.tfvars.example", "release.asc", "keystore.py", "config/key_properties.json",
 )
 EXCLUDED = (
     ".env", ".env.local", "server.pem", "id_rsa", "id_ed25519.pub",
@@ -30,6 +34,15 @@ EXCLUDED = (
     "credentials", ".git-credentials", "secrets.json", "secrets.yml", "secrets.toml",
     "config/app.secrets", "nested/.secrets/module.py", "nested/.SECRETS/other.py",
     "nested/SERVER.PEM",
+    ".envrc", ".envrc.local", ".dev.vars", ".pgpass", ".pg_service.conf", ".my.cnf", ".mylogin.cnf",
+    ".htpasswd", ".htdigest", "_netrc", "release.jks", "Release.JKS", "debug.keystore", "AuthKey_X.p8",
+    "login.ppk", "vault.kdbx", "office.ovpn", "ssh_host_rsa_key", "android/key.properties",
+    "terraform.tfstate", "terraform.tfstate.backup", "terraform.tfstate.1700000000.backup",
+    "terraform.tfstate.d/prod/terraform.tfstate", "prod.tfplan", "terraform.tfvars", "prod.auto.tfvars",
+    "prod.tfvars.json", ".terraformrc", "service-account.json", "service_account_prod.json",
+    "shop-firebase-adminsdk-abc.json", ".boto", ".s3cfg", "rclone.conf", ".databrickscfg", "kubeconfig",
+    "prod.kubeconfig", ".dockercfg", ".vault-token", ".vault_pass", ".sentryclirc", "kaggle.json",
+    "sftp-config.json",
 )
 
 

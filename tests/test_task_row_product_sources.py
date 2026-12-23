@@ -24,7 +24,7 @@ OLD_ENTRY_SUFFIXES = {
 }
 OLD_GENERIC_NAMES = {"Makefile", "makefile", "GNUmakefile", "Cargo.toml"}
 TARGET_SUFFIXES = (
-    ".vue", ".tf", ".tfvars", ".hcl", ".java", ".kt", ".go", ".rs", ".c", ".h",
+    ".vue", ".tf", ".hcl", ".java", ".kt", ".go", ".rs", ".c", ".h",
     ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".scala", ".jsx", ".tsx",
     ".mjs", ".cjs", ".scss", ".less", ".svelte", ".proto", ".graphql", ".gradle", ".xml",
     ".ps1", ".bat", ".lua", ".dart", ".r", ".jl", ".pl", ".ex", ".exs",
@@ -97,6 +97,8 @@ def test_product_source_table_covers_requested_suffixes_and_names():
     for name in ("Dockerfile", "Makefile", "CMakeLists.txt"):
         assert is_product_source(name, mode=TARGET), name
     assert not is_product_source("credentials.tf", mode=TARGET)
+    assert not is_product_source("infra/prod.tfvars", mode=TARGET)  # Terraform variables often hold secrets
+    assert is_product_source("infra/example.tfvars", mode=TARGET)
     assert not is_product_source("src/file.bin", mode=TARGET)
 
 

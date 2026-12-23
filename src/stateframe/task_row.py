@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from .engine.kernel_secret_paths import is_secret_file
 from .task_file_scope import TaskFileScopeError, parse_task_file_scope
 from .workcopy import WorkCopy, WorkCopyError
+from .check_scripts import CheckScripts, check_scripts
 from .test_runners import (discover_pytest_paths, is_test_file, judging_test_paths,
                            original_test_paths, protected_paths, validate_patterns)
 
@@ -741,8 +742,9 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         command=test_command)) | set(declared)
     test_files = {path for path in work.baseline if is_test_file(path)}
     lock_note = None
+    judges = check_scripts(test_command, work.baseline) if protect_tests != "off" else CheckScripts()
     if protect_tests == "all":
-        protected = all_protected
+        protected = all_protected | set(judges.files)
     else:
         protected = all_protected - test_files
         if protect_tests == "task":
@@ -753,6 +755,11 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
             else:
                 protected.update(selected)
             protected.update(declared)
+            protected.update(judges.files)
+    asked = sorted(set(judges.files) & {*requested, *(parsed_scope.paths or ())})
+    if asked and (requested & set(asked) or set(parsed_scope.paths or ()) <= protected):
+        raise TaskRowError(f"{', '.join(asked)} decides the result of --test-cmd and is locked by "
+                           f"--protect-tests {protect_tests}; use --protect-tests off to let the run change it")
     product = {path: text for path, text in texts.items()
                if path not in protected and (protect_tests != "all" or
                    not path.startswith(("tests/", "test/", "__tests__/")))}
@@ -819,4 +826,6 @@ def _build_generic_row(work: WorkCopy, *, task: str, checks: list[str] | None,
         row["test_file_paths"] = sorted(test_files)
     if lock_note:
         row["test_lock_note"] = lock_note
+    if judges.unknown and not patterns:
+        row["check_lock_note"] = "check file not identified, so not locked: " + "; ".join(judges.unknown)
     return row

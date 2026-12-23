@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Mapping, Protocol, Sequ
 from . import (_STARTUP_SPEC_KEY, _STARTUP_SWITCH, _startup_optimization_enabled,
                cache_metrics, outer_checks, outcomes, preflight, profiles, routes,
                storage_gc, test_interpreter, workcopy)
+from .check_scripts import check_script_lines, check_scripts
 from .test_runners import (DECLARED_TEST_SOURCE, declared_test_evidence, discover_check,
                             include_new_python, lock_initial_failing_tests, original_test_paths,
                             parse_command,
@@ -2703,6 +2704,11 @@ def prepare(options: RunOptions, printer=print) -> tuple[Path, workcopy.WorkCopy
     )
     if options.protect_tests == "all":
         original_tests.update(row.get("protected_test_paths", ()))
+    if options.runner_kind == "generic" and options.protect_tests != "off":
+        judges = check_scripts(test_argv, work.baseline)
+        original_tests.update(judges.files)
+        for line in check_script_lines(judges, options.task, globs=protected_globs):
+            printer(line)
     if HERO_OUTPUT_ENV in options._context_env:
         large_source_paths = editable_large_files(work, row)
         if large_source_paths:
@@ -7598,8 +7604,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         **({"acceptance": acceptance_state.get("summary") or {"host_total": 0, "host_passed": 0,
                                                               "attested": 0, "items": []}}
            if acceptance_active else {}),
-        **({"test_lock_note": spec["public_row"]["test_lock_note"]}
-           if "test_lock_note" in spec["public_row"] else {}),
+        **{name: spec["public_row"][name] for name in ("test_lock_note", "check_lock_note")
+           if name in spec["public_row"]},
         "protect_tests": spec.get("protect_tests", "all"),
         "endpoint": options.endpoint.public(),
         "provider_capabilities": _provider_preflight_records(options),

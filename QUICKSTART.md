@@ -61,6 +61,9 @@ This also covers a pytest run that stops for lack of progress. To lock every ori
 ```bash
 stateframe run --profile r2hc3 --repo path/to/your-repo --task "..." --in-place --protect-tests all --on-incomplete apply-checked
 ```
+
+With your own `--test-cmd`, this mode also locks the script that the command runs, such as `verify.py` in `python scripts/verify.py`. The start output warns when StateFrame cannot tell which file that is.
+
 With write permission, an incomplete run can change files and still exit with status 1.
 Check `apply-receipt.json` for the paths and [review the limits](KNOWN_LIMITATIONS.md#in-place-delivery-while-the-repository-is-being-edited).
 
