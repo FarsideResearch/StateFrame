@@ -19,6 +19,26 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+def _unreadable_message(root: Path, error: BaseException) -> str:
+    """Name the project entries that stopped the grading copy, relative to the working copy."""
+    failures = (error.args[0] if isinstance(error, shutil.Error) and error.args
+                and isinstance(error.args[0], list) else [(getattr(error, "filename", None), None, str(error))])
+    named = []
+    for failure in failures:
+        source, reason = failure[0], str(failure[-1])
+        try:
+            source = Path(os.fsdecode(source)).relative_to(root).as_posix()
+        except (TypeError, ValueError):
+            source = str(source) if source else "an entry"
+        reason = reason.split(": '", 1)[0]  # the reason repeats the absolute path
+        if f"{source} ({reason})" not in named:
+            named.append(f"{source} ({reason})")
+    shown = ", ".join(named[:5]) + (f" and {len(named) - 5} more" if len(named) > 5 else "")
+    return (f"cannot read {shown} in the working copy, so the result could not be checked. Nothing was "
+            "skipped or changed for it. Find the test or command that removes read permission from that "
+            "path, have it work in its own temp folder, and run again")
+
+
 def _sync_directory(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -214,12 +234,25 @@ class ContinuationWorkspace:
                 or bound_root.is_symlink() or original != bound_root.resolve()):
             raise WorkspaceError("grading source is not the bound execution workspace")
         target = self.directory / ("grading-" + uuid.uuid4().hex)
-        ignore = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".git")
+        caches = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".git")
+        top = os.fspath(original)
+
+        def ignore(directory, names):
+            # Checks run with HOME and TMPDIR in the top-level .test-tmp, so what a project's own
+            # tests leave there (unreadable files, pipes, sockets) is not part of the work.
+            omitted = set(caches(directory, names))
+            if os.fspath(directory) == top and ".test-tmp" in names:
+                omitted.add(".test-tmp")
+            return omitted
+
         from sys import modules
         workspace_consumers = modules.get("kernel_workspace_consumers")
         if (workspace_consumers is None
                 or not workspace_consumers.copy_pinned_workspace(original, target, ignore=ignore)):
-            shutil.copytree(original, target, symlinks=True, ignore=ignore)
+            try:
+                shutil.copytree(original, target, symlinks=True, ignore=ignore)
+            except (shutil.Error, OSError) as error:
+                raise WorkspaceError(_unreadable_message(original, error)) from error
         self._write("grading.json", {"source": str(original), "copy": str(target),
                                     "purpose": "terminal_grading_only"})
         return target

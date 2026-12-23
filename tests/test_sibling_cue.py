@@ -764,7 +764,8 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
         "Path(sys.argv[2]).write_text(json.dumps(hashes), encoding='utf-8')",
     ))
 
-    def capture(tree: Path, name: str, *, explicit_off: bool) -> tuple[list[bytes], bytes]:
+    def capture(tree: Path, name: str, *, explicit_off: bool, stable_tool_head: str | None,
+                final_cache_layout: str | None) -> tuple[list[bytes], bytes]:
         work = tmp_path / name
         work.mkdir()
         destination = work / "hashes.json"
@@ -780,6 +781,10 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
         environment["STATEFRAME_HOME"] = str(work / "stateframe-home")
         if explicit_off:
             environment[sibling_cue.MODE_ENV] = "off"
+        for switch, value in (("STATEFRAME_STABLE_TOOL_HEAD", stable_tool_head),
+                              ("STATEFRAME_FINAL_CACHE_LAYOUT", final_cache_layout)):
+            if value is not None:
+                environment[switch] = value
         command = [sys.executable, "-c", driver, str(work), str(destination)]
         if tree != historical:
             environment["STATEFRAME_HERO_SOURCE_EVIDENCE"] = "off"
@@ -800,13 +805,19 @@ def test_sibling_cue_off_matches_base_provider_wire(tmp_path, tmp_path_factory):
         assert summary["files_changed"] == ["shop/pricing.py"]
         return wires, (run / "workspace/shop/pricing.py").read_bytes()
 
+    # Every tree here ships the same wire-switch defaults, so no call overrides them.
     # Historical feature absence and current default-off are separate full-wire
     # controls. Between releases the only expected change is the task notice.
-    published_off, published_edit = capture(published, "published-off", explicit_off=True)
-    current_off, current_edit = capture(current, "current-off", explicit_off=True)
-    current_absent, current_absent_edit = capture(current, "current-absent", explicit_off=False)
-    historical_off, historical_edit = capture(historical, "historical-off", explicit_off=True)
-    historical_absent, historical_absent_edit = capture(historical, "historical-absent", explicit_off=False)
+    published_off, published_edit = capture(published, "published-off", explicit_off=True,
+        stable_tool_head=None, final_cache_layout=None)
+    current_off, current_edit = capture(current, "current-off", explicit_off=True,
+        stable_tool_head=None, final_cache_layout=None)
+    current_absent, current_absent_edit = capture(current, "current-absent", explicit_off=False,
+        stable_tool_head=None, final_cache_layout=None)
+    historical_off, historical_edit = capture(historical, "historical-off", explicit_off=True,
+        stable_tool_head=None, final_cache_layout=None)
+    historical_absent, historical_absent_edit = capture(historical, "historical-absent", explicit_off=False,
+        stable_tool_head=None, final_cache_layout=None)
 
     assert historical_absent == historical_off
     assert current_absent == current_off

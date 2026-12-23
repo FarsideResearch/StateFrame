@@ -323,12 +323,12 @@ _LINE_ENDING_CASES = (
     (
         "class Parent:\r    before = 0\r    class Target:\r        old = 1\r    after = 2\r",
         "class Target:\r    new = 11",
-        "class Parent:\r    before = 0\r    class Target:\n        new = 11\r    after = 2\r",
+        "class Parent:\r    before = 0\r    class Target:\r        new = 11\r    after = 2\r",
     ),
     (
         "# lead\r\nclass Parent:\r    class Target:\r\n        old = 2\n    after = 3\r# tail\n",
         "class Target:\n    new = 22",
-        "# lead\r\nclass Parent:\r    class Target:\n        new = 22\n    after = 3\r# tail\n",
+        "# lead\r\nclass Parent:\r    class Target:\r\n        new = 22\n    after = 3\r# tail\n",
     ),
     (
         "class Target:\n    old = 3\n# tail\n",
@@ -338,7 +338,7 @@ _LINE_ENDING_CASES = (
     (
         "class Target:\r\n    old = 4\r\n# tail\r\n",
         "class Target:\r    new = 44\r\n    note = 'mixed'\r",
-        "class Target:\n    new = 44\n    note = 'mixed'\r\n# tail\r\n",
+        "class Target:\r\n    new = 44\r\n    note = 'mixed'\r\n# tail\r\n",
     ),
 )
 
@@ -416,7 +416,10 @@ def test_generated_differential_cases_preserve_accepted_behavior_and_boundaries(
         if base_kind == "candidate":
             _assert_candidate(plan, index, prefix, suffix)
             if base_safe:
-                assert plan.candidate == base_candidate, f"case {index} diverged from the valid base result"
+                # The base wrote LF into every file; only the replaced class now follows the file.
+                body = base_candidate[len(prefix):len(base_candidate) - len(suffix)]
+                expected = prefix + edit.in_newline_style(body, source) + suffix
+                assert plan.candidate == expected, f"case {index} diverged from the valid base result"
         elif base_kind == "rejection":
             if plan.candidate is None:
                 assert json.loads(plan.rejection)["code"] == json.loads(base_rejection)["code"], (

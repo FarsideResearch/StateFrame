@@ -61,7 +61,7 @@ def test_public_resume_finishes_archive_after_process_dies_before_first_move(tmp
 
     executions = []
 
-    def finish_resumed_attempt(*_args):
+    def finish_resumed_attempt(*_args, **_kwargs):
         executions.append("executed")
         return {"result": "INTERRUPTED"}
 

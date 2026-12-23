@@ -758,6 +758,19 @@ def active() -> UnitPolicy | None:
     return _installed
 
 
+def _without_host_witness_files(manifest: object, candidate: Path) -> dict[str, object]:
+    """Drop what the host's witness author recorded writing and nothing has changed since.
+
+    A path alone proves nothing: tracked, model and shell files under tests/_witness stay.
+    """
+    author = (sys.modules.get("kernel_blind_witness")
+              or sys.modules.get("stateframe.engine.kernel_blind_witness"))
+    written = author.host_written(candidate) if author is not None else {}
+    return {path: entry for path, entry in manifest.items()
+            if path not in written
+            or written[path] != (None if entry.kind == "dir" else entry.digest)}
+
+
 def _manifest_digest(manifest: object, paths: set[str] | None = None) -> str:
     rows = {
         path: (entry.kind, entry.mode, entry.digest, entry.size)
@@ -891,7 +904,10 @@ def ready_to_auto_finish(
         from .kernel_effects import scan
     else:
         from kernel_effects import scan
-    if _manifest_digest(scan(candidate, exclude=_check_ignored)) != receipt.product_manifest_digest:
+    current = scan(candidate, exclude=_check_ignored)
+    if receipt.product_manifest_digest not in {
+            _manifest_digest(current),
+            _manifest_digest(_without_host_witness_files(current, candidate))}:
         return refused("manifest_mismatch")
     return True
 

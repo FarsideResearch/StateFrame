@@ -101,7 +101,7 @@ def test_parenthesized_decorator_uses_actual_at_token(apply, monkeypatch, ending
     prefix = "# @memo\nprevious = 'é'\n".replace("\n", ending)
     decorated = ending.join(["@(", "    # comment with @", "    memo", ")", OLD])
     candidate, _ = apply(prefix + decorated + ending, "@memo\n" + NEW)
-    assert candidate == prefix + "@memo\n" + NEW + ending
+    assert candidate == prefix + "@memo" + ending + NEW + ending
 
 
 @pytest.mark.parametrize(

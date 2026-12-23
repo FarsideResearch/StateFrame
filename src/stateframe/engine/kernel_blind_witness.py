@@ -1399,6 +1399,17 @@ def _parse_python_response(response: object) -> str | None:
     return _render_test_selection(source, tree, candidates, valid_candidates)
 
 
+# What this process's witness author created, by absolute path: file digest, or None for a directory.
+_HOST_WRITTEN: dict[str, str | None] = {}
+
+
+def host_written(root: str | Path) -> dict[str, str | None]:
+    """Host-created witness entries under ``root``, keyed by repo-relative path."""
+    base = Path(root).resolve()
+    return {Path(path).relative_to(base).as_posix(): digest
+            for path, digest in tuple(_HOST_WRITTEN.items()) if Path(path).is_relative_to(base)}
+
+
 def _safe_output_dir(repo_root: str | Path) -> tuple[Path, Path] | None:
     try:
         root = Path(repo_root).resolve(strict=True)
@@ -1409,7 +1420,10 @@ def _safe_output_dir(repo_root: str | Path) -> tuple[Path, Path] | None:
         for directory in (tests_dir, witness_dir):
             if directory.exists() and directory.is_symlink():
                 return None
+            created = not directory.exists()
             directory.mkdir(exist_ok=True)
+            if created:
+                _HOST_WRITTEN[str(directory)] = None
             if not directory.is_dir() or not directory.resolve().is_relative_to(root):
                 return None
         return root, witness_dir
@@ -1428,6 +1442,7 @@ def _write_exclusive(path: Path, source: str) -> bool:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(source.encode("utf-8"))
             stream.flush()
+        _HOST_WRITTEN[str(path)] = hashlib.sha256(source.encode("utf-8")).hexdigest()
         return True
     except OSError:
         if created:
@@ -2047,7 +2062,8 @@ def author_witnesses(
                 frozen = _freeze_witness(root, freeze_state, journal, obligation_id, target_rel, digest,
                                          authored=source_bytes)
             _store_record(journal, obligation_id, {"path": target_rel, "sha256": digest, "status": "authored"})
-            _event(journal, "blind_witness_authored", id=obligation_id, path=target_rel, sha256=digest)
+            _event(journal, "blind_witness_authored", id=obligation_id, path=target_rel, sha256=digest,
+                   requirement=str(record.get("obligation") or record.get("clause") or "")[:400])
             authored[obligation_id] = target_rel
             if (validator is not None and source != original_source
                     and (freeze_state is None or frozen == source_bytes)):
@@ -3023,6 +3039,8 @@ def _archive_dropped_witness(root: Path, relative: str, digest: str) -> str | No
         os.link(target, archived, follow_symlinks=False)
         created = True
         target.unlink()
+        if str(target) in _HOST_WRITTEN:
+            _HOST_WRITTEN[str(archived)] = _HOST_WRITTEN.pop(str(target))
         return archive_path
     except OSError as error:
         if created:

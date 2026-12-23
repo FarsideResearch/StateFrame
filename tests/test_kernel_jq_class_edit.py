@@ -29,7 +29,7 @@ def test_prepare_class_edit_preserves_whitespace_only_literal_lines(tmp_path):
         "class Parent:\n    class Target:\n        value = \"\"\"first\n"
     )
     value = ast.parse(plan.candidate).body[0].body[0].body[0].value.value
-    assert value == "first\n                \n        second\n        "
+    assert value == "first\n                \n            second\n            "
 
 
 def test_replace_fn_class_edit_uses_whitespace_preserving_normalization(
@@ -94,7 +94,7 @@ def test_other_line_terminators_do_not_shift_the_kept_lines(odd):
 
     result = edit._dedent_source_preserving_literal_blank_lines(source)
 
-    assert result == f'x = "a{odd}b"\ny = """p\n{_BLANK}\nq"""\n\nz = 1\n'
+    assert result == f'x = "a{odd}b"\ny = """p\n{_BLANK}\n    q"""\n\nz = 1\n'
 
 
 def test_blank_code_lines_are_normalized_as_before():

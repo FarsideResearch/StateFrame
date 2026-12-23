@@ -3908,6 +3908,25 @@
       "baseline": null,
       "witness_schema": "assertion_match",
       "witness_assertion": "assert OFF_PARITY_BASE == \"938e22e10b9d7e140aaa9c96a2fabb7995b6a875\""
+    },
+    {
+      "scenario_id": "test_definition_physical_lines_test_lf_edit_is_byte_identical_to_a_plain_splice",
+      "nodeid": "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice",
+      "item_nodeids": [
+        "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice[frame_integrity]",
+        "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice[hosted]",
+        "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice[jq_finish]",
+        "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice[legacy_class]"
+      ],
+      "jobs": {
+        "linux": "RUN",
+        "darwin": "RUN"
+      },
+      "prerequisites": [],
+      "optional_prerequisites": [],
+      "baseline": null,
+      "witness_schema": "assertion_match",
+      "witness_assertion": "assert result == original.replace(\"= 0\", \"= 1\")"
     }
   ],
   "optional_dependencies": [

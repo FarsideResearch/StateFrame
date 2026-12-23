@@ -12,13 +12,14 @@ resumed endpoint only answers turns after k.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from enginecheck import (
     HarnessError,
@@ -36,6 +37,9 @@ from stateframe.scripted_endpoint import Script, ScriptStepUnavailable, serve
 _ENGINE_TIMEOUT_SECONDS = 600
 _HOLD_SECONDS = 300
 _PENDING_WAIT_SECONDS = 120
+# A wait on the engine fails only after this long with no evidence that the run is moving.
+_IDLE_SECONDS = 120
+_CPU_EVIDENCE_SECONDS = 1.0
 _VALUE_CHARS = 200
 _MASK = "<masked>"
 _ABSENT = object()
@@ -65,6 +69,160 @@ class _HoldAfterTurns(Script):
         step = super().next_call(offered)
         self._answered += 1
         return step
+
+
+class _HoldReply:
+    """Mixin for any Script: answers `turns` main steps, then holds the next reply until released.
+
+    Steps a Script subclass serves from elsewhere (side calls with their own cursor) do not move
+    `position`, so they are answered as usual and never trip the hold.
+    """
+
+    def arm(self, turns: int) -> None:
+        self._hold_after = turns
+        self.held = threading.Event()
+        self.release = threading.Event()
+
+    def next_call(self, offered: list[str]) -> dict:
+        before = self.position
+        step = super().next_call(offered)
+        if before >= self._hold_after and self.position > before:
+            self.held.set()
+            if not self.release.wait(_HOLD_SECONDS):
+                raise TimeoutError("driver never released the held turn")
+            raise ScriptStepUnavailable(f"scripted interrupt before turn {self._hold_after + 1}")
+        return step
+
+
+def _session_cpu_seconds(session: int) -> float | None:
+    """CPU time used so far by every process of one session; None where /proc is not available."""
+    try:
+        entries = [name for name in os.listdir("/proc") if name.isdigit()]
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    ticks = 0
+    for name in entries:
+        try:
+            fields = Path("/proc", name, "stat").read_text().rpartition(")")[2].split()
+            if int(fields[3]) == session:
+                ticks += int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            continue  # the process ended between the listing and the read
+    return ticks / ticks_per_second
+
+
+class _Progress:
+    """Waits that follow evidence of progress instead of a fixed number of seconds.
+
+    Evidence is growth of the run's own records (requests on the wire, engine log, send and
+    checkpoint logs) or at least a second of CPU time used by the engine's session. A busy host
+    slows a run down without stopping it; a wait fails only when nothing moved for _IDLE_SECONDS
+    or the engine exited.
+    """
+
+    _RECORDS = ("engine.log", "sends.jsonl", "send-starts.jsonl", "tool-tape.jsonl", "checkpoints/events.jsonl")
+
+    def __init__(self, run_dir: Path, engine: subprocess.Popen) -> None:
+        self._run_dir = run_dir
+        self._engine = engine
+        self._cpu = _session_cpu_seconds(engine.pid)
+        self._cpu_read = time.monotonic()
+
+    def _records(self) -> tuple[int, ...]:
+        sizes = []
+        for name in self._RECORDS:
+            try:
+                sizes.append((self._run_dir / name).stat().st_size)
+            except OSError:
+                sizes.append(-1)
+        try:
+            sizes.append(len(os.listdir(self._run_dir / "wire")))
+        except OSError:
+            sizes.append(-1)
+        return tuple(sizes)
+
+    def _cpu_moved(self) -> bool:
+        now = time.monotonic()
+        if now - self._cpu_read < 1.0:
+            return False
+        self._cpu_read = now
+        used = _session_cpu_seconds(self._engine.pid)
+        if used is None or self._cpu is None or used - self._cpu < _CPU_EVIDENCE_SECONDS:
+            return False
+        self._cpu = used
+        return True
+
+    def wait(self, done: Callable[[], bool], what: str) -> None:
+        records, last_evidence = self._records(), time.monotonic()
+        while not done():
+            if self._engine.poll() is not None:
+                raise HarnessError(f"engine exited with {self._engine.returncode} before {what}")
+            current = self._records()
+            if current != records or self._cpu_moved():
+                records, last_evidence = current, time.monotonic()
+            elif time.monotonic() - last_evidence > _IDLE_SECONDS:
+                raise HarnessError(f"{what}: no new records and no CPU use for {_IDLE_SECONDS}s "
+                                   f"(records {dict(zip((*self._RECORDS, 'wire'), records))})")
+            time.sleep(0.05)
+
+
+def _checkpoint_settled(run_dir: Path) -> bool:
+    """A checkpoint save finished, or failed for good, so the checkpoint barrier answers at once."""
+    try:
+        events = (run_dir / "checkpoints" / "events.jsonl").read_bytes()
+    except OSError:
+        return False
+    return any(marker in events for marker in (b'"checkpoint_saved"', b'"checkpoint_failed"',
+                                               b'"checkpoint_disabled"'))
+
+
+def interrupt_in_flight(arguments: Sequence[str], environment: dict[str, str], run_dir: Path, document: dict,
+                        *, stop_after: int, script_class: type[Script] = Script,
+                        checkpoint_barrier: bool = True) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+    """Start a run and stop it with SIGTERM while the reply to main step stop_after+1 is in flight.
+
+    `arguments` must point the run at http://127.0.0.1:{port}/v1 through the literal "{endpoint}".
+    Returns the stopped process and the script steps it has not been given: what a resume needs.
+    Every wait follows the run's progress, so a slow host cannot fail it and a stuck run still does.
+    Pass checkpoint_barrier=False for a run that saves no checkpoints.
+    """
+    if stop_after < 1:
+        raise ValueError("stop_after must be at least 1")
+    held = type("Held" + script_class.__name__, (_HoldReply, script_class), {})(document)
+    held.arm(stop_after)
+    endpoint = serve(held)
+    url = f"http://127.0.0.1:{endpoint.server_port}/v1"
+    engine = subprocess.Popen([argument.replace("{endpoint}", url) for argument in arguments], env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        progress = _Progress(run_dir, engine)
+        try:
+            progress.wait(held.held.is_set, f"the engine sent turn {stop_after + 1}")
+            if checkpoint_barrier:
+                # Interrupt only after the run's checkpoint writer has saved.
+                progress.wait(lambda: _checkpoint_settled(run_dir), "the first checkpoint save")
+        except HarnessError:
+            if engine.poll() is None:
+                signal_run_owned(run_dir, engine, signal.SIGKILL, deadline=time.monotonic(),
+                                 what="stuck run cleanup", require_checkpoint_saved=False)
+            raise
+        signal_run_owned(run_dir, engine, signal.SIGTERM, deadline=time.monotonic() + _PENDING_WAIT_SECONDS,
+                         what=f"interrupt after turn {stop_after}", require_checkpoint_saved=checkpoint_barrier)
+    finally:
+        held.release.set()
+        endpoint.shutdown()
+        endpoint.server_close()
+    try:
+        out, err = engine.communicate(timeout=_ENGINE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        signal_run_owned(run_dir, engine, signal.SIGKILL, deadline=time.monotonic(), what="stuck interrupt",
+                         require_checkpoint_saved=False)
+        engine.communicate()
+        raise HarnessError("interrupted engine did not stop after SIGTERM") from error
+    side = getattr(held, "side", None)
+    remaining = [*(side.steps[side.position:] if side is not None else ()), *held.steps[stop_after:]]
+    return subprocess.CompletedProcess(engine.args, engine.returncode, out, err), remaining
 
 
 def _pointer_parts(pointer: str) -> list[str]:
@@ -199,16 +357,6 @@ def _document(steps: list[dict], **extra: object) -> dict:
     return {"model": "scripted", "steps": steps, "tokenize": {"mode": "ok"}, **extra}
 
 
-def _await_pending(run_dir: Path, turn: int) -> None:
-    """Wait for the engine to record turn's request on disk, which happens before the call is sent."""
-    pending = run_dir / "wire" / f"{turn:04d}.request.json"
-    deadline = time.monotonic() + _PENDING_WAIT_SECONDS
-    while not pending.is_file():
-        if time.monotonic() > deadline:
-            raise HarnessError(f"engine did not record the turn {turn} request")
-        time.sleep(0.05)
-
-
 def assert_resume_equivalent(scenario: Scenario, tmp_path: Path, *, stop_after: int,
                              allowed_volatile: Sequence[str] = ()) -> str:
     """Run uninterrupted, SIGTERM after turn stop_after is in flight, resume in a fresh process, compare turn k+1."""
@@ -225,32 +373,10 @@ def assert_resume_equivalent(scenario: Scenario, tmp_path: Path, *, stop_after: 
     environment = _engine_environment(scenario.switches)
 
     # Phase 1: stop the engine while turn stop_after+1 is in flight; its request stays recorded and unanswered.
-    held = _HoldAfterTurns(_document(scenario.steps), stop_after)
-    endpoint = serve(held)
-    url = f"http://127.0.0.1:{endpoint.server_port}/v1"
-    engine = subprocess.Popen(_engine_arguments(scenario, repo, run_dir, url), env=environment,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        if not held.held.wait(_PENDING_WAIT_SECONDS):
-            raise HarnessError(f"engine never sent turn {stop_after + 1}")
-        _await_pending(run_dir, stop_after + 1)
-        # Checkpoint barrier: interrupt only after the run's checkpoint writer has saved.
-        signal_run_owned(run_dir, engine, signal.SIGTERM, deadline=time.monotonic() + _PENDING_WAIT_SECONDS,
-                         what=f"interrupt after turn {stop_after}")
-    finally:
-        held.release.set()
-        endpoint.shutdown()
-        endpoint.server_close()
-    try:
-        out, err = engine.communicate(timeout=_ENGINE_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired as error:
-        signal_run_owned(run_dir, engine, signal.SIGKILL, deadline=time.monotonic(), what="stuck interrupt",
-                         require_checkpoint_saved=False)
-        engine.communicate()
-        raise HarnessError("interrupted engine did not stop after SIGTERM") from error
+    stopped, _ = interrupt_in_flight(_engine_arguments(scenario, repo, run_dir, "{endpoint}"), environment, run_dir,
+                                     _document(scenario.steps), stop_after=stop_after)
     if len(_request_paths(run_dir)) < stop_after + 1:
-        raise _post_run_failure(f"interrupted run recorded fewer than {stop_after + 1} requests", run_dir,
-                                subprocess.CompletedProcess(engine.args, engine.returncode, out, err))
+        raise _post_run_failure(f"interrupted run recorded fewer than {stop_after + 1} requests", run_dir, stopped)
 
     # Phase 2: a fresh process resumes the run; its endpoint only answers the turns after stop_after.
     # resume moves the interrupted wire/ to attempts/<n>/wire (resume.py:38, archive_attempt :971); run_dir/wire

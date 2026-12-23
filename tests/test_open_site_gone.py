@@ -12,6 +12,7 @@ import pytest
 
 from _stateframe_home import isolated_stateframe_home
 from engine_run import run_monitored
+from enginecheck.resume import interrupt_in_flight
 from stateframe.scripted_endpoint import Script, serve
 from kernel_file_ops import file_delete, file_move
 from kernel_stateframe_action_ledger import ActionLedgerError, build_framefit_action_context
@@ -214,24 +215,23 @@ def _scripted_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _scripted_resume(tmp_path: Path):
-    repo, script, server, run, environment, url = _scripted_fixture(tmp_path)
+    """Interrupt the run after the deletion, with the next read in flight, and resume it on the same limit."""
+    repo, script, server, run, environment, _url = _scripted_fixture(tmp_path)
+    server.shutdown()
+    server.server_close()
+    document = {"model": "scripted", "tokenize": {"mode": "ok"}, "steps": list(script.steps)}
+    first, remaining = interrupt_in_flight(
+        _cli_command(repo, run, "{endpoint}", keep_checkpoints=True), environment, run, document, stop_after=3)
+    assert [step["tool"] for step in remaining] == ["read", "str_replace", "run_tests", "done"]
+    assert (run / "checkpoints/LATEST").is_file(), "the deletion point had no saved checkpoint"
+    script = Script({**document, "steps": remaining})
+    server = serve(script)
     try:
-        first = run_monitored(
-            _cli_command(repo, run, url, max_turns=4, keep_checkpoints=True),
-            env=environment, capture_output=True, text=True, expected_seconds=240,
-            run_dir=run,
-        )
-        assert script.position in {3, 4}, "initial attempt passed the intended recovery point"
-        assert (run / "checkpoints/LATEST").is_file(), "the deletion point had no saved checkpoint"
-        resume_turns = 8
-        resume_command = [
-            sys.executable, "-m", "stateframe", "resume", str(run),
-            "--endpoint", url, "--model", "scripted", "--max-turns", str(resume_turns),
-            "--keep-checkpoints", "--quiet",
-        ]
         resumed = run_monitored(
-            resume_command, env=environment, capture_output=True, text=True,
-            expected_seconds=240, run_dir=run,
+            [sys.executable, "-m", "stateframe", "resume", str(run),
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
+             "--keep-checkpoints", "--quiet"],
+            env=environment, capture_output=True, text=True, expected_seconds=240, run_dir=run,
         )
     finally:
         server.shutdown()

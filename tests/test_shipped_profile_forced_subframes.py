@@ -71,6 +71,15 @@ def _wait_for_file(path: Path, timeout: float) -> bool:
     return True
 
 
+def _wait_for_unit_result(run_dir: Path, marker: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not list(run_dir.glob(f"parallel/*/units/{marker}/engine-result.json")):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def _write_fixture_slowly(path: Path, content: bytes) -> None:
     temporary = path.with_name(f".{path.name}.provisioning")
     with temporary.open("xb") as output:
@@ -122,42 +131,45 @@ def _run_with_delayed_fixture(
         expected_seconds: float, run_dir: Path, check: bool,
         capture_output: bool, text: bool,
         endpoint: strict_gate._StrictParallelEndpoint,
-        released_at: dict[str, float],
+        released_at: dict[str, float], order: tuple[str, str], delay_fixture: bool,
 ) -> subprocess.CompletedProcess[str]:
     assert check is False and capture_output and text
     repo = Path(command[command.index("--repo") + 1])
     fixture_paths = tuple(repo / name for name in (
         "left.py", "right.py", "tests/test_left.py", "tests/test_right.py",
     ))
-    fixture = {path: path.read_bytes() for path in fixture_paths}
-    for path in fixture_paths:
+    fixture = {path: path.read_bytes() for path in fixture_paths} if delay_fixture else {}
+    for path in fixture:
         path.unlink()
 
     gate = Path(env["TMPDIR"]) / f"fixture-gate-{run_dir.parent.name}"
     assert len(os.fsencode(gate.parent / "fixture.sock")) < _AF_UNIX_PATH_MAX
     child_environment = dict(env)
-    child_environment["SF_LOADWIRE_FIXTURE_GATE"] = str(gate)
+    if delay_fixture:
+        child_environment["SF_LOADWIRE_FIXTURE_GATE"] = str(gate)
     install_startup_hook(Path(command[0]), "loadwire_fixture_gate", _STARTUP_GATE_SOURCE)
 
     with start_monitored(
             command, cwd=cwd, env=child_environment, expected_seconds=expected_seconds,
             run_dir=run_dir, step="forced subframe CLI run",
     ) as process:
-        assert _wait_for_file(Path(f"{gate}.started"), _WATCHDOG_SECONDS), (
-            "engine did not reach the delayed fixture gate")
-        for path, content in fixture.items():
-            _write_fixture_slowly(path, content)
-        Path(f"{gate}.ready").write_text("ready", encoding="ascii")
+        if delay_fixture:
+            assert _wait_for_file(Path(f"{gate}.started"), _WATCHDOG_SECONDS), (
+                "engine did not reach the delayed fixture gate")
+            for path, content in fixture.items():
+                _write_fixture_slowly(path, content)
+            Path(f"{gate}.ready").write_text("ready", encoding="ascii")
 
+        # These waits only order the two children, so they share the run's own budget.
         for marker in ("left", "right"):
-            assert endpoint.wait_for_requests(marker, timeout=_WATCHDOG_SECONDS), (
+            assert endpoint.wait_for_requests(marker, timeout=expected_seconds), (
                 f"{marker} did not reach its first provider request")
-        for marker in ("left", "right"):
+        for marker in order:
             released_at[marker] = time.monotonic()
             endpoint.release_subframe(marker)
-        for marker in ("left", "right"):
-            assert endpoint.wait_for_requests(marker, count=2, timeout=_WATCHDOG_SECONDS), (
-                f"{marker} did not send its read result")
+            # One child finishes before the other may answer, which fixes the merge order.
+            assert _wait_for_unit_result(run_dir, marker, expected_seconds), (
+                f"{marker} did not finish")
         returncode = process.wait(timeout=expected_seconds)
         stdout, stderr = process.stdout_text, process.stderr_text
 
@@ -222,9 +234,11 @@ def _subframe_evidence(root: Path) -> tuple[tuple[object, ...], ...]:
 
 
 @pytest.mark.host_sandbox
+@pytest.mark.parametrize("order", [("left", "right"), ("right", "left")], ids=["left-first", "right-first"])
 def test_shipped_profile_forced_subframes_send_child_requests(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        short_loadwire_tmpdir: Path) -> None:
+        short_loadwire_tmpdir: Path, order: tuple[str, str]) -> None:
+    """Two runs merge in opposite orders, one with delayed fixtures; both send the same requests."""
     old_umask = os.umask(0o077)
     try:
         normal_root = tmp_path / "normal"
@@ -233,44 +247,41 @@ def test_shipped_profile_forced_subframes_send_child_requests(
         delayed_root.mkdir()
         endpoints: list[strict_gate._StrictParallelEndpoint] = []
 
-        class CapturingEndpoint(strict_gate._StrictParallelEndpoint):
-            def __init__(self, parent_steps: list[dict[str, object]],
-                         subframe_steps: dict[str, list[dict[str, object]]]) -> None:
-                super().__init__(parent_steps, subframe_steps)
-                endpoints.append(self)
-
-        monkeypatch.setattr(strict_gate, "_StrictParallelEndpoint", CapturingEndpoint)
-        strict_gate._run_forced_subframes(
-            normal_root, profile_environment=_profile_environment())
-        normal_endpoint = endpoints[-1]
-
-        class DelayedEndpoint(CapturingEndpoint):
+        class HeldEndpoint(strict_gate._StrictParallelEndpoint):
             def __init__(self, parent_steps: list[dict[str, object]],
                          subframe_steps: dict[str, list[dict[str, object]]]) -> None:
                 super().__init__(parent_steps, subframe_steps)
                 self.hold_subframe_request = {"left": 1, "right": 1}
+                # The second child's answer is held while the first child runs to its end.
+                self.barrier_timeout = 600.0
+                endpoints.append(self)
 
-        monkeypatch.setattr(strict_gate, "_StrictParallelEndpoint", DelayedEndpoint)
-        released_at: dict[str, float] = {}
+        monkeypatch.setattr(strict_gate, "_StrictParallelEndpoint", HeldEndpoint)
+        releases: list[dict[str, float]] = []
+        for root, merge_order, delay_fixture in (
+                (normal_root, order[::-1], False), (delayed_root, order, True)):
+            releases.append({})
 
-        def delayed_run(
-                command: Sequence[str], *, cwd: str | Path, env: dict[str, str],
-                expected_seconds: float, run_dir: Path, check: bool,
-                capture_output: bool, text: bool,
-        ) -> subprocess.CompletedProcess[str]:
-            return _run_with_delayed_fixture(
-                command, cwd=cwd, env=env, expected_seconds=expected_seconds,
-                run_dir=run_dir, check=check, capture_output=capture_output, text=text,
-                endpoint=endpoints[-1], released_at=released_at)
+            def held_run(
+                    command: Sequence[str], *, cwd: str | Path, env: dict[str, str],
+                    expected_seconds: float, run_dir: Path, check: bool,
+                    capture_output: bool, text: bool,
+                    merge_order=merge_order, delay_fixture=delay_fixture,
+            ) -> subprocess.CompletedProcess[str]:
+                return _run_with_delayed_fixture(
+                    command, cwd=cwd, env=env, expected_seconds=expected_seconds,
+                    run_dir=run_dir, check=check, capture_output=capture_output, text=text,
+                    endpoint=endpoints[-1], released_at=releases[-1], order=merge_order,
+                    delay_fixture=delay_fixture)
 
-        monkeypatch.setattr(strict_gate, "run_monitored", delayed_run)
-        strict_gate._run_forced_subframes(
-            delayed_root, profile_environment=_profile_environment())
-        delayed_endpoint = endpoints[-1]
+            monkeypatch.setattr(strict_gate, "run_monitored", held_run)
+            strict_gate._run_forced_subframes(root, profile_environment=_profile_environment())
+        normal_endpoint, delayed_endpoint = endpoints
     finally:
         os.umask(old_umask)
 
-    _assert_held_child_order(delayed_endpoint.requests, released_at)
+    for endpoint, released_at in zip(endpoints, releases, strict=True):
+        _assert_held_child_order(endpoint.requests, released_at)
     expected_evidence = (
         ("left", "COMMITTED", "PASS", True, (("modify", "left.py", 1, 1),), 2, 2),
         ("right", "COMMITTED", "PASS", True, (("modify", "right.py", 1, 1),), 2, 2),

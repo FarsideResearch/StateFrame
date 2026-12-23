@@ -794,9 +794,116 @@ def receipt_for_run(root: Path | str, executable: str, runtime: object | None = 
     return _fit(header + "\n" + note + sep + rest)
 
 
-def carry_receipt(receipt: str) -> str:
-    """Queue one result even when auto-verify retries before its solver send."""
-    from kernel_wire_delivery import carried_pending, carry
+# ---------------------------------------------------------------------------
+# Currency of queued receipts: only a receipt for the current tree is sent as current
+# ---------------------------------------------------------------------------
+
+_SUPERSEDED = (
+    "SUPERSEDED: this result is from an earlier revision of the files and is not the current state. "
+    "A test that failed below and has not been rerun since is unknown, not passed.")
+_UNCHANGING_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+                              ".test-tmp", ".venv", "venv", "node_modules", ".tox"})
+_COUNTS_RE = re.compile(r"(\d+) passed, (\d+) failed, (\d+) errors?\b")
+_NODE_RE = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
+_NOT_A_FULL_PASS_RE = re.compile(r"\b(?:skipped|deselected|xfailed|xpassed)\b")
+
+
+def tree_digest(root: Path | str) -> str:
+    """sha256 over every file a check can read (witnesses are set aside, caches are not inputs)."""
+    try:
+        from .kernel_tree_digest import path_entry, tree_digest as framed_digest
+    except ImportError:
+        from kernel_tree_digest import path_entry, tree_digest as framed_digest
+    entries = []
+    for directory, names, files in os.walk(root):
+        relative = os.path.relpath(directory, root).replace(os.sep, "/")
+        prefix = "" if relative == "." else relative + "/"
+        names[:] = sorted(name for name in names
+                          if name not in _UNCHANGING_DIRS and prefix + name != WITNESS_DIR)
+        for name in sorted([*files, *(n for n in names if os.path.islink(os.path.join(directory, n)))]):
+            path = Path(directory) / name
+            if name.startswith(".coverage"):
+                continue
+            if path.is_symlink() or path.is_file():
+                entries.append(path_entry(path, prefix + name))
+    return framed_digest("impacted-suite-tree/v1", entries)
+
+
+def _listed_failures(receipt: str) -> list[str] | None:
+    """Every failing node the receipt counts, or None when some are not named."""
+    header = receipt.partition("\n")[0]
+    counts = _COUNTS_RE.search(header)
+    if counts is None or "PARTIAL" in header:
+        return None
+    total = int(counts[2]) + int(counts[3])
+    nodes = _NODE_RE.findall(receipt)
+    return nodes if total and len(nodes) == total else None
+
+
+def _covers(selector: str, node: str) -> bool:
+    path = node.partition("::")[0]
+    selector = selector.rstrip("/")
+    return selector in (".", path, node) or path.startswith(selector + "/")
+
+
+class _QueuedReceipt:
+    """Decides, as a request is frozen, how a queued suite result may be worded."""
+
+    def __init__(self, receipt: str, root: Path, tree: str | None, journal: object) -> None:
+        self.receipt = receipt
+        self.root = root
+        self.tree = tree  # None: the files changed while the suite ran
+        self.journal = journal
+        self.passed: dict[str, set[str]] = {}  # tree digest -> selectors that passed on it
+        self._journaled: set[tuple[str, str]] = set()
+
+    def __call__(self, source: str) -> str | None:
+        current = tree_digest(self.root)
+        if self.tree == current:
+            return source
+        failures = _listed_failures(source)
+        passed = self.passed.get(current, set())
+        rerun = failures is not None and all(
+            any(_covers(selector, node) for selector in passed) for node in failures)
+        text = None if rerun or self._replaced(current) else f"{_SUPERSEDED}\n{source}"
+        action = "dropped" if text is None else "marked"
+        if self.journal is not None and (action, current) not in self._journaled:
+            self._journaled.add((action, current))
+            self.journal.emit("impacted_suite_receipt_superseded", action=action, receipt=source,
+                              receipt_tree=self.tree, current_tree=current, dispatch=False)
+        return text
+
+    def _replaced(self, current: str) -> bool:
+        """A complete suite result for the current files is queued as well."""
+        from kernel_wire_delivery import carried_revisers
+
+        return any(isinstance(other, _QueuedReceipt) and other.tree == current
+                   and other.receipt.startswith(("Full original suite", "Test suite rerun"))
+                   and "PARTIAL" not in other.receipt.partition("\n")[0]
+                   for other in carried_revisers())
+
+
+def note_passing_run(root: Path | str, selector: str | None, output: str) -> None:
+    """Remember which tests passed on which tree while an older suite result is still queued."""
+    from kernel_wire_delivery import carried_revisers
+
+    queued = [item for item in carried_revisers() if isinstance(item, _QueuedReceipt)]
+    if (not queued or not selector or selector.startswith("-") or " " in selector
+            or _NOT_A_FULL_PASS_RE.search(output)):
+        return
+    current = tree_digest(root)
+    for item in queued:
+        item.passed.setdefault(current, set()).add(selector)
+
+
+def carry_receipt(receipt: str, *, root: Path | None = None, tree: str | None = None,
+                  journal: object = None) -> str:
+    """Queue one result even when auto-verify retries before its solver send.
+
+    With ``root``, the result is re-checked against the files at delivery time; ``tree`` is the
+    digest taken before the suite ran.
+    """
+    from kernel_wire_delivery import carried_pending, carried_revisers, carry
 
     # The fallback reruns a directory. Pytest may pick up files outside the pinned inventory.
     if receipt.startswith(_FALLBACK_HEADER + ": "):
@@ -804,10 +911,15 @@ def carry_receipt(receipt: str) -> str:
         if receipt.endswith("\n" + _FOOTER):
             receipt = receipt.removesuffix(_FOOTER) + _NEUTRAL_FOOTER
     name = "impacted_suite_receipt"
+    tested = tree if root is not None and tree == tree_digest(root) else None
     for pending_name, pending in carried_pending():
         if pending_name == name and receipt in (pending, _as_cached_receipt(pending)):
+            for item in carried_revisers():
+                if isinstance(item, _QueuedReceipt) and item.receipt == pending:
+                    item.tree = tested
             return pending
-    carry(name, receipt)
+    carry(name, receipt,
+          revise=_QueuedReceipt(receipt, root, tested, journal) if root is not None else None)
     return receipt
 
 

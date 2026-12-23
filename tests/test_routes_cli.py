@@ -865,7 +865,7 @@ def test_resume_run_skips_unproven_pending_across_endpoint_moves_and_refusal(tmp
         record(run / "wire", 2, original)
         seen = []
 
-        def execute(_options, _started, _printer, run_dir, _work, spec):
+        def execute(_options, _started, _printer, run_dir, _work, spec, **_kwargs):
             resume_spec = spec["resume"]
             seen.append(resume_spec)
             current = moved if len(seen) == 1 else latest
@@ -998,7 +998,7 @@ def test_three_resumes_skip_unproven_pending_through_chained_endpoint_and_model_
         destinations = [(middle, "middle"), (latest, "latest"), (final, "final")]
         seen = []
 
-        def execute(_options, _started, _printer, run_dir, _work, spec):
+        def execute(_options, _started, _printer, run_dir, _work, spec, **_kwargs):
             index = len(seen)
             url, model = destinations[index]
             resume_spec = spec["resume"]
@@ -1053,7 +1053,7 @@ def test_unrouted_resume_never_prints_skipped_check(tmp_path, servers, monkeypat
     run = tmp_path / "run"
     runner.prepare(runner.RunOptions(repo=repo, task="Inspect app.py", endpoint=Endpoint(default, "base"),
                                      run_dir=run, profile="r2hc3"))
-    monkeypatch.setattr(runner, "_execute", lambda *_args: {"result": "INTERRUPTED"})
+    monkeypatch.setattr(runner, "_execute", lambda *_args, **_kwargs: {"result": "INTERRUPTED"})
     printed = []
     runner.resume_run(run, printer=printed.append)
     runner.resume_run(run, printer=printed.append)

@@ -268,7 +268,7 @@ def test_unstarted_start_hooks_run_during_resume_before_engine(tmp_path, monkeyp
     monkeypatch.setattr(runner, "check_slot_context", lambda *_args: None)
     monkeypatch.setattr(shell_host, "provision", lambda *_args: None)
 
-    def execute(_options, _started, _printer, _run, _work, current_spec):
+    def execute(_options, _started, _printer, _run, _work, current_spec, **_kwargs):
         captured.update(current_spec)
         return {"runtime_outcome": "budget_stop", "exit_code": 1}
 

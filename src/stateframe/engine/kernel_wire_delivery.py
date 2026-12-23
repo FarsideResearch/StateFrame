@@ -36,6 +36,9 @@ class _RequestContent:
     expectation: Expectation
     on_delivery: Callable[[], None] | None
     missed_requests: set[str] = field(default_factory=set)
+    # Run-wide blocks only: rebuild ``source`` for the request being frozen, or drop it with None.
+    revise: Callable[[str], str | None] | None = None
+    source: str = ""
 
 
 _PENDING: list[Expectation] = []
@@ -165,14 +168,15 @@ _CARRIED: dict[str | None, _CarriedRequest] = {}
 
 
 def carry(name: str, text: str, *, marker: str | None = None, request_id: str | None = None,
-          on_delivery: Callable[[], None] | None = None, **detail: object) -> Expectation | None:
+          on_delivery: Callable[[], None] | None = None,
+          revise: Callable[[str], str | None] | None = None, **detail: object) -> Expectation | None:
     """Register a complete block for a specific solver request or the next solver send."""
     text = str(text or "").strip()
     if not text:
         return None
     first = marker or text.splitlines()[0][:160]
     expectation = Expectation(name, first.encode("utf-8"), len(text.encode("utf-8")), dict(detail))
-    block = _RequestContent(text, expectation, on_delivery)
+    block = _RequestContent(text, expectation, on_delivery, revise=revise, source=text)
     if request_id:
         slot = _REQUEST_CONTENT.setdefault(request_id, {}).setdefault(name, block)
         return slot.expectation
@@ -207,6 +211,23 @@ def _offered(request_id: str | None) -> tuple[_RequestContent, ...]:
 
 def carried_pending(request_id: str | None = None) -> tuple[tuple[str, str], ...]:
     return tuple((block.expectation.name, block.text) for block in _offered(request_id))
+
+
+def carried_revisers() -> tuple[Callable[[str], str | None], ...]:
+    """The revision hooks of the run-wide blocks still waiting for delivery."""
+    return tuple(block.revise for block in _CARRY if block.revise is not None)
+
+
+def _revise_carried() -> None:
+    for block in list(_CARRY):
+        if block.revise is None:
+            continue
+        text = block.revise(block.source)
+        if text is None:
+            _CARRY.remove(block)
+        else:
+            block.text = text
+            block.expectation.content_bytes = len(text.encode("utf-8"))
 
 
 def _carrier_text(blocks: Sequence[_RequestContent]) -> str:
@@ -276,6 +297,7 @@ def append_carried(messages: object, *, request_id: str | None, call_purpose: ob
         return False
     delivery = _CARRIED.get(request_id)
     if delivery is None:
+        _revise_carried()
         offered = _offered(request_id)
         existing = list(_texts(messages))
         inserted = []

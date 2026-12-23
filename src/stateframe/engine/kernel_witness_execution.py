@@ -575,6 +575,25 @@ def _tree_revision(root: Path) -> str:
     return "sha256:" + manifest_digest(manifest)
 
 
+def product_revision(root: Path) -> str:
+    """Identify the product files alone, so a receipt can be matched to delivered bytes.
+
+    Generated check files and caches are left out; they are not part of a delivery.
+    Empty when the tree cannot be read, which matches nothing.
+    """
+    from kernel_blind_witness import _WITNESS_COPY_IGNORED
+    from kernel_effects import EffectError, scan
+
+    try:
+        manifest = scan(Path(root).resolve(), exclude=lambda path: (
+            path == "tests/_witness" or path.rpartition("/")[2] in _WITNESS_COPY_IGNORED))
+    except (OSError, EffectError, ValueError) as error:
+        _LOGGER.warning("Witness product revision unavailable (%s)", type(error).__name__)
+        return ""
+    files = sorted((path, entry.kind, entry.digest) for path, entry in manifest.items() if entry.kind != "dir")
+    return "sha256:" + hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+
 def _selectors(source: bytes, path: str, ident: str) -> tuple[str, ...]:
     from kernel_blind_witness import _python_test_candidates
 
@@ -1019,6 +1038,7 @@ def execute_current(root: Path, state: dict, journal: object,
         fields.pop("source")
         receipts.append(fields)
     emitter = getattr(journal, "emit", None)
+    product = product_revision(root) if callable(emitter) else ""
     executed_receipts = [fields for fields in receipts if fields["obligation_id"] not in carried]
     for verdict in stale:
         fields = _receipt_fields(verdict)
@@ -1046,20 +1066,21 @@ def execute_current(root: Path, state: dict, journal: object,
     if routing:
         for verdict in unrouted:
             if verdict.obligation_id not in carried:
-                _emit(emitter, "witness_executed", **asdict(verdict))
+                _emit(emitter, "witness_executed", **asdict(verdict), product=product)
         for verdict, route in events:
             fields = _receipt_fields(verdict)
             fields.pop("source")
             if route in {"pass", "product_red"}:
                 fields["source_digest"] = sources[verdict.obligation_id]["sha256"]
-            _emit(emitter, "witness_executed", **fields)
+            _emit(emitter, "witness_executed", **fields, product=product,
+                  requirement=str(sources[verdict.obligation_id].get("public_basis", ""))[:400])
             _emit(emitter, "decomp_atom_routed", atom=verdict.obligation_id, node=verdict.node_id,
                   revision=verdict.revision, route=route, receipt=verdict.receipt_id)
     else:
         for fields in executed_receipts:
-            _emit(emitter, "witness_executed", **fields)
+            _emit(emitter, "witness_executed", **fields, product=product)
     if plan is not None:
-        _emit(emitter, plan_event(), **plan.journal_fields())
+        _emit(emitter, plan_event(), **plan.journal_fields(), product=product)
     execution = {
         "revision": revision, "sources": sources,
         "delivered": previous.get("delivered", {}), "receipts": receipts,

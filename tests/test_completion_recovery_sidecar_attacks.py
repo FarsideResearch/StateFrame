@@ -20,6 +20,7 @@ from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
 from _timeouts import scaled
 from engine_run import run_monitored
+from enginecheck.resume import interrupt_in_flight
 from fixtures.process_signals import signal_run_owned
 from stateframe.scripted_endpoint import Script, serve
 
@@ -818,18 +819,23 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
 
     try:
         if resume_before_second_recovery:
-            initial = run_monitored(
-                run_command(3), env=env, capture_output=True, text=True,
-                expected_seconds=scaled(180),
-            )
-            assert len(script.requests) == 3, (
-                "initial attempt should stop after the first recovery result",
+            # Stop with the first recovery result answered and the fourth request in flight, then
+            # resume on the same limit. With checkpoints off the resume repeats the recorded sends.
+            server.shutdown()
+            server.server_close()
+            initial, remaining = interrupt_in_flight(
+                [argument.replace(endpoint, "{endpoint}") for argument in run_command(4)], env, run,
+                {"steps": list(script.steps)}, stop_after=3, checkpoint_barrier=False)
+            assert len(list((run / "wire").glob("*.request.json"))) == 4, (
+                "initial attempt should stop with the fourth request unanswered",
                 initial.stdout, initial.stderr,
             )
-            # With checkpoints off this starts a new attempt from the saved inputs.
+            before_resume = [json.loads(path.read_bytes()) for path in sorted((run / "wire").glob("*.request.json"))]
+            script = Script({"steps": remaining})
+            server = serve(script)
             resumed = run_monitored(
                 [sys.executable, "-m", "stateframe", "resume", str(run),
-                 "--endpoint", endpoint, "--model", "scripted", "--max-turns", "4",
+                 "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted",
                  "--quiet"],
                 env=env, capture_output=True, text=True, expected_seconds=scaled(180),
             )
@@ -843,11 +849,11 @@ def test_public_loopback_second_recovery_request_hides_internal_progress(
         server.shutdown()
         server.server_close()
 
-    # The plain attempt has four sends. A restart has the initial three, plus up to four.
-    assert 4 <= len(script.requests) <= (7 if resume_before_second_recovery else 4), (
-        result.stdout, result.stderr)
+    # The plain attempt has four sends. A resume repeats three from its records and sends the fourth.
+    requests = [*before_resume, *script.requests] if resume_before_second_recovery else script.requests
+    assert len(script.requests) == (1 if resume_before_second_recovery else 4), (result.stdout, result.stderr)
     script.assert_consumed()
-    for request in script.requests:
+    for request in requests:
         assert request.get("messages")
         _assert_request_has_no_internal_recovery_fields(request)
     rows = measurement_events(run)

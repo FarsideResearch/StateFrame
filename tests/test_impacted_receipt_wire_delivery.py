@@ -149,3 +149,149 @@ def test_fresh_auto_verify_receipt_reaches_the_next_solver_request(
             and event.get("body_sha256") == wire_hash
             for event in preceding_events
         ), "the sealed wire's authorship manifest must precede its delivery receipt"
+
+
+class _Journal:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def emit(self, kind: str, **fields: object) -> None:
+        self.events.append((kind, fields))
+
+
+def _suite(*failing: str, passed: int = 0) -> str:
+    header = (f"Full original suite (2 files; harness witnesses set aside): {passed} passed, "
+              f"{len(failing)} failed, 0 errors.")
+    return "\n".join([header, *(f"FAILED tests/test_{name}.py::test_{name} - assert" for name in failing)])
+
+
+def _two_files(root: Path) -> None:
+    (root / "tests").mkdir(parents=True)
+    for name in ("left", "right"):
+        (root / f"{name}.py").write_text("VALUE = 1\n")
+        (root / "tests" / f"test_{name}.py").write_text(f"def test_{name}(): pass\n")
+
+
+def _queue(root: Path, receipt: str, journal: _Journal) -> None:
+    from kernel_impacted_suite import carry_receipt, tree_digest
+
+    carry_receipt(receipt, root=root, tree=tree_digest(root), journal=journal)
+
+
+def _rerun(root: Path, *names: str, output: str = "1 passed") -> None:
+    from kernel_impacted_suite import note_passing_run
+
+    for name in names:
+        note_passing_run(root, f"tests/test_{name}.py", output)
+
+
+def _sent() -> str:
+    messages: list[dict[str, str]] = []
+    wire_delivery.append_carried(messages, request_id="r1", call_purpose="ORDINARY")
+    return "\n".join(message["content"] for message in messages)
+
+
+@pytest.fixture
+def carrier():
+    wire_delivery.reset_carry()
+    yield
+    wire_delivery.reset_carry()
+
+
+@pytest.mark.parametrize("order", [("left", "right"), ("right", "left")], ids=["left-first", "right-first"])
+def test_receipts_from_before_and_between_two_merges_are_withdrawn(tmp_path, carrier, order) -> None:
+    first, second = order
+    journal = _Journal()
+    _two_files(tmp_path)
+    before = _suite("left", "right")
+    _queue(tmp_path, before, journal)
+    (tmp_path / f"{first}.py").write_text("VALUE = 3\n")
+    between = _suite(second, passed=1)
+    _queue(tmp_path, between, journal)
+    (tmp_path / f"{second}.py").write_text("VALUE = 4\n")
+    _rerun(tmp_path, "left", "right")
+
+    assert _sent() == ""
+    assert [(kind, fields["action"], fields["receipt"]) for kind, fields in journal.events] == [
+        ("impacted_suite_receipt_superseded", "dropped", before),
+        ("impacted_suite_receipt_superseded", "dropped", between),
+    ]
+
+
+@pytest.mark.parametrize("rerun", [(), ("left",)], ids=["nothing-rerun", "other-test-rerun"])
+def test_a_failure_not_rerun_since_the_change_is_sent_as_superseded(tmp_path, carrier, rerun) -> None:
+    journal = _Journal()
+    _two_files(tmp_path)
+    receipt = _suite("right", passed=1)
+    _queue(tmp_path, receipt, journal)
+    (tmp_path / "right.py").write_text("VALUE = 4\n")
+    _rerun(tmp_path, *rerun)
+
+    sent = _sent()
+    assert sent.startswith("SUPERSEDED: ") and "unknown, not passed" in sent
+    assert sent.endswith("\n" + receipt)
+    assert [fields["action"] for _kind_, fields in journal.events] == ["marked"]
+
+
+def test_a_rerun_that_skipped_tests_or_preceded_another_edit_does_not_count(tmp_path, carrier) -> None:
+    _two_files(tmp_path)
+    _queue(tmp_path, _suite("right", passed=1), _Journal())
+    (tmp_path / "right.py").write_text("VALUE = 4\n")
+    _rerun(tmp_path, "right", output="1 skipped")
+    assert _sent().startswith("SUPERSEDED: ")
+    wire_delivery._CARRIED.clear()
+    _rerun(tmp_path, "right")
+    (tmp_path / "left.py").write_text("VALUE = 3\n")
+    assert _sent().startswith("SUPERSEDED: ")
+
+
+def test_a_receipt_for_the_current_tree_is_sent_unchanged(tmp_path, carrier) -> None:
+    journal = _Journal()
+    _two_files(tmp_path)
+    receipt = _suite("right", passed=1)
+    _queue(tmp_path, receipt, journal)
+    for ignored in (".pytest_cache/v", "tests/_witness/test_W.py", "__pycache__/left.pyc"):
+        (tmp_path / ignored).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / ignored).write_text("x")
+
+    assert _sent() == receipt
+    assert journal.events == []
+
+
+def test_a_newer_complete_result_replaces_the_outdated_one(tmp_path, carrier) -> None:
+    _two_files(tmp_path)
+    _queue(tmp_path, _suite("left", "right"), _Journal())
+    (tmp_path / "data.json").write_text("{}")
+    newer = _suite("right", passed=1)
+    _queue(tmp_path, newer, _Journal())
+
+    assert _sent() == newer
+
+
+def test_a_suite_that_ran_while_files_changed_is_not_current(tmp_path, carrier) -> None:
+    from kernel_impacted_suite import carry_receipt, tree_digest
+
+    _two_files(tmp_path)
+    started_on = tree_digest(tmp_path)
+    (tmp_path / "right.py").write_text("VALUE = 4\n")
+    carry_receipt(_suite("right", passed=1), root=tmp_path, tree=started_on, journal=_Journal())
+
+    assert _sent().startswith("SUPERSEDED: ")
+
+
+def test_private_check_view_reports_the_workspace_it_was_copied_from(tmp_path, monkeypatch) -> None:
+    import kernel_original_tests
+    from kernel_original_tests import live_root, pinned_check_view
+
+    root = tmp_path / "workspace"
+    _two_files(root)
+    # The view is taken only when an original test changed; its restored bytes are not under test.
+    monkeypatch.setattr(kernel_original_tests, "changed_original_tests",
+                        lambda _root, _expected: ("tests/test_left.py",))
+    monkeypatch.setattr(kernel_original_tests, "overlay_original_tests",
+                        lambda _view, _expected: ("tests/test_left.py",))
+    row = {"original_test_hashes": {"tests/test_left.py": "0" * 64}, "protect_tests": "off"}
+    with pinned_check_view(root, row) as view:
+        assert view != root
+        assert live_root(view) == root
+    assert live_root(root) == root

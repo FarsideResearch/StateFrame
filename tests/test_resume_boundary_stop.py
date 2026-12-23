@@ -38,6 +38,8 @@ def test_resume_after_stop(tmp_path, case, max_turns):
     wrapper.write_text(wrapper.read_text().removesuffix("runpy.run_path(child, run_name='__main__')\n") + f'''
 from dataclasses import replace
 from pathlib import Path
+# The same first path entry _child.py installs: this tree, not an installed StateFrame.
+sys.path.insert(0, str(Path(child).parent.parent))
 sys.path.insert(0, str(Path(child).parent / 'engine'))
 import kernel_final_wire_allocation as allocation
 import kernel_wire_truth_gate as truth
@@ -106,7 +108,7 @@ runpy.run_path(child, run_name='__main__')
         return sum(row["kind"] == "WIRE_TRUTH_BLOCKED" for row in measurement_events(run))
 
     try:
-        _, detail = cli("run", "--repo", str(repo), "--task", "Fix the discount in shop/pricing.py.",
+        _, detail = cli("run", "--repo", str(repo), "--task", "Fix the discount in shop/pricing.py.", "--profile", "r2hc3",
                         "--endpoint", endpoint, "--model", "scripted", "--run-dir", str(run),
                         "--test-python", sys.executable, "--max-turns", max_turns, "--quiet")
         before, sent = terminal(), len(script.requests)

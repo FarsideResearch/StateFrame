@@ -584,8 +584,9 @@ def test_import_guard_off_matches_switch_absent_request_bytes(tmp_path: Path) ->
 
 def test_import_guard_off_matches_release_head_request_bytes(
         tmp_path: Path, tmp_path_factory) -> None:
-    # Pre-feature engine on this branch (hero-push base); c37ddf28 is on a divergent line.
-    baseline = pinned_tree("46467d2f", tmp_path_factory)
+    # Released 0.12.49 (tag v0.12.49). The pre-feature base 46467d2f stopped matching when 0.12.2 changed request
+    # wording and the tool menu for every run, so both releases now run with the guard off.
+    baseline = pinned_tree("94e82ad6", tmp_path_factory)
     repo = tmp_path / "repo"
     package = repo / "src" / "stateframe"
     tests = repo / "tests"
@@ -606,16 +607,7 @@ def test_import_guard_off_matches_release_head_request_bytes(
     for label, source_root in (("head", baseline), ("guard-off", ROOT)):
         profile_source = source_root / "src" / "stateframe" / "profiles" / "r2hc3.json"
         profile = json.loads(profile_source.read_text(encoding="utf-8"))
-        # Hold budgets constant and exclude advisory text whose wire delivery changed.
-        profile["switches"].update({
-            "REACT_REASONING_BUDGET_TOKENS": "4096",
-            "STATEFRAME_HERO_OUTPUT_TOKENS": "24000",
-            "STATEFRAME_HERO_EXPECTED_OUTPUT_TOKENS": "16000",
-            "STATEFRAME_JIT_CLEARING_LINES": "off",
-            "STATEFRAME_REFUSAL_COMPACT": "off",
-        })
-        if label == "guard-off":
-            profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT"] = "off"
+        profile["switches"]["STATEFRAME_FINAL_DELIVERY_IMPORT"] = "off"
         profile_path = tmp_path / f"{label}-profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
         script = Script({

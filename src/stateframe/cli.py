@@ -1071,6 +1071,9 @@ def _print_summary(summary: dict) -> None:
     print(f"engine evidence: certification={labels.get('certification', 'unknown')}; "
           f"coverage={labels.get('coverage', 'unknown')}; readiness={labels.get('readiness', 'unknown')}; "
           f"unresolved requirements={facts.get('unresolved_gating_items', 'unknown')}")
+    from .generated_checks import terminal_lines
+    for line in terminal_lines(summary.get("generated_checks")):
+        print(line)
     if summary.get("apply_error"):
         print(f"apply error: {summary['apply_error']}")
 

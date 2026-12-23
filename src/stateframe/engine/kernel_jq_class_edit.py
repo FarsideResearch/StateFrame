@@ -13,6 +13,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import textwrap
 import tokenize
 from dataclasses import dataclass
@@ -150,9 +151,35 @@ def _newline_lines(source: str) -> list[str]:
     return lines if lines[-1] else lines[:-1]
 
 
-def _literal_blank_line_indexes(source: str) -> set[int] | None:
+def universal_newlines(source: str) -> str:
+    """Spell every physical newline "\n", which is how Python itself reads source."""
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def newline_style(source: str) -> str:
+    """The file's most frequent physical newline; a tie goes to the one seen first."""
+    crlf = source.count("\r\n")
+    counts = {"\r\n": crlf, "\n": source.count("\n") - crlf, "\r": source.count("\r") - crlf}
+    best = max(counts.values())
+    if not best:
+        return "\n"
+    return next(found.group() for found in re.finditer(r"\r\n|\r|\n", source)
+                if counts[found.group()] == best)
+
+
+def in_newline_style(fragment: str, source: str) -> str:
+    """Write new code with ``source``'s dominant newline.
+
+    A newline inside a string literal is converted too: Python reads every style as
+    "\n" there, so the value of the literal does not change.
+    """
+    return universal_newlines(fragment).replace("\n", newline_style(source))
+
+
+def _literal_line_indexes(source: str) -> set[int] | None:
+    """Indexes of the "\n" lines that begin inside a string literal."""
     lines = _newline_lines(source)
-    blank: set[int] = set()
+    literal: set[int] = set()
     starts: list[int] = []
     try:
         for token in tokenize.generate_tokens(iter(lines).__next__):
@@ -166,28 +193,78 @@ def _literal_blank_line_indexes(source: str) -> set[int] | None:
             else:
                 continue
             # The opening line's head is code; every later line of the literal is its content.
-            blank.update(index for index in range(first, min(token.end[0], len(lines)))
-                         if lines[index].isspace())
+            literal.update(range(first, min(token.end[0], len(lines))))
     except (SyntaxError, tokenize.TokenError):
         # Invalid payloads keep legacy normalization; the AST parser owns refusal.
         return None
-    return blank
+    return literal
+
+
+def _docstring_line_indexes(source: str) -> set[int]:
+    """Indexes of the "\n" lines after the first one of each docstring, if ``source`` parses."""
+    docstrings: set[int] = set()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        # An invalid payload is refused by its caller; until then no line counts as a docstring.
+        return docstrings
+    owners = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    for node in ast.walk(tree):
+        first = node.body[0] if isinstance(node, owners) and node.body else None
+        if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)):
+            docstrings.update(range(first.lineno, first.end_lineno))
+    return docstrings
+
+
+def indent_of(source: str, start: int, column: int) -> str:
+    """The spaces and tabs before ``start``; else ``column`` spaces (form feeds, a shared line)."""
+    head = source[max(source.rfind("\n", 0, start), source.rfind("\r", 0, start)) + 1:start]
+    return " " * column if head.strip(" \t") else head
 
 
 def _dedent_source_preserving_literal_blank_lines(source: str) -> str:
-    """Dedent a payload without erasing whitespace-only lines inside strings."""
-    dedented = textwrap.dedent(source)
-    if dedented == source:
-        return source
-    blank = _literal_blank_line_indexes(source)
-    if not blank:
-        return dedented
-    lines, kept = _newline_lines(source), _newline_lines(dedented)
-    if len(lines) != len(kept):
-        return dedented
-    for index in blank:
-        kept[index] = lines[index]
-    return "".join(kept)
+    """Dedent the code and docstrings of a payload; other string literal lines are kept as sent."""
+    literal = _literal_line_indexes(source)
+    if not literal:
+        dedented = textwrap.dedent(source)
+        return source if dedented == source else dedented
+    lines = _newline_lines(source)
+    # Blank the literal lines so they neither set the margin nor get rewritten.
+    masked = "".join(line[len(line.rstrip("\n")):] if index in literal else line
+                     for index, line in enumerate(lines))
+    kept = _newline_lines(textwrap.dedent(masked))
+    kept += [""] * (len(lines) - len(kept))
+    result = [lines[index] if index in literal else kept[index] for index in range(len(lines))]
+    # A docstring moves with its code, by the margin the code lost.
+    margin = next((line[:len(line) - len(kept[index])] for index, line in enumerate(lines)
+                   if index not in literal and line.strip()), "")
+    for index in literal & _docstring_line_indexes("".join(result)):
+        if result[index].strip() and result[index].startswith(margin):
+            result[index] = result[index][len(margin):]
+    return "".join(result)
+
+
+def indent_continuation_lines(segment: str, prefix: str, *, indent_blank: bool) -> list[str]:
+    """Split at physical newlines and indent the code lines after the first one.
+
+    Docstring lines with content move with the code. A line that begins inside any
+    other string literal is data and never gains the prefix.
+    """
+    normalized = universal_newlines(segment)
+    lines = normalized.split("\n")
+    if len(lines) > 1 and not lines[-1]:
+        lines.pop()
+    literal = _literal_line_indexes(normalized) or set()
+    docstrings = literal & _docstring_line_indexes(normalized)
+
+    def moves(index: int, line: str) -> bool:
+        if index in literal:
+            return index in docstrings and bool(line.strip())
+        return bool(line if indent_blank else line.strip())
+
+    return lines[:1] + [prefix + line if moves(index, line) else line
+                        for index, line in enumerate(lines[1:], start=1)]
 
 
 def _char_column(line: str, byte_column: int) -> int:
@@ -254,31 +331,19 @@ def _source_segment(source: str, node: ast.AST, *, include_decorators: bool = Fa
     return source[start:end]
 
 
-def _reindent(segment: str, column: int) -> str:
-    """Reindent a dedented multi-line segment for splicing at ``column``.
+def _reindent(segment: str, prefix: str) -> str:
+    """Reindent a dedented multi-line segment for splicing after ``prefix``.
 
     The FIRST line is spliced immediately after ``current[:start]``, which already
-    contains that column's leading whitespace (the caller never re-adds it) -- so
-    only continuation lines get the explicit ``column``-space prefix.  Prefixing
+    contains that indentation (the caller never re-adds it) -- so
+    only continuation lines get the explicit prefix.  Prefixing
     every line double-indents the first one and can produce an unparsable nested
     replacement (or, harmlessly, an over-indented top-level one).
     """
-    normalized = _dedent_source_preserving_literal_blank_lines(segment)
-    if column == 0:
-        # No indentation is needed. Only physical Python newlines are structural.
-        return normalized.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.splitlines()
-    if not lines:
+    normalized = _dedent_source_preserving_literal_blank_lines(universal_newlines(segment))
+    if not prefix or not normalized:
         return normalized
-    prefix = " " * column
-    literal_blank_lines = _literal_blank_line_indexes(normalized) or set()
-    if len(lines) != len(_newline_lines(normalized)):
-        literal_blank_lines = set()  # another line terminator is in the text: keep legacy reindent
-    reindented = [lines[0]] + [
-        prefix + line if line and index not in literal_blank_lines else line
-        for index, line in enumerate(lines[1:], start=1)
-    ]
-    return "\n".join(reindented)
+    return "\n".join(indent_continuation_lines(normalized, prefix, indent_blank=True))
 
 
 def _decorator_signature(node: ast.ClassDef) -> tuple[str, ...]:
@@ -308,7 +373,7 @@ def _add_missing_imports(candidate: str, imports: Sequence[ast.stmt], replacemen
         return candidate
 
     def render(nodes: Sequence[ast.stmt]) -> str:
-        return "".join(ast.unparse(node) + "\n" for node in nodes) + "\n"
+        return in_newline_style("".join(ast.unparse(node) + "\n" for node in nodes) + "\n", candidate)
 
     future_imports = [node for node in missing
                       if isinstance(node, ast.ImportFrom) and node.module == "__future__"]
@@ -336,9 +401,10 @@ def _add_missing_imports(candidate: str, imports: Sequence[ast.stmt], replacemen
             anchor = node.end_lineno or 0
         else:
             break
-    lines = candidate.splitlines(keepends=True)
-    if anchor and lines and not lines[anchor - 1].endswith("\n"):
-        lines[anchor - 1] += "\n"
+    # Physical lines only, as ast counts them.
+    lines = io.StringIO(candidate, newline="").readlines()
+    if anchor and lines and not lines[anchor - 1].endswith(("\n", "\r")):
+        lines[anchor - 1] += newline_style(candidate)
     block = render(ordinary_imports)
     return "".join(lines[:anchor]) + block + "".join(lines[anchor:])
 
@@ -363,7 +429,7 @@ def prepare_class_edit(
         return ClassEditPlan(handled=False)
     targets = _matching_targets(_class_targets(source_tree), target)
 
-    replacement = _dedent_source_preserving_literal_blank_lines(replacement)
+    replacement = _dedent_source_preserving_literal_blank_lines(universal_newlines(replacement))
     try:
         replacement_tree = ast.parse(replacement, filename=str(path))
     except SyntaxError:
@@ -461,8 +527,9 @@ def prepare_class_edit(
         payload_segment = _source_segment(
             replacement, payload, include_decorators=include_payload_decorators,
         )
-        candidate_segment = _reindent(payload_segment, selected.node.col_offset)
         start, end = _node_span(current, selected.node)
+        candidate_segment = _reindent(
+            payload_segment, indent_of(current, start, selected.node.col_offset))
     except IndexError:
         return ClassEditPlan(
             handled=True,
@@ -471,7 +538,7 @@ def prepare_class_edit(
                 hint=f"class edit could not map Python source positions for {selected.qualified_name}",
             ),
         )
-    candidate = current[:start] + candidate_segment + current[end:]
+    candidate = current[:start] + in_newline_style(candidate_segment, current) + current[end:]
     if payload_imports:
         candidate = _add_missing_imports(candidate, payload_imports, replacement)
         import kernel_inflight_fixes

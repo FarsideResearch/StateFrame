@@ -76,7 +76,7 @@ def changed_capture_tests(files: Mapping[str, bytes | None],
 
 
 _parent: Path | None = None
-_check_view: ContextVar[tuple[Path, tuple[str, ...]] | None] = ContextVar("pinned_check_view", default=None)
+_check_view: ContextVar[tuple[Path, tuple[str, ...], Path] | None] = ContextVar("pinned_check_view", default=None)
 _check_cache_names = frozenset({"__pycache__", ".pytest_cache", ".test-tmp"})
 
 
@@ -172,11 +172,17 @@ def pinned_check_view(root: Path, row: Mapping[str, object]) -> Iterator[Path]:
         view = Path(scratch) / "repo"
         shutil.copytree(root, view, symlinks=True, ignore=check_copy_ignore)
         changed = overlay_original_tests(view, expected)
-        token = _check_view.set((view, changed))
+        token = _check_view.set((view, changed, root))
         try:
             yield view
         finally:
             _check_view.reset(token)
+
+
+def live_root(root: Path) -> Path:
+    """The workspace a private check view was copied from; ``root`` itself otherwise."""
+    active = _check_view.get()
+    return active[2] if active is not None and active[0] == root else root
 
 
 def edited_check_paths(root: Path) -> tuple[str, ...]:
