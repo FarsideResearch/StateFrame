@@ -37,13 +37,6 @@ def enabled() -> bool:
     return mode() == "on"
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    for line in source.splitlines(keepends=True):
-        offsets.append(offsets[-1] + len(line))
-    return offsets
-
-
 def definition_span(source: str, node: ast.AST) -> tuple[int, int]:
     """Return a definition's source span, including all decorators.
 
@@ -54,16 +47,9 @@ def definition_span(source: str, node: ast.AST) -> tuple[int, int]:
     """
     if not isinstance(node, _DEFINITION_TYPES):
         raise TypeError("definition span requires a function or class node")
-    offsets = _line_offsets(source)
-    decorators = list(getattr(node, "decorator_list", ()))
-    starts = [node, *decorators]
-    start_line = min(int(getattr(item, "lineno", 1)) for item in starts)
-    start_col = min(int(getattr(item, "col_offset", 0)) for item in starts)
-    end_line = int(getattr(node, "end_lineno", getattr(node, "lineno", 1)))
-    end_col = int(getattr(node, "end_col_offset", 0))
-    start_index = offsets[max(0, start_line - 1)] + start_col
-    end_index = offsets[max(0, end_line - 1)] + end_col
-    return start_index, end_index
+    from kernel_jq_class_edit import _node_span
+    # Physical lines and UTF-8 byte columns, as ast reports them.
+    return _node_span(source, node, include_decorators=True)
 
 
 def definition_source(source: str, node: ast.AST) -> str:

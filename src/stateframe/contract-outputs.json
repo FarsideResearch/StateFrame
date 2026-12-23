@@ -1163,6 +1163,30 @@
       "condition": "Written when the engine records a structured event."
     },
     {
+      "file": "saved-work.json",
+      "format": "json",
+      "since": "0.12.51",
+      "optional": true,
+      "fields": [
+        {
+          "name": "source",
+          "type": "string",
+          "since": "0.12.51",
+          "stable": false,
+          "optional": false
+        },
+        {
+          "name": "attempt",
+          "type": "integer",
+          "since": "0.12.51",
+          "stable": false,
+          "optional": false
+        }
+      ],
+      "condition": "Written when a run is resumed, naming the stopped attempt's saved working copy.",
+      "stability": "internal"
+    },
+    {
       "file": "best-checkpoint.json",
       "format": "json",
       "since": "0.11.12",

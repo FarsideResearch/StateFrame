@@ -483,6 +483,7 @@ def test_f026_effective_value_winning_off_request_bytes_match_public_predecessor
             traces[label] = _off_resume_trace(
                 tmp_path, tree, target, run, profile, stable_tool_head="on", switch=None,
                 resume_switch=resume_switch, hero_source_evidence="off" if tree != reference else None,
+                final_cache_layout="off",
             )
             diffs[label] = (run / "final.diff").read_bytes()
         _, baseline_tape = traces["historical"]
@@ -498,14 +499,14 @@ def test_f026_effective_value_winning_off_request_bytes_match_public_predecessor
 
 
 def _off_resume_trace(tmp_path, tree, target, run, profile, *, stable_tool_head,
-                      switch, resume_switch, hero_source_evidence):
+                      switch, resume_switch, hero_source_evidence, final_cache_layout):
     python = tree_python(tree / "src", tmp_path / f"{run.parent.name}-python")
     assert_tree_imports(python, tree / "src", Path(tree.anchor))
     with _provider() as provider:
         trace = _run_and_resume(
             python, target, run, provider, tmp_path=tmp_path, profile=profile, switch=switch,
             resume_switch=resume_switch, hero_source_evidence=hero_source_evidence,
-            stable_tool_head=stable_tool_head, final_cache_layout="off",
+            stable_tool_head=stable_tool_head, final_cache_layout=final_cache_layout,
         )
     assert all("config_provenance" not in _frame(raw) for raw in trace[1])
     summary = json.loads((run / "summary.json").read_bytes())
@@ -525,6 +526,7 @@ def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_r
         released = _off_resume_trace(
             tmp_path, published, target, tmp_path / "public" / "run", profile,
             stable_tool_head="off", switch=None, resume_switch=None, hero_source_evidence="off",
+            final_cache_layout="off",
         )
     else:
         profile = None
@@ -534,6 +536,7 @@ def test_f026_current_profile_keeps_default_and_explicit_off_identical_through_r
         trace = _off_resume_trace(
             tmp_path, ROOT, target, run, profile, switch=switch, resume_switch=resumed_switch,
             hero_source_evidence="off" if historical_pressure else None, stable_tool_head="off",
+            final_cache_layout="off",
         )
         if historical_pressure:
             bodies = [json.loads(raw) for raw in trace[1]]

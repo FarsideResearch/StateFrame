@@ -529,3 +529,27 @@ def test_fallback_display_requires_the_exact_host_header() -> None:
         assert kis.carry_receipt(diagnostic) == diagnostic
     finally:
         reset_carry()
+
+
+def test_tree_digest_frames_names_and_link_targets(tmp_path):
+    """Two different trees must never read as one, or a stale suite result would count as current."""
+    from kernel_impacted_suite import tree_digest
+
+    one, two, plain = (tmp_path / name for name in ("one", "two", "plain"))
+    for root in (one, two, plain):
+        root.mkdir()
+    (one / "a").symlink_to("x\ny")
+    (one / "b").symlink_to("z")
+    (two / "a").symlink_to("x")
+    (two / "y\nb").symlink_to("z")
+    assert tree_digest(one) != tree_digest(two)
+
+    (plain / "a").write_text("one", encoding="utf-8")
+    before = tree_digest(plain)
+    assert before == tree_digest(plain)
+    (plain / "__pycache__").mkdir()
+    (plain / "__pycache__" / "a.pyc").write_bytes(b"cache")
+    (plain / ".coverage").write_bytes(b"cache")
+    assert before == tree_digest(plain)
+    (plain / "a").write_text("two", encoding="utf-8")
+    assert before != tree_digest(plain)

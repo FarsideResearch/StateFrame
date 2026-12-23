@@ -28,6 +28,8 @@ RELEASE_COMMIT = "33c6c511611cc249b90b47930905a8e60648c05c"
 RELEASE_TREE = "59bef5821e45d506309bbb5efb5ed3fb59e52279"
 
 EXPECTED_ENTRIES = (
+    ("tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice",
+     "all"),
     ("tests/test_shell_late_writer_parity.py::test_late_write_meets_the_multi_read_outcome",
      "all"),
     ("tests/test_shell_late_writer_parity.py::test_late_write_before_capture_after_a_restoration_is_fatal",
@@ -353,6 +355,8 @@ _PLATFORM_REASONS = {
 
 
 EXPECTED_ASSERTIONS = {
+    "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice":
+        'assert result == original.replace("= 0", "= 1")',
     "tests/test_shell_late_writer_parity.py::test_late_write_meets_the_multi_read_outcome":
         "assert results[0] == results[1]",
     "tests/test_shell_late_writer_parity.py::test_late_write_before_capture_after_a_restoration_is_fatal":
@@ -726,6 +730,8 @@ REPLAY_CASE_IDS = (
 
 
 PARAMETERIZED_ITEM_SUFFIXES = {
+    "tests/test_definition_physical_lines.py::test_lf_edit_is_byte_identical_to_a_plain_splice": (
+        "frame_integrity", "hosted", "jq_finish", "legacy_class"),
     "tests/test_mutation_adversarial_parity.py::test_mutation_l0_request_bytes_match_pinned_releases":
         ("unset-off-discount_bug", "unset-off-tiny_site", "unset-off-brief_to_report",
          "unset-on-discount_bug", "unset-on-tiny_site", "unset-on-brief_to_report",

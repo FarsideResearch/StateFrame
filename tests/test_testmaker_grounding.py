@@ -256,6 +256,16 @@ def _sample(tmp_path):
     return workspace
 
 
+def _without_report_fields(captured):
+    """Drop what only the run summary reads; receipts now name the product files they ran on."""
+    rows = [json.loads(line) for line in bytes.fromhex(captured["journal"]).splitlines()]
+    for row in rows:
+        if row["kind"] in {"witness_executed", "witness_execution_bounded"}:
+            row.pop("product", None)
+            row.pop("requirement", None)
+    return {**captured, "journal": b"".join(json.dumps(row).encode() + b"\n" for row in rows).hex()}
+
+
 @pytest.mark.host_sandbox
 def test_off_has_identical_request_journal_and_ready_tape_bytes(
     tmp_path, tmp_path_factory
@@ -295,7 +305,7 @@ def test_off_has_identical_request_journal_and_ready_tape_bytes(
     off = run(_ROOT, "off", "off")
     assert "decomp_atom_routed" in old["kinds"]
     assert len(old["requests"]) > 1
-    assert off == old
+    assert _without_report_fields(off) == _without_report_fields(old)
 
     on = run(_ROOT, "default")
     assert "decomp_atom_routed" not in on["kinds"]

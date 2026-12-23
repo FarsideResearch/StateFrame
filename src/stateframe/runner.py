@@ -46,13 +46,14 @@ from .engine.kernel_prompt_accounting import ProviderCost
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
 from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointModelListingError, _is_loopback
-from . import task_acceptance_host
+from . import generated_checks, task_acceptance_host
 from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, repo_relative, widened_scope_paths
 from .engine import kernel_reason_log as _reason_log
 from .engine.kernel_custom_tools import CustomToolError, load_tool_files
 from .engine.kernel_mcp_tools import load_mcp_files, discover as discover_mcp
 from .engine.kernel_tool_settings import ToolSettings
 from . import instructions as project_instructions
+from . import saved_work
 from .skills import (Skill, SkillError, bundled_comparison_caption_selection, measured_skills_digest, resolve_skills,
                      skills_digest, verify_records)
 from .state_dirs import private_directory
@@ -6376,6 +6377,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             route_changes = _compare_resume_routes(spec.get("routes"), options._routes, options.route_cli,
                                                    old_default=old_default, new_default=new_default)
             lock = resume_module.hold_run_lock(run_dir)  # noqa: F841 - held until this resume returns
+            saved = _capture_saved_work(run_dir, state)
             recovery_value = state.get("parallel_recovery")
             if recovery_value is not None:
                 if recovery_value.get("schema") == "stateframe-parallel-input-refusal/1":
@@ -6499,7 +6501,7 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
                     raise RunError(f"HOOK_CONTAINMENT: {error}") from error
                 except (hook_host.HookConfigError, OSError, ValueError) as error:
                     raise resume_module.ResumeRefused(str(error)) from error
-            summary = _execute(options, started, printer, run_dir, work, spec)
+            summary = _execute(options, started, printer, run_dir, work, spec, saved=saved)
             refused = (summary.get("checkpoint_refused") or _checkpoint_refusal(run_dir, summary.get("child_exit_code"))
                        if checkpoint and checkpoint.get("status") != "skipped" else None)
             if refused is None:
@@ -6508,6 +6510,8 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             # refused attempt's files and replay the interrupted attempt from the start instead.
             printer(f"checkpoint restore refused ({refused}); falling back to replaying the run")
             state["attempt"] = int(state["attempt"]) + 1
+            state["spec"] = spec
+            saved = _capture_saved_work(run_dir, state)
             resume_module.archive_attempt(state, ENGINE_DIR, use_checkpoint=False, tape_from=previous,
                                           replay_external=replay_external, timeout_override_s=timeout_s)
             spec = _resume_spec(run_dir, endpoint)
@@ -6519,9 +6523,48 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             from .shell_host import provision
             provision(options, run_dir, spec)
             work = _fresh_resume_workcopy(run_dir, options.repo)
-            return _execute(options, started, printer, run_dir, work, spec)
+            return _execute(options, started, printer, run_dir, work, spec, saved=saved)
     finally:
         options._deadline = None
+
+
+def _replay_complete(run_dir: Path, resume: object) -> bool:
+    """Whether this attempt got back through every exchange recorded before it."""
+    if not isinstance(resume, dict) or not (tape := resume.get("tape")):
+        return False
+    try:
+        replayed = sum(json.loads(line).get("replayed") is True
+                       for line in (run_dir / "sends.jsonl").read_text().splitlines() if line.strip())
+    except FileNotFoundError:
+        replayed = 0
+    except (OSError, ValueError, AttributeError):
+        return False
+    restored = _verified_checkpoint_prefix(run_dir, resume.get("checkpoint"), len(tape), replayed)
+    return restored + replayed >= len(tape)
+
+
+def _capture_saved_work(run_dir: Path, state: dict) -> bool:
+    """Refuse a restart that would drop the stopped attempt's work; otherwise only note where it is kept."""
+    spec = state["spec"]
+    interrupted = resume_module._interrupted_archive(run_dir, spec)
+    records = run_dir if interrupted is None or (run_dir / "workspace").is_dir() else interrupted
+    archive = interrupted or run_dir / "attempts" / str(state["attempt"])
+    try:
+        if int(state["max_turns"]) != int(spec["max_turns"]):
+            # A raised step limit repeats nothing: the engine starts again from the starting files
+            # and cannot take the stopped attempt's changes with it. Refuse rather than lose them.
+            changed = saved_work.unreplayed(run_dir, records)
+            if changed:
+                raise resume_module.ResumeRefused(
+                    f"cannot resume with a larger step limit: the stopped attempt changed {len(changed)} "
+                    "file(s) and a raised limit restarts from the starting files, which would drop that saved "
+                    f"work. Nothing was changed. The saved work stays in {records / 'workspace'}. "
+                    + saved_work.how_to_continue(changed, records / "workspace", Path(spec["repo"])))
+    except saved_work.SavedWorkError as error:
+        raise resume_module.ResumeRefused(str(error)) from error
+    # Every other resume repeats the recorded run from the start snapshot, exactly as before:
+    # the stopped copy is not read and cannot refuse it.
+    return saved_work.record(run_dir, archive)
 
 
 def _resume_spec(run_dir: Path, endpoint: Endpoint) -> dict:
@@ -7156,7 +7199,7 @@ def _project_final_outcome(summary: dict[str, object], projection_args: dict[str
 
 
 def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: workcopy.WorkCopy,
-             spec: dict) -> dict[str, object]:
+             spec: dict, *, saved: bool = False) -> dict[str, object]:
     required_ledger_enabled = _required_test_ledger_enabled()
     required_ledger, initial_ledger_reason = _new_required_test_ledger(required_ledger_enabled)
     required_ledger_reasons = ({"ledger": initial_ledger_reason}
@@ -7285,6 +7328,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     dropped_paths: list[str] = []
     artifact_digest, digest, promotion_changes = None, None, None
     candidate_file_digests = None
+    delivered_product = None
     authored_tests = {}
     after = {"command": test_cmd, "exit_code": None, "passed": None, "tail": "checks not run"}
 
@@ -7299,6 +7343,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                selection_error: str | None) -> None:
         nonlocal terminal, candidate, written, candidate_error, dropped_paths, artifact_digest
         nonlocal digest, promotion_changes, candidate_file_digests, authored_tests, after, cancelled
+        nonlocal delivered_product
         terminal, candidate, candidate_error = engine_terminal, selected, selection_error
         cancelled = (cancelled or child_exit in (130, -2)
                      or terminal.get("result") in ("CANCELLED", "CANCELED"))
@@ -7355,6 +7400,16 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             raise
         except (RunError, workcopy.WorkCopyError, OSError, ValueError) as error:
             candidate_error = str(error)
+        if saved and not _replay_complete(run_dir, spec.get("resume")):
+            # Delivery is unchanged: only what this attempt's engine rebuilt is delivered or applied.
+            # The note is information only, so a wrong replay count can cost a line, never a file.
+            kept = saved_work.kept(run_dir)
+            if kept is not None:
+                printer("resume: this attempt may have stopped before it repeated the recorded run; the work "
+                        f"saved at the earlier stop is kept in {kept} and was not delivered")
+        # Read before any host check can write into the tree.
+        delivered_product = generated_checks.delivered_revision(
+            work.copy, spec.get("environment") or {}, _workspace_engine_imports)
         candidate_file_digests = {} if options.in_place or task_scope else None
         # The initial compileall file list predates files created during the run.
         auto_compile = (options.check_source == "build" and test_cmd is not None
@@ -7832,6 +7887,11 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                         raise RunError(
                             "incomplete changes were applied, but the application record could not be finalized"
                         ) from error
+    # Reporting only: added after every outcome, exit code and apply decision is settled.
+    checks_report = generated_checks.collect(
+        run_dir, delivered_product, spec.get("environment") or {}, provider_sends=summary.get("provider_sends") or 0)
+    if checks_report is not None:
+        summary["generated_checks"] = checks_report
     _write_json_atomic(run_dir / "summary.json", summary, sort_keys="applied_with_contested_originals" not in summary)
     removed = finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
                                  keep_run_env=options.keep_run_env, printer=printer,

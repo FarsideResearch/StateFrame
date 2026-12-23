@@ -95,7 +95,9 @@ parent-only. See
 
 Some runs let the agent replace a complete top-level function or class. Text inside string literals is treated as data. Lines that hold only spaces, and characters such as the Unicode line separator, are kept as the agent sent them. For example, a template that needs an indented blank line keeps it.
 
-See [known limitations](../../KNOWN_LIMITATIONS.md#replacing-whole-definitions) for nested classes and CRLF files.
+Only real Python newlines separate lines. When a nested definition is indented to fit its parent, docstrings move with the code. Their lines that hold only spaces are kept as sent. Lines inside every other string literal, such as an assigned template or an argument, are data and are not indented.
+
+New code uses the newline style that appears most often in the file (LF, CRLF or CR). That includes newlines inside multi-line strings, which Python reads as `\n` in every style, so their values do not change. A file with mixed endings keeps every byte outside the replaced definition. A whole-file replacement writes the content as sent.
 
 ## Choosing a unique replacement
 

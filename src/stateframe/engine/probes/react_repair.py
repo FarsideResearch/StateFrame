@@ -20,7 +20,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import tokenize
 import urllib.error
@@ -2875,46 +2874,9 @@ def _is_alias_assignment(statement: ast.stmt) -> bool:
 
 
 def _source_span(source: str, node: ast.AST) -> tuple[int, int]:
-    from kernel_frame_edit_integrity import definition_span, enabled as integrity_enabled
-    from kernel_inflight_fixes import enabled as inflight_fixes_enabled
-
-    inflight_fix = inflight_fixes_enabled()
-    if (integrity_enabled() and not inflight_fix
-            and isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))):
-        return definition_span(source, node)
-    lines = source.splitlines(keepends=True)
-    if not inflight_fix:
-        start_line = max(0, int(getattr(node, "lineno", 1)) - 1)
-        end_line = max(start_line, int(getattr(node, "end_lineno", start_line + 1)) - 1)
-        start = sum(len(line) for line in lines[:start_line]) + int(getattr(node, "col_offset", 0))
-        end_col = int(getattr(node, "end_col_offset", len(lines[end_line])))
-        end = sum(len(line) for line in lines[:end_line]) + end_col
-        return start, end
-    line_offsets = [0]
-    for line in lines:
-        line_offsets.append(line_offsets[-1] + len(line))
-
-    def source_index(line_number: int, byte_column: int) -> int:
-        line_index = max(0, line_number - 1)
-        line_start = line_offsets[line_index]
-        # Python AST columns are UTF-8 byte offsets, but ``source`` is a decoded
-        # string.  Convert the byte prefix before slicing it as characters.
-        line = lines[line_index]
-        char_column = len(line.encode("utf-8")[:max(0, byte_column)].decode("utf-8"))
-        return line_start + char_column
-
-    decorators = tuple(getattr(node, "decorator_list", ()))
-    if integrity_enabled() and isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-        start_line = min(int(getattr(item, "lineno", 1)) for item in (node, *decorators))
-        start_column = min(int(getattr(item, "col_offset", 0)) for item in (node, *decorators))
-    else:
-        start_line = int(getattr(node, "lineno", 1))
-        start_column = int(getattr(node, "col_offset", 0))
-    end_line = int(getattr(node, "end_lineno", start_line))
-    end_column = int(getattr(node, "end_col_offset", len(lines[end_line - 1])))
-    start = source_index(start_line, start_column)
-    end = source_index(end_line, end_column)
-    return start, end
+    from kernel_frame_edit_integrity import enabled as integrity_enabled
+    from kernel_jq_class_edit import _node_span
+    return _node_span(source, node, include_decorators=integrity_enabled())
 
 
 def _multi_definition_payload(source: str) -> tuple[ast.Module, list[ast.AST], str] | None:
@@ -2922,7 +2884,8 @@ def _multi_definition_payload(source: str) -> tuple[ast.Module, list[ast.AST], s
     if (os.environ.get("STATEFRAME_BOUNDARY_CHECKS", "off").lower() != "on"
             and not _edit_hardening_enabled()):
         return None
-    replacement = textwrap.dedent(source)
+    import kernel_jq_class_edit as jq_text
+    replacement = jq_text._dedent_source_preserving_literal_blank_lines(source)
     try:
         tree = ast.parse(replacement)
     except SyntaxError:
@@ -2957,10 +2920,15 @@ def _insert_new_definitions(current: str, payload_source: str,
     """Insert new top-level definitions before their first top-level use."""
     if not definitions:
         return current
-    payload_source = textwrap.dedent(payload_source)
+    import kernel_jq_class_edit as jq_text
+    payload_source = jq_text._dedent_source_preserving_literal_blank_lines(payload_source)
     rendered = [ast.get_source_segment(payload_source, node) or ast.unparse(node)
                 for node in definitions]
-    block = "\n\n".join(textwrap.dedent(item).strip("\n") for item in rendered)
+    dedent = jq_text._dedent_source_preserving_literal_blank_lines
+    block = jq_text.in_newline_style(
+        "\n\n".join(dedent(item).strip("\n") for item in rendered), current)
+    gap = jq_text.in_newline_style("\n\n", current)
+    end_of_line = jq_text.in_newline_style("\n", current)
     tree = ast.parse(current)
     first_use: int | None = None
     names = {str(getattr(node, "name", "")) for node in definitions}
@@ -2976,10 +2944,10 @@ def _insert_new_definitions(current: str, payload_source: str,
             first_use = _source_span(current, statement)[0]
             break
     if first_use is None:
-        return current.rstrip() + "\n\n" + block + "\n"
+        return current.rstrip() + gap + block + end_of_line
     prefix = current[:first_use]
-    separator = "" if prefix.endswith("\n\n") else "\n\n"
-    return prefix + separator + block + "\n\n" + current[first_use:]
+    separator = "" if jq_text.universal_newlines(prefix).endswith("\n\n") else gap
+    return prefix + separator + block + gap + current[first_use:]
 
 
 def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: str,
@@ -3019,13 +2987,14 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
             definitions=details,
         )
 
+    import kernel_jq_class_edit as jq_text
     operations: list[tuple[int, int, str]] = []
     for node in payload_defs:
         if node.name not in current_defs:
             continue
         old_node = current_defs[node.name]
         start, end = _source_span(current, old_node)
-        payload_source = textwrap.dedent(replacement)
+        payload_source = jq_text._dedent_source_preserving_literal_blank_lines(replacement)
         if os.environ.get("STATEFRAME_FRAME_EDIT_INTEGRITY", "off") == "on":
             from kernel_inflight_fixes import enabled as inflight_fixes_enabled
             if inflight_fixes_enabled():
@@ -3036,7 +3005,8 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
                 segment = definition_source(payload_source, node)
         else:
             segment = ast.get_source_segment(payload_source, node)
-        operations.append((start, end, textwrap.dedent(segment or ast.unparse(node))))
+        segment = jq_text._dedent_source_preserving_literal_blank_lines(segment or ast.unparse(node))
+        operations.append((start, end, jq_text.in_newline_style(segment, current)))
     candidate = current
     for start, end, segment in sorted(operations, reverse=True):
         candidate = candidate[:start] + segment + candidate[end:]
@@ -3063,7 +3033,8 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
                       if isinstance(node, (ast.Import, ast.ImportFrom))
                       and ast.dump(node, include_attributes=False) not in existing_imports]
     if missing_imports:
-        import_text = "\n".join(ast.unparse(node) for node in missing_imports) + "\n\n"
+        import_text = jq_text.in_newline_style(
+            "\n".join(ast.unparse(node) for node in missing_imports) + "\n\n", current)
         insertion = 0
         body = candidate_tree.body
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
@@ -3095,7 +3066,8 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
         for start, end, rendered in sorted(alias_ops, reverse=True):
             candidate = candidate[:start] + rendered + candidate[end:]
         if append_text:
-            candidate = candidate.rstrip() + "\n\n" + "\n".join(append_text) + "\n"
+            candidate = candidate.rstrip() + jq_text.in_newline_style(
+                "\n\n" + "\n".join(append_text) + "\n", current)
 
     try:
         ast.parse(candidate, filename=str(path))
@@ -3112,7 +3084,7 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
         rejection = duplicate_decorator_rejection(current, candidate, file=path.name)
         if rejection is not None:
             return rejection
-    if candidate.strip() == current.strip():
+    if jq_text.universal_newlines(candidate).strip() == jq_text.universal_newlines(current).strip():
         return "edit NO-OP: your replacement is IDENTICAL to the current source"
     from kernel_destructive_edit_guard import guard_write
     shrink_refusal = guard_write(
@@ -3133,7 +3105,9 @@ def _apply_multi_definition_edit(path: pathlib.Path, current: str, replacement: 
 
 def _top_level_definition_name(function_source: str) -> tuple[str | None, str | None]:
     """Extract the one top-level definition an ``edit`` payload names."""
-    replacement = textwrap.dedent(function_source)
+    import kernel_jq_class_edit as jq_text
+    replacement = jq_text._dedent_source_preserving_literal_blank_lines(
+        jq_text.universal_newlines(function_source))
     try:
         tree = ast.parse(replacement)
     except SyntaxError as exc:
@@ -5767,13 +5741,15 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                root: pathlib.Path | None = None, public_brief: object = None,
                journal: object = None, model_read_revisions=None) -> str:
     """Swap one top-level function or class's source in place."""
+    import kernel_jq_class_edit as jq_text
     from kernel_edit_guard import edit_guard_mode
-    from kernel_jq_class_edit import _dedent_source_preserving_literal_blank_lines
     edit_guard_mode()
+    if not _nonpy_edit_applies(path):
+        new_src = jq_text.universal_newlines(new_src)
     hardening = _edit_hardening_enabled()
     if hardening:
         original_source = new_src
-        new_src = _dedent_source_preserving_literal_blank_lines(new_src)
+        new_src = jq_text._dedent_source_preserving_literal_blank_lines(new_src)
         _emit_edit_hardening(path=str(path), target=str(name), dedented=(new_src != original_source),
                              class_scope_resolved=False, multi_definition_add=False)
     if multi_file is None:
@@ -5818,7 +5794,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                                  class_scope_resolved=True, multi_definition_add=False)
         else:
             try:
-                payload_tree = ast.parse(textwrap.dedent(new_src))
+                payload_tree = ast.parse(jq_text._dedent_source_preserving_literal_blank_lines(new_src))
                 payload_defs = [node for node in payload_tree.body
                                 if isinstance(node, (ast.ClassDef, ast.FunctionDef,
                                                       ast.AsyncFunctionDef))]
@@ -5867,7 +5843,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                 candidate = normalized_candidate.decode("utf-8")
             except UnicodeDecodeError:
                 return "edit REJECTED: normalized candidate is not valid UTF-8"
-            if candidate.strip() == txt.strip():
+            if jq_text.universal_newlines(candidate).strip() == jq_text.universal_newlines(txt).strip():
                 return "edit NO-OP: your replacement is IDENTICAL to the current source"
             from kernel_destructive_edit_guard import guard_write
             shrink_refusal = guard_write(
@@ -5922,7 +5898,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
             # names the owning class.  Resolve the payload's sole method before
             # the legacy class splice can turn that body into a nested class.
             try:
-                payload_tree = ast.parse(textwrap.dedent(new_src))
+                payload_tree = ast.parse(jq_text._dedent_source_preserving_literal_blank_lines(new_src))
                 payload_defs = [node for node in payload_tree.body
                                 if isinstance(node, (ast.ClassDef, ast.FunctionDef,
                                                      ast.AsyncFunctionDef))]
@@ -5947,7 +5923,8 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                     # whole-file-shaped class mistake; route it through the
                     # no-clobber file contract instead of replacing the class.
                     return _replace_file(
-                        path, textwrap.dedent(new_src), root=root,
+                        path, jq_text.in_newline_style(
+                            jq_text._dedent_source_preserving_literal_blank_lines(new_src), txt), root=root,
                         public_brief=public_brief, journal=journal,
                     )
             except SyntaxError:
@@ -5958,7 +5935,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
         # AST definition is the authoritative scoped target (Job, JobQueue, or
         # QueueStats); never splice it into the task class by accident.
         try:
-            payload_tree = ast.parse(textwrap.dedent(new_src))
+            payload_tree = ast.parse(jq_text._dedent_source_preserving_literal_blank_lines(new_src))
             payload_defs = [node for node in payload_tree.body
                             if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))]
             source_names = {qualified for qualified, _node in
@@ -5976,7 +5953,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
     if os.environ.get("STATEFRAME_JQ_FINISH", "off") == "on":
         from kernel_jq_finish import (_replace_qualified_source,
                                       validate_edit_payload, validate_source)
-        replacement = textwrap.dedent(new_src)
+        replacement = jq_text._dedent_source_preserving_literal_blank_lines(new_src)
         rejection = validate_edit_payload(txt, name, replacement)
         if rejection is not None:
             # A target may be absent only after an earlier rejected operation;
@@ -6008,7 +5985,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
             validate_source(candidate, filename=str(path))
         except ValueError as exc:
             return f"edit REJECTED: {exc}"
-        if candidate.strip() == txt.strip():
+        if jq_text.universal_newlines(candidate).strip() == jq_text.universal_newlines(txt).strip():
             return "edit NO-OP: your replacement is IDENTICAL to the current source"
         from kernel_destructive_edit_guard import guard_write
         shrink_refusal = guard_write(
@@ -6066,7 +6043,7 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                 if target_kind == "class":
                     return "edit failed: could not locate the class body"
                 return "edit failed: could not locate the function body"
-            replacement = (_dedent_source_preserving_literal_blank_lines(new_src)
+            replacement = (jq_text._dedent_source_preserving_literal_blank_lines(new_src)
                            if multi_file else new_src)
             if multi_file and not replacement.strip():
                 return (f"edit REJECTED: the replacement for `{name}` is empty. "
@@ -6093,13 +6070,11 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
             # AST source segments begin at ``def`` (without the owning class's
             # indentation).  Reapply that indentation to every replacement line
             # after the first so qualified class-method edits remain parseable.
-            base_indent = " " * getattr(n, "col_offset", 0) if multi_file else ""
+            base_indent = jq_text.indent_of(txt, start, n.col_offset) if multi_file else ""
             if base_indent:
-                _replacement_lines = replacement.splitlines()
-                replacement = (_replacement_lines[0] + "\n" +
-                               "\n".join(base_indent + line
-                                          if line.strip() else line
-                                          for line in _replacement_lines[1:]))
+                _replacement_lines = jq_text.indent_continuation_lines(replacement, base_indent,
+                                                              indent_blank=False)
+                replacement = _replacement_lines[0] + "\n" + "\n".join(_replacement_lines[1:])
             if os.environ.get("STATEFRAME_JQ_FINISH", "off") == "on":
                 try:
                     from kernel_jq_finish import validate_edit_payload
@@ -6108,10 +6083,11 @@ def replace_fn(path: pathlib.Path, name: str, new_src: str,
                     rejection = f"edit REJECTED: validator unavailable ({type(exc).__name__}: {exc})"
                 if rejection is not None:
                     return rejection
-            if replacement.strip() == (old or "").strip():
+            if replacement.strip() == jq_text.universal_newlines(old or "").strip():
                 return ("edit NO-OP: your replacement is IDENTICAL to the current source — "
                         "nothing changed. The bug is still present; the fix requires a "
                         "DIFFERENT expression somewhere in this function.")
+            replacement = jq_text.in_newline_style(replacement, txt)
             # Identical text can occur earlier in a comment, string or another scope.
             candidate = txt[:start] + replacement + txt[end:]
             normalized_candidate, normalization_refusal = _normalize_candidate_for_publication(
@@ -7522,10 +7498,18 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
     _osr = None
     if _unit is None and not _test_tampering:
         from kernel_original_suite_receipt import enabled as _osr_enabled, should_trigger as _osr_trigger
+        if _osr_enabled() and p.returncode == 0:
+            from kernel_impacted_suite import note_passing_run
+            from kernel_original_tests import live_root
+            note_passing_run(live_root(root), explicit, p.stdout)
         if _osr_enabled() and _osr_trigger(p.stdout + "\n" + p.stderr, p.returncode):
             # Impacted suite first (import-graph selection, base markers, cache, PARTIAL);
             # the plain original-suite rerun stays as the fallback when it has nothing to say.
             from kernel_impacted_suite import carry_receipt as _osr_carry, receipt_for_run as _osr_impacted
+            from kernel_impacted_suite import tree_digest as _osr_tree_digest
+            from kernel_original_tests import live_root
+            _osr_root = live_root(root)
+            _osr_tree = _osr_tree_digest(_osr_root)
             try:
                 from kernel_pilot import ACTIVE_RUNTIME as _osr_rt_var
                 _osr_rt = _osr_rt_var.get()
@@ -7539,7 +7523,8 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
                                         "protect_tests": row.get("protect_tests", "all")}
                                        if isinstance(row, Mapping) else {}))
             if _osr:
-                _osr = _osr_carry(_osr)
+                _osr = _osr_carry(_osr, root=_osr_root, tree=_osr_tree,
+                                  journal=getattr(_osr_rt, "journal", None))
     if _test_tampering:
         meaning = _test_tampering
     elif _report is not None and _prediction is not None:

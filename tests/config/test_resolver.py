@@ -280,7 +280,7 @@ def _environment_alias_resolver_outcome(key, current_env, legacy_env, current_va
     home.mkdir(exist_ok=True)
     settings.write_text("", encoding="utf-8")
 
-    def capture(resolve_config):
+    def resolution(resolve_config):
         try:
             result = resolve_config()
         except ConfigError as error:
@@ -288,14 +288,14 @@ def _environment_alias_resolver_outcome(key, current_env, legacy_env, current_va
         return {"accepted": True, "value": result.values[key], "source": result.sources[key]}
 
     with patch.dict(os.environ, environment, clear=True):
-        show = capture(lambda: resolve({}, os.environ, project, home, None, library=False))
+        show = resolution(lambda: resolve({}, os.environ, project, home, None, library=False))
 
         def resolve_run_start():
             result = resolve_for_run({}, os.environ, project, home, settings, library=False)
             assert result is not None
             return result
 
-        run_start = capture(resolve_run_start)
+        run_start = resolution(resolve_run_start)
     return {"show": show, "run_start": run_start}
 
 
@@ -319,7 +319,7 @@ def _all_blank_environment_alias_resolver_outcome(value, root):
     settings.write_text("", encoding="utf-8")
     keys = {key for key, _, _ in _ENV_ALIAS_PAIRS}
 
-    def capture(resolve_config):
+    def resolution(resolve_config):
         try:
             result = resolve_config()
         except ConfigError as error:
@@ -330,14 +330,14 @@ def _all_blank_environment_alias_resolver_outcome(value, root):
         }
 
     with patch.dict(os.environ, environment, clear=True):
-        show = capture(lambda: resolve({}, os.environ, project, home, None, library=False))
+        show = resolution(lambda: resolve({}, os.environ, project, home, None, library=False))
 
         def resolve_run_start():
             result = resolve_for_run({}, os.environ, project, home, settings, library=False)
             assert result is not None
             return result
 
-        run_start = capture(resolve_run_start)
+        run_start = resolution(resolve_run_start)
     return {"show": show, "run_start": run_start}
 
 

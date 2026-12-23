@@ -13,7 +13,6 @@ import json
 import os
 import pathlib
 import tempfile
-import textwrap
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
 from kernel_test_python import selected_test_python
@@ -141,7 +140,8 @@ def validate_source(source: str, *, filename: str = "candidate.py") -> ast.Modul
 
 def validate_edit_payload(current: str, target: str, replacement: str) -> str | None:
     """Validate an AST-scoped edit without mutating the file."""
-    replacement = textwrap.dedent(replacement)
+    import kernel_jq_class_edit as jq_text
+    replacement = jq_text._dedent_source_preserving_literal_blank_lines(replacement)
     try:
         source_tree = ast.parse(current)
         replacement_tree = ast.parse(replacement)
@@ -254,10 +254,12 @@ def _replace_qualified_source(current: str, tree: ast.Module, target: str,
         old = ast.get_source_segment(current, node) if node is not None else None
     if not old:
         return None
-    indent = " " * int(getattr(node, "col_offset", 0))
-    lines = textwrap.dedent(replacement).splitlines()
-    replacement = lines[0] + ("\n" + "\n".join(indent + line if line.strip() else line
-                                                   for line in lines[1:]) if len(lines) > 1 else "")
+    import kernel_jq_class_edit as jq_text
+    indent = jq_text.indent_of(current, jq_text._node_span(current, node)[0], node.col_offset)
+    dedented = jq_text._dedent_source_preserving_literal_blank_lines(
+        jq_text.universal_newlines(replacement))
+    replacement = jq_text.in_newline_style(
+        "\n".join(jq_text.indent_continuation_lines(dedented, indent, indent_blank=False)), current)
     if span is not None:
         return current[:span[0]] + replacement + current[span[1]:]
     return current.replace(old, replacement, 1)

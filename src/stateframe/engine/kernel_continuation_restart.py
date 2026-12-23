@@ -1272,6 +1272,9 @@ DOCUMENTED_REJECT.update({
     "visible_no_break_regressed": (
         "A newly failing visible node changes the pending reds for the next solver request."
     ),
+    "impacted_suite_receipt_superseded": (
+        "An outdated suite result is audit evidence; the queued block it describes is not restored."
+    ),
     "witness_authoring_started": (
         "Decoupled witness authoring began at the first public green and changes the next requests."
     ),

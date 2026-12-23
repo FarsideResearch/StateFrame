@@ -1,13 +1,21 @@
+import json
 from types import SimpleNamespace
 from dataclasses import replace
 
 import pytest
 
+import kernel_blind_witness
+import kernel_check_permits
 import kernel_unit_policy
 from kernel_capability_floor import admissible_floor_names
-from kernel_parallel_records import CheckRecipe, ParallelLimits, UnitContract, UnitSpec
+from kernel_parallel import ParallelError, _proposal
+from kernel_parallel_records import (
+    CheckRecipe, ParallelLimits, Proposal, ProposalEntry, UnitContract, UnitSpec,
+)
 from kernel_stateframe_runtime import StateFrameRuntime
-from kernel_unit_policy import UNIT_BLOCKED_TOOL, UnitPolicy
+from kernel_unit_policy import (
+    UNIT_BLOCKED_TOOL, UnitPolicy, ready_to_auto_finish, run_frozen_check,
+)
 
 
 def make_spec(*, check=True, hidden=('pkg/hidden.py',)):
@@ -478,3 +486,82 @@ def test_command_check_output_fails_closed_when_withheld_files_are_present():
     # Without withheld files the bounded best-effort projection is kept.
     open_policy = UnitPolicy(make_spec(hidden=()))
     assert 'build ok' in open_policy.project_check_output(raw, 'other')
+
+
+def _checked_candidate(tmp_path, monkeypatch, extra=()):
+    """A subframe candidate with a passing frozen check, and its auto-finish probe."""
+    monkeypatch.setattr(kernel_check_permits, "_installed", (tmp_path / "permits", 1))
+    monkeypatch.setattr(kernel_blind_witness, "_HOST_WRITTEN", {})
+    candidate = tmp_path / "candidate"
+    for relative, text in (("pkg/a.py", "value = 2\n"), ("pkg/new.py", "other = 1\n"),
+                           ("tests/test_a.py", "def test_value(): assert True\n"), *extra):
+        (candidate / relative).parent.mkdir(parents=True, exist_ok=True)
+        (candidate / relative).write_text(text)
+    policy = UnitPolicy(make_spec())
+    receipt = run_frozen_check(
+        policy, candidate, execute=lambda _clone, _selector: "pytest exit 0\n1 passed",
+        evidence_dir=tmp_path / "evidence")
+    assert receipt.status == "PASS"
+
+    def ready() -> bool:
+        return ready_to_auto_finish(policy, candidate, receipt, {"pkg/a.py": "value = 1\n"})
+
+    return candidate, ready
+
+
+def _host_writes_witness(candidate):
+    _root, witness_dir = kernel_blind_witness._safe_output_dir(candidate)
+    target = witness_dir / "test_W_R1.py"
+    assert kernel_blind_witness._write_exclusive(target, "def test_w(): assert False\n")
+    return target
+
+
+def test_recorded_host_witness_files_do_not_void_a_passing_check(tmp_path, monkeypatch):
+    candidate, ready = _checked_candidate(tmp_path, monkeypatch)
+    kernel_blind_witness._safe_output_dir(candidate)
+    assert ready()
+    _host_writes_witness(candidate)
+    assert ready()
+
+
+@pytest.mark.parametrize("relative", [
+    "tests/_witness/conftest.py", "tests/_witness/test_W_R2.py", "tests/_witness/sub/helper.py",
+    "tests/_witness_notes.py", "tests/conftest.py", "pkg/support.py",
+])
+def test_unrecorded_write_after_the_check_is_refused(tmp_path, monkeypatch, relative):
+    candidate, ready = _checked_candidate(tmp_path, monkeypatch)
+    _host_writes_witness(candidate)
+    added = candidate / relative
+    added.parent.mkdir(exist_ok=True)
+    added.write_text("changed = True\n")
+    assert not ready()
+
+
+def test_rewriting_a_host_witness_is_refused(tmp_path, monkeypatch):
+    candidate, ready = _checked_candidate(tmp_path, monkeypatch)
+    _host_writes_witness(candidate).write_text("def test_w(): assert True\n")
+    assert not ready()
+
+
+@pytest.mark.parametrize("change", ["rewrite", "delete"])
+def test_tracked_user_witness_change_is_refused(tmp_path, monkeypatch, change):
+    candidate, ready = _checked_candidate(
+        tmp_path, monkeypatch, extra=(("tests/_witness/test_user.py", "def test_user(): pass\n"),))
+    _host_writes_witness(candidate)
+    assert ready()
+    tracked = candidate / "tests/_witness/test_user.py"
+    tracked.unlink() if change == "delete" else tracked.write_text("changed = True\n")
+    assert not ready()
+
+
+def test_witness_path_cannot_reach_the_parent_through_a_proposal(tmp_path):
+    unit = make_spec().contract
+    path = "tests/_witness/conftest.py"
+    assert UnitPolicy(make_spec()).authorize_mutation(
+        "create", path, created_by_unit=False).reason == "SCOPE_VIOLATION"
+    proposal = Proposal("call", unit.id, "execution", 0,
+                        (ProposalEntry(path, "create", None, "0" * 64, 0o644),), unit.digest(), None)
+    sealed = tmp_path / "proposal.json"
+    sealed.write_text(json.dumps(proposal.to_json()), encoding="utf-8")
+    with pytest.raises(ParallelError, match="exceeds declared ownership"):
+        _proposal(sealed, proposal.digest(), unit, "execution", 0)

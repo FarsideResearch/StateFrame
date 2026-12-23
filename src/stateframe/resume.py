@@ -832,7 +832,8 @@ def assess(run: Path, *, max_turns: int | None = None, model: str | None = None,
     if stopped_at_limit and turns != 0 and turns <= previous_turns:
         raise ResumeRefused(f"the last attempt stopped at its limit ({status}, step limit "
                             f"{previous_turns or 'none'}); pass a larger --max-turns (0 = no limit) to continue; "
-                            "the run then restarts live from request 1, because the limit is part of the first request")
+                            "the run then restarts live from request 1, because the limit is part of the first request, "
+                            "so that is refused when the stopped attempt changed files")
     if turns != previous_turns and not stopped_at_limit:
         # The step limit is part of request 1: a different one cannot replay the recorded run. Only a run that
         # stopped AT its limit may raise it (and then restarts live from request 1, with a warning).

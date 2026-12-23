@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.51 (2026-12-23)
+
+- **Resume behavior changed.** A run that stopped at its step limit after changing files no longer restarts from the original files when you resume it with a larger `--max-turns`. That restart dropped the saved work. Resume now refuses, moves nothing, and lists the files to copy into your repository before you start a new run.
+- The run summary lists generated checks that still fail or were not run on the delivered files, both in the terminal and as `generated_checks` in `summary.json`. The list does not change the result or the exit status.
+- Replacing a nested class or method keeps the text inside its string literals, moves docstrings with the code, and uses the newline style of the file.
+- A test result from before an edit is no longer shown as current. Work split into parallel parts no longer makes one extra model call for each part.
+- An unreadable file that your tests leave in their temp folder (`.test-tmp`) no longer ends a run with an engine error. An unreadable file elsewhere in the project still ends the run, and the error names its path.
+
 ## 0.12.50 (2026-12-22)
 
 - **Write behavior changed.** A run that reaches its no-progress window can now apply a change that passed the final check. This needs write permission (`--in-place` or its equivalents) and pytest. Every original test must pass unchanged. It covers both `--on-incomplete apply-checked` and the default `auto`. Before, the change was only saved for review. The run still reports `STALLED` and exits with status 1. Use `--on-incomplete review` to keep the earlier behavior. For this stop, a `session_end` hook now receives `PLATEAU_STOP` as its stop reason.
