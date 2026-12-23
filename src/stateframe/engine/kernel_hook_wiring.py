@@ -401,6 +401,29 @@ def _product_version() -> str:
     raise RuntimeError("product version is unavailable for hook payloads")
 
 
+def _stop_check_facts(runtime):
+    """Describe the newest check run. With several test files, its worst file decides the result."""
+    from kernel_check_receipts import latest_run
+
+    result, files = latest_run(runtime)
+    if result is None:
+        return {}
+    keys = ("receipt_id", "status", "outcome", "revision", "exit_code",
+            "execution_complete", "termination_reason", "counts")
+    facts = {key: result[key] for key in keys if key in result}
+    if len(files) < 2:
+        return facts
+    counts = [row.get("counts") for row in files]
+    if all(isinstance(value, Mapping) and value for value in counts):
+        shared = set.intersection(*(set(value) for value in counts))
+        facts["counts"] = {key: sum(value[key] for value in counts) for key in counts[0] if key in shared}
+    facts["files"] = [
+        {key: row[key] for key in ("selector", "receipt_id", "status", "outcome", "exit_code") if key in row}
+        for row in files
+    ]
+    return facts
+
+
 class HookWiring:
     def __init__(self, run_dir, hooks, spec, *, replay):
         global _ACTIVE
@@ -1187,25 +1210,7 @@ class HookWiring:
         max_blocks = min(
             (hook.max_blocks for hook in self.hooks.for_event("stop")), default=3
         )
-        latest = getattr(runtime, "_latest_check_receipt", None)
-        checks = (
-            {
-                key: latest[key]
-                for key in (
-                    "receipt_id",
-                    "status",
-                    "outcome",
-                    "revision",
-                    "exit_code",
-                    "execution_complete",
-                    "termination_reason",
-                    "counts",
-                )
-                if key in latest
-            }
-            if isinstance(latest, Mapping)
-            else {}
-        )
+        checks = _stop_check_facts(runtime)
         result = self.runner.run_event(
             "stop",
             boundary=f"stop:{number}",

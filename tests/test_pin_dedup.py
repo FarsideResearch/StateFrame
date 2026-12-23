@@ -406,7 +406,8 @@ def test_evidence_pin_keeps_unresolved_intermediate_check_failure(case):
                               _check_output_receipts={row["receipt_id"]: row for row in receipts})
     pin = render_evidence_pin(runtime, [], frame={"product_revision": "current"})
     assert ("historical_failure=intermediate failure" in pin) is (case != "resolved")
-    status = "FAIL" if case == "failed-again" else "PASS"
+    # With "sibling-only" the left file has no result for the current files, so the run is no pass.
+    status = {"failed-again": "FAIL", "sibling-only": "UNKNOWN"}.get(case, "PASS")
     assert f"check_status={status}" in pin
 
 

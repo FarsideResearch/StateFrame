@@ -322,6 +322,80 @@ def live_measure(meter, *, stable_exact=False, tokenize_limits=None):
     return measure
 
 
+def capacity_advice(*, narrowing: bool, ceiling: bool = False) -> str:
+    """What a user can do about a request that cannot be built. Names the setting that limits it."""
+    first = "Source files are already left out" if narrowing else "Every editable and check file is sent whole"
+    setting = "STATEFRAME_CEILING" if ceiling else "context_tokens"
+    return (first + ". Name fewer files with --target/--edit, use a smaller --repo, shorten the "
+            f"task, or raise {setting} if the model has room")
+
+
+def limiting_ceiling(prompt_limit: int, frame_ceiling: object) -> int | None:
+    """The frame ceiling when it, and not the context, sets the prompt limit; otherwise None."""
+    from kernel_request_budget import ENDPOINT_SIZE
+
+    if type(frame_ceiling) is not int or frame_ceiling <= 0:
+        return None
+    # The budget can already have been lowered to the ceiling. Both are equal then, and only the
+    # budget before that shows that the context had more room.
+    uncapped = ENDPOINT_SIZE.uncapped_prompt_budget
+    lowered = frame_ceiling == prompt_limit and uncapped is not None and uncapped > frame_ceiling
+    return frame_ceiling if frame_ceiling < prompt_limit or lowered else None
+
+
+def too_large_message(result, *, narrowing: bool, frame_ceiling: int | None = None):
+    """The refused request in the user's words: (text, measured, limit) in the unit that is over.
+
+    ``frame_ceiling`` is what ``limiting_ceiling`` returned: None when the context sets the limit.
+    """
+    proof, estimate = result.proof, result.prompt_limit_diagnostic
+    counted = bool(result.trials) and result.trials[-1].measurement.method == "tokenize"
+    note = ""
+    if proof is not None and proof.token_cap is not None:
+        measured, limit, unit = proof.measured_tokens, proof.token_cap, "prompt tokens"
+        ceiling = limit == frame_ceiling
+    elif result.total_bytes > result.cap:
+        measured, limit, unit = result.total_bytes, result.cap, "bytes"
+        # Without a tokenizer the prompt token limit is held in bytes.
+        note = "" if counted else " (the prompt token limit, estimated in bytes)"
+        ceiling = frame_ceiling is not None and not counted
+    elif estimate is not None:
+        measured, limit, unit = estimate.measured_tokens, estimate.token_limit, "prompt tokens"
+        note = "" if estimate.method == "tokenize" else " (estimated)"
+        ceiling = limit == frame_ceiling
+    else:
+        return "the smallest request does not fit. " + capacity_advice(narrowing=narrowing), None, None
+    return (f"the smallest request needs {measured:,} {unit}, limit {limit:,}{note}. "
+            + capacity_advice(narrowing=narrowing, ceiling=ceiling)), measured, limit
+
+
+TASK_PAGED_MARK = "\n\n[Task continuation] Retrieve the complete task with read(path=\""
+
+
+def note_paged_task(capture, body) -> None:
+    """Tell the user, once per run, that the task did not fit a request. Never touches the request."""
+    try:
+        from kernel_guaranteed_floor import original_task_text
+
+        shown = next((row.get("content") for row in body.get("messages", ())
+                      if isinstance(row, dict) and row.get("role") == "user"), None)
+        if not isinstance(shown, str) or TASK_PAGED_MARK not in shown:
+            return
+        task = original_task_text(capture)
+        if isinstance(task, str) and task in shown:
+            return  # The whole task is there; it only quotes the marker.
+        kept = shown.rindex(TASK_PAGED_MARK)
+        size = f"the first {kept:,} of {len(task):,} characters" if isinstance(task, str) and len(task) > kept \
+            else f"the first {kept:,} characters"
+        emit_reason("degrade", "task_paged", "working_set_live", "the task is too long for one request",
+                    f"each request holds {size} of the task; the model can read the rest page by page and "
+                    "may miss part of it. Shorten the task, or put the detail in a project file and "
+                    "name it in the task", journal=False)
+    except (AttributeError, LookupError, TypeError, ValueError):
+        # A notice for the user never stops or changes a request.
+        return
+
+
 def hero_frame_ceiling_for_capture(capture, snapshot=None):
     """Find the frame-only ceiling that will validate this sealed request."""
     for owner in (capture, getattr(capture, "_wire_truth_runtime", None),
@@ -706,7 +780,7 @@ def prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=No
     refit = None
     for attempt in range(3):
         try:
-            return _prepare_live(
+            prepared = _prepare_live(
                 capture, runtime, body if refit is None else refit.body,
                 dialect=dialect, reasoning_mode=reasoning_mode, recovery=recovery,
                 detected_context_tokens=detected_context_tokens, recover_capacity=recover_capacity,
@@ -714,6 +788,8 @@ def prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=No
                 _context_fit_passes=attempt, _fitted_snapshot=refit.snapshot if refit else None,
                 _fitted_plan=refit.plan if refit else None, _original_plan=refit.original_plan if refit else None,
             )
+            note_paged_task(capture, prepared[0])
+            return prepared
         except _OutputRefit as retry:
             refit = retry
     emit_refusal("working_set_live", what="working-set certification refused",
@@ -763,7 +839,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                  detected_context_tokens=None, recover_capacity=False, final_check=None,
                  _fit_output_for_seal=False,
                  _context_fit_passes=0, _fitted_snapshot=None, _fitted_plan=None,
-                 _original_plan=None):
+                 _original_plan=None, _protect_task=False):
     """Prepare a certified wire, retrying plain if its cache-layout proof fails."""
     from kernel_frame_allocation_capture import (
         FrozenRequestCounter, normalize_framefit5_candidate_body,
@@ -789,7 +865,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
         FloorRequired, original_task_text, prepare_floor, whole_task_candidate,
     )
     from kernel_working_set_omission import (
-        message_omissions, prepare_omission, slot_bytes,
+        message_omissions, prepare_omission, request_loss, slot_bytes,
         source_omissions, with_notice,
     )
     import kernel_scoped_required as scoped_required
@@ -804,6 +880,7 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
 
     chain_recovery = recovery_enabled()
     capture._hero_output_reserve_reduced = None
+    original_body = copy.deepcopy(body)
     body = normalize_framefit5_candidate_body(body, capture=capture, runtime=runtime)
     if _fitted_snapshot is None and _answer_reserve_in_certified_wire(capture, dialect):
         # The reserve is part of the certified bytes. Applying it at the seal would
@@ -1104,7 +1181,33 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             vars(capture).clear()
             vars(capture).update(prior)
 
+    def required_source_over_limit(candidate_snapshot):
+        """True when the mandatory whole files alone break the prompt limit.
+
+        Every assignment carries them, so the search below could only reject its candidates one
+        by one, which takes minutes for a large file. An exact tokenizer keeps the full search:
+        its count can widen the byte room.
+        """
+        if (chain_recovery or chain_degrade or not scoped_required.enabled()
+                or not has_mandatory_source(candidate_snapshot)):
+            return None
+        pages = [slot.page for slot in candidate_snapshot.sources if slot.kind == "task_source"]
+        if sum(map(len, pages)) <= min(offline_bytes, candidate_snapshot.byte_cap):
+            return None
+        fixed = json.loads(candidate_snapshot.fixed_body)
+        wire = json.dumps({**{key: value for key, value in fixed.items() if key != "tools"},
+                           "messages": [{"role": "user", "content": page} for page in pages]}).encode()
+        measured = measure(wire)
+        if measured.method == "tokenize" or measured.prompt_tokens <= candidate_snapshot.prompt_limit:
+            return None
+        return Blocked(ReasonCode.TOKEN_ADMISSION_SEARCH_EXHAUSTED, 0, len(wire),
+                       candidate_snapshot.byte_cap, (("fixed", len(wire)),),
+                       detail="required source files alone exceed the prompt limit")
+
     def prepare_candidate_attempt(candidate_snapshot):
+        impossible = required_source_over_limit(candidate_snapshot)
+        if impossible is not None:
+            return impossible, None, None
         if not chain_recovery:
             candidate = prepare_candidate(
                 candidate_snapshot, measure=measure)
@@ -1359,7 +1462,8 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 return replace(count, method="verified_byte_bound")
             return count
 
-        def omission_trial(candidate, *, exception=floor_exception):
+        def omission_trial(candidate, *, exception=floor_exception, exchange_in_exception=False,
+                           keep_task=False):
             return prepare_omission(
                 candidate, measure=omission_measure if exception is not None else ordinary_measure,
                 frame_index=frame_index,
@@ -1368,18 +1472,67 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                 offline_byte_limit=offline_bytes,
                 reduced_prompt_limit=reduced_prompt_limit,
                 done_dispatch_outcome=getattr(capture, "wire_truth_done_disposition", None),
-                floor_exception=exception)
+                floor_exception=exception, exchange_in_exception=exchange_in_exception,
+                keep_task=keep_task)
+
+        def careful_trial(candidate, *, exception=floor_exception):
+            """Keep the whole task and useful replies; page the task only when that cannot fit."""
+            if exception is not None:
+                # Dropping host text may be enough: stay inside the ordinary ceiling if it is.
+                ordinary = omission_trial(candidate, exception=None, keep_task=True)
+                if (not isinstance(ordinary[0], Blocked)
+                        and not request_loss(candidate, ordinary[1]).harmful):
+                    return ordinary
+            whole = omission_trial(candidate, exception=exception,
+                                   exchange_in_exception=exception is not None, keep_task=True)
+            if not isinstance(whole[0], Blocked) and not request_loss(candidate, whole[1]).harmful:
+                return whole
+            paged = omission_trial(candidate, exception=exception)
+            if isinstance(paged[0], Blocked):
+                return whole
+            if isinstance(whole[0], Blocked):
+                return paged
+            # The task leaves no useful reply either way: keep the task unless paging helps.
+            return paged if (request_loss(candidate, paged[1]).starved
+                             < request_loss(candidate, whole[1]).starved) else whole
 
         result, dropped, suffix = omission_trial(omission_snapshot)
-        if (isinstance(result, Blocked) and result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP
-                and scoped_required.enabled() and has_mandatory_source(snapshot)):
+        harmful = False
+        if isinstance(result, PreparedCandidate):
+            loss = request_loss(omission_snapshot, dropped)
+            # An exact tokenizer can still restore a cut task below (whole_task_candidate). When
+            # it could not, _protect_task repeats this preparation once.
+            harmful = loss.starved > 0 or (loss.task_cut and (
+                _protect_task or result.measurement.method != "tokenize"))
+        if harmful:
+            # Fitting cut the user's task, or left a reply the model asked for without a useful
+            # page. Whole source files give way before either of those.
+            careful = careful_trial(omission_snapshot)
+            if (not isinstance(careful[0], Blocked)
+                    and not request_loss(omission_snapshot, careful[1]).harmful):
+                (result, dropped, suffix), harmful = careful, False
+        refused = (isinstance(result, Blocked)
+                   and result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP)
+        held = isinstance(result, PreparedCandidate) and scoped_required.costs_held_text(
+            omission_snapshot, request_loss(omission_snapshot, dropped))
+        if ((refused or harmful or held) and scoped_required.enabled() and has_mandatory_source(snapshot)):
             narrowed = scoped_required.narrow(
-                runtime, capture, snapshot, omission_snapshot, omission_trial,
+                runtime, capture, snapshot, omission_snapshot,
+                careful_trial,
                 is_blocked=lambda value: isinstance(value, Blocked),
-                task_text=original_task_text(capture),
+                # The task row of this request: the host's file listing is a separate message, and
+                # ranking by a text that names every file would rank them all alike.
+                task_text=next((row["content"] for row in fixed_messages if row.get("role") == "user"
+                                and isinstance(row.get("content"), str)), original_task_text(capture)),
                 # A narrowed floor is ours to size: fit it inside the ordinary ceiling first.
-                ordinary_trial=(lambda candidate: omission_trial(candidate, exception=None))
-                if floor_exception is not None else None)
+                ordinary_trial=(lambda candidate: careful_trial(candidate, exception=None))
+                if floor_exception is not None else None,
+                exception_byte_cap=floor_exception[1] if floor_exception is not None else None,
+                ordinary_bytes=offline_bytes,
+                price_key=(offline_bytes, exact_bytes, floor_exception, frame_index, provider_ratio,
+                           reduced_prompt_limit, limits is not None,
+                           getattr(capture, "wire_truth_done_disposition", None),
+                           json.dumps(getattr(capture, "_framefit5_newest_user_suffix", ()), default=str)))
             if narrowed is not None:
                 snapshot, (result, dropped, suffix) = narrowed
         if isinstance(result, Blocked):
@@ -1393,9 +1546,14 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
             if (result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP
                     or (snapshot.hero_source_evidence
                         and result.reason is ReasonCode.PREPARATION_CONTRACT_FAILURE)):
-                emit_refusal("working_set_live", what="required HERO source exceeds capacity",
-                             why=result.detail, measured=result.total_bytes, limit=result.cap,
-                             journal=False)
+                why, measured, limit = too_large_message(
+                    result, narrowing=scoped_required.enabled(),
+                    frame_ceiling=limiting_ceiling(snapshot.prompt_limit, frame_ceiling))
+                if result.reason is ReasonCode.HERO_REQUIRED_SOURCE_OVER_CAP:
+                    result = replace(result, detail=why)
+                emit_refusal("working_set_live", what="the request is too large to send", why=why,
+                             measured=measured, limit=limit, journal=False,
+                             cause_key="request_too_large")
                 _blocked(runtime, snapshot, result)
             if result.reason is ReasonCode.SYSTEM_TOOL_SURFACE_OVER_CAP:
                 proof = result.proof
@@ -1707,6 +1865,19 @@ def _prepare_live(capture, runtime, body, *, dialect, reasoning_mode, recovery=N
                     capture._working_set_measurement_trial = task_trial
             # Failed optional trials publish no count for the rejected body.
             task_trial.select(prepared.wire)
+        if (whole is None and abbreviated and not _protect_task and scoped_required.enabled()
+                and prepared.measurement.method == "tokenize" and has_mandatory_source(snapshot)):
+            # The task stayed cut under an exact count: let whole source files give way instead.
+            capture._working_set_certificate = None
+            return _prepare_live(
+                capture, runtime, original_body, dialect=dialect,
+                reasoning_mode=reasoning_mode, recovery=recovery,
+                detected_context_tokens=detected_context_tokens,
+                recover_capacity=recover_capacity, final_check=final_check,
+                _fit_output_for_seal=_fit_output_for_seal,
+                _context_fit_passes=_context_fit_passes, _fitted_snapshot=_fitted_snapshot,
+                _fitted_plan=_fitted_plan, _original_plan=original_plan, _protect_task=True,
+            )
 
     if chain_recovery and chain_recovered is None:
         if (prepared_trial is not None and prepared_trial_wire == prepared.wire

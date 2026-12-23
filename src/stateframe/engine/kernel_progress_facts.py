@@ -387,6 +387,7 @@ def derive_host_progress_facts(
         legacy_product_edits: object = 0,
         legacy_first_edit_step: object = None,
         legacy_edits_since_check: object = 0,
+        check_run_ids: Sequence[object] = (),
         prior_facts: object = None,
         enabled: bool | None = None,
 ) -> ProgressFacts:
@@ -521,7 +522,10 @@ def derive_host_progress_facts(
         owner_rows, canonical_check_rows)
     latest_check_status = None
     if latest_check is not None:
-        latest_check_status = _status(latest_check) or "UNKNOWN"
+        from kernel_check_receipts import run_result
+
+        latest_check_status = _status(run_result(
+            latest_check, canonical_check_rows, check_run_ids)) or "UNKNOWN"
         latest_check_step = _step(latest_check)
         if latest_owner_position is not None:
             owner_after_check = [

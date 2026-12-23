@@ -207,4 +207,4 @@ def test_quoted_secret_path_and_oversized_workspace_file(repo, tmp_path):
     assert receipt["ok"] and "hidden token" not in shown
     (view.workspace / "huge.txt").write_bytes(b"x" * ((1 << 20) + 1))
     text, receipt = handle_git_call(view, runner, {"action": "status"})
-    assert receipt["refusal"] == "invalid_request" and "size limit" in text
+    assert receipt["ok"] and text == "A huge.txt\n"

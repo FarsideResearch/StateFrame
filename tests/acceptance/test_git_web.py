@@ -9,8 +9,15 @@ from ._support import copy_repo, run_case
 
 pytestmark = pytest.mark.host_sandbox
 
-# A red startup check keeps observation tools callable through the normal menu.
+# Both start states matter: a passing check narrows the menu, a failing one does not.
 RED_CHECK = 'python -c "import sys; sys.exit(1)"'
+GREEN_CHECK = 'python -c "import sys; sys.exit(0)"'
+
+
+def _replies(case):
+    """Tool replies only: the frame also quotes menu notices."""
+    return "\n".join(str(message.get("content")) for request in case.requests
+                     for message in request["messages"] if message["role"] == "tool")
 
 
 def _git(tmp_path):
@@ -37,7 +44,7 @@ def test_u9_git_history_and_excluded_secret(tmp_path):
     case.assert_reply("commit 2")
     case.assert_reply("commit-1")
     case.assert_reply("REFUSED EXCLUDED_PATH: path is excluded from the work copy: .env")
-    assert "[kernel-menu] This action" not in case.transcript
+    assert "[kernel-menu]" not in _replies(case)
     assert "SECRET=history" not in case.transcript
     assert not (case.run_dir / "workspace" / ".env").exists()
     assert case.summary is not None and case.summary["files_changed"] == [], case.summary
@@ -49,9 +56,10 @@ def test_u9_git_in_non_git_repo_is_typed_refusal(tmp_path):
     case.assert_reply("REFUSED NOT_A_GIT_REPO:")
 
 
+@pytest.mark.parametrize("check", [RED_CHECK, GREEN_CHECK], ids=["red-start", "green-start"])
 @pytest.mark.parametrize("web_setting", [None, False])
-def test_u11_private_address_refused_when_web_enabled(tmp_path, web_setting):
-    flags = ("--web", "--test-cmd", RED_CHECK)
+def test_u11_private_address_refused_when_web_enabled(tmp_path, web_setting, check):
+    flags = ("--web", "--test-cmd", check)
     if web_setting is not None:
         path = tmp_path / "operator.toml"
         path.write_text("web = false\n")
@@ -60,7 +68,7 @@ def test_u11_private_address_refused_when_web_enabled(tmp_path, web_setting):
                     task="Inspect web address policy without changing any repository files.")
     case.assert_offered("web_fetch")
     case.assert_reply("REFUSED WEB_REFUSED_ADDRESS: DNS returned a non-public address: 127.0.0.1")
-    assert "[kernel-menu] This action" not in case.transcript
+    assert "[kernel-menu]" not in _replies(case)
     assert case.summary is not None and case.summary["files_changed"] == [], case.summary
 
 

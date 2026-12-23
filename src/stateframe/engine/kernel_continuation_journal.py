@@ -1610,13 +1610,22 @@ class ContinuationJournal(AuditJournal):
             self.check_execution_count += 1
         if kind == "check_receipt":
             self.check_receipt_count += 1
-            self._vacuity_latest_check = {
+            previous = self._vacuity_latest_check
+            check = {
                 key: copy.deepcopy(record[key])
-                for key in ("kind", "status", "revision", "tested_rev", "receipt_id")
+                for key in ("kind", "status", "revision", "tested_rev", "receipt_id", "selector")
                 if key in record
             }
+            # One run over several files leaves one receipt per file and no action between them.
+            files = dict(previous.get("files", {})) if previous and not previous.get("closed") else {}
+            selector = str(check.get("selector") or "")
+            files.pop(selector, None)
+            files[selector] = check
+            self._vacuity_latest_check = {**check, "files": files}
             self._vacuity_last_edit = None
         elif kind == "action_receipt":
+            if self._vacuity_latest_check is not None:
+                self._vacuity_latest_check["closed"] = True
             receipt = record.get("receipt")
             if isinstance(receipt, Mapping):
                 step = receipt.get("turn")
@@ -1982,8 +1991,10 @@ class ContinuationJournal(AuditJournal):
                     or not hasattr(self, "_vacuity_latest_check")):
                 for _ in self.records():
                     pass
-            return tuple(copy.deepcopy(row) for row in (
-                self._vacuity_latest_check, self._vacuity_last_edit)
+            latest = self._vacuity_latest_check
+            # A checkpoint of an earlier release holds the newest receipt only.
+            checks = list(latest.get("files", {"": latest}).values()) if latest is not None else []
+            return tuple(copy.deepcopy(row) for row in (*checks, self._vacuity_last_edit)
                          if row is not None)
 
     def request_records(self, request_id: str) -> tuple[dict, ...]:

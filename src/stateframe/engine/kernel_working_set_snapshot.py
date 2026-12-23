@@ -179,6 +179,11 @@ class PreparationSnapshot:
     recent_source_keys: tuple[str, ...] = field(default=(), repr=False)
     source_first: bool = field(default=False, repr=False)
     public_check_output: str = field(default="", repr=False)
+    # The host's own list of files this request leaves out, shown right after the check output.
+    source_index: str = field(default="", repr=False)
+    # A wish for fitting only: seat loaded skills before the newest pages take the room. The
+    # finished request never carries it.
+    skills_first: bool = field(default=False, repr=False)
     hero_source_evidence: bool = field(default=False, repr=False)
     expected_output_tokens: int | None = field(default=None, repr=False)
     omitted_wire_facts: bool = field(default=False, repr=False)
@@ -209,6 +214,10 @@ class PreparationSnapshot:
             state.pop("source_first", None)
         if not self.public_check_output:
             state.pop("public_check_output", None)
+        if not self.source_index:
+            state.pop("source_index", None)
+        if not self.skills_first:
+            state.pop("skills_first", None)
         if not self.hero_source_evidence:
             state.pop("hero_source_evidence", None)
         if self.expected_output_tokens is None:
@@ -364,6 +373,8 @@ class PreparationSnapshot:
             extra += "guaranteed_floor=True"
         if self.public_check_output:
             extra += f"public_check_output={self.public_check_output!r}"
+        if self.source_index:
+            extra += f"source_index={self.source_index!r}"
         if self.expected_output_tokens is not None:
             extra += f"expected_output_tokens={self.expected_output_tokens}"
         if self.omitted_wire_facts:
@@ -668,6 +679,7 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
                           if slot.state == "DUE" and slot.capture_ids}
     recent_paths = set()
     edited_paths = set()
+    applied_edits = []
     turn = getattr(getattr(runtime, "_active_capture", None), "step", None)
     for index in sorted(owned_truth):
         message = messages[index]
@@ -677,6 +689,7 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
         frame = json.loads(content.split("\n", 1)[1]).get("state", {}).get("framefit5", {})
         edited_paths.update(row["file"] for row in frame.get("applied_edits", ())
                             if isinstance(row, dict) and isinstance(row.get("file"), str))
+        applied_edits.extend(frame.get("applied_edits", ()))
         if type(turn) is int:
             recent_paths.update(row["file"] for row in frame.get("applied_edits", ())
                 if isinstance(row, dict) and isinstance(row.get("file"), str)
@@ -716,14 +729,18 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
     hero_source_evidence = source_first and hero_source_evidence_enabled()
     if hero_source_evidence:
         if __package__:
+            from .kernel_scoped_required import changed_files
             from .kernel_visible_refresh import public_check_evidence, public_check_output
             from .kernel_working_set_windows import whole_task_windows
         else:
+            from kernel_scoped_required import changed_files
             from kernel_visible_refresh import public_check_evidence, public_check_output
             from kernel_working_set_windows import whole_task_windows
 
         test_paths, check = public_check_evidence(runtime, prefer_required_failure=True)
         check_output = public_check_output(runtime, check)
+        runtime._scoped_required_changed = changed_files(
+            runtime, applied_edits, frozenset(capture.identity.path for capture in captures.values()))
         for slot in whole_task_windows(runtime, test_paths, edited_paths, sources):
             whole_revisions[slot.identity.path] = slot.identity.revision
             _merge_source(sources, slot)
@@ -821,11 +838,11 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
             if str(fixed[i].get("content", "")).startswith("[StateFrame]\n")), len(fixed))
     if __package__:
         from .kernel_working_set_windows import (
-            frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
+            disk_revision, frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
         )
     else:
         from kernel_working_set_windows import (
-            frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
+            disk_revision, frozen_plan_windows, frozen_embedded_windows, refreshed_read_windows,
         )
     # Include capture duplicates as presentation proposals. _merge_source keeps
     # the retained obligation's mode/domain; a closure cannot promote it.
@@ -894,8 +911,11 @@ def freeze_preparation(body, runtime, *, request_id: str, byte_cap: int,
         recent.update(slot.key for slot in refreshed)
         recent.update(slot.key for slot in sources if slot.kind == "task_source")
         for slot in sources:
-            if slot.capture_ids:
-                revisions.setdefault(slot.identity.path, slot.identity.revision)
+            path = slot.identity.path
+            if slot.capture_ids and path not in revisions:
+                # Nothing else observed this file. A shell command may have changed or removed
+                # it since the read, and then the old page is not its current text.
+                revisions[path] = disk_revision(runtime, path) or slot.identity.revision
     return PreparationSnapshot(json.dumps(frozen).encode(), tuple(sources), request_id,
         state.next_due_ordinal if state is not None else 1, byte_cap,
         tuple(sorted(protected)), tuple(sorted(revisions.items())), tuple(sorted(deferred)),

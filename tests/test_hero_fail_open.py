@@ -20,6 +20,7 @@ from kernel_working_set_state import observe_response, observe_submission
 from kernel_working_set_stop import WorkingSetSuspended
 from stateframe.scripted_endpoint import Script
 from test_read_receipts import runtime as receipt_runtime
+from _separate_runs import separate_runs  # noqa: F401
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hero_fail_open"
 BLOCKED = (
@@ -229,19 +230,27 @@ def test_recorded_owner_loss_recovers_at_next_send(replay, monkeypatch, run, her
     _recover(replay, body, wire, path, bounds=bounds, legacy=hero == "off")
 
 
-def test_recorded_read_survives_in_the_following_frame(replay):
+def _read_then_unrelated_exchange(replay, root, after_the_read):
+    """Record one page of a file that is on disk, let the file change, prepare the next request."""
     prepare, runtime, capture, _ = replay
-    turn = _request("fx-f1w1t1-webhook-1024", 2)
+    turn, following = _request("fx-f1w1t1-webhook-1024", 2), _request("fx-f1w1t1-webhook-1024", 3)
     reply = next(row["content"] for row in turn["messages"] if row["role"] == "tool")
     header, cursor, payload = reply.split("\n", 2)
     fields = dict(field.split("=", 1) for field in header.split()[2:])
     path = fields["path"]
+    assert path == "tests/test_delivery.py"
+    # The tape holds one page, not the workspace. Put that page on disk under its own revision.
+    file = root / path
+    file.parent.mkdir(parents=True)
+    file.write_text(payload, encoding="utf-8")
+    revision = "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
+    turn, following, reply = (json.loads(json.dumps(value).replace(fields["revision"], revision))
+                              for value in (turn, following, reply))
     first, last = map(int, fields["lines"].split("/")[0].split("-"))
-    metadata = {"result_class": "OK", "revision": fields["revision"],
+    metadata = {"result_class": "OK", "revision": revision,
                 "effective_range": {"start_line": first, "end_line": last},
                 "byte_start": 0, "byte_end": len(payload.encode()),
                 "next_cursor": cursor.split("cursor=", 1)[1]}
-    assert path == "tests/test_delivery.py"
     capture_read(runtime, path=path, metadata=metadata, payload=payload, original_page=reply,
                  source="disk", arguments={"path": path})
     sent = prepare(turn)
@@ -251,22 +260,39 @@ def test_recorded_read_survives_in_the_following_frame(replay):
     capture.step = 2
     # The next exchange can be unrelated. Remove the recorded repeated read
     # from both the exchange and the already projected source panels.
-    following = _request("fx-f1w1t1-webhook-1024", 3)
     following["messages"] = [row for row in following["messages"]
         if row["role"] not in {"assistant", "tool"} and
         not (row["role"] == "user" and row["content"].startswith("[read page] path=" + path + " "))]
+    after_the_read(file)
     wire = prepare(following, cap=49_000)
-    certificate = capture._working_set_certificate
+    return path, payload, wire, capture._working_set_certificate
+
+
+def test_recorded_read_survives_in_the_following_frame(replay, tmp_path):
+    _prepare, runtime, capture, _ = replay
+    path, payload, wire, certificate = _read_then_unrelated_exchange(replay, tmp_path, lambda file: None)
     witness, = [w for w in certificate.witnesses if w.receipt_identity.path == path]
     carrier = wire["messages"][witness.message_index]["content"].encode()
-    retained = carrier[witness.payload_start:witness.payload_end]
-    assert retained and payload.encode().startswith(retained)
-    if witness.mode == "FULL":
-        assert retained == payload.encode()
-    else:
-        assert witness.mode == "DEGRADED"
-        assert json.loads(witness.recovery_arguments)["path"] == path
+    # The same page and the same request size as in release 0.12.52.
+    assert witness.mode == "FULL"
+    assert carrier[witness.payload_start:witness.payload_end] == payload.encode()
+    assert len(json.dumps(wire).encode()) == 48_920
     observe_submission(runtime, capture, json.dumps(wire).encode())
+
+
+@pytest.mark.parametrize("change", ["changed", "deleted"])
+def test_a_recorded_page_goes_when_its_file_changed_or_is_gone(replay, tmp_path, change):
+    def apply(file):
+        if change == "deleted":
+            file.unlink()
+        else:
+            file.write_text(file.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+
+    path, payload, wire, certificate = _read_then_unrelated_exchange(replay, tmp_path, apply)
+    assert not [w for w in certificate.witnesses if w.receipt_identity.path == path]
+    lines = [line for line in payload.splitlines() if len(line) > 40]
+    text = "\n".join(str(row["content"]) for row in wire["messages"])
+    assert lines and sum(line in text for line in lines) < len(lines) / 4, "the old page is still sent"
 
 
 def _recorded_file(path, pages):

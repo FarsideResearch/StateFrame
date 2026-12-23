@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from kernel_bolt import KernelBolt
+from _separate_runs import separate_runs  # noqa: F401
 
 # The scoped helpers are imported lazily so the behavioral tests below (worker, frame,
 # restart) fail by assertion, not by import, on a tree without the fix.
@@ -258,6 +259,13 @@ def test_frame_aggregates_the_runs_receipts_and_agrees_with_itself(tmp_path):
         tmp_path, [_check(DECLARED[0], "FAIL")] + [_check(s) for s in DECLARED[1:]])
     red = build_typed_state(messages, context, runtime)
     assert red["action_ledger"]["last_test"]["verdict"] == "RED"
+    assert red["last_verdict"]["status"] == "FAIL"
+    assert red["action_ledger"]["last_test"]["target"] == DECLARED[0]
+
+    # A failing check of a file outside the task does not turn the task's own passing file red.
+    messages, context, runtime = _frame_runtime(tmp_path, [_check("tests/test_extra.py", "FAIL"), _check(DECLARED[0])])
+    own = build_typed_state(messages, context, runtime)
+    assert own["action_ledger"]["last_test"]["verdict"] == "PARTIAL_PASS"
 
 
 def test_frame_counts_only_executed_receipts(tmp_path):

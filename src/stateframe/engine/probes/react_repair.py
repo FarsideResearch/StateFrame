@@ -12939,6 +12939,8 @@ def work(d, *, resume=None):
             _restored_advisories, (list, tuple, set, frozenset)) else set()
 
         def _progress_facts():
+            from kernel_check_receipts import run_receipt_ids
+
             finish_result = getattr(measurement, "_last_finish_result", None)
             if not isinstance(finish_result, Mapping):
                 finish_result = {}
@@ -12958,6 +12960,7 @@ def work(d, *, resume=None):
                 test_receipts=getattr(measurement, "test_receipts", ()),
                 host_check_receipts=getattr(measurement, "host_check_receipts", ()),
                 check_receipts=check_receipts,
+                check_run_ids=run_receipt_ids(measurement),
                 owner_receipts=getattr(bolt, "_receipts", ()),
                 legacy_edits=edits,
                 legacy_checks=tests,
@@ -20059,6 +20062,7 @@ def work(d, *, resume=None):
                 _rejection_template_path = p
                 # Only a nonblank, structured whole-file payload declares exact bytes.
                 # Keep retry identity, publication and prefix proof on that same source.
+                from kernel_scoped_required import unshown_replacement_refusal
                 _whole_file_edit = multifile and not (
                     (fileset.entry_path and fileset.entry_fn) or _definition_mode)
                 _edit_source = blocks[-1].strip() if blocks else ""
@@ -20100,8 +20104,10 @@ def work(d, *, resume=None):
                             after=_source_snapshot(root, fileset.paths),
                             selectors=tuple(getattr(bolt, "f2p_ids", ())),
                             failure_tail=obs)
-                elif (obs := model_read_revisions.refusal(
-                        root, p, operation="edit")) is not None:
+                elif ((obs := model_read_revisions.refusal(root, p, operation="edit")) is not None
+                      or (_whole_file_edit and (obs := unshown_replacement_refusal(
+                          getattr(measurement, "_active_capture", None), _edit_path_label(p, root),
+                          read=model_read_revisions.expected_for(root, p) is not None)) is not None)):
                     pass
                 else:
                     # WAVE 3 / D3, ADVERSARIAL-REVIEW fix: this is the SECOND live edit

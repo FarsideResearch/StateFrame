@@ -136,11 +136,14 @@ def whole_task_windows(runtime, test_paths, edited_paths, existing):
     ordinal = max((slot.admission_ordinal for slot in existing), default=0)
     tests = set(test_paths)
     from kernel_scoped_required import enabled as scoped_required_enabled
+    from kernel_scoped_required import named_files
     scoped = scoped_required_enabled()
     # Host facts for the scoped required selection: which whole files are public checks and
     # which files can never be shown whole (binary or above the wire limit).
     runtime._scoped_required_checks = frozenset(tests)
     runtime._scoped_required_skipped = {}
+    runtime._scoped_required_named = named_files(
+        paths, str(row.get("msg") or ""), str(row.get("named_target_path") or ""))
     for path in (*test_paths, *sorted(paths - tests)):
         # Deleted product files no longer have a current revision.
         file = Path(runtime.owner.root) / path
@@ -374,6 +377,24 @@ def frozen_embedded_windows(runtime, messages, existing, current_revisions):
                 ordinal, 0, "CLOSURE", payload_start=start,
                 degraded_page=degraded_page, degraded_payload_start=degraded_start))
     return tuple(proposed), revisions
+
+
+ABSENT_REVISION = "absent"
+
+
+def disk_revision(runtime, path: str) -> str | None:
+    """Revision of a workspace file now, ``ABSENT_REVISION`` once it is gone, None when unknown."""
+    from kernel_request_source_window import _safe_framefit_path
+    from kernel_stateframe_action_ledger import _read_open_site_file_bytes
+
+    root = getattr(getattr(runtime, "owner", None), "root", None)
+    # "@" names host text such as the task page, not a workspace file.
+    if root is None or path.startswith("@") or _safe_framefit_path(path) != path:
+        return None
+    try:
+        return "sha256:" + hashlib.sha256(_read_open_site_file_bytes(root, path)).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return ABSENT_REVISION if Path(root).is_dir() and not os.path.lexists(Path(root) / path) else None
 
 
 def refreshed_read_windows(runtime, captures, edited_paths, existing, revisions):

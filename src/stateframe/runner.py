@@ -7898,6 +7898,13 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         run_dir, delivered_product, spec.get("environment") or {}, provider_sends=summary.get("provider_sends") or 0)
     if checks_report is not None:
         summary["generated_checks"] = checks_report
+    if spec.get("skills"):
+        from . import skill_usage
+
+        skills_report = skill_usage.collect(
+            run_dir, spec["skills"], provider_sends=summary.get("provider_sends") or 0)
+        if skills_report is not None:
+            summary["skills"] = skills_report
     _write_json_atomic(run_dir / "summary.json", summary, sort_keys="applied_with_contested_originals" not in summary)
     removed = finish_run_storage(run_dir, keep_checkpoints=options.keep_checkpoints,
                                  keep_run_env=options.keep_run_env, printer=printer,

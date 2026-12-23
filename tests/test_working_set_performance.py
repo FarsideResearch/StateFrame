@@ -22,6 +22,7 @@ from test_working_set_prepare import snapshot, source
 from _stateframe_home import isolated_stateframe_home
 from tools.pinned_tree import pinned_tree
 from working_set_benchmark import admission, admit_request, recorded_read, recorded_snapshot
+from _separate_runs import separate_runs  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -116,7 +117,8 @@ def without_default_metadata(item):
 EXPECTED_NEW_FIELDS = {"degraded_page": None, "degraded_payload_start": None,
                        "degrade_excerpts": {"$tuple": []}, "guaranteed_floor": False,
                        "omission_notice": False, "recent_source_keys": {"$tuple": []},
-                       "source_first": False, "public_check_output": "", "hero_source_evidence": False,
+                       "source_first": False, "public_check_output": "", "source_index": "",
+                       "hero_source_evidence": False,
                        "expected_output_tokens": None, "omitted_wire_facts": False,
                        "measured_tokens": None, "token_cap": None}
 

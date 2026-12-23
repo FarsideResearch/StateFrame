@@ -29,7 +29,9 @@ If StateFrame automatically selects `compileall`, the final build checks new Pyt
 
 When a generated check uses `asyncio.run`, look for its test result in the run summary. Review confirms that the check appears consistent with your request. Only running the test can show whether the code passes it. The summary also lists generated checks that still fail or were not run on the delivered files. A model writes these checks, so review them against your request.
 
-Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. Stop a run with Ctrl-C.
+Each run prints its run directory. Pass that path to `stateframe inspect` to review the final check status. For example, `UNVERIFIED` means the run did not establish that its saved work passed. Review `final.diff` and run the outstanding checks before applying it. When a check covers several test files, one failing file makes the result the model sees `FAIL`.
+
+Stop a run with Ctrl-C, also while the model is answering, and continue it with `stateframe resume <run-dir>`.
 
 With no endpoint flags, `stateframe run` uses the default `hosted` profile: export `DEEPINFRA_API_KEY` and go. To use a local server like the example above, add `--profile r2hc3`. For another hosted OpenAI-compatible endpoint, set `STATEFRAME_ALLOW_REMOTE_ENDPOINT=1`, choose its URL and model, and pass `--api-key-env` with the name of the variable holding your key. See [Hosted and OpenAI-compatible endpoints](docs/guide/running.md#hosted-and-openai-compatible-endpoints) for token counting and context-limit behavior.
 
@@ -48,7 +50,7 @@ The `authored` level also lets a run submit helpers for sandboxed validation. Wo
 
 ## Large repositories
 
-In a repository with more than 200 source files, name the files the change may touch with `--target` and `--edit`. Without them, StateFrame ranks the files by how well they match the task and the checks, picks up to 12, and prints the list. If the checks plus the editable files are too big to send whole, the files your checks import and the task names go in full and the rest stay editable but are listed by size, so the model reads them on demand. If even the top-ranked file cannot fit the request limit, the run stops before sending anything instead of cutting it. A run that goes 40 main requests without changing a product file or turning a check newly red stops as `STALLED` and saves the workspace for review. With write permission it can sometimes [apply a checked change](docs/guide/running.md#applying-checked-work-after-a-no-progress-stop). See [Real repositories](README.md#real-repositories).
+In a repository with more than 200 source files, name the files the change may touch with `--target` and `--edit`. Without them, StateFrame ranks the files by how well they match the task and the checks, picks up to 12, and prints the list. In any project whose checks and editable files are too big to send whole, each request holds your whole task and the most relevant files, and lists the rest by size so the model can read them. Choosing the files takes extra CPU time before each request. The run stops before sending only when the request does not fit even without any source file; the message then names the limit and what to change. A run that goes 40 main requests without changing a product file or turning a check newly red stops as `STALLED` and saves the workspace for review. With write permission it can sometimes [apply a checked change](docs/guide/running.md#applying-checked-work-after-a-no-progress-stop). See [Real repositories](README.md#real-repositories).
 
 ## Review or apply a result
 

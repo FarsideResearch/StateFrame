@@ -23,6 +23,7 @@ from kernel_request_diet import SECTION_NAMES, STAGE_SECTION_ALLOWLIST, _DROP_OR
 from kernel_request_diet import section_name
 from kernel_request_tool_surface import _REQUEST_TOOL_FLOOR
 from probes.react_repair import TOOLS
+from _separate_runs import separate_runs  # noqa: F401
 
 
 def make_skill(root: Path, name: str = "example-skill", *, body: str = "Follow this instruction.\n",
@@ -274,6 +275,7 @@ def test_catalog_body_caps_and_eviction(tmp_path):
     assert runtime.resident == names[1:]
     assert all(message["role"] == "user" for message in runtime.messages())
     assert "evicted: alpha-skill" in runtime.messages()[0]["content"]
+    assert "skill body alpha-skill is no longer loaded" in runtime.messages()[-1]["content"]
     for _ in range(20):
         runtime.load(names[0])
         runtime.load(names[1])
@@ -322,7 +324,47 @@ def test_budget_omission_notice_and_protected_state(tmp_path):
     assert messages[1]["content"] == "Task: edit product"
     runtime.commit_delivery(messages)
     assert runtime.resident == []
-    assert runtime.load(skill.name) == "skill example-skill loaded"
+    notice, = runtime.messages()
+    assert "skill body example-skill omitted for budget; call skill_load again" in notice["content"]
+    assert "still does not fit" in runtime.load(skill.name)
+    assert runtime.messages()[0] == body
+
+
+def test_two_skills_that_do_not_fit_together_are_named_and_swapped(tmp_path):
+    names = ["alpha-skill", "beta-skill"]
+    records = [host.parse_skill(make_skill(tmp_path, name)).record(trusted=False) for name in names]
+    runtime = SkillRuntime(records, host.skills_digest(records), None)
+    for name in names:
+        runtime.load(name)
+    alpha, beta = runtime.messages()
+    alone, beside, neither = runtime.omission_notices(alpha["content"])
+    assert "Only one of these fits" in beside["content"] and "beta-skill out of view" in beside["content"]
+    assert "Only one" not in alone["content"]
+    assert "beta-skill is not in view either" in neither["content"] and "Only one" not in neither["content"]
+    assert runtime.omission_notices("USER-PROVIDED SKILL INSTRUCTIONS: other-skill (sha256 0)") is None
+
+    # The sealed request carries only the newer body, also when the layout joined it with other text.
+    runtime.commit_delivery([{"role": "user", "content": "before\n" + beta["content"]}, beside])
+    assert runtime.resident == ["beta-skill"]
+    assert [row["content"] for row in runtime.messages()] == [beta["content"], beside["content"]]
+    assert runtime.load("beta-skill") == "skill beta-skill already loaded"
+
+    reply = runtime.load("alpha-skill")
+    assert "replaces beta-skill" in reply and "only one of them fits" in reply
+    shown, notice = runtime.messages()
+    assert shown["content"] == alpha["content"]
+    assert "skill body beta-skill omitted for budget; call skill_load again" in notice["content"]
+    runtime.commit_delivery([shown, notice])
+    assert runtime.resident == ["alpha-skill"] and list(runtime.omitted) == ["beta-skill"]
+
+
+def test_a_body_missing_without_a_notice_is_still_named_next_time(tmp_path):
+    record = host.parse_skill(make_skill(tmp_path)).record(trusted=False)
+    runtime = SkillRuntime([record], host.skills_digest([record]), None)
+    runtime.load("example-skill")
+    runtime.commit_delivery([{"role": "user", "content": "Task: edit product"}])
+    assert "skill body example-skill omitted for budget" in runtime.messages()[0]["content"]
+    assert "already loaded" not in runtime.load("example-skill")
 
 
 def test_changed_step_limit_archives_skill_tape_for_live_restart(tmp_path):

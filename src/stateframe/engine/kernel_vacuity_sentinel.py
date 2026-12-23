@@ -178,6 +178,8 @@ def certificate_from_output(output: object, *, exit_code: int | None,
 
 def current_runtime_view(runtime: object) -> ObservationCertificate:
     """Build the runtime certificate view from journal truth only when enabled."""
+    from kernel_check_receipts import task_files
+
     binding_method = getattr(runtime, "binding", None)
     binding = binding_method() if callable(binding_method) else {}
     certificate = getattr(runtime, "_vacuity_certificate", None)
@@ -197,7 +199,7 @@ def current_runtime_view(runtime: object) -> ObservationCertificate:
     )
     return current_view(
         certificate, binding, journal_records=records,
-        current_revision=current_revision,
+        current_revision=current_revision, names=task_files(runtime),
     )
 
 
@@ -205,6 +207,7 @@ def current_view(certificate: ObservationCertificate | None,
                  current_binding: object, *,
                  journal_records: Sequence[Mapping[str, object]] | None = None,
                  current_revision: object = None,
+                 names: Sequence[str] | None = None,
                  ) -> ObservationCertificate:
     """Project the certificate at the current candidate, optionally from journal truth."""
     key = binding_key(current_binding)
@@ -212,7 +215,8 @@ def current_view(certificate: ObservationCertificate | None,
         try:
             from kernel_vacuity_truth import project_journal_truth
             truth = project_journal_truth(
-                journal_records, current_binding, current_revision=current_revision)
+                journal_records, current_binding, current_revision=current_revision,
+                names=names)
             if truth.last_status is None:
                 base = ObservationCertificate(
                     0, 0, 0, 0, False, GATE_NEVER_RAN,

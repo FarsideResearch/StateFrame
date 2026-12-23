@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 import re
@@ -449,6 +450,159 @@ def _receipt_is_wrapper_only(
         and reached_observation is None and exit_code is None
         and not has_typed_fact
     )
+
+
+_PASS_WORDS = frozenset({
+    "CERTIFIED", "CURRENT", "GREEN", "GREEN_CURRENT", "OK", "PASS", "PASSED",
+    "REUSED", "SATISFIED", "SUCCESS", "VERIFIED",
+})
+_FAILURE_WORDS = frozenset({
+    "BEHAVIOR_FAIL", "BLOCKED", "COUNTEREXAMPLE", "ERROR", "FAIL", "FAILED", "NEEDS_WORK",
+    "RED", "REJECTED", "REFUSED", "UNSATISFIED", "VIOLATED",
+})
+
+
+def worst_file(files: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    """Return the file that keeps a run from being a pass, or ``None``.  A failure comes first.
+
+    ``files`` is in run order, and only the newest result of each file counts.  A result for other
+    files than the newest one checked says nothing about the run, so it counts as unknown.
+    """
+    latest = {str(row.get("selector") or ""): row for row in files}
+    current = _tested(files[-1]) if files else None
+    unclear = None
+    for row in latest.values():
+        word = str(row.get("status") or "").strip().upper()
+        if _tested(row) != current:
+            unclear = unclear or {**row, "status": "UNKNOWN", "outcome": "UNKNOWN"}
+        elif word in _FAILURE_WORDS:
+            return row
+        elif word not in _PASS_WORDS:
+            unclear = unclear or row
+    return unclear
+
+
+def _tested(row: Mapping[str, object]) -> object:
+    return row.get("revision", row.get("tested_rev"))
+
+
+def run_files(newest: Mapping[str, object], receipts: Sequence[Mapping[str, object]],
+              run_ids: Sequence[object] = ()) -> list[Mapping[str, object]]:
+    """Return every receipt of the run that ``newest`` belongs to, in the order given.
+
+    A run over several test files leaves one receipt per file.  They share the list of files and
+    the revision, or ``run_ids`` names them.  A receipt that stands alone is returned alone.
+    """
+    scope = newest.get("selector_scope")
+    if isinstance(scope, (list, tuple)) and len(scope) >= 2 and newest.get("execution_id"):
+        files = [row for row in receipts
+                 if row.get("execution_id") and list(row.get("selector_scope") or ()) == list(scope)
+                 and row.get("revision") == newest.get("revision")]
+    elif newest.get("receipt_id") in run_ids:
+        files = [row for row in receipts if row.get("receipt_id") in run_ids]
+    else:
+        files = []
+    return files if len(files) >= 2 else [newest]
+
+
+def run_result(newest: Mapping[str, object], receipts: Sequence[Mapping[str, object]],
+               run_ids: Sequence[object] = ()) -> Mapping[str, object]:
+    """Return the receipt that decides a whole run: the one of its worst file.
+
+    The newest receipt describes the last file only.  A failure in any file wins.  Without one, a
+    file with an inconclusive result, or with none, keeps the run from being called a pass.
+    """
+    files = run_files(newest, receipts, run_ids)
+    worst = worst_file(files)
+    if worst is not None:
+        return worst
+    latest = {str(row.get("selector") or "") for row in files}
+    scope = newest.get("selector_scope")
+    # A receipt that names one file of a longer list speaks for that file only.
+    if (isinstance(scope, (list, tuple)) and newest.get("execution_id")
+            and latest < {str(item) for item in scope}):
+        return {**newest, "status": "UNKNOWN", "outcome": "UNKNOWN"}
+    return newest
+
+
+def task_files(runtime: object) -> tuple[str, ...] | None:
+    """Return the test files the task declares or requires, or ``None`` when no name is known."""
+    from kernel_public_evidence import declared_task_selectors
+
+    owner = getattr(runtime, "owner", None)
+    getter = getattr(runtime, "required_public_selectors", None)
+    names: list[object] = []
+    try:
+        names.extend(getter() if callable(getter) else ())
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("required test names are unavailable; using the declared ones: %s", type(error).__name__)
+    try:
+        row = getattr(owner, "task_row", None)
+        row = row if isinstance(row, Mapping) else {}
+        names.extend(declared_task_selectors(row, tuple(getattr(owner, "f2p_ids", ()) or ())))
+        if row.get("runner_kind") != "generic":
+            # The declared list can hold the first file only. The row lists every file of the check.
+            names.extend(row.get("public_check_paths") or ())
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("declared test names are unavailable; using the required ones: %s", type(error).__name__)
+    return tuple(dict.fromkeys(str(name) for name in names if str(name).strip())) or None
+
+
+def _paths_of(names: object) -> set[str]:
+    """Return the test files or folders in a selector, all spelled one way: ``./tests/`` is ``tests``."""
+    parts = (part.strip().split("::", 1)[0].strip() for part in str(names or "").split(", "))
+    return {posixpath.normpath(part.replace("\\", "/")) for part in parts if part}
+
+
+def _same_or_below(path: str, folder: str) -> bool:
+    return path == folder or folder == "." or path.startswith(folder.rstrip("/") + "/")
+
+
+def task_run(records: Sequence[Mapping[str, object]],
+             names: Sequence[str] | None) -> list[Mapping[str, object]]:
+    """Keep the receipts of a run that can decide the task's result.
+
+    The first check after an edit runs file by file, and other checks can stand directly before or
+    after it. An earlier check of a file outside the task says nothing about the task. The newest
+    receipt always counts. Every file counts when no name is known, and also when no receipt matches
+    a known name: then the names cannot tell the task's files apart, and no failure may be lost.
+
+    A folder stands for every file below it. Names are compared by file: a task can require one test
+    of a file, but the check reports one result for the whole file. If another test of that file
+    failed, the result stays red.
+    """
+    own = set().union(*(_paths_of(name) for name in names or ()))
+    matching = [any(_same_or_below(path, name) or _same_or_below(name, path)
+                    for path in _paths_of(row.get("selector")) for name in own) for row in records]
+    if not any(matching):
+        return list(records)
+    return [row for row, matches in zip(records[:-1], matching[:-1], strict=True) if matches] + [records[-1]]
+
+
+def run_receipt_ids(runtime: object) -> tuple[object, ...]:
+    """Return the receipts of the newest run over the task's files, as the journal recorded it."""
+    reader = getattr(getattr(runtime, "journal", None), "vacuity_truth_records", None)
+    if not callable(reader):
+        return ()
+    try:
+        records = [row for row in reader() if row.get("kind") == "check_receipt"]
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning("the journal's check receipts are unavailable; the newest check stands alone: %s",
+                       type(error).__name__)
+        return ()
+    return tuple(row.get("receipt_id") for row in task_run(records, task_files(runtime)))
+
+
+def latest_run(runtime: object) -> tuple[Mapping[str, object] | None, list[Mapping[str, object]]]:
+    """Return the receipt that decides the newest run, and the newest receipt of each of its files."""
+    newest = getattr(runtime, "_latest_check_receipt", None)
+    if not isinstance(newest, Mapping):
+        return None, []
+    stored = getattr(runtime, "host_check_receipts", None)
+    receipts = [row for row in stored if isinstance(row, Mapping)] if isinstance(stored, list) else []
+    run_ids = run_receipt_ids(runtime)
+    files = {str(row.get("selector") or ""): row for row in run_files(newest, receipts, run_ids)}
+    return run_result(newest, receipts, run_ids), list(files.values())
 
 
 def _public_receipt(private: Mapping[str, object], journal: object = None) -> dict[str, object]:

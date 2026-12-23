@@ -61,7 +61,9 @@ The main fields are:
 | `on_error` | `block` by default or `continue`, for the gating events `prompt_submit`, `pre_tool` and `stop`. |
 | `max_blocks` | Stop event limit from 1 through 10; default 3. |
 
-A hook receives one JSON object on standard input using schema `stateframe-hook-input/1`. Common fields identify the event, hook and stable event id. The `data` object carries only the event facts: admitted arguments for `pre_tool`, the final reply and changed paths for `post_tool`, latest check facts for `stop`, and outcome, apply status and changed paths for `session_end`. It does not include model reasoning, transcript, environment variables, run spec or endpoint key.
+A hook receives one JSON object on standard input using schema `stateframe-hook-input/1`. Common fields identify the event, hook and stable event id. The `data` object carries only the event facts: admitted arguments for `pre_tool`, the final reply and changed paths for `post_tool`, facts about the latest check run for `stop`, and outcome, apply status and changed paths for `session_end`. It does not include model reasoning, transcript, environment variables, run spec or endpoint key.
+
+For `stop`, `data.checks` describes the whole latest check run. When the run covers several test files, `status`, `outcome` and `exit_code` come from its worst file: one failing file makes the run `FAIL`, and a file without a clear result keeps it from being `PASS`. `counts` adds up all files, and `files` lists each file's own `selector`, `receipt_id`, `status`, `outcome` and `exit_code`. A run over one file has no `files` list.
 
 The exit and output rules are:
 

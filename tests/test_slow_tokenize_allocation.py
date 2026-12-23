@@ -1,8 +1,8 @@
 """Slow /tokenize replies must not invalidate the final source proof."""
 from __future__ import annotations
 
-import hashlib
 import json
+import re
 from urllib.request import Request, urlopen
 
 import pytest
@@ -10,6 +10,7 @@ import pytest
 from _timeouts import scaled
 from tests import test_allocation_replay_corpus as corpus
 from tests.tape_server import TapeServer
+from _separate_runs import separate_runs  # noqa: F401
 
 
 SLOW_CASE_IDS = (
@@ -129,22 +130,29 @@ def test_slow_tokenize_fallback_preserves_final_allocation(tmp_path, case_id):
 
 
 @pytest.mark.host_sandbox
-def test_shipped_slow_tokenize_proves_the_whole_source_floor_before_send(tmp_path):
-    from _journal import measurement_blob
-    from kernel_working_set_stop import Suspension
+def test_shipped_slow_tokenize_sends_measured_requests_that_name_what_is_left_out(tmp_path):
+    from _narrowed_request import (
+        assert_left_out_and_readable, assert_within_measured_cap, listed_as_left_out,
+    )
+    from kernel_scoped_required import INDEX_HEADER
 
     outcome = corpus._run_case(
         tmp_path, "legacy-guard22", tokenize_delay_s=TOKENIZE_DELAY_SECONDS,
         tokenize_slow_calls=SLOW_TOKENIZE_CALLS, tokenize_timeout_s=TOKENIZE_TIMEOUT_SECONDS,
     )
     assert outcome.delayed_tokenize_calls == SLOW_TOKENIZE_CALLS
-    assert outcome.engine_result == "BLOCKED" and outcome.endpoint_requests == 0
-    assert not outcome.request_hashes
-    stopped, = (row for row in outcome.measurement_events if row["kind"] == "working_set_blocked")
-    suspension = Suspension.from_document(stopped["suspension"])
-    assert suspension.reason_code.value == "HERO_REQUIRED_SOURCE_OVER_CAP"
-    assert suspension.proof is not None
-    suspension.proof.validate()
-    wire = json.loads(measurement_blob(tmp_path / "run", stopped["mandatory_envelope_blob_ref"])).encode()
-    assert hashlib.sha256(wire).hexdigest() == suspension.proof.body_sha256
-    assert len(wire) == suspension.proof.mandatory_bytes > suspension.proof.byte_cap
+    assert outcome.engine_result == "SUBMITTED"
+    assert not [row for row in outcome.measurement_events if row["kind"] == "working_set_blocked"]
+    wires = [path.read_bytes() for path in sorted((tmp_path / "run/wire").glob("*.request.json"))]
+    sent = [wire for wire in wires if b"[StateFrame]\\n" in wire]
+    assert sent
+    for wire in sent:
+        assert_within_measured_cap(wire, outcome.measurement_events)
+    # The source did not fit whole, so the first request names every file it leaves out.
+    first = json.loads(sent[0])
+    index = next(row["content"] for row in first["messages"]
+                 if INDEX_HEADER in str(row.get("content") or ""))
+    named = re.findall(r"^- (\S+) \(\d+ bytes\)", index[index.index(INDEX_HEADER):], re.MULTILINE)
+    assert named and all(listed_as_left_out(first, path) for path in named)
+    for path in named:
+        assert_left_out_and_readable(first, path)

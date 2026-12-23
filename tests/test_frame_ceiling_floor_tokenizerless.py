@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import importlib
+import json
+import re
 
 from test_frame_ceiling_required_floor import CEILING, EVENT, _events
 from stateframe.workcopy import create
 from test_reduced_reserve_frame_ceiling import _declare_required_source
 from test_turn_rebuild_fresh_allocation import _run_live_turn
+from _separate_runs import separate_runs  # noqa: F401
 
 
 def _big_work_copy(tmp_path, source_bytes: int):
@@ -81,14 +84,19 @@ def test_tokenizerless_floor_above_ceiling_dispatches_floor_only(
     assert exceeded["floor_tokens"] <= exceeded["context_budget_tokens"]
 
 
-def test_tokenizerless_floor_blocks_when_context_is_too_small(
+def test_tokenizerless_source_larger_than_the_context_is_listed_in_a_request_that_fits(
         tmp_path, monkeypatch, shipped_runtime_profile):
     _o, events, requests, _c, _w = _run(
         tmp_path, monkeypatch, context=65_536, source_bytes=270_000)
 
-    assert not requests
+    assert requests and not _events(events, "working_set_blocked")
     assert not _events(events, EVENT)
-    assert _events(events, "working_set_blocked")
+    for request in requests:
+        # The same measure as the meter above: four bytes a token, the whole request with its answer.
+        assert len(json.dumps(request, ensure_ascii=False).encode()) // 4 + request["max_tokens"] <= 65_536
+        text = "\n".join(str(row.get("content") or "") for row in request["messages"])
+        assert re.search(r"^- app/answer\.py \(\d+ bytes\)$", text, re.M)
+        assert "[Current source: app/answer.py]" not in text
 
 
 def test_tokenizerless_floor_under_ceiling_is_silent(
