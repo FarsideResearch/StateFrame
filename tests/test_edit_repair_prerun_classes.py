@@ -79,8 +79,8 @@ def _spy(monkeypatch) -> list[str]:
 @pytest.mark.parametrize("empirical", ["off", "on"])
 def test_t1_route_is_taken_only_for_legacy_safe_bound_on_empirical_off(monkeypatch, tmp_path, protocol,
                                                                       bound, empirical):
-    for name in ("STATEFRAME_EDIT_GUARD", "STATEFRAME_GREEN_LOCK", "STATEFRAME_DESTRUCTIVE_EDIT_GUARD",
-                 "STATEFRAME_WORKSPACE_TRUTH", "STATEFRAME_EFFECT_BOUNDARY"):
+    for name in ("STATEFRAME_EDIT_GUARD", "STATEFRAME_GREEN_LOCK", "STATEFRAME_EDIT_SHRINK_GUARD",
+                 "STATEFRAME_EXISTENCE_ORACLE", "STATEFRAME_EFFECT_BOUNDARY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("STATEFRAME_EDIT_PROTOCOL", protocol)
     monkeypatch.setenv("STATEFRAME_BOUND_EDIT", bound)
@@ -111,8 +111,8 @@ def test_t1_shipped_profile_keeps_the_inline_path(shipped_runtime_profile, monke
 @pytest.mark.parametrize("outcome", sorted(GOLDEN_INPUTS))
 def test_t2_bound_off_never_reaches_the_validator_and_keeps_golden_prose(monkeypatch, tmp_path, outcome):
     for name in ("STATEFRAME_EDIT_GUARD", "STATEFRAME_EMPIRICAL_FIXES", "STATEFRAME_GREEN_LOCK",
-                 "STATEFRAME_DESTRUCTIVE_EDIT_GUARD", "STATEFRAME_WORKSPACE_TRUTH", "STATEFRAME_EDIT_PROTOCOL",
-                 "STATEFRAME_EFFECT_BOUNDARY", "STATEFRAME_REPRO_FIRST_GATE", "STATEFRAME_SCOPE_WIDEN_GUARD",
+                 "STATEFRAME_EDIT_SHRINK_GUARD", "STATEFRAME_EXISTENCE_ORACLE", "STATEFRAME_EDIT_PROTOCOL",
+                 "STATEFRAME_EFFECT_BOUNDARY", "STATEFRAME_REPRO_FIRST_GATE", "STATEFRAME_EDIT_SCOPE_WIDEN",
                  "STATEFRAME_TOKENLAB_NONPY_EDITS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("STATEFRAME_BOUND_EDIT", "off")

@@ -13,7 +13,7 @@ SOURCE = "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n"
 
 def _prep(tmp_path, monkeypatch, mode):
     for name in ("STATEFRAME_EDIT_GUARD", "STATEFRAME_EMPIRICAL_FIXES", "STATEFRAME_EFFECT_BOUNDARY",
-                 "STATEFRAME_GREEN_LOCK", "STATEFRAME_DESTRUCTIVE_EDIT_GUARD", "STATEFRAME_WORKSPACE_TRUTH",
+                 "STATEFRAME_GREEN_LOCK", "STATEFRAME_EDIT_SHRINK_GUARD", "STATEFRAME_EXISTENCE_ORACLE",
                  "STATEFRAME_EDIT_PROTOCOL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("STATEFRAME_BOUND_EDIT", mode)

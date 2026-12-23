@@ -167,6 +167,18 @@ def test_guaranteed_floor_retains_whole_authorized_task_when_it_fits(carrier):
     assert "[Task continuation]" not in result.wire.decode()
 
 
+def test_paged_task_keeps_its_first_1024_characters_inline():
+    from kernel_guaranteed_floor import _task_page_notice, _task_path, _with_task_page
+
+    _, _, original, snapshot, _ = _ticket_floor_case("message")
+    body = json.loads(snapshot.fixed_body)
+    body["messages"] = body["messages"][:3]
+    paged = json.loads(_with_task_page(snapshot, original).fixed_body)
+
+    head = original[:1024] + _task_page_notice(_task_path(original))
+    assert paged["messages"][1]["content"] == head
+
+
 def test_ordinary_task_does_not_gain_a_page_or_change_its_text():
     from kernel_completion_owner import _registry_schemas
     from kernel_guaranteed_floor import _with_task_page
@@ -314,6 +326,7 @@ def test_long_task_interrupt_wait_reports_early_child_exit(
 def test_public_loopback_long_task_route_and_reaches_done(
         tmp_path, task_size: int, prompt_cap: int, interrupt: bool):
     from _stateframe_home import isolated_stateframe_home
+    from _task_in_requests import assert_task_in_every_main_request
     from _timeouts import scaled
     from engine_run import run_monitored, start_monitored
     from fixtures.process_signals import record_identity, signal_run_owned, signal_run_verified
@@ -401,6 +414,11 @@ def test_public_loopback_long_task_route_and_reaches_done(
     assert summary["runtime_outcome"] == "completed", summary
     assert summary["check_outcome"] == "pass", summary
     script.assert_consumed()
+    # Not only the first request: the task must survive every later turn and a resume.
+    # In the smallest windows for the task the page also holds the host's notes.
+    assert_task_in_every_main_request(
+        script.requests, task,
+        host_notes_paged=prompt_cap == 8_192 or (prompt_cap == 16_384 and task_size == 200 * 1024))
     first_request = json.loads((run_dir / "wire" / "0001.request.json").read_text())
     task_message = next(
         (str(row.get("content") or "") for row in first_request["messages"]

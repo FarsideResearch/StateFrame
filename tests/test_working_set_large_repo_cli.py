@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from _journal import measurement_events
 from _stateframe_home import isolated_stateframe_home
+from _task_in_requests import assert_task_in_every_main_request
 from _timeouts import scaled
 from engine_run import run_monitored
 
@@ -227,6 +228,7 @@ def test_large_repo_default_working_set_completes_three_turns(tmp_path):
     read_paths = {event["identity"]["path"] for event in events
                   if event.get("kind") == "read_result" and event.get("status") in {"OK", "PAGE"}}
     assert set(LARGE_FILES) <= read_paths, (read_paths, diag)
+    assert_task_in_every_main_request(script.requests, TASK)
     assert any(event.get("kind") == "action_receipt" and event["receipt"]["kind"] == "grep"
                and event["receipt"]["result_class"] == "HITS" for event in events), diag
     assert result.returncode == 0 and summary["succeeded"], diag

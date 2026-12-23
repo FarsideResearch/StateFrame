@@ -211,7 +211,9 @@ def test_unscoped_library_default_dispatches_a_ranked_subset_when_whole_source_o
     # The selection can be forced by the token budget while the byte floor stays under the byte cap
     # (observed: 222,679 bytes against a 640,000-byte cap), so assert the narrowing, not the byte relation.
     assert selected["floor_bytes_after"] <= selected["floor_bytes_before"]
-    assert "shop/pricing.py" in selected["admitted"] or "tests/test_pricing.py" in selected["admitted"]
+    # The file the task asks to fix must be among the files sent in full. (The check file is not
+    # listed there, so an "or" with it would let the file to fix go missing.)
+    assert "shop/pricing.py" in selected["admitted"]
     assert selected["navigable"]
     library = {p.relative_to(repo).as_posix() for p in repo.joinpath("packaging").rglob("*.py")}
     assert library <= {*selected["admitted"], *selected["navigable"], *selected["paged"]}
