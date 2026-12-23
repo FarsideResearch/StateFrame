@@ -947,8 +947,9 @@ def _print_summary(summary: dict) -> None:
         changed = summary["test_files_changed"]
         test_paths = ", ".join(item["path"] for item in changed)
         result_line += f"; {len(changed)} test file{'s' if len(changed) != 1 else ''} changed: {test_paths}"
-    if result_line and summary.get("test_lock_note"):
-        result_line += f"; {summary['test_lock_note']}"
+    for note in ("test_lock_note", "check_lock_note"):
+        if result_line and summary.get(note):
+            result_line += f"; {summary[note]}"
     provider_records = summary.get("provider_capabilities")
     provider_summary = "not recorded"
     if isinstance(provider_records, dict) and provider_records:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.52 (2026-12-23)
+
+- **Secret files:** `.envrc`, `.pgpass`, `.htpasswd`, key stores such as `*.jks` and `*.keystore`, Terraform state and variables, and similar files are no longer copied into runs. Earlier versions could send them to your provider. If such a file is missing from `start_files_skipped` in an old run's `summary.json`, it was copied: replace its credentials and delete old run folders. [The full list](docs/guide/running.md#private-files) also names similar files that are still copied.
+- Tests that need such a file as a fixture, for example a `.jks` under `src/test/resources`, no longer find it in the run. Create a harmless one in the test setup, or commit a template and copy it.
+- **Check scripts:** `--protect-tests all` and `task` now lock the script that your `--test-cmd` runs, for example `scripts/verify.py` in `python scripts/verify.py`. Before, a run could edit the script that judged it. If StateFrame cannot tell which file decides the result, the start output and the result say that it is not locked.
+
 ## 0.12.51 (2026-12-23)
 
 - **Resume behavior changed.** A run that stopped at its step limit after changing files no longer restarts from the original files when you resume it with a larger `--max-turns`. That restart dropped the saved work. Resume now refuses, moves nothing, and lists the files to copy into your repository before you start a new run.

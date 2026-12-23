@@ -8,7 +8,9 @@ from dataclasses import replace
 
 import enginecheck
 import pytest
-from test_done_deferral import _exercise_scenario, independent_side_calls  # noqa: F401
+from engine_run import run_monitored
+from enginecheck.resume import _document, _engine_arguments, interrupt_in_flight
+from test_done_deferral import SIDE_TOOLS, _exercise_scenario, independent_side_calls  # noqa: F401
 from test_jit_wire_delivery_e2e import _step
 
 from stateframe.scripted_endpoint import Script, serve
@@ -63,6 +65,49 @@ def test_refused_resume_keeps_the_report_of_the_stopped_run(tmp_path):
     assert completed.returncode != 0
     assert "cannot resume with a larger step limit" in completed.stdout + completed.stderr
     assert (trace.run_dir / "summary.json").read_bytes() == recorded
+
+
+def _states(summary: dict) -> list[tuple[str, str]]:
+    return [(row["check_id"], row["state"]) for row in summary["generated_checks"]["checks"]]
+
+
+def test_interrupted_run_resumed_and_repaired_drops_the_old_failure(tmp_path):
+    scenario = _exercise_scenario(tmp_path, "delivered_repaired", "on", counts=(1, 1))
+    main = [step for step in scenario.steps if step["tool"] not in SIDE_TOOLS]
+    # Stop with the breaking edit and the read after it answered, and the repair still in flight.
+    stop_after = next(index for index, step in enumerate(main)
+                      if step["tool"] == "str_replace" and "a in (-1,)" in step["arguments"]["new_str"]) + 2
+    assert main[stop_after]["tool"] == "str_replace" and main[stop_after]["arguments"]["new_str"] == "return a + b"
+    repo, run_dir = tmp_path / "case/repo", tmp_path / "case/run"
+    enginecheck._write_repo(repo, scenario.files)
+    environment = enginecheck._engine_environment(scenario.switches)
+    stopped, remaining = interrupt_in_flight(
+        _engine_arguments(scenario, repo, run_dir, "{endpoint}"), environment, run_dir, _document(scenario.steps),
+        stop_after=stop_after, script_class=enginecheck.Script)
+    assert stopped.returncode != 0, stopped.stdout + stopped.stderr
+    interrupted = json.loads((run_dir / "summary.json").read_text())
+    assert _states(interrupted) == [("O1", "failing")], interrupted["generated_checks"]
+
+    script = enginecheck.Script(_document(remaining))
+    server = serve(script)
+    try:
+        resumed = run_monitored(
+            [sys.executable, "-m", "stateframe", "resume", str(run_dir), "--quiet",
+             "--endpoint", f"http://127.0.0.1:{server.server_port}/v1", "--model", "scripted"],
+            env=environment, capture_output=True, text=True, expected_seconds=600, run_dir=run_dir,
+            step="generated checks: resumed run", check=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    output = resumed.stdout + resumed.stderr
+    assert resumed.returncode == 0, output[-4000:]
+    script.assert_consumed()
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["resume"]["attempt"] == 2 and summary["engine_result"] == "SUBMITTED", output[-4000:]
+    assert "return a + b" in (run_dir / "workspace/pkg/core.py").read_text()
+    # The failure belonged to the tree the resume repaired, so the delivered report has nothing to review.
+    assert summary["generated_checks"] == {"status": "known", "total": 0, "omitted": 0, "checks": []}
+    assert HEADING not in output
 
 
 def test_stalled_run_lists_the_failing_check(tmp_path):

@@ -1124,6 +1124,10 @@ def protected_paths(paths: list[str] | tuple[str, ...], *, kind: str,
 
 
 def _command_check_paths(command: tuple[str, ...]) -> tuple[str, ...]:
+    """The plain ``sh FILE`` or ``./FILE`` script, locked in every mode.
+
+    ``check_scripts`` follows the other command forms for ``--protect-tests all`` and ``task``.
+    """
     if not command:
         return ()
     executable = command[0].removeprefix("./")
