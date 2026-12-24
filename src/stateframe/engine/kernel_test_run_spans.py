@@ -636,8 +636,12 @@ _sys.exit(1 if _exit_code is None else _exit_code)
 '''
 
 
-def profiled_pytest_command(command: Sequence[object], execution_id: str) -> tuple[str, ...] | None:
-    """Wrap a ``python -m pytest`` argv while forwarding pytest args verbatim."""
+def profiled_pytest_command(command: Sequence[object], execution_id: str, *,
+                            generated_checks: Sequence[str] = ()) -> tuple[str, ...] | None:
+    """Wrap a ``python -m pytest`` argv while forwarding pytest args verbatim.
+
+    A coroutine test in one of the ``generated_checks`` files runs as it does when the host runs the check.
+    """
     argv = tuple(str(item) for item in command)
     if len(argv) < 4:
         return None
@@ -649,6 +653,13 @@ def profiled_pytest_command(command: Sequence[object], execution_id: str) -> tup
     pytest_args = argv[module_index + 2:]
     source = _PYTEST_RUNNER_SOURCE.replace("__PROFILE_EXECUTION_ID__", repr(execution_id))
     source = source.replace("__PROFILE_PYTHON_FLAGS__", repr(python_flags))
+    if generated_checks:
+        if __package__:
+            from .kernel_coroutine_checks import plugin_source
+        else:
+            from kernel_coroutine_checks import plugin_source
+        source = plugin_source() + source.replace(
+            "plugins=[_plugin]", f"plugins=[_plugin, coroutine_checks({list(generated_checks)!r})]")
     # Keep the canonical runner name visible to host command policies that
     # authorize a pytest invocation from its argv, without passing the marker
     # through to pytest's own target selectors.

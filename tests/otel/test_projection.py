@@ -124,6 +124,7 @@ def test_partial_submission_exports_unverified_outcome(source):
         ("completed", "pass", "saved", 0, False),
         ("completed", "fail", "saved", 1, True),
         ("engine_error", "not_run", "partial", 2, True),
+        ("delivery_refused", "not_run", "partial", 2, True),
         ("suspended", "incomplete", "partial", 1, False),
         ("budget_stop", "pass", "none", 1, False),
         ("unknown", "unknown", "unknown", 255, False),
@@ -173,7 +174,7 @@ def test_suspended_blocked_refused_are_distinct(runtime, engine_result, resumabl
     [
         "completed", "hook_blocked", "continuation_blocked", "suspended", "cancelled",
         "budget_stop", "recovery_required", "hook_containment", "engine_error",
-        "context_too_small", "incomplete", "missing_result", "startup_error",
+        "context_too_small", "incomplete", "missing_result", "startup_error", "delivery_refused",
         "mutation_containment",
     ],
 )

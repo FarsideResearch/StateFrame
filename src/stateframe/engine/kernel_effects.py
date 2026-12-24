@@ -13,7 +13,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import BinaryIO, Callable, Iterable, Iterator, Literal, Mapping, Protocol, TextIO
@@ -636,6 +636,37 @@ def scan(
     return result
 
 
+def scan_project(
+    workspace: Path, *, exclude: Callable[[str], bool] = lambda _path: False,
+    memo_mode: str | None = None,
+) -> Manifest:
+    """Scan what the working copy would copy, by its own rule, without the reports of check tools.
+
+    A check may rewrite ``build``, ``.eggs`` or ``.coverage`` on every run. That does not make another tree.
+    """
+    if __package__:
+        from .kernel_non_product_paths import is_tool_output
+    else:
+        from kernel_non_product_paths import is_tool_output
+    from stateframe.workcopy import dirs_ignored, frame_source_path_allowed
+
+    root = Path(workspace)
+
+    def left_out(path: str) -> bool:
+        parts = path.split("/")
+        if is_tool_output(path) or exclude(path):
+            return True
+        if frame_source_path_allowed(path):
+            return False
+        # The scan names a path before it knows the kind. The rules for file names, such as *.pem, do not
+        # hold for a folder with that name: the working copy takes certs.pem/mod.py.
+        return dirs_ignored(parts) or not stat.S_ISDIR(os.lstat(root / path).st_mode)
+
+    # And a project file may be called ``build``, so only a folder of that name is dropped here.
+    return {path: entry for path, entry in scan(workspace, exclude=left_out, memo_mode=memo_mode).items()
+            if entry.kind != "dir" or not dirs_ignored(path.split("/"))}
+
+
 @dataclass(frozen=True)
 class Effect:
     path: str
@@ -692,6 +723,20 @@ class WorkspaceEffectPolicy:
     # Files a task's explicit file-scope rule allows ("Change no other file"); None when no rule.
     task_scope: tuple[str, ...] | None = None
     edit_scope_refusal: str = "outside edit scope"
+    # The starting files whose changes the host delivers; None when the caller does not know them.
+    deliverable: frozenset[str] | None = None
+
+    def for_test_run(self) -> "WorkspaceEffectPolicy":
+        """The policy for a command that only runs tests.
+
+        Without an edit scope a command may also change files the host does not deliver, such as a
+        database. A test run does that as a side effect, so such a file is put back.
+        """
+        if self.deliverable is None or self.baseline_manifest is None:
+            return self
+        scope, deliverable, start = self.edit_scope, self.deliverable, self.baseline_manifest
+        return replace(self, edit_scope=lambda path: (
+            (scope is None or scope(path)) and (path in deliverable or path not in start)))
 
     def authorize(self, effect: Effect) -> tuple[bool, str]:
         if self.protected(effect.path):
@@ -875,6 +920,7 @@ def effect_policy_for_run(
             not discovery_scope and _is_product_path(path, row)),
         collection_guard=collection_guard if guarded else None,
         baseline_manifest=baseline_manifest,
+        deliverable=editable,
         task_scope=task_scope,
         edit_scope_refusal=(DISCOVERY_SCOPE_REFUSAL if discovery_scope else "outside edit scope"),
         directory_allowed=lambda path: (

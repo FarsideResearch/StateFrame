@@ -98,6 +98,15 @@ def test_readonly_touch_refusal(tmp_path):
     assert not (run / "workspace/x").exists()
 
 
+def test_the_next_request_says_first_that_an_install_was_taken_back(tmp_path):
+    run, requests = run_script(tmp_path, [step("shell", command=(
+        "mkdir -p node_modules/pkg && echo 1 > node_modules/pkg/index.js && echo installed")), *finish()])
+    reply = "NOT KEPT: StateFrame removed what this command created in node_modules."
+    assert f'"content": "{reply}' in requests
+    assert "installed" in requests and "exit 0 |" in requests
+    assert not (run / "workspace/node_modules/pkg").exists()
+
+
 def test_first_send_defers_shell_baseline_then_restores_protected_test(tmp_path, monkeypatch):
     from kernel_workspace_refs import RootKey, open_run_store, read_root, workspace_run_id
 

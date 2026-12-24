@@ -28,10 +28,9 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Callable, Iterator, TypeVar
 
-from kernel_exec_tracker import (ContainmentUnverified, Descendants, LaunchIdentity,
-                                 ProcessIdentity, ProcessTable, capture_launch_identity,
-                                 child_exited_unreaped, kill_launch_unit,
-                                 recorded_launch_identity, signal_launch_group)
+from kernel_exec_tracker import (FINISHED_CLEANUP_SECONDS, ContainmentUnverified, Descendants, LaunchIdentity,
+                                 ProcessIdentity, ProcessTable, capture_launch_identity, child_exited_unreaped,
+                                 kill_launch_unit, name_processes, recorded_launch_identity, signal_launch_group)
 from kernel_check_watchdog import (CheckWatchdog, CheckWatchdogConfig, LaunchProgressSampler,
                                    SAMPLE_SECONDS, MAX_SAMPLE_GAP, ProgressSnapshot,
                                    host_check_cpu_seconds, progress_sample)
@@ -491,7 +490,7 @@ def _kill_group(process: subprocess.Popen[bytes], family: Descendants | None = N
                 launch_identity: LaunchIdentity | None = None,
                 cause: str = "unspecified",
                 why: str = "kill requested without a stated reason",
-                diagnostic_only: bool = False) -> bool:
+                diagnostic_only: bool = False, wait_seconds: float = 2.0) -> bool:
     # Defaults keep the monkeypatched signature used by outer_checks.py working.
     # The whole launch unit, not only the group: a bwrap child still setting up its
     # sandbox, or one that already left the group, must not outlive the timeout.
@@ -502,7 +501,7 @@ def _kill_group(process: subprocess.Popen[bytes], family: Descendants | None = N
               why=why, level="DEBUG" if cause == "completed_check_cleanup" else "WARN",
               cause_key=f"exec_policy:{cause}", journal=False if diagnostic_only else None)
     # The tracker line is muted (DEBUG): this emit already states the cause. Survivors stay ERROR.
-    return not kill_launch_unit(process, family, launch_identity=identity,
+    return not kill_launch_unit(process, family, wait_seconds, launch_identity=identity,
                                 reason=cause, log_level="DEBUG",
                                 **({"journal": False} if diagnostic_only else {}))
 
@@ -833,13 +832,17 @@ class _ResidentMemorySupervisor:
                     def signal(self, rows, sig):
                         return supervisor._track_work(lambda: family.signal(rows, sig))
 
+                cause = getattr(self, "_stop_cause", "supervisor_stop")
                 survivors = kill_launch_unit(
-                    self.process, AdmissionFamilyView(), launch_identity=self.launch_identity,
-                    reason=getattr(self, "_stop_cause", "supervisor_stop"), log_level="DEBUG")
+                    self.process, AdmissionFamilyView(),
+                    # Only a finished check has a result that a longer wait can save.
+                    deadline_seconds=FINISHED_CLEANUP_SECONDS if cause == "post_exit_cleanup" else 2.0,
+                    launch_identity=self.launch_identity, reason=cause, log_level="DEBUG")
                 if survivors:
                     self.cleanup_verified_no_survivors = False
                     if self.error is None:
-                        self.error = "resident-memory supervisor could not stop the full launch unit"
+                        self.error = ("resident-memory supervisor could not stop the full launch unit: "
+                                      f"still running: {name_processes(survivors)}")
                 else:
                     self.cleanup_verified_no_survivors = True
                     self.containment_verified = True
@@ -1358,12 +1361,12 @@ def check_process_progress(process: subprocess.Popen[bytes], now: float) -> Prog
     return sampler.snapshot()
 
 
-def _kill_check_family(process: subprocess.Popen[bytes], *, cause: str, why: str) -> bool:
+def _kill_check_family(process: subprocess.Popen[bytes], *, cause: str, why: str, **wait: float) -> bool:
     supervisor = getattr(process, "_stateframe_memory_supervisor", None)
     owner = supervisor if supervisor is not None else getattr(process, "_stateframe_check_sampler", None)
     with getattr(supervisor, "_family_lock", nullcontext()):
         return _kill_group(process, getattr(owner, "family", None),
-                           cause=cause, why=why, diagnostic_only=True)
+                           cause=cause, why=why, diagnostic_only=True, **wait)
 
 
 def _bound_stop_why(watchdog: CheckWatchdog) -> str:
@@ -1582,13 +1585,15 @@ def _collect(process: subprocess.Popen[bytes], input_data: bytes | None, deadlin
             total += len(data)
         exited = watchdog is not None and child_exited_unreaped(process)
         if exited and selector.get_map() and post_exit_drain_until is None:
+            # The check has its result: give its killed processes time, but not beyond the caller's own limit.
+            wait = FINISHED_CLEANUP_SECONDS if deadline is None else 2.0
             group_killed = _kill_check_family(
                 process, cause="completed_check_cleanup",
-                why="check leader exited; cleaning descendants before reaping")
+                why="check leader exited; cleaning descendants before reaping", wait_seconds=wait)
             if not group_killed:
                 pipe_cleanup_failed = True
                 break
-            post_exit_drain_until = time.monotonic() + 2.0
+            post_exit_drain_until = time.monotonic() + wait
         if watchdog is not None and not exited:
             now = time.monotonic()
             if now >= next_sample:
@@ -1685,16 +1690,21 @@ def _collect(process: subprocess.Popen[bytes], input_data: bytes | None, deadlin
             except PermissionError:
                 signalled = False
             table = ProcessTable()
-            sweep_deadline = time.monotonic() + 2.0
-            while any(row.pgid == identity.pid and not row.zombie
-                      for row in table.snapshot().values()):
+            sweep_deadline = time.monotonic() + FINISHED_CLEANUP_SECONDS
+            if deadline is not None:  # the caller's own limit keeps a short wait
+                sweep_deadline = min(sweep_deadline, max(time.monotonic() + 2.0, deadline))
+            pause = .02
+            while left := [pid for pid, row in table.snapshot().items()
+                           if row.pgid == identity.pid and not row.zombie]:
                 if not signalled or time.monotonic() >= sweep_deadline:
                     emit_refusal("exec_policy", what=f"process group of pid {identity.pid}",
                                  why="leftover members survived the completed-check sweep",
                                  level="ERROR", cause_key="exec_policy:containment_sweep_failed")
                     raise ContainmentUnverified(
-                        "containment unverified: cannot sweep completed check process group")
-                time.sleep(.02)
+                        "containment unverified: cannot sweep completed check process group: "
+                        f"still running: {name_processes(left)}")
+                time.sleep(pause)
+                pause = min(0.5, pause * 1.5)
             group_killed = True
     process.check_cpu_seconds_used = _exited_unit_cpu_seconds(process)
     if watchdog is not None:
@@ -1868,6 +1878,8 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
         finish_supervision(process, timeout=3.0)
         child_reaped = True
     except BaseException as original_error:
+        # Read before anything is killed here: afterwards the exit code can be ours.
+        ended = isinstance(original_error, ContainmentUnverified) and child_exited_unreaped(process)
         memory_supervisor = getattr(process, "_stateframe_memory_supervisor", None)
         if memory_supervisor is not None:
             memory_supervisor.finish(timeout=0.1, wait_for_post_exit=False)
@@ -1903,6 +1915,8 @@ def run_sandboxed(command: Sequence[object], root: str | os.PathLike[str], *,
                 on_leader_reaped = getattr(memory_supervisor, "notify_leader_reaped", None)
                 if callable(on_leader_reaped):
                     on_leader_reaped()
+        if ended:
+            original_error.check_exit_code = process.returncode
         if cleanup_error is not None:
             raise cleanup_error from original_error
         raise

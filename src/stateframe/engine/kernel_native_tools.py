@@ -202,6 +202,9 @@ class NativeToolBatch:
         self._pending_tool_result_messages: list[dict] = []
         # Rejected edits of the current batch (STATEFRAME_BATCH_INDEPENDENT_EDITS only).
         self._rejected_edits: list[dict] = []
+        # Files that shell calls of the current batch changed, and their text for later edits, by revision.
+        self._shell_changed: set[str] = set()
+        self._shell_sources: dict[str, str] = {}
 
     def _lineage(self) -> dict:
         return ({"origin_response_event_id": self.origin_response_event_id}
@@ -337,7 +340,7 @@ class NativeToolBatch:
                 self._consume_model_receipts()
             self.origin_response_event_id = response_ref
             self.pending = copy.deepcopy(calls)
-            self._rejected_edits = []
+            self._rejected_edits, self._shell_changed, self._shell_sources = [], set(), {}
             self.origin, self.index, self.size = capture.request_id, 0, len(calls)
             self.origin_snapshot = capture.snapshot_id
             self.expected_binding = copy.deepcopy(getattr(runtime, "prepared_binding", None))
@@ -441,7 +444,7 @@ class NativeToolBatch:
             return problem, f"Use the current arguments for `{name}` when its precondition is met."
         return problem, "The current menu has no callable alternatives."
 
-    def action_closed(self, record: dict) -> None:
+    def action_closed(self, record: dict, receipts: object = ()) -> None:
         if self.finalized:
             return
         if self.inflight is None:
@@ -475,7 +478,16 @@ class NativeToolBatch:
             self.journal.emit("parallel_batch_discarded", count=count)
         from kernel_native_prefix import enabled as prefix_enabled
         from kernel_continuation_menu_authority import EDIT_TOOLS
-        if prefix_enabled() and self.inflight["function"]["name"] in EDIT_TOOLS and result != "APPLIED":
+        shell_hold = None
+        if tool == "shell" and prefix_enabled():
+            from kernel_native_shell_calls import changed_paths, hold_reason, shell_receipt
+            before, after = record.get("before_binding"), record.get("after_binding")
+            if isinstance(before, dict) and isinstance(after, dict):
+                self._shell_changed |= changed_paths(before, after)
+            shell_hold = hold_reason(result, record.get("observation"), shell_receipt(receipts, result))
+        if shell_hold is not None:
+            self._hold_after_shell(record, result, shell_hold)
+        elif prefix_enabled() and self.inflight["function"]["name"] in EDIT_TOOLS and result != "APPLIED":
             from kernel_batch_independent_edits import enabled as independent_enabled
             if independent_enabled():
                 # An edit that settles as a success without the exact APPLIED code (NO_OP)
@@ -552,7 +564,54 @@ class NativeToolBatch:
             self.frozen_tools = None
             self._live_authority_tools = None
 
-    def _hold_calls(self, held: list[tuple[dict, str, str]]) -> None:
+    def sources_after_shell(self, path: object, root: object, binding: object) -> dict[str, str]:
+        """Recorded text, by revision, of files that shell calls changed and later edits name."""
+        if path in self._shell_changed:
+            from kernel_native_shell_calls import current_source
+            self._shell_sources.update(current_source(root, path, binding))
+        return dict(self._shell_sources)
+
+    def _hold_after_shell(self, record: dict, result: object, why: str) -> None:
+        """Hold the calls that count on the files a failed shell call should have left.
+
+        Like a rejected edit, a refused command holds everything but lookups. A command that
+        ran and failed holds shell calls and edits; checks and ``done`` judge the files as they are.
+        """
+        from kernel_batch_independent_edits import NO_TARGET, target_label
+        from kernel_batch_independent_edits import enabled as independent_enabled
+        from kernel_continuation_evidence import READ_ONLY
+        from kernel_continuation_menu_authority import EDIT_TOOLS
+        from kernel_native_shell_calls import HELD_CODE, held_texts
+
+        ran = closed_receipt_status("shell", result) == "APPLIED"
+        if not ran and not independent_enabled():
+            self.discard_pending("mutation failed; request a fresh model decision",
+                                 refused_call_index=self.index,
+                                 refusal_reason=self._failure_reason(record, result))
+            return
+        number = self._call_index(self.inflight, self.index - 1)
+        # Held siblings leave gaps in the queue, as after a rejected edit.
+        self._rejected_edits.append({"number": number, "tool": "shell", "path": None, "key": None,
+                                     "tokens": (), "label": NO_TARGET, "reason": why, "unproven": why})
+        reason, advice = held_texts(number, why)
+        kept, held = [], []
+        for call in self.pending:
+            name = call["function"]["name"]
+            if name in EDIT_TOOLS if ran else name not in READ_ONLY:
+                label = target_label(call)
+                action = name if label == NO_TARGET else f"{name} {label}"
+                held.append((call, reason, f"{action} was not run: {reason}. {advice}"))
+            else:
+                kept.append(call)
+        if held:
+            self._hold_calls(held, code=HELD_CODE, cause="held after a failed shell call")
+        self.pending = kept
+        if not kept:
+            self.frozen_tools = None
+            self._live_authority_tools = None
+
+    def _hold_calls(self, held: list[tuple[dict, str, str]], *, code: str = "HELD_AFTER_REJECTION",
+                    cause: str = "held after rejected edit") -> None:
         """Journal, receipt and answer queued calls that will not run in this batch."""
         from kernel_batch_independent_edits import HELD_EVENT, NO_TARGET, target_label
         if self.journal is None:
@@ -562,14 +621,14 @@ class NativeToolBatch:
         details = {call["id"]: message for call, _reason, message in held if isinstance(call.get("id"), str)}
         self._audit_unexecuted_reads(calls)
         self.journal.emit(HELD_EVENT, origin_request_id=self.origin, calls=calls,
-                          reason="held after rejected edit", dispatch=False, **self._lineage())
+                          reason=cause, dispatch=False, **self._lineage())
         if self._integrity_enabled():
             for call in calls:
                 self._record_receipt(
-                    call, "NOT_RUN", f"NOT EXECUTED: HELD_AFTER_REJECTION: {reasons.get(call.get('id'), '')}",
+                    call, "NOT_RUN", f"NOT EXECUTED: {code}: {reasons.get(call.get('id'), '')}",
                     target="" if target_label(call) == NO_TARGET else target_label(call))
         self._pending_tool_result_messages.extend(self._unexecuted_tool_results(
-            calls, reason="held after rejected edit", details=details))
+            calls, reason=cause, details=details))
 
     def _note_same_file_edit(self, record: dict, result: object, closed: object) -> None:
         """Report repeated-path execution only from changed, bound APPLIED closures."""

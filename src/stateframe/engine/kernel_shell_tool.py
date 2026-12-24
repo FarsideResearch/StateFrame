@@ -20,7 +20,7 @@ from kernel_effects import (
 from kernel_exec_capability import current_path_authority_fingerprint, shell_capability
 from kernel_exec_session import ExecSession, ExecSessionError
 from kernel_run_env import RunEnv, RunEnvError, env_identity
-from kernel_shell_policy import ShellPolicyRefused, admit_shell, normalize_output_delivery
+from kernel_shell_policy import ShellPolicyRefused, admit_shell, normalize_output_delivery, only_runs_tests
 from kernel_tool_settings import ToolSettings
 from kernel_tool_tape import (ToolReplayRefused, ToolTapeError, replay_decision, replay_mode_active,
                               tape_for_run, verify_intent, verify_reexecution)
@@ -169,6 +169,39 @@ def _container_tampered_protected_tests(baseline: Manifest, current: Manifest,
     return tuple(sorted(path for path in paths
                         if path not in baseline or path not in current
                         or baseline[path].digest != current[path].digest))
+
+
+_CACHE_FOLDERS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+
+
+def _not_kept_notice(restored) -> str:
+    """Say first that a new folder is gone again: exit 0 reads as a finished install or build.
+
+    Caches do not count; a test run in the shell leaves them behind and its result stays valid.
+    """
+    from stateframe.workcopy import dirs_ignored
+
+    folders: list[str] = []
+    for effect, reason in restored:
+        if effect.before is not None:
+            continue
+        parts = PurePosixPath(effect.path).parts
+        left_out = next((parts[:end] for end in range(1, len(parts) + 1) if dirs_ignored(parts[:end])), ())
+        if left_out and (len(left_out) < len(parts) or effect.after.kind == "dir"):
+            folder = left_out
+        elif reason == "new directory is not allowed":
+            folder = parts
+        else:
+            continue
+        name = " ".join("/".join(folder).split())
+        if folder[-1] not in _CACHE_FOLDERS and not any(
+                name == known or name.startswith(known + "/") for known in folders):
+            folders.append(name)
+    if not folders:
+        return ""
+    more = f" and {len(folders) - 5} more" if len(folders) > 5 else ""
+    return (f"NOT KEPT: StateFrame removed what this command created in {', '.join(folders[:5])}{more}. "
+            "An install or build into such a folder did not take effect, and repeating it gives the same result.")
 
 
 def _container_test_tamper_notice(paths: tuple[str, ...]) -> str:
@@ -583,7 +616,7 @@ class ShellTool:
                       definition_digest=custom.definition_digest if custom else None, env_identity=identity,
                       pre_manifest_digest=self._workspace_identity(before))
         tape = tape_for_run()
-        record = tape.lookup(call_id) if replay_mode_active() else None
+        record = tape.lookup_for_replay(call_id) if replay_mode_active() else None
         if replay_mode_active():
             approved = (self.confirm(call_id, command, intent, replay=True)
                         if requires_confirmation else True)
@@ -675,15 +708,17 @@ class ShellTool:
         else:
             post_manifest = None
             tampered = ()
+        test_run = custom is None and only_runs_tests(command, self.root)
+        policy = self.policy.for_test_run() if test_run else self.policy
         if workspace_effects is None:
             if container_backend:
                 manifest = post_manifest
             else:
                 manifest = self._scan() if post_stamp is None else self._scan(post_stamp)
-            effects = reconcile(self.root, before, manifest, self.policy,
+            effects = reconcile(self.root, before, manifest, policy,
                                 self.store, self.baseline_store, after_stamp=post_stamp)
         else:
-            effects = workspace_effects.settle(before_tree, before, self.policy, call_id)
+            effects = workspace_effects.settle(before_tree, before, policy, call_id)
         if (self.environment and _command_may_change_environment(
                 command, custom, effects, self.root, self.environment)):
             self.invalidate_environment_identity()
@@ -733,17 +768,24 @@ class ShellTool:
         if mcp_server is not None:
             observation = (mcp_refusal or "") + observation + (
                 f"external content from MCP server {mcp_server.name}; untrusted\n")
+        if notice := _not_kept_notice(effects.restored):
+            observation = notice + "\n" + observation
         if result.timed_out:
             observation = "REFUSED TIMEOUT: command exceeded its wall limit\n" + observation
-        if any(reason == "outside edit scope" for _, reason in effects.restored):
+        # A test run that also wrote to a project file did run: its reply starts with the result, and
+        # one line below says what was put back.
+        side_effects, restored = (_side_effects(effects.restored)
+                                  if test_run and not tampered
+                                  else ("", effects.restored))
+        if any(reason == "outside edit scope" for _, reason in restored):
             observation = "REFUSED OUTSIDE_EDIT_SCOPE: workspace write was restored\n" + observation
-        if any(reason == "outside task file scope" for _, reason in effects.restored):
+        if any(reason == "outside task file scope" for _, reason in restored):
             observation = ("REFUSED OUTSIDE_TASK_SCOPE: the task says to change no other file; "
                            "workspace write was restored\n" + observation)
         if tampered:
             observation = _container_test_tamper_notice(tampered) + "\n" + observation
         elif any(reason == "protected test or inode alias" or reason.startswith("protected test tree:")
-                 for _, reason in effects.restored):
+                 for _, reason in restored):
             observation = "REFUSED PROTECTED_TEST: workspace write was restored\n" + observation
         head = observation
         observation = ""
@@ -754,9 +796,10 @@ class ShellTool:
                 if paths:
                     groups.append(kind + ": " + ", ".join(paths))
             observation += "\nfiles changed by this command: " + bounded_summary("; ".join(groups))
-        if effects.restored:
+        observation += side_effects
+        if restored:
             observation += "\nrestored (not allowed): " + bounded_summary(", ".join(
-                f"{e.path} ({reason})" for e, reason in effects.restored))
+                f"{e.path} ({reason})" for e, reason in restored))
         if after_identity != identity:
             observation += f"\nenvironment changed: {after_identity[:12]} (check results from before are stale)"
         if stateful:
@@ -790,6 +833,24 @@ class ShellTool:
                               result.cleanup.detail == "aggregate resident-memory limit exceeded"),
                           cgroup_leaf_pattern=getattr(
                               result, "cgroup_leaf_pattern", None))
+
+
+def _side_effects(restored) -> tuple[str, list]:
+    """What a test run wrote and the host put back, in words, and the rest of the restored effects."""
+    lines, rest = "", list(restored)
+    for one, many, matches in (
+            ("it is outside the edit scope", "they are outside the edit scope",
+             lambda reason: reason == "outside edit scope"),
+            ("the task says to change no other file", "the task says to change no other file",
+             lambda reason: reason == "outside task file scope"),
+            ("it is a protected test file", "they are protected test files",
+             lambda reason: reason == "protected test or inode alias" or reason.startswith("protected test tree:"))):
+        paths = [effect.path for effect, reason in rest if matches(reason)]
+        rest = [row for row in rest if not matches(row[1])]
+        if paths:
+            lines += (f"\n{bounded_summary(', '.join(paths))} {'was' if len(paths) == 1 else 'were'} changed by "
+                      f"this command and put back; {one if len(paths) == 1 else many}.")
+    return lines, rest
 
 
 _active: ShellTool | None = None

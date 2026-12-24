@@ -14,9 +14,12 @@ import ast
 import sys
 from pathlib import Path
 
+from stateframe.engine.kernel_git_view import hardened_git_env
+
 SRC = Path(__file__).resolve().parents[1] / "src" / "stateframe"
 SPAWNERS = frozenset({"run", "Popen", "check_output", "call", "check_call"})
-HELPER = "scrubbed_git_env"
+# The first drops inherited git variables, the second builds a closed environment from nothing.
+HELPERS = frozenset({"scrubbed_git_env", "hardened_git_env"})
 # No exemptions today. Sandboxed runners (run_sandboxed, run_probe) build their own allowlisted
 # environ and are not subprocess.* calls, so they never reach this scan.
 ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
@@ -36,7 +39,7 @@ def _is_git_argv(node: ast.AST | None) -> bool:
 
 
 def _calls_helper(node: ast.AST) -> bool:
-    return any(isinstance(sub, ast.Call) and _name(sub.func) == HELPER for sub in ast.walk(node))
+    return any(isinstance(sub, ast.Call) and _name(sub.func) in HELPERS for sub in ast.walk(node))
 
 
 def _name(func: ast.AST) -> str:
@@ -111,6 +114,14 @@ def violations() -> list[str]:
 
 def test_every_git_spawn_scrubs_inherited_git_vars():
     assert violations() == []
+
+
+def test_the_closed_git_environment_inherits_nothing(monkeypatch):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "UNRELATED"):
+        monkeypatch.setenv(name, "/planted")
+    environment = hardened_git_env("/nonexistent-home")
+    assert "/planted" not in environment.values()
+    assert not environment.keys() & {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "UNRELATED"}
 
 
 def test_guard_detects_an_unscrubbed_git_call(tmp_path, monkeypatch):

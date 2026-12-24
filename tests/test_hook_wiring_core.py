@@ -798,6 +798,33 @@ def test_writer_receipt_invalidates_check_and_reaches_next_panel(tmp_path):
         wiring.close()
 
 
+def test_writer_that_changed_nothing_publishes_no_receipt(tmp_path):
+    # A NO_OP receipt after an applied edit became the edit's own result and stopped the run.
+    wiring, repo = _wiring(tmp_path)
+    allowed = EventResult("continue", None, None, "", (), ())
+    receipts = []
+    bolt = SimpleNamespace(root=repo, receipt=lambda *args, **kwargs: receipts.append(args))
+    runtime = SimpleNamespace(
+        target=repo / "app.py",
+        journal=SimpleNamespace(manifest={}, emit=lambda *args, **kwargs: None),
+        _invalidate_binding_cache=lambda: None,
+    )
+    try:
+        with patch.object(HookRunner, "run_event", return_value=allowed):
+            wiring.pre_action("edit", {"path": "app.py"}, "edit-1")
+        after = scan(repo, exclude=lambda _: False)
+        writer = WriterResult("fmt", (), (), Reconciliation([], [], after))
+        completed = EventResult("continue", None, None, "", (), (), (writer,))
+        with patch.object(HookRunner, "run_event", return_value=completed):
+            result = wiring.finalize_action(
+                "edit", {"path": "app.py"}, "edit-1", "edit applied", runtime, bolt, set(),
+                outcome=DispatchOutcome("ok", True, None, ("app.py",)))
+        assert result.writes == (writer,)
+        assert receipts == []
+    finally:
+        wiring.close()
+
+
 def test_hook_terminals_stay_authoritative_under_hard_budget_terminal_mode():
     # The shipped profile turns heuristic stop outcomes into advisories; a stop hook's veto limit and lost
     # hook containment are explicit policy stops and must still end the run.

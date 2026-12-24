@@ -47,7 +47,7 @@ from .engine.kernel_prompt_accounting import ProviderCost
 from .test_changes import inspect_test_changes
 from . import resume as resume_module
 from .endpoint import CHAT_SUFFIX, Endpoint, EndpointError, EndpointModelListingError, _is_loopback
-from . import generated_checks, task_acceptance_host
+from . import check_writes, generated_checks, task_acceptance_host
 from .task_row import EDIT_SCOPE_WIDEN_CAP, build_row, editable_large_files, repo_relative, widened_scope_paths
 from .engine import kernel_reason_log as _reason_log
 from .engine.kernel_custom_tools import CustomToolError, load_tool_files
@@ -74,6 +74,7 @@ from .delivery_verification import incomplete_apply_refusal as _incomplete_apply
 from .delivery_verification import matches_retained_delivery as _matches_retained_delivery
 from .delivery_verification import prior_incomplete_context as _prior_incomplete_context
 from .delivery_verification import retained_delivery_files as _retained_delivery_files
+from .delivery_verification import unapplied_reason as _unapplied_reason
 
 from .engine.kernel_safe_paths import safe_expanduser, safe_home
 
@@ -454,6 +455,23 @@ def _out_of_task_scope_paths(candidate: dict[str, bytes | None], scope: set[str]
     }
 
 
+def _kept_edit_lines(summary: dict, work: workcopy.WorkCopy) -> list[str]:
+    """Which file kept the result from being accepted, where the edit is and how to apply it."""
+    if summary["delivery_refusal"]["reason_code"] != "CANDIDATE_OUT_OF_SCOPE":
+        return []
+    names = summary["candidate_paths_dropped"]
+    shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+    lines = [f"{shown} changed during the run, but not through an edit in the edit scope or a test run alone. "
+             "That is why the result was not accepted. Your own files are as they were."]
+    diff = Path(summary["run_dir"]) / "final.diff"
+    if summary.get("files_changed") and not summary.get("final_diff_error") and diff.is_file() and diff.stat().st_size:
+        # Not `git -C`: the output filter for secrets hides what follows a -C option.
+        lines.append(f"The edit of {', '.join(summary['files_changed'][:5])} is kept in {diff}. It has not been checked "
+                     f"on its own. To apply it: cd {shlex.quote(str(work.original))} && "
+                     f"{shlex.join(['git', 'apply', str(diff)])}")
+    return lines
+
+
 def checkpoint_resume_off(spec: dict) -> bool:
     """An explicit current or recorded opt-out blocks restore and all later saves."""
     current = os.environ.get("STATEFRAME_CHECKPOINT", "").strip().lower()
@@ -463,6 +481,35 @@ def checkpoint_resume_off(spec: dict) -> bool:
 
 class RunError(RuntimeError):
     pass
+
+
+class CheckCleanupUnverified(RunError):
+    """A check may still have running processes, so its result does not count."""
+
+
+def _undelivered_inputs(terminal: object) -> tuple[list[str], str]:
+    """The files the tests read that are not delivered, and the sentence that says so."""
+    labels = terminal.get("labels") if isinstance(terminal, dict) else None
+    paths = labels.get("undelivered_test_inputs") if isinstance(labels, dict) else None
+    if not isinstance(paths, list) or not paths:
+        return [], ""
+    return paths, ("the tests read files that are not part of the delivered change: " + ", ".join(paths[:5])
+                   + (f" and {len(paths) - 5} more" if len(paths) > 5 else ""))
+
+
+def _cleanup_refusal(error: CheckCleanupUnverified, run_dir: Path, repo: Path, *,
+                     submitted: bool, undelivered: str = "") -> CheckCleanupUnverified:
+    """The refusal of a finished run, with where its change is and how to use it."""
+    diff = run_dir / "final.diff"
+    # Not `git -C`: the output filter for secrets hides what follows a -C option.
+    command = f"cd {shlex.quote(str(repo))} && {shlex.join(['git', 'apply', str(diff)])}"
+    return CheckCleanupUnverified(
+        f"{error}\nYour project was not changed. The change is saved in {diff}\n"
+        "If a process named above still runs, end it. Then apply the change and run your check yourself:\n"
+        f"  {command}\n"
+        + (f"Your check may fail then: {undelivered}\n" if undelivered else "")
+        + ("The run had submitted its result, so it cannot be resumed." if submitted else
+           f"Or continue the run: {shlex.join(['stateframe', 'resume', str(run_dir)])}"))
 
 
 def _required_test_ledger_enabled() -> bool:
@@ -1008,6 +1055,8 @@ def run_test_cmd(command: str, cwd: Path, timeout_s: float | None = None,
                                 **({"execution_boundary": execution_boundary}
                                    if execution_boundary is not None else {}),
                                 **({"check_tool_root": check_tool_root} if check_tool_root else {}))
+    except outer_checks.CheckCleanupError as error:
+        raise CheckCleanupUnverified(str(error)) from error
     except (outer_checks.OuterCheckError, OSError) as error:
         raise RunError(str(error)) from error
     bounded = result.get("check_argv_bounded") if isinstance(result, dict) else None
@@ -3237,9 +3286,9 @@ def check_slot_context(options: RunOptions, printer=print) -> Endpoint.SlotObser
     need = options._context_tokens
     if sizes and min(sizes) < need:
         raise RunError(f"the server's context slot holds {min(sizes):,} tokens; StateFrame needs "
-                       f"{need:,} per slot. Restart the server with a larger context "
-                       f"(llama.cpp: --ctx-size = {need} x --parallel), or set {CONTEXT_TOKENS_ENV} to the "
-                       "slot size your server has.")
+                       f"{need:,} per slot. Restart the server with a larger context, or set "
+                       f"{CONTEXT_TOKENS_ENV} to the slot size your server has. "
+                       f"For llama.cpp use {need} x the number of slots as the value of --ctx-size")
     # With llama.cpp --kv-unified every slot reports the TOTAL cache as its n_ctx, so N slots that each
     # report exactly the per-run size may be sharing one cache of that size: concurrent runs then overflow.
     # /slots cannot tell the two layouts apart, so warn instead of refusing a correctly sized server.
@@ -5488,7 +5537,7 @@ def summarize(run: Path, started: float,
     summary["engine_result"] = result.get("result")
     summary["engine_terminal"] = {key: result[key] for key in (
         "result", "reason_code", "allocation_reason_code", "error", "error_type", "error_message",
-        "failure_origin", "behaviour",
+        "failure_origin", "stop_cause", "stop_files", "submission_error", "behaviour",
         "done_facts", "submission", "labels", "claims", "resumable", "suspension", "problems",
         "minimum_context_tokens", "configured_context_tokens", "minimum_prompt_tokens",
         "minimum_measure_method", "message", "candidate_paths")
@@ -6428,6 +6477,8 @@ def resume_run(run_dir: Path, *, endpoint: Endpoint | None = None, max_turns: in
             previous = resume_module.archive_attempt(
                 state, ENGINE_DIR, use_checkpoint=checkpoint_eligible and not checkpoint_skipped,
                 replay_external=replay_external, timeout_override_s=timeout_s)
+            if note := _outside_change_note(previous):
+                printer(note)
             spec = _resume_spec(run_dir, endpoint)
             if provider_context is not None:
                 spec["provider_context"] = provider_context
@@ -6547,6 +6598,22 @@ def _replay_complete(run_dir: Path, resume: object) -> bool:
         return False
     restored = _verified_checkpoint_prefix(run_dir, resume.get("checkpoint"), len(tape), replayed)
     return restored + replayed >= len(tape)
+
+
+def _outside_change_note(attempt: Path) -> str | None:
+    """Tell the user which changes of another program the resumed run does not contain."""
+    terminal = outcomes.terminal_receipt(attempt)
+    if not outcomes.stopped_by_workspace_change(terminal):
+        return None
+    files = [name for name in terminal.get("stop_files") or () if isinstance(name, str)]
+    # Directory names are random, so prefer the copy that really holds the named files, then the newest.
+    copies = [path for path in attempt.glob("worker/continuation-workspaces/*/repo") if path.is_dir()]
+    kept = max(copies, default=None,
+               key=lambda path: (sum((path / name).exists() for name in files), path.stat().st_mtime_ns))
+    where = f" The working copy as it was at the stop is in {kept}." if kept else ""
+    named = f" ({', '.join(files)})" if files else ""
+    return ("resume: the run repeats its own recorded steps. Changes that something else made in the working "
+            f"copy{named} are not part of it.{where}")
 
 
 def _capture_saved_work(run_dir: Path, state: dict) -> bool:
@@ -7196,6 +7263,16 @@ def _start_files_skipped_line(work: workcopy.WorkCopy) -> str:
     return f"start files skipped: {len(work.skipped)} total" + (f"; {names}" if names else "") + extra
 
 
+def _secret_names_line(work: workcopy.WorkCopy) -> str:
+    """Names only: why files that can hold secrets are missing from the working copy."""
+    names = [path for path in work.skipped if work.skip_reasons.get(path) == "excluded by file name"]
+    if not names:
+        return ""
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ("not copied, because they can hold secrets: " + "; ".join(names[:5]) + more
+            + " (a check that needs one of them does not find it)")
+
+
 def _project_final_outcome(summary: dict[str, object], projection_args: dict[str, object]) -> None:
     summary.update(outcomes.project(summary, **projection_args))
     if summary.get("runtime_outcome") != "provider_transport_failure":
@@ -7237,6 +7314,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             f"{' until the end (--in-place)' if options.in_place else ''})")
     if work.skipped:
         printer(_start_files_skipped_line(work))
+        if secret_names := _secret_names_line(work):
+            printer(secret_names)
     if options.runner_kind != "generic":
         printer(f"starting file hint: {spec['public_row']['entry']['path']}; "
                 f"checks: {', '.join(spec['public_row']['public_check_paths'])}")
@@ -7296,6 +7375,8 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     observe_required_run("baseline", before)
     printer(f"before: {test_cmd or '(none)'} -> {outcomes.check_label(before)} "
             f"(exit {before['exit_code']})")
+    if rewritten := check_writes.rewritten_tests_line(before):
+        printer(rewritten)
     before_failed = before["passed"] is False and before.get("execution_complete") is not False
     if options.protect_tests == "task" and before_failed:
         row = spec["public_row"]
@@ -7332,6 +7413,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     task_scope = set(spec["public_row"].get("task_file_scope") or ())
     candidate, written, candidate_error = None, [], None
     dropped_paths: list[str] = []
+    check_written: list[str] = []
     artifact_digest, digest, promotion_changes = None, None, None
     candidate_file_digests = None
     delivered_product = None
@@ -7349,7 +7431,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                selection_error: str | None) -> None:
         nonlocal terminal, candidate, written, candidate_error, dropped_paths, artifact_digest
         nonlocal digest, promotion_changes, candidate_file_digests, authored_tests, after, cancelled
-        nonlocal delivered_product
+        nonlocal delivered_product, check_written
         terminal, candidate, candidate_error = engine_terminal, selected, selection_error
         cancelled = (cancelled or child_exit in (130, -2)
                      or terminal.get("result") in ("CANCELLED", "CANCELED"))
@@ -7366,6 +7448,19 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                         if path not in editable_originals and candidate.get(path) == source.encode("utf-8"):
                             del candidate[path]
                 artifact_digest = _artifact_digest(candidate)
+                # The user's own version of these files stays. The final check below runs on it.
+                outside = _dropped_existing_candidate_paths(work, candidate, task_scope or declared)
+                by_checks = check_writes.changed_by_checks(run_dir, candidate, work.baseline, candidate.keys())
+                new_files = [path for path in by_checks if path not in work.baseline]
+                check_written = sorted({
+                    *(path for path in outside if path in by_checks or check_writes.coverage_output(path)),
+                    *check_writes.ignored_by_git(work.original, new_files)})
+                candidate = {path: data for path, data in candidate.items() if path not in check_written}
+                for path in check_written:
+                    printer(check_writes.left_out_line(path, new=path not in work.baseline))
+                for path in by_checks:
+                    if path not in check_written and (path in task_scope or not task_scope):
+                        printer(check_writes.delivered_line(path))
                 out_of_task_scope = (_out_of_task_scope_paths(candidate, task_scope, work.baseline)
                                      if task_scope else set())
                 if edit_scope_widened(spec):
@@ -7488,8 +7583,13 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                 cancelled = True
             except RunDeadlineExceeded:
                 raise
-            except RunError:
+            except RunError as error:
                 if not stopped_early or check_deadline is None or time.monotonic() < check_deadline:
+                    if isinstance(error, CheckCleanupUnverified):
+                        raise _cleanup_refusal(
+                            error, run_dir, options.repo,
+                            submitted=terminal.get("result") in outcomes.SUBMISSION_RESULTS,
+                            undelivered=_undelivered_inputs(terminal)[1]) from error
                     raise
                 # Stopped at the delivery deadline without a result (for example its helper was
                 # killed after the cleanup grace): the check ran and was cut.
@@ -7576,6 +7676,10 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     _print_problems(summary["problems"], printer, str(summary["problems"]["log_level"]))
     if (summary.get("engine_terminal") or {}).get("reason_code") == "CONTEXT_TOO_SMALL":
         printer(str(summary["engine_terminal"]["message"]))
+    undelivered, sentence = _undelivered_inputs(summary.get("engine_terminal"))
+    if undelivered:
+        summary["undelivered_test_inputs"] = undelivered
+        printer(sentence)
     if commits is not None:
         summary["commits"] = commits
         if "error" in commits:
@@ -7592,6 +7696,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
         **({"final_diff_error": diff_export_error} if diff_export_error else {}),
         "candidate_error": candidate_error,
         "candidate_paths_dropped": dropped_paths,
+        **({"check_written_files": check_written} if check_written else {}),
         "candidate_files_written": written,
         "files_changed": sorted(changed_files),
         "start_files_skipped": _start_files_skipped_rows(work),
@@ -7650,10 +7755,16 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
     _project_final_outcome(summary, projection_args)
     summary["exit_code"] = outcomes.exit_code(summary)
     summary["succeeded"] = succeeded(summary)
+    if rewritten := check_writes.rewritten_tests_line(after):
+        printer(rewritten)
+    elif check_written and summary["check_outcome"] == "fail":
+        printer(check_writes.failed_without_line(check_written))
     _refuse_submitted_delivery(summary)
     if summary.get("engine_result") == DELIVERY_REFUSED:
         printer(f"delivery refused: {summary['delivery_refusal']['reason_code']}: "
                 f"{summary['delivery_refusal']['detail']}")
+        for line in _kept_edit_lines(summary, work):
+            printer(line)
     prior_context = None
     prior_context_error = None
     apply_changes = promotion_changes or {}
@@ -7824,7 +7935,7 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
             and (apply_changes or prior_context is not None) and prior_context_error is None
             and not summary["succeeded"]
             and not summary.get("applied_in_place")
-            and (summary.get("runtime_outcome") in {"budget_stop", "incomplete"}
+            and (summary.get("runtime_outcome") in {"budget_stop", "incomplete", "continuation_blocked"}
                  or (summary.get("runtime_outcome") == "stalled"
                      and options._normal_plateau_generation is not None))):
         normal_plateau = (summary.get("runtime_outcome") == "stalled"
@@ -7894,6 +8005,15 @@ def _execute(options: RunOptions, started: float, printer, run_dir: Path, work: 
                             "incomplete changes were applied, but the application record could not be finalized"
                         ) from error
     # Reporting only: added after every outcome, exit code and apply decision is settled.
+    if (options.in_place and not summary["succeeded"] and not summary.get("applied_in_place")
+            and not summary.get("already_applied_in_place") and not summary.get("apply_error")):
+        skipped = summary.get("in_place_skipped")
+        if skipped is None or skipped.startswith("candidate not promoted: "):
+            why = _unapplied_reason(
+                summary, changed=bool(changed_files or promotion_changes or apply_changes),
+                applies_unfinished=spec.get("incomplete_write_policy") == "apply-checked")
+            summary["applied_in_place"] = []
+            summary["in_place_skipped"] = why if skipped is None else f"{skipped}; {why}"
     checks_report = generated_checks.collect(
         run_dir, delivered_product, spec.get("environment") or {}, provider_sends=summary.get("provider_sends") or 0)
     if checks_report is not None:

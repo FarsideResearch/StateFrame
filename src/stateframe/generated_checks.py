@@ -24,6 +24,9 @@ _MAX_TEXT = 200
 # Sort order of the listed states.
 _STATES = ("failing", "could not run", "not run")
 _OUTCOME_STATE = {"product_red": "failing", "setup_error": "could not run"}
+# Said of a listed check without a result on the delivered files whose last real result was a failure.
+_FAILED_EARLIER = {"not run": "failed on an earlier version of the code and has not run since",
+                   "could not run": "failed on an earlier version of the code and could not run since"}
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # The diagnostic redactor reads "AssertionError: assert 1 == 2" as a setting and masks it,
 # so it runs only on lines that could hold a credential.
@@ -89,6 +92,8 @@ def terminal_lines(report: object) -> list[str]:
         lines.append(f"  {row['check_id']}  [{row['state']}]  {row['requirement'] or 'requirement not recorded'}")
         if row["failure"]:
             lines.append(f"      {row['failure']}")
+        if row.get("failed_earlier") and row["state"] in _FAILED_EARLIER:
+            lines.append(f"      {_FAILED_EARLIER[row['state']]}")
     hidden = report["total"] - min(len(checks), MAX_PRINTED)
     if hidden:
         lines.append(f"  and {hidden} more; summary.json lists up to {MAX_LISTED}")
@@ -151,7 +156,7 @@ def _apply(checks: dict[str, dict], event: Mapping) -> None:
         checks[ident]["retired"] = checks[ident]["sha256"] == event.get("check_sha256")
 
 
-def _row(ident: str, check: Mapping, revision: str) -> dict[str, str] | None:
+def _row(ident: str, check: Mapping, revision: str) -> dict[str, object] | None:
     if check["retired"]:
         return None
     nodes = check["results"].get(revision)
@@ -163,8 +168,20 @@ def _row(ident: str, check: Mapping, revision: str) -> dict[str, str] | None:
             return None
         rank, failure = min(found, key=lambda item: item[0])
         state = _STATES[rank]
-    return {"check_id": _line(ident), "requirement": _line(check["requirement"]),
-            "state": state, "failure": _line(failure)}
+    row = {"check_id": _line(ident), "requirement": _line(check["requirement"]),
+           "state": state, "failure": _line(failure)}
+    if state in _FAILED_EARLIER and _failed_earlier(check["results"], revision):
+        row["failed_earlier"] = True
+    return row
+
+
+def _failed_earlier(results: Mapping[str, Mapping], revision: str) -> bool:
+    """Whether a test of this check last failed on other files, with no real result on the delivered ones."""
+    last: dict[str, str] = {}
+    delivered = results.get(revision, {})
+    for nodes in (*(nodes for product, nodes in results.items() if product != revision), delivered):
+        last.update({node: outcome for node, (outcome, _) in nodes.items() if outcome in ("pass", "product_red")})
+    return "product_red" in last.values()
 
 
 def _line(value: object) -> str:

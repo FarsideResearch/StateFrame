@@ -1,4 +1,7 @@
-"""A path edit must not use source that changed after the model last read it."""
+"""A file that changed after the model last read it: exact edits apply, replacements are refused.
+
+An exact edit names the text it replaces, so it applies when that text occurs exactly once in the
+current file. Replacing a whole file or region needs the revision the model read."""
 from __future__ import annotations
 
 import json
@@ -176,8 +179,10 @@ def test_nonempty_out_of_range_read_does_not_refresh_revision(tmp_path, monkeypa
 
     replies = _tool_replies(sends[-1][0])
     assert "Valid range is 1-4" in replies[-2]
-    assert "changed since your last read" in replies[-1]
-    assert after_edit == [EXTERNAL_RULES.encode()]
+    assert replies[-1].startswith("str_replace applied.")
+    assert "had changed since your last read" in replies[-1]
+    assert after_edit == [EXTERNAL_RULES.replace(
+        "cart.minimum_spend = 25", "cart.minimum_spend = 30", 1).encode()]
 
 
 def test_collab_drift_after_explicit_read_merges_handle_edit(tmp_path, monkeypatch):
@@ -209,7 +214,7 @@ def test_collab_drift_after_explicit_read_merges_handle_edit(tmp_path, monkeypat
         "cart.minimum_spend = 25", "cart.minimum_spend = 30", 1)]
 
 
-def test_read_then_external_change_refuses_str_replace_without_writing(
+def test_read_then_external_change_applies_a_unique_exact_edit(
         tmp_path, monkeypatch):
     after_edit = []
 
@@ -228,11 +233,11 @@ def test_read_then_external_change_refuses_str_replace_without_writing(
     )
 
     reply = _tool_replies(sends[-1][0])[-1]
-    assert "shop/pricing/rules.py" in reply
-    assert "changed since your last read" in reply
-    assert "read shop/pricing/rules.py" in reply
-    assert after_edit == [EXTERNAL_RULES.encode()]
-    assert len(sends) == 3, "a stale edit refusal should return through the normal tool loop"
+    expected = EXTERNAL_RULES.replace("cart.minimum_spend = 25", "cart.minimum_spend = 30", 1)
+    assert reply.startswith("str_replace applied.")
+    assert "shop/pricing/rules.py had changed since your last read" in reply
+    assert "Current lines 1-4, with the edited place:\n" + expected.rstrip("\n") in reply
+    assert after_edit == [expected.encode()]
 
 
 def test_stale_refusal_for_applied_filename_does_not_advance_revision(tmp_path, monkeypatch):
@@ -241,7 +246,7 @@ def test_stale_refusal_for_applied_filename_does_not_advance_revision(tmp_path, 
     target = "shop/pricing/discount_applied.py"
     read_target = {"tool": "read", "required": True,
                    "arguments": {"path": target}}
-    stale_edit = _str_replace_step("cart.minimum_spend = 25",
+    stale_edit = _str_replace_step("cart.minimum_spend = 99",
                                   "cart.minimum_spend = 30")
     stale_edit["arguments"]["path"] = target
     applied_or_refused = []
@@ -342,7 +347,7 @@ def test_file_edit_refuses_stale_source_before_replacing_file(tmp_path, monkeypa
     assert after_edit == [EXTERNAL_RULES.encode()]
 
 
-def test_edit_source_protocol_refuses_stale_source_without_stopping(tmp_path, monkeypatch):
+def test_edit_source_applies_when_its_handle_holds_the_current_source(tmp_path, monkeypatch):
     after_edit = []
 
     def change_before_edit(index):
@@ -363,15 +368,43 @@ def test_edit_source_protocol_refuses_stale_source_without_stopping(tmp_path, mo
 
     reply = _tool_replies(sends[-1][0])[-1]
     result = json.loads(reply)
-    assert result["status"] == "REJECTED"
-    assert RULES_PATH in reply
-    assert "changed since your last read" in reply
-    assert after_edit == [EXTERNAL_RULES.encode()]
+    assert result["status"] == "APPLIED"
+    assert f"{RULES_PATH} had changed since your last read" in result["detail"]
+    assert "cart.minimum_spend = 30" in result["detail"]
+    assert after_edit == [EXTERNAL_RULES.replace(
+        "cart.minimum_spend = 25", "cart.minimum_spend = 30", 1).encode()]
     assert len(sends) == 3
 
 
-def test_batch_refuses_every_file_when_one_read_revision_is_stale(
-        tmp_path, monkeypatch):
+def test_rewrite_source_refuses_a_region_that_changed_since_the_read(tmp_path, monkeypatch):
+    after_edit = []
+
+    def change_before_edit(index):
+        if index == 1:
+            (_engine_repo(tmp_path) / RULES_PATH).write_text(
+                EXTERNAL_RULES, encoding="utf-8")
+
+    _wrap_ask(monkeypatch, change_before_edit,
+              after_edit=lambda _reply: after_edit.append(
+                  (_engine_repo(tmp_path) / RULES_PATH).read_bytes()))
+    rewrite = {"tool": "rewrite_source", "required": True, "arguments": {
+        "handle": "q1h1", "new_text": RULES.replace("25", "30")}}
+    sends, _ = _drive(
+        tmp_path, monkeypatch, protocol="handles", stop_at=3,
+        steps=[READ_RULES, rewrite], handle_kind=SpanKind.REWRITE,
+    )
+
+    reply = _tool_replies(sends[-1][0])[-1]
+    assert json.loads(reply)["status"] == "REJECTED"
+    assert "changed since your last read" in reply
+    assert after_edit == [EXTERNAL_RULES.encode()]
+
+
+@pytest.mark.parametrize("changed_source, applies", [
+    (SECOND_EXTERNAL, True), (SECOND_EXTERNAL + SECOND_SOURCE, False)],
+    ids=("old-text-once", "old-text-twice"))
+def test_batch_on_a_changed_file_applies_in_full_or_not_at_all(
+        tmp_path, monkeypatch, changed_source, applies):
     from stateframe.engine.probes import react_repair
 
     original_tools = react_repair._tools_for_probe_modes
@@ -417,7 +450,7 @@ def test_batch_refuses_every_file_when_one_read_revision_is_stale(
             extra.write_text(SECOND_SOURCE, encoding="utf-8")
         elif index == 2:
             (_engine_repo(tmp_path) / SECOND_PATH).write_text(
-                SECOND_EXTERNAL, encoding="utf-8")
+                changed_source, encoding="utf-8")
 
     after_batch = []
     _wrap_ask(monkeypatch, add_then_change_second_file,
@@ -431,6 +464,13 @@ def test_batch_refuses_every_file_when_one_read_revision_is_stale(
 
     reply = _tool_replies(sends[-1][0])[-1]
     result = json.loads(reply)
-    assert result["status"] == "REJECTED"
     assert "changed since your last read" in reply
-    assert after_batch == [(RULES.encode(), SECOND_EXTERNAL.encode())]
+    if applies:
+        assert result["status"] == "APPLIED"
+        assert result["detail"].startswith(f"{SECOND_PATH} had changed since your last read")
+        assert after_batch == [(
+            RULES.replace("minimum_spend = 25", "minimum_spend = 30").encode(),
+            changed_source.replace("quantity = 1", "quantity = 2").encode())]
+    else:
+        assert result["status"] == "REJECTED"
+        assert after_batch == [(RULES.encode(), changed_source.encode())]

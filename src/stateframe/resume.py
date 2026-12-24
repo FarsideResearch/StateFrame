@@ -314,7 +314,8 @@ def model_swap_for(spec: dict, model: str | None) -> dict[str, object] | None:
     return {"served": served, "recorded": recorded} if recorded else None
 
 
-def _terminal_resume_refusal(status: object, summary: dict, *, hooks_only: bool = False) -> str | None:
+def _terminal_resume_refusal(status: object, summary: dict, *, hooks_only: bool = False,
+                             terminal: dict | None = None) -> str | None:
     """The terminal-result refusals shared by resume assessment and storage retention."""
     if (status == "RUN_INCOMPLETE" and isinstance(summary.get("engine_terminal"), dict)
             and summary["engine_terminal"].get("reason_code") == "DISCOVERY_SCOPE_NEEDS_TARGET"):
@@ -335,7 +336,8 @@ def _terminal_resume_refusal(status: object, summary: dict, *, hooks_only: bool 
     if status in outcomes.SUBMISSION_RESULTS:
         return "this run already finished: the engine submitted its result " \
             "(see summary.json and final.diff); start a new run for more work"
-    if status in outcomes.SEAL_FAILURES:
+    if status in outcomes.SEAL_FAILURES and not outcomes.stopped_by_workspace_change(
+            terminal or summary.get("engine_terminal")):
         return f"the last attempt stopped with {status} while preparing a request; " \
             "replaying it on the same engine would stop at the same point"
     return None
@@ -351,7 +353,8 @@ def run_finished_for_good(run_dir: Path) -> bool:
         summary = json.loads((run_dir / "summary.json").read_text())
     except (OSError, ValueError):
         summary = {}
-    return _terminal_resume_refusal(status, summary if isinstance(summary, dict) else {}) is not None
+    return _terminal_resume_refusal(status, summary if isinstance(summary, dict) else {},
+                                    terminal=terminal) is not None
 
 
 def finished_for_good(run: Path) -> bool:
@@ -817,7 +820,8 @@ def assess(run: Path, *, max_turns: int | None = None, model: str | None = None,
         raise ResumeRefused("this subframe run already finished blocked: "
                             f"{reason.get('reason_code', 'UNKNOWN')} "
                             f"({reason.get('detail', '')}); start a new run for more work")
-    terminal_refusal = _terminal_resume_refusal(status, summary if isinstance(summary, dict) else {})
+    terminal_refusal = _terminal_resume_refusal(status, summary if isinstance(summary, dict) else {},
+                                                terminal=terminal)
     if terminal_refusal:
         raise ResumeRefused(terminal_refusal)
     previous_turns = int(spec["max_turns"])

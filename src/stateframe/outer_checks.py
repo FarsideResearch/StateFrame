@@ -40,6 +40,10 @@ class OuterCheckError(RuntimeError):
     """A check could not be executed within the required boundary."""
 
 
+class CheckCleanupError(OuterCheckError):
+    """Processes of a check are still running, or nobody can tell."""
+
+
 class HelperPackets:
     """Bound individual IPC records and result volume independently of progress."""
 
@@ -343,8 +347,10 @@ def run(command: str, cwd: Path, *, python: str, timeout_s: float | None = None,
             if execution_stop is not None:
                 execution_stop = watchdog.stopped(cleanup_ok=cleanup_ack,
                                                    cause=str(execution_stop["cause"]))
-    if not cleanup_ack:
-        raise OuterCheckError("outer check containment unverified: helper did not acknowledge cleanup")
+    unverified = "containment unverified: "
+    if not cleanup_ack or str(helper_error or "").startswith(unverified):
+        reason = str(helper_error or "helper did not acknowledge cleanup").removeprefix(unverified)
+        raise CheckCleanupError(f"outer check containment unverified: {reason}")
     if helper_error is not None:
         raise OuterCheckError(f"outer check refused: {helper_error}")
     if helper_exit is not None:
@@ -802,7 +808,12 @@ def _helper() -> int:
         progress.advance("serialize", len(encoded))
         print(encoded, flush=True)
     except (RuntimeError, OSError, ValueError) as error:
-        print(json.dumps({"error": str(error)}), flush=True)
+        cause = error.__cause__
+        if getattr(cause, "check_exit_code", None) is not None:
+            error = cause  # the first refusal names the processes; the last cleanup only failed as well
+        ended = getattr(error, "check_exit_code", None)
+        print(json.dumps({"error": str(error) + (
+            f"; the check itself had ended with exit {ended}" if ended is not None else "")}), flush=True)
         return 2
     finally:
         policy.sandboxed_popen = original_spawn

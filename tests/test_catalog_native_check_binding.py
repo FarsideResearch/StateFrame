@@ -145,8 +145,8 @@ def test_an_unadmitted_owner_receipt_cannot_resolve_native_binding(runtime):
     assert runtime._catalog_sync().blocking_unknowns() == (unknown,)
 
 
-def test_a_recovered_binding_cannot_authorize_an_edit_of_changed_source(runtime):
-    from stateframe.engine.probes.react_repair import str_replace_edit
+def test_a_recovered_binding_cannot_authorize_a_replacement_of_changed_source(runtime):
+    from stateframe.engine.probes.react_repair import _replace_file
 
     runtime.test_receipts.append(_check(3, stable=True))
     assert runtime.catalog_completion_blocker() is None
@@ -158,10 +158,8 @@ def test_a_recovered_binding_cannot_authorize_an_edit_of_changed_source(runtime)
     concurrent_source = b"number = 1\n# A subsequent change.\n"
     source.write_bytes(concurrent_source)
 
-    result = str_replace_edit(
-        source, "number = 1", "number = 2", root=root, model_read_revisions=model_reads,
-    )
-    assert result.startswith("str_replace REJECTED: product.py changed since your last read")
+    result = _replace_file(source, "number = 2\n", root=root, model_read_revisions=model_reads)
+    assert "REJECTED: product.py changed since your last read" in result
     assert source.read_bytes() == concurrent_source
 
 

@@ -1656,7 +1656,7 @@ def test_orphan_without_verified_members_requires_manual_recovery(tmp_path, monk
     monkeypatch.setattr(host, "_process_identity", lambda pid:
                         (9871, "R", "darwin:101:456", ["orphan"]) if pid == 9872 else None)
     monkeypatch.setattr(host, "_live_group_members", lambda pgid: [9872])
-    with pytest.raises(ParallelHostError, match=r"orphaned members \[9872\].*kill -TERM 9872"):
+    with pytest.raises(ParallelHostError, match=r"orphaned members \[9872\].*kill 9872"):
         host._signal_recorded_group(worker, 9871, 9871, "darwin:100:123", signal.SIGKILL, record)
 
 

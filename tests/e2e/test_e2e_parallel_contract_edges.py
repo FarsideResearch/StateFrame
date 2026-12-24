@@ -438,6 +438,13 @@ def test_subframe_blocked_tool_uses_subframe_terminal(
         assert terminal["detail"] == "The subframe cannot complete its contract."
         requests = subframe_wire_files(directory)
         assert requests
+        # The menu line comes from the decision that accepts the call. It appears only when a listed
+        # tool is refused this turn, and it never names this one.
+        solver = [text for text in map(wire_message_text, requests) if "[StateFrame]" in text]
+        assert len(solver) == 1, "the subframe must end with its first reply"
+        for line in solver[0].splitlines():
+            if line.startswith("[Tool menu | this turn]"):
+                assert "subframe_blocked" not in line.partition("unavailable")[2]
         from stateframe.resume import ResumeRefused, assess
         with pytest.raises(ResumeRefused, match="subframe run already finished blocked: OTHER"):
             assess(directory)

@@ -193,8 +193,12 @@ def validate(evidence, state, data):
     expected = batch.get("origin_binding")
     require(isinstance(expected, dict), "missing origin binding")
     from kernel_native_effect_chain import OrderedSources, revision
+    from kernel_native_shell_calls import TOOL as SHELL
+    from kernel_native_shell_calls import replay_shell, shell_receipt
+    from kernel_native_tools import closed_receipt_status
     sources = OrderedSources(events, prepared, payload, expected, final_delivery=final_delivery,
-                             source_evidence=evidence, edit_mode=batch.get("edit_authority_mode"))
+                             source_evidence=evidence, edit_mode=batch.get("edit_authority_mode"),
+                             shell_sources=data.get("native_sources"))
     prior_sequence = batch["sequence"]
     rejected: list[dict] = []
     for number in range(index + 1):
@@ -224,11 +228,12 @@ def validate(evidence, state, data):
                        and e.get("record", {}).get("step_record_id") == closed.get("step_record_id")],
                       "missing prefix step")
         _, record = evidence._closed(outcome["event_id"])
-        if switch and names[number] in EDIT_TOOLS and record.get("result") != "APPLIED":
+        ran_shell = (names[number] == SHELL
+                     and closed_receipt_status(SHELL, record.get("result")) == "APPLIED")
+        if switch and names[number] in EDIT_TOOLS and not ran_shell and record.get("result") != "APPLIED":
             # A refused or no-change edit left the workspace as it was and has no applied effect.
             _require_rejected_edit_inert(state, selection, outcome, closed, record, call_id, names[number],
                                          args[number], expected, data)
-            from kernel_native_tools import closed_receipt_status
             status = closed_receipt_status(names[number], record.get("result"))
             if status != "APPLIED":
                 # Rejected: later siblings may continue only when independent of it. A NO_OP
@@ -239,16 +244,22 @@ def validate(evidence, state, data):
             continue
         path = sources.apply(names[number], args[number], number, pending=False)
         effect = state.effects.get(record.get("continuation_effect_id"))
+        if (names[number] not in EDIT_TOOLS
+                and result_class_disposition(names[number], record.get("result")) != "settled_applied"):
+            # A lookup or check that failed changed no file, so later calls may still run.
+            _require_failed_call_inert(effect, selection, outcome, closed, record, call_id, names[number],
+                                       args[number], expected, data)
+            prior_sequence = closed["sequence"]
+            continue
         require(selection["sequence"] < outcome["sequence"] < closed["sequence"]
                 and closed.get("tool_call_id") == call_id
                 and closed.get("origin_response_event_id") == response["event_id"]
                 and closed.get("result") == record.get("result")
-                and (record.get("result") == "APPLIED" if names[number] in EDIT_TOOLS else
-                     result_class_disposition(names[number], record.get("result")) == "settled_applied")
                 and record.get("tool") == names[number]
                 and record.get("arguments_hash") == argument_hash(args[number])
                 and record.get("continuation_id") == data.get("intention_id")
-                and effect is not None and effect.status == "applied"
+                and (ran_shell or names[number] not in EDIT_TOOLS or record.get("result") == "APPLIED")
+                and effect is not None and effect.status in ({"applied", "not_applied"} if ran_shell else {"applied"})
                 and effect.tool == names[number]
                 and effect.arguments_hash == record.get("arguments_hash")
                 and effect.intention_id == data.get("intention_id")
@@ -257,6 +268,13 @@ def validate(evidence, state, data):
                 and record.get("before_binding") == expected, "prefix lacks successful bound effect")
         after = record.get("after_binding")
         require(isinstance(after, dict), "missing resulting binding")
+        if ran_shell:
+            receipts = [evidence.receipts.get(ref) for ref in record.get("receipt_ids", ())]
+            receipt = shell_receipt([row["receipt"] for row in receipts if row is not None],
+                                    record.get("result"))
+            sources.changed_by_shell(replay_shell(record, receipt, effect), after)
+            expected, prior_sequence = after, closed["sequence"]
+            continue
         before_files, after_files = expected.get("product_files", {}), after.get("product_files", {})
         if path is None:
             require(after == expected, "non-mutating prefix changed workspace binding")
@@ -341,3 +359,19 @@ def _require_rejected_edit_inert(state, selection, outcome, closed, record, call
             and (effect is None or effect.status != "applied")
             and record.get("before_binding") == expected and record.get("after_binding") == expected,
             "rejected prefix edit is not an inert recorded refusal")
+
+
+def _require_failed_call_inert(effect, selection, outcome, closed, record, call_id, tool, args,
+                               expected, data) -> None:
+    """A failed lookup or check must be settled, or never dispatched, and leave the workspace unchanged."""
+    dispatched = record.get("continuation_effect_id") is not None
+    require(selection["sequence"] < outcome["sequence"] < closed["sequence"]
+            and closed.get("tool_call_id") == call_id and closed.get("result") == record.get("result")
+            and closed.get("origin_response_event_id") == selection.get("origin_response_event_id")
+            and record.get("tool") == tool
+            and (effect is not None and effect.status == "not_applied" and effect.tool == tool
+                 and record.get("arguments_hash") == argument_hash(args)
+                 and record.get("continuation_id") == data.get("intention_id")
+                 if dispatched else effect is None and not record.get("execution_receipt_ids"))
+            and record.get("before_binding") == expected and record.get("after_binding") == expected,
+            "an earlier failed call has no settled outcome or changed the workspace")

@@ -24,6 +24,23 @@ ENGINE_FAILURES_WITH_MESSAGE = {"ENGINE_ERROR", "MUTATION_CONTAINMENT"}
 REPEATING_ENGINE_ERRORS = {"ReplayUnfaithful", "CheckpointUnfaithful"}
 
 
+# stop_cause of a stop before a send because something else changed a file in the working copy.
+WORKSPACE_CHANGED = "workspace_changed"
+
+
+def stopped_by_workspace_change(terminal: object) -> bool:
+    """True when a resume would not repeat this seal failure: it came from an outside file change."""
+    return (isinstance(terminal, dict) and terminal.get("result") in SEAL_FAILURES
+            and terminal.get("stop_cause") == WORKSPACE_CHANGED)
+
+
+def submission_not_stored(terminal: object) -> bool:
+    """True when the model finished, but the engine could not store its result."""
+    # The result word varies: the completion check may already have accepted the work.
+    return (isinstance(terminal, dict) and terminal.get("result") not in SUBMISSION_RESULTS
+            and terminal.get("submission_error") == "DONE_CAPTURE_ERROR")
+
+
 RECOVERED_FROM_JOURNAL = "recovered_from_journal"
 SUBMISSION_RESULTS = frozenset({"SUBMITTED", "PARTIAL"})
 
@@ -302,8 +319,12 @@ def project(summary: dict[str, object], *, cancelled: bool = False,
         runtime = "budget_stop"
     elif status == "RECOVERY_REQUIRED":
         runtime = "recovery_required"
+    elif (status == "SUBMITTED" and child == 0 and summary.get("candidate_error")
+          and summary.get("candidate_paths_dropped")):
+        # The engine did its work. A file outside the edit scope changed, so the result was not accepted.
+        runtime = "delivery_refused"
     elif (child != 0 or summary.get("candidate_error") or status == "ENGINE_ERROR" or status in SEAL_FAILURES
-          or (isinstance(status, str) and status.startswith("ERR:"))):
+          or (isinstance(status, str) and status.startswith("ERR:")) or submission_not_stored(terminal)):
         runtime = "engine_error"
     elif status in BUDGET_STOPS:
         runtime = "budget_stop"
@@ -480,6 +501,8 @@ def resume_hint_applies(summary: dict[str, object]) -> bool:
     result = terminal.get("result")
     if isinstance(result, str) and result.startswith("ERR:"):
         return True
+    if stopped_by_workspace_change(terminal) or submission_not_stored(terminal):
+        return True
     # A crash whose reason is only its own exception text may succeed on resume; replay/checkpoint
     # refusals (their reason is copied from engine.log) would repeat, so they keep the old rule below.
     if (result in ENGINE_FAILURES_WITH_MESSAGE and terminal.get("error_message")
@@ -504,6 +527,10 @@ def engine_error_reason(summary: dict[str, object]) -> str | None:
             return f"engine error: {result}"
         error_type = str(terminal.get("error_type") or result[len("ERR:"):])
         return f"engine error: {error_type}: {message}"
+    if submission_not_stored(terminal):
+        detail = ": ".join(str(terminal[key]) for key in ("error_type", "error_message")
+                           if terminal.get(key))
+        return f"the model finished, but its result could not be stored: {detail or 'no detail'}"
     if result in ENGINE_FAILURES_WITH_MESSAGE:
         # A reason already copied from engine.log (ReplayUnfaithful guidance) is the actionable one: keep it.
         existing = summary.get("engine_error_reason")
@@ -522,6 +549,11 @@ def engine_error_reason(summary: dict[str, object]) -> str | None:
     detail = str(terminal.get("error_message") or terminal.get("error") or terminal.get("error_type") or "no detail")
     requests = summary.get("requests")
     target = f"request {int(requests) + 1}" if isinstance(requests, int) else "its next request"
+    if stopped_by_workspace_change(terminal):
+        files = [name for name in terminal.get("stop_files") or () if isinstance(name, str)]
+        what = ", ".join(files[:3]) + (" and more" if len(files) > 3 else "") if files else "a file"
+        return (f"{what} in the working copy kept changing while {target} was prepared: "
+                f"{detail} ({terminal['result']})")
     return f"engine could not seal {target}: {detail} ({terminal['result']})"
 
 
@@ -539,7 +571,7 @@ def exit_code(summary: dict[str, object]) -> int:
         return 1
     if summary.get("apply_error"):
         return 2
-    if runtime in ("engine_error", "missing_result", "provider_transport_failure",
+    if runtime in ("engine_error", "delivery_refused", "missing_result", "provider_transport_failure",
                    "context_too_small") or runtime is None:
         return 2
     engine_result = summary.get("engine_result",

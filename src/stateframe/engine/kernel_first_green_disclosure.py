@@ -356,9 +356,12 @@ def _clause_red_block(pairs: list[_WitnessRed], *, compact: bool) -> str:
             node = f"obligation={verdict.obligation_id} {node}"
         signatures.setdefault(signature, []).append(node)
     label = pairs[0][1].split("] ", 1)[0] + "]"
+    import kernel_witness_execution as producer
+
+    note = next(filter(None, (_note_line(producer, verdict) for verdict, _ in pairs)), "")
     return sanitize_text("\n".join(
         [label, *(line for failure, nodes in signatures.items() for line in (*nodes, failure))]
-    ))[0]
+    ) + note)[0]
 
 
 def _admission_red_blocks(reds: tuple[_WitnessRed, ...], clauses: Mapping[str, str],
@@ -407,7 +410,13 @@ def _render_witness_red(producer: object, runtime: object, verdict: WitnessVerdi
     return sanitize_text(
         f"[{_red_label(producer, runtime, verdict)}] obligation={verdict.obligation_id} "
         f"node={verdict.node_id}\nThis check fails on the current tree: {verdict.observation}"
+        + _note_line(producer, verdict)
     )[0]
+
+
+def _note_line(producer: object, verdict: object) -> str:
+    noted = getattr(verdict, "coroutine", False) or getattr(verdict, "not_raised", False)
+    return f"\n{producer.red_note(verdict)}" if noted else ""
 
 
 def _render_visible_reds(verdicts: tuple[WitnessVerdict, ...]) -> tuple[_WitnessRed, ...]:

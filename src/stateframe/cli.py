@@ -930,6 +930,8 @@ def _print_summary(summary: dict) -> None:
         title = "=== partial diff (applied to repository, run incomplete) ==="
     elif summary.get("already_applied_in_place") and not summary.get("succeeded"):
         title = "=== partial diff (checked bytes already applied) ==="
+    elif summary.get("runtime_outcome") == "delivery_refused":
+        title = "=== edit kept, not applied ==="
     else:
         title = "=== final diff ===" if summary.get("succeeded") else "=== partial diff (not promoted) ==="
     print(title)

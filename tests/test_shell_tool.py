@@ -792,3 +792,138 @@ def test_output_about_a_large_file_reaches_the_model(setup_tool, command):
     reply = tool.execute({"command": command}, "read-large")
     expected = {"h": "row 1234567", "g": str((17 << 20) // 12), "l": "big.txt"}[command[0]]
     assert expected in reply.observation and "omitted" not in reply.observation
+
+
+def _create(*paths):
+    def write(cwd):
+        for path in paths:
+            (cwd / path).parent.mkdir(parents=True, exist_ok=True)
+            (cwd / path).write_text("1\n")
+    return write
+
+
+@pytest.mark.parametrize("paths,named", [
+    (("node_modules/pkg/index.js", "node_modules/other/index.js"), "node_modules"),
+    (("pkg.egg-info/PKG-INFO", "build/lib/app.py"), "build, pkg.egg-info"),
+    (("web/node_modules/pkg/index.js",), "web/node_modules"),
+])
+def test_a_command_whose_new_folder_was_taken_back_says_so_first(setup_tool, paths, named):
+    make, root, _ = setup_tool
+    row = {"files": {"app.py": "VALUE = 1\n"}, "scoped_edits": False, "tier": "USER-REPO"}
+    reply = make(_create(*paths), row_override=row)[0].execute({"command": "npm install"}, "call-1")
+    first, command, status = reply.observation.splitlines()[:3]
+    assert first == (f"NOT KEPT: StateFrame removed what this command created in {named}. An install or build into "
+                     "such a folder did not take effect, and repeating it gives the same result.")
+    assert command == "$ npm install" and status.startswith("exit 0 |")
+    assert not any((root / path).exists() for path in paths)
+
+
+def test_the_notice_names_at_most_five_folders(setup_tool):
+    make, _, _ = setup_tool
+    paths = [f"p{number}/node_modules/x.js" for number in range(7)]
+    row = {"files": {"app.py": "VALUE = 1\n"}, "scoped_edits": False, "tier": "USER-REPO"}
+    text = make(_create(*paths), row_override=row)[0].execute({"command": "npm ci"}, "call-1").observation
+    assert "p4/node_modules and 2 more." in text.splitlines()[0]
+
+
+@pytest.mark.parametrize("paths", [(), ("app.py",), (".pytest_cache/v/x", "__pycache__/app.pyc"), ("test_new.py",)])
+def test_a_command_without_a_lost_folder_keeps_its_plain_reply(setup_tool, paths):
+    make, _, _ = setup_tool
+    text = make(_create(*paths))[0].execute({"command": "python -m pytest"}, "call-1").observation
+    assert "NOT KEPT" not in text
+
+
+def test_a_refusal_stays_the_first_line(setup_tool):
+    make, _, _ = setup_tool
+    text = make(_create("node_modules/x.js", "test_app.py"))[0].execute({"command": "npm run build"}, "call-1").observation
+    assert text.startswith("REFUSED PROTECTED_TEST:") and text.splitlines()[1].startswith("NOT KEPT:")
+
+
+@pytest.mark.parametrize(("command", "ran"), [
+    ("python -m pytest -q", True),
+    ("DB=1 uv run pytest tests 2>&1", True),
+    ("python manage.py test", True),
+    ("npx jest --ci", True),
+    (".venv/bin/pytest", True),
+    ("cd . && pytest 2>&1 | tail -5", True),
+    ("cd {root} && pytest", True),
+    ("pytest -k 'a or b' | grep -v 'x|y'", True),
+    ("npm test", True),
+    ("npm run test -- --ci", True),
+    ("make test V=1", True),
+    # Near misses: a second command, or a script that calls the runner and may write as well.
+    ("pytest && rm x", False),
+    ("pytest | tee log.txt", False),
+    ("pytest | tail -5 > log.txt", False),
+    ("pytest | tail -5; rm x", False),
+    ("pytest | tail -5 | sh", False),
+    ("cd /elsewhere && pytest", False),
+    ("cd .. && pytest", False),
+    ("cd $HOME && pytest", False),
+    ("cd . && rm x && pytest", False),
+    ("make test clean", False),
+    ("make build", False),
+    ("npm run build", False),
+    ("pytest $(rm x)", False),
+    ("pytest\nrm x", False),
+    ("python run_tests.py", False),
+    ("./run_tests.sh", False),
+    ("uv add pytest", False),
+    ("sed -i s/1/2/ rates.py", False),
+    ("sed -i s/1/2/ rates.py && pytest", False),
+    ("python change.py", False),
+    ("pytest > rates.py", False),
+    ("echo pytest", False),
+])
+def test_a_test_run_that_writes_outside_the_scope_is_not_called_refused(setup_tool, command, ran):
+    make, root, _ = setup_tool
+    command = command.replace("{root}", str(root))
+    (root / "rates.py").write_text("RATE = 1\n")
+    row = {"files": {"app.py": "VALUE = 1\n"}, "scoped_edits": True, "tier": "USER-REPO",
+           "allowed_product_paths": ["app.py"], "new_file_roots": []}
+    tool, _ = make(lambda cwd: (cwd / "rates.py").write_text("RATE = 2\n"), row_override=row)
+    reply = tool.execute({"command": command}, "call-1")
+    assert (root / "rates.py").read_text() == "RATE = 1\n"
+    line = "rates.py was changed by this command and put back; it is outside the edit scope."
+    if ran:
+        assert reply.observation.startswith(f"$ {command}\nexit 0"), reply.observation
+        assert "REFUSED" not in reply.observation and reply.observation.splitlines().count(line) == 1
+        assert "not allowed" not in reply.observation
+    else:
+        assert reply.observation.startswith("REFUSED OUTSIDE_EDIT_SCOPE:"), reply.observation
+        assert line not in reply.observation
+
+
+@pytest.mark.parametrize(("command", "kept"), [
+    ("pytest -q", False), ("pytest && rm x", True), ("python run_tests.py", True), ("python seed.py", True)])
+def test_a_test_run_without_an_edit_scope_keeps_only_what_can_be_delivered(setup_tool, command, kept):
+    """The host does not deliver a database, so a test run may not leave its change behind."""
+    make, root, _ = setup_tool
+    (root / "db.sqlite3").write_bytes(b"\x00start")
+    row = {"files": {"app.py": "VALUE = 1\n"}, "scoped_edits": False, "tier": "USER-REPO",
+           "allowed_product_paths": ["app.py"], "new_file_roots": []}
+
+    def write(cwd):
+        (cwd / "db.sqlite3").write_bytes(b"\x00changed")
+        (cwd / "app.py").write_text("VALUE = 2\n")
+
+    tool, _ = make(write, row_override=row)
+    reply = tool.execute({"command": command}, "call-1")
+    assert (root / "db.sqlite3").read_bytes() == (b"\x00changed" if kept else b"\x00start")
+    assert (root / "app.py").read_text() == "VALUE = 2\n"
+    assert ("db.sqlite3 was changed by this command and put back; it is outside the edit scope."
+            in reply.observation) is not kept
+    assert "REFUSED" not in reply.observation
+
+
+@pytest.mark.parametrize("command", ["npm test", "pytest"])
+def test_a_test_run_that_writes_a_protected_test_puts_it_back_and_names_it(setup_tool, command):
+    make, root, _ = setup_tool
+    before = (root / "test_app.py").read_bytes()
+    tool, _ = make(lambda cwd: (cwd / "test_app.py").write_text("def test_app(): pass\n"))
+    reply = tool.execute({"command": command}, "call-1")
+    assert (root / "test_app.py").read_bytes() == before
+    assert reply.observation.startswith(f"$ {command}\nexit 0")
+    assert reply.observation.splitlines().count(
+        "test_app.py was changed by this command and put back; it is a protected test file.") == 1
+    assert not reply.applied

@@ -391,7 +391,7 @@ inspection. A reused process-group number whose recorded processes have exited i
 If the leader exits while its subframe descendants remain, resume names the surviving PIDs and refuses automatic
 recovery when it cannot prove their recorded identities. Inspect those PIDs with `ps -p <pid> -o pid,ppid,pgid,command`
 and the run's `parallel/<call>/units/<subframe>/proc/<incarnation>/process.json`. Once you have confirmed they belong
-to that run, stop only those PIDs with the `kill -TERM <pid> ...` command shown in the error. If they do not exit,
+to that run, stop only those PIDs with the `kill <pid> ...` command shown in the error. If they do not exit,
 repeat with `kill -KILL <pid> ...` after checking their identities again, then retry `stateframe resume <run-dir>`.
 
 ## Limits and current gaps

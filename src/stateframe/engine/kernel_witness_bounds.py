@@ -48,11 +48,11 @@ def bounds(environ: Mapping[str, str] | None = None) -> tuple[int, float] | None
     return None if runs == 0 and budget == 0 else (runs, budget)
 
 
-def tree_digests(root: Path, exclude: Callable[[str], bool]) -> dict[str, str]:
+def tree_digests(root: Path) -> dict[str, str]:
     """Short per-path digests of the scanned tree (the same scan as the revision digest)."""
-    from kernel_effects import scan
+    from kernel_effects import scan_project
 
-    manifest = scan(root, exclude=exclude)
+    manifest = scan_project(root)
     return {path: hashlib.sha256(json.dumps(asdict(entry), sort_keys=True).encode()).hexdigest()[:16]
             for path, entry in sorted(manifest.items())}
 

@@ -86,6 +86,7 @@ def invoke(tmp_path, monkeypatch, capsys):
         after_checks=None,
         pytest_mode=None,
         engine_stop=None,
+        later_value=None,
     ):
         def check(command, cwd, **_kwargs):
             # Exercise both baseline and final bytes with a deterministic, offline Python check.
@@ -134,6 +135,9 @@ def invoke(tmp_path, monkeypatch, capsys):
                 capture.remember(worker, ("fixture-public-check",), 1)
             else:
                 capture.capture(worker, 1)
+            if later_value is not None:  # edited again after the last check
+                value.write_text(later_value)
+                capture.capture(worker, 2)
             terminal = {"result": result, "steps": 2}
             if result == "SUBMITTED":
                 files = {"value.py": final_value.encode()}
@@ -474,6 +478,7 @@ def test_sdk_rejects_unrecognized_or_unpaired_policy(invoke, monkeypatch, option
         ("USER_LIMIT_REACHED", "budget_stop"),
         ("RUN_INCOMPLETE", "incomplete"),
         ("STOPPED_INCOMPLETE", "incomplete"),
+        ("CONTINUATION_BLOCKED", "continuation_blocked"),
     ],
 )
 def test_cli_applies_checked_capture_and_reports_incomplete(invoke, result, runtime):
@@ -565,6 +570,12 @@ def test_cli_human_summary_names_applied_bytes_and_incomplete_run(invoke):
         ("CANCELLED", {}, STARTER),
         ("ENGINE_ERROR", {"child_exit": 2}, STARTER),
         ("TEST_REPORTED_WRONG", {}, STARTER),
+        ("CONTINUATION_BLOCKED", {"retained": False}, STARTER),
+        ("CONTINUATION_BLOCKED", {"failed": True}, STARTER),
+        ("CONTINUATION_BLOCKED", {"changed_test": True}, STARTER),
+        ("CONTINUATION_BLOCKED", {"drift": "changed-path"}, "VALUE = 'user edited'\n"),
+        ("CONTINUATION_BLOCKED", {"drift": "unchanged-path"}, STARTER),
+        ("CONTINUATION_BLOCKED", {"child_exit": 2}, STARTER),
     ],
 )
 def test_cli_preserves_preview_or_ineligible_work(
@@ -578,10 +589,24 @@ def test_cli_preserves_preview_or_ineligible_work(
     assert summary["succeeded"] is False
     assert not (run_dir / "apply-receipt.json").exists()
     assert f"+{SELECTED}" in (run_dir / "final.diff").read_text()
+    if options.get("write_flags") != ():
+        # Every write-enabled ending says why the work stayed in the run directory.
+        why = summary.get("apply_error") or summary.get("in_place_skipped")
+        assert why, summary
+        assert not why.endswith("artifact=partial"), why
     if options.get("drift") == "unchanged-path":
         assert (repo / "helper.py").read_text() == "CONTEXT = False\n"
     if options.get("drift") == "new-file":
         assert (repo / "added.py").read_text() == "USER_OWNED = True\n"
+
+
+def test_cli_blocked_run_leaves_out_an_edit_made_after_the_last_check(invoke):
+    run, repo, run_dir = invoke
+    _, summary, _ = run("CONTINUATION_BLOCKED", later_value="VALUE = 'completed'\n")
+    assert (repo / "value.py").read_text() == SELECTED
+    assert (run_dir / "workspace" / "value.py").read_text() == SELECTED
+    assert summary["applied_incomplete"] is True
+    assert "completed" not in (run_dir / "final.diff").read_text()
 
 
 @pytest.mark.parametrize("result", ["DEADLINE_EXCEEDED", "SUBMITTED"])

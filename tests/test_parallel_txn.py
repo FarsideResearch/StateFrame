@@ -218,6 +218,31 @@ def test_directory_snapshot_uses_transaction_manifest_algorithm(tmp_path):
     assert DirectorySnapshot(tmp_path, 2).manifest_digest == txn.manifest_digest(tmp_path)
 
 
+@pytest.mark.parametrize("names", [
+    ("pkg/a.py", "pkg.py"),
+    ("app/sub/a.py", "app-tests/unit/test_a.py"),
+    ("pkg/a.py", "pkg.egg-info/PKG-INFO"),
+    ("docs/a.txt", "docs old/a.txt"),
+    ("é/ß.py", "é.py", "日本/a.py", "日本-2/a.py"),
+], ids=["module-beside-package", "folder-with-suffix", "package-metadata", "space", "non-ascii"])
+def test_snapshot_writer_and_readers_agree_when_a_name_continues_a_folder_name(tmp_path, names):
+    """Comparing folder by folder puts pkg/a.py before pkg.py; comparing text does not."""
+    import kernel_parallel
+    from stateframe.parallel_worker import read_snapshot_manifest
+
+    root = tmp_path / "repo"
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(name)
+    blob = txn.pre_manifest_blob(root)
+    assert hashlib.sha256(blob).hexdigest() == txn.manifest_digest(root)
+    assert set(txn._read_pre_manifest(blob, txn.manifest_digest(root))) == set(names)
+
+    snapshot = kernel_parallel._snapshot(root, tmp_path / "call", 0)
+    assert set(snapshot.list_files()) == set(names)
+    assert set(read_snapshot_manifest(snapshot.root, snapshot.snapshot_manifest_digest).files) == set(names)
+
+
 def test_published_transaction_materializes_into_fresh_replay_workspace(tmp_path):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()

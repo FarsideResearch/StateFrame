@@ -900,6 +900,11 @@ def decide(lock: object, action: object, arguments: Mapping[str, object] | None 
     requested = _norm(action)
     name = canonical_action(requested)
     args = dict(arguments) if isinstance(arguments, Mapping) else {}
+    if name == "subframe_blocked":
+        # The runner accepts this call from every subframe before it consults any menu, so the
+        # menu must offer it on every turn. Outside a subframe the call has no route.
+        inside = getattr(lock.runtime, "_unit_policy", None) is not None
+        return Decision(name, inside, "subframe_terminal" if inside else "runner_capability_unavailable")
     from kernel_tool_surface import dispatch_admissible
     # A protocol tool still needs its own runner capability.
     dispatch_name = requested if requested in PROTOCOL_EDIT_TOOL_NAMES else name

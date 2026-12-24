@@ -499,6 +499,12 @@ def _reprepare_on_source_change(function):
         # unrouted callers never pass it, so their calls are unchanged.
         from kernel_frame_optional_allocation import FrameAllocationReplanNeeded
 
+        store = getattr(self, "_workspace_view_store", None)
+        if (store is not None and provider_request
+                and not getattr(self, "_notice_dedup_in_request", False)
+                and not getattr(self, "_source_replan_in_progress", False)):
+            store.changed_during_request = False
+            store.outside_changes = set()
         if (not provider_request
                 or getattr(self, "stateframe_framefit_mode", "off") != "on"
                 or getattr(self, "_notice_dedup_in_request", False)
@@ -4704,7 +4710,7 @@ class StateFrameRuntime:
                 "kernel_continuation_state.py", "kernel_continuation_evidence.py",
                 "kernel_continuation_source.py", "kernel_native_prefix.py",
                 "kernel_native_prefix_delivery.py",
-                "kernel_native_effect_chain.py",
+                "kernel_native_effect_chain.py", "kernel_native_shell_calls.py",
                 "kernel_edit_normalization.py", "kernel_revision_bound_edit.py",
                 "kernel_continuation_executive.py", "detreason/juggler.py", "detreason/juggler_vocab.py"))
             from kernel_continuation_retention import enabled as retention_gc_enabled
@@ -17016,7 +17022,7 @@ class StateFrameRuntime:
                     "reason": record.get("observation", ""),
                     "step": record.get("step"),
                 }
-            native_batch.action_closed(record)
+            native_batch.action_closed(record, receipts=pending_receipts)
             if display_call is not None:
                 self._display_batch_records.append(display_call)
                 self._display_batch_records = self._display_batch_records[-32:]

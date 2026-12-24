@@ -89,6 +89,10 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
                   inject_allocation_replan: bool = False,
                   source_revision_changes: int = 0,
                   repeat_same_revision: int = 0,
+                  write_other_file_on_repeat: bool = False,
+                  repeat_after_decisions: int = 1,
+                  extra_flags: tuple[str, ...] = (), slots: list[int] | None = None,
+                  task: str = "Read app.py and tests/test_value.py; run the test and report VALUE.",
                   unreadable_source_revisions: bool = False,
                   prepare_source_revision_changes: int = 0,
                   repeat_same_revision_prepare: int = 0,
@@ -122,7 +126,8 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
         )
     (repo / "tests/test_value.py").write_text(test_source, encoding="utf-8")
     script = Script({"model": "strict-mock" if strict else "scripted",
-                     "strict_openai": strict, "steps": steps})
+                     "strict_openai": strict, "steps": steps,
+                     **({"slots": slots} if slots else {})})
     server = serve(script)
     run = tmp_path / "run"
     environment = {name: value for name, value in os.environ.items()
@@ -187,6 +192,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             "validate = validation.validate_allocation_authority",
             f"source_revision_changes = {source_revision_changes}",
             f"repeat_same_revision = {repeat_same_revision}",
+            f"write_other_file_on_repeat = {write_other_file_on_repeat!r}",
             f"write_source_during_tests = {write_source_during_tests!r}",
             f"inject_allocation_replan = {inject_allocation_replan!r}",
             "def has_prior_provider_send(runtime):",
@@ -203,7 +209,7 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             "    return False",
             "def replan_after_charge(allocation, runtime, messages, tools=None, **kwargs):",
             "    budget = getattr(runtime, 'continuation_limits', None)",
-            "    if budget is not None and budget.continuation_model_decisions_used:",
+            f"    if budget is not None and budget.continuation_model_decisions_used >= {repeat_after_decisions}:",
             "        if inject_allocation_replan and not (run / 'injected-replan').exists():",
             "            (run / 'injected-replan').write_text(str(budget.continuation_model_decisions_used))",
             "            raise FrameAllocationReplanNeeded('allocation ledger authority changed')",
@@ -243,6 +249,8 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             "                observations_path.write_text(json.dumps(observations, sort_keys=True))",
             "            repeat_count += 1",
             "            repeat_count_path.write_text(str(repeat_count))",
+            "            if write_other_file_on_repeat:",
+            "                (Path(runtime.owner.root) / 'notes.txt').write_text(f'entry {repeat_count}\\n')",
             "            raise FrameAllocationReplanNeeded('allocation ledger authority changed')",
             "        observations_path.write_text(json.dumps(observations, sort_keys=True))",
             "    return validate(allocation, runtime, messages, tools, **kwargs)",
@@ -335,13 +343,13 @@ def _run_scripted(tmp_path: Path, *, strict: bool, steps: list[dict[str, object]
             wrapper.chmod(0o755)
             command = [
                 sys.executable, "-m", "stateframe", "run", "--repo", str(repo),
-                "--task", "Read app.py and tests/test_value.py; run the test and report VALUE.",
+                "--task", task,
                 "--profile", "r2hc3", "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
                 "--model", script.model, "--run-dir", str(run), "--max-turns",
                 "32" if (inject_allocation_replan or source_revision_changes
                           or repeat_same_revision or prepare_source_revision_changes
                           or repeat_same_revision_prepare) else "12",
-                "--test-python", test_python, "--python", str(wrapper), "--quiet",
+                "--test-python", test_python, "--python", str(wrapper), "--quiet", *extra_flags,
             ]
             if kill_after_source_reprepared:
                 launched_after = time.time()

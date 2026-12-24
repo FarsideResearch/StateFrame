@@ -900,6 +900,9 @@ def install_wire_recorder(run: Path, chat_url: str, replayer: Replayer | None = 
                             f"send {index}: {replayer.diverged['reason']}")
                 elif replayed is not None and not replayer.active:
                     emit("replay_done", send=index, replayed=replayer.cursor)
+                    if replayer.pending is None and identity is None:
+                        from kernel_tool_tape import enter_last_reply
+                        enter_last_reply()
                     # The next request is the first one built live: it shows the resumed time left.
                     _start_resumed_deadline()
                 if replayer.strict and replayer.diverged is None and not replayer.active \

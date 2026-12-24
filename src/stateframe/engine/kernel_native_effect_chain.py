@@ -132,7 +132,7 @@ def historical_page_anchor(messages: list[dict], path: str, source: str,
 
 class OrderedSources:
     def __init__(self, events, prepared, payload, origin_binding, *, final_delivery,
-                 source_evidence=None, edit_mode: object = None):
+                 source_evidence=None, edit_mode: object = None, shell_sources: object = None):
         self.events, self.prepared, self.payload = events, prepared, payload
         self.source_evidence = source_evidence
         self.origin = origin_binding
@@ -143,6 +143,9 @@ class OrderedSources:
         self.visible: set[str] = set()
         self.regions: dict[str, list[tuple[int, int, int]]] = {}
         self.seen: set[tuple[str, str]] = set()
+        # Files an earlier shell call of this reply changed, at their new revision, and recorded text by revision.
+        self.after_shell: dict[str, str | None] = {}
+        self.shell_sources = shell_sources if isinstance(shell_sources, dict) else {}
 
     def source(self, path: str) -> str:
         if path not in self.texts:
@@ -205,15 +208,45 @@ class OrderedSources:
                 return True
         return False
 
+    def changed_by_shell(self, paths, binding: dict) -> None:
+        """Forget what the model was shown of these files; only their recorded new text counts now."""
+        for path in paths:
+            self.after_shell[path] = binding.get("product_files", {}).get(path)
+            self.regions.pop(path, None)
+            self.texts.pop(path, None)
+
+    def source_after_shell(self, tool: str, path: str, number: int) -> str:
+        """Current text for an exact replacement in a file that an earlier shell call changed.
+
+        Any other edit replaces text the model has not seen, so it needs a new read.
+        """
+        if path not in self.texts:
+            bound = self.after_shell[path]
+            text = self.shell_sources.get(bound) if tool == "str_replace" else None
+            require(isinstance(text, str) and revision(text) == bound,
+                    f"call {number + 1} not applied: an earlier shell call in this reply changed {path}; "
+                    "read the file and send this edit again")
+            self.texts[path] = text
+        require(tool == "str_replace",
+                f"call {number + 1} not applied: an earlier shell call in this reply changed {path}; "
+                "read the file and send this edit again")
+        return self.texts[path]
+
     def apply(self, tool: str, args: dict, number: int, *, pending: bool) -> str | None:
-        if tool not in EDIT_TOOLS:
-            return None
+        if tool not in EDIT_TOOLS or tool == "shell":
+            return None  # A shell call names no file; its recorded effects are checked when it has run.
         path = canonical_path(args.get("path"))
         fingerprint = (tool, argument_hash(args))
         require(fingerprint not in self.seen,
                 f"call {number + 1} not applied: repeated identical call")
         self.seen.add(fingerprint)
-        if tool == "file_create":
+        # Same rule as for a single edit of a file that changed since the model read it.
+        if path in self.after_shell:
+            source = self.source_after_shell(tool, path, number)
+            old = args.get("old_str")
+            if pending and isinstance(old, str) and old and not unique_exact_match(source, old):
+                return path  # The edit tool refuses it and shows the current text.
+        elif tool == "file_create":
             require(path not in self.origin.get("product_files", {})
                     and path not in self.origin.get("harness_files", {}) and path not in self.texts,
                     f"call {number + 1} not applied: file already exists")
@@ -223,7 +256,8 @@ class OrderedSources:
             # The response authors these bytes; no historical read is claimed.
             self.visible.add(path)
             return path
-        source = self.source(path)
+        else:
+            source = self.source(path)
         if tool == "str_replace":
             old, replacement = args.get("old_str"), args.get("new_str")
             require(isinstance(old, str) and bool(old) and isinstance(replacement, str),
@@ -240,7 +274,7 @@ class OrderedSources:
             start, end, replacement = definition_change(path, source, args)
         else:
             start, end, replacement = insertion_change(path, source, args)
-        if pending and path not in self.visible:
+        if pending and path not in self.visible and path not in self.after_shell:
             anchor = source[start:end] if start != end else source[max(0, start-32):start+32]
             require(_anchor_delivered(self.payload.get("messages", []), path, self.original[path],
                     self.origin["product_files"][path], anchor)

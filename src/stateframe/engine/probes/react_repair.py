@@ -5478,8 +5478,9 @@ def _str_replace_nonpy_edit(path: pathlib.Path, old_str: str, new_str: str, *,
     except OSError as error:
         return f"str_replace REJECTED: could not read {path.name}: {type(error).__name__}."
     if model_read_revisions is not None:
-        stale = model_read_revisions.refusal(
-            root or path.parent, path, operation="str_replace", current_source=source)
+        stale = model_read_revisions.exact_edit_refusal(
+            root or path.parent, path, operation="str_replace", old_text=old_str,
+            current_source=source)
         if stale is not None:
             return stale
     from kernel_exact_match import count_exact_matches
@@ -5548,6 +5549,23 @@ def _legacy_safe_validator_route(root: pathlib.Path | None) -> bool:
     return edit_protocol_mode() == LEGACY_SAFE
 
 
+def _done_capture_message(error: BaseException) -> str:
+    """Why the finished work could not be stored, without credentials."""
+    from kernel_v46_mechanism_wiring import sanitized_error_message
+    return sanitized_error_message(error).removeprefix(f"{type(error).__name__}: ")
+
+
+def _changed_file_notes(ledger: object, root: pathlib.Path, paths: Sequence[str]) -> str:
+    """Say which applied edits met a file that had changed since the model read it."""
+    notes = []
+    for relative in paths:
+        try:
+            notes.append(ledger.applied_note(root, root / relative, (root / relative).read_bytes()))
+        except OSError:
+            continue
+    return "\n".join(filter(None, notes))
+
+
 def _str_replace_was_applied(observation: object) -> bool:
     """Recognize the operation's status prefix, never a filename containing "applied."."""
     return isinstance(observation, str) and observation.startswith("str_replace applied.")
@@ -5591,8 +5609,8 @@ def str_replace_edit(path: pathlib.Path, old_str: str, new_str: str, *,
                 return refusal
         if model_read_revisions is not None:
             current_source = source if isinstance(source, bytes) else source.encode("utf-8")
-            stale = model_read_revisions.refusal(
-                root or path.parent, path, operation="str_replace",
+            stale = model_read_revisions.exact_edit_refusal(
+                root or path.parent, path, operation="str_replace", old_text=old_str,
                 current_source=current_source)
             if stale is not None:
                 return stale
@@ -5618,8 +5636,8 @@ def str_replace_edit(path: pathlib.Path, old_str: str, new_str: str, *,
     if decode_refusal is not None:
         return decode_refusal
     if model_read_revisions is not None:
-        stale = model_read_revisions.refusal(
-            root or path.parent, path, operation="str_replace",
+        stale = model_read_revisions.exact_edit_refusal(
+            root or path.parent, path, operation="str_replace", old_text=old_str,
             current_source=src.encode("utf-8"))
         if stale is not None:
             return stale
@@ -6890,13 +6908,17 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
             _separate_witnesses = witnesses_for_separate_collection(root, witness_state, targets)
             if _separate_witnesses:
                 _cmd = add_pytest_options(_cmd, [f"--ignore={path}" for path in _separate_witnesses])
+        from kernel_blind_witness import is_witness_path
+
+        _named_checks = tuple(path for path in (str(target).partition("::")[0] for target in targets)
+                              if is_witness_path(path))
         _cmd, env, _test_artifact_policy = prepare_pytest_command(_cmd, root, environment=env)
         _unit_collection_base = list(_cmd)
         _profiled_command = False
         if _profile:
             try:
                 from kernel_test_run_spans import profiled_pytest_command
-                _profiled = profiled_pytest_command(_cmd, _profile.execution_id)
+                _profiled = profiled_pytest_command(_cmd, _profile.execution_id, generated_checks=_named_checks)
                 if _profiled is not None:
                     _cmd = list(_profiled)
                     _profiled_command = True
@@ -6949,7 +6971,7 @@ def _run_tests_impl(root: pathlib.Path, fn: str, explicit: str | None,
         _dispatch_cmd = _cmd
         if not _profiled_command and _execution_id and _unit is None:
             from kernel_test_run_spans import profiled_pytest_command
-            _observed_cmd = profiled_pytest_command(_cmd, _execution_id)
+            _observed_cmd = profiled_pytest_command(_cmd, _execution_id, generated_checks=_named_checks)
             if _observed_cmd is not None:
                 _dispatch_cmd = _observed_cmd
                 _profiled_command = True
@@ -16807,6 +16829,9 @@ def work(d, *, resume=None):
                                        or getattr(measurement, "current_request_id", None)),
                         **_location,
                     }
+                    if _harness_outcome == "HARNESS_CONTRACT" and failure_origin == "harness":
+                        from kernel_request_reprepare import workspace_change_fields
+                        outcome.update(workspace_change_fields(measurement))
                     measurement.journal.emit(
                         "worker_exception", error_type=_terminal_error_type,
                         outcome=_harness_outcome, failure_origin=failure_origin,
@@ -19451,6 +19476,10 @@ def work(d, *, resume=None):
                 _ep_tool, _ep_args = tool_edit_protocol_args
 
                 def _ep_revision_refusal(path: pathlib.Path) -> str | None:
+                    # An exact edit is bound to the revision its handle was delivered with, and the
+                    # executor refuses any other. Only a whole-region rewrite needs the last read.
+                    if _ep_tool == "edit_source":
+                        return None
                     # Handle executors own revision reconciliation in collab-drift
                     # mode. Keep strict drift enforcement in that executor too.
                     from kernel_edit_drift import collab_drift_enabled
@@ -19492,6 +19521,11 @@ def work(d, *, resume=None):
                         path, after=data.decode("utf-8", errors="replace"))
                     if _ep_refusal:
                         return False, _ep_refusal
+                    if _ep_tool == "edit_source":
+                        try:
+                            model_read_revisions.admit_bound_edit(root, path, _ep_read(path))
+                        except (OSError, ValueError):
+                            return False, f"{_ep_tool} REJECTED: the file could not be read before the write"
                     return _effect_write_bytes(path, data, operation=_ep_tool)
 
                 if _hook_gate_route(_ep_tool, _ep_args):
@@ -19503,6 +19537,13 @@ def work(d, *, resume=None):
                     journal=measurement.journal, not_editable=_ep_not_editable,
                     write_bytes=_ep_write, **_ep_extra)
                 obs = _ep_out.observation()
+                if _ep_out.status == _EP_APPLIED:
+                    _changed_file_note = _changed_file_notes(
+                        model_read_revisions, root, _ep_out.changed_paths)
+                    if _changed_file_note:
+                        from dataclasses import replace as _with_fields
+                        obs = _with_fields(_ep_out, detail="\n".join(filter(None, (
+                            _ep_out.detail, _changed_file_note)))).observation()
                 # A refused batch on a resolved file: the transcript keeps only codes + fingerprints and the
                 # repair request (fresh handles + the file's current bytes) becomes the next user message.
                 _edit_source_refused = (_ep_out if _ep_out.status == _EP_REJECTED and _ep_out.refusals
@@ -19597,8 +19638,14 @@ def work(d, *, resume=None):
                                     "protected public test paths are immutable",
                                     protected_hint_seen, _batch_path)
                             else:
-                                _batch_reason = model_read_revisions.refusal(
-                                    root, _batch_path, operation="str_replace")
+                                _batch_old = _batch_edit.get("old_str", _batch_edit.get("old"))
+                                _batch_reason = (
+                                    model_read_revisions.exact_edit_refusal(
+                                        root, _batch_path, operation="str_replace",
+                                        old_text=_batch_old)
+                                    if isinstance(_batch_old, str) and _batch_old else
+                                    model_read_revisions.refusal(
+                                        root, _batch_path, operation="str_replace"))
                                 if _batch_reason is None:
                                     _batch_reason = _bound_edit_refusal(
                                         root, _batch_path, _batch_edit.get("target_ref"))
@@ -19643,8 +19690,14 @@ def work(d, *, resume=None):
                         if _failure.code == "NOT_EDITABLE":
                             _batch_scope_rejection = _scope_rejection(_failure.path)
                             break
+                _batch_reply = _batch_result.to_dict()
+                if _batch_result.status == "APPLIED":
+                    _changed_file_note = _changed_file_notes(
+                        model_read_revisions, root, _batch_result.changed_paths)
+                    if _changed_file_note:
+                        _batch_reply = {**_batch_reply, "detail": _changed_file_note}
                 obs = (_batch_scope_rejection or json.dumps(
-                    _batch_result.to_dict(), sort_keys=True, ensure_ascii=False))
+                    _batch_reply, sort_keys=True, ensure_ascii=False))
                 _batch_status = _batch_result.status
                 bolt.receipt(
                     "edit", "str_replace batch", json.dumps(tool_batch_args, sort_keys=True),
@@ -19901,8 +19954,9 @@ def work(d, *, resume=None):
                             _predispatch_blocked = True
                     _edit_before = (_source_snapshot(root, fileset.paths)
                                     if multifile else {})
-                    _stale_reason = model_read_revisions.refusal(
-                        root, p, operation="str_replace")
+                    _changed_file_note = ""
+                    _stale_reason = model_read_revisions.exact_edit_refusal(
+                        root, p, operation="str_replace", old_text=tool_str_args[0])
                     if _outside_edit_scope(resolved_path):
                         obs = _scope_rejection(resolved_path)
                     elif _stale_reason is not None:
@@ -19993,7 +20047,10 @@ def work(d, *, resume=None):
                         _hook_wiring_for_run.note_applied(tool_call_id, (str(p),))
                     if _str_replace_applied:
                         try:
-                            model_read_revisions.observe_applied(root, p, p.read_bytes())
+                            _applied_source = p.read_bytes()
+                            _changed_file_note = model_read_revisions.applied_note(
+                                root, p, _applied_source)
+                            model_read_revisions.observe_applied(root, p, _applied_source)
                         except OSError:
                             pass
                     if multifile:
@@ -21164,7 +21221,11 @@ def work(d, *, resume=None):
                     source_request_id=getattr(_active_capture, "request_id", None),
                 )
             if (_name == "str_replace" and tool_batch_args is None
-                    and "old_str not found" in obs):
+                    and _str_replace_was_applied(obs) and locals().get("_changed_file_note")):
+                obs = obs + "\n" + _changed_file_note
+            if (_name == "str_replace" and tool_batch_args is None
+                    and ("old_str not found" in obs
+                         or "changed since your last read; old_str matches " in obs)):
                 _replace_args = locals().get("tool_str_args")
                 _replace_action = locals().get("_args")
                 if (isinstance(_replace_args, tuple) and len(_replace_args) == 2
@@ -21612,6 +21673,7 @@ def work(d, *, resume=None):
                         raise
                 measurement._done_capture_error_class = "DONE_CAPTURE_ERROR"
                 measurement._done_capture_error_type = type(capture_error).__name__
+                measurement._done_capture_error_message = _done_capture_message(capture_error)
                 measurement._done_submit_pending = None
                 measurement.system_outcome = "error"
                 measurement.journal.emit(
@@ -21818,6 +21880,8 @@ def work(d, *, resume=None):
         elif getattr(measurement, "_done_capture_error_class", None):
             _done_submit_fields = {
                 "submission_error": getattr(measurement, "_done_capture_error_class"),
+                "error_type": getattr(measurement, "_done_capture_error_type", "Exception"),
+                "error_message": getattr(measurement, "_done_capture_error_message", ""),
             }
         tdir = _results_dir() / ("react_transcripts" + os.environ.get("REACT_TAG", ""))
         tdir.mkdir(exist_ok=True)
@@ -22057,6 +22121,7 @@ def work(d, *, resume=None):
                     capture_failed = True
                     measurement._done_capture_error_class = "DONE_CAPTURE_ERROR"
                     measurement._done_capture_error_type = type(capture_error).__name__
+                    measurement._done_capture_error_message = _done_capture_message(capture_error)
                     measurement._done_submit_pending = None
                     measurement.system_outcome = "error"
                     measurement.journal.emit(
@@ -22101,8 +22166,11 @@ def work(d, *, resume=None):
                         "tests": progress[1],
                         "behaviour": "unverified",
                         "error_class": "DONE_CAPTURE_ERROR",
+                        "submission_error": "DONE_CAPTURE_ERROR",
                         "error_type": getattr(
                             measurement, "_done_capture_error_type", type(exc).__name__),
+                        "error_message": getattr(
+                            measurement, "_done_capture_error_message", ""),
                     }
                     measurement.system_outcome = "error"
                 try:
@@ -22179,6 +22247,9 @@ def work(d, *, resume=None):
                 behaviour="unverified", error_type=type(exc).__name__,
                 failure_origin="harness",
                 request_id=getattr(measurement, "current_request_id", None), **_location)
+            if _harness_outcome == "HARNESS_CONTRACT":
+                from kernel_request_reprepare import workspace_change_fields
+                outcome.update(workspace_change_fields(measurement))
             if measurement is not None:
                 measurement.system_outcome = _harness_outcome
                 measurement.journal.emit(

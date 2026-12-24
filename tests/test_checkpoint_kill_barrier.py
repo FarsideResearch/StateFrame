@@ -64,6 +64,10 @@ REVIEWED_RAW_SIGNALS = {
 }
 
 APPROVED_TEST_SIGNALS: dict[tuple[str, str, str], tuple[int, str]] = {
+    ('test_batch_shell_engine.py', 'stop_and_resume', 'os.kill(engine.pid, stop)'):
+        (1, 'Stops the held engine inside one reply, where no checkpoint exists, once its journal shows the call started.'),
+    ('test_batch_shell_engine.py', 'stop_and_resume', 'os.killpg(engine.pid, signal.SIGKILL)'):
+        (1, 'Reaps the same held engine group only when the test has already failed.'),
     ('test_parallel_bridge_process.py', 'test_process_integration_sixteen_channels_thirtytwo_workers', 'process.terminate()'):
         (1, 'Stops only a command-verified standalone journal/seal helper after runtime shutdown.'),
     ('test_parallel_cursor_recovery.py', '_kill_recorded_child', 'os.kill(process.pid, signal.SIGKILL)'):

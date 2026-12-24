@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 from typing import Mapping
@@ -51,6 +51,101 @@ def _segments(command: str) -> list[list[str]]:
     except ValueError as error:
         raise ShellPolicyRefused("DENIED_PROGRAM", f"invalid shell quoting: {error}") from error
     return [segment for segment in segments if segment]
+
+
+# A command that only runs tests is one of these runners or test targets. `cd` into the project may
+# stand before it, and one of the readers below may shorten its output.
+_TEST_RUNNERS = frozenset({
+    "pytest", "py.test", "nose2", "jest", "vitest", "mocha", "ava", "rspec", "phpunit", "ctest", "behave",
+})
+_TEST_MODULES = frozenset({"pytest", "unittest", "nose2", "behave"})
+_TEST_SUBCOMMANDS = {
+    "go": "test", "cargo": "test", "dotnet": "test", "mvn": "test", "gradle": "test", "gradlew": "test",
+    "deno": "test", "bun": "test", "swift": "test", "mix": "test",
+}
+_SCRIPT_TARGETS = (("npm", "test"), ("npm", "run", "test"), ("yarn", "test"), ("pnpm", "test"), ("make", "test"))
+_OUTPUT_READERS = frozenset({"tail", "head", "grep", "cat", "wc"})
+_LAUNCHERS = (("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("pdm", "run"), ("hatch", "run"),
+              ("bundle", "exec"), ("npx",))
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+def _program(word: str) -> str:
+    """The name of a program found on PATH or in a bin folder; another path may be a project script."""
+    folder, _, name = word.rpartition("/")
+    return name if not folder or folder.endswith(("/bin", "/.bin")) or folder in {"bin", ".bin"} else word
+
+
+def _inside(folder: str, root: Path | None) -> bool:
+    """Whether ``cd folder`` stays in the project. A name the shell would expand is not judged."""
+    if not folder or folder.startswith("-") or re.search(r"[$~*?\[{]", folder):
+        return False
+    if root is None:
+        return not folder.startswith("/") and ".." not in folder.split("/")
+    try:
+        return (root / folder).resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def only_runs_tests(command: str, root: Path | None = None) -> bool:
+    """Whether a command line runs tests with a known runner or test target and does nothing else.
+
+    It decides how the side effects of the run are handled, never what a command may do. In doubt it
+    says no: a second command, another pipe, an output file, a script by path.
+    """
+    command = re.sub(r"\s2>&1(?=\s|$)", " ", command.strip())
+    if re.search(r"[`\n]|\$\(", command):
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    if words[:1] == ["cd"] and words[2:3] == ["&&"]:
+        if not _inside(words[1], root):
+            return False
+        words = words[3:]
+    if "|" in words:
+        cut = words.index("|")
+        words, reader = words[:cut], words[cut + 1:]
+        if not reader or reader[0] not in _OUTPUT_READERS or _has_operator(reader):
+            return False
+    return not _has_operator(words) and _is_test_run(words)
+
+
+def _has_operator(words: list[str]) -> bool:
+    return any(word and not word.strip(";&|<>()") for word in words)
+
+
+def _is_test_run(words: list[str]) -> bool:
+    while words and _ASSIGNMENT.fullmatch(words[0]):
+        words.pop(0)
+    if words[:1] == ["timeout"] and len(words) > 1 and re.fullmatch(r"[0-9.]+[smh]?", words[1]):
+        words = words[2:]
+    for launcher in _LAUNCHERS:
+        if tuple(words[:len(launcher)]) == launcher:
+            words = words[len(launcher):]
+            break
+    if not words:
+        return False
+    for target in _SCRIPT_TARGETS:
+        if tuple(words[:len(target)]) == target:
+            # Another word after `make test` is one more target.
+            return target[0] != "make" or all(
+                word.startswith("-") or _ASSIGNMENT.fullmatch(word) for word in words[2:])
+    program, arguments = _program(words[0]), words[1:]
+    if re.fullmatch(r"python[0-9.]*", program):
+        while arguments and arguments[0] in {"-B", "-u", "-I", "-s", "-E"}:
+            arguments.pop(0)
+        return (len(arguments) > 1 and (arguments[0] == "-m" and arguments[1] in _TEST_MODULES
+                                        or arguments[:2] == ["manage.py", "test"]))
+    if program in _TEST_RUNNERS:
+        return True
+    if words[0] == "./gradlew":
+        program = "gradlew"
+    return bool(arguments) and _TEST_SUBCOMMANDS.get(program) == arguments[0]
 
 
 def _readonly(command: str, segments: list[list[str]]) -> None:
